@@ -1471,8 +1471,9 @@ pub fn Io(comptime config: types.Config) type {
                     if (level >= V.record_depth) return error.StatementTooComplex;
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
-                } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
-                try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
+                } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                // A base type field's typmod is the base type's OID (oidType).
+                try builder.append(data_type, typed.typmod, &cell);
             }
             if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
             if (input[at] != ')') return malformedRecord(session, input, "Too many columns.");
@@ -1513,6 +1514,11 @@ pub fn Io(comptime config: types.Config) type {
                     var item: V.Records.Field = .{};
                     while (fields.next()) |field| {
                         if (!reader.next(&item)) return error.CannotCoerce;
+                        // A base type field: its value type, the base type's OID as typmod.
+                        if (types.baseFieldData(field.typmod)) |base| {
+                            if (item.data_type != base or item.typmod != @as(i64, field.oid)) return error.CannotCoerce;
+                            continue;
+                        }
                         if (types.typeOid(item.data_type) != field.oid or item.typmod != field.typmod) return error.CannotCoerce;
                     }
                     if (reader.index != reader.total) return error.CannotCoerce;

@@ -1248,6 +1248,47 @@ fn routineDefaultCapacity() !void {
     try same(shown, "{=X/" ++ owner ++ "," ++ owner ++ "=X/" ++ owner ++ "}");
 }
 
+/// More than 256 routine slots: a commit stamps routine slot 256 and later
+/// (Mvcc.stamp -> stampObject took the slot as u8: ReleaseSafe panicked
+/// "integer does not fit in destination type" in publishCommit, ReleaseFast
+/// stamped slot index & 0xff and left the new routine unpublished).
+/// More than 255 routines need 16-bit write-set slots (tables > 256).
+const ManyRoutines = sql.Database(.{ .tables = 257, .columns = 2, .rows_per_table = 1, .work_rows = 64, .result_rows = 1, .expr_nodes = 256, .name_bytes = 32, .text_bytes = 128, .routines = 264, .routine_bytes = 128 });
+var many_routines: ManyRoutines = .{};
+
+var many_result: ManyRoutines.Result = .{};
+
+fn manyRun(sql_text: []const u8) !void {
+    many_routines.execute(sql_text, &many_result) catch |err| {
+        std.debug.print("routineSlotsPast255: {s}: {}\n", .{ sql_text, err });
+        return err;
+    };
+}
+
+fn routineSlotsPast255() !void {
+    var text: [128]u8 = undefined;
+    for (0..260) |index| {
+        try manyRun(try std.fmt.bufPrint(&text, "CREATE FUNCTION many_{d}() RETURNS INT LANGUAGE SQL AS 'SELECT {d}'", .{ index, index }));
+    }
+    try manyRun("SELECT many_0()");
+    try check(many_result.row(0)[0].integer == 0);
+    try manyRun("SELECT many_259()");
+    try check(many_result.row(0)[0].integer == 259);
+    try manyRun("SELECT many_3()");
+    try check(many_result.row(0)[0].integer == 3);
+    // One transaction drops slot 258 and creates past it; its commit
+    // stamps both (publishCommit).
+    const slot = try many_routines.begin();
+    try many_routines.statement(slot, "DROP FUNCTION many_258()", &many_result, .{});
+    try many_routines.statement(slot, "CREATE FUNCTION many_x() RETURNS INT LANGUAGE SQL AS 'SELECT 7'", &many_result, .{});
+    var payload: [4096]u8 = undefined;
+    _ = try many_routines.prepareCommit(slot, &payload);
+    many_routines.publishCommit(slot);
+    if (many_routines.execute("SELECT many_258()", &many_result)) |_| return error.DroppedRoutineVisible else |err| try check(err == error.UndefinedFunction);
+    try manyRun("SELECT many_x()");
+    try check(many_result.row(0)[0].integer == 7);
+}
+
 fn routineReadOnly() !void {
     reset();
     try run("CREATE ROLE read_guest");
@@ -1809,6 +1850,7 @@ pub fn main() !void {
     try routineDefaultPrivileges();
     try routineSchemaDefaults();
     try routineDefaultCapacity();
+    try routineSlotsPast255();
     try routineDefaultWalValidation();
     try routineOwnership();
     try viewReplacement();

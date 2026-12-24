@@ -1466,6 +1466,20 @@ pub fn Parser(comptime config: types.Config) type {
                         dest.* = .{ .alter_sequence = out };
                         return;
                     }
+                    // ALTER SEQUENCE name SET LOGGED | UNLOGGED (gram.y's
+                    // AlterTableStmt on a sequence: AT_SetLogged).
+                    if (self.tokens.dialect == .postgres and self.isWord("SET")) {
+                        const next = try self.peek();
+                        const unlogged = wordIs(self.source, next, "unlogged");
+                        if (unlogged or wordIs(self.source, next, "logged")) {
+                            try self.advance();
+                            try self.advance();
+                            out.persistence = if (unlogged) 'u' else 'p';
+                            try self.finish();
+                            dest.* = .{ .alter_sequence = out };
+                            return;
+                        }
+                    }
                     try self.sequenceOptions(&out.options, &out.owned_by);
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) return error.UnsupportedStatement;
                     try self.finish();
@@ -3987,11 +4001,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// Catalog types without a keyword of their own, written bare
-        /// (xid, pg_snapshot, txid_snapshot, aclitem).
+        /// (xid, tid, pg_snapshot, txid_snapshot, aclitem).
         fn catalogPlainWord(source: []const u8, token: Token) bool {
             if (token.kind != .word or token.keyword != .none) return false;
             const raw = token.raw(source);
-            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
+            return types.keyword(raw, "xid") or types.keyword(raw, "tid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or types.keyword(raw, "aclitem") or
                 types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
                 types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }
@@ -4300,6 +4314,8 @@ pub fn Parser(comptime config: types.Config) type {
             const conditional = try self.ifNotExists();
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
             try self.sequenceOptions(&out.options, &out.owned_by);
+            // CREATE UNLOGGED SEQUENCE (RELPERSISTENCE_UNLOGGED).
+            if (self.unlogged_prefix) out.persistence = 'u';
             try self.finish();
             return out;
         }
@@ -7347,7 +7363,9 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
                 const at: usize = if (op_at != 0) op_at - 1 else 0;
-                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
+                // `boolean`: written `<> ALL` (stored as NOT = ANY, which
+                // NOT IN is too; ruleutils prints the written form).
+                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .boolean = all and op == .ne, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);

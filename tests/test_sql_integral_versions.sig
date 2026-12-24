@@ -675,6 +675,41 @@ fn mixedPayloads() !void {
     try check(result.row(0)[0].text.slice().len == 129 and result.row(0)[1].bytea.slice().len == 96);
 }
 
+/// MERGE ... RETURNING over an integral bank (round 17, query lane;
+/// generated_stored.sql gtestm): decoding a version row takes workspace
+/// cells from the top while the RETURNING row is being evaluated there,
+/// so every returned row must keep its own cells (PostgreSQL returns each
+/// deleted target row with its matching source row).
+fn mergeReturningRows() !void {
+    const Fixtures = struct {
+        var store: DB = .{};
+        var backing: [262144]u8 align(64) = undefined;
+    };
+    const budgets: [3]DB.TableBudget = .{
+        .{ .rows = 16, .versions = 32, .integral_row_words = 6 },
+        .{ .rows = 8, .versions = 16 },
+        .{ .rows = 4, .versions = 8 },
+    };
+    const size = try DB.backingBytesFor(budgets, refs);
+    try Fixtures.store.bindMemoryFor(Fixtures.backing[0..size], budgets, refs);
+    const store = &Fixtures.store;
+    try execute(store, "CREATE TABLE gtestm (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED)");
+    try check(store.tables[0].live and store.tables[0].integral_rows.len != 0);
+    try execute(store, "INSERT INTO gtestm (a) SELECT g FROM generate_series(1, 10) g");
+    try execute(store, "MERGE INTO gtestm t USING gtestm AS s ON 2 * t.a = s.b WHEN MATCHED THEN DELETE RETURNING *");
+    try check(result.row_count == 10 and result.column_count == 4);
+    for (0..@min(result.row_count, 10)) |index| {
+        const row = result.row(index);
+        const a: i64 = @intCast(index + 1);
+        const ok = row[0] == .integer and row[0].integer == a and row[1] == .integer and row[1].integer == 2 * a and
+            row[2] == .integer and row[2].integer == a and row[3] == .integer and row[3].integer == 2 * a;
+        if (!ok) std.debug.print("merge returning row {d} wrong\n", .{index});
+        try check(ok);
+    }
+    try execute(store, "SELECT count(*) FROM gtestm");
+    try check(result.row(0)[0].integer == 0);
+}
+
 pub fn main() !void {
     const dense_bytes = try DB.backingBytesFor(dense, refs);
     const mixed_bytes = try DB.backingBytesFor(mixed, refs);
@@ -734,5 +769,6 @@ pub fn main() !void {
     try mixedPayloads();
     try mixedEveryKind();
     try typedSlots();
+    try mergeReturningRows();
     std.debug.print("{{\"suite\":\"sql-integral-versions\",\"pass\":true,\"assertions\":{d},\"saved_bytes\":{d},\"fact_payload_bytes\":48}}\n", .{ assertions, saving });
 }

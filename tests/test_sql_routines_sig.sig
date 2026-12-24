@@ -1112,6 +1112,80 @@ fn manyRoutineAggregates() !void {
     }
 }
 
+/// Recorded dependencies of SQL-standard bodies and parameter defaults
+/// (ProcedureCreate's recordDependencyOnExpr; round 17, plpgsql lane):
+/// DROP ... RESTRICT is 2BP01 naming the routine, CASCADE drops it, and
+/// the information_schema routine_*_usage views list them. A string body
+/// (prosrc) records none. An INSERT body depends on the columns it fills
+/// (find_expr_references_walker). Checked against PostgreSQL 18.7
+/// (create_function_sql.out, dependency.c).
+const DependDB = sql.Database(.{ .tables = 6, .columns = 4, .rows_per_table = 8, .text_bytes = 128, .expr_nodes = 1024, .routines = 16, .sequences = 2 });
+var depend_db: DependDB = .{};
+var depend_result: DependDB.Result = .{};
+
+fn dependRun(source: []const u8) !void {
+    depend_db.execute(source, &depend_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+}
+
+/// The one text cell of a statement's one row.
+fn dependExpect(source: []const u8, wanted: []const u8) !void {
+    try dependRun(source);
+    try check(depend_result.row_count == 1);
+    var buffer: [DependDB.Io.format_bytes]u8 = undefined;
+    const cell = &depend_result.row(0)[0];
+    const got = if (cell.* == .null_value) "NULL" else try DependDB.Io.format(cell, false, &depend_db.session, &buffer);
+    try same(got, wanted);
+}
+
+fn dependFails(source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) !void {
+    if (depend_db.execute(source, &depend_result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        if (message.len == 0) return;
+        const report = depend_db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.message), message);
+        try same(report.text(.detail), detail);
+    }
+}
+
+fn routineDependencies() !void {
+    try dependRun("CREATE TABLE dt (a int, b int)");
+    try dependRun("CREATE FUNCTION dt_count() RETURNS bigint RETURN (SELECT count(a) FROM dt)");
+    try dependRun("CREATE SEQUENCE ds");
+    try dependRun("CREATE FUNCTION ds_next() RETURNS bigint RETURN nextval('ds')");
+    try dependRun("CREATE FUNCTION dbase() RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    try dependRun("CREATE FUNCTION duser(x int DEFAULT dbase()) RETURNS int LANGUAGE sql AS 'SELECT x'");
+    try dependRun("CREATE FUNCTION dins(v int) RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO dt SELECT v, v; END");
+    try dependExpect("SELECT string_agg(routine_name || ':' || table_name, ',' ORDER BY routine_name) FROM information_schema.routine_table_usage", "dins:dt,dt_count:dt");
+    try dependExpect("SELECT string_agg(routine_name || ':' || table_name || '.' || column_name, ',' ORDER BY routine_name, column_name) FROM information_schema.routine_column_usage", "dins:dt.a,dins:dt.b,dt_count:dt.a");
+    try dependExpect("SELECT string_agg(routine_name || ':' || sequence_name, ',') FROM information_schema.routine_sequence_usage", "ds_next:ds");
+    try dependExpect("SELECT count(*) FROM information_schema.routine_routine_usage WHERE specific_name LIKE 'duser\\_%' AND routine_name LIKE 'dbase\\_%'", "1");
+    try dependFails("DROP TABLE dt", error.DependentObjects, "cannot drop table dt because other objects depend on it", "function dt_count() depends on table dt\nfunction dins(integer) depends on table dt");
+    try dependFails("DROP SEQUENCE ds", error.DependentObjects, "cannot drop sequence ds because other objects depend on it", "function ds_next() depends on sequence ds");
+    try dependFails("DROP FUNCTION dbase()", error.DependentObjects, "cannot drop function dbase() because other objects depend on it", "function duser(integer) depends on function dbase()");
+    try dependRun("DROP FUNCTION dbase() CASCADE");
+    try dependFails("SELECT duser(1)", error.UndefinedFunction, "", "");
+    try dependRun("DROP SEQUENCE ds CASCADE");
+    try dependFails("SELECT ds_next()", error.UndefinedFunction, "", "");
+    try dependRun("DROP TABLE dt CASCADE");
+    try dependFails("SELECT dt_count()", error.UndefinedFunction, "", "");
+    try dependFails("SELECT dins(1)", error.UndefinedFunction, "", "");
+    // A string body records no dependency.
+    try dependRun("CREATE TABLE dt2 (a int)");
+    try dependRun("CREATE FUNCTION dt2_plain() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM dt2'");
+    try dependRun("DROP TABLE dt2");
+    try dependExpect("SELECT count(*) FROM information_schema.routine_table_usage", "0");
+    // get_rule_expr: an empty ARRAY[] shows its type (polymorphism.out).
+    try dependRun("CREATE FUNCTION dfv(VARIADIC a int[] DEFAULT array[]::int[]) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    try dependExpect("SELECT pg_get_function_arguments('dfv'::regproc)", "VARIADIC a integer[] DEFAULT ARRAY[]::integer[]");
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -1128,6 +1202,7 @@ pub fn main() !void {
     try recordSetCalls();
     try sqlProcedureOutputs();
     try manyRoutineAggregates();
+    try routineDependencies();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.

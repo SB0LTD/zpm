@@ -302,6 +302,32 @@ fn ownedMaterializedViews() !void {
     try run("DROP ROLE pm_reader");
 }
 
+/// REFRESH MATERIALIZED VIEW runs its query as the view's owner inside a
+/// security-restricted operation (matview.c refresh_matview;
+/// privileges.sql's sro_mv): no WITH HOLD cursor (portalcmds.c) and no
+/// type in a temporary schema (typecmds.c), 42501 both.
+fn refreshRestricted() !void {
+    try run("CREATE SCHEMA sro_s");
+    try run("GRANT ALL ON SCHEMA sro_s TO public");
+    try run("CREATE ROLE sro_owner");
+    try as("sro_owner");
+    try run("CREATE FUNCTION sro_s.sro_who() RETURNS text LANGUAGE sql AS 'SELECT current_user::text'");
+    try run("CREATE MATERIALIZED VIEW sro_s.sro_mv AS SELECT sro_s.sro_who() AS who WITH NO DATA");
+    try as("ramsql");
+    try run("REFRESH MATERIALIZED VIEW sro_s.sro_mv");
+    try expect("SELECT who FROM sro_s.sro_mv", "sro_owner");
+    try expect("SELECT current_user::text", "ramsql");
+    try run("CREATE OR REPLACE FUNCTION sro_s.sro_who() RETURNS text LANGUAGE sql AS 'DECLARE c CURSOR WITH HOLD FOR SELECT 1; SELECT current_user::text'");
+    try failsMessage("REFRESH MATERIALIZED VIEW sro_s.sro_mv", error.InsufficientPrivilege, "cannot create a cursor WITH HOLD within security-restricted operation");
+    try run("CREATE OR REPLACE FUNCTION sro_s.sro_who() RETURNS text LANGUAGE sql AS 'CREATE DOMAIN pg_temp.sro_domain AS pg_catalog.int4; SELECT current_user::text'");
+    try failsMessage("REFRESH MATERIALIZED VIEW sro_s.sro_mv", error.InsufficientPrivilege, "cannot create a type in a temporary schema within security-restricted operation");
+    try run("CREATE OR REPLACE FUNCTION sro_s.sro_who() RETURNS text LANGUAGE sql AS 'CREATE TYPE pg_temp.sro_enum AS ENUM (''x''); SELECT current_user::text'");
+    try failsMessage("REFRESH MATERIALIZED VIEW sro_s.sro_mv", error.InsufficientPrivilege, "cannot create a type in a temporary schema within security-restricted operation");
+    try expect("SELECT current_user::text", "ramsql");
+    try run("DROP SCHEMA sro_s CASCADE");
+    try run("DROP ROLE sro_owner");
+}
+
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
 /// Views of roles other than superusers: CREATE on the schema suffices;
 /// a view reads its relations with its owner's privileges and row
@@ -2646,6 +2672,7 @@ pub fn main() !void {
     try ownedViews();
     try partitionKeyDescription();
     try ownedMaterializedViews();
+    try refreshRestricted();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();

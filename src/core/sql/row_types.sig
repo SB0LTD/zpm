@@ -81,6 +81,10 @@ pub fn columnField(column: anytype) catalog_objects.CompositeField {
     const domain: u32 = if (@hasField(@TypeOf(column.*), "domain")) column.domain else 0;
     if (column.data_type == .record) return .{ .name = column.name.slice(), .oid = types.recordTypeOid(column.typmod), .typmod = -1, .domain = domain };
     if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = types.record_array_oid, .typmod = column.typmod, .domain = domain };
+    // A user base type column (round 17, types lane): the base type's OID
+    // with the representation's marker (types.baseFieldTypmod).
+    if (types.baseFieldTypmod(column.data_type)) |marker| if (column.typmod > 0)
+        return .{ .name = column.name.slice(), .oid = @intCast(column.typmod), .typmod = marker, .domain = domain };
     return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .domain = domain };
 }
 

@@ -3224,6 +3224,8 @@ pub fn Database(comptime config: Config) type {
                     // its XML scratch region.
                     switch (block.series) {
                         .acl_explode, .routine, .transition, .xml_table, .heap_rows => return error.UnsupportedStatement,
+                        // ts_stat runs its query through the xml_query hook.
+                        .text_search => if (self.workspace.nodes.nodes[block.function].integer == @intFromEnum(text_search_module.SetFunction.stat)) return error.UnsupportedStatement,
                         else => {},
                     }
                     // A user aggregate (CREATE AGGREGATE), plain or as a
@@ -3256,9 +3258,15 @@ pub fn Database(comptime config: Config) type {
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
                     // So do JSON_VALUE / JSON_QUERY / JSON_TABLE results of a
-                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
+                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it),
+                    // and JSON_OBJECT / JSON_ARRAY / JSON_SCALAR /
+                    // JSON_SERIALIZE RETURNING a domain.
                     if (node.kind == .function and node.nominal != 0 and
-                        (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
+                        (node.func == .json_query_function or node.func == .json_table_column or node.func == .json_constructor)) return error.UnsupportedStatement;
+                    // A jsonpath constant whose .time(n) / .timestamp(n)
+                    // precision is above 6 sends anytime_typmod_check's
+                    // WARNING through the engine hook as it converts.
+                    if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -3321,6 +3329,22 @@ pub fn Database(comptime config: Config) type {
                 if (types.typeByName(text.slice()) != null) return true;
                 _ = types.regtypeInput(text.slice()) catch return false;
                 return true;
+            }
+
+            /// A jsonpath literal (typed so, cast to jsonpath, or an SQL/JSON
+            /// function's PATH) whose evaluation may WARN.
+            fn jsonPathLiteralWarns(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                var literal = node;
+                if (node.kind == .function and node.func == .json_query_function) {
+                    if (node.c == ast.none or nodes[node.c].a == ast.none) return false;
+                    literal = &nodes[nodes[node.c].a];
+                    if (literal.kind == .cast) literal = &nodes[literal.a];
+                } else if (node.kind == .cast and node.ty == .jsonpath) {
+                    literal = &nodes[node.a];
+                } else if (node.ty != .jsonpath) return false;
+                if (literal.kind != .text_literal or E.longLiteral(literal.text)) return false;
+                const text = E.literalText(source, literal.text);
+                return B.jsonPathTextWarns(text.slice());
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {
@@ -4412,6 +4436,9 @@ pub fn Database(comptime config: Config) type {
         /// ON CONFLICT DO UPDATE's update of the conflicting row is running
         /// (its row-security checks are the UPDATE ones).
         conflict_updating: bool = false,
+        /// REFRESH MATERIALIZED VIEW's query is running as the view's
+        /// owner (SECURITY_RESTRICTED_OPERATION, InSecurityRestrictedOperation).
+        security_restricted: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
@@ -6796,9 +6823,12 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
+        fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, statement_snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
             // Each wide frame on the nesting chain checks the stack.
             try stack_guard.check();
+            // A view's ALSO rule actions before the automatic update move it
+            // to a new command id (afterRuleActions).
+            var snap = statement_snap;
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
@@ -6919,7 +6949,10 @@ pub fn Database(comptime config: Config) type {
                     // EXPLAIN plans the automatic update alone.
                     if (explain == null and self.anyRuleFor(view, event, snap)) {
                         const returns = parsed.* == .insert and (parsed.insert.returning.targets.len != 0 or parsed.insert.conflict != null);
-                        if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                        if (event == tg.tg_insert and !returns) also_after = view else {
+                            try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                            snap = self.afterRuleActions(slot, true, snap);
+                        }
                     }
                 }
                 var base_role: ?u32 = null;
@@ -7062,6 +7095,8 @@ pub fn Database(comptime config: Config) type {
             // RETURNING rows an INSTEAD rule's action produced (RuleReturn).
             var rule_staged: ViewStaging = .{};
             var rule_returned = false;
+            // The snapshot the statement itself ran under (afterRuleActions).
+            var ran_snap = snap;
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |create| blk: {
@@ -7186,9 +7221,11 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = update_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, snap);
-                    const affected = try self.updateRows(slot, source, update, snap);
-                    try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, snap);
+                    const original = self.afterRuleActions(slot, actions, snap);
+                    ran_snap = original;
+                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
+                    const affected = try self.updateRows(slot, source, update, original);
+                    try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7207,9 +7244,11 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = delete_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, snap);
-                    const affected = try self.deleteRows(slot, source, delete, snap);
-                    try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, snap);
+                    const original = self.afterRuleActions(slot, actions, snap);
+                    ran_snap = original;
+                    try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
+                    const affected = try self.deleteRows(slot, source, delete, original);
+                    try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7259,7 +7298,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
-                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, snap);
+                    try self.alterSequenceNamed(slot, alter.slot, alter.options, alter.ownership, alter.rename, alter.persistence, snap);
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
@@ -7306,9 +7345,9 @@ pub fn Database(comptime config: Config) type {
                     }
                     var returned: MergeReturned = .{};
                     if (merge.returning.count != 0) {
-                        // Subqueries in a MERGE RETURNING list would reset
-                        // the workspace holding the source rows (0A000).
-                        if (self.returningQueries(&merge.returning)) return error.UnsupportedStatement;
+                        // Sub-selects of the RETURNING list run with the
+                        // statement's other sub-selects, above the joined
+                        // source rows (mergePass installs them).
                         const work = &self.workspace.query;
                         work.pinned_cells = 0;
                         returned = .{ .on = true, .top = work.cell_high };
@@ -7377,8 +7416,8 @@ pub fn Database(comptime config: Config) type {
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -7623,7 +7662,6 @@ pub fn Database(comptime config: Config) type {
             // The result's columns as the root binding names them.
             var out: Returned = .{};
             if (returns) {
-                if (self.returningQueries(&bound.merge.returning)) return error.UnsupportedStatement;
                 for (members[0..count]) |member| if (!sameLayout(&self.tables[member], &self.tables[root])) return error.UnsupportedStatement;
                 const list = &bound.merge.returning;
                 out.count = list.count;
@@ -7873,8 +7911,9 @@ pub fn Database(comptime config: Config) type {
                 try B.bindFlaggedChecks(&context, destination, &flags, &checks);
                 try D.checkRow(ctx, target_table, &checks, cells);
             }
-            // The old row leaves its partition (referencing rows see a delete).
-            try self.referencedChange(slot, update.table, old_cells, null, snap);
+            // The old row leaves its partition: the root's foreign keys see
+            // an update, the source's own ones a delete.
+            try self.movedReferences(slot, update.table, root, if (inserted) destination else null, old_cells, cells, snap);
             if (self.tables[update.table].versions[old].hasDeletion()) return true;
             try self.placeDelete(slot, update.table, old, snap);
             if (!inserted) return false;
@@ -9982,7 +10021,8 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
-                if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current)) continue;
+                // One a member's drop took with it (dropDependentRoutines).
+                if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current) or ownDropped(&routine.stamp, current)) continue;
                 for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                     if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObjectGone(slot, .trigger, position, current);
                 }
@@ -10379,8 +10419,18 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
+            // A composite type's attribute comments name its relation OID
+            // (commentCompositeColumn; round 17, types lane).
+            var relation: ?u32 = null;
+            for (&self.catalog_objects.items) |*o| if (o.used and o.kind == .composite_type and o.oid == oid) {
+                relation = o.compositeRelationOid();
+                break;
+            };
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
+                if (relation) |relation_oid| if (o.kind == .comment and o.grantee == CO.class_relation and o.target == relation_oid and O.visible(o, snap) and o.xmax.epoch == 0) {
+                    count += 1;
+                };
                 if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
                 if (objectDependent(o, oid)) count += 1;
@@ -10395,6 +10445,10 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, count);
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                if (relation) |relation_oid| if (o.kind == .comment and o.grantee == CO.class_relation and o.target == relation_oid) {
+                    self.objectDelete(slot, index, snap);
+                    continue;
+                };
                 if (o.kind == .policy and o.target == oid) {
                     for (&self.catalog_objects.items, 0..) |*c, position| if (c.kind == .comment and c.grantee == CO.class_policy and c.target == o.oid and O.visible(c, snap) and c.xmax.epoch == 0) {
                         self.objectDelete(slot, position, snap);
@@ -12476,7 +12530,18 @@ pub fn Database(comptime config: Config) type {
             /// A version-2 domain's DEFAULT text (domains lane).
             domain_default: []const u8 };
 
+        /// DefineDomain / DefineEnum / DefineRange / DefineType: a type in
+        /// a temporary schema within a security-restricted operation
+        /// (REFRESH MATERIALIZED VIEW's query) is 42501.
+        fn restrictedTempType(self: *Self, source: []const u8, qualified: CO.Qualified) Error!void {
+            if (!self.security_restricted or !qualified.has_schema) return;
+            const schema = objectName(source, qualified.schema);
+            if (!std.mem.eql(u8, schema.slice(), "pg_temp") and !std.mem.startsWith(u8, schema.slice(), "pg_temp_")) return;
+            return self.raiseWith(error.InsufficientPrivilege).message("cannot create a type in a temporary schema within security-restricted operation", .{}).raise();
+        }
+
         fn createUserType(self: *Self, slot: u16, source: []const u8, qualified: CO.Qualified, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, qualified);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             // Domains and types in pg_temp (PostgreSQL makes them) are
             // 0A000 here: never a durable type in a temporary schema (F531).
@@ -12862,6 +12927,7 @@ pub fn Database(comptime config: Config) type {
         /// The I/O functions must be LANGUAGE internal ones over a
         /// representation user_base_reprs holds (0A000 otherwise).
         noinline fn createBaseType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateBase, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, create.name);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             if (create.body.len == 0) {
                 var object: O.Object = .{ .kind = .base_type };
@@ -13039,6 +13105,9 @@ pub fn Database(comptime config: Config) type {
         /// are 0A000. A CANONICAL function is 0A000 (no C functions here);
         /// SUBTYPE_DIFF names a built-in subtraction over the subtype.
         noinline fn createRangeType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateRange, snap: Snapshot) Error!void {
+            // DefineRange checks the range's schema, then MULTIRANGE_TYPE_NAME's.
+            try self.restrictedTempType(source, create.name);
+            if (create.multirange) |given| try self.restrictedTempType(source, given);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             if (create.unknown.len != 0) {
                 var attribute: [64]u8 = undefined;
@@ -13235,6 +13304,17 @@ pub fn Database(comptime config: Config) type {
                         const data_type = types.dataTypeOf(typed.ty);
                         if (data_type == .record or types.typeFromOid(types.typeOid(data_type)) == null or !types.validTypeTypmod(config, data_type, typed.typmod)) return error.UnsupportedStatement;
                         return .{ .name = "", .oid = types.typeOid(data_type), .typmod = typed.typmod, .domain = object.oid };
+                    }
+                    // A user base type attribute (round 17, types lane):
+                    // the base type's OID with its representation's marker
+                    // (types.baseFieldTypmod); a shell type is 42704
+                    // (typenameType).
+                    if (object.kind == .base_type) {
+                        if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+                        const info = object.baseInfo() orelse return self.raiseWith(error.UndefinedObject).message("type \"{s}\" is only a shell", .{object.name.slice()}).raise();
+                        try self.needTypeUsage(object.oid, snap);
+                        const data = types.userBaseData(info.repr) orelse return error.UnsupportedStatement;
+                        return .{ .name = "", .oid = object.oid, .typmod = types.baseFieldTypmod(data).? };
                     }
                 };
                 const oid = (try self.dependedCompositeOid(&user, snap)) orelse {
@@ -15414,6 +15494,371 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// The objects a routine's pg_depend rows name (ProcedureCreate's
+        /// recordDependencyOnExpr over its parameter defaults and its
+        /// SQL-standard body, prosqlbody): the relations it reads or writes
+        /// with the columns it reads, the sequences a regclass literal
+        /// names (`nextval('s')`) and the user routines it calls. A string
+        /// body (prosrc) records none. Names resolve as the body runs (the
+        /// search path); each object once.
+        pub const RoutineDepends = struct {
+            pub const capacity = 32;
+            relations: [capacity]u32 = undefined,
+            /// Per relation, the columns read (bit = attnum - 1).
+            columns: [capacity]u256 = undefined,
+            relation_count: usize = 0,
+            sequences: [capacity]u32 = undefined,
+            sequence_count: usize = 0,
+            routines: [capacity]u32 = undefined,
+            routine_count: usize = 0,
+
+            fn relation(self: *RoutineDepends, oid: u32) ?usize {
+                for (self.relations[0..self.relation_count], 0..) |known, at| if (known == oid) return at;
+                if (self.relation_count == capacity) return null;
+                self.relations[self.relation_count] = oid;
+                self.columns[self.relation_count] = 0;
+                self.relation_count += 1;
+                return self.relation_count - 1;
+            }
+
+            fn addOid(list: []u32, count: *usize, oid: u32) void {
+                if (std.mem.indexOfScalar(u32, list[0..count.*], oid) != null or count.* == list.len) return;
+                list[count.*] = oid;
+                count.* += 1;
+            }
+
+            pub fn readsRelation(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.relations[0..self.relation_count], oid) != null;
+            }
+
+            pub fn namesSequence(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.sequences[0..self.sequence_count], oid) != null;
+            }
+
+            pub fn callsRoutine(self: *const RoutineDepends, oid: u32) bool {
+                return std.mem.indexOfScalar(u32, self.routines[0..self.routine_count], oid) != null;
+            }
+        };
+
+        /// Whether a routine records dependencies (routineDepends).
+        pub fn routineHasDepends(routine: *const RC.Routine) bool {
+            if (routine.kind == 'a') return false;
+            return routine.default_count != 0 or (routine.sql_form != 0 and routine.language == 0);
+        }
+
+        /// The recorded dependencies of `routine` (RoutineDepends), parsed
+        /// into `pool` above its live nodes.
+        pub fn routineDepends(self: *const Self, routine: *const RC.Routine, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            out.* = .{};
+            if (!routineHasDepends(routine)) return;
+            const own = routine.oid;
+            if (routine.default_count != 0 and routine.default_count <= routine.arg_count) {
+                for (routine.arg_count - routine.default_count..routine.arg_count) |position| {
+                    const text = routine.defaultText(position);
+                    if (text.len == 0) continue;
+                    const mark = markPool(pool);
+                    defer resetPool(pool, mark);
+                    _ = P.parseExpressionAt(text, 0, text.len, pool) catch continue;
+                    self.collectDepends(text, mark.len, mark.query_len, null, own, pool, snap, out);
+                }
+            }
+            if (routine.sql_form == 0 or routine.language != 0) return;
+            const source = routine.body.slice();
+            // The statements end at each `;` outside parentheses (as
+            // routineSqlBody splits them).
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var start: usize = 0;
+            var pending = false;
+            while (true) {
+                const token = tokens.next() catch return;
+                const last = token.kind == .end;
+                if (!last) {
+                    if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                    if (token.kind == .symbol and token.symbol == .rparen and depth > 0) depth -= 1;
+                    if (!(token.kind == .symbol and token.symbol == .semicolon and depth == 0)) {
+                        pending = true;
+                        continue;
+                    }
+                }
+                if (pending) self.statementDepends(source, start, if (last) source.len else token.start, own, pool, snap, out);
+                if (last) return;
+                start = token.end;
+                pending = false;
+            }
+        }
+
+        /// One statement of a SQL-standard body (routineDepends).
+        fn statementDepends(self: *const Self, source: []const u8, start: usize, end: usize, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            {
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                if (P.parseQueryAt(source, start, end, pool)) |_| {
+                    self.collectDepends(source, mark.len, mark.query_len, null, own, pool, snap, out);
+                    return;
+                } else |_| {}
+            }
+            // INSERT / UPDATE / DELETE: the nested statement parser ends at
+            // a closing parenthesis (routineSqlBody's INSERT).
+            var closed: [config.text_bytes + 1]u8 = undefined;
+            if (end - start >= closed.len) return;
+            @memcpy(closed[0 .. end - start], source[start..end]);
+            closed[end - start] = ')';
+            const text = closed[0 .. end - start + 1];
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const parsed = P.parseNested(text, 0, pool) catch return;
+            // INSERT and UPDATE depend on each target column too.
+            var assigned: [config.columns]ast.Ident = undefined;
+            const dml_target: ?DependTarget = switch (parsed) {
+                .insert => |*insert| blk: {
+                    var leading: usize = 0;
+                    if (!insert.explicit_columns) switch (insert.source) {
+                        .query => if (insert.query != ast.none) {
+                            leading = pool.queries[insert.query].count;
+                        },
+                        .values => if (insert.rows != ast.none) {
+                            var item = pool.nodes[insert.rows].b;
+                            while (item != ast.none) : (item = pool.nodes[item].next) leading += 1;
+                        },
+                        .default_values => {},
+                    };
+                    break :blk .{ .schema = insert.schema, .name = insert.table, .columns = pool.namesOf(insert.columns), .leading = leading };
+                },
+                .update => |*update| blk: {
+                    var count: usize = 0;
+                    for (pool.assignmentsOf(update.assignments)) |assignment| {
+                        if (count == assigned.len) break;
+                        assigned[count] = assignment.column;
+                        count += 1;
+                    }
+                    break :blk .{ .schema = update.schema, .name = update.table, .columns = assigned[0..count] };
+                },
+                .delete => |*delete| .{ .schema = delete.schema, .name = delete.table },
+                else => null,
+            };
+            self.collectDepends(text, mark.len, mark.query_len, dml_target, own, pool, snap, out);
+        }
+
+        /// A DML body statement's target: its explicit columns, or the
+        /// leading `leading` ones an INSERT without a column list fills.
+        const DependTarget = struct { schema: ?ast.Ident, name: ast.Ident, columns: []const ast.Ident = &.{}, leading: usize = 0 };
+
+        /// A relation a routine names: in its schema, else the first schema
+        /// of the search path holding it.
+        fn dependRelation(self: *const Self, source: []const u8, schema: ?ast.Ident, name_ident: ast.Ident, snap: Snapshot) ?K.Found {
+            const name = identName(source, name_ident);
+            if (schema) |qualifier| {
+                const schema_name = identName(source, qualifier);
+                const namespace = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return null;
+                return self.catalog.findIn(namespace, name.slice(), snap);
+            }
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
+            for (path[0..count]) |namespace| if (self.catalog.findIn(namespace, name.slice(), snap)) |found| return found;
+            return null;
+        }
+
+        /// The user routine a call names (search path order; the argument
+        /// count within its parameters, defaults and VARIADIC).
+        fn dependRoutine(self: *const Self, source: []const u8, call: *const ast.Node, args: usize, own: u32, snap: Snapshot) ?u32 {
+            const name = identName(source, call.name);
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (call.qualifier.len != 0) {
+                const schema_name = identName(source, call.qualifier);
+                path[0] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return null;
+                count = 1;
+            } else count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.oid == own or routine.namespace != namespace or !routine.stamp.visible(snap)) continue;
+                    if (!types.same(routine.name.slice(), name.slice())) continue;
+                    if (args > routine.arg_count and !routine.variadic()) continue;
+                    if (args + routine.default_count < routine.arg_count) continue;
+                    return routine.oid;
+                }
+            }
+            return null;
+        }
+
+        /// A regclass literal's relation (`'s'`, `'schema.s'`).
+        fn dependRegclass(self: *const Self, source: []const u8, literal: *const ast.Node, snap: Snapshot) ?K.Found {
+            if (literal.kind != .text_literal) return null;
+            const text = E.literalText(source, literal.text);
+            const raw = text.slice();
+            const whitespace = " \t\r\n";
+            const separator = regclassSeparator(raw);
+            const schema = if (separator) |dot| namespaceIdentifier(std.mem.trim(u8, raw[0..dot], whitespace)) catch return null else null;
+            const name = namespaceIdentifier(std.mem.trim(u8, raw[if (separator) |dot| dot + 1 else 0..], whitespace)) catch return null;
+            if (schema) |qualifier| {
+                const namespace = namespaceFor(&self.catalog, qualifier.slice(), snap) orelse return null;
+                return self.catalog.findIn(namespace, name.slice(), snap);
+            }
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
+            for (path[0..count]) |namespace| if (self.catalog.findIn(namespace, name.slice(), snap)) |found| return found;
+            return null;
+        }
+
+        /// find_expr_references_walker over one parsed body statement or
+        /// default (nodes from `first_node`, query blocks from
+        /// `first_query`): the FROM items' relations (CTE names excluded),
+        /// the DML target, the columns read (`*` takes all), regclass
+        /// literals and user routine calls.
+        fn collectDepends(self: *const Self, source: []const u8, first_node: usize, first_query: usize, dml_target: ?DependTarget, own: u32, pool: *A.Pool, snap: Snapshot, out: *RoutineDepends) void {
+            const Item = struct { block: usize, slot: usize, entry: usize, label: Name };
+            var items: [RoutineDepends.capacity]Item = undefined;
+            var item_count: usize = 0;
+            const blocks = pool.queries[first_query..pool.query_len];
+            for (blocks, 0..) |*q, block| for (q.items[0..q.item_count]) |*item| {
+                if (item.query != ast.none or item.function != ast.none or item.name.len == 0) continue;
+                const name = identName(source, item.name);
+                if (item.schema == null and dependCte(source, blocks, name.slice())) continue;
+                const found = self.dependRelation(source, item.schema, item.name, snap) orelse continue;
+                if (found.kind == 'S') {
+                    RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    continue;
+                }
+                const entry = out.relation(self.tables[found.slot].oid) orelse continue;
+                if (item_count == items.len) continue;
+                items[item_count] = .{ .block = block, .slot = found.slot, .entry = entry, .label = if (item.alias) |alias| identName(source, alias) else name };
+                item_count += 1;
+            };
+            if (dml_target) |dml| if (self.dependRelation(source, dml.schema, dml.name, snap)) |found| if (found.kind != 'S') {
+                const table = &self.tables[found.slot];
+                if (out.relation(table.oid)) |entry| {
+                    for (0..@min(dml.leading, table.column_count, 256)) |index| out.columns[entry] |= @as(u256, 1) << @intCast(index);
+                    for (dml.columns) |ident| {
+                        const name = identName(source, ident);
+                        for (table.columns[0..@min(table.column_count, 256)], 0..) |*column, index| {
+                            if (types.same(column.name.slice(), name.slice())) out.columns[entry] |= @as(u256, 1) << @intCast(index);
+                        }
+                    }
+                }
+            };
+            // `SELECT *` (a star target without a node) reads every column
+            // of its block's items.
+            for (blocks, 0..) |*q, block| for (q.targets[0..q.count]) |target_item| {
+                if (!target_item.star or target_item.expr != ast.none) continue;
+                for (items[0..item_count]) |*item| if (item.block == block) dependAllColumns(out, item.entry, &self.tables[item.slot]);
+            };
+            for (pool.nodes[first_node..pool.len]) |*node| switch (node.kind) {
+                .column => {
+                    const name = identName(source, node.name);
+                    const qualifier: ?Name = if (node.qualifier.len == 0) null else identName(source, node.qualifier);
+                    for (items[0..item_count]) |*item| {
+                        if (qualifier) |label| if (!types.same(label.slice(), item.label.slice())) continue;
+                        const table = &self.tables[item.slot];
+                        if (node.star) {
+                            if (qualifier != null) dependAllColumns(out, item.entry, table);
+                            continue;
+                        }
+                        for (table.columns[0..table.column_count], 0..) |*column, index| {
+                            if (index >= 256 or !types.same(column.name.slice(), name.slice())) continue;
+                            out.columns[item.entry] |= @as(u256, 1) << @intCast(index);
+                        }
+                    }
+                },
+                .cast => if (node.typmod == ast.regclass_typmod and node.a != ast.none) {
+                    const found = self.dependRegclass(source, &pool.nodes[node.a], snap) orelse continue;
+                    if (found.kind == 'S') {
+                        RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    } else _ = out.relation(self.tables[found.slot].oid);
+                },
+                .function => {
+                    if (node.name.len == 0) continue;
+                    var args: usize = 0;
+                    var argument = node.b;
+                    while (argument != ast.none) : (argument = pool.nodes[argument].next) args += 1;
+                    const name = identName(source, node.name);
+                    const catalog_call = node.qualifier.len == 0 or types.same(identName(source, node.qualifier).slice(), "pg_catalog");
+                    // nextval / currval / setval: their regclass argument.
+                    if (catalog_call and node.b != ast.none and (types.same(name.slice(), "nextval") or types.same(name.slice(), "currval") or types.same(name.slice(), "setval"))) {
+                        if (self.dependRegclass(source, &pool.nodes[node.b], snap)) |found| if (found.kind == 'S')
+                            RoutineDepends.addOid(&out.sequences, &out.sequence_count, self.seqs[found.slot].oid);
+                    }
+                    if (self.dependRoutine(source, node, args, own, snap)) |oid| RoutineDepends.addOid(&out.routines, &out.routine_count, oid);
+                },
+                else => {},
+            };
+        }
+
+        fn dependCte(source: []const u8, blocks: anytype, name: []const u8) bool {
+            for (blocks) |*block| for (block.ctes[0..block.cte_count]) |*entry| {
+                if (types.same(identName(source, entry.name).slice(), name)) return true;
+            };
+            return false;
+        }
+
+        fn dependAllColumns(out: *RoutineDepends, entry: usize, table: *const S.Table) void {
+            for (0..@min(table.column_count, 256)) |index| out.columns[entry] |= @as(u256, 1) << @intCast(index);
+        }
+
+        /// A routine whose recorded dependencies (routineDepends) satisfy
+        /// `which` on `oid`: the first by OID above `after`, skipping
+        /// routines this statement dropped.
+        fn nextDependentRoutine(self: *Self, comptime which: enum { relation, sequence, routine }, oid: u32, after: u32, snap: Snapshot) ?usize {
+            const pool = self.workspace.pool();
+            var best: ?usize = null;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.oid == oid or routine.oid <= after or !routine.stamp.visible(snap) or ownDropped(&routine.stamp, snap)) continue;
+                if (!routineHasDepends(routine)) continue;
+                if (best) |known| if (self.objects.routines[known].oid < routine.oid) continue;
+                var depends: RoutineDepends = undefined;
+                self.routineDepends(routine, pool, snap, &depends);
+                const hit = switch (which) {
+                    .relation => depends.readsRelation(oid),
+                    .sequence => depends.namesSequence(oid),
+                    .routine => depends.callsRoutine(oid),
+                };
+                if (hit) best = index;
+            }
+            return best;
+        }
+
+        /// DROP of a relation, sequence or routine (`label`): the routines
+        /// whose recorded dependencies name it (routineDepends). RESTRICT
+        /// is 2BP01 with a DETAIL line for each; CASCADE drops them (and
+        /// their own callers) in OID order, each a `drop cascades to
+        /// function` line.
+        noinline fn dropDependentRoutines(self: *Self, slot: u16, comptime which: enum { relation, sequence, routine }, oid: u32, label: []const u8, cascade: bool, snap: Snapshot) Error!void {
+            var last: u32 = 0;
+            var lines: usize = 0;
+            while (true) {
+                const index = switch (which) {
+                    .relation => self.nextDependentRoutine(.relation, oid, last, snap),
+                    .sequence => self.nextDependentRoutine(.sequence, oid, last, snap),
+                    .routine => self.nextDependentRoutine(.routine, oid, last, snap),
+                } orelse {
+                    if (lines != 0) return error.DependentObjects;
+                    return;
+                };
+                const routine = &self.objects.routines[index];
+                last = routine.oid;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, index);
+                // getObjectDescription: "function" for a procedure too.
+                const noun: []const u8 = "function";
+                if (!cascade) {
+                    // reportDependentObjects: every dependent in DETAIL.
+                    if (lines == 0) _ = self.raiseWith(error.DependentObjects).message("cannot drop {s} because other objects depend on it", .{label})
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                    if (lines != 0) self.messages.append(.detail, "\n");
+                    self.messages.appendPrint(.detail, "{s} {s} depends on {s}", .{ noun, signature[0..writer.len], label });
+                    lines += 1;
+                    continue;
+                }
+                self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                // What depends on it goes too (its callers).
+                var own_label: [2 * type_text_bytes + 16]u8 = undefined;
+                const nested: []const u8 = std.fmt.bufPrint(&own_label, "{s} {s}", .{ noun, signature[0..writer.len] }) catch label;
+                try self.dropDependentRoutines(slot, .routine, routine.oid, nested, true, snap);
+                try self.dropRoutineAt(slot, index, snap);
+            }
+        }
+
         /// DROP of a relation ... CASCADE: the routines naming its row type
         /// (or the array type) go first, each a `drop cascades to function`
         /// line in OID order.
@@ -16399,6 +16844,7 @@ pub fn Database(comptime config: Config) type {
         /// NULL and CHECK constraints over VALUE, each a domain_constraint
         /// object named as PostgreSQL names it.
         noinline fn createDomain(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateDomain, snap: Snapshot) Error!void {
+            try self.restrictedTempType(source, create.name);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
@@ -21686,7 +22132,14 @@ pub fn Database(comptime config: Config) type {
             switch (comment.target) {
                 .table, .view, .materialized_view, .column => {
                     const table_slot = self.objectTable(slot, source, comment.object, .access_share, snap) catch |err| switch (err) {
-                        error.TableNotFound => return self.commentMissingRelation(source, comment.object),
+                        error.TableNotFound => {
+                            // A composite type's attribute (relkind 'c';
+                            // round 17, types lane).
+                            if (comment.target == .column) if (try self.commentTypeIndex(source, comment.object, snap)) |index| {
+                                if (self.catalog_objects.items[index].kind == .composite_type) return self.commentCompositeColumn(slot, source, comment, index, snap);
+                            };
+                            return self.commentMissingRelation(source, comment.object);
+                        },
                         else => return err,
                     };
                     const table = &self.tables[table_slot];
@@ -21903,20 +22356,47 @@ pub fn Database(comptime config: Config) type {
                     key.target = self.catalog_objects.items[index].oid;
                 },
             }
+            return self.storeComment(slot, source, comment, &key, snap);
+        }
+
+        /// The comment `key` names, set to the statement's text or removed.
+        fn storeComment(self: *Self, slot: u16, source: []const u8, comment: *const CO.Comment, key: *O.Object, snap: Snapshot) Error!void {
             if (comment.has_text) {
                 if (comment.text.len > O.text_capacity) return error.TextCapacity;
                 lexer.decodeQuoted(source, comment.text, key.text[0..comment.text.len]);
                 key.text_len = @intCast(comment.text.len);
             }
-            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.pendingConflict(key, snap)) |other| return self.objectPark(slot, other);
             if (key.grantee != CO.class_relation and key.grantee != CO.class_namespace and key.grantee != CO.class_large_object) {
                 if (self.catalog_objects.pendingReference(key.target, snap)) |other| return self.objectPark(slot, other);
             }
             try self.reserveWrites(slot, 2);
-            if (self.catalog_objects.findKey(&key, snap)) |index| {
+            if (self.catalog_objects.findKey(key, snap)) |index| {
                 if (self.catalog_objects.items[index].xmax.epoch == 0) self.objectDelete(slot, index, snap);
             }
-            if (key.text_len != 0) _ = try self.objectInsert(slot, &key, false, snap);
+            if (key.text_len != 0) _ = try self.objectInsert(slot, key, false, snap);
+        }
+
+        /// COMMENT ON COLUMN of a composite type's attribute (round 17,
+        /// types lane): get_object_address_attribute on the type's pg_class
+        /// entry (42703 for a missing attribute), then the type's owner
+        /// (check_object_ownership). Stored on the type's relation OID with
+        /// the attribute number; DROP TYPE takes it along (dropObjectsOf).
+        fn commentCompositeColumn(self: *Self, slot: u16, source: []const u8, comment: *const CO.Comment, index: usize, snap: Snapshot) Error!void {
+            const object = &self.catalog_objects.items[index];
+            if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+            const column_name = objectName(source, comment.column);
+            var fields = object.compositeFields();
+            var position: ?usize = null;
+            var at: usize = 0;
+            while (fields.next()) |field| : (at += 1) {
+                if (types.same(field.name, column_name.slice())) position = at;
+            }
+            const attribute = position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), object.name.slice() }).raise();
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return self.denied("must be owner of type {s}", .{object.name.slice()});
+            var key: O.Object = .{ .kind = .comment, .grantee = CO.class_relation, .target = object.compositeRelationOid(), .sub = @intCast(attribute + 1) };
+            if (self.catalog_objects.pendingReference(object.oid, snap)) |other| return self.objectPark(slot, other);
+            return self.storeComment(slot, source, comment, &key, snap);
         }
 
         const CommentIndex = struct { slot: usize, oid: u32 };
@@ -23762,9 +24242,23 @@ pub fn Database(comptime config: Config) type {
         /// every collected condition TRUE (44000 for FALSE or NULL, as
         /// PostgreSQL's ExecWithCheckOptions), after its constraints.
         fn viewChecks(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            if (self.workspace.view_check_count == 0 or table_slot != self.workspace.view_check_table) return;
+            if (self.workspace.view_check_count == 0) return;
+            const base = self.workspace.view_check_table;
+            // A row routed to a partition of the view's partitioned base:
+            // the conditions (and the failing row) read the base's column
+            // numbering (ExecWithCheckOptions after tuple routing maps the
+            // row back to the root's row type).
+            var base_cells: E.Row = undefined;
+            var row = cells;
+            if (table_slot != base) {
+                if (self.tables[base].relkind != 'p' or !self.descends(table_slot, base)) return;
+                if (sameLayout(&self.tables[table_slot], &self.tables[base])) {
+                    base_cells = cells.*;
+                } else remapRow(&self.tables[table_slot], &self.tables[base], cells, &base_cells);
+                row = &base_cells;
+            }
             var sub = ctx.*;
-            sub.row = cells;
+            sub.row = row;
             // Inner views' conditions first (rewriteTargetView prepends them).
             var at = self.workspace.view_check_count;
             while (at > 0) {
@@ -23774,7 +24268,7 @@ pub fn Database(comptime config: Config) type {
                 if (verdict != .boolean or !verdict.boolean) {
                     const view = &self.tables[self.workspace.view_check_views[at]];
                     _ = self.raiseWith(error.WithCheckOptionViolation).message("new row violates check option for view \"{s}\"", .{view.name.slice()});
-                    D.failingRow(&self.messages, &self.session, &self.tables[table_slot], cells, sub.modified_columns);
+                    D.failingRow(&self.messages, &self.session, &self.tables[base], row, sub.modified_columns);
                     return error.WithCheckOptionViolation;
                 }
             }
@@ -26993,6 +27487,11 @@ pub fn Database(comptime config: Config) type {
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, relation.slot, true, snap);
             }
+            // Routines whose parameter defaults or SQL-standard body name
+            // it in a regclass literal (`nextval('s')`).
+            var label: [config.name_bytes + 16]u8 = undefined;
+            const text: []const u8 = std.fmt.bufPrint(&label, "sequence {s}", .{self.seqs[index].name.slice()}) catch "sequence";
+            try self.dropDependentRoutines(slot, .sequence, self.seqs[index].oid, text, cascade, snap);
         }
 
         /// `reserved`: an OID taken before its table's (CREATE TABLE's
@@ -27115,14 +27614,14 @@ pub fn Database(comptime config: Config) type {
         /// waits for it (PostgreSQL's lock); abort discards the copy. The
         /// own session forgets its cached values.
         fn alterSequence(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, snap: Snapshot) Error!void {
-            return self.alterSequenceNamed(slot, index, options, ownership, null, snap);
+            return self.alterSequenceNamed(slot, index, options, ownership, null, 0, snap);
         }
 
         /// alterSequence with RENAME TO (RenameRelation): the copy takes the
         /// new name; a relation or composite type of that name in the
         /// sequence's schema is 42P07.
-        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, snap: Snapshot) Error!void {
-            return self.alterSequenceIn(slot, index, options, ownership, rename, null, snap);
+        fn alterSequenceNamed(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, persistence: u8, snap: Snapshot) Error!void {
+            return self.alterSequenceIn(slot, index, options, ownership, rename, null, persistence, snap);
         }
 
         /// AlterTableNamespace / AlterSeqNamespaces: the sequences a table
@@ -27134,7 +27633,7 @@ pub fn Database(comptime config: Config) type {
                 if (!seq.live or seq.owner != table_oid or seq.dead_csn != 0 or seq.namespace == namespace) continue;
                 if (seq.pending_create and seq.creator != slot) continue;
                 if (seq.pending_drop and seq.creator == slot) continue;
-                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, snap);
+                try self.alterSequenceIn(slot, index, .{}, null, null, namespace, 0, snap);
             }
         }
 
@@ -27161,7 +27660,7 @@ pub fn Database(comptime config: Config) type {
 
         /// alterSequenceNamed, optionally into another schema (`namespace`):
         /// a relation or composite type of its name there is 42P07.
-        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, snap: Snapshot) Error!void {
+        fn alterSequenceIn(self: *Self, slot: u16, index: usize, options: sequence_module.Options, ownership: ?sequence_module.Ownership, rename: ?Name, namespace: ?u32, persistence: u8, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const seq = &self.seqs[index];
             if (namespace) |to_namespace| {
@@ -27198,7 +27697,9 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog.findIn(seq.namespace, name.slice(), latest) != null or self.catalog_objects.byName(.composite_type, seq.namespace, name.slice(), latest) != null)
                     return self.raiseWith(error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
             }
-            const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            var altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
+            // ALTER SEQUENCE SET LOGGED | UNLOGGED (AT_SetLogged).
+            if (persistence != 0) altered.spec.persistence = persistence;
             if (ownership) |dependency| {
                 var latest = snap;
                 latest.csn = self.csn;
@@ -30352,7 +30853,8 @@ pub fn Database(comptime config: Config) type {
                                 // An identity or serial sequence follows its
                                 // table's persistence (CREATE UNLOGGED TABLE,
                                 // ALTER TABLE SET [UN]LOGGED; round 16).
-                                .unlogged = seq.owner != 0 and self.unloggedTable(seq.owner) }),
+                                // ALTER SEQUENCE SET [UN]LOGGED overrides it.
+                                .unlogged = if (seq.spec.persistence != 0) seq.spec.persistence == 'u' else seq.owner != 0 and self.unloggedTable(seq.owner) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -33800,7 +34302,16 @@ pub fn Database(comptime config: Config) type {
             }
             try self.truncateSlot(slot, index, snap, .refresh_rows);
             if (!refresh.with_data) return 0;
-            const count = try self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            // refresh_matview: the query runs as the view's owner in a
+            // security-restricted operation (SetUserIdAndSecContext).
+            const saved_role = self.session.role;
+            const saved_restricted = self.security_restricted;
+            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
+            self.security_restricted = true;
+            const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            self.session.role = saved_role;
+            self.security_restricted = saved_restricted;
+            const count = try filled;
             if (refresh.concurrently) {
                 // refresh_by_match_merge looks for the unique index after
                 // the query ran: a function in it may have dropped it.
@@ -34184,6 +34695,14 @@ pub fn Database(comptime config: Config) type {
             // Other tables' policies whose expressions read it
             // (recordDependencyOnExpr): 2BP01, or dropped under CASCADE.
             try self.dropReadingPolicies(slot, index, cascade, snap);
+            // Routines whose SQL-standard body or parameter defaults name
+            // it (ProcedureCreate's recordDependencyOnExpr): 2BP01, or
+            // dropped under CASCADE.
+            {
+                var label: [3 * config.name_bytes + 32]u8 = undefined;
+                const text: []const u8 = std.fmt.bufPrint(&label, "{f}", .{self.relationLabel(table)}) catch table.name.slice();
+                try self.dropDependentRoutines(slot, .relation, table.oid, text, cascade, snap);
+            }
             // Its row type outlives no column, routine or cast (B11 wave 6,
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
@@ -35924,7 +36443,7 @@ pub fn Database(comptime config: Config) type {
             // the constraint's clone for it (addFkRecurseReferenced names
             // it `<name>_<n>`, depth-first over the partitions).
             var clone: Name = constraint.name;
-            if (removed != parent) if (self.cloneNumber(parent, removed, snap)) |number| {
+            if (removed != parent) if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
                 var digits: [21]u8 = undefined;
                 const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch unreachable;
                 const base = @min(constraint.name.len, config.name_bytes - suffix.len);
@@ -35962,8 +36481,10 @@ pub fn Database(comptime config: Config) type {
 
         /// The number of a foreign key's clone for partition `removed` of
         /// the referenced partitioned table: its depth-first position among
-        /// the partitions, siblings in creation (OID) order.
-        fn cloneNumber(self: *const Self, referenced: *const S.Table, removed: *const S.Table, snap: Snapshot) ?usize {
+        /// the partitions (addFkRecurseReferenced), siblings that existed
+        /// when foreign key `key_oid` was made in PartitionDesc order, later
+        /// ones in creation (OID) order (CloneFkReferenced).
+        fn cloneNumber(self: *const Self, referenced: *const S.Table, removed: *const S.Table, key_oid: u32, snap: Snapshot) ?usize {
             const removed_slot = self.tableSlotOf(removed);
             var removed_path: [8]u32 = undefined;
             const wanted = self.partitionPath(removed_slot, referenced.oid, snap, &removed_path) orelse return null;
@@ -35974,9 +36495,87 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S' or found.slot == removed_slot) continue;
                 var path: [8]u32 = undefined;
                 const other = self.partitionPath(found.slot, referenced.oid, snap, &path) orelse continue;
-                if (std.mem.order(u32, other, wanted) == .lt) number += 1;
+                if (self.partitionPathOrder(other, wanted, key_oid, snap) == .lt) number += 1;
             }
             return number;
+        }
+
+        /// Depth-first order of two partition paths: an ancestor first,
+        /// siblings in their parent's PartitionDesc order.
+        fn partitionPathOrder(self: *const Self, a: []const u32, b: []const u32, key_oid: u32, snap: Snapshot) std.math.Order {
+            for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| {
+                if (x == y) continue;
+                if (x > key_oid or y > key_oid) return std.math.order(x, y);
+                return self.partitionDescOrder(x, y, snap);
+            }
+            return std.math.order(a.len, b.len);
+        }
+
+        /// partition_bounds_create's order of two partitions of one parent:
+        /// LIST by smallest value (a NULL-only partition after the others),
+        /// RANGE by lower bound, HASH by modulus then remainder, DEFAULT
+        /// last; OID order between equals.
+        fn partitionDescOrder(self: *const Self, a_oid: u32, b_oid: u32, snap: Snapshot) std.math.Order {
+            const by_oid = std.math.order(a_oid, b_oid);
+            const a_slot = self.visibleTableSlot(a_oid, snap) orelse return by_oid;
+            const b_slot = self.visibleTableSlot(b_oid, snap) orelse return by_oid;
+            const a = &self.tables[a_slot].partition;
+            const b = &self.tables[b_slot].partition;
+            const ranks = [2]u8{ descRank(a), descRank(b) };
+            if (ranks[0] != ranks[1]) return std.math.order(ranks[0], ranks[1]);
+            if (ranks[0] != 0 or a.bound != b.bound) return by_oid;
+            const cmp: i8 = switch (a.bound) {
+                .hash => if (a.modulus != b.modulus) (if (a.modulus < b.modulus) @as(i8, -1) else 1) else if (a.remainder < b.remainder) -1 else if (a.remainder > b.remainder) 1 else 0,
+                .range => blk: {
+                    const keys = @min(a.count / 2, b.count / 2, S.partition_keys);
+                    var lower_a: [S.partition_keys]Cell = undefined;
+                    var lower_b: [S.partition_keys]Cell = undefined;
+                    var at_a: usize = 0;
+                    var at_b: usize = 0;
+                    for (0..keys) |key| {
+                        lower_a[key] = S.PartitionBounds.decode(&a.data, &at_a);
+                        lower_b[key] = S.PartitionBounds.decode(&b.data, &at_b);
+                    }
+                    break :blk S.PartitionBounds.rangeBoundCompare(lower_a[0..keys], a.kinds[0..keys], true, lower_b[0..keys], b.kinds[0..keys], true);
+                },
+                .list => blk: {
+                    var least_a: Cell = undefined;
+                    var least_b: Cell = undefined;
+                    _ = leastListValue(a, &least_a);
+                    _ = leastListValue(b, &least_b);
+                    break :blk V.compare(&least_a, &least_b);
+                },
+                else => 0,
+            };
+            if (cmp < 0) return .lt;
+            if (cmp > 0) return .gt;
+            return by_oid;
+        }
+
+        /// 0: a partition with bound values; 1: a LIST partition of NULL
+        /// alone; 2: DEFAULT (or no bound).
+        fn descRank(partition: *const S.Partition) u8 {
+            return switch (partition.bound) {
+                .default, .none => 2,
+                .list => blk: {
+                    var least: Cell = undefined;
+                    break :blk if (leastListValue(partition, &least)) 0 else 1;
+                },
+                else => 0,
+            };
+        }
+
+        /// The smallest non-NULL value of a LIST bound (false: none).
+        fn leastListValue(partition: *const S.Partition, out: *Cell) bool {
+            var at: usize = 0;
+            var found = false;
+            for (0..partition.count) |_| {
+                const cell = S.PartitionBounds.decode(&partition.data, &at);
+                if (cell == .null_value) continue;
+                if (!found or V.compare(&cell, out) < 0) out.* = cell;
+                found = true;
+            }
+            return found;
         }
 
         /// ATRewriteTable's 23514 for a CHECK added over existing rows.
@@ -36737,6 +37336,61 @@ pub fn Database(comptime config: Config) type {
         /// live writers are waited for; nothing is written before every wait
         /// of this row has passed (a resumed statement re-runs it).
         fn referencedChange(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
+            return self.referencedChangeScoped(slot, table_index, old, new, false, snap);
+        }
+
+        /// ExecCrossPartitionUpdateForeignKey (round 17, ddl lane): a row an
+        /// UPDATE moves from partition `source` to `destination` (null: a
+        /// BEFORE INSERT trigger dropped the new row) under the statement's
+        /// target `root`. A foreign key into an ancestor between them is
+        /// 0A000; one into the source itself sees a delete; the keys of
+        /// `root` and its ancestors see an update of `root`'s row (their
+        /// clones' delete events on the source are skipped, as
+        /// AfterTriggerSaveEvent does for a cross-partition update).
+        noinline fn movedReferences(self: *Self, slot: u16, source: usize, root: usize, destination: ?usize, old: *const E.Row, new: *const E.Row, snap: Snapshot) Error!void {
+            if (self.txs[slot].fk_replica) return;
+            var current = source;
+            for (0..config.tables) |_| {
+                const table = &self.tables[current];
+                if (table.parent == 0 or table.partition.bound == .none) break;
+                const parent_index = self.visibleTableSlot(table.parent, snap) orelse break;
+                if (parent_index == root) break;
+                if (self.referencedDirectly(self.tables[parent_index].oid, snap)) {
+                    const ancestor = self.tables[parent_index].name.slice();
+                    const top = self.tables[root].name.slice();
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key", .{})
+                        .detail("A foreign key points to ancestor \"{s}\" but not the root ancestor \"{s}\".", .{ ancestor, top })
+                        .hint("Consider defining the foreign key on table \"{s}\".", .{top}).raise();
+                }
+                current = parent_index;
+            }
+            try self.referencedChangeScoped(slot, source, old, null, true, snap);
+            const moved_to = destination orelse return;
+            var old_root: E.Row = undefined;
+            var new_root: E.Row = undefined;
+            remapRow(&self.tables[source], &self.tables[root], old, &old_root);
+            remapRow(&self.tables[moved_to], &self.tables[root], new, &new_root);
+            try self.referencedChangeScoped(slot, root, &old_root, &new_root, false, snap);
+        }
+
+        /// Whether a live, enforced foreign key references table `oid`
+        /// itself (not through a partitioned ancestor).
+        fn referencedDirectly(self: *const Self, oid: u32, snap: Snapshot) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                for (child.constraints[0..child.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and !constraint.not_enforced and constraint.ref_oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
+        /// `own_only`: only the foreign keys that reference the table itself
+        /// (not its partitioned ancestors').
+        fn referencedChangeScoped(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, own_only: bool, snap: Snapshot) Error!void {
             // session_replication_role = replica: no check, no action.
             if (self.txs[slot].fk_replica) return;
             const parent = &self.tables[table_index];
@@ -36755,7 +37409,7 @@ pub fn Database(comptime config: Config) type {
                     var old_row = old;
                     var new_row = new;
                     if (constraint.ref_oid != parent.oid) {
-                        if (!self.partitionOf(table_index, constraint.ref_oid, snap)) continue;
+                        if (own_only or !self.partitionOf(table_index, constraint.ref_oid, snap)) continue;
                         const ancestor = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
                         remapRow(parent, ancestor, old, &old_mapped);
                         old_row = &old_mapped;
@@ -36957,7 +37611,7 @@ pub fn Database(comptime config: Config) type {
                 try D.checkRow(&ctx, target_table, &checks, &cells);
                 var row_scratch: S.VersionRowScratch = undefined;
                 const old_cells = S.borrowVersionRow(child, goal, &row_scratch);
-                try self.referencedChange(slot, child_index, old_cells, null, snap);
+                try self.movedReferences(slot, child_index, root, destination, old_cells, &cells, snap);
                 if (child.versions[goal].hasDeletion()) return true;
                 try self.placeDelete(slot, child_index, goal, snap);
                 if (target_table.primary_column) |column| switch (S.primaryKeyCheck(target_table, &cells[column], 0xffffffff, snap)) {
@@ -37100,10 +37754,23 @@ pub fn Database(comptime config: Config) type {
             var new_scratch: S.VersionRowScratch = undefined;
             if (!tx.active or !(tx.deferred_checks or (statement_end and tx.statement_checks))) return;
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
-            for (tx.writes[start..tx.write_len]) |entry| {
+            for (tx.writes[start..tx.write_len], start..) |entry, position| {
                 if (entry.kind != .insert and entry.kind != .update and entry.kind != .delete) continue;
                 const table = &self.tables[entry.table];
                 if (!table.live or table.pending_drop) continue;
+                // A row an UPDATE moved to another partition (moveRow: the
+                // delete, then its insert): the keys of the partitioned
+                // tables holding both see an update of their row.
+                if (entry.kind == .delete and !entry.fk_replica and position + 1 < tx.write_len) {
+                    const next = tx.writes[position + 1];
+                    if (next.kind == .insert and next.table != entry.table and self.writeCid(next) == self.writeCid(entry)) {
+                        const destination = &self.tables[next.table];
+                        if (destination.live and destination.partition.bound != .none and table.partition.bound != .none) {
+                            try self.deferredParentMoved(slot, table, S.borrowVersionRow(table, entry.old, &row_scratch), destination, S.borrowVersionRow(destination, next.new, &new_scratch), immediate_only, statement_end, snap);
+                            continue;
+                        }
+                    }
+                }
                 // The referenced side first: PostgreSQL's RI triggers fire
                 // in name order, RI_ConstraintTrigger_a_ (the key's) before
                 // RI_ConstraintTrigger_c_ (the reference's check). A row
@@ -37177,12 +37844,49 @@ pub fn Database(comptime config: Config) type {
                             new_row = &new_mapped;
                         }
                     }
-                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, old_row, new_row, immediate_only, statement_end, snap);
+                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, old_row, new_row, false, immediate_only, statement_end, snap);
                 }
             }
         }
 
-        fn deferredParentConstraint(self: *Self, slot: u16, table: *const S.Table, referenced: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, position: usize, old: *const E.Row, new: ?*const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        /// deferredParent for a row an UPDATE moved from partition `table`
+        /// to partition `destination` (round 17, ddl lane): a foreign key
+        /// into `table` itself sees the delete; one into a partitioned table
+        /// holding both sees an update of its row and reports that table and
+        /// its own constraint (the root's RI trigger, not the clone's).
+        fn deferredParentMoved(self: *Self, slot: u16, table: *const S.Table, old: *const E.Row, destination: *const S.Table, new: *const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+            const own_slot = self.tableSlotOf(table);
+            const destination_slot = self.tableSlotOf(destination);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                for (child.constraints[0..child.constraint_count], 0..) |*constraint, position| {
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    if (constraint.ref_oid == table.oid) {
+                        try self.deferredParentConstraint(slot, table, table, child, constraint, position, old, null, false, immediate_only, statement_end, snap);
+                        continue;
+                    }
+                    if (!self.partitionOf(own_slot, constraint.ref_oid, snap)) continue;
+                    const referenced = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
+                    var old_mapped: E.Row = undefined;
+                    remapRow(table, referenced, old, &old_mapped);
+                    if (!self.partitionOf(destination_slot, constraint.ref_oid, snap)) {
+                        try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, &old_mapped, null, false, immediate_only, statement_end, snap);
+                        continue;
+                    }
+                    var new_mapped: E.Row = undefined;
+                    remapRow(destination, referenced, new, &new_mapped);
+                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, &old_mapped, &new_mapped, true, immediate_only, statement_end, snap);
+                }
+            }
+        }
+
+        /// `moved`: an update of `referenced`'s row that moved it between
+        /// two of its partitions (reported as `referenced`'s).
+        fn deferredParentConstraint(self: *Self, slot: u16, table: *const S.Table, referenced: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, position: usize, old: *const E.Row, new: ?*const E.Row, moved: bool, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+            const removed = if (moved) referenced else table;
             const action = if (new == null) constraint.on_delete else constraint.on_update;
             switch (action) {
                 .cascade, .set_null, .set_default => return,
@@ -37209,11 +37913,11 @@ pub fn Database(comptime config: Config) type {
                 if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) return;
             } else if (self.referencedKey(self.tableSlotOf(referenced), constraint.refColumns(), old, constraint.refColumns(), snap).lookup != .missing) return;
             if (constraint.period == 'f') {
-                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, table, child, constraint, old, action == .restrict, snap);
+                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
                 return;
             }
             if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
-                return self.referencedViolation(referenced, table, child, constraint, old, action == .restrict, snap);
+                return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
         }
 
         /// Whether constraint `position` of `table` is deferred now in the
@@ -38916,11 +39620,15 @@ pub fn Database(comptime config: Config) type {
 
         /// MERGE ... RETURNING rows, evaluated as each action runs (the
         /// source row is bound then) into the top of the query workspace,
-        /// pinned row by row: the newest row lowest.
+        /// pinned row by row: the newest row lowest. What the statement
+        /// holds there meanwhile (the joined source rows, decoded rows a
+        /// pass took, each family member's pass) may sit between rows, so
+        /// each row's cell after its values links to the row written before
+        /// it (-1 for the first); `last` is the newest row's first cell.
         /// `keyed` (familyMerge): each row carries one more cell, the
         /// source row's position, and the rows come out in that order (as
         /// PostgreSQL's single join over the family emits them).
-        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0, keyed: bool = false, key: i64 = 0 };
+        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0, keyed: bool = false, key: i64 = 0, last: i64 = -1 };
 
         /// One RETURNING row of a MERGE action: relation 0 the target's new
         /// image (old for DELETE), the sources as bound, OLD / NEW and the
@@ -38967,13 +39675,21 @@ pub fn Database(comptime config: Config) type {
             ctx.tuple[images + 2] = &action_row;
             const work = &self.workspace.query;
             const width = merge.returning.count;
-            const stride = width + @intFromBool(state.keyed);
+            const stride = width + 1 + @intFromBool(state.keyed);
             if (work.cell_high - work.cell_low < stride) return work.short(.work_cells);
+            // Reserve the row before evaluating it: the targets may take
+            // workspace cells from the top (decoded stored rows, sub-selects).
             const at = work.cell_high - stride;
-            for (merge.returning.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
-            if (state.keyed) work.cells[at + width] = .{ .integer = state.key };
+            for (work.cells[at .. at + stride]) |*cell| cell.* = .null_value;
             work.cell_high = at;
             work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
+            work.cells[at + width] = .{ .integer = state.last };
+            if (state.keyed) work.cells[at + width + 1] = .{ .integer = state.key };
+            state.last = @intCast(at);
+            for (merge.returning.targets[0..width], 0..) |id, column| {
+                const value = try E.eval(ctx, id);
+                work.cells[at + column] = value;
+            }
             state.rows += 1;
         }
 
@@ -38982,29 +39698,39 @@ pub fn Database(comptime config: Config) type {
         fn mergeReturnedRows(self: *Self, merge: *const B.Merge, state: *const MergeReturned, result_cells: usize) Error!void {
             const work = &self.workspace.query;
             const width = merge.returning.count;
-            const stride = width + @intFromBool(state.keyed);
             const rows = state.rows;
             if (rows > result_cells / @max(width, 1)) return self.resultFull();
             const low = work.cell_low;
-            if (low + rows * width > state.top - rows * stride) return work.short(.work_cells);
-            for (0..rows) |row| {
-                var chosen = row;
-                if (state.keyed) {
-                    // The unused row with the lowest source position, the
-                    // earliest written first among equals.
-                    var best: ?i64 = null;
-                    for (0..rows) |candidate| {
-                        const key_cell = work.cells[state.top - (candidate + 1) * stride + width];
-                        if (key_cell != .integer) continue;
-                        if (best == null or key_cell.integer < best.?) {
-                            best = key_cell.integer;
-                            chosen = candidate;
-                        }
-                    }
-                    work.cells[state.top - (chosen + 1) * stride + width] = .null_value;
+            // Every row lies at or above the newest one.
+            if (rows != 0 and low + rows * width > @as(usize, @intCast(state.last))) return work.short(.work_cells);
+            if (!state.keyed) {
+                // Newest first along the links, into action order.
+                var at = state.last;
+                var row = rows;
+                while (row != 0) {
+                    row -= 1;
+                    const from: usize = @intCast(at);
+                    std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
+                    at = work.cells[from + width].integer;
                 }
-                const from = state.top - (chosen + 1) * stride;
-                std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
+            } else for (0..rows) |row| {
+                // The unused row with the lowest source position, the
+                // earliest written first among equals (the links run
+                // newest first, so a later equal key wins).
+                var best: ?i64 = null;
+                var chosen: usize = 0;
+                var at = state.last;
+                while (at >= 0) {
+                    const from: usize = @intCast(at);
+                    const key_cell = work.cells[from + width + 1];
+                    if (key_cell == .integer and (best == null or key_cell.integer <= best.?)) {
+                        best = key_cell.integer;
+                        chosen = from;
+                    }
+                    at = work.cells[from + width].integer;
+                }
+                work.cells[chosen + width + 1] = .null_value;
+                std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[chosen..][0..width]);
             }
             work.cell_low = low + rows * width;
             work.pinned_cells = 0;
@@ -42149,6 +42875,7 @@ pub fn Database(comptime config: Config) type {
         fn declareCursor(self: *Self, slot: u16, source: []const u8, declare: anytype, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
             const tx = &self.txs[slot];
             if (!declare.hold and self.statement_implicit) return self.raiseWith(error.NoActiveTransaction).message("DECLARE CURSOR can only be used in transaction blocks", .{}).raise();
+            if (declare.hold and self.security_restricted) return self.raiseWith(error.InsufficientPrivilege).message("cannot create a cursor WITH HOLD within security-restricted operation", .{}).raise();
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, declare.name, &name);
@@ -46317,6 +47044,13 @@ pub fn Database(comptime config: Config) type {
                 self.noteCascade("function {s}", .{signature[0..writer.len]});
                 try self.dropObjectGone(slot, .routine, position, snap);
             }
+            // Routines whose parameter defaults or SQL-standard body call it.
+            {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                var label: [2 * type_text_bytes + 16]u8 = undefined;
+                const described: []const u8 = std.fmt.bufPrint(&label, "function {s}", .{self.procedureText(routine, &text)}) catch "function";
+                try self.dropDependentRoutines(slot, .routine, routine.oid, described, drop.cascade, snap);
+            }
             try self.dropObjectGone(slot, .routine, index, snap);
         }
 
@@ -49025,8 +49759,13 @@ pub fn Database(comptime config: Config) type {
                     const trigger = &self.objects.triggers[position];
                     if (!self.triggerMatches(trigger, 0, true, event)) continue;
                     // A deferred constraint trigger fires at COMMIT or SET
-                    // CONSTRAINTS ... IMMEDIATE (B11 wave 5).
-                    if (self.triggerDeferred(slot, trigger)) continue;
+                    // CONSTRAINTS ... IMMEDIATE (B11 wave 5); never inside a
+                    // security-restricted operation (afterTriggerMarkEvents).
+                    if (self.triggerDeferred(slot, trigger)) {
+                        if (self.security_restricted and self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
+                            try self.triggerWhen(trigger, entry.table, new, old)) return self.raiseWith(error.InsufficientPrivilege).message("cannot fire deferred trigger within security-restricted operation", .{}).raise();
+                        continue;
+                    }
                     if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
                     if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
                     _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
@@ -49395,17 +50134,25 @@ pub fn Database(comptime config: Config) type {
                 const builder = self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{});
                 return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
             };
-            var frame: R.Frame = .{};
-            frame.variables.record_table = &self.tables[table_index];
-            frame.variables.node_low = mark.len;
-            frame.variables.node_high = pool.len;
-            var context = self.bindContext(text, .standard, self.routine_snap);
-            context.plans = null;
-            context.variables = &frame.variables;
-            const column: V.Column = .{ .data_type = .boolean };
-            _ = try B.bindRoutineExpression(&context, id, &column);
             var uses_new = false;
             var uses_old = false;
+            // A rule qualification may read other relations (transformRuleStmt
+            // allows sublinks; applyRuleActions runs it as `SELECT expr` with
+            // NEW / OLD). Its NEW / OLD references are the written ones.
+            if (!trigger and whereHasSubquery(pool, id)) {
+                uses_new = first_new != null;
+                uses_old = first_old != null;
+            } else {
+                var frame: R.Frame = .{};
+                frame.variables.record_table = &self.tables[table_index];
+                frame.variables.node_low = mark.len;
+                frame.variables.node_high = pool.len;
+                var context = self.bindContext(text, .standard, self.routine_snap);
+                context.plans = null;
+                context.variables = &frame.variables;
+                const column: V.Column = .{ .data_type = .boolean };
+                _ = try B.bindRoutineExpression(&context, id, &column);
+            }
             for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .function or n.func != .routine_param) continue;
                 if (n.relation == 1) uses_new = true;
@@ -49609,6 +50356,10 @@ pub fn Database(comptime config: Config) type {
                 frame.old = if (old != null) &old_copy else null;
                 const column: V.Column = .{ .data_type = .boolean };
                 const text = rule.where.slice();
+                // A qualification reading tables runs as a statement nested
+                // in this one (it must not take the statement's workspace).
+                self.routine_nested += 1;
+                defer self.routine_nested -= 1;
                 const cell = try self.routineEvaluate(&frame, text, 0, text.len, &column);
                 if (cell == .boolean and cell.boolean) return true;
             }
@@ -50091,6 +50842,18 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// The snapshot an UPDATE / DELETE runs under after its rule
+        /// actions: when an action statement ran, a new command id over the
+        /// same data snapshot (PortalRunMulti's CommandCounterIncrement
+        /// between the rewritten queries), so the original statement sees
+        /// and changes the rows the actions wrote.
+        fn afterRuleActions(self: *Self, slot: u16, actions: bool, snap: Snapshot) Snapshot {
+            const tx = &self.txs[slot];
+            if (!actions or tx.cid == snap.cid or tx.epoch != snap.epoch) return snap;
+            tx.cid +%= 1;
+            return .{ .csn = snap.csn, .slot = snap.slot, .epoch = snap.epoch, .cid = tx.cid };
+        }
+
         fn ruleLeave(self: *Self) void {
             self.rule_active_len -= 1;
         }
@@ -50152,6 +50915,9 @@ pub fn Database(comptime config: Config) type {
                     frame.old = if (old != null) &old_copy else null;
                     const column: V.Column = .{ .data_type = .boolean };
                     const where = rule.where.slice();
+                    // Nested, as ruleSkips's.
+                    self.routine_nested += 1;
+                    defer self.routine_nested -= 1;
                     const cell = try self.routineEvaluate(&frame, where, 0, where.len, &column);
                     if (cell != .boolean or !cell.boolean) continue;
                 }

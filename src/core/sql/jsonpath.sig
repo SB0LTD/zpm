@@ -316,6 +316,22 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
             return cxt.mutable;
         }
 
+        /// Whether evaluating the path may send anytime_typmod_check's
+        /// WARNING: a .time / .time_tz / .timestamp / .timestamp_tz
+        /// precision above 6 (or one too large to read).
+        pub fn warnsPrecision(self: *const Self) bool {
+            for (self.nodes[0..self.len]) |*n| {
+                if (n.kind != .method or n.a == none or n.a >= self.len) continue;
+                switch (n.method) {
+                    .time, .time_tz, .timestamp, .timestamp_tz => {},
+                    else => continue,
+                }
+                const requested = std.fmt.parseInt(i64, self.bytes(&self.nodes[n.a]), 10) catch return true;
+                if (requested > 6) return true;
+            }
+            return false;
+        }
+
         fn mutableWalk(self: *const Self, start: u16, cxt: *MutableContext, depth: usize) DatetimeStatus {
             var status: DatetimeStatus = .non_datetime;
             if (depth > max_depth * 4) {

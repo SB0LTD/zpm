@@ -746,8 +746,14 @@ pub fn Keys(comptime config: types.Config) type {
                         var item = n.b;
                         const base = depth.*;
                         while (item != none) : (item = pool.nodes[item].next) {
-                            if (pool.nodes[item].ty != n.ty and pool.nodes[item].kind != .null_literal) return false;
+                            // A narrower numeric argument (`coalesce(bigint_col,
+                            // 0)`: the binder leaves the 0 an integer) widens
+                            // to the result type, as the evaluator does.
+                            const item_ty = pool.nodes[item].ty;
+                            const widened = item_ty != n.ty and pool.nodes[item].kind != .null_literal;
+                            if (widened and (!arithmeticType(n.ty) or numericRank(item_ty, n.ty) != n.ty)) return false;
                             if (!self.emit(pool, source, item, depth, nesting + 1) or depth.* != base + 1) return false;
+                            if (widened and !self.push(.{ .tag = .cast, .from = item_ty, .ty = n.ty, .typmod = -1 })) return false;
                             if (pool.nodes[item].next == none) break;
                             if (jump_count == jumps.len) return false;
                             jumps[jump_count] = self.out.len;

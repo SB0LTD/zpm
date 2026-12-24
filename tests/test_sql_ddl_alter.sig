@@ -1339,6 +1339,35 @@ fn temporalPartitioned() !void {
     try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tp1\" violates foreign key constraint \"tfk_fk_1\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
     try run("DELETE FROM tpr WHERE id = '[3,4)'");
     try expect("SELECT count(*) FROM tp2", "0");
+    // The clones are numbered over the partitions in PartitionDesc order
+    // (a LIST partition by its smallest value: tq2 first), a partition
+    // made after the key next (without_overlaps.out, _fk_2 on tp1).
+    try run("DROP TABLE tfk");
+    try run("DROP TABLE tpr");
+    try run("CREATE TABLE tq (id int4range, valid_at daterange, CONSTRAINT tq_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE tq1 PARTITION OF tq FOR VALUES IN ('[3,4)', '[5,6)')");
+    try run("CREATE TABLE tq2 PARTITION OF tq FOR VALUES IN ('[0,1)', '[4,5)')");
+    try run("CREATE TABLE tqf (parent_id int4range, valid_at daterange, CONSTRAINT tqf_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tq (id, PERIOD valid_at))");
+    try run("CREATE TABLE tq3 PARTITION OF tq FOR VALUES IN ('[-1,0)')");
+    try run("INSERT INTO tq VALUES ('[3,4)', daterange('2000-01-01', '2001-01-01')), ('[0,1)', daterange('2000-01-01', '2001-01-01')), ('[-1,0)', daterange('2000-01-01', '2001-01-01'))");
+    try run("INSERT INTO tqf VALUES ('[3,4)', daterange('2000-02-01', '2000-03-01')), ('[0,1)', daterange('2000-02-01', '2000-03-01')), ('[-1,0)', daterange('2000-02-01', '2000-03-01'))");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[3,4)'", error.ForeignKeyViolation, "update or delete on table \"tq1\" violates foreign key constraint \"tqf_fk_2\" on table \"tqf\"", "Key (id, valid_at)=([3,4), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[0,1)'", error.ForeignKeyViolation, "update or delete on table \"tq2\" violates foreign key constraint \"tqf_fk_1\" on table \"tqf\"", "Key (id, valid_at)=([0,1), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+    try rejectsSaying("DELETE FROM tq WHERE id = '[-1,0)'", error.ForeignKeyViolation, "update or delete on table \"tq3\" violates foreign key constraint \"tqf_fk_3\" on table \"tqf\"", "Key (id, valid_at)=([-1,0), [2000-01-01,2001-01-01)) is still referenced from table \"tqf\".", "SELECT count(*) FROM tq", "3");
+}
+
+/// insert_conflict.out: a unique index over coalesce(bigint, 0) (the 0
+/// stays an integer) and a unique index with such a predicate are arbiters.
+fn coalesceUniqueKeys() !void {
+    reset();
+    try run("CREATE TABLE ic (a bigint, b bigint)");
+    try run("CREATE UNIQUE INDEX ic1 ON ic (coalesce(a, 0))");
+    try run("CREATE UNIQUE INDEX ic2 ON ic (b) WHERE coalesce(a, 1) > 0");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    try expect("SELECT a, b FROM ic", "1|2");
+    try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
 }
 
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
@@ -1773,12 +1802,37 @@ fn round16Partitions() !void {
     // identity.sql: an identity sequence of an unlogged table is unlogged.
     try run("CREATE UNLOGGED TABLE iu (a int GENERATED ALWAYS AS IDENTITY)");
     try expect("SELECT relname, relpersistence FROM pg_class WHERE relname LIKE 'iu%' ORDER BY 1", "iu|u;iu_a_seq|u");
+    // identity.sql / sequence.sql: ALTER SEQUENCE SET LOGGED | UNLOGGED
+    // and CREATE UNLOGGED SEQUENCE set the sequence's own relpersistence.
+    try run("ALTER SEQUENCE iu_a_seq SET LOGGED");
+    try run("CREATE UNLOGGED SEQUENCE su");
+    try run("CREATE SEQUENCE sl");
+    try run("ALTER SEQUENCE sl SET UNLOGGED");
+    const seq_persistence = "SELECT relname, relpersistence FROM pg_class WHERE relname IN ('iu', 'iu_a_seq', 'su', 'sl') ORDER BY 1";
+    try expect(seq_persistence, "iu|u;iu_a_seq|p;sl|u;su|u");
     // MERGE ... INSERT OVERRIDING SYSTEM | USER VALUE (identity.sql).
     try run("CREATE TABLE im (a int GENERATED ALWAYS AS IDENTITY, b text)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING USER VALUE VALUES (s.s_a, s.s_b)");
     try run("MERGE INTO im t USING (SELECT 30 AS s_a, 'm' AS s_b) s ON t.a = s.s_a WHEN NOT MATCHED THEN INSERT (a, b) OVERRIDING SYSTEM VALUE VALUES (s.s_a, s.s_b)");
     try expect("SELECT a, b FROM im ORDER BY a", "1|m;30|m");
-    try sameState(&.{ nn, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+    try sameState(&.{ nn, seq_persistence, "SELECT a, b FROM im ORDER BY a", "SELECT relname FROM pg_class WHERE relname LIKE 'p%' ORDER BY 1", "SELECT proname FROM pg_proc WHERE proname = 'retset'" });
+}
+
+/// Round 17 (ddl lane).
+fn round17Ddl() !void {
+    reset();
+    // alter_table.sql: a tid column (ADD COLUMN l tid).
+    try run("CREATE TABLE tidcol (a int)");
+    try run("ALTER TABLE tidcol ADD COLUMN l tid");
+    try run("INSERT INTO tidcol VALUES (1, '(1,1)')");
+    try expect("SELECT a, l, pg_typeof(l) FROM tidcol", "1|(1,1)|tid");
+    try sameState(&.{"SELECT a, l FROM tidcol"});
+    // alter_table.sql: a whole-row reference in USING (0A000).
+    try run("CREATE TABLE test_type_diff2 (int_four int4)");
+    try rejectsSaying("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int4 USING (pg_column_size(test_type_diff2))", error.UnsupportedStatement,
+        "cannot convert whole-row table reference", "USING expression contains a whole-row table reference.",
+        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'test_type_diff2'::regclass AND attnum = 1", "integer");
+    try run("ALTER TABLE test_type_diff2 ALTER COLUMN int_four TYPE int8 USING int_four::int8");
 }
 
 pub fn main() !void {
@@ -1788,6 +1842,7 @@ pub fn main() !void {
     try foreignKeyForms();
     try rowTypeInUse();
     try temporalPartitioned();
+    try coalesceUniqueKeys();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();
@@ -1812,5 +1867,6 @@ pub fn main() !void {
     try partitionedKeysAdded();
     try addColumnSerialAndKeys();
     try round16Partitions();
+    try round17Ddl();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

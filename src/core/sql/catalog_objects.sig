@@ -5090,8 +5090,9 @@ pub fn Objects(comptime config: types.Config) type {
                 const field = fields.next().?;
                 // A composite field (records lane): an allocated type OID,
                 // typmod -1, checked live when the object applies.
+                // A base type field (round 17): typmod a representation marker.
                 if (types.typeFromOid(field.oid) == null) {
-                    if (field.oid < first_oid or field.oid > 0x7fffffff or field.typmod != -1) return error.InvalidChangeRecord;
+                    if (field.oid < first_oid or field.oid > 0x7fffffff or (field.typmod != -1 and types.baseFieldData(field.typmod) == null)) return error.InvalidChangeRecord;
                 } else {
                     const data_type = types.typeFromOid(field.oid).?;
                     if (data_type == .record) return error.InvalidChangeRecord;
@@ -5170,6 +5171,8 @@ pub fn Objects(comptime config: types.Config) type {
                 }
                 if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
+                // A composite type's attribute count (its attribute comments).
+                if (o.kind == .composite_type) out.acl_columns = o.composite_field_count;
                 if (o.kind == .default_acl) out.default_objtype = if (o.oid >= first_oid) o.text[0] else @intCast(o.oid);
                 if (o.kind == .domain and o.domain.version != 1) {
                     out.base_oid = o.domain.base_oid;
@@ -5253,6 +5256,16 @@ pub fn Objects(comptime config: types.Config) type {
                 return self.liveOid(.composite_type, oid);
             }
 
+            /// The attribute count (VObject.acl_columns) of the live composite type whose
+            /// relation OID (compositeRelationOid) is `relation`: its
+            /// attribute comments (round 17, types lane).
+            fn compositeRelationFields(self: *const Overlay, relation_oid: u32) ?usize {
+                for (&self.items) |*v| {
+                    if (v.live and v.kind == .composite_type and v.oid +% 2 == relation_oid) return v.acl_columns;
+                }
+                return null;
+            }
+
             /// Whether a live composite type has a field of type `oid`
             /// (records lane: nested composite types).
             pub fn fieldUses(self: *const Overlay, oid: u32) bool {
@@ -5304,6 +5317,12 @@ pub fn Objects(comptime config: types.Config) type {
                 if (o.kind == .composite_type) {
                     var nested = o.compositeFields();
                     while (nested.next()) |field| {
+                        // A user base type field (round 17, types lane): a
+                        // defined base type, live in the record so far.
+                        if (types.baseFieldData(field.typmod) != null) {
+                            if (!self.liveOid(.base_type, field.oid)) return error.ChangeRecordConflict;
+                            continue;
+                        }
                         if (types.typeFromOid(field.oid) == null and !ctx.compositeLive(field.oid)) return error.ChangeRecordConflict;
                         // record[] of a composite type (records lane).
                         if (field.oid == types.record_array_oid and (field.typmod <= 0 or !ctx.compositeLive(@intCast(field.typmod)))) return error.ChangeRecordConflict;
@@ -5492,7 +5511,7 @@ pub fn Objects(comptime config: types.Config) type {
                     .domain_constraint => if (!self.liveOid(.domain, target)) return error.ChangeRecordConflict,
                     .comment => {
                         const exists = switch (grantee) {
-                            class_relation => if (ctx.objectTableColumns(target)) |columns| v.sub <= columns else v.sub == 0 and (ctx.objectSequenceLive(target) or ctx.objectIndexLive(target)),
+                            class_relation => if (ctx.objectTableColumns(target)) |columns| v.sub <= columns else if (self.compositeRelationFields(target)) |fields| v.sub > 0 and v.sub <= fields else v.sub == 0 and (ctx.objectSequenceLive(target) or ctx.objectIndexLive(target)),
                             class_namespace => ctx.objectSchemaLive(target),
                             class_authid => self.roleExists(target),
                             class_fdw => self.liveOid(.fdw, target),

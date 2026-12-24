@@ -1121,6 +1121,7 @@ pub fn main() !void {
     try satisfiesHashPartition();
     try referencedPartitions();
     try partitionedReferentialActions();
+    try crossPartitionReferences();
     try partitionConstraintLocality();
     try reorderedPartitions();
     try reorderedReturning();
@@ -1710,6 +1711,55 @@ fn referencedPartitions() !void {
     try run("TRUNCATE TABLE rp21 CASCADE");
     try expect(probe, "");
     try expect("SELECT a FROM rp ORDER BY a", "5;25");
+}
+
+/// foreign_key.sql fkpart10 / fkpart11 (round 17, ddl lane): a row an UPDATE
+/// moves between partitions is an update of the statement target's row for
+/// the foreign keys into it (ExecCrossPartitionUpdateForeignKey): ON UPDATE
+/// CASCADE follows it, a key into a non-root ancestor is 0A000, and a
+/// deferred check reports the partitioned table and its own constraint.
+fn crossPartitionReferences() !void {
+    reset();
+    try run("CREATE TABLE xpk (a int PRIMARY KEY, b text) PARTITION BY LIST (a)");
+    try run("CREATE TABLE xpk1 PARTITION OF xpk FOR VALUES IN (1, 2) PARTITION BY LIST (a)");
+    try run("CREATE TABLE xpk11 PARTITION OF xpk1 FOR VALUES IN (1)");
+    try run("CREATE TABLE xpk12 PARTITION OF xpk1 FOR VALUES IN (2)");
+    try run("CREATE TABLE xpk2 PARTITION OF xpk FOR VALUES IN (3)");
+    try run("CREATE TABLE xpk3 PARTITION OF xpk FOR VALUES IN (4)");
+    try run("CREATE TABLE xfk (a int, CONSTRAINT fkey FOREIGN KEY (a) REFERENCES xpk (a) ON UPDATE CASCADE ON DELETE CASCADE)");
+    try run("INSERT INTO xpk VALUES (1, 'xxx'), (3, 'yyy')");
+    try run("INSERT INTO xfk VALUES (1), (3)");
+    try run("UPDATE xpk SET a = a + 1");
+    try expect("SELECT a FROM xfk ORDER BY a", "2;4");
+    try expect("SELECT tableoid::regclass::text, a FROM xpk ORDER BY a", "xpk12|2;xpk3|4");
+    try run("ALTER TABLE xfk DROP CONSTRAINT fkey");
+    try run("DELETE FROM xfk WHERE a = 4");
+    try run("ALTER TABLE xfk ADD CONSTRAINT fkey FOREIGN KEY (a) REFERENCES xpk1 (a) ON UPDATE CASCADE ON DELETE CASCADE");
+    try rejectsHinting("UPDATE xpk SET a = a - 1", error.UnsupportedStatement, "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+        "A foreign key points to ancestor \"xpk1\" but not the root ancestor \"xpk\".", "Consider defining the foreign key on table \"xpk\".");
+    try run("UPDATE xpk1 SET a = a - 1");
+    try expect("SELECT tableoid::regclass::text, a FROM xpk ORDER BY a", "xpk11|1;xpk3|4");
+    try expect("SELECT a FROM xfk", "1");
+    try sameState(&.{ "SELECT tableoid::regclass::text, a FROM xpk ORDER BY a", "SELECT a FROM xfk" });
+    reset();
+    try run("CREATE TABLE xt3 (f1 int PRIMARY KEY) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE xt3_p1 PARTITION OF xt3 FOR VALUES FROM (minvalue) TO (1)");
+    try run("CREATE TABLE xt3_p2 PARTITION OF xt3 FOR VALUES FROM (1) TO (maxvalue)");
+    try run("CREATE TABLE xt4 (f1 int REFERENCES xt3 DEFERRABLE INITIALLY DEFERRED)");
+    try run("INSERT INTO xt3 VALUES (-2), (-1), (0)");
+    try run("INSERT INTO xt4 VALUES (-2), (-1)");
+    const tx = try db.begin();
+    try statement(tx, "UPDATE xt3 SET f1 = f1 * -1");
+    if (db.prepareCommit(tx, &record)) |_| {
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        try check(err == error.ForeignKeyViolation);
+        const report = db.errorReport(err) orelse return error.DdlDmlContractFailed;
+        try same(report.text(.message), "update or delete on table \"xt3\" violates foreign key constraint \"xt4_f1_fkey\" on table \"xt4\"");
+        try same(report.text(.detail), "Key (f1)=(-2) is still referenced from table \"xt4\".");
+    }
+    db.abort(tx);
+    try expect("SELECT f1 FROM xt3 ORDER BY f1", "-2;-1;0");
 }
 
 /// Partitions that order their columns otherwise (ATTACH PARTITION of an
