@@ -4404,6 +4404,9 @@ pub fn Database(comptime config: Config) type {
         /// row copyBuild built.
         copy_result: ?*Result = null,
         copy_skip: bool = false,
+        /// The row copyBuild built last was refused by COPY's WHERE
+        /// (tuples_excluded, counted by the connection).
+        copy_excluded: bool = false,
         /// Referential actions' statement triggers (B11 wave 5): one entry
         /// per (referencing table, event) the running statement's actions
         /// reached (BEFORE STATEMENT fires once), with the write-set index
@@ -7335,6 +7338,7 @@ pub fn Database(comptime config: Config) type {
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
                     if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
+                    if (definition.settings) try self.alterAccessMethod(definition, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     // CREATE INDEX: the partitions that kept an equivalent
@@ -23323,6 +23327,26 @@ pub fn Database(comptime config: Config) type {
             create.extras.reloptions.len = @intCast(next.len);
         }
 
+        /// ALTER ... SET ACCESS METHOD (ATPrepSetAccessMethod): the
+        /// binder's name item becomes the method's OID item, as at CREATE.
+        fn alterAccessMethod(self: *Self, alter: *B.AlterTable, snap: Snapshot) Error!void {
+            const list = alter.extras.reloptions.slice();
+            const name = rel_settings.find(list, rel_settings.access_method_name_key) orelse return;
+            const found = self.accessMethodNamed(name, snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
+            if (found.kind != 't') return self.raiseWith(error.WrongObjectType).message("access method \"{s}\" is not of type {s}", .{ name, "TABLE" }).raise();
+            var cleared: [S.reloptions_capacity]u8 = undefined;
+            var without: rel_settings.Builder = .{ .out = &cleared };
+            try rel_settings.put(list, rel_settings.access_method_name_key, null, &without);
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var next: rel_settings.Builder = .{ .out = &bytes };
+            var digits: [16]u8 = undefined;
+            const keep = found.oid != catalog_module.heap_access_method or alter.extras.relkind == 'p';
+            try rel_settings.put(without.slice(), rel_settings.access_method_key, if (keep) std.fmt.bufPrint(&digits, "{d}", .{found.oid}) catch unreachable else null, &next);
+            @memcpy(alter.extras.reloptions.bytes[0..next.len], next.slice());
+            alter.extras.reloptions.len = @intCast(next.len);
+        }
+
         /// DROP ACCESS METHOD (RemoveObjects): a superuser; built-in methods
         /// are pinned; relations using a table method depend on it.
         fn dropAccessMethods(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
@@ -30283,6 +30307,7 @@ pub fn Database(comptime config: Config) type {
         /// Views computed from live server state (never on a detached read).
         fn monitorView(view: catalog_module.View) bool {
             return switch (view) {
+                .pg_stat_progress_copy,
                 .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
                 .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
                 .ramsql_stat_server, .ramsql_stat_memory => true,
@@ -35712,7 +35737,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE", snap);
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
-            if (alter.command == .alter_table) try self.tableRewriteEvent(slot, alter, source, snap);
+            if (alter.command == .alter_table or alter.command == .alter_materialized_view) try self.tableRewriteEvent(slot, alter, source, snap);
             var primary = false;
             for (alter.columns[0..alter.count]) |*column| primary = primary or column.primary_key;
             for (alter.constraints[0..alter.constraint_count]) |*constraint| primary = primary or constraint.kind == .primary;
@@ -40410,6 +40435,7 @@ pub fn Database(comptime config: Config) type {
             const copy = try self.parseCopy(source);
             const options = try self.copyOptions(&copy);
             try self.copyStart(slot, options.freeze);
+            self.copy_excluded = false;
             var described = false;
             self.copyBuildRow(slot, table_index, source, &copy, &options, fields, at, out, &described) catch |err| {
                 if (!described) self.copyContext(err, table_index, at, .line, "", "");
@@ -40606,7 +40632,26 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             ctx.row = cells;
             const verdict = try E.eval(&ctx, bound.where);
-            if (!(verdict == .boolean and verdict.boolean)) self.copy_skip = true;
+            if (!(verdict == .boolean and verdict.boolean)) {
+                self.copy_skip = true;
+                self.copy_excluded = true;
+            }
+        }
+
+        /// The engine's part of an open COPY FROM's progress (its bytes and
+        /// excluded rows are the connection's); null without one.
+        pub fn copyProgress(self: *const Self, slot: u16) ?activity.Copy {
+            if (!self.copyActive(slot)) return null;
+            const tx = &self.txs[slot];
+            return .{ .relation = self.tables[tx.copy_table.?].oid, .tuples_processed = tx.copy_rows, .tuples_skipped = tx.copy_skipped };
+        }
+
+        /// The size of a COPY FROM file just opened (0: not told).
+        pub fn copyFileSize(self: *Self, handle: usize) Error!u64 {
+            const files = self.large_object_files orelse return 0;
+            const size = files.size orelse return 0;
+            return size(handle) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not stat COPY file: Input/output error", .{}).raise();
         }
 
         /// ON_ERROR IGNORE: the row is skipped (counted; a verbose NOTICE
@@ -46777,13 +46822,28 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// The simple query reads one of the firing trigger's REFERENCING
+        /// transition tables (Binder.transitionOf).
+        fn namesTransition(frame: ?*const R.Frame, text: []const u8, query: *const A.Select) bool {
+            const variables = &(frame orelse return false).variables;
+            if (variables.transition_old.len == 0 and variables.transition_new.len == 0) return false;
+            const from = query.from orelse return false;
+            if (from.schema != null) return false;
+            const name = identName(text, from.name);
+            return (variables.transition_old.len != 0 and types.same(name.slice(), variables.transition_old.slice())) or
+                (variables.transition_new.len != 0 and types.same(name.slice(), variables.transition_new.slice()));
+        }
+
         fn subStatement(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging, portal: ?*PortalStaging) Error!usize {
             // A query that locks rows (FOR UPDATE / SHARE), or a portal's
             // simple query (WHERE CURRENT OF needs its rowids), runs on the
             // row-locking select path (B11 wave 6).
             if (parsed.* == .select and !read_only and staging == null) {
                 const query = &self.workspace.pool().queries[parsed.select];
-                if (query.lock.strength != .none or (portal != null and query.order_count == 0)) return self.lockingSelect(slot, text, parsed, snap, capture, portal);
+                // A firing trigger's transition table is no stored relation:
+                // the general engine reads it (insert_conflict's FOR loop).
+                const ephemeral = query.lock.strength == .none and namesTransition(self.routine_frame, text, query);
+                if (query.lock.strength != .none or (portal != null and query.order_count == 0 and !ephemeral)) return self.lockingSelect(slot, text, parsed, snap, capture, portal);
             }
             if (parsed.* == .select) {
                 const top = parsed.select;
@@ -50946,9 +51006,16 @@ pub fn Database(comptime config: Config) type {
                 const new = &alter.columns[column];
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
+            // Another access method (AT_REWRITE_ACCESS_METHOD): 8. A
+            // partitioned table has no rows to rewrite.
+            if (alter.settings and source.relkind != 'p') {
+                const method = if (rel_settings.find(alter.extras.reloptions.slice(), rel_settings.access_method_key)) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
+                if (method != self.relationAccessMethod(source.oid)) reason |= 8;
+            }
             if (reason == 0) return;
-            var state: EventState = .{ .event = .table_rewrite, .tag = "ALTER TABLE", .before = snap, .after = snap, .rewrite_oid = source.oid, .rewrite_reason = reason };
-            try self.fireEventTriggers(slot, .table_rewrite, "ALTER TABLE", snap, &state);
+            const tag: []const u8 = if (alter.command == .alter_materialized_view) "ALTER MATERIALIZED VIEW" else "ALTER TABLE";
+            var state: EventState = .{ .event = .table_rewrite, .tag = tag, .before = snap, .after = snap, .rewrite_oid = source.oid, .rewrite_reason = reason };
+            try self.fireEventTriggers(slot, .table_rewrite, tag, snap, &state);
         }
 
         /// The command tag of a DDL statement when some event trigger
@@ -56629,6 +56696,7 @@ pub fn Database(comptime config: Config) type {
                 .state = .active,
                 .query = activity.clipQuery(self.activity_query),
                 .slot = self.seq_slot,
+                .copy = self.copyProgress(self.seq_slot),
             };
         }
 
@@ -56656,6 +56724,31 @@ pub fn Database(comptime config: Config) type {
                     try self.eachSession(.{ .context = &visitor, .each = &Visitor.each });
                 },
                 .pg_locks => try self.lockRows(sink),
+                // pg_stat_get_progress_info('COPY') as the view shows it.
+                .pg_stat_progress_copy => {
+                    const Visitor = struct {
+                        db: *Self,
+                        sink: *X.RowSink,
+                        fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                            const visitor: *@This() = @ptrCast(@alignCast(context));
+                            const copy = &(session.copy orelse return);
+                            var row: [11]Cell = @splat(.null_value);
+                            row[0] = intCell(session.pid);
+                            row[1] = intCell(session.database_oid);
+                            row[2] = nameCell(session.database);
+                            if (visitor.db.statsVisible(session.role)) {
+                                row[3] = intCell(copy.relation);
+                                row[4] = nameCell("COPY FROM");
+                                row[5] = nameCell(if (copy.file) "FILE" else "PIPE");
+                                for ([_]u64{ copy.bytes_processed, copy.bytes_total, copy.tuples_processed, copy.tuples_excluded, copy.tuples_skipped }, row[6..]) |value, *cell|
+                                    cell.* = intCell(@intCast(value));
+                            }
+                            try visitor.sink.add(&row);
+                        }
+                    };
+                    var visitor: Visitor = .{ .db = self, .sink = sink };
+                    try self.eachSession(.{ .context = &visitor, .each = &Visitor.each });
+                },
                 .pg_stat_database => {
                     const Counter = struct {
                         oid: u32,

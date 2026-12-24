@@ -3432,6 +3432,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const close = try self.copyError(db, w, err);
                 return .{ .consumed = offset + n, .written = w.at, .close = close };
             };
+            if (comptime @hasDecl(DB, "copyReceived")) db.copyReceived(fed.used);
             self.copy.remaining -= fed.used;
             return .{ .consumed = offset + fed.used, .blocked = fed.blocked };
         }

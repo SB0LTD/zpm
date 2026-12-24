@@ -27351,7 +27351,7 @@ pub fn Binder(comptime config: types.Config) type {
             out.rewrite_source = context.source;
             for (context.pool.actionsOf(alter.actions)) |*action| {
                 if (materialized) switch (action.*) {
-                    .rename_table, .rename_column, .set_schema => {},
+                    .rename_table, .rename_column, .set_schema, .set_access_method => {},
                     else => return error.UnsupportedStatement,
                 };
             }
@@ -27417,6 +27417,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
                 },
+                // A materialized view's: bindSettings below.
+                .set_access_method => if (!materialized) return fail(context, error.WrongObjectType).message("ALTER action SET ACCESS METHOD cannot be performed on relation \"{s}\"", .{entry.name.slice()})
+                    .detail("This operation is not supported for views.", .{}).raise(),
                 // ATSimplePermissions (alter_table_type_to_string).
                 .set_not_null, .drop_not_null, .drop_column => {
                     const what: []const u8 = switch (action.*) {
@@ -27429,6 +27432,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => return error.WrongObjectType,
             };
+            if (materialized) try bindSettings(context, alter, entry, out);
             return;
         }
 
@@ -27794,6 +27798,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // REPLICA IDENTITY takes partitioned tables and never
                 // recurses (ATSimplePermissions ATT_PARTITIONED_TABLE).
                 .replica_identity => true,
+                // The method its later partitions take (no recursion).
+                .set_access_method => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -28417,7 +28423,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .legacy_attribute_options => {},
                 // Relation settings: bindSettings after the column changes.
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
                 .add_constraint => |constraint_index| {
                     if (skipped_constraints != 0) {
                         skipped_constraints -= 1;
@@ -29132,7 +29138,7 @@ pub fn Binder(comptime config: types.Config) type {
             const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings, .of_type, .not_of => any = true,
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .column_settings, .of_type, .not_of => any = true,
                 .column_option => |*option| any = any or storageLetter(option.option) != null,
                 else => {},
             };
@@ -29157,7 +29163,24 @@ pub fn Binder(comptime config: types.Config) type {
                 try RS.putColumnSetting(list.slice(), position + 1, 's', null, &next);
                 list = next;
             }
+            var method_set = false;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                // ATPrepSetAccessMethod: the name (DEFAULT: heap, the only
+                // default_table_access_method; none for a partitioned
+                // table), resolved by the Database.
+                .set_access_method => |method| {
+                    if (method_set) return fail(context, error.Syntax).message("cannot have multiple SET ACCESS METHOD subcommands", .{}).raise();
+                    method_set = true;
+                    var name: V.Name = .{};
+                    var value: ?[]const u8 = if (entry.relkind == 'p') null else "heap";
+                    if (method) |ident| {
+                        name = toName(context, ident);
+                        value = name.slice();
+                    }
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), if (value == null) RS.access_method_key else RS.access_method_name_key, value, &next);
+                    list = next;
+                },
                 // ATExecSetStorage: attstorage (DEFAULT: the type's own).
                 .column_option => |*option| if (storageLetter(option.option)) |letter| {
                     const column_name = toName(context, option.column);

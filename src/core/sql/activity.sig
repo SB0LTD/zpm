@@ -34,6 +34,19 @@ pub fn stateText(state: State) []const u8 {
     };
 }
 
+/// An open COPY FROM as pg_stat_progress_copy shows it.
+pub const Copy = struct {
+    relation: u32 = 0,
+    /// FROM 'file' (its size in bytes_total); else the client's stream.
+    file: bool = false,
+    bytes_processed: u64 = 0,
+    bytes_total: u64 = 0,
+    tuples_processed: u64 = 0,
+    /// Rows its WHERE refused, and rows ON_ERROR IGNORE skipped.
+    tuples_excluded: u64 = 0,
+    tuples_skipped: u64 = 0,
+};
+
 /// One client session as pg_stat_activity shows it. Slices stay valid
 /// during the `Visit` call that receives the session.
 pub const Session = struct {
@@ -64,6 +77,8 @@ pub const Session = struct {
     /// The engine transaction slot of the session's open or parked
     /// transaction in `database_oid`'s engine (pg_locks pid, wait events).
     slot: ?u16 = null,
+    /// The session's open COPY FROM.
+    copy: ?Copy = null,
     backend_type: []const u8 = "client backend",
 };
 

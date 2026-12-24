@@ -589,6 +589,14 @@ pub const StreamFile = struct {
         } else return error.UnsupportedPlatform;
     }
 
+    /// The file's length; reading starts at its first byte again.
+    pub fn size(token: usize) Error!u64 {
+        var file: File = .{ .handle = handle(token) };
+        const bytes = try file.length();
+        if (!sb0) _ = try file.seek(0, 0);
+        return bytes;
+    }
+
     pub fn write(token: usize, input: []const u8) Error!void {
         var file: File = .{ .handle = handle(token) };
         try file.writeAll(input);

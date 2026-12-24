@@ -1400,6 +1400,9 @@ pub fn Store(comptime Raw: type) type {
             /// The open COPY FROM runs in an implicit transaction.
             copy_implicit: bool = false,
             copy_rows: usize = 0,
+            /// pg_stat_progress_copy: the bytes and excluded rows of the
+            /// open COPY FROM, and its file's size.
+            copy_progress: struct { file: bool = false, bytes: u64 = 0, total: u64 = 0, excluded: u64 = 0 } = .{},
             /// The COPY FROM row being inserted (kept while it is parked).
             copy_row: Raw.Row = .{},
             /// Engine session state: transaction-mode defaults, engine
@@ -1472,6 +1475,15 @@ pub fn Store(comptime Raw: type) type {
                 out.state_change_us = self.state_change_us;
                 out.query = self.activity_query[0..self.activity_query_len];
                 out.slot = self.tx;
+                if (comptime @hasDecl(Raw, "copyProgress") and @hasField(@TypeOf(out.*), "copy")) {
+                    if (self.tx) |slot| out.copy = self.store.database.copyProgress(slot);
+                    if (out.copy) |*copy| {
+                        copy.file = self.copy_progress.file;
+                        copy.bytes_processed = self.copy_progress.bytes;
+                        copy.bytes_total = self.copy_progress.total;
+                        copy.tuples_excluded = self.copy_progress.excluded;
+                    }
+                }
             }
 
             /// Keeps the statement's text for pg_stat_activity (clipped on a
@@ -3679,6 +3691,7 @@ pub fn Store(comptime Raw: type) type {
                     self.cancel_requested = false;
                     self.copy_implicit = implicit;
                     self.copy_rows = 0;
+                    self.copy_progress = .{};
                     return info;
                 }
                 if (self.failed) return error.TransactionFailed;
@@ -3705,7 +3718,13 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.copy_implicit = implicit;
                 self.copy_rows = 0;
+                self.copy_progress = .{};
                 return info;
+            }
+
+            /// Bytes of the client's copy stream (pg_stat_progress_copy).
+            pub fn copyReceived(self: *Connection, count: usize) void {
+                self.copy_progress.bytes += count;
             }
 
             /// One data row (fields in COPY column order, null = NULL).
@@ -3735,6 +3754,9 @@ pub fn Store(comptime Raw: type) type {
                     self.terminal(self.copy_implicit);
                     return err;
                 };
+                if (comptime @hasField(Raw, "copy_excluded")) {
+                    if (self.db().copy_excluded) self.copy_progress.excluded += 1;
+                }
                 return self.insertCopyRowAt(slot, at);
             }
 
@@ -3817,11 +3839,21 @@ pub fn Store(comptime Raw: type) type {
             /// COPY FROM / TO 'file': the engine's file streams (the
             /// server's, setLargeObjectFiles), worded as PostgreSQL's.
             pub fn copyFileOpen(self: *Connection, path: []const u8, writing: bool) !usize {
-                return self.db().copyFileOpen(path, writing);
+                const handle = try self.db().copyFileOpen(path, writing);
+                if (comptime @hasDecl(Raw, "copyFileSize")) if (!writing) {
+                    self.copy_progress.file = true;
+                    self.copy_progress.total = self.db().copyFileSize(handle) catch |err| {
+                        self.db().copyFileClose(handle, true) catch {};
+                        return err;
+                    };
+                };
+                return handle;
             }
 
             pub fn copyFileRead(self: *Connection, handle: usize, output: []u8) !usize {
-                return self.db().copyFileRead(handle, output);
+                const count = try self.db().copyFileRead(handle, output);
+                self.copy_progress.bytes += count;
+                return count;
             }
 
             pub fn copyFileWrite(self: *Connection, handle: usize, bytes: []const u8) !void {
