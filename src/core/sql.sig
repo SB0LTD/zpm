@@ -26500,6 +26500,28 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// pg_get_functiondef of the LANGUAGE sql operator functions that
+        /// system_functions.sql defines as `RETURN $2 + $1` (the
+        /// commutated date/time additions); other built-ins are C (null).
+        fn builtinSqlOperatorDefinition(op: *const operator_catalog.Operator, out: []u8) Error!?usize {
+            const commuted = [_]u32{ 1296, 1298, 1848, 2546, 2547, 2548, 2549, 2550 };
+            if (std.mem.indexOfScalar(u32, &commuted, op.function_oid) == null) return null;
+            var writer: CatalogTextWriter = .{ .out = out };
+            writer.add("CREATE OR REPLACE FUNCTION pg_catalog.");
+            writer.add(op.function_name);
+            writer.add("(");
+            writer.add(try functionTypeName(op.left));
+            writer.add(", ");
+            writer.add(try functionTypeName(op.right));
+            writer.add(")\n RETURNS ");
+            writer.add(try functionTypeName(op.result));
+            writer.add("\n LANGUAGE sql\n ");
+            writer.add(if (op.volatility == 's') "STABLE" else "IMMUTABLE");
+            writer.add(" PARALLEL SAFE STRICT COST 1\nRETURN ($2 + $1)\n");
+            if (writer.shortened) return error.TextCapacity;
+            return writer.len;
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             // pg_get_function_sqlbody: a RETURN / BEGIN ATOMIC body.
             if (kind == .function_sqlbody) {
@@ -26530,7 +26552,7 @@ pub fn Database(comptime config: Config) type {
             } else if (operatorFunction(oid)) |op| {
                 // An operator's implementation function (int4pl ...): its
                 // pg_proc row lists the operator's operand types.
-                if (kind == .function_definition) return null;
+                if (kind == .function_definition) return builtinSqlOperatorDefinition(op, out);
                 operator_args = .{ op.left, op.right };
                 args = if (op.left == 0) operator_args[1..2] else operator_args[0..2];
                 result = op.result;
