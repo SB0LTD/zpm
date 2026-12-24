@@ -1070,6 +1070,21 @@ fn roundNineteen() !void {
     try sameState(&.{ "SELECT * FROM g19", "SELECT f1, f2, f3 FROM gp19 ORDER BY f2" });
 }
 
+/// A row variable without a row is NULL (PLpgSQL_rec with no tuple:
+/// generated_stored.sql's gtest_trigger_func), and a partitioned table the
+/// statement uses refuses ATTACH from its trigger (alter_table.sql).
+fn round20Records() !void {
+    reset();
+    try run("CREATE TABLE rl (what text)");
+    try run("CREATE TABLE rt (a int)");
+    try run("CREATE FUNCTION rf() RETURNS TRIGGER LANGUAGE plpgsql AS $$BEGIN INSERT INTO rl VALUES (TG_OP || ' ' || coalesce(OLD::text, 'null') || ' ' || coalesce(NEW::text, 'null')); RETURN NULL; END$$");
+    try run("CREATE TRIGGER rg AFTER INSERT OR UPDATE OR DELETE ON rt FOR EACH ROW EXECUTE FUNCTION rf()");
+    try run("INSERT INTO rt VALUES (1)");
+    try run("UPDATE rt SET a = 2");
+    try run("DELETE FROM rt");
+    try expect("SELECT what FROM rl", "INSERT null (1);UPDATE (1) (2);DELETE (2) null");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -1088,5 +1103,6 @@ pub fn main() !void {
     try roundFourteen();
     try roundEighteen();
     try roundNineteen();
+    try round20Records();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

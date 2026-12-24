@@ -39048,9 +39048,9 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_snap = saved_snap;
             for (constraint.keyColumns(), constraint.refColumns()) |child, key| {
                 const column = &table.columns[child];
-                const target = &parent.columns[key];
-                if (!B.foreignCastNeeded(column, target) or cells[child] == .null_value) continue;
-                const target_oid = if (columnTypeOid(target) != 0) columnTypeOid(target) else types.typeOid(target.data_type);
+                const key_column = &parent.columns[key];
+                if (!B.foreignCastNeeded(column, key_column) or cells[child] == .null_value) continue;
+                const target_oid = if (columnTypeOid(key_column) != 0) columnTypeOid(key_column) else types.typeOid(key_column.data_type);
                 const cast = self.objects.findCast(@intCast(column.typmod), target_oid, snap) orelse return error.UndefinedFunction;
                 const function = self.objects.casts[cast].function;
                 const index = for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, position| {
@@ -39088,14 +39088,14 @@ pub fn Database(comptime config: Config) type {
             out.add(parent.name.slice());
             out.add("\" x");
             for (constraint.keyColumns(), constraint.refColumns(), 1..) |child, key, position| {
-                const target = &parent.columns[key];
+                const key_column = &parent.columns[key];
                 out.add(if (position == 1) " WHERE \"" else " AND \"");
-                out.add(target.name.slice());
+                out.add(key_column.name.slice());
                 out.add("\" OPERATOR(pg_catalog.=) $");
                 out.number(position);
-                if (!B.foreignCastNeeded(&table.columns[child], target)) continue;
+                if (!B.foreignCastNeeded(&table.columns[child], key_column)) continue;
                 out.add("::pg_catalog.");
-                out.add(@tagName(types.typeOfData(target.data_type)));
+                out.add(@tagName(types.typeOfData(key_column.data_type)));
             }
             out.add(" FOR KEY SHARE OF x");
         }

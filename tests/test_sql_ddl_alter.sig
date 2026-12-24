@@ -2098,6 +2098,229 @@ fn round19Near() !void {
     try expect("SELECT name, default_version FROM pg_available_extensions() WHERE name = 'plpgsql'", "plpgsql|1.0");
 }
 
+/// As statementFails, with PostgreSQL's message; the transaction is rolled back.
+fn statementSays(slot: u16, source: []const u8, wanted: anyerror, message: []const u8) !void {
+    try statementFails(slot, source, wanted);
+    const report = db.errorReport(wanted) orelse return error.DdlAlterContractFailed;
+    try same(report.text(.message), message);
+    db.abort(slot);
+}
+
+fn positionOf(source: []const u8, needle: []const u8) usize {
+    return std.mem.lastIndexOf(u8, source, needle).? + 1;
+}
+
+/// Pending trigger events refuse DDL (foreign_key.sql, CheckTableNotInUse).
+fn round20Pending() !void {
+    reset();
+    try run("CREATE TABLE pk2 (f1 int PRIMARY KEY)");
+    try run("CREATE TABLE fk2 (f1 int REFERENCES pk2 DEFERRABLE INITIALLY DEFERRED)");
+    try run("INSERT INTO pk2 VALUES (1)");
+    const first = try db.begin();
+    try statement(first, "INSERT INTO fk2 VALUES (2)");
+    try statementSays(first, "ALTER TABLE fk2 DROP CONSTRAINT fk2_f1_fkey", error.ObjectInUse, "cannot ALTER TABLE \"fk2\" because it has pending trigger events");
+    const second = try db.begin();
+    try statement(second, "DELETE FROM pk2 WHERE f1 = 1");
+    try statementSays(second, "ALTER TABLE fk2 DROP CONSTRAINT fk2_f1_fkey", error.ObjectInUse, "cannot ALTER TABLE \"pk2\" because it has pending trigger events");
+    // SET CONSTRAINTS ALL IMMEDIATE runs the events: nothing is pending.
+    const third = try db.begin();
+    try statement(third, "INSERT INTO fk2 VALUES (1)");
+    try statement(third, "SET CONSTRAINTS ALL IMMEDIATE");
+    try statement(third, "ALTER TABLE fk2 DROP CONSTRAINT fk2_f1_fkey");
+    try commit(third);
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid = 'fk2'::regclass", "0");
+    // "ensure we check partitions are not used when dropping constraints".
+    try run("CREATE TABLE tbl1 (f1 int PRIMARY KEY)");
+    try run("CREATE TABLE tbl2 (f1 int REFERENCES tbl1 DEFERRABLE INITIALLY DEFERRED) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE tbl2_p1 PARTITION OF tbl2 FOR VALUES FROM (minvalue) TO (maxvalue)");
+    try run("INSERT INTO tbl1 VALUES (1)");
+    const fourth = try db.begin();
+    try statement(fourth, "INSERT INTO tbl2 VALUES (1)");
+    try statementSays(fourth, "ALTER TABLE tbl2 DROP CONSTRAINT tbl2_f1_fkey", error.ObjectInUse, "cannot ALTER TABLE \"tbl2_p1\" because it has pending trigger events");
+}
+
+/// Foreign keys through a cast function, and column list errors (foreign_key.sql).
+fn round20ForeignKeys() !void {
+    reset();
+    try run("CREATE TYPE fke AS ENUM ('one', 'two')");
+    try run("CREATE FUNCTION fke_int(fke) RETURNS int4 AS 'SELECT CASE WHEN $1 = ''one'' THEN 1 ELSE 2 END' LANGUAGE sql IMMUTABLE STRICT");
+    try run("CREATE CAST (fke AS int4) WITH FUNCTION fke_int(fke) AS IMPLICIT");
+    try run("CREATE TABLE pkt (p int PRIMARY KEY)");
+    try run("INSERT INTO pkt VALUES (1)");
+    try run("CREATE TABLE fkt (f fke REFERENCES pkt, n int)");
+    try run("INSERT INTO fkt VALUES ('one', 1), (NULL, 2)");
+    try rejectsSaying("INSERT INTO fkt VALUES ('two', 3)", error.ForeignKeyViolation, "insert or update on table \"fkt\" violates foreign key constraint \"fkt_f_fkey\"", "Key (f)=(two) is not present in table \"pkt\".", "SELECT count(*) FROM fkt", "2");
+    try rejectsSaying("DELETE FROM pkt", error.ForeignKeyViolation, "update or delete on table \"pkt\" violates foreign key constraint \"fkt_f_fkey\" on table \"fkt\"", "Key (p)=(1) is still referenced from table \"fkt\".", "SELECT count(*) FROM pkt", "1");
+    try run("UPDATE fkt SET n = 5");
+    try sameState(&.{"SELECT f, n FROM fkt ORDER BY 1"});
+    const listed = "CREATE TABLE fkl (tid int, foo int, FOREIGN KEY (tid) REFERENCES pkt ON UPDATE SET NULL (foo))";
+    try rejectsAt(listed, error.UnsupportedStatement, positionOf(listed, "ON UPDATE"));
+}
+
+/// LIKE's copies (create_table_like.sql).
+fn round20Like() !void {
+    reset();
+    try run("CREATE TABLE inhz (xx text DEFAULT 'text', yy int UNIQUE)");
+    try run("CREATE TABLE inhg (x text UNIQUE, LIKE inhz INCLUDING INDEXES)");
+    try run("INSERT INTO inhg (xx, yy, x) VALUES ('test', 5, 10), ('test', 10, 15)");
+    // The table's own index comes before the copied ones.
+    try rejectsSaying("INSERT INTO inhg (xx, yy, x) VALUES ('foo', 10, 15)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"inhg_x_key\"", "Key (x)=(15) already exists.", "SELECT count(*) FROM inhg", "2");
+    reset();
+    try run("CREATE TABLE ctlt1 (a text CHECK (length(a) > 2) PRIMARY KEY, b text)");
+    try run("CREATE TABLE ctlt2 (c text NOT NULL)");
+    try run("CREATE STATISTICS ctlt1_a_b_stat ON a, b FROM ctlt1");
+    try run("COMMENT ON STATISTICS ctlt1_a_b_stat IS 'ab stats'");
+    try run("COMMENT ON COLUMN ctlt1.a IS 'A'");
+    try run("COMMENT ON CONSTRAINT ctlt1_a_check ON ctlt1 IS 't1_a_check'");
+    try run("COMMENT ON COLUMN ctlt2.c IS 'C'");
+    try run("COMMENT ON CONSTRAINT ctlt2_c_not_null ON ctlt2 IS 't2_c_not_null'");
+    try run("CREATE TABLE ctlt12_comments (LIKE ctlt1 INCLUDING COMMENTS, LIKE ctlt2 INCLUDING COMMENTS)");
+    try expect("SELECT conname, description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt12_comments'::regclass", "ctlt2_c_not_null|t2_c_not_null");
+    try expect("SELECT col_description('ctlt12_comments'::regclass, 1), col_description('ctlt12_comments'::regclass, 3)", "A|C");
+    try run("CREATE TABLE ctlt_all (LIKE ctlt1 INCLUDING ALL)");
+    try expect("SELECT s.stxname, objsubid, description FROM pg_description, pg_statistic_ext s WHERE classoid = 'pg_statistic_ext'::regclass AND objoid = s.oid AND s.stxrelid = 'ctlt_all'::regclass", "ctlt_all_a_b_stat|0|ab stats");
+    try expect("SELECT conname, description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt_all'::regclass", "ctlt1_a_check|t1_a_check");
+    try run("DROP STATISTICS ctlt_all_a_b_stat");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 'pg_statistic_ext'::regclass", "1");
+    try sameState(&.{"SELECT objsubid, description FROM pg_description ORDER BY objoid, objsubid"});
+    // LIKE a composite type.
+    try run("CREATE TYPE ctlty1 AS (a int, b text)");
+    try run("CREATE TABLE ctlt10 (z int, LIKE ctlty1)");
+    try expect("SELECT attname, atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'ctlt10'::regclass AND attnum > 0 ORDER BY attnum", "z|integer;a|integer;b|text");
+}
+
+/// Partition bound error positions (create_table.sql, partition_range_bsearch).
+fn round20Bounds() !void {
+    reset();
+    try run("CREATE TABLE rp2 (a int) PARTITION BY RANGE (a)");
+    const empty = "CREATE TABLE fp PARTITION OF rp2 FOR VALUES FROM (1) TO (0)";
+    try rejectsAt(empty, error.InvalidObjectDefinition, positionOf(empty, "1) TO"));
+    try run("CREATE TABLE part0 PARTITION OF rp2 FOR VALUES FROM (minvalue) TO (1)");
+    try run("CREATE TABLE part1 PARTITION OF rp2 FOR VALUES FROM (1) TO (10)");
+    try run("CREATE TABLE part2 PARTITION OF rp2 FOR VALUES FROM (20) TO (30)");
+    const low = "CREATE TABLE fp PARTITION OF rp2 FOR VALUES FROM (-1) TO (1)";
+    try rejectsAt(low, error.InvalidObjectDefinition, positionOf(low, "-1"));
+    const high = "CREATE TABLE fp PARTITION OF rp2 FOR VALUES FROM (10) TO (30)";
+    try rejectsAt(high, error.InvalidObjectDefinition, positionOf(high, "30"));
+}
+
+/// Expressions naming a row type refuse ALTER ... TYPE (alter_column_type.sql).
+fn round20RowTypes() !void {
+    reset();
+    const none = "SELECT 1";
+    const E = error.UnsupportedStatement;
+    try run("CREATE TABLE attbl (a numeric)");
+    const change = "ALTER TABLE attbl ALTER COLUMN a TYPE bigint";
+    try run("CREATE TABLE atref (b text DEFAULT '(1)'::attbl)");
+    try rejectsSaying(change, E, "cannot alter table \"attbl\" because default value for column b of table atref uses its row type", null, none, "1");
+    try run("DROP TABLE atref");
+    try run("CREATE TABLE atref (data text)");
+    try run("CREATE INDEX atref_idx ON atref ((('(1)'::attbl).a + length(data)))");
+    try rejectsSaying(change, E, "cannot alter table \"attbl\" because index atref_idx uses its row type", null, none, "1");
+    try run("DROP TABLE atref");
+    try run("CREATE TABLE atref (x int, y text, CHECK (y::text = '(1)'::attbl::text))");
+    try rejectsSaying(change, E, "cannot alter table \"attbl\" because constraint atref_y_check on table atref uses its row type", null, none, "1");
+    try run("DROP TABLE atref");
+    try run("CREATE FUNCTION atref_func(p attbl DEFAULT '(1)') RETURNS attbl IMMUTABLE LANGUAGE sql AS 'select p'");
+    try rejectsSaying(change, E, "cannot alter table \"attbl\" because function atref_func(attbl) uses its row type", null, none, "1");
+    try run("DROP FUNCTION atref_func");
+    try run("CREATE VIEW atrefview AS SELECT '1' AS a, (('(1)'::attbl = '(1)'::attbl)) AS b");
+    try rejectsSaying(change, E, "cannot alter table \"attbl\" because rule _RETURN on view atrefview uses its row type", null, none, "1");
+    try run("DROP VIEW atrefview");
+    // A string body, a signature and a function-only expression are no use.
+    try run("CREATE FUNCTION atconst() RETURNS attbl LANGUAGE sql IMMUTABLE AS 'SELECT ''(1)''::public.attbl'");
+    try run("CREATE TABLE atref (data text)");
+    try run("CREATE INDEX atref_idx ON atref (((atconst()).a + length(data)))");
+    try run(change);
+    try expect("SELECT atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'attbl'::regclass AND attname = 'a'", "bigint");
+    // ALTER TYPE ... ALTER ATTRIBUTE.
+    try run("CREATE TYPE atcomp AS (a int, b text)");
+    const attribute = "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text";
+    try run("CREATE DOMAIN atdomain AS atcomp DEFAULT ROW(333, 'x')::atcomp");
+    try rejectsSaying(attribute, E, "cannot alter type \"atcomp\" because type atdomain uses it", null, none, "1");
+    try run("DROP DOMAIN atdomain");
+    try run("CREATE TABLE ttbl (x int, y text)");
+    try run("CREATE INDEX ttbl_idx ON ttbl ((row(x, y)::atcomp))");
+    try rejectsSaying(attribute, E, "cannot alter type \"atcomp\" because column \"ttbl_idx.row\" uses it", null, none, "1");
+    try run("DROP INDEX ttbl_idx");
+    try run(attribute);
+    // SET EXPRESSION of a virtual column stores nothing (generated_virtual.sql).
+    try run("CREATE TABLE gt1 (a int, b text GENERATED ALWAYS AS ('hello') VIRTUAL, c text)");
+    try run("CREATE TABLE gt2 (x int, y gt1)");
+    try run("ALTER TABLE gt1 ALTER COLUMN b SET EXPRESSION AS ('hello1')");
+    try rejectsSaying("ALTER TABLE gt1 ALTER COLUMN b TYPE varchar", E, "cannot alter table \"gt1\" because column \"gt2.y\" uses its row type", null, none, "1");
+}
+
+/// ATTACH / DETACH PARTITION checks (alter_table.sql).
+fn round20Attach() !void {
+    reset();
+    try run("CREATE TABLE lp (a int NOT NULL, b text) PARTITION BY LIST (a)");
+    try run("CREATE TABLE pf (a int NOT NULL NO INHERIT, b text)");
+    const attached = "SELECT count(*) FROM pg_inherits";
+    try rejectsSaying("ALTER TABLE lp ATTACH PARTITION pf FOR VALUES IN (2)", error.InvalidObjectDefinition, "constraint \"pf_a_not_null\" conflicts with non-inherited constraint on child table \"pf\"", null, attached, "0");
+    try run("CREATE TABLE p1 PARTITION OF lp FOR VALUES IN (1)");
+    const tx = try db.begin();
+    try statementSays(tx, "ALTER TABLE lp DETACH PARTITION p1 CONCURRENTLY", error.ActiveSqlTransaction, "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block");
+    try run("CREATE TABLE pd PARTITION OF lp DEFAULT PARTITION BY LIST (b)");
+    try run("CREATE TABLE pd1 PARTITION OF pd FOR VALUES IN ('y')");
+    try rejectsSaying("ALTER TABLE lp DETACH PARTITION p1 CONCURRENTLY", error.ObjectNotInPrerequisiteState, "cannot detach partitions concurrently when a default partition exists", null, attached, "3");
+    // The violating default partition is the one holding the row.
+    try run("INSERT INTO lp VALUES (5, 'y')");
+    try run("CREATE TABLE p5 (LIKE lp)");
+    try rejectsSaying("ALTER TABLE lp ATTACH PARTITION p5 FOR VALUES IN (5)", error.CheckViolation, "updated partition constraint for default partition \"pd1\" would be violated by some row", null, attached, "3");
+}
+
+/// Generated columns: rules, functions they call, families (generated_stored.sql).
+fn round20Generated() !void {
+    reset();
+    try run("CREATE FUNCTION gf1(a int) RETURNS int AS 'SELECT a * 3' IMMUTABLE LANGUAGE sql");
+    try run("CREATE TABLE gt12 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (gf1(b)) STORED)");
+    try rejectsSaying("DROP FUNCTION gf1(int)", error.DependentObjects, "cannot drop function gf1(integer) because other objects depend on it", "column c of table gt12 depends on function gf1(integer)", "SELECT count(*) FROM pg_proc WHERE proname = 'gf1'", "1");
+    try run("CREATE TABLE gtr (a int, b int GENERATED ALWAYS AS (a * 2) STORED)");
+    try run("CREATE TABLE gtr_log (op text, old_b int, new_b int)");
+    try run("CREATE RULE gtr_ins AS ON INSERT TO gtr DO ALSO INSERT INTO gtr_log VALUES ('INS', NULL, new.b)");
+    try run("CREATE RULE gtr_upd AS ON UPDATE TO gtr DO ALSO INSERT INTO gtr_log VALUES ('UPD', old.b, new.b)");
+    try run("INSERT INTO gtr (a) VALUES (1)");
+    try run("UPDATE gtr SET a = 10");
+    try expect("SELECT op, old_b, new_b FROM gtr_log ORDER BY op", "INS|NULL|2;UPD|2|20");
+    try sameState(&.{"SELECT op, old_b, new_b FROM gtr_log ORDER BY op"});
+}
+
+/// Family recursion, dependent partitions, key images and ON COMMIT DROP.
+fn round20Families() !void {
+    reset();
+    // A volatile default takes a value per row, in the children too.
+    try run("CREATE TABLE fp (a int)");
+    try run("CREATE TABLE fc () INHERITS (fp)");
+    try run("INSERT INTO fp VALUES (1), (2)");
+    try run("INSERT INTO fc VALUES (3), (4)");
+    try run("ALTER TABLE fp ADD COLUMN r float8 DEFAULT random()");
+    try expect("SELECT count(*), count(DISTINCT r) FROM fp", "4|4");
+    try run("ALTER TABLE fp ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED");
+    try expect("SELECT a, g FROM fp ORDER BY a", "1|2;2|4;3|6;4|8");
+    try sameState(&.{"SELECT a, r, g FROM fp ORDER BY a"});
+    // RESTRICT names the statement's table (reportDependentObjects).
+    try run("CREATE TABLE dp (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE dp1 PARTITION OF dp FOR VALUES IN (1)");
+    try run("CREATE VIEW dv AS SELECT a FROM dp1");
+    try rejectsSaying("DROP TABLE dp", error.DependentObjects, "cannot drop table dp because other objects depend on it", "view dv depends on table dp1", "SELECT count(*) FROM pg_class WHERE relname IN ('dp', 'dp1', 'dv')", "3");
+    // ri_KeysEqual compares images: 1.0 to 1.00 cascades.
+    try run("CREATE TABLE np (a numeric PRIMARY KEY)");
+    try run("CREATE TABLE nf (a numeric REFERENCES np ON UPDATE CASCADE)");
+    try run("INSERT INTO np VALUES (1.0)");
+    try run("INSERT INTO nf VALUES (1.0)");
+    try run("UPDATE np SET a = 1.00");
+    try expect("SELECT a::text FROM nf", "1.00");
+    // Deferred checks run before the ON COMMIT DROP tables go.
+    const tx = try db.begin();
+    try statement(tx, "CREATE TEMP TABLE tp (a int PRIMARY KEY) ON COMMIT DROP");
+    try statement(tx, "CREATE TEMP TABLE tf (a int REFERENCES tp DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP");
+    try statement(tx, "INSERT INTO tf VALUES (1)");
+    try statement(tx, "INSERT INTO tp VALUES (1)");
+    try commit(tx);
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('tp', 'tf')", "0");
+}
+
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
@@ -2141,5 +2364,13 @@ pub fn main() !void {
     try round16Partitions();
     try round17Ddl();
     try round19Near();
+    try round20Pending();
+    try round20ForeignKeys();
+    try round20Like();
+    try round20Bounds();
+    try round20RowTypes();
+    try round20Attach();
+    try round20Generated();
+    try round20Families();
     std.debug.print("contract-sql-ddl-alter: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
