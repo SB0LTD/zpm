@@ -739,7 +739,7 @@ fn foreignKeyClones() !void {
     try rejectsSaying("DELETE FROM cpk WHERE a = 12", error.ForeignKeyViolation, "update or delete on table \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\" on table \"cfk\"",
         "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT count(*) FROM cpk", "2");
     try rejectsSaying("ALTER TABLE cpk2 DETACH PARTITION cpk21", error.ForeignKeyViolation, "removing partition \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\"",
-        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'cpk21'::regclass", "1");
+        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT relispartition FROM pg_class WHERE relname = 'cpk21'", "t");
     try rejectsSaying("ALTER TABLE cfk DROP CONSTRAINT cfk_a_fkey_1", error.InvalidTableDefinition, "cannot drop inherited constraint \"cfk_a_fkey_1\" of relation \"cfk\"", null,
         "SELECT count(*) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "1");
     try rejectsSaying("ALTER TABLE cfk ALTER CONSTRAINT cfk_a_fkey_1 DEFERRABLE", error.ObjectNotInPrerequisiteState, "cannot alter constraint \"cfk_a_fkey_1\" on relation \"cfk\"",
