@@ -7955,6 +7955,9 @@ pub fn Database(comptime config: Config) type {
             }
             const target_table = &self.tables[destination];
             if (inserted) {
+                // The destination's own generation expressions
+                // (ExecComputeStoredGenerated on the destination).
+                if (self.ownGenerationFlags(update.table, destination)) |flags| try self.leafGenerated(ctx, destination, &flags, cells, snap);
                 // The destination's NOT NULL and CHECK constraints.
                 for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
                     if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
@@ -36700,6 +36703,16 @@ pub fn Database(comptime config: Config) type {
             const root = &self.tables[root_index];
             const leaf = &self.tables[leaf_index];
             try D.generatedRow(ctx, root, derived, cells);
+            if (self.ownGenerationFlags(root_index, leaf_index)) |flags| {
+                if (sameLayout(root, leaf)) {
+                    try self.leafGenerated(ctx, leaf_index, &flags, cells, snap);
+                } else {
+                    var leaf_cells: E.Row = undefined;
+                    remapRow(root, leaf, cells, &leaf_cells);
+                    try self.leafGenerated(ctx, leaf_index, &flags, &leaf_cells, snap);
+                    remapRow(leaf, root, &leaf_cells, cells);
+                }
+            }
             try D.routedNotNull(&self.session, root, leaf, cells, ctx.modified_columns);
             var failed: ?*const S.Constraint = if (derived.checks) |checks| try D.failedCheck(ctx, root, checks, cells, null) else null;
             var flags: [config.table_constraints]bool = @splat(false);
@@ -36724,6 +36737,41 @@ pub fn Database(comptime config: Config) type {
                 if (try D.failedCheck(ctx, leaf, &checks, &leaf_cells, failed)) |constraint| failed = constraint;
             }
             if (failed) |constraint| return D.routedViolation(&self.session, error.CheckViolation, root, leaf, 0, constraint, cells, ctx.modified_columns);
+        }
+
+        /// The generated columns of partition `leaf_index` whose generation
+        /// expression differs from the same column's in `source_index` (a
+        /// partition's own expression), or null when none does.
+        fn ownGenerationFlags(self: *const Self, source_index: usize, leaf_index: usize) ?[config.columns]bool {
+            if (source_index == leaf_index) return null;
+            const source = &self.tables[source_index];
+            const leaf = &self.tables[leaf_index];
+            var flags: [config.columns]bool = @splat(false);
+            var any = false;
+            for (leaf.columns[0..leaf.column_count], 0..) |*column, position| {
+                if (column.default_kind != .generated) continue;
+                const same = for (source.columns[0..source.column_count]) |*other| {
+                    if (!types.same(other.name.slice(), column.name.slice())) continue;
+                    break other.default_kind == .generated and types.same(other.expression.slice(), column.expression.slice());
+                } else false;
+                if (same) continue;
+                flags[position] = true;
+                any = true;
+            }
+            return if (any) flags else null;
+        }
+
+        /// Computes the flagged generated columns of `leaf_index` over a
+        /// row in its numbering.
+        noinline fn leafGenerated(self: *Self, ctx: *E.Context, leaf_index: usize, flags: *const [config.columns]bool, cells: *E.Row, snap: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var generated: [config.columns]u16 = @splat(ast.none);
+            const empty: [config.columns]u16 = @splat(ast.none);
+            const context = self.bindContext(ctx.source, .standard, snap);
+            try B.bindFlaggedGenerated(&context, leaf_index, flags, &generated);
+            try D.generatedRow(ctx, &self.tables[leaf_index], .{ .defaults = &empty, .generated = &generated }, cells);
         }
 
         fn insertOne(self: *Self, slot: u16, ctx: *E.Context, insert: *const B.Insert, values: *const [config.columns]u16, derived: D.Derived, snap: Snapshot) Error!usize {
@@ -50427,9 +50475,40 @@ pub fn Database(comptime config: Config) type {
                 const column = if (owner) |table| (if (table == numbered or sameLayout(table, numbered)) listed else columnIn(table, listed, numbered) orelse continue) else listed;
                 if (assigned) |set| {
                     if (set[column] != ast.none) return true;
+                    // A generated column changes with the columns its
+                    // expression reads (ExecGetExtraUpdatedCols).
+                    if (generatedReads(numbered, column, set)) return true;
                 } else if (new != null and old != null and !sameCell(&new.?[column], &old.?[column])) return true;
             }
             return false;
+        }
+
+        /// Whether generated column `column` of `table` reads a column
+        /// `set` assigns (the identifiers of its expression text).
+        fn generatedReads(table: *const S.Table, column: usize, set: *const [config.columns]u16) bool {
+            if (column >= table.column_count) return false;
+            const generated = &table.columns[column];
+            if (generated.default_kind != .generated) return false;
+            const text = generated.expression.slice();
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes, .dialect = .postgres };
+            while (true) {
+                const token = tokens.next() catch return false;
+                if (token.kind == .end) return false;
+                if (token.kind != .word and token.kind != .quoted_word) continue;
+                const raw = token.raw(text);
+                for (table.columns[0..table.column_count], 0..) |*other, at| {
+                    if (set[at] == ast.none) continue;
+                    const name = other.name.slice();
+                    if (token.kind == .quoted_word) {
+                        if (std.mem.eql(u8, name, raw)) return true;
+                        continue;
+                    }
+                    if (name.len != raw.len) continue;
+                    for (name, raw) |left, right| {
+                        if (left != std.ascii.toLower(right)) break;
+                    } else return true;
+                }
+            }
         }
 
         noinline fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
@@ -50471,6 +50550,19 @@ pub fn Database(comptime config: Config) type {
             try routineParameters(&frame, &.{}, &.{}, &.{}, routine.name, true);
             try triggerVariableNames(&frame);
             const table = &self.tables[table_index];
+            // A virtual generated column is never stored: the trigger's
+            // rows read it as NULL. A BEFORE UPDATE trigger's NEW has its
+            // stored generated columns NULL too (not computed yet,
+            // plpgsql_exec_trigger); they are computed after the triggers.
+            if (row) for (table.columns[0..table.column_count], 0..) |*column, position| {
+                if (column.default_kind != .generated) continue;
+                if (column.virtual) {
+                    if (new) |cells| cells[position] = .null_value;
+                    if (old) |cells| cells[position] = .null_value;
+                } else if (timing == tg.tg_before and event == tg.tg_update) {
+                    if (new) |cells| cells[position] = .null_value;
+                }
+            };
             frame.variables.record_table = table;
             frame.new = new;
             frame.old = old;

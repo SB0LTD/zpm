@@ -1029,6 +1029,39 @@ fn roundEighteen() !void {
     try returns("SELECT cast_wrap18()", "SQL function \"int_to_d18\" statement 1\nPL/pgSQL function cast_inv18(integer) while casting return value to function's return type\nPL/pgSQL function cast_wrap18() line 1 at assignment");
 }
 
+/// Generated columns and triggers (generated_stored.sql / generated_virtual
+/// .sql, PostgreSQL 18.7): a virtual column reads NULL in every trigger
+/// row; a BEFORE UPDATE trigger's NEW has its stored generated columns NULL
+/// (plpgsql_exec_trigger); UPDATE OF a generated column fires when a column
+/// its expression reads is assigned (ExecGetExtraUpdatedCols); a row routed
+/// or moved to a partition takes the partition's own generation expression.
+fn roundNineteen() !void {
+    reset();
+    try run("CREATE TABLE g19 (a int, s int GENERATED ALWAYS AS (a * 2) STORED, v int GENERATED ALWAYS AS (a * 3) VIRTUAL)");
+    try run("CREATE TABLE g19log (n serial, what text)");
+    try run("CREATE FUNCTION g19f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF TG_OP = 'UPDATE' THEN INSERT INTO g19log(what) VALUES (TG_NAME || ' old=' || OLD::text); END IF; INSERT INTO g19log(what) VALUES (TG_NAME || ' new=' || NEW::text); NEW.s := 300; RETURN NEW; END$$");
+    try run("CREATE TRIGGER g19a BEFORE INSERT OR UPDATE ON g19 FOR EACH ROW EXECUTE FUNCTION g19f()");
+    try run("CREATE TRIGGER g19b BEFORE INSERT OR UPDATE ON g19 FOR EACH ROW EXECUTE FUNCTION g19f()");
+    try run("CREATE TRIGGER g19c AFTER INSERT OR UPDATE ON g19 FOR EACH ROW EXECUTE FUNCTION g19f()");
+    try run("INSERT INTO g19 (a) VALUES (1)");
+    try run("UPDATE g19 SET a = 2");
+    try expect("SELECT what FROM g19log ORDER BY n", "g19a new=(1,,);g19b new=(1,300,);g19c new=(1,2,);" ++
+        "g19a old=(1,2,);g19a new=(2,,);g19b old=(1,2,);g19b new=(2,,);g19c old=(1,2,);g19c new=(2,4,)");
+    try expect("SELECT * FROM g19", "2|4|6");
+    try run("CREATE FUNCTION g19ok() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO g19log(what) VALUES ('of'); RETURN NEW; END$$");
+    try run("CREATE TRIGGER g19of BEFORE UPDATE OF s ON g19 FOR EACH ROW EXECUTE FUNCTION g19ok()");
+    try run("DELETE FROM g19log");
+    try run("UPDATE g19 SET a = 3");
+    try expect("SELECT count(*) FROM g19log WHERE what = 'of'", "1");
+    try run("CREATE TABLE gp19 (f1 int, f2 int, f3 int GENERATED ALWAYS AS (f2 * 2) STORED) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE gp19_1 PARTITION OF gp19 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE gp19_2 PARTITION OF gp19 (f3 WITH OPTIONS GENERATED ALWAYS AS (f2 * 22) STORED) FOR VALUES FROM (10) TO (20)");
+    try run("INSERT INTO gp19 (f1, f2) VALUES (1, 1), (11, 3)");
+    try run("UPDATE gp19 SET f1 = 12 WHERE f2 = 1");
+    try expect("SELECT tableoid::regclass::text, f2, f3 FROM gp19 ORDER BY f2", "gp19_2|1|22;gp19_2|3|66");
+    try sameState(&.{ "SELECT * FROM g19", "SELECT f1, f2, f3 FROM gp19 ORDER BY f2" });
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -1046,5 +1079,6 @@ pub fn main() !void {
     try roundTwelve();
     try roundFourteen();
     try roundEighteen();
+    try roundNineteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

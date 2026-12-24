@@ -10304,6 +10304,16 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The flagged generated columns of a table, bound for its rows
+        /// (a partition's own generation expressions, computed on the
+        /// partition a row is routed to: ExecComputeStoredGenerated).
+        pub fn bindFlaggedGenerated(context: *const Context, index: usize, flags: *const [config.columns]bool, generated: *[config.columns]u16) Error!void {
+            const entry = &context.tables[index];
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| {
+                if (column.default_kind == .generated and flags[position]) generated[position] = try bindExpressionText(context, column, index, storedSource(index, position));
+            }
+        }
+
         /// CHECK expressions of a table definition just written to storage
         /// (CREATE / ALTER), before its transaction publishes.
         pub fn validateConstraints(context: *const Context, index: usize) Error!void {
