@@ -24,9 +24,9 @@ fn get64(b: []const u8, at: usize) u64 {
 // ── A firmware file with the real one's declarations ────────────────────────
 
 pub const versions = [_][4]u8{ // command, group, command version, answer version
-    .{ 0x01, 0, 99, 6 }, .{ 0x08, 1, 4, 0 },  .{ 0x0d, 1, 15, 0 }, .{ 0x18, 1, 12, 2 },
-    .{ 0x1c, 1, 9, 7 },  .{ 0x28, 1, 5, 0 },  .{ 0x2b, 1, 2, 1 },  .{ 0xc8, 1, 1, 5 },
-    .{ 0x01, 2, 2, 0 },  .{ 0x05, 3, 1, 0 },  .{ 0x08, 5, 2, 0 },  .{ 0x0f, 5, 4, 0 },
+    .{ 0x01, 0, 99, 6 }, .{ 0x08, 1, 4, 0 }, .{ 0x0d, 1, 15, 0 }, .{ 0x18, 1, 12, 2 },
+    .{ 0x1c, 1, 9, 7 },  .{ 0x28, 1, 5, 0 }, .{ 0x2b, 1, 2, 1 },  .{ 0xc8, 1, 1, 5 },
+    .{ 0x01, 2, 2, 0 },  .{ 0x05, 3, 1, 0 }, .{ 0x08, 5, 2, 0 },  .{ 0x0f, 5, 4, 0 },
     .{ 0x17, 5, 3, 2 },  .{ 0x18, 5, 1, 0 },
 };
 
@@ -88,6 +88,7 @@ pub const Chip = struct {
     binding: bool = false,
     station: bool = false,
     associated: bool = false,
+    gathering: bool = false,
     queue: bool = false,
     tfds: u64 = 0,
     byte_counts: u64 = 0,
@@ -202,6 +203,7 @@ pub const Chip = struct {
         c.binding = false;
         c.station = false;
         c.associated = false;
+        c.gathering = false;
         c.queue = false;
         c.pairwise = null;
         c.group = @splat(null);
@@ -316,12 +318,12 @@ pub const Chip = struct {
         var n: usize = 4;
         const Want = struct { u16, usize };
         const size = for ([_]Want{
-            .{ 0x203, 4 },    .{ 0xc00, 4 },   .{ 0xc02, 4 },   .{ 0x198, 4 },  .{ 0x19b, 8 },
-            .{ 0x201, 8 },    .{ 0x1ee, 32 },  .{ 0x404, 20 },  .{ 0x177, 4 },  .{ 0x1c8, 28 },
-            .{ 0x10c, 12 },   .{ 0x1d2, 60 },  .{ 0x10d, 1940 }, .{ 0x10e, 8 }, .{ 0x108, 32 },
-            .{ 0x508, 32 },   .{ 0x128, 148 }, .{ 0x12b, 28 },  .{ 0x118, 48 }, .{ 0x517, 36 },
-            .{ 0x305, 24 },   .{ 0x1d1, 92 },  .{ 0x1d0, 12 },  .{ 0x1a9, 40 }, .{ 0x50f, 28 },
-            .{ 0x518, 80 },   .{ 0x11e, 8 },   .{ 0x119, 4 },
+            .{ 0x203, 4 },  .{ 0xc00, 4 },   .{ 0xc02, 4 },    .{ 0x198, 4 },  .{ 0x19b, 8 },
+            .{ 0x201, 8 },  .{ 0x1ee, 32 },  .{ 0x404, 20 },   .{ 0x177, 4 },  .{ 0x1c8, 28 },
+            .{ 0x10c, 12 }, .{ 0x1d2, 60 },  .{ 0x10d, 1940 }, .{ 0x10e, 8 },  .{ 0x108, 32 },
+            .{ 0x508, 32 }, .{ 0x128, 148 }, .{ 0x12b, 28 },   .{ 0x118, 48 }, .{ 0x517, 36 },
+            .{ 0x305, 24 }, .{ 0x1d1, 92 },  .{ 0x1d0, 12 },   .{ 0x1a9, 40 }, .{ 0x50f, 28 },
+            .{ 0x518, 80 }, .{ 0x11e, 8 },   .{ 0x119, 4 },
         }) |w| {
             if (w[0] == id) break w[1];
         } else std.debug.panic("unknown command {x}", .{id});
@@ -345,6 +347,8 @@ pub const Chip = struct {
             },
             0x10d => {
                 c.scan_count = b[45];
+                // Nothing to probe for: it must be told to listen.
+                std.debug.assert((get32(b, 48) & 1 != 0) != (get16(b, 8) & 0x800 != 0));
                 for (0..c.scan_count) |i| {
                     c.scan_channels[i] = b[48 + 8 * i + 4];
                     std.debug.assert(b[48 + 8 * i + 5] == @intFromBool(c.scan_channels[i] <= 14));
@@ -368,8 +372,9 @@ pub const Chip = struct {
                     c.mac = false;
                     c.associated = false;
                 } else {
-                    std.debug.assert(c.mac and get32(b, 136) != 0);
-                    c.associated = true;
+                    std.debug.assert(c.mac and c.station);
+                    c.associated = get32(b, 136) != 0;
+                    if (!c.associated) std.debug.assert(!c.gathering and get32(b, 100) == 0);
                 }
             },
             0x12b => {
@@ -393,8 +398,13 @@ pub const Chip = struct {
                 put16(&out, 4, c.frames_done);
                 n = 8;
             },
+            0x1d1 => c.gathering = switch (get32(b, 0)) {
+                1 => true,
+                3 => false,
+                else => unreachable,
+            },
             0x119 => {
-                std.debug.assert(c.station and !c.queue and c.pairwise == null);
+                std.debug.assert(c.station and !c.queue and c.pairwise == null and !c.associated);
                 c.station = false;
             },
             0x305 => if (get32(b, 4) == 1) {

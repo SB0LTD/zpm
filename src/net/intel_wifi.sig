@@ -155,10 +155,10 @@ pub const Firmware = struct {
     // Group, command, 0 for the command or 1 for its answer, version: every
     // layout below that changed between firmware releases.
     const expected = [_][4]u8{
-        .{ 0, 0x01, 1, 6 },  .{ 1, 0x08, 0, 4 },  .{ 1, 0x0d, 0, 15 }, .{ 1, 0x18, 0, 12 },
-        .{ 1, 0x1c, 0, 9 },  .{ 1, 0x1c, 1, 7 },  .{ 1, 0x28, 0, 5 },  .{ 1, 0x2b, 0, 2 },
-        .{ 1, 0xc8, 1, 5 },  .{ 2, 0x01, 0, 2 },  .{ 3, 0x05, 0, 1 },  .{ 5, 0x08, 0, 2 },
-        .{ 5, 0x0f, 0, 4 },  .{ 5, 0x17, 0, 3 },  .{ 5, 0x18, 0, 1 },
+        .{ 0, 0x01, 1, 6 }, .{ 1, 0x08, 0, 4 }, .{ 1, 0x0d, 0, 15 }, .{ 1, 0x18, 0, 12 },
+        .{ 1, 0x1c, 0, 9 }, .{ 1, 0x1c, 1, 7 }, .{ 1, 0x28, 0, 5 },  .{ 1, 0x2b, 0, 2 },
+        .{ 1, 0xc8, 1, 5 }, .{ 2, 0x01, 0, 2 }, .{ 3, 0x05, 0, 1 },  .{ 5, 0x08, 0, 2 },
+        .{ 5, 0x0f, 0, 4 }, .{ 5, 0x17, 0, 3 }, .{ 5, 0x18, 0, 1 },
     };
 };
 
@@ -180,11 +180,11 @@ pub fn is5GHz(channel: u8) bool {
 
 pub const scan_size = 1940;
 
-/// One pass over `channels`: the firmware sends probe requests only where its
-/// regulatory data lets it, and listens on the rest.
+/// One pass over `channels`, listening for a beacon interval on each. (An
+/// active scan would have to name the networks to probe for.)
 pub fn scanCommand(b: *[scan_size]u8, channels: []const u8, mac: [6]u8) void {
     put32(b, 4, 6); // priority
-    put16(b, 8, 0x0086); // every network, iteration notices, adaptive dwell
+    put16(b, 8, 0x0886); // every network, iteration notices, adaptive dwell, listen only
     b[12] = 10; // active dwell on each radio, ms
     b[13] = 10;
     b[14] = 2;
@@ -235,7 +235,7 @@ fn band(channel: u8) u8 {
 pub const Action = enum(u32) { add = 1, modify = 2, remove = 3 };
 
 pub fn phyCommand(b: *[32]u8, action: Action, channel: u8) void {
-    put32(b, 4, @intFromEnum(action));
+    put32(b, 4, @backingInt(action));
     put32(b, 8, channel);
     b[12] = band(channel);
 }
@@ -289,7 +289,7 @@ fn ackRates(link: Link) struct { cck: u32, ofdm: u32 } {
 }
 
 pub fn macCommand(b: *[148]u8, action: Action, link: Link) void {
-    put32(b, 4, @intFromEnum(action));
+    put32(b, 4, @backingInt(action));
     if (action == .remove) return;
     put32(b, 8, 5); // a station
     b[16..22].* = link.mac;
@@ -332,7 +332,7 @@ pub fn macCommand(b: *[148]u8, action: Action, link: Link) void {
 }
 
 pub fn bindingCommand(b: *[28]u8, action: Action) void {
-    put32(b, 4, @intFromEnum(action));
+    put32(b, 4, @backingInt(action));
     put32(b, 12, 0xffffffff);
     put32(b, 16, 0xffffffff);
 }
@@ -356,20 +356,22 @@ pub fn rateCommand(b: *[28]u8, rates: []const u8) void {
 }
 
 pub fn keyCommand(b: *[80]u8, action: Action, id: u8, group: bool, key: [16]u8) void {
-    put32(b, 0, @intFromEnum(action));
+    put32(b, 0, @backingInt(action));
     put32(b, 4, 1);
     put32(b, 8, id);
     put32(b, 12, if (group) 0x42 else 0x02);
     if (action != .remove) b[16..32].* = key;
 }
 
-pub fn fifoCommand(b: *[92]u8) void {
-    put32(b, 0, 1);
+/// How long received frames may gather before they are handed over: `on`
+/// with an access point, the defaults without.
+pub fn fifoCommand(b: *[92]u8, on: bool) void {
+    put32(b, 0, if (on) 1 else 3);
     put32(b, 4, 4096);
-    put32(b, 8, 4096);
+    put32(b, 8, if (on) 4096 else 8192);
     for (0..10) |i| put32(b, 12 + 4 * i, 1000000);
     const timers = [_]u32{ 2016, 320, 2016, 320, 10016, 2016, 2016, 320, 2016, 320 };
-    for (timers, 0..) |v, i| put32(b, 52 + 4 * i, v);
+    for (timers, 0..) |v, i| put32(b, 52 + 4 * i, if (on) v else if (i & 1 == 0) 400 else 160);
 }
 
 /// The table the chip loads its firmware from.
@@ -718,7 +720,7 @@ pub fn Device(comptime Io: type) type {
         faulted: bool = false,
         lmac_error: u32 = 0,
         umac_error: u32 = 0,
-        added: packed struct { phy: bool = false, mac: bool = false, binding: bool = false, station: bool = false, queue: bool = false, pairwise: bool = false } = .{},
+        added: packed struct { phy: bool = false, mac: bool = false, binding: bool = false, station: bool = false, queue: bool = false, pairwise: bool = false, association: bool = false } = .{},
         group_keys: u4 = 0,
 
         // Registers.
@@ -988,7 +990,9 @@ pub fn Device(comptime Io: type) type {
                 const b = d.rd(reg + 4);
                 std.mem.writeInt(u32, d.mac[0..4], a, .big);
                 std.mem.writeInt(u16, d.mac[4..6], @truncate(b), .big);
-                if (d.mac[0] & 1 == 0 and !std.mem.allEqual(u8, &d.mac, 0)) return;
+                // (the second is what an unprogrammed card says)
+                if (d.mac[0] & 1 == 0 and !std.mem.allEqual(u8, &d.mac, 0) and
+                    !std.mem.eql(u8, &d.mac, &.{ 0x02, 0xcc, 0xaa, 0xff, 0xee, 0x00 })) return;
             }
             return error.NoAddress;
         }
@@ -1125,6 +1129,7 @@ pub fn Device(comptime Io: type) type {
                 0x1c1 => if (Mpdu.parse(b)) |m| d.io.mpdu(m),
                 0x11c => d.transmitted(p.queue, b),
                 0x10f => d.scanning = false,
+                0x4fe => d.faulted = true, // too hot: the firmware switched the radio off
                 0x1a2, 0x3f6 => if (b.len >= 8) {
                     d.missed_beacons = get32(b, 4);
                 },
@@ -1206,10 +1211,11 @@ pub fn Device(comptime Io: type) type {
             stationCommand(d.fixed(1, 0x18, 48), true, link.bssid);
             try d.finish();
             try d.expect(0xff, 1);
+            d.added.association = true;
             macCommand(d.fixed(1, 0x28, 148), .modify, link);
             try d.finish();
             if (!d.fw.hasApi(68)) {
-                fifoCommand(d.fixed(1, 0xd1, 92));
+                fifoCommand(d.fixed(1, 0xd1, 92), true);
                 try d.finish();
             }
             const m = d.begin(1, 0xd0, 12); // all multicast
@@ -1231,7 +1237,7 @@ pub fn Device(comptime Io: type) type {
 
         pub fn installKey(d: *Self, id: u8, group: bool, key: [16]u8) Error!void {
             const bit = @as(u4, 1) << @as(u2, @truncate(id));
-            if (group and d.group_keys & bit != 0) try d.removeKey(id, true);
+            if (if (group) d.group_keys & bit != 0 else d.added.pairwise) try d.removeKey(id, group);
             keyCommand(d.fixed(5, 0x18, 80), .add, id, group, key);
             try d.finish();
             if (group) d.group_keys |= bit else d.added.pairwise = true;
@@ -1259,6 +1265,18 @@ pub fn Device(comptime Io: type) type {
                 try d.finish();
                 drainCommand(d.fixed(1, 0x18, 48), false);
                 try d.finish();
+                // The firmware must not think itself associated with a
+                // station that goes.
+                if (d.added.association) {
+                    if (!d.fw.hasApi(68)) {
+                        fifoCommand(d.fixed(1, 0xd1, 92), false);
+                        try d.finish();
+                    }
+                    var gone = link;
+                    gone.aid = 0;
+                    try d.updateTiming(gone);
+                    d.added.association = false;
+                }
                 if (d.added.queue) {
                     const q = d.begin(5, 0x17, 36);
                     put32(q, 0, 1);

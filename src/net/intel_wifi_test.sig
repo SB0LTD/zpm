@@ -61,7 +61,10 @@ test "start: firmware loaded, address and permitted channels read" {
     // (the regulatory answer replaces the wider table of the chip)
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 36, 40, 44, 48 }, device.channels[0..device.channel_count]);
     try expect(chip.count(0x1ee) == 1 and chip.count(0x500) == 0);
-    // And again from a running state, as after a fault.
+    // Too hot is a fault; and again from a running state, as after any.
+    chip.notice(4, 0xfe, &.{ 0, 0, 0, 0 });
+    device.poll();
+    try expect(device.faulted);
     chip.fault();
     device.poll();
     try expect(device.faulted);
