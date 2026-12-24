@@ -1575,10 +1575,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.expr(scope, n.b);
             const left = typeOf(self.node(n.a));
             const right = typeOf(self.node(n.b));
-            const signature = R.operator(name, left, right) orelse return error.UnsupportedStatement;
+            const signature = R.operator(name, left, right) orelse return self.anyConcat(n, name, left, right);
             try self.coerce(&n.a, signature.args[0], -1);
             try self.coerce(&n.b, signature.args[1], -1);
             try setType(n, signature.result, -1);
+        }
+
+        /// textanycat / anytextcat (text || anynonarray, anynonarray ||
+        /// text), outside the operator table: a text (or unknown) side
+        /// with a non-array side of another type is text; the other side
+        /// keeps its type (`'111'::text || i`).
+        fn anyConcat(self: *Self, n: *ast.Node, name: []const u8, left: u32, right: u32) Error!void {
+            if (!std.mem.eql(u8, name, "||")) return error.UnsupportedStatement;
+            const known = struct {
+                fn nonArray(oid: u32) bool {
+                    return oid != R.UNKNOWN and oid != R.TEXT and R.category(oid) != 'A' and R.category(oid) != 'P';
+                }
+            };
+            if ((left == R.TEXT or left == R.UNKNOWN) and known.nonArray(right)) {
+                try self.coerce(&n.a, R.TEXT, -1);
+            } else if ((right == R.TEXT or right == R.UNKNOWN) and known.nonArray(left)) {
+                try self.coerce(&n.b, R.TEXT, -1);
+            } else return error.UnsupportedStatement;
+            try setType(n, R.TEXT, -1);
         }
 
         /// Annotates expression `id` under `scope` (transformExpr).
