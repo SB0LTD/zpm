@@ -1271,6 +1271,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
             family_target: ?usize = null,
+            /// Row-security quals of the statement's data-modifying WITH
+            /// entries (their UPDATE / DELETE targets' USING expressions),
+            /// by the entry's dml_start (Database.secureCteTargets).
+            cte_security: ?*const CteSecurity = null,
             /// MERGE through a family: false while a member other than the
             /// root is bound (its matched pass; the root's binding runs the
             /// inserts, in the root's column numbering).
@@ -1311,6 +1315,14 @@ pub fn Binder(comptime config: types.Config) type {
             fn booleanIntegers(self: *const Context) bool {
                 return self.legacy or self.dialect != .postgres;
             }
+        };
+
+        /// Row-security quals for data-modifying WITH entries: the parsed
+        /// expression `ids[i]` belongs to the entry starting at `starts[i]`.
+        pub const CteSecurity = struct {
+            starts: [config.ctes]usize = undefined,
+            ids: [config.ctes]u16 = undefined,
+            len: usize = 0,
         };
 
         /// The type of VALUE in a domain CHECK expression.
@@ -19713,7 +19725,15 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8, local: *const CteEnv) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
-            const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            var statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            if (context.cte_security) |security| for (security.starts[0..security.len], security.ids[0..security.len]) |start, id| {
+                if (start != cte.dml_start) continue;
+                switch (statement) {
+                    .update => |*update| update.security = id,
+                    .delete => |*delete| delete.security = id,
+                    else => {},
+                }
+            };
             var nested = context.*;
             nested.nested_dml = true;
             nested.dml_ctes = local;

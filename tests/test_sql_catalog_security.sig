@@ -1448,6 +1448,19 @@ fn rowSecurity() !void {
     try failsMessage("SELECT id FROM tdd_own", error.InsufficientPrivilege, "query would be affected by row-level security policy for table \"tdd_own\"");
     try run("RESET row_security");
     try as("ramsql");
+    // A data-modifying WITH entry's UPDATE / DELETE meets its target's
+    // policies: USING filters the rows, WITH CHECK the new ones (42501).
+    try run("CREATE TABLE tdd_cte (id INTEGER PRIMARY KEY, owner TEXT)");
+    try run("INSERT INTO tdd_cte VALUES (1, 'alice'), (2, 'bob'), (3, 'alice')");
+    try run("GRANT SELECT, UPDATE, DELETE ON tdd_cte TO alice");
+    try run("ALTER TABLE tdd_cte ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY cte_rows ON tdd_cte USING (owner = current_user) WITH CHECK (owner = current_user)");
+    try as("alice");
+    try same(try renderResult(DB, &(try replicate("WITH u AS (UPDATE tdd_cte SET owner = owner || '' RETURNING id) SELECT id FROM u ORDER BY id"))), "1;3");
+    try rejects("WITH u AS (UPDATE tdd_cte SET owner = 'bob' WHERE id = 1 RETURNING id) SELECT id FROM u", error.InsufficientPrivilege, "SELECT id, owner FROM tdd_cte ORDER BY id", "1|alice;2|bob;3|alice");
+    try same(try renderResult(DB, &(try replicate("WITH d AS (DELETE FROM tdd_cte WHERE id < 3 RETURNING id) SELECT id FROM d"))), "1");
+    try as("ramsql");
+    try expect("SELECT id, owner FROM tdd_cte ORDER BY id", "2|bob;3|alice");
     // Relations in policy expressions are read with the querying role's
     // privileges and row security; a table reached again through its own
     // policies is infinite recursion (42P17).

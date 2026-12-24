@@ -6999,7 +6999,8 @@ pub fn Database(comptime config: Config) type {
                 }
             };
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
-            const source = try self.secureTarget(&statement_copy, expanded, text, snap);
+            var cte_security: B.CteSecurity = .{};
+            const source = try self.secureCteTargets(&statement_copy, try self.secureTarget(&statement_copy, expanded, text, snap), text, snap, &cte_security);
             // A user function in a single-table SELECT runs once per row in
             // the query engine (B11 wave 4): the simple path evaluates
             // projections twice (validation, then publication) and keeps
@@ -7014,6 +7015,7 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
+            if (cte_security.len != 0) context.cte_security = &cte_security;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
             if (explain) |options| context.describe_only = !options.analyze;
             if (explain) |options| context.explain_plan = !options.analyze and !options.json;
@@ -7039,7 +7041,7 @@ pub fn Database(comptime config: Config) type {
                 try self.checkPrivileges(&bound, snap);
             } else try self.checkPrivileges(&bound, snap);
             self.noteScans(&bound);
-            try self.secureNewRows(&bound, source, snap);
+            try self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0);
             // Expanded plans read base tables, but the view definition itself
             // must also survive until this transaction ends. Otherwise a view
             // replacement can publish while an earlier reader still uses it.
@@ -24039,6 +24041,73 @@ pub fn Database(comptime config: Config) type {
             return self.workspace.expansion[0..length];
         }
 
+        /// The UPDATE / DELETE targets of a query's data-modifying WITH
+        /// entries under row security (rowsecurity.c for a CTE's command):
+        /// as secureTarget, their USING expressions (and SELECT's when the
+        /// entry reads its rows) become the entry's security quals, which
+        /// the binder ANDs before its WHERE (B.Context.cte_security).
+        fn secureCteTargets(self: *Self, statement_copy: *const A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
+            out.len = 0;
+            const top = switch (statement_copy.*) {
+                .query, .select => |query| query,
+                else => return source,
+            };
+            const role = self.session.role;
+            if (self.privilegedRole(snap)) return source;
+            const pool = self.workspace.pool();
+            if (top >= pool.query_len) return source;
+            var text_source = source;
+            const cte_count = pool.queries[top].cte_count;
+            for (0..cte_count) |position| {
+                const cte = pool.queries[top].ctes[position];
+                if ((cte.dml != .update and cte.dml != .delete) or cte.dml_nested) continue;
+                // Only the target's name and shape are kept: the nested
+                // parse's nodes and blocks are dropped (the binder parses
+                // the entry again).
+                const nodes_before = pool.len;
+                const blocks_before = pool.query_len;
+                const nested = try P.parseNestedWithDialect(text_source, cte.dml_start, pool, self.dialect);
+                const goal: struct { schema: ?ast.Ident, table: ast.Ident, command: CO.Command, reads: bool, only: bool } = switch (nested) {
+                    .update => |*update| .{ .schema = update.schema, .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.targets.len != 0, .only = update.only },
+                    .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .command = .delete, .reads = delete.where != ast.none or delete.returning.targets.len != 0, .only = delete.only },
+                    else => {
+                        pool.len = nodes_before;
+                        pool.query_len = blocks_before;
+                        continue;
+                    },
+                };
+                pool.len = nodes_before;
+                pool.query_len = blocks_before;
+                const schema_name = if (goal.schema) |qualifier| identName(text_source, qualifier) else Name{};
+                const table_name = identName(text_source, goal.table);
+                const namespace = (try self.relationNamespace(role, if (goal.schema != null) schema_name.slice() else null, table_name.slice(), snap)) orelse continue;
+                const found = self.catalog.findIn(namespace, table_name.slice(), snap) orelse continue;
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (!try self.checkRowSecurity(role, table.oid, self.session.row_security, snap)) continue;
+                // A family's UPDATE / DELETE runs per member (familyMutation),
+                // which a WITH entry does not.
+                if ((table.relkind == 'p' or self.hasChildren(table.oid, snap)) and !goal.only) return error.UnsupportedStatement;
+                if (out.len == out.starts.len) return error.UnsupportedStatement;
+                var length: usize = 0;
+                try self.securedSource(text_source, original, &length);
+                var text: CO.Appender = .{ .out = &self.workspace.expansion, .len = &length };
+                try text.add(" ");
+                const start = length;
+                try self.catalog_objects.securityText(role, table.oid, goal.command, false, snap, &self.workspace.expansion, &length);
+                if (goal.reads) {
+                    try text.add(" AND ");
+                    try self.catalog_objects.securityText(role, table.oid, .select, false, snap, &self.workspace.expansion, &length);
+                }
+                self.workspace.expansion_used = length;
+                out.starts[out.len] = cte.dml_start;
+                out.ids[out.len] = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, pool);
+                out.len += 1;
+                text_source = self.workspace.expansion[0..length];
+            }
+            return text_source;
+        }
+
         /// INSERT / UPDATE new rows under row security: the WITH CHECK
         /// expressions (USING where a policy has none) bound over the
         /// table's row, checked for every new row (42501 unless true).
@@ -24048,7 +24117,7 @@ pub fn Database(comptime config: Config) type {
         /// INSERT WITH CHECK expressions, and with RETURNING the SELECT
         /// ones (rowsecurity.sql's cte1); other entries on such tables
         /// are 0A000.
-        fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot) Error!void {
+        fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot, secured_ctes: bool) Error!void {
             self.workspace.security_part_count = 0;
             const role = self.session.role;
             const plans = &self.workspace.plans;
@@ -24060,11 +24129,30 @@ pub fn Database(comptime config: Config) type {
                 };
                 const oid = self.tables[table_slot].oid;
                 if (!try self.checkRowSecurity(role, oid, self.session.row_security, snap)) continue;
+                if (plans.dml_len != 1) return error.UnsupportedStatement;
                 const insert = switch (dml.*) {
                     .insert => |*insert| insert,
-                    else => return error.UnsupportedStatement,
+                    // The entry's USING expressions are its WHERE's
+                    // (secureCteTargets); its new rows meet the UPDATE WITH
+                    // CHECK expressions (and SELECT's when it reads them),
+                    // as secureNewRows'.
+                    .update => |*update| {
+                        if (!secured_ctes) return error.UnsupportedStatement;
+                        var length: usize = 0;
+                        try self.securedSource(source, source, &length);
+                        try self.securityParts(oid, table_slot, .update, .update, false, &length, snap);
+                        if (update.returning.count != 0 or self.workspace.column_reads.columns[table_slot].count() != 0)
+                            try self.securityParts(oid, table_slot, .select, .update, true, &length, snap);
+                        self.workspace.expansion_used = @max(self.workspace.expansion_used, length);
+                        self.workspace.security_relation = table_slot;
+                        self.workspace.security_table = table_slot;
+                        self.workspace.security_check = self.workspace.security_parts[0].id;
+                        continue;
+                    },
+                    // A DELETE writes no new row.
+                    .delete => if (secured_ctes) continue else return error.UnsupportedStatement,
                 };
-                if (plans.dml_len != 1 or insert.conflict.action != .none) return error.UnsupportedStatement;
+                if (insert.conflict.action != .none) return error.UnsupportedStatement;
                 var length: usize = 0;
                 try self.securedSource(source, source, &length);
                 try self.securityParts(oid, table_slot, .insert, .insert, false, &length, snap);
@@ -24077,6 +24165,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn secureNewRows(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot) Error!void {
+            return self.secureNewRowsWith(bound, source, snap, false);
+        }
+
+        /// secureNewRows of a statement whose data-modifying WITH entries
+        /// were secured before binding (`secured_ctes`, secureCteTargets).
+        fn secureNewRowsWith(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot, secured_ctes: bool) Error!void {
             self.workspace.security_check = ast.none;
             self.workspace.security_part_count = 0;
             const role = self.session.role;
@@ -24090,7 +24184,7 @@ pub fn Database(comptime config: Config) type {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
                 .update => |*update| .{ .table = update.table, .command = .update, .reads = update.returning.count != 0 or self.workspace.column_reads.columns[update.table].count() != 0 },
                 .merge => |*merge| return self.secureMerge(merge, source, snap),
-                .query => return self.secureQueryRows(source, snap),
+                .query => return self.secureQueryRows(source, snap, secured_ctes),
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
@@ -45083,7 +45177,7 @@ pub fn Database(comptime config: Config) type {
             if (plans.dml_len != 0) {
                 if (read_only) return error.UnsupportedStatement;
                 self.workspace.security_check = ast.none;
-                if (!self.privilegedRole(snap)) try self.secureQueryRows(source, snap);
+                if (!self.privilegedRole(snap)) try self.secureQueryRows(source, snap, false);
                 try self.queryModifyingCtes(slot, source, snap);
             }
             const work = &self.workspace.query;
