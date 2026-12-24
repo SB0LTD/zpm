@@ -244,6 +244,18 @@ pub fn Bounds(comptime config: types.Config) type {
             return cmp;
         }
 
+        /// The key column that decides rangeBoundCompare (the absolute
+        /// value partition_rbound_cmp returns, from 1).
+        pub fn rangeBoundColumn(datums1: []const V.Cell, kinds1: []const u8, datums2: []const V.Cell, kinds2: []const u8) usize {
+            var column: usize = 0;
+            for (datums1, kinds1, datums2, kinds2) |*d1, k1, *d2, k2| {
+                column += 1;
+                if (kindOrder(k1) != kindOrder(k2) or kindOrder(k1) != 0) break;
+                if (V.compare(d1, d2) != 0) break;
+            }
+            return column;
+        }
+
         /// partition_rbound_datum_cmp: a bound against a key tuple.
         pub fn rangeDatumCompare(datums: []const V.Cell, kinds: []const u8, key: []const V.Cell) i8 {
             for (datums, kinds, key) |*d, kind, *k| {

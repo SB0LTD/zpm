@@ -379,13 +379,22 @@ pub fn Binder(comptime config: types.Config) type {
         /// A column-owned sequence created with its table definition.
         pub const OwnedSequence = struct { column: S.ColumnNumber, name: V.Name, spec: sequence.Spec };
 
+        /// A LIKE source (its table OID), what is copied, and where its
+        /// copied indexes start in extras.indexes.
+        pub const LikeCopy = struct {
+            source: u32 = 0,
+            index_first: u8 = 0,
+            indexes: bool = false,
+            constraints: bool = false,
+            comments: bool = false,
+            statistics: bool = false,
+        };
+
         pub const Create = struct {
-            /// LIKE ... INCLUDING COMMENTS (tableddl lane): the source
-            /// table, and where its copied indexes start in extras.indexes.
-            like_comments_from: u32 = 0,
-            like_index_first: u8 = 0,
-            like_index_count: u8 = 0,
-            like_indexes: bool = false,
+            /// LIKE ... INCLUDING COMMENTS / STATISTICS: what each source's
+            /// catalog objects give the new table once it exists.
+            like_copies: [2]LikeCopy = .{ .{}, .{} },
+            like_copy_count: u8 = 0,
             name: V.Name,
             columns: [config.columns]V.Column,
             count: usize,
@@ -1305,6 +1314,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
             family_target: ?usize = null,
+            /// The member is reached again by another inheritance path of
+            /// ADD COLUMN: the root already holds what the action added.
+            family_again: bool = false,
             /// ALTER TYPE ... CASCADE altering a typed table of the type
             /// (ATTypedTableRecursion): its column actions are allowed.
             typed_recursion: bool = false,
@@ -11841,9 +11853,21 @@ pub fn Binder(comptime config: types.Config) type {
         /// keyword after `from` (the column's name) when there is one.
         noinline fn notCollatable(context: *const Context, ty: ast.Type, from: ?usize) Error {
             var builder = fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{if (ty == .unknown) "unknown" else typeDisplayName(ty)});
-            if (from) |start| if (collateKeyword(context.source, start)) |at| {
-                builder = builder.position(at);
-            };
+            if (from) |first| {
+                // `(1 + 1) COLLATE c`: the keyword follows the parentheses
+                // the expression starts in.
+                var start = first;
+                while (true) {
+                    if (collateKeyword(context.source, start)) |at| {
+                        builder = builder.position(at);
+                        break;
+                    }
+                    if (start > context.source.len) break;
+                    const before = std.mem.trimEnd(u8, context.source[0..start], " \t\r\n");
+                    if (before.len == 0 or before[before.len - 1] != '(') break;
+                    start = before.len - 1;
+                }
+            }
             return builder.raise();
         }
 
@@ -25940,22 +25964,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.like) |*like| {
                         const before = out.count;
                         try bindLike(context, like, out);
-                        // A second LIKE: its place counts the first's columns;
-                        // one source's comments are copied.
+                        // A second LIKE: its place counts the first's columns.
                         if (create.like_more) |*more| {
                             var second = more.*;
                             second.position += out.count - before;
-                            const kept = .{ out.like_comments_from, out.like_index_first, out.like_index_count, out.like_indexes };
-                            if (second.comments and kept[0] != 0) return error.UnsupportedStatement;
                             try bindLike(context, &second, out);
-                            if (!second.comments) {
-                                out.like_comments_from = kept[0];
-                                out.like_index_first = kept[1];
-                                out.like_index_count = kept[2];
-                                out.like_indexes = kept[3];
-                            }
                         }
                     }
+                    var like_end = out.constraint_count;
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
                     try noInheritOnPartitioned(context, create, table_name.slice());
@@ -25969,6 +25985,17 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{table_name.slice()}).raise();
                     }
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
+                    // expandTableLikeClause runs after the table's own
+                    // indexes: the copied keys come (and are checked) last.
+                    var place: usize = 0;
+                    while (place < like_end) {
+                        if (out.constraints[place].kind == .check) {
+                            place += 1;
+                            continue;
+                        }
+                        std.mem.rotate(S.Constraint, out.constraints[place..out.constraint_count], 1);
+                        like_end -= 1;
+                    }
                     // AddRelationNotNullConstraints: a PRIMARY KEY's NOT NULL
                     // is a local constraint under the child's own name,
                     // merged with the inherited one (conislocal, coninhcount).
@@ -28480,6 +28507,14 @@ pub fn Binder(comptime config: types.Config) type {
                         // against the root's name and constraints (with this
                         // member's columns, which include any added ones).
                         const check_name = if (definition.name) |ident| toName(context, ident) else blk: {
+                            if (context.family_again) {
+                                var at = root.constraint_count;
+                                while (at > 0) {
+                                    at -= 1;
+                                    const known = &root.constraints[at];
+                                    if (known.kind == .check and sameExpressionText(known.expression.slice(), text)) break :blk known.name;
+                                }
+                            }
                             var scratch_constraints: [config.table_constraints]S.Constraint = undefined;
                             var scratch_count: usize = root.constraint_count;
                             @memcpy(scratch_constraints[0..scratch_count], root.constraints[0..scratch_count]);
@@ -29714,10 +29749,18 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits conflicting default values", .{out.columns[at].name.slice()})
                     .hint("To resolve the conflict, specify a default explicitly.", .{}).raise();
             };
-            // Inheritable CHECK constraints of every parent, by name.
+            // Inheritable CHECK constraints of every parent, by name (the
+            // order the relation descriptor lists them in).
             for (parents) |slot| {
                 const parent = &context.tables[slot];
-                for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                var order: [config.table_constraints]u16 = undefined;
+                for (parent.constraints[0..parent.constraint_count], 0..) |*constraint, index| {
+                    var at = index;
+                    while (at > 0 and std.mem.order(u8, constraint.name.slice(), parent.constraints[order[at - 1]].name.slice()) == .lt) : (at -= 1) order[at] = order[at - 1];
+                    order[at] = @intCast(index);
+                }
+                for (order[0..parent.constraint_count]) |index| {
+                    const constraint = &parent.constraints[index];
                     if (constraint.kind != .check or constraint.no_inherit) continue;
                     var known = false;
                     for (out.constraints[0..out.constraint_count]) |*existing| {
@@ -32012,6 +32055,28 @@ pub fn Binder(comptime config: types.Config) type {
             return;
         }
 
+        /// LIKE a stand-alone composite type: its attributes as columns.
+        noinline fn likeComposite(context: *const Context, like: *const Ast.Like, oid: u32, out: *Create) Error!void {
+            var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return error.UndefinedObject };
+            const at = like.position;
+            var added: usize = 0;
+            while (fields.next()) |field| : (added += 1) {
+                if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                var column: V.Column = .{ .name = literalName(field.name), .data_type = dataType(typed.ty), .typmod = typed.typmod };
+                column.collation = field.collation;
+                for (out.columns[0..out.count]) |*other| {
+                    if (types.same(other.name.slice(), column.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
+                }
+                for (out.sequences[0..out.sequence_count]) |*seq| if (seq.column >= at + added) {
+                    seq.column += 1;
+                };
+                std.mem.copyBackwards(V.Column, out.columns[at + added + 1 .. out.count + 1], out.columns[at + added .. out.count]);
+                out.columns[at + added] = column;
+                out.count += 1;
+            }
+        }
+
         /// LIKE source [INCLUDING ...]: the source's columns (types, NOT NULL
         /// and, when included, defaults, generation and identity) at the
         /// LIKE position, then its CHECK constraints (CONSTRAINTS) and its
@@ -32020,7 +32085,11 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindLike(context: *const Context, like: *const Ast.Like, out: *Create) Error!void {
             // transformTableLikeClause: tables, views, materialized views,
             // composite types, foreign and partitioned tables (42809).
-            const named = try resolveRelation(context, like.table.schema, like.table.name);
+            const named = lookupRelation(context, like.table.schema, like.table.name) catch |err| {
+                if (err != error.TableNotFound) return err;
+                if (try compositeNamed(context, like.table.name, like.table.schema orelse .{})) |oid| return likeComposite(context, like, oid, out);
+                return relationMissing(context, like.table.schema, like.table.name);
+            };
             if (named.kind == 'S') {
                 const at = if (like.table.schema) |schema| identStart(schema) else identStart(like.table.name);
                 return failAt(context, error.WrongObjectType, at).message("relation \"{s}\" is invalid in LIKE clause", .{toName(context, like.table.name).slice()})
@@ -32117,10 +32186,10 @@ pub fn Binder(comptime config: types.Config) type {
                 out.constraints[out.constraint_count] = copy;
                 out.constraint_count += 1;
             }
-            if (like.comments) out.like_comments_from = source.oid;
-            out.like_index_first = @intCast(out.extras.index_count);
-            out.like_index_count = if (like.indexes) @intCast(source.index_count) else 0;
-            out.like_indexes = like.indexes;
+            if (like.comments or like.statistics) {
+                out.like_copies[out.like_copy_count] = .{ .source = source.oid, .index_first = @intCast(out.extras.index_count), .indexes = like.indexes, .constraints = like.constraints, .comments = like.comments, .statistics = like.statistics };
+                out.like_copy_count += 1;
+            }
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
                 if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
                 var copy = index.*;
@@ -32994,7 +33063,8 @@ pub fn Binder(comptime config: types.Config) type {
                         var upper_text: [256]u8 = undefined;
                         const lower_shown = rangeBoundText(context, datums[0..n], bound.kinds[0..n], &lower_text);
                         const upper_shown = rangeBoundText(context, datums[n .. 2 * n], bound.kinds[n .. 2 * n], &upper_text);
-                        return failAt(context, error.InvalidObjectDefinition, spec.starts[0]).message("empty range bound specified for partition \"{s}\"", .{name})
+                        const column = S.PartitionBounds.rangeBoundColumn(datums[0..n], bound.kinds[0..n], datums[n .. 2 * n], bound.kinds[n .. 2 * n]);
+                        return failAt(context, error.InvalidObjectDefinition, spec.starts[column - 1]).message("empty range bound specified for partition \"{s}\"", .{name})
                             .detail("Specified lower bound {s} is greater than or equal to upper bound {s}.", .{ lower_shown, upper_shown }).raise();
                     }
                 },
@@ -33040,6 +33110,70 @@ pub fn Binder(comptime config: types.Config) type {
             return generatedValue(context, assigned);
         }
 
+        /// The key of the new lower bound an overlap error points at: the
+        /// column that decided the last probe of partition_range_bsearch
+        /// over the parent's sorted distinct bounds (the first on equality).
+        noinline fn rangeOverlapKey(context: *const Context, parent: *const S.Table, slots: []const usize, lower: []const V.Cell, lower_kinds: []const u8, skip: ?u32) usize {
+            const n = lower.len;
+            const Entry = struct { slot: u16, upper: bool };
+            const Read = struct {
+                fn values(tables: []const S.Table, entry: Entry, width: usize, out: *[2 * S.partition_keys]V.Cell) []const V.Cell {
+                    _ = tables[entry.slot].partition.values(out[0 .. 2 * width]);
+                    return if (entry.upper) out[width .. 2 * width] else out[0..width];
+                }
+                fn kinds(tables: []const S.Table, entry: Entry, width: usize) []const u8 {
+                    const all = &tables[entry.slot].partition.kinds;
+                    return if (entry.upper) all[width .. 2 * width] else all[0..width];
+                }
+            };
+            var bounds: [2 * K.relation_rows]Entry = undefined;
+            var len: usize = 0;
+            var a: [2 * S.partition_keys]V.Cell = undefined;
+            var b: [2 * S.partition_keys]V.Cell = undefined;
+            for (slots) |slot| {
+                const sibling = &context.tables[slot];
+                if (sibling.parent != parent.oid or sibling.partition.bound != .range or skip == sibling.oid) continue;
+                for ([2]bool{ false, true }) |upper| {
+                    const entry: Entry = .{ .slot = @intCast(slot), .upper = upper };
+                    const values = Read.values(context.tables, entry, n, &a);
+                    const kinds = Read.kinds(context.tables, entry, n);
+                    var at: usize = 0;
+                    var same = false;
+                    while (at < len) : (at += 1) {
+                        const other = Read.values(context.tables, bounds[at], n, &b);
+                        const order = S.PartitionBounds.rangeBoundCompare(values, kinds, true, other, Read.kinds(context.tables, bounds[at], n), true);
+                        if (order > 0) continue;
+                        same = order == 0;
+                        break;
+                    }
+                    if (same) {
+                        // Of equal bounds the exclusive upper one is kept.
+                        if (upper) bounds[at] = entry;
+                        continue;
+                    }
+                    std.mem.copyBackwards(Entry, bounds[at + 1 .. len + 1], bounds[at..len]);
+                    bounds[at] = entry;
+                    len += 1;
+                }
+            }
+            var low: isize = -1;
+            var high: isize = @as(isize, @intCast(len)) - 1;
+            var key: usize = 0;
+            while (low < high) {
+                const middle = @divTrunc(low + high + 1, 2);
+                const probe = bounds[@intCast(middle)];
+                const values = Read.values(context.tables, probe, n, &a);
+                const kinds = Read.kinds(context.tables, probe, n);
+                const order = S.PartitionBounds.rangeBoundCompare(values, kinds, !probe.upper, lower, lower_kinds, true);
+                key = if (order == 0) 0 else S.PartitionBounds.rangeBoundColumn(values, kinds, lower, lower_kinds) - 1;
+                if (order <= 0) {
+                    low = middle;
+                    if (order == 0) break;
+                } else high = middle - 1;
+            }
+            return key;
+        }
+
         /// check_new_partition_bound's overlap rules against the visible
         /// partitions of `parent` (`skip`: the table being attached).
         fn checkPartitionOverlap(context: *const Context, parent: *const S.Table, bound: *const S.Partition, spec: *const Ast.PartitionBound, name: []const u8, skip: ?u32) Error!void {
@@ -33082,7 +33216,7 @@ pub fn Binder(comptime config: types.Config) type {
                         const lower_vs_lower = S.PartitionBounds.rangeBoundCompare(theirs[0..n], sk[0..n], true, mine[0..n], bound.kinds[0..n], true);
                         const lower_vs_upper = S.PartitionBounds.rangeBoundCompare(mine[0..n], bound.kinds[0..n], true, theirs[n .. 2 * n], sk[n .. 2 * n], false);
                         if (lower_vs_lower <= 0 and lower_vs_upper < 0)
-                            return failAt(context, error.InvalidObjectDefinition, spec.starts[0]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
+                            return failAt(context, error.InvalidObjectDefinition, spec.starts[rangeOverlapKey(context, parent, slots[0..count], mine[0..n], bound.kinds[0..n], skip)]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
                         // The sibling starts after the new lower bound but
                         // before the new upper bound: overlap at TO (the
                         // nearest such sibling).
@@ -33093,7 +33227,7 @@ pub fn Binder(comptime config: types.Config) type {
                             }
                         }
                     }
-                    if (upper_hit) |slot| return failAt(context, error.InvalidObjectDefinition, spec.starts[n]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, context.tables[slot].name.slice() }).raise();
+                    if (upper_hit) |slot| return failAt(context, error.InvalidObjectDefinition, spec.starts[n - 1 + S.PartitionBounds.rangeBoundColumn(upper_lower[0..n], context.tables[slot].partition.kinds[0..n], mine[n .. 2 * n], bound.kinds[n .. 2 * n])]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, context.tables[slot].name.slice() }).raise();
                 },
                 .hash => {
                     // Moduli must divide one another; remainders must not meet.

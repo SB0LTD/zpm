@@ -7203,7 +7203,7 @@ pub fn Database(comptime config: Config) type {
                     try self.temporaryView(definition, snap);
                     if (definition.extras.relkind == 'r' or definition.extras.relkind == 'p' or definition.extras.relkind == 'm') try self.tableAccessMethod(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
-                    if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
+                    for (definition.like_copies[0..definition.like_copy_count]) |*copy| try self.copyLike(slot, definition, copy, snap);
                     // CREATE TABLE ... PARTITION OF: its indexes attach to
                     // the partitioned table's.
                     if (definition.extras.parent != 0 and definition.extras.partition.bound != .none) {
@@ -7694,6 +7694,7 @@ pub fn Database(comptime config: Config) type {
                 const merge_again = revisit and adds_only;
                 var context = self.bindContext(source, .standard, if (merge_again) after else snap);
                 context.family_target = if (merge_again) self.visibleTableSlot(self.tables[member].oid, after) orelse member else member;
+                context.family_again = merge_again;
                 const ddl_mark = self.ddl.len;
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
@@ -10600,6 +10601,10 @@ pub fn Database(comptime config: Config) type {
                 relation = o.compositeRelationOid();
                 break;
             };
+            // The table's statistics objects take their comments along.
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .statistics and o.grantee == oid and O.visible(o, snap) and o.xmax.epoch == 0) try self.dropStatisticsComment(slot, o.oid, snap);
+            }
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (relation) |relation_oid| if (o.kind == .comment and o.grantee == CO.class_relation and o.target == relation_oid and O.visible(o, snap) and o.xmax.epoch == 0) {
@@ -11056,6 +11061,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 const retained = count == o.text_len;
                 if (retained and types.same(o.textSlice(), cols[0..count])) continue;
+                if (!retained) try self.dropStatisticsComment(slot, o.oid, snap);
                 try self.reserveWrites(slot, if (retained) 2 else 1);
                 var next = o.*;
                 self.objectDelete(slot, index, snap);
@@ -12587,6 +12593,7 @@ pub fn Database(comptime config: Config) type {
                     for (spec.names[0..spec.count]) |name| {
                         const index = (try self.findStatistics(slot, source, name, spec.if_exists, snap)) orelse continue;
                         if (self.catalog_objects.items[index].xmax.epoch != 0) continue;
+                        try self.dropStatisticsComment(slot, self.catalog_objects.items[index].oid, snap);
                         try self.reserveWrites(slot, 1);
                         self.objectDelete(slot, index, snap);
                     }
@@ -22800,6 +22807,13 @@ pub fn Database(comptime config: Config) type {
                     key.grantee = ET.class_oid;
                     key.target = self.catalog_objects.items[index].oid;
                 },
+                .statistics => {
+                    const name = objectName(source, comment.object.name);
+                    const index = (try self.findStatistics(slot, source, comment.object, true, snap)) orelse
+                        return self.raiseWith(error.UndefinedObject).message("statistics object \"{s}\" does not exist", .{name.slice()}).raise();
+                    key.grantee = CO.class_statistics;
+                    key.target = self.catalog_objects.items[index].oid;
+                },
             }
             return self.storeComment(slot, source, comment, &key, snap);
         }
@@ -22962,19 +22976,108 @@ pub fn Database(comptime config: Config) type {
             return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{objectName(source, name.name).slice()}).raise();
         }
 
+        /// LIKE ... INCLUDING STATISTICS: each extended statistics object of
+        /// the source over the same-named columns, under the name CREATE
+        /// STATISTICS would choose (generateClonedExtStatsStmt), and its
+        /// comment with INCLUDING COMMENTS.
+        fn copyLikeStatistics(self: *Self, slot: u16, table: *const S.Table, source: *const S.Table, comments: bool, snap: Snapshot) Error!void {
+            for (0..self.catalog_objects.items.len) |index| {
+                const object = &self.catalog_objects.items[index];
+                if (object.kind != .statistics or object.grantee != source.oid or !O.visible(object, snap)) continue;
+                var next: O.Object = .{ .kind = .statistics, .target = table.namespace, .grantee = table.oid, .sub = -1, .owner = self.session.role, .flags = object.flags };
+                var columns: [CO.statistics_columns]u8 = undefined;
+                var names: [CO.statistics_columns * (config.name_bytes + 1)]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &names };
+                const complete = for (object.textSlice(), 0..) |column, at| {
+                    const name = source.columns[column].name.slice();
+                    columns[at] = for (table.columns[0..table.column_count], 0..) |*candidate, position| {
+                        if (position <= 0xff and types.same(candidate.name.slice(), name)) break @intCast(position);
+                    } else break false;
+                    if (at != 0) writer.add("_");
+                    writer.add(name);
+                } else true;
+                if (!complete) continue;
+                const count = object.textSlice().len;
+                std.mem.sort(u8, columns[0..count], {}, std.sort.asc(u8));
+                try next.setText(columns[0..count], "");
+                var pass: usize = 0;
+                while (true) : (pass += 1) {
+                    var label: [24]u8 = undefined;
+                    const suffix = if (pass == 0) "stat" else std.fmt.bufPrint(&label, "stat{d}", .{pass}) catch unreachable;
+                    try next.setName(B.objectName(table.name.slice(), names[0..writer.len], suffix).slice());
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                    var own = snap;
+                    own.cid +%= 1;
+                    if (self.catalog_objects.byName(.statistics, table.namespace, next.name.slice(), own) == null) break;
+                }
+                try self.reserveWrites(slot, 1);
+                const created = self.catalog_objects.items[try self.objectInsert(slot, &next, true, snap)].oid;
+                if (!comments) continue;
+                for (&self.catalog_objects.items) |*comment| {
+                    if (comment.kind != .comment or comment.grantee != CO.class_statistics or comment.target != self.catalog_objects.items[index].oid or !O.visible(comment, snap)) continue;
+                    var key: O.Object = .{ .kind = .comment, .grantee = CO.class_statistics, .target = created };
+                    key.text = comment.text;
+                    key.text_len = comment.text_len;
+                    try self.reserveWrites(slot, 1);
+                    _ = try self.objectInsert(slot, &key, false, snap);
+                    break;
+                }
+            }
+        }
+
+        /// The new table's constraint a comment on `source`'s constraint
+        /// `oid` goes to: a NOT NULL constraint (always copied) or a CHECK
+        /// one (INCLUDING CONSTRAINTS).
+        fn likeConstraint(self: *const Self, table: *const S.Table, source: *const S.Table, copy: *const B.LikeCopy, oid: u32) ?u32 {
+            if (copy.constraints) for (source.constraints[0..source.constraint_count]) |*constraint| {
+                if (constraint.kind == .check and constraint.oid == oid) return self.tableConstraintOid(table, constraint.name.slice());
+            };
+            for (source.columns[0..source.column_count], 1..) |*column, attnum| {
+                if (!column.not_null or notNullOid(source, attnum) != oid) continue;
+                for (table.columns[0..table.column_count], 1..) |*candidate, position| {
+                    if (!candidate.not_null or !types.same(candidate.name.slice(), column.name.slice())) continue;
+                    const found = notNullOid(table, position);
+                    return if (found != 0) found else null;
+                }
+            }
+            return null;
+        }
+
+        /// Drops the comment on statistics object `oid` with it.
+        fn dropStatisticsComment(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .comment or o.grantee != CO.class_statistics or o.target != oid or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
         /// LIKE ... INCLUDING COMMENTS: the source's column comments (by
-        /// column name) and its primary key's and copied indexes' comments
-        /// go to the new table (transformTableLikeClause).
-        fn copyLikeComments(self: *Self, slot: u16, create: *const B.Create, snap: Snapshot) Error!void {
+        /// column name), its copied constraints' and its primary key's and
+        /// copied indexes' comments go to the new table
+        /// (transformTableLikeClause, expandTableLikeClause).
+        fn copyLike(self: *Self, slot: u16, create: *const B.Create, copy: *const B.LikeCopy, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const after: Snapshot = .{ .csn = snap.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
             const found = self.catalog.findIn(create.namespace, create.name.slice(), after) orelse return;
             const table = &self.tables[found.slot];
-            const source_slot = self.visibleTableSlot(create.like_comments_from, snap) orelse return;
+            const source_slot = self.visibleTableSlot(copy.source, snap) orelse return;
             const source = &self.tables[source_slot];
+            if (copy.statistics) try self.copyLikeStatistics(slot, table, source, copy.comments, snap);
+            if (!copy.comments) return;
             for (0..self.catalog_objects.items.len) |index| {
                 const object = &self.catalog_objects.items[index];
-                if (object.kind != .comment or !O.visible(object, snap) or object.grantee != CO.class_relation or object.target == 0) continue;
+                if (object.kind != .comment or !O.visible(object, snap) or object.target == 0) continue;
+                if (object.grantee == CO.class_constraint) {
+                    var next: O.Object = .{ .kind = .comment, .grantee = CO.class_constraint };
+                    next.target = self.likeConstraint(table, source, copy, object.target) orelse continue;
+                    next.text = object.text;
+                    next.text_len = object.text_len;
+                    try self.reserveWrites(slot, 1);
+                    _ = try self.objectInsert(slot, &next, false, snap);
+                    continue;
+                }
+                if (object.grantee != CO.class_relation) continue;
                 var key: O.Object = .{ .kind = .comment, .grantee = CO.class_relation };
                 key.text = object.text;
                 key.text_len = object.text_len;
@@ -22987,7 +23090,7 @@ pub fn Database(comptime config: Config) type {
                     } else continue;
                     key.target = table.oid;
                     key.sub = @intCast(position + 1);
-                } else if (object.sub != 0 or !create.like_indexes) {
+                } else if (object.sub != 0 or !copy.indexes) {
                     continue;
                 } else if (S.keyed(source) and object.target == S.primaryIndexOid(source)) {
                     if (!S.keyed(table)) continue;
@@ -22996,7 +23099,7 @@ pub fn Database(comptime config: Config) type {
                     const position = for (source.indexes[0..source.index_count], 0..) |*entry, at| {
                         if (entry.oid == object.target) break at;
                     } else continue;
-                    const copied = create.like_index_first + position;
+                    const copied = copy.index_first + position;
                     if (copied >= table.index_count) continue;
                     key.target = table.indexes[copied].oid;
                 }

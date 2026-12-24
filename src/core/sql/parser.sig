@@ -4970,6 +4970,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var generated = all;
                         var comments = all;
                         var storage = all;
+                        var statistics = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
@@ -4978,7 +4979,8 @@ pub fn Parser(comptime config: types.Config) type {
                             else if (try self.takeWord("GENERATED")) generated = true
                             else if (try self.takeRaw("comments")) comments = true
                             else if (try self.takeRaw("storage")) storage = true
-                            else if (!try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("statistics")) statistics = true
+                            else if (!try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
@@ -4987,6 +4989,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
                         if (storage) like.storage = including;
+                        if (statistics) like.statistics = including;
                     }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
