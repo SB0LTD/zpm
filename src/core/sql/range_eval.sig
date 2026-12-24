@@ -31,7 +31,7 @@ pub fn RangeEval(comptime config: types.Config, comptime E: type) type {
                     if (flags_cell == .null_value) return .null_value;
                     flags = flags_cell.text.slice();
                 }
-                return Io.RangeText.construct(n.ty, &lower, &upper, flags) catch |err| {
+                return Io.RangeText.construct(n.ty, &lower, &upper, flags, ctx.session) catch |err| {
                     if (ctx.session.report) |report| switch (err) {
                         error.DataException => _ = report.begin(err).message("range lower bound must be less than or equal to range upper bound", .{}),
                         error.Syntax => _ = report.begin(err).message("invalid range bound flags", .{}).hint("Valid values are \"[]\", \"[)\", \"(]\", and \"()\".", .{}),

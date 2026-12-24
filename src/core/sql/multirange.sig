@@ -10,6 +10,7 @@
 //! multirange_cmp: range by range (range_cmp_bounds of the lower, then
 //! upper bounds), then fewer ranges first; the empty multirange is least.
 //! A multirange that does not fit the cell is TextCapacity (54000).
+const std = @import("std");
 const types = @import("types.sig");
 const Error = types.Error;
 const DataType = types.DataType;
@@ -120,6 +121,57 @@ pub fn Multiranges(comptime V: type) type {
             out.len += 2 + encoded.len;
             out.bytes[1] = @truncate(total);
             out.bytes[2] = @truncate(total >> 8);
+        }
+
+        /// empty() into an array Out (a multirange built out of line).
+        pub fn emptyOut(range_type: DataType, out: *V.Arrays.Out) Error!void {
+            out.len = 0;
+            try V.Arrays.putBytesOut(out, &.{ @intFromEnum(range_type), 0, 0 });
+        }
+
+        /// appendRange() into an array Out: the range encoded in place
+        /// after its length (round 18, types lane: a multirange longer than
+        /// a cell, in the statement value region).
+        fn appendRangeOut(out: *V.Arrays.Out, range: *const R.Range) Error!void {
+            const at = out.len;
+            try V.Arrays.putBytesOut(out, &.{ 0, 0 });
+            try R.encodeOut(range, out);
+            const len = out.len - at - 2;
+            const total = count(out.bytes[0..out.len]) + 1;
+            if (len > 0xffff or total > 0xffff) return error.TextCapacity;
+            out.bytes[at] = @truncate(len);
+            out.bytes[at + 1] = @truncate(len >> 8);
+            out.bytes[1] = @truncate(total);
+            out.bytes[2] = @truncate(total >> 8);
+        }
+
+        /// add() over array Outs: the result is written to `scratch`, and
+        /// the two swap (`set` names the result after the call).
+        pub fn addOut(set: *V.Arrays.Out, range_in: *const R.Range, scratch: *V.Arrays.Out) Error!void {
+            if (range_in.empty) return;
+            var range = range_in.*;
+            try emptyOut(rangeType(set.bytes[0..set.len]), scratch);
+            var it = iterate(set.bytes[0..set.len]);
+            var placed = false;
+            while (it.next()) |existing| {
+                if (!placed and try mergeable(&existing, &range)) {
+                    range = try R.merge(&existing, &range);
+                    continue;
+                }
+                if (!placed and R.compareRanges(&range, &existing) < 0) {
+                    try appendRangeOut(scratch, &range);
+                    placed = true;
+                }
+                try appendRangeOut(scratch, &existing);
+            }
+            if (!placed) try appendRangeOut(scratch, &range);
+            std.mem.swap(V.Arrays.Out, set, scratch);
+        }
+
+        /// Whether `a` follows `b` in a canonical multirange: after it,
+        /// neither overlapping nor touching it (replay of tag 40).
+        pub fn follows(b: *const R.Range, a: *const R.Range) Error!bool {
+            return R.compareRanges(b, a) < 0 and !try mergeable(b, a);
         }
 
         /// Whether `a` and `b` overlap or touch (they merge into one range).
@@ -282,9 +334,9 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
         pub fn parse(multirange_type: Type, input: []const u8, session: *const Io.SessionValues) Error!V.Cell {
             const range_data = rangeOf(types.dataTypeOf(multirange_type)) orelse return error.UndefinedFunction;
             const range_type = types.typeOfData(range_data);
-            var result: V.Text = .{};
-            var scratch: V.Text = .{};
-            M.empty(range_data, &result);
+            // A cell, or out of line when longer (round 18, types lane).
+            var builder = Io.MultirangeBuilder.init(range_data);
+            errdefer builder.discard();
             var at: usize = 0;
             while (at < input.len and space(input[at])) at += 1;
             if (at == input.len or input[at] != '{') return malformed(session, input, "Missing left brace.");
@@ -317,7 +369,7 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
                 }
                 const cell = try Io.RangeText.parse(range_type, input[start..at], session);
                 const range = V.Ranges.decode(cell.range.slice());
-                try M.add(&result, &range, &scratch);
+                try builder.add(&range, session);
                 while (at < input.len and space(input[at])) at += 1;
                 if (at == input.len) return malformed(session, input, "Unexpected end of input.");
                 if (input[at] == '}') {
@@ -329,7 +381,7 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
             }
             while (at < input.len and space(input[at])) at += 1;
             if (at != input.len) return malformed(session, input, "Junk after closing right brace.");
-            return .{ .multirange = result };
+            return .{ .multirange = try builder.finish(session) };
         }
 
         /// multirange_in's 22P02: `malformed multirange literal: "x"` and why.

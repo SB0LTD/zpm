@@ -68,6 +68,14 @@ pub fn Ranges(comptime V: type) type {
         /// Writes an already-made (validated, canonical) range.
         pub fn encode(range: *const Range, out: *V.Text) Error!void {
             out.len = 0;
+            var sink = A.Out.of(out);
+            defer out.len = sink.len;
+            return encodeOut(range, &sink);
+        }
+
+        /// encode() into any array Out: a range longer than a cell is
+        /// written in the statement value region (round 18, types lane).
+        pub fn encodeOut(range: *const Range, out: *A.Out) Error!void {
             var flags: u8 = 0;
             if (range.empty) {
                 flags = empty_flag;
@@ -75,10 +83,10 @@ pub fn Ranges(comptime V: type) type {
                 if (range.lower.infinite) flags |= lower_infinite_flag else if (range.lower.inclusive) flags |= lower_inclusive_flag;
                 if (range.upper.infinite) flags |= upper_infinite_flag else if (range.upper.inclusive) flags |= upper_inclusive_flag;
             }
-            try A.putBytes(out, &.{ @intFromEnum(range.subtype), flags });
+            try A.putBytesOut(out, &.{ @intFromEnum(range.subtype), flags });
             if (range.empty) return;
-            if (!range.lower.infinite) try A.encodeElement(out, range.subtype, &range.lower.value);
-            if (!range.upper.infinite) try A.encodeElement(out, range.subtype, &range.upper.value);
+            if (!range.lower.infinite) try A.encodeElementOut(out, range.subtype, &range.lower.value);
+            if (!range.upper.infinite) try A.encodeElementOut(out, range.subtype, &range.upper.value);
         }
 
         /// range_cmp_bound_values: values only (infinities ordered).

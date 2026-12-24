@@ -58,7 +58,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             return switch (n.func) {
                 .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty) catch |err| return networkFailure(ctx, err, @enumFromInt(n.integer), a),
                 .geo_call => geometryCall(ctx, @enumFromInt(n.integer), &args),
-                .multirange_of => value.Io(config).multirangeOf(a, n.ty),
+                .multirange_of => value.Io(config).multirangeOf(a, n.ty, ctx.session),
                 .range_merge => blk: {
                     if (args.count == 2) {
                         // The smallest range covering both (range_merge(r, r)).
@@ -452,9 +452,9 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
         /// NULL, a NULL among several is 22004.
         fn construct(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const range_type = multirange.rangeOf(types.dataTypeOf(n.ty)).?;
-            var set: V.Text = .{};
-            var scratch: V.Text = .{};
-            M.empty(range_type, &set);
+            // A cell, or out of line when longer (round 18, types lane).
+            var builder = Io.MultirangeBuilder.init(range_type);
+            errdefer builder.discard();
             if (n.integer == multirange.variadic_count) {
                 // multirange_constructor2 over a VARIADIC array (strict).
                 const array = try E.eval(ctx, n.b);
@@ -467,31 +467,37 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                         return error.NullValueNotAllowed;
                     }
                     const range = R.decode(element.range.slice());
-                    try M.add(&set, &range, &scratch);
+                    try builder.add(&range, ctx.session);
                 }
-                return .{ .multirange = set };
+                return .{ .multirange = try builder.finish(ctx.session) };
             }
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 const cell = try E.eval(ctx, item);
-                if (cell == .null_value) return if (n.integer == 1) .null_value else error.NullValueNotAllowed;
+                if (cell == .null_value) {
+                    builder.discard();
+                    return if (n.integer == 1) .null_value else error.NullValueNotAllowed;
+                }
                 const range = R.decode(cell.range.slice());
-                try M.add(&set, &range, &scratch);
+                try builder.add(&range, ctx.session);
             }
-            return .{ .multirange = set };
+            return .{ .multirange = try builder.finish(ctx.session) };
         }
 
         /// The ranges of a multirange as an array of its range type (unnest).
-        pub fn rangesArray(cell: *const V.Cell) Error!V.Cell {
+        /// A multirange longer than a cell (round 18, types lane) gives an
+        /// array out of line in the statement value region.
+        pub fn rangesArray(cell: *const V.Cell, session: *const value.Session) Error!V.Cell {
             const bytes = cell.multirange.slice();
             const total = M.count(bytes);
             var result: V.Text = .{};
-            var writer = try V.Arrays.Writer.begin(&result, &.{ .element = M.rangeType(bytes), .ndim = if (total == 0) 0 else 1, .dims = .{ @intCast(total), 0, 0, 0, 0, 0 } });
+            var writer = try V.Arrays.Writer.beginIn(&result, &.{ .element = M.rangeType(bytes), .ndim = if (total == 0) 0 else 1, .dims = .{ @intCast(total), 0, 0, 0, 0, 0 } }, Io.spillRegion(session));
             var it = M.iterate(bytes);
             while (it.nextBytes()) |raw| {
                 const range_cell: V.Cell = .{ .range = V.Text.fromValueBytes(raw) };
                 try writer.append(&range_cell);
             }
+            try writer.finish(Io.outOfLineLimit(session));
             return .{ .array = result };
         }
 

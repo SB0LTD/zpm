@@ -395,6 +395,38 @@ fn changeRecords() !void {
     try check(fresh.valueHeapStats().used_blocks == 1, @src());
 }
 
+/// Ranges and multiranges longer than a cell (round 18, types lane;
+/// multirangetypes.sql's textrange of 200 bytes and its numeric
+/// multirange): built out of line, stored in the value heap, logged as
+/// tags 22 / 40 and replayed. Outputs as PostgreSQL 18.7 prints them.
+fn storedRanges() !void {
+    const a = "1000000000000000000000000001.5";
+    const b = "2000000000000000000000000002.5";
+    const c = "5000000000000000000000000005.5";
+    const d = "6000000000000000000000000006.5";
+    try logged("CREATE TABLE ranges (id INT PRIMARY KEY, r numrange, m nummultirange)");
+    try logged("INSERT INTO ranges VALUES (1, numrange(" ++ a ++ ", " ++ d ++ "), '{[" ++ c ++ "," ++ d ++ "], [" ++ a ++ "," ++ b ++ "]}')");
+    for ([_]*DB{ &db, &replica }) |target| {
+        try run(target, "SELECT r, m, nummultirange(r), upper(r) FROM ranges WHERE id = 1");
+        try check(result.row_count == 1, @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[0]), "[" ++ a ++ "," ++ d ++ ")"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[1]), "{[" ++ a ++ "," ++ b ++ "],[" ++ c ++ "," ++ d ++ "]}"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[2]), "{[" ++ a ++ "," ++ d ++ ")}"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[3]), d), @src());
+        try run(target, "SELECT unnest(m) FROM ranges WHERE id = 1");
+        try check(result.row_count == 2, @src());
+        try check(std.mem.eql(u8, try text(&result.row(0)[0]), "[" ++ a ++ "," ++ b ++ "]"), @src());
+        try check(std.mem.eql(u8, try text(&result.row(1)[0]), "[" ++ c ++ "," ++ d ++ "]"), @src());
+    }
+    // The constructor merges overlapping ranges (multirange_constructor2).
+    try run(&db, "SELECT nummultirange(numrange(" ++ c ++ ", " ++ d ++ "), numrange(" ++ a ++ ", " ++ b ++ "), numrange(" ++ b ++ ", " ++ c ++ "))");
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), "{[" ++ a ++ "," ++ d ++ ")}"), @src());
+    try logged("UPDATE ranges SET m = '{[" ++ a ++ "," ++ b ++ "), [" ++ b ++ "," ++ c ++ "], (" ++ c ++ "," ++ d ++ "]}'");
+    try run(&replica, "SELECT m FROM ranges");
+    try check(std.mem.eql(u8, try text(&result.row(0)[0]), "{[" ++ a ++ "," ++ d ++ "]}"), @src());
+    try logged("DROP TABLE ranges");
+}
+
 var copy_result: DB.Result = .{};
 var tiny: [256]u8 = undefined;
 
@@ -506,5 +538,6 @@ pub fn main() !void {
     try copiesAndResults();
     try checkpointImage();
     try detachedReads();
+    try storedRanges();
     std.debug.print("value-heap contract: {d} assertions passed\n", .{assertions});
 }
