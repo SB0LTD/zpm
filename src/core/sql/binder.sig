@@ -1296,6 +1296,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (ddl-dml, wave 4): the member table this binding
             /// targets instead of the named one, which keeps naming it.
             family_target: ?usize = null,
+            /// ALTER TYPE ... CASCADE altering a typed table of the type
+            /// (ATTypedTableRecursion): its column actions are allowed.
+            typed_recursion: bool = false,
             /// Row-security quals of the statement's data-modifying WITH
             /// entries (their UPDATE / DELETE targets' USING expressions),
             /// by the entry's dml_start (Database.secureCteTargets).
@@ -10298,6 +10301,16 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, position| {
                 if (constraint.kind == .check and flags[position] and !constraint.not_enforced) checks[position] = try bindCheckText(context, constraint.expression.slice(), index);
+            }
+        }
+
+        /// The flagged generated columns of a table, bound for its rows
+        /// (a partition's own generation expressions, computed on the
+        /// partition a row is routed to: ExecComputeStoredGenerated).
+        pub fn bindFlaggedGenerated(context: *const Context, index: usize, flags: *const [config.columns]bool, generated: *[config.columns]u16) Error!void {
+            const entry = &context.tables[index];
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| {
+                if (column.default_kind == .generated and flags[position]) generated[position] = try bindExpressionText(context, column, index, storedSource(index, position));
             }
         }
 
@@ -27583,7 +27596,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             // Typed tables keep their type's columns (ATSimplePermissions /
             // ATPrepAddColumn ...: 42809).
-            if (kind == 'r') if (context.rel_options) |pool| if (RS.find(pool.find(context.tables[index].oid), RS.of_type_key) != null) {
+            if (kind == 'r' and !context.typed_recursion) if (context.rel_options) |pool| if (RS.find(pool.find(context.tables[index].oid), RS.of_type_key) != null) {
                 for (context.pool.actionsOf(alter.actions)) |*action| {
                     const refused: ?[]const u8 = switch (action.*) {
                         .add_column => "cannot add column to typed table",

@@ -1158,6 +1158,7 @@ pub fn main() !void {
     try partitionPrimaryKeyOption();
     try truncateForeignKeys();
     try failingRowColumns();
+    try selfReferentialCascade();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -1864,6 +1865,20 @@ fn reorderedReturning() !void {
 /// ExecBuildSlotValueDescription (privileges.sql): without SELECT on the
 /// table the DETAIL names the columns the role may read or the statement
 /// writes; a partition's row is described through its root.
+/// A foreign key to its own table ON UPDATE CASCADE (foreign_key.sql bug
+/// #6268, PostgreSQL 18.7): the RI action runs after the row is updated,
+/// so it cascades into the new version.
+fn selfReferentialCascade() !void {
+    reset();
+    try run("CREATE TABLE selfref (a int PRIMARY KEY, b int, FOREIGN KEY (b) REFERENCES selfref (a) ON UPDATE CASCADE ON DELETE CASCADE)");
+    try run("INSERT INTO selfref (a, b) VALUES (0, 0), (1, 1)");
+    try run("UPDATE selfref SET a = 123 WHERE a = 0");
+    try expect("SELECT a, b FROM selfref ORDER BY a", "1|1;123|123");
+    try run("UPDATE selfref SET a = 456 WHERE a = 123");
+    try expect("SELECT a, b FROM selfref ORDER BY a", "1|1;456|456");
+    try sameState(&.{"SELECT a, b FROM selfref ORDER BY a"});
+}
+
 fn failingRowColumns() !void {
     reset();
     try run("CREATE ROLE frc");

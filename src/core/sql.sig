@@ -7955,6 +7955,9 @@ pub fn Database(comptime config: Config) type {
             }
             const target_table = &self.tables[destination];
             if (inserted) {
+                // The destination's own generation expressions
+                // (ExecComputeStoredGenerated on the destination).
+                if (self.ownGenerationFlags(update.table, destination)) |flags| try self.leafGenerated(ctx, destination, &flags, cells, snap);
                 // The destination's NOT NULL and CHECK constraints.
                 for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
                     if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
@@ -13508,9 +13511,109 @@ pub fn Database(comptime config: Config) type {
                 .attributes => try self.alterAttributes(source, change, &next, snap),
                 .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
+            // The typed tables of the type, before it changes (CASCADE
+            // alters them after it, ATTypedTableRecursion).
+            var typed: [config.tables]u32 = undefined;
+            var typed_count: usize = 0;
+            if (change.form == .attributes) for (self.tables[0..]) |*table| {
+                if (!table.live or table.dead_csn != 0 or table.pending_drop) continue;
+                if (self.typedTableType(table.oid) != old.oid) continue;
+                typed[typed_count] = table.oid;
+                typed_count += 1;
+            };
+            var had: [config.columns]Name = undefined;
+            var had_count: usize = 0;
+            if (typed_count != 0) {
+                var fields = old.compositeFields();
+                while (fields.next()) |field| : (had_count += 1) {
+                    if (had_count == had.len or field.name.len > config.name_bytes) break;
+                    @memcpy(had[had_count].bytes[0..field.name.len], field.name);
+                    had[had_count].len = field.name.len;
+                }
+            }
             try self.reserveWrites(slot, 2);
             self.objectDelete(slot, index, snap);
             _ = try self.objectInsert(slot, &next, false, snap);
+            if (typed_count != 0) try self.alterTypedTables(slot, source, change, typed[0..typed_count], had[0..had_count]);
+        }
+
+        /// ALTER TYPE ... CASCADE over the type's typed tables
+        /// (ATTypedTableRecursion): each attribute action runs as the
+        /// matching ALTER TABLE column action on every typed table (and
+        /// from there its inheritance children), in PostgreSQL's passes
+        /// (DROP, ALTER TYPE, ADD, RENAME). A DROP IF EXISTS of an
+        /// attribute the type lacked does not recurse (ATExecDropColumn).
+        noinline fn alterTypedTables(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, typed: []const u32, had: []const Name) Error!void {
+            var text: [2048]u8 = undefined;
+            for ([_]@TypeOf(change.actions[0].kind){ .drop, .alter, .add, .rename }) |pass| for (change.actions[0..change.count]) |*action| {
+                if (action.kind != pass) continue;
+                const name = objectName(source, action.name);
+                if (action.kind == .drop and action.if_exists) {
+                    const present = for (had) |*field| {
+                        if (types.same(field.slice(), name.slice())) break true;
+                    } else false;
+                    if (!present) continue;
+                }
+                for (typed) |oid| {
+                    const step = self.routineSnapshot(slot, true);
+                    const table_slot = self.visibleTableSlot(oid, step) orelse continue;
+                    const table = &self.tables[table_slot];
+                    var used: usize = 0;
+                    try appendText(&text, &used, "ALTER TABLE ");
+                    try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+                    try appendText(&text, &used, ".");
+                    try appendQuoted(&text, &used, table.name.slice());
+                    switch (action.kind) {
+                        .add => {
+                            // ADD ATTRIBUTE's span is the attribute name
+                            // and its type, as written.
+                            try appendText(&text, &used, " ADD COLUMN ");
+                            try appendText(&text, &used, source[action.type_span.start..][0..action.type_span.len]);
+                        },
+                        .drop => {
+                            try appendText(&text, &used, " DROP COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            if (action.cascade) try appendText(&text, &used, " CASCADE");
+                        },
+                        .alter => {
+                            try appendText(&text, &used, " ALTER COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            try appendText(&text, &used, " TYPE ");
+                            try appendText(&text, &used, source[action.type_span.start..][0..action.type_span.len]);
+                        },
+                        .rename => {
+                            try appendText(&text, &used, " RENAME COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            try appendText(&text, &used, " TO ");
+                            try appendQuoted(&text, &used, objectName(source, action.new_name).slice());
+                        },
+                    }
+                    const generated = text[0..used];
+                    const pool = self.workspace.pool();
+                    const mark = poolMark(pool);
+                    defer poolRestore(pool, mark);
+                    const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
+                    var statement_copy = top.command;
+                    var context = self.bindContext(generated, .standard, step);
+                    context.typed_recursion = true;
+                    const ddl_mark = self.ddl.len;
+                    defer self.ddl.len = ddl_mark;
+                    var bound: B.Bound = undefined;
+                    B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                        self.pending_notices.sortByGroup();
+                        self.flushPendingNotices();
+                        return err;
+                    };
+                    self.pending_notices.sortByGroup();
+                    self.flushPendingNotices();
+                    if (bound == .noop) continue;
+                    if (bound != .alter_table) return error.UnsupportedStatement;
+                    try self.checkPrivileges(&bound, step);
+                    const definition = bound.alter_table;
+                    try self.alterTable(slot, definition, step);
+                    if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+                }
+            };
         }
 
         /// A renamed composite type's array type name: `_` prefixes until
@@ -36600,6 +36703,16 @@ pub fn Database(comptime config: Config) type {
             const root = &self.tables[root_index];
             const leaf = &self.tables[leaf_index];
             try D.generatedRow(ctx, root, derived, cells);
+            if (self.ownGenerationFlags(root_index, leaf_index)) |flags| {
+                if (sameLayout(root, leaf)) {
+                    try self.leafGenerated(ctx, leaf_index, &flags, cells, snap);
+                } else {
+                    var leaf_cells: E.Row = undefined;
+                    remapRow(root, leaf, cells, &leaf_cells);
+                    try self.leafGenerated(ctx, leaf_index, &flags, &leaf_cells, snap);
+                    remapRow(leaf, root, &leaf_cells, cells);
+                }
+            }
             try D.routedNotNull(&self.session, root, leaf, cells, ctx.modified_columns);
             var failed: ?*const S.Constraint = if (derived.checks) |checks| try D.failedCheck(ctx, root, checks, cells, null) else null;
             var flags: [config.table_constraints]bool = @splat(false);
@@ -36624,6 +36737,41 @@ pub fn Database(comptime config: Config) type {
                 if (try D.failedCheck(ctx, leaf, &checks, &leaf_cells, failed)) |constraint| failed = constraint;
             }
             if (failed) |constraint| return D.routedViolation(&self.session, error.CheckViolation, root, leaf, 0, constraint, cells, ctx.modified_columns);
+        }
+
+        /// The generated columns of partition `leaf_index` whose generation
+        /// expression differs from the same column's in `source_index` (a
+        /// partition's own expression), or null when none does.
+        fn ownGenerationFlags(self: *const Self, source_index: usize, leaf_index: usize) ?[config.columns]bool {
+            if (source_index == leaf_index) return null;
+            const source = &self.tables[source_index];
+            const leaf = &self.tables[leaf_index];
+            var flags: [config.columns]bool = @splat(false);
+            var any = false;
+            for (leaf.columns[0..leaf.column_count], 0..) |*column, position| {
+                if (column.default_kind != .generated) continue;
+                const same = for (source.columns[0..source.column_count]) |*other| {
+                    if (!types.same(other.name.slice(), column.name.slice())) continue;
+                    break other.default_kind == .generated and types.same(other.expression.slice(), column.expression.slice());
+                } else false;
+                if (same) continue;
+                flags[position] = true;
+                any = true;
+            }
+            return if (any) flags else null;
+        }
+
+        /// Computes the flagged generated columns of `leaf_index` over a
+        /// row in its numbering.
+        noinline fn leafGenerated(self: *Self, ctx: *E.Context, leaf_index: usize, flags: *const [config.columns]bool, cells: *E.Row, snap: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var generated: [config.columns]u16 = @splat(ast.none);
+            const empty: [config.columns]u16 = @splat(ast.none);
+            const context = self.bindContext(ctx.source, .standard, snap);
+            try B.bindFlaggedGenerated(&context, leaf_index, flags, &generated);
+            try D.generatedRow(ctx, &self.tables[leaf_index], .{ .defaults = &empty, .generated = &generated }, cells);
         }
 
         fn insertOne(self: *Self, slot: u16, ctx: *E.Context, insert: *const B.Insert, values: *const [config.columns]u16, derived: D.Derived, snap: Snapshot) Error!usize {
@@ -40788,17 +40936,38 @@ pub fn Database(comptime config: Config) type {
             if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
-            try self.referencedChange(slot, update.table, old_cells, &cells, snap);
-            // A referential action of this statement may have replaced it.
-            if (table.versions[old].hasDeletion()) return true;
+            // A foreign key of the table to itself with an action: the
+            // RI trigger runs after the row is updated (an AFTER trigger),
+            // so its action finds the new version (bug #6268).
+            if (selfReferentialAction(table)) {
+                var prior: E.Row = old_cells.*;
+                try self.viewChecks(ctx, update.table, &cells);
+                try self.placeUpdate(slot, update.table, row, old, &cells, snap);
+                try self.referencedChange(slot, update.table, &prior, &cells, snap);
+            } else {
+                try self.referencedChange(slot, update.table, old_cells, &cells, snap);
+                // A referential action of this statement may have replaced it.
+                if (table.versions[old].hasDeletion()) return true;
+                try self.viewChecks(ctx, update.table, &cells);
+                try self.placeUpdate(slot, update.table, row, old, &cells, snap);
+            }
             _ = tx;
-            try self.viewChecks(ctx, update.table, &cells);
-            try self.placeUpdate(slot, update.table, row, old, &cells, snap);
             if (mysqlAutoColumn(table)) |column| {
                 if (update.values[column] != ast.none) try self.mysqlSetCounter(slot,
                     try self.identitySequence(update.table, column), cells[column].integer);
             }
             return true;
+        }
+
+        /// Whether `table` has an enforced foreign key to itself whose ON
+        /// UPDATE action writes (CASCADE, SET NULL, SET DEFAULT).
+        fn selfReferentialAction(table: *const S.Table) bool {
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                if (constraint.ref_oid != table.oid) continue;
+                if (constraint.on_update == .cascade or constraint.on_update == .set_null or constraint.on_update == .set_default) return true;
+            }
+            return false;
         }
 
         fn deleteRows(self: *Self, slot: u16, source: []const u8, delete: *const B.Delete, snap: Snapshot) Error!usize {
@@ -50327,9 +50496,40 @@ pub fn Database(comptime config: Config) type {
                 const column = if (owner) |table| (if (table == numbered or sameLayout(table, numbered)) listed else columnIn(table, listed, numbered) orelse continue) else listed;
                 if (assigned) |set| {
                     if (set[column] != ast.none) return true;
+                    // A generated column changes with the columns its
+                    // expression reads (ExecGetExtraUpdatedCols).
+                    if (generatedReads(numbered, column, set)) return true;
                 } else if (new != null and old != null and !sameCell(&new.?[column], &old.?[column])) return true;
             }
             return false;
+        }
+
+        /// Whether generated column `column` of `table` reads a column
+        /// `set` assigns (the identifiers of its expression text).
+        fn generatedReads(table: *const S.Table, column: usize, set: *const [config.columns]u16) bool {
+            if (column >= table.column_count) return false;
+            const generated = &table.columns[column];
+            if (generated.default_kind != .generated) return false;
+            const text = generated.expression.slice();
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes, .dialect = .postgres };
+            while (true) {
+                const token = tokens.next() catch return false;
+                if (token.kind == .end) return false;
+                if (token.kind != .word and token.kind != .quoted_word) continue;
+                const raw = token.raw(text);
+                for (table.columns[0..table.column_count], 0..) |*other, at| {
+                    if (set[at] == ast.none) continue;
+                    const name = other.name.slice();
+                    if (token.kind == .quoted_word) {
+                        if (std.mem.eql(u8, name, raw)) return true;
+                        continue;
+                    }
+                    if (name.len != raw.len) continue;
+                    for (name, raw) |left, right| {
+                        if (left != std.ascii.toLower(right)) break;
+                    } else return true;
+                }
+            }
         }
 
         noinline fn triggerWhen(self: *Self, trigger: *const RC.Trigger, table_index: usize, new: ?*E.Row, old: ?*E.Row) Error!bool {
@@ -50371,6 +50571,19 @@ pub fn Database(comptime config: Config) type {
             try routineParameters(&frame, &.{}, &.{}, &.{}, routine.name, true);
             try triggerVariableNames(&frame);
             const table = &self.tables[table_index];
+            // A virtual generated column is never stored: the trigger's
+            // rows read it as NULL. A BEFORE UPDATE trigger's NEW has its
+            // stored generated columns NULL too (not computed yet,
+            // plpgsql_exec_trigger); they are computed after the triggers.
+            if (row) for (table.columns[0..table.column_count], 0..) |*column, position| {
+                if (column.default_kind != .generated) continue;
+                if (column.virtual) {
+                    if (new) |cells| cells[position] = .null_value;
+                    if (old) |cells| cells[position] = .null_value;
+                } else if (timing == tg.tg_before and event == tg.tg_update) {
+                    if (new) |cells| cells[position] = .null_value;
+                }
+            };
             frame.variables.record_table = table;
             frame.new = new;
             frame.old = old;
@@ -50934,7 +51147,9 @@ pub fn Database(comptime config: Config) type {
             if (definition.duplicate_events != 0)
                 return self.raiseWith(error.Syntax).message("duplicate trigger events specified at or near \"{s}\"", .{source[definition.duplicate_events - 1 ..][0..2]}).position(definition.duplicate_events - 1).raise();
             const table_index = try self.namedTable(&definition.table, snap);
-            try self.lockTable(slot, table_index, .access_exclusive);
+            // CreateTriggerFiringOn opens the relation with
+            // ShareRowExclusiveLock.
+            try self.lockTable(slot, table_index, .share_row_exclusive);
             const table = &self.tables[table_index];
             const kind = definition.tgtype;
             const row = kind & tg.tg_row != 0;
@@ -55888,6 +56103,14 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ try objectTextCell("virtualxid"), .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid),
                     .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
                     boolCell(true), boolCell(true), .null_value });
+                // A transaction with an xid holds ExclusiveLock on it
+                // (XactLockTableInsert); the xid is the one
+                // pg_current_xact_id reports (epoch + 2).
+                if (tx.xid_assigned or tx.write_len != 0) {
+                    try sink.add(&.{ try objectTextCell("transactionid"), .null_value, .null_value, .null_value, .null_value, .null_value,
+                        intCell(@as(i64, tx.epoch) + 2), .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
+                        boolCell(true), boolCell(false), .null_value });
+                }
                 for (0..config.tables) |table| {
                     const modes = self.locks.modes[table][slot];
                     if (modes == 0) continue;
