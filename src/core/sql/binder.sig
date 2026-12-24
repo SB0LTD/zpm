@@ -1312,6 +1312,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// root is bound (its matched pass; the root's binding runs the
             /// inserts, in the root's column numbering).
             merge_inserts: bool = true,
+            /// The family root `family_target` is a member of (MERGE).
+            family_shape: ?usize = null,
             /// Column privileges (privileges lane, B11 wave 5): the columns
             /// the statement reads from tables the role reads only through
             /// column grants. Stored view bodies and column expressions
@@ -1678,6 +1680,9 @@ pub fn Binder(comptime config: types.Config) type {
             using_alias: ast.Ident = .{},
             /// ON CONFLICT's EXCLUDED row: reading it needs no privilege.
             privilege_exempt: bool = false,
+            /// The table whose columns `*` and a whole-row reference show, by
+            /// name, instead of this one's (MERGE RETURNING of a family member).
+            shape: ?usize = null,
             /// A row-security expansion of this table: column reads of the
             /// derived table are reads of the table (privileges lane).
             read_table: ?usize = null,
@@ -2313,7 +2318,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const no_dml: u8 = 0xff;
 
         /// The bound statement of a data-modifying WITH entry.
-        pub const DmlBound = union(enum) { insert: Insert, update: Update, delete: Delete };
+        pub const DmlBound = union(enum) { insert: Insert, update: Update, delete: Delete, merge: Merge };
 
         /// Statement-scoped plans (inside Database.workspace).
         pub const Plans = struct {
@@ -17344,6 +17349,22 @@ pub fn Binder(comptime config: types.Config) type {
             return context.plans.?;
         }
 
+        /// The columns `*` and a whole-row reference show of `rel`: those
+        /// of the family root its member stands for, by name (`shape`), or
+        /// its own.
+        fn shapeWidth(context: *const Context, rel: *const Relation) usize {
+            return if (rel.shape) |root| context.tables[root].column_count else relationWidth(context, rel);
+        }
+
+        fn shapeColumn(context: *const Context, rel: *const Relation, shown: usize) ?usize {
+            const root = rel.shape orelse return shown;
+            const member = &context.tables[rel.table orelse return shown];
+            const name = context.tables[root].columns[shown].name;
+            return for (member.columns[0..member.column_count], 0..) |*column, position| {
+                if (types.same(column.name.slice(), name.slice())) break position;
+            } else null;
+        }
+
         fn relationWidth(context: *const Context, rel: *const Relation) usize {
             if (rel.view) |view| return catalog.viewColumns(view).len;
             if (rel.table) |index| return context.tables[index].column_count;
@@ -18965,7 +18986,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// table entry's) row type, else an anonymous record.
         fn relationRowType(context: *const Context, rel: *const Relation) i32 {
             if (rel.row_type != 0) return @intCast(rel.row_type);
-            const index = rel.table orelse return -1;
+            const index = rel.shape orelse rel.table orelse return -1;
             const table = &context.tables[index];
             if (!row_types.hasRowType(table.relkind)) return -1;
             return @intCast(row_types.rowTypeOf(table.oid));
@@ -18988,7 +19009,8 @@ pub fn Binder(comptime config: types.Config) type {
             var head: u16 = none;
             var last: u16 = none;
             var count: usize = 0;
-            for (0..relationWidth(context, rel)) |column| {
+            for (0..shapeWidth(context, rel)) |shown| {
+                const column = shapeColumn(context, rel, shown) orelse return error.UnsupportedStatement;
                 const column_name = relationColumnName(context, rel, column);
                 if (column_name.len != 0 and column_name[0] == 0) continue;
                 try opaqueColumn(context, scope, rel, column);
@@ -19698,7 +19720,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
-                if (cte.dml == .merge) return mergeCte(context, cte, name.slice());
+                if (cte.dml == .merge) try mergeCte(context, cte, name.slice());
                 try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
@@ -19882,8 +19904,7 @@ pub fn Binder(comptime config: types.Config) type {
             local.count += 1;
         }
 
-        /// A MERGE WITH entry: its RETURNING rows are not captured
-        /// (0A000). Without RETURNING, a FROM reference to it is
+        /// A MERGE WITH entry without RETURNING: a FROM reference to it is
         /// PostgreSQL's parse-time 0A000 at that reference (merge.sql).
         fn mergeCte(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!void {
             const first = context.pool.query_len;
@@ -19897,7 +19918,6 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!types.same(toName(context, item.name).slice(), name)) continue;
                 return failAt(context, error.UnsupportedStatement, identStart(item.name)).message("WITH query \"{s}\" does not have a RETURNING clause", .{name}).raise();
             };
-            return error.UnsupportedStatement;
         }
 
         /// Whether a column type has a hash equality (pg_opclass.dat: bit,
@@ -19957,6 +19977,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => |insert| .{ .insert = insert },
                 .update => |update| .{ .update = update },
                 .delete => |delete| .{ .delete = delete },
+                .merge => |merge| .{ .merge = merge },
                 else => return error.UnsupportedStatement,
             };
             plans.dml_len += 1;
@@ -19964,6 +19985,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => |*insert| &insert.returning,
                 .update => |*update| &update.returning,
                 .delete => |*delete| &delete.returning,
+                .merge => |*merge| &merge.returning,
             };
             const plan_id = try newPlan(context);
             const p = &plans.items[plan_id];
@@ -32152,8 +32174,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (merge.with != none and context.pool.queries[merge.with].recursive)
                 return fail(context, error.UnsupportedStatement).message("WITH RECURSIVE is not supported for MERGE statement", .{}).raise();
             // Through a family (Database.familyMerge) each member, and the
-            // root for the inserts, is bound as the target in turn.
+            // root for the inserts, is bound as the target in turn. Its
+            // RETURNING list shows a member's rows as the root's.
             const family = context.family_target != null;
+            const shape: ?usize = if (family and merge.returning.targets.len != 0) context.family_shape else null;
             const named = context.family_target orelse try resolveTarget(context, merge.table.schema, merge.table.name);
             // CheckValidResultRel (42809).
             if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
@@ -32260,7 +32284,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
-            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, merge, &scope, out);
+            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, shape, merge, &scope, out);
             return;
         }
 
@@ -32268,7 +32292,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// table): `*` is every relation's columns, OLD / NEW (or their
         /// WITH aliases) the row before and after the action, and
         /// merge_action() the action's name.
-        fn bindMergeReturning(context: *const Context, index: usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
+        fn bindMergeReturning(context: *const Context, index: usize, shape: ?usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
             const list = &merge.returning;
             if (list.output) return error.UnsupportedStatement;
             var scope = sources.*;
@@ -32289,7 +32313,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (clash and alias != null) return failAt(context, error.DuplicateAlias, at).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
                 // A relation already named old / new keeps the name.
                 scope.rels[images + slot] = .{ .table = index, .name = if (clash) .{} else name, .namespace = table.namespace, .catalog_oid = table.oid, .qualified_only = true };
+                scope.rels[images + slot].shape = shape;
             }
+            scope.rels[0].shape = shape;
             if (list.old_alias != null and list.new_alias != null and types.same(old_name.slice(), new_name.slice()))
                 return failAt(context, error.DuplicateAlias, @max(list.old_at, list.new_at)).message("table name \"{s}\" specified more than once", .{new_name.slice()}).raise();
             scope.rel_count = images + 2;
@@ -32313,7 +32339,8 @@ pub fn Binder(comptime config: types.Config) type {
                     for (first..last) |position| {
                         const relation = if (target.expr != none) position else if (position + 1 < last) position + 1 else 0;
                         const rel = &scope.rels[relation];
-                        for (0..relationWidth(context, rel)) |column| {
+                        for (0..shapeWidth(context, rel)) |shown| {
+                            const column = shapeColumn(context, rel, shown) orelse return error.UnsupportedStatement;
                             if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                             const ty = relationColumnType(context, rel, column);
                             const typmod = relationColumnTypmod(context, rel, column);
