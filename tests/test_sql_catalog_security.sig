@@ -328,6 +328,24 @@ fn refreshRestricted() !void {
     try run("DROP ROLE sro_owner");
 }
 
+/// CREATE MATERIALIZED VIEW and REFRESH run the query under
+/// RestrictSearchPath (namespace.sql's test_maint_search_path): search_path
+/// reads pg_catalog, pg_temp inside, the session's again after; CREATE
+/// TABLE AS keeps the session's.
+fn restrictedSearchPath() !void {
+    try run("CREATE SCHEMA rsp");
+    try run("SET search_path = rsp");
+    try run("CREATE MATERIALIZED VIEW rsp.mv AS SELECT current_setting('search_path') AS p");
+    try expect("SELECT p FROM rsp.mv", "pg_catalog, pg_temp");
+    try run("REFRESH MATERIALIZED VIEW rsp.mv");
+    try expect("SELECT p FROM rsp.mv", "pg_catalog, pg_temp");
+    try run("CREATE TABLE rsp.t AS SELECT current_setting('search_path') AS p");
+    try expect("SELECT p FROM rsp.t", "rsp");
+    try expect("SELECT current_setting('search_path')", "rsp");
+    try run("RESET search_path");
+    try run("DROP SCHEMA rsp CASCADE");
+}
+
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
 /// Views of roles other than superusers: CREATE on the schema suffices;
 /// a view reads its relations with its owner's privileges and row
@@ -1448,6 +1466,20 @@ fn rowSecurity() !void {
     try failsMessage("SELECT id FROM tdd_own", error.InsufficientPrivilege, "query would be affected by row-level security policy for table \"tdd_own\"");
     try run("RESET row_security");
     try as("ramsql");
+    // A data-modifying WITH entry's UPDATE / DELETE meets its target's
+    // policies: USING filters the rows, WITH CHECK the new ones (42501).
+    try run("CREATE TABLE tdd_cte (id INTEGER PRIMARY KEY, owner TEXT)");
+    try run("INSERT INTO tdd_cte VALUES (1, 'alice'), (2, 'bob'), (3, 'alice')");
+    try run("GRANT SELECT, UPDATE, DELETE ON tdd_cte TO alice");
+    try run("ALTER TABLE tdd_cte ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY cte_rows ON tdd_cte USING (owner = current_user) WITH CHECK (owner = current_user)");
+    try as("alice");
+    try same(try renderResult(DB, &(try replicate("WITH u AS (UPDATE tdd_cte SET owner = owner || '' RETURNING id) SELECT id FROM u ORDER BY id"))), "1;3");
+    try rejects("WITH u AS (UPDATE tdd_cte SET owner = 'bob' WHERE id = 1 RETURNING id) SELECT id FROM u", error.InsufficientPrivilege, "SELECT id, owner FROM tdd_cte ORDER BY id", "1|alice;2|bob;3|alice");
+    try same(try renderResult(DB, &(try replicate("WITH d AS (DELETE FROM tdd_cte WHERE id < 3 RETURNING id) SELECT id FROM d"))), "1");
+    try as("ramsql");
+    try expect("SELECT id, owner FROM tdd_cte ORDER BY id", "2|bob;3|alice");
+    try run("DROP TABLE tdd_cte");
     // Relations in policy expressions are read with the querying role's
     // privileges and row security; a table reached again through its own
     // policies is infinite recursion (42P17).
@@ -2576,6 +2608,12 @@ fn objectIdentities() !void {
     try failsMessage("SELECT pg_get_object_address('schema', '{one}', '{}')", error.UndefinedSchema, "schema \"one\" does not exist");
     try failsMessage("SELECT pg_get_object_address('large object', '{blargh}', '{}')", error.InvalidTextRepresentation, "invalid input syntax for type oid: \"blargh\"");
     try failsMessage("SELECT pg_get_object_address('trigger', '{oi_s,oi_t,nope}', '{}')", error.UndefinedObject, "trigger \"nope\" for table \"oi_s.oi_t\" does not exist");
+    // get_object_address_opf_member (object_address.sql).
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,integer_ops,1}', '{int4,bool}')", error.UndefinedObject, "operator 1 (int4, bool) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,integer_ops,99}', '{int4,int4}')", error.UndefinedObject, "operator 99 (int4, int4) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('function of access method', '{btree,integer_ops,99}', '{int4,int4}')", error.UndefinedObject, "function 99 (int4, int4) of operator family integer_ops for access method btree does not exist");
+    try failsMessage("SELECT pg_get_object_address('operator of access method', '{btree,nope_ops,1}', '{int4,int4}')", error.UndefinedObject, "operator family \"nope_ops\" does not exist for access method \"btree\"");
+    try expect("SELECT classid::regclass::text, objid = (SELECT oid FROM pg_amop WHERE amopfamily = 1976 AND amoplefttype = 23 AND amoprighttype = 23 AND amopstrategy = 1), objsubid FROM pg_get_object_address('operator of access method', '{btree,integer_ops,1}', '{integer,integer}')", "pg_amop|t|0");
     try run("DROP POLICY oi_pol ON oi_s.oi_t");
     try run("DROP ROLE oi_role");
     try run("DROP SCHEMA oi_s CASCADE");
@@ -2673,6 +2711,7 @@ pub fn main() !void {
     try partitionKeyDescription();
     try ownedMaterializedViews();
     try refreshRestricted();
+    try restrictedSearchPath();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();

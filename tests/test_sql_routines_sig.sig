@@ -964,7 +964,7 @@ fn opFamilyMembers() !void {
     for ([_][]const u8{ "DROP OPERATOR FAMILY of4 USING btree", "DROP OPERATOR FAMILY of13 USING hash", "DROP OPERATOR FAMILY of16 USING gist",
         "DROP FUNCTION fn_of12(int4, int2)", "DROP FUNCTION fn_of14(int4)", "DROP ROLE of_user" }) |text| try run(text);
     try expect("SELECT count(*) FROM pg_amop WHERE oid >= 16384", "0");
-    try expect("SELECT count(*) FROM pg_amproc", "0");
+    try expect("SELECT count(*) FROM pg_amproc WHERE oid >= 16384", "0");
 }
 
 /// User aggregates as window functions (round 2, routines lane):
@@ -999,6 +999,9 @@ fn windowAggregates() !void {
     const abc = " FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(i, v) ";
     try expect("SELECT wlog_strict(v::text) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a+'b';a+'b'-'a'+'c'");
     try expect("SELECT wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a*'b';b*'c'");
+    // Beside another window too (window.sql: inverse / noinverse).
+    try expect("SELECT wlog_strict(v::text) OVER w, wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a|a;a+'b'|a*'b';a+'b'-'a'+'c'|b*'c'");
+    try expect("SELECT wlog_strict(v::text) FILTER (WHERE true) OVER w, wlog_strict(v::text) FILTER (WHERE random() >= 0) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a|a;a+'b'|a*'b';a+'b'-'a'+'c'|b*'c'");
     try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i)" ++ abc ++ "ORDER BY i", "a;a*'b';a*'b'*'c'");
     try expect("SELECT wlog_strict(v::text) OVER ()" ++ abc ++ "ORDER BY i", "a*'b'*'c';a*'b'*'c';a*'b'*'c'");
     try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW)" ++ abc ++ "ORDER BY i", "a;b;c");

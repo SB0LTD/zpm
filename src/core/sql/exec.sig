@@ -1790,7 +1790,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const slot = try self.cells(1);
                     self.work.cells[slot] = try E.eval(ctx, arg);
                     arg = self.pool.nodes[arg].next;
-                    if (self.work.cells[slot] == .multirange) self.work.cells[slot] = try types_ext_eval.TypesExt(config, E).rangesArray(&self.work.cells[slot]);
+                    if (self.work.cells[slot] == .multirange) self.work.cells[slot] = try types_ext_eval.TypesExt(config, E).rangesArray(&self.work.cells[slot], ctx.session);
                     const value = &self.work.cells[slot];
                     readers[column] = if (value.* == .null_value) .{ .bytes = &.{}, .element = .integer, .at = 0, .total = 0 } else V.Arrays.Reader.init(value.array.slice());
                     longest = @max(longest, readers[column].total);
@@ -1970,7 +1970,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var value = try E.eval(ctx, call.b);
                 if (value == .null_value) return;
                 if (value == .tsvector) return tsvectorSetRows(ctx, &value, sink);
-                if (value == .multirange) value = try types_ext_eval.TypesExt(config, E).rangesArray(&value);
+                if (value == .multirange) value = try types_ext_eval.TypesExt(config, E).rangesArray(&value, ctx.session);
                 var reader = V.Arrays.Reader.init(value.array.slice());
                 var element: V.Cell = undefined;
                 while (reader.next(&element)) {
@@ -15457,9 +15457,14 @@ pub fn Exec(comptime config: types.Config) type {
                         // An ordinary aggregate with ORDER BY: its transition
                         // over the sorted (and DISTINCT) inputs.
                         _ = hypothetical;
+                        // The transition's input type is the argument's, not
+                        // the aggregate_input node's (text): avg(int4 ORDER
+                        // BY ...) sums integers (int4_avg_accum).
+                        var plain = agg.*;
+                        if (self.inputNode(agg.arg)) plain.arg_ty = self.pool.nodes[members[0]].ty;
                         var acc: Accumulator = .{};
-                        for (sorted.handles) |handle| try self.accumulate(agg, &acc, &self.work.cells[handle]);
-                        return self.finishAggregate(agg, &acc);
+                        for (sorted.handles) |handle| try self.accumulate(&plain, &acc, &self.work.cells[handle]);
+                        return self.finishAggregate(&plain, &acc);
                     },
                 }
             }

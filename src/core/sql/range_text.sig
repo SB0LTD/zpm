@@ -96,7 +96,7 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             while (at < input.len and space(input[at])) at += 1;
             if (at != input.len) return malformed(session, input, "Junk after right parenthesis or bracket.");
             const made = R.make(data_subtype, lower, upper, false) catch |err| return makeFailure(session, err, subtype);
-            return encoded(&made);
+            return encodedIn(&made, session);
         }
 
         /// range_parse_bound, whose only syntax error is the end of input.
@@ -135,9 +135,15 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             return .{ .range = out };
         }
 
+        /// encoded(), out of line in the statement value region when the
+        /// bounds outgrow a cell (round 18, types lane).
+        pub fn encodedIn(value: *const R.Range, session: *const Io.SessionValues) Error!V.Cell {
+            return .{ .range = try Io.rangeTextIn(value, session) };
+        }
+
         /// range_constructor2/3: NULL bounds are infinite; `flags` is one of
         /// `[)`, `[]`, `(]`, `()` (42601 otherwise).
-        pub fn construct(range_type: Type, lower_value: *const V.Cell, upper_value: *const V.Cell, flags: []const u8) Error!V.Cell {
+        pub fn construct(range_type: Type, lower_value: *const V.Cell, upper_value: *const V.Cell, flags: []const u8, session: *const Io.SessionValues) Error!V.Cell {
             const subtype = types.dataTypeOf(try subtypeOf(range_type));
             if (flags.len != 2 or (flags[0] != '[' and flags[0] != '(') or (flags[1] != ']' and flags[1] != ')')) return error.Syntax;
             var lower: R.Bound = .{ .lower = true, .inclusive = flags[0] == '[' };
@@ -151,7 +157,7 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
                 upper.infinite = false;
             }
             const made = try R.make(subtype, lower, upper, false);
-            return encoded(&made);
+            return encodedIn(&made, session);
         }
 
         const Out = struct {

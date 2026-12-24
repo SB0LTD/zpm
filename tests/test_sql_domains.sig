@@ -462,7 +462,12 @@ fn arrays() !void {
     try expect("SELECT a, m, m[1] FROM t", "{1,2}|{happy,sad}|happy");
     try expect("SELECT pg_typeof(a), pg_typeof(a[1]), pg_typeof(m), pg_typeof(m[1]) FROM t", "pos[]|pos|mood[]|mood");
     try rejects("INSERT INTO t VALUES (ARRAY[0]::pos[], NULL)", error.CheckViolation);
+    // ExecEvalCoerceToDomain at run time: no position; a literal reads its
+    // elements through domain_in (array_in), at the literal (domain.out).
+    try check(db.messages.position == 0);
     try rejects("INSERT INTO t VALUES ('{3,-1}', NULL)", error.CheckViolation);
+    try check(std.mem.eql(u8, db.messages.text(.message), "value for domain pos violates check constraint \"pos_check\""));
+    try check(db.messages.position == "INSERT INTO t VALUES (".len + 1);
     try expect("SELECT '{3,4}'::pos[], unnest('{5}'::pos[])", "{3,4}|5");
     try rejects("SELECT '{x}'::mood[]", error.InvalidTextRepresentation);
     try run("CREATE DOMAIN posarr AS pos[] CHECK (array_length(VALUE, 1) < 3)");
@@ -943,6 +948,19 @@ fn baseTypeComposites() !void {
     // record_in and the table's row type read the fields through the base types.
     try expect("SELECT '(abc,7)'::default_test_row", "(abc,7)");
     try expect("SELECT d FROM default_test d", "(zippo,42)");
+    // Stored records with base type fields, flat (tag 57) and nested (tag
+    // 49), replay as their own base types (round 18: the fields' pg_type
+    // OID 0 came back as int4-like int42, a text one a conflict).
+    try run("CREATE TABLE base_rows (r default_test_row)");
+    try run("INSERT INTO base_rows VALUES ('(abc,7)')");
+    try run("CREATE TYPE base_outer AS (i default_test_row, n int)");
+    try run("CREATE TABLE base_nested (o base_outer)");
+    try run("INSERT INTO base_nested VALUES (ROW('(xyz,9)'::default_test_row, 3))");
+    try expect("SELECT r FROM base_rows", "(abc,7)");
+    try expect("SELECT o FROM base_nested", "(\"(xyz,9)\",3)");
+    try sameState(&.{ "SELECT r FROM base_rows", "SELECT o FROM base_nested" });
+    try run("DROP TABLE base_nested, base_rows");
+    try run("DROP TYPE base_outer");
     // COMMENT ON COLUMN of an attribute (get_object_address_attribute).
     try rejects("COMMENT ON COLUMN default_test_row.nope IS 'bad comment'", error.ColumnNotFound);
     try check(std.mem.eql(u8, db.messages.text(.message), "column \"nope\" of relation \"default_test_row\" does not exist"));

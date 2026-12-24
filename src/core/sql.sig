@@ -151,6 +151,7 @@ const role_password = @import("sql/role_password.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
+const index_operator_data = @import("sql/index_operator_data.sig");
 const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
@@ -6916,8 +6917,12 @@ pub fn Database(comptime config: Config) type {
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
                     }
-                    // Trigger-updatable MERGE is outside the subset.
-                    if (all_triggers) return error.UnsupportedStatement;
+                    // view_has_instead_trigger: the view's INSTEAD OF
+                    // triggers carry out every action.
+                    if (all_triggers) {
+                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        return self.viewMerge(slot, original, parsed, snap, mode, view, null);
+                    }
                 } else {
                     const event = eventOf(parsed);
                     const rule_event: u8 = switch (event) {
@@ -6999,7 +7004,8 @@ pub fn Database(comptime config: Config) type {
                 }
             };
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
-            const source = try self.secureTarget(&statement_copy, expanded, text, snap);
+            var cte_security: B.CteSecurity = .{};
+            const source = try self.secureCteTargets(&statement_copy, try self.secureTarget(&statement_copy, expanded, text, snap), text, snap, &cte_security);
             // A user function in a single-table SELECT runs once per row in
             // the query engine (B11 wave 4): the simple path evaluates
             // projections twice (validation, then publication) and keeps
@@ -7014,6 +7020,7 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
+            if (cte_security.len != 0) context.cte_security = &cte_security;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
             if (explain) |options| context.describe_only = !options.analyze;
             if (explain) |options| context.explain_plan = !options.analyze and !options.json;
@@ -7039,7 +7046,7 @@ pub fn Database(comptime config: Config) type {
                 try self.checkPrivileges(&bound, snap);
             } else try self.checkPrivileges(&bound, snap);
             self.noteScans(&bound);
-            try self.secureNewRows(&bound, source, snap);
+            try self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0);
             // Expanded plans read base tables, but the view definition itself
             // must also survive until this transaction ends. Otherwise a view
             // replacement can publish while an earlier reader still uses it.
@@ -7136,9 +7143,14 @@ pub fn Database(comptime config: Config) type {
                             if (found.kind != 'S') try self.attachPartitionIndexes(slot, self.tables[found.slot].oid, null, snap);
                         }
                     }
+                    try self.syncForeignKeyClones(slot, snap, false);
                     break :blk created;
                 },
-                .drop_table => |index| try self.dropTable(slot, index, false, snap),
+                .drop_table => |index| blk: {
+                    const dropped = try self.dropTable(slot, index, false, snap);
+                    try self.syncForeignKeyClones(slot, snap, false);
+                    break :blk dropped;
+                },
                 .create_sequence => |*create| blk: {
                     // OWNED BY: the sequence follows its table's owner
                     // (process_owned_by's same-owner rule, 22023).
@@ -7196,6 +7208,7 @@ pub fn Database(comptime config: Config) type {
                     // fireASTriggers: AFTER UPDATE before AFTER INSERT.
                     const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
                     try self.statementTriggers(insert.table, 0, after_events, snap);
+                    try self.modifyingCteStatements(insert.table, after_events, snap);
                     try self.cascadedStatements(snap, null);
                     if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
@@ -7226,6 +7239,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
                     const affected = try self.updateRows(slot, source, update, original);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
+                    try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7249,6 +7263,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
                     const affected = try self.deleteRows(slot, source, delete, original);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
+                    try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7281,15 +7296,20 @@ pub fn Database(comptime config: Config) type {
                     var attached_drops: [64]u32 = undefined;
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
+                    if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
-                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
+                    // CREATE INDEX: the partitions that kept an equivalent
+                    // index of their own (round 18).
+                    var kept: KeptIndexes = .{};
+                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap, if (definition.command == .create_index) &kept else null);
                     // The partitioned index hierarchy (round 7, ddl lane).
                     if (definition.command == .create_index and definition.family_type and definition.extras.index_count != 0)
-                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap);
+                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap, &kept);
                     if (definition.partition_parent != null) {
                         if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
+                    try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -7377,6 +7397,7 @@ pub fn Database(comptime config: Config) type {
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
                     try self.statementTriggers(merge.table, 0, after_events[0..event_count], snap);
+                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], snap);
                     try self.cascadedStatements(snap, null);
                     if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
@@ -7517,7 +7538,35 @@ pub fn Database(comptime config: Config) type {
         /// descendant is bound again with the statement (USING over the
         /// member's own columns; members share the root's column prefix)
         /// and rewritten the same way, inside the statement.
-        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot) Error!void {
+        /// CREATE INDEX on a partitioned table: the partitions that kept an
+        /// equivalent index of their own. DefineIndex attaches such an
+        /// index and does not recurse below it.
+        const KeptIndexes = struct {
+            // Past 64 such partitions the rest are recursed into as before.
+            oids: [64]u32 = undefined,
+            count: usize = 0,
+
+            fn note(self: *KeptIndexes, oid: u32) void {
+                if (self.count == self.oids.len) return;
+                self.oids[self.count] = oid;
+                self.count += 1;
+            }
+        };
+
+        /// Whether a strict ancestor of table `member` kept its own index.
+        fn belowKeptIndex(self: *const Self, kept: *const KeptIndexes, member: usize, snap: Snapshot) bool {
+            if (kept.count == 0) return false;
+            var parent = self.tables[member].parent;
+            var depth: usize = 0;
+            while (parent != 0 and depth < 32) : (depth += 1) {
+                for (kept.oids[0..kept.count]) |oid| if (oid == parent) return true;
+                const at = self.visibleTableSlot(parent, snap) orelse return false;
+                parent = self.tables[at].parent;
+            }
+            return false;
+        }
+
+        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot, kept: ?*KeptIndexes) Error!void {
             var members: [config.tables]usize = undefined;
             // ADD COLUMN visits a child once per inheritance path, depth
             // first (later visits merge, ATExecAddColumn); other actions
@@ -7546,6 +7595,7 @@ pub fn Database(comptime config: Config) type {
             var pruned_below: ?u8 = null;
             var visited: [config.tables]bool = @splat(false);
             for (members[1..count], 1..) |member, at| {
+                if (kept) |list| if (self.belowKeptIndex(list, member, snap)) continue;
                 if (adds_only and columns_only) {
                     if (pruned_below) |depth| {
                         if (depths[at] > depth) continue;
@@ -7588,8 +7638,12 @@ pub fn Database(comptime config: Config) type {
                 // recursion sends them column by column (one recursion per
                 // action in PostgreSQL).
                 if (!adds_only) self.flushPendingNotices();
-                // CREATE INDEX: a partition with an equivalent index keeps it.
-                if (bound == .noop) continue;
+                // CREATE INDEX: a partition with an equivalent index keeps it,
+                // and its own partitions are left as they are.
+                if (bound == .noop) {
+                    if (kept) |list| list.note(self.tables[member].oid);
+                    continue;
+                }
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);
@@ -8851,6 +8905,36 @@ pub fn Database(comptime config: Config) type {
 
         fn modifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
             return self.modifyingCtesFiring(slot, source, snap, false);
+        }
+
+        /// The AFTER STATEMENT triggers of an INSERT / UPDATE / DELETE /
+        /// MERGE statement's data-modifying WITH entries: ExecPostprocessPlan
+        /// finishes them after the statement, so their AS events queue
+        /// behind its own (triggers.sql's wCTE transition tables). One per
+        /// table and event: the statement's own (`main_events` on
+        /// `main_table`) or an earlier entry's covers it, its transition
+        /// table holding every row (AfterTriggerSaveEvent's
+        /// cancel_prior_stmt_triggers).
+        fn modifyingCteStatements(self: *Self, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+            const plans = &self.workspace.plans;
+            for (0..plans.dml_len) |k| {
+                const table, const event = cteEvent(&plans.dml[k]);
+                if (table == main_table and std.mem.indexOfScalar(u8, main_events, event) != null) continue;
+                const fired = for (plans.dml[0..k]) |*earlier| {
+                    const earlier_table, const earlier_event = cteEvent(earlier);
+                    if (earlier_table == table and earlier_event == event) break true;
+                } else false;
+                if (fired) continue;
+                try self.statementTriggers(table, 0, &.{event}, snap);
+            }
+        }
+
+        fn cteEvent(dml: *const B.DmlBound) struct { usize, u8 } {
+            return switch (dml.*) {
+                .insert => |*insert| .{ insert.table, routine_catalog.tg_insert },
+                .update => |*update| .{ update.table, routine_catalog.tg_update },
+                .delete => |*delete| .{ delete.table, routine_catalog.tg_delete },
+            };
         }
 
         /// The data-modifying WITH entries of a query (SELECT): each fires
@@ -10409,6 +10493,7 @@ pub fn Database(comptime config: Config) type {
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
+                .fk_clone => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
@@ -10510,16 +10595,23 @@ pub fn Database(comptime config: Config) type {
             if (table.relkind != 'p') return true;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
-            for (relations[0..count]) |found| {
+            return self.partitionedIndexValidIn(relations[0..count], table, oid, snap, 0);
+        }
+
+        /// An attached index of a partitioned partition counts only when
+        /// it is valid itself (an invalid child keeps its ancestors
+        /// invalid: DefineIndex, validatePartitionedIndex).
+        fn partitionedIndexValidIn(self: *const Self, relations: []const K.Found, table: *const S.Table, oid: u32, snap: Snapshot, depth: usize) bool {
+            if (table.relkind != 'p') return true;
+            if (depth > 32) return false;
+            for (relations) |found| {
                 if (found.kind == 'S') continue;
                 const child = &self.tables[found.slot];
                 if (child.parent != table.oid or child.partition.bound == .none) continue;
                 var attached = false;
                 for (child.indexes[0..child.index_count]) |*index| {
                     if (self.indexParent(index.oid, snap) != oid) continue;
-                    // One level down only: deeper levels were checked when
-                    // their own index was attached.
-                    attached = true;
+                    attached = self.partitionedIndexValidIn(relations, child, index.oid, snap, depth + 1);
                     break;
                 }
                 if (!attached) return false;
@@ -10557,7 +10649,7 @@ pub fn Database(comptime config: Config) type {
         /// CREATE INDEX on a partitioned table (not ONLY): after every
         /// partition took its index, each level attaches its index to the
         /// one above, parents first.
-        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot) Error!void {
+        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot, kept: *const KeptIndexes) Error!void {
             const after = self.ownWritesSnapshot(slot, snap);
             const root_slot = self.visibleTableSlot(root_oid, after) orelse return;
             var root_index: u32 = 0;
@@ -10570,6 +10662,7 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| {
                 const table = &self.tables[member];
                 if (table.partition.bound == .none) continue;
+                if (self.belowKeptIndex(kept, member, after)) continue;
                 const parent_slot = self.visibleTableSlot(table.parent, self.ownWritesSnapshot(slot, snap)) orelse continue;
                 const parent = &self.tables[parent_slot];
                 // The parent's index on the chain to the root's new one.
@@ -23844,8 +23937,20 @@ pub fn Database(comptime config: Config) type {
         /// columns.
         fn checkColumnReads(self: *const Self, snap: Snapshot) Error!void {
             const reads = &self.workspace.column_reads;
+            if (reads.checked.count() == 0) return;
+            // ExecCheckPermissions walks the range table in order: the
+            // bound plans' FROM items first, as the statement names them.
+            var done = reads.checked;
+            const plans = &self.workspace.plans;
+            for (plans.items[0..plans.len]) |*plan| {
+                for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table_slot| {
+                    if (table_slot >= config.tables or !done.isSet(table_slot)) continue;
+                    done.unset(table_slot);
+                    try self.needColumnReads(table_slot, snap);
+                };
+            }
             for (0..config.tables) |table_slot| {
-                if (reads.checked.isSet(table_slot)) try self.needColumnReads(table_slot, snap);
+                if (done.isSet(table_slot)) try self.needColumnReads(table_slot, snap);
             }
         }
 
@@ -24027,6 +24132,73 @@ pub fn Database(comptime config: Config) type {
             return self.workspace.expansion[0..length];
         }
 
+        /// The UPDATE / DELETE targets of a query's data-modifying WITH
+        /// entries under row security (rowsecurity.c for a CTE's command):
+        /// as secureTarget, their USING expressions (and SELECT's when the
+        /// entry reads its rows) become the entry's security quals, which
+        /// the binder ANDs before its WHERE (B.Context.cte_security).
+        fn secureCteTargets(self: *Self, statement_copy: *const A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
+            out.len = 0;
+            const top = switch (statement_copy.*) {
+                .query, .select => |query| query,
+                else => return source,
+            };
+            const role = self.session.role;
+            if (self.privilegedRole(snap)) return source;
+            const pool = self.workspace.pool();
+            if (top >= pool.query_len) return source;
+            var text_source = source;
+            const cte_count = pool.queries[top].cte_count;
+            for (0..cte_count) |position| {
+                const cte = pool.queries[top].ctes[position];
+                if ((cte.dml != .update and cte.dml != .delete) or cte.dml_nested) continue;
+                // Only the target's name and shape are kept: the nested
+                // parse's nodes and blocks are dropped (the binder parses
+                // the entry again).
+                const nodes_before = pool.len;
+                const blocks_before = pool.query_len;
+                const nested = try P.parseNestedWithDialect(text_source, cte.dml_start, pool, self.dialect);
+                const goal: struct { schema: ?ast.Ident, table: ast.Ident, command: CO.Command, reads: bool, only: bool } = switch (nested) {
+                    .update => |*update| .{ .schema = update.schema, .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.targets.len != 0, .only = update.only },
+                    .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .command = .delete, .reads = delete.where != ast.none or delete.returning.targets.len != 0, .only = delete.only },
+                    else => {
+                        pool.len = nodes_before;
+                        pool.query_len = blocks_before;
+                        continue;
+                    },
+                };
+                pool.len = nodes_before;
+                pool.query_len = blocks_before;
+                const schema_name = if (goal.schema) |qualifier| identName(text_source, qualifier) else Name{};
+                const table_name = identName(text_source, goal.table);
+                const namespace = (try self.relationNamespace(role, if (goal.schema != null) schema_name.slice() else null, table_name.slice(), snap)) orelse continue;
+                const found = self.catalog.findIn(namespace, table_name.slice(), snap) orelse continue;
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (!try self.checkRowSecurity(role, table.oid, self.session.row_security, snap)) continue;
+                // A family's UPDATE / DELETE runs per member (familyMutation),
+                // which a WITH entry does not.
+                if ((table.relkind == 'p' or self.hasChildren(table.oid, snap)) and !goal.only) return error.UnsupportedStatement;
+                if (out.len == out.starts.len) return error.UnsupportedStatement;
+                var length: usize = 0;
+                try self.securedSource(text_source, original, &length);
+                var text: CO.Appender = .{ .out = &self.workspace.expansion, .len = &length };
+                try text.add(" ");
+                const start = length;
+                try self.catalog_objects.securityText(role, table.oid, goal.command, false, snap, &self.workspace.expansion, &length);
+                if (goal.reads) {
+                    try text.add(" AND ");
+                    try self.catalog_objects.securityText(role, table.oid, .select, false, snap, &self.workspace.expansion, &length);
+                }
+                self.workspace.expansion_used = length;
+                out.starts[out.len] = cte.dml_start;
+                out.ids[out.len] = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, pool);
+                out.len += 1;
+                text_source = self.workspace.expansion[0..length];
+            }
+            return text_source;
+        }
+
         /// INSERT / UPDATE new rows under row security: the WITH CHECK
         /// expressions (USING where a policy has none) bound over the
         /// table's row, checked for every new row (42501 unless true).
@@ -24036,7 +24208,7 @@ pub fn Database(comptime config: Config) type {
         /// INSERT WITH CHECK expressions, and with RETURNING the SELECT
         /// ones (rowsecurity.sql's cte1); other entries on such tables
         /// are 0A000.
-        fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot) Error!void {
+        fn secureQueryRows(self: *Self, source: []const u8, snap: Snapshot, secured_ctes: bool) Error!void {
             self.workspace.security_part_count = 0;
             const role = self.session.role;
             const plans = &self.workspace.plans;
@@ -24048,11 +24220,30 @@ pub fn Database(comptime config: Config) type {
                 };
                 const oid = self.tables[table_slot].oid;
                 if (!try self.checkRowSecurity(role, oid, self.session.row_security, snap)) continue;
+                if (plans.dml_len != 1) return error.UnsupportedStatement;
                 const insert = switch (dml.*) {
                     .insert => |*insert| insert,
-                    else => return error.UnsupportedStatement,
+                    // The entry's USING expressions are its WHERE's
+                    // (secureCteTargets); its new rows meet the UPDATE WITH
+                    // CHECK expressions (and SELECT's when it reads them),
+                    // as secureNewRows'.
+                    .update => |*update| {
+                        if (!secured_ctes) return error.UnsupportedStatement;
+                        var length: usize = 0;
+                        try self.securedSource(source, source, &length);
+                        try self.securityParts(oid, table_slot, .update, .update, false, &length, snap);
+                        if (update.returning.count != 0 or self.workspace.column_reads.columns[table_slot].count() != 0)
+                            try self.securityParts(oid, table_slot, .select, .update, true, &length, snap);
+                        self.workspace.expansion_used = @max(self.workspace.expansion_used, length);
+                        self.workspace.security_relation = table_slot;
+                        self.workspace.security_table = table_slot;
+                        self.workspace.security_check = self.workspace.security_parts[0].id;
+                        continue;
+                    },
+                    // A DELETE writes no new row.
+                    .delete => if (secured_ctes) continue else return error.UnsupportedStatement,
                 };
-                if (plans.dml_len != 1 or insert.conflict.action != .none) return error.UnsupportedStatement;
+                if (insert.conflict.action != .none) return error.UnsupportedStatement;
                 var length: usize = 0;
                 try self.securedSource(source, source, &length);
                 try self.securityParts(oid, table_slot, .insert, .insert, false, &length, snap);
@@ -24065,6 +24256,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn secureNewRows(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot) Error!void {
+            return self.secureNewRowsWith(bound, source, snap, false);
+        }
+
+        /// secureNewRows of a statement whose data-modifying WITH entries
+        /// were secured before binding (`secured_ctes`, secureCteTargets).
+        fn secureNewRowsWith(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot, secured_ctes: bool) Error!void {
             self.workspace.security_check = ast.none;
             self.workspace.security_part_count = 0;
             const role = self.session.role;
@@ -24078,7 +24275,7 @@ pub fn Database(comptime config: Config) type {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
                 .update => |*update| .{ .table = update.table, .command = .update, .reads = update.returning.count != 0 or self.workspace.column_reads.columns[update.table].count() != 0 },
                 .merge => |*merge| return self.secureMerge(merge, source, snap),
-                .query => return self.secureQueryRows(source, snap),
+                .query => return self.secureQueryRows(source, snap, secured_ctes),
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
@@ -25423,6 +25620,18 @@ pub fn Database(comptime config: Config) type {
                         writer.add(relationKindName(table.relkind));
                         writer.add(" ");
                         writer.add(name_buffer[0..len]);
+                    } else if (self.catalog_objects.byOid(.fk_clone, oid, snap)) |index| {
+                        // A referenced-side foreign key clone (round 18).
+                        const clone = &self.catalog_objects.items[index];
+                        const table_slot = self.visibleTableSlot(clone.target, snap) orelse return null;
+                        const table = &self.tables[table_slot];
+                        const len = (try relationDisplayName(self, table.oid, &name_buffer)) orelse return null;
+                        writer.add("constraint ");
+                        writer.add(clone.name.slice());
+                        writer.add(" on ");
+                        writer.add(relationKindName(table.relkind));
+                        writer.add(" ");
+                        writer.add(name_buffer[0..len]);
                     } else {
                         const index = self.catalog_objects.byOid(.domain_constraint, oid, snap) orelse return null;
                         writer.add("constraint ");
@@ -26081,6 +26290,50 @@ pub fn Database(comptime config: Config) type {
             return builtin orelse user orelse self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).raise();
         }
 
+        const AddressFamily = struct { oid: u32, name: []const u8 };
+
+        /// get_opfamily_oid of an address's family names under index
+        /// method `method`: pg_catalog's built-in btree families first on
+        /// the path, then the user families (schema-qualified or found
+        /// through the path); null when there is none.
+        fn addressOpFamily(self: *Self, names: []const []const u8, method: u32, snap: Snapshot) Error!?AddressFamily {
+            if (names.len == 0 or names.len > 2) return null;
+            const name = names[names.len - 1];
+            const catalog_schema = names.len == 1 or types.same(names[0], "pg_catalog");
+            if (catalog_schema and method == catalog_module.btree_access_method) {
+                for (index_operator_catalog.btree_families) |family| if (types.same(family.name, name)) return .{ .oid = family.oid, .name = family.name };
+            }
+            if (names.len == 2) {
+                const namespace = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
+                const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse return null;
+                return .{ .oid = self.catalog_objects.items[index].oid, .name = self.catalog_objects.items[index].name.slice() };
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse continue;
+                return .{ .oid = self.catalog_objects.items[index].oid, .name = self.catalog_objects.items[index].name.slice() };
+            }
+            return null;
+        }
+
+        /// atoi of an address's member number: leading digits after an
+        /// optional sign, 0 without any.
+        fn addressMemberNumber(text: []const u8) i32 {
+            var at: usize = 0;
+            while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+            var negative = false;
+            if (at < text.len and (text[at] == '-' or text[at] == '+')) {
+                negative = text[at] == '-';
+                at += 1;
+            }
+            var value: i64 = 0;
+            while (at < text.len and text[at] >= '0' and text[at] <= '9') : (at += 1) {
+                value = @min(value * 10 + (text[at] - '0'), std.math.maxInt(i32));
+            }
+            return @intCast(if (negative) -value else value);
+        }
+
         /// The address kinds after the ones objectAddress resolves itself:
         /// text search objects, conversions and domain constraints are
         /// found; the others report PostgreSQL's lookup errors and are
@@ -26167,6 +26420,35 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (!found) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
                 return false;
+            }
+            if (eq(t, "operator of access method") or eq(t, "function of access method")) {
+                // get_object_address_opf_member: the family (get_index_am_oid,
+                // get_opfamily_oid), the member number (atoi of the last
+                // name), both types, then the pg_amop / pg_amproc row.
+                const operator = eq(t, "operator of access method");
+                const method: u32 = for (catalog_module.access_methods) |am| {
+                    if (am.kind == 'i' and eq(am.name, names[0])) break am.oid;
+                } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{names[0]}).raise();
+                const family_names = names[1 .. names.len - 1];
+                const family = (try self.addressOpFamily(family_names, method, snap)) orelse
+                    return self.raiseWith(error.UndefinedObject).message("operator family \"{s}\" does not exist for access method \"{s}\"", .{ joinedNames(family_names, &text), names[0] }).raise();
+                const number = addressMemberNumber(names[names.len - 1]);
+                const left = try self.addressType(args[0]);
+                const right = try self.addressType(args[1]);
+                if (operator and method == catalog_module.btree_access_method) for (index_operator_catalog.btree_strategies) |entry| {
+                    if (entry.family != family.oid or entry.left != left or entry.right != right or entry.number != number) continue;
+                    classid.* = 2602;
+                    objid.* = entry.oid;
+                    return true;
+                };
+                const member_kind: CO.Kind = if (operator) .amop else .amproc;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != member_kind or !O.visible(o, snap) or o.target != family.oid or o.grantee != left or @as(u32, @bitCast(o.sub)) != right or o.flags != @as(u32, @bitCast(number))) continue;
+                    classid.* = if (operator) 2602 else 2603;
+                    objid.* = o.oid;
+                    return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("{s} {d} ({s}, {s}) of operator family {s} for access method {s} does not exist", .{ if (operator) "operator" else "function", number, args[0], args[1], family.name, names[0] }).raise();
             }
             if (eq(t, "operator class") or eq(t, "operator family")) {
                 const methods = [_][]const u8{ "btree", "hash", "gist", "gin", "spgist", "brin" };
@@ -26455,6 +26737,28 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// pg_get_functiondef of the LANGUAGE sql operator functions that
+        /// system_functions.sql defines as `RETURN $2 + $1` (the
+        /// commutated date/time additions); other built-ins are C (null).
+        fn builtinSqlOperatorDefinition(op: *const operator_catalog.Operator, out: []u8) Error!?usize {
+            const commuted = [_]u32{ 1296, 1298, 1848, 2546, 2547, 2548, 2549, 2550 };
+            if (std.mem.indexOfScalar(u32, &commuted, op.function_oid) == null) return null;
+            var writer: CatalogTextWriter = .{ .out = out };
+            writer.add("CREATE OR REPLACE FUNCTION pg_catalog.");
+            writer.add(op.function_name);
+            writer.add("(");
+            writer.add(try functionTypeName(op.left));
+            writer.add(", ");
+            writer.add(try functionTypeName(op.right));
+            writer.add(")\n RETURNS ");
+            writer.add(try functionTypeName(op.result));
+            writer.add("\n LANGUAGE sql\n ");
+            writer.add(if (op.volatility == 's') "STABLE" else "IMMUTABLE");
+            writer.add(" PARALLEL SAFE STRICT COST 1\nRETURN ($2 + $1)\n");
+            if (writer.shortened) return error.TextCapacity;
+            return writer.len;
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             // pg_get_function_sqlbody: a RETURN / BEGIN ATOMIC body.
             if (kind == .function_sqlbody) {
@@ -26485,7 +26789,7 @@ pub fn Database(comptime config: Config) type {
             } else if (operatorFunction(oid)) |op| {
                 // An operator's implementation function (int4pl ...): its
                 // pg_proc row lists the operator's operand types.
-                if (kind == .function_definition) return null;
+                if (kind == .function_definition) return builtinSqlOperatorDefinition(op, out);
                 operator_args = .{ op.left, op.right };
                 args = if (op.left == 0) operator_args[1..2] else operator_args[0..2];
                 result = op.result;
@@ -27652,6 +27956,27 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// RenameRelation of a sequence: PostgreSQL's column defaults hold
+        /// its OID, so every default nextval('old'::regclass) (the text a
+        /// SERIAL column keeps here) names the sequence anew. The ALTER
+        /// rewrites them, abort writes the old name back and replay of the
+        /// rename (op 166) repeats it (sequence.out: a renamed serial
+        /// sequence still feeds its column).
+        pub fn renameSerialDefaults(self: *Self, namespace: u32, from: Name, to: Name) Error!void {
+            // A text no column can hold names no default.
+            const old_text = B.serialDefault(self.serialQualifier(namespace), from) catch |err| {
+                if (err == error.TextCapacity) return;
+                return err;
+            };
+            for (&self.tables) |*table| {
+                if (!table.live) continue;
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default) continue;
+                    if (std.mem.eql(u8, column.expression.slice(), old_text.slice())) column.expression = try B.serialDefault(self.serialQualifier(namespace), to);
+                }
+            }
+        }
+
         /// The schema a serial default spells (none for public).
         fn serialQualifier(self: *const Self, namespace: u32) ?[]const u8 {
             if (namespace == catalog_module.public_namespace or self.temporaryNamespace(namespace)) return null;
@@ -27747,7 +28072,10 @@ pub fn Database(comptime config: Config) type {
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
-            if (rename) |name| copy.name = name;
+            if (rename) |name| {
+                copy.name = name;
+                try self.renameSerialDefaults(seq.namespace, seq.name, name);
+            }
             if (namespace) |to_namespace| copy.namespace = to_namespace;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
@@ -29090,8 +29418,14 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (family.oid == oid) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true,
+                .opfamily => {
+                    for (ops.btree_families) |family| if (family.oid == oid) return true;
+                    for (index_operator_data.families) |family| if (family.oid == oid) return true;
+                },
+                .opclass => {
+                    for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true;
+                    for (index_operator_data.classes) |class| if (class.oid == oid) return true;
+                },
                 .operator => {
                     for (operator_catalog.operators) |op| if (op.oid == oid) return true;
                     return null;
@@ -29127,16 +29461,28 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(other.name.slice(), object.name.slice())) return false;
                 }
                 // A built-in of that name in pg_catalog hides it too.
-                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice())) return false;
+                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice(), object.grantee)) return false;
             }
             return false;
         }
 
-        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8) bool {
+        /// A built-in object of `kind` named `name` (an operator class or
+        /// family: of access method `method`).
+        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8, method: u32) bool {
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (types.same(family.name, name)) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true,
+                .opfamily => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| if (types.same(family.name, name)) return true;
+                    }
+                    for (index_operator_data.families) |family| if (family.method == method and types.same(family.name, name)) return true;
+                },
+                .opclass => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true;
+                    }
+                    for (index_operator_data.classes) |class| if (class.method == method and types.same(class.name, name)) return true;
+                },
                 .ts_config => return types.same(catalog_module.simple_configuration.name, name),
                 .ts_dict => return types.same(catalog_module.simple_dictionary.name, name),
                 .ts_parser => return types.same(catalog_module.text_parser.name, name),
@@ -30292,11 +30638,13 @@ pub fn Database(comptime config: Config) type {
             while (cursor.next(pages, snapshot)) |item| {
                 var data: Cell = .null_value;
                 if (include_data) {
-                    data = .{ .bytea = .{} };
+                    // A page (LOBLKSIZE, 2048 bytes) longer than a cell is
+                    // borrowed from the page store out of line, as a table
+                    // scan borrows its long values (largeobject.out's
+                    // pg_largeobject EXCEPT).
                     const bytes = pages.versionBytes(item.version);
-                    if (bytes.len > data.bytea.bytes.len) return error.TextCapacity;
-                    data.bytea.len = bytes.len;
-                    @memcpy(data.bytea.bytes[0..bytes.len], bytes);
+                    if (bytes.len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+                    data = .{ .bytea = V.Text.fromValueBytes(bytes) };
                 }
                 try sink.add(&.{ intCell(item.key.oid), intCell(item.key.page), data });
             }
@@ -30319,6 +30667,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_constraint => {
                     try self.relationSchemaViewRows(session_values, snapshot, pool, view, sink, relations[0..count]);
                     try self.domainConstraintRows(snapshot, sink);
+                    try self.foreignKeyCloneRows(snapshot, pool, sink);
                 },
                 .pg_enum => for (&self.catalog_objects.items) |*object| {
                     if (object.kind != .enum_type or !O.visible(object, snapshot)) continue;
@@ -30391,6 +30740,10 @@ pub fn Database(comptime config: Config) type {
             // separately registered support-procedure routines.
             // User families' members (ALTER OPERATOR FAMILY ... ADD).
             if (view == .pg_amproc) {
+                // The built-in btree and hash families' support functions.
+                for (index_operator_data.procedures) |entry| {
+                    try sink.add(&.{ intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right), intCell(entry.number), .{ .regproc = entry.target } });
+                }
                 for (&self.catalog_objects.items) |*o| {
                     if (o.kind != .amproc or !O.visible(o, snapshot)) continue;
                     try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), .{ .regproc = CO.memberWord(o.textSlice(), 0) } });
@@ -30403,6 +30756,14 @@ pub fn Database(comptime config: Config) type {
                         intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
+                    });
+                }
+                // The other access methods' built-in families.
+                for (index_operator_data.operators) |entry| {
+                    try sink.add(&.{
+                        intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
+                        intCell(entry.number), .{ .pg_internal_char = entry.purpose }, intCell(entry.target),
+                        intCell(entry.method), intCell(entry.sort_family),
                     });
                 }
                 for (&self.catalog_objects.items) |*o| {
@@ -30503,6 +30864,13 @@ pub fn Database(comptime config: Config) type {
                         try sink.add(&.{ intCell(class.oid), method, nameCell(class.name), namespace, owner,
                             intCell(family.oid), intCell(types.typeOid(class.input)), boolCell(true), intCell(0) });
                     }
+                }
+                // The other access methods' built-in classes and families.
+                if (view == .pg_opfamily) {
+                    for (index_operator_data.families) |family| try sink.add(&.{ intCell(family.oid), intCell(family.method), nameCell(family.name), namespace, owner });
+                } else for (index_operator_data.classes) |class| {
+                    try sink.add(&.{ intCell(class.oid), intCell(class.method), nameCell(class.name), namespace, owner,
+                        intCell(class.family), intCell(class.input), boolCell(class.default), intCell(class.key) });
                 }
                 try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
@@ -30891,15 +31259,16 @@ pub fn Database(comptime config: Config) type {
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
                         if (table.primary_constraint_oid != 0) {
-                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, snapshot, pool);
+                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, 0, snapshot, pool);
                         }
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind == .primary) continue;
-                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, snapshot, pool);
+                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
+                        try self.constraintTriggerConstraintRows(sink, table, found.slot, snapshot);
                     },
                     .pg_indexes => {
                         var text: [512]u8 = undefined;
@@ -31722,7 +32091,9 @@ pub fn Database(comptime config: Config) type {
 
         /// noinline: its operator-vector texts stay out of the catalog
         /// fill frames (the 4 MiB stack gate's fillSchemaViewRows chain).
-        noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
+        /// `clone_parent`: a referenced-side clone's conparentid (round 18;
+        /// 0 for the table's own constraints).
+        noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, clone_parent: u32, snapshot: Snapshot, pool: *A.Pool) Error!void {
             const period: u8 = if (constraint) |item| (if (kind == .exclusion or kind == .foreign) item.period else 0) else 0;
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
@@ -31741,10 +32112,10 @@ pub fn Database(comptime config: Config) type {
             var pf: V.Text = .{};
             var pp: V.Text = .{};
             var ff: V.Text = .{};
-            const local = (kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited;
+            const local = clone_parent == 0 and ((kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited);
             // A partition's clone of its parent's foreign key: conparentid
             // the parent's, one inheritance (CloneFkReferencing).
-            const parent_constraint: u32 = if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
+            const parent_constraint: u32 = if (clone_parent != 0) clone_parent else if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
             const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else if (parent_constraint != 0) 1 else 0;
             // Index constraints and foreign keys never reach inheritance
             // children (index_constraint_create, addFkConstraint); a
@@ -31752,7 +32123,7 @@ pub fn Database(comptime config: Config) type {
             const no_inherit = switch (kind) {
                 .check => constraint != null and constraint.?.no_inherit,
                 .primary, .unique, .exclusion => table.partition.bound == .none,
-                .foreign => table.partition.bound == .none and table.relkind != 'p',
+                .foreign => clone_parent == 0 and table.partition.bound == .none and table.relkind != 'p',
             };
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = label },
@@ -31828,6 +32199,43 @@ pub fn Database(comptime config: Config) type {
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
             _ = table;
             return !column.not_null_state.inherited_only;
+        }
+
+        /// pg_constraint rows (contype 't') of the constraint triggers on
+        /// `table`: CREATE CONSTRAINT TRIGGER's CreateConstraintEntry
+        /// (named as the trigger, no keys, no parent, local, NO INHERIT),
+        /// and one of its own for each clone of a partitioned ancestor's
+        /// constraint row trigger (CloneRowTriggersToPartition creates the
+        /// clone with a new constraint).
+        noinline fn constraintTriggerConstraintRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, slot: usize, snapshot: Snapshot) Error!void {
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                if (!trigger.live or trigger.constraint_oid == 0 or trigger.table_oid != table.oid or !trigger.stamp.visible(snapshot)) continue;
+                try constraintTriggerRow(sink, table, trigger, trigger.constraint_oid);
+            }
+            if (!clone_trigger_oids or table.parent == 0 or table.partition.bound == .none) return;
+            var current = slot;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                const level = &self.tables[current];
+                if (level.parent == 0 or level.partition.bound == .none) break;
+                const ancestor = self.visibleTableSlot(level.parent, snapshot) orelse break;
+                for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
+                    if (!trigger.live or trigger.constraint_oid == 0 or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
+                    try constraintTriggerRow(sink, table, trigger, clonedConstraintOid(index, slot));
+                }
+                current = ancestor;
+            }
+        }
+
+        fn constraintTriggerRow(sink: *X.RowSink, table: *const S.Table, trigger: *const RC.Trigger, oid: u32) Error!void {
+            try sink.add(&.{
+                intCell(oid), nameCell(trigger.name.slice()), intCell(table.namespace), .{ .pg_internal_char = 't' },
+                boolCell(trigger.deferrable), boolCell(trigger.initially_deferred), boolCell(true), boolCell(true),
+                intCell(table.oid), intCell(0), intCell(0), intCell(0), intCell(0),
+                .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                boolCell(true), intCell(0), boolCell(true), boolCell(false),
+                .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
+            });
         }
 
         fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool, valid: bool) Error!void {
@@ -34133,9 +34541,22 @@ pub fn Database(comptime config: Config) type {
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
-            if (create.plan != ast.none) return self.fillFromPlan(slot, index, source, create.plan, snap);
-            return 0;
+            if (create.plan == ast.none) return 0;
+            // CREATE MATERIALIZED VIEW runs its query under RestrictSearchPath
+            // (ExecCreateTableAs, PostgreSQL 17+); CREATE TABLE AS does not.
+            if (table.relkind == 'm') {
+                const state = self.sessionState();
+                const saved_path = state.values.search_path;
+                defer state.values.search_path = saved_path;
+                try state.values.search_path.set(restricted_search_path);
+                return self.fillFromPlan(slot, index, source, create.plan, snap);
+            }
+            return self.fillFromPlan(slot, index, source, create.plan, snap);
         }
+
+        /// RestrictSearchPath: the search_path of maintenance operations
+        /// running user code (materialized view population and refresh).
+        const restricted_search_path = "pg_catalog, pg_temp";
 
         /// check_default_partition_contents for CREATE TABLE ... PARTITION
         /// OF: no row of the parent's DEFAULT partition (or its own
@@ -34308,7 +34729,12 @@ pub fn Database(comptime config: Config) type {
             const saved_restricted = self.security_restricted;
             self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
             self.security_restricted = true;
+            // ... with RestrictSearchPath (PostgreSQL 17+).
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            try state.values.search_path.set(restricted_search_path);
             const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            state.values.search_path = saved_path;
             self.session.role = saved_role;
             self.security_restricted = saved_restricted;
             const count = try filled;
@@ -35104,7 +35530,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, copy.columns[identity.column].default_kind == .default, null, snap);
             // ADD COLUMN ... AS IDENTITY: the sequence continues after the
             // values the rows took.
-            if (alter.identity_fill) |column| if (identity_fill.count != 0) {
+            if (alter.identity_fill) |column| if (identity_fill.count != 0 and alter.identity != null) {
                 const position = self.ownedSequence(copy.oid, @intCast(column), snap) orelse return error.UndefinedObject;
                 const seq = &self.seqs[position];
                 try Q.set(seq, identity_fill.last, true);
@@ -35223,6 +35649,24 @@ pub fn Database(comptime config: Config) type {
         /// The values ADD COLUMN ... AS IDENTITY gave the rows.
         const IdentityFill = struct { count: usize = 0, last: i64 = 0 };
 
+        /// The identity sequence a partition's column `name` shares with its
+        /// partitioned ancestors (getIdentitySequence), as this transaction
+        /// sees them (the root added the column earlier in the statement).
+        fn partitionIdentitySequence(self: *const Self, slot: u16, partition: *const S.Table, name: []const u8, snap: Snapshot) Error!usize {
+            const own = self.ownWritesSnapshot(slot, snap);
+            var table = partition;
+            var guard: usize = 0;
+            while (guard < config.tables and table.parent != 0 and table.partition.bound != .none) : (guard += 1) {
+                const parent = &self.tables[self.visibleTableSlot(table.parent, own) orelse break];
+                const position = for (parent.columns[0..parent.column_count], 0..) |*candidate, at| {
+                    if (types.same(candidate.name.slice(), name)) break at;
+                } else break;
+                if (self.ownedSequence(parent.oid, @intCast(position), own)) |found| return found;
+                table = parent;
+            }
+            return error.UndefinedObject;
+        }
+
         noinline fn rewriteRows(self: *Self, slot: u16, copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!IdentityFill {
             var latest = snap;
             latest.csn = self.csn;
@@ -35233,6 +35677,9 @@ pub fn Database(comptime config: Config) type {
             var fill: IdentityFill = .{};
             var identity_next: i64 = 0;
             if (alter.identity) |identity| identity_next = identity.spec.start;
+            // A partition reached by the recursion takes nextval of the
+            // partitioned table's identity sequence row by row.
+            const shared_sequence: ?usize = if (alter.identity == null) if (alter.identity_fill) |column| try self.partitionIdentitySequence(slot, source, copy.columns[column].name.slice(), snap) else null else null;
             for (0..copy.row_high) |row| {
                 if (copy.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
@@ -35241,6 +35688,16 @@ pub fn Database(comptime config: Config) type {
                 if (kept) |version| {
                     const old_cells = S.borrowVersionRow(source, version, &row_scratch);
                     if (alter.identity_fill) |column| {
+                    if (shared_sequence) |position| {
+                        const seq = &self.seqs[position];
+                        const out = Q.next(seq) catch |err| return self.sequenceFailure(seq, err);
+                        if (out.logged) {
+                            self.txs[slot].seq_dirty.add(position);
+                            self.seq_carried.add(position);
+                        }
+                        const cell = try D.storeValue(&copy.columns[column], .{ .integer = out.value }, &self.session);
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, cell));
+                    } else {
                         const spec = alter.identity.?.spec;
                         if (identity_next > spec.max or identity_next < spec.min)
                             return self.raiseWith(error.SequenceLimit).message("nextval: reached {s} value of sequence \"{s}\" ({d})", .{ if (spec.increment > 0) "maximum" else "minimum", alter.identity.?.name.slice(), if (spec.increment > 0) spec.max else spec.min }).raise();
@@ -35249,6 +35706,7 @@ pub fn Database(comptime config: Config) type {
                         fill.last = identity_next;
                         fill.count += 1;
                         identity_next +%= spec.increment;
+                    }
                     }
                     for (alter.rewrites[0..alter.count], 0..) |id, column| {
                         if (id == ast.none) continue;
@@ -35955,7 +36413,7 @@ pub fn Database(comptime config: Config) type {
 
         /// ON CONFLICT through a partitioned table (ddl-dml, wave 4): the
         /// arbiter of `root` as the routed partition's equivalent key.
-        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter) Error!B.Arbiter {
+        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter, snap: Snapshot) Error!B.Arbiter {
             const parent = &self.tables[root];
             const leaf = &self.tables[partition];
             switch (arbiter) {
@@ -35986,18 +36444,27 @@ pub fn Database(comptime config: Config) type {
                     }
                     return error.UnsupportedStatement;
                 },
-                .index => return error.UnsupportedStatement,
+                // ExecInitPartitionInfo: the partition's index attached
+                // (at any depth) to the arbiter index.
+                .index => |position| {
+                    const wanted = parent.indexes[position].oid;
+                    for (leaf.indexes[0..leaf.index_count], 0..) |*candidate, index| {
+                        var current = candidate.oid;
+                        for (0..config.tables) |_| {
+                            current = self.indexParent(current, snap) orelse break;
+                            if (current == wanted) return .{ .index = index };
+                        }
+                    }
+                    return error.UnsupportedStatement;
+                },
             }
         }
 
         /// DO UPDATE of a row a partitioned table's INSERT routed to a
-        /// partition: the bound SET list over the partition (same column
-        /// layout) with the partition's CHECK constraints. A new row that
-        /// would leave the partition is 0A000, as in PostgreSQL.
+        /// partition: the bound SET list over the partition with the
+        /// partition's CHECK constraints. A new row that would leave the
+        /// partition is 0A000, as in PostgreSQL.
         noinline fn routedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
-            // SET and its EXCLUDED reads are bound in the target's column
-            // numbering: a partition ordering them otherwise is outside.
-            if (!sameLayout(&self.tables[update.table], &self.tables[table_index])) return error.UnsupportedStatement;
             var routed = update.*;
             routed.table = table_index;
             routed.checks = @splat(ast.none);
@@ -36006,7 +36473,76 @@ pub fn Database(comptime config: Config) type {
             try B.bindFlaggedChecks(&context, table_index, &flags, &routed.checks);
             self.conflict_routed = true;
             defer self.conflict_routed = false;
-            return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            if (sameLayout(&self.tables[update.table], &self.tables[table_index])) return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            return self.remappedConflictUpdate(slot, ctx, table_index, update, &routed, version, proposed, snap);
+        }
+
+        /// routedConflictUpdate into a partition numbering its columns
+        /// otherwise (ExecInitPartitionInfo's map_variable_attnos): the SET
+        /// list, its WHERE and EXCLUDED, bound in the target's numbering,
+        /// read the rows converted to it; the new row is converted back and
+        /// written in the partition's. BEFORE ROW triggers, conditional
+        /// rules, row security and generated columns of such a partition
+        /// stay outside (0A000).
+        noinline fn remappedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, routed: *B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
+            const root = &self.tables[update.table];
+            const table = &self.tables[table_index];
+            if (self.rowHooks(table_index, routine_catalog.tg_update, '2', snap) or self.securedTarget(table_index)) return error.UnsupportedStatement;
+            for (table.columns[0..table.column_count]) |*column| if (column.default_kind == .generated) return error.UnsupportedStatement;
+            // The partition's SET columns (only which are set is read).
+            for (table.columns[0..table.column_count], 0..) |*column, position| {
+                routed.values[position] = ast.none;
+                for (root.columns[0..root.column_count], 0..) |*source, at| {
+                    if (types.same(source.name.slice(), column.name.slice())) {
+                        routed.values[position] = update.values[at];
+                        break;
+                    }
+                }
+            }
+            const entry = &table.versions[version];
+            if (entry.pendingCreation()) |creation| {
+                if (snap.own(creation.tx) and creation.cid == snap.cid) return self.conflictTwice();
+            }
+            var waits: L.Set = .{};
+            const goal = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
+                .wait => return self.parkRow(slot, waits, table_index, version, .write),
+                .ready => |newest| newest,
+                .skip, .authored => return self.conflictTwice(),
+            };
+            if (transactionSnapshot(self.txs[slot].isolation) and table.versions[goal].creationAfter(snap)) return error.SerializationFailure;
+            const row = table.versions[goal].rowSlot();
+            const previous_row = ctx.row;
+            const previous_excluded = ctx.tuple[1];
+            defer {
+                ctx.row = previous_row;
+                ctx.tuple[1] = previous_excluded;
+            }
+            var row_scratch: S.VersionRowScratch = undefined;
+            const old = S.borrowVersionRow(table, goal, &row_scratch);
+            try self.viewConflictChecks(ctx, table_index, old);
+            try self.securityCheckKind(ctx, table_index, old, .conflict);
+            var old_root: E.Row = undefined;
+            var proposed_root: E.Row = undefined;
+            remapRow(table, root, old, &old_root);
+            remapRow(table, root, proposed, &proposed_root);
+            ctx.tuple[1] = &proposed_root;
+            if (!try X.keep(ctx, update.where, &old_root)) {
+                try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
+                if (try self.locks.grantRow(table_index, table.rows[row].rowid, slot, .update)) |granted| try M.recordLock(self, slot, granted);
+                return 0;
+            }
+            var new_root: E.Row = undefined;
+            try D.updatedRow(ctx, root, &update.values, .{ .defaults = &update.defaults, .generated = &update.generated }, &old_root, &new_root);
+            var cells: E.Row = undefined;
+            remapRow(root, table, &new_root, &cells);
+            ctx.modified_columns = &routed.values;
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+            }
+            try D.checkRow(ctx, table, &routed.checks, &cells);
+            self.conflict_updating = true;
+            defer self.conflict_updating = false;
+            return @intFromBool(try self.updateOneWith(slot, ctx, routed, row, goal, old, &cells, snap));
         }
 
         /// A primary-key replacement is one real delete and one insert. More
@@ -36159,7 +36695,7 @@ pub fn Database(comptime config: Config) type {
             const conflict = &insert.conflict;
             if (conflict.action != .none) {
                 // Through a partitioned table the routed partition's key arbitrates.
-                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter);
+                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter, snap);
                 if (try self.arbiterTaken(slot, table_index, arbiter, &cells, snap)) |version| switch (conflict.action) {
                     .nothing, .none => return 0,
                     .update => {
@@ -36443,7 +36979,9 @@ pub fn Database(comptime config: Config) type {
             // the constraint's clone for it (addFkRecurseReferenced names
             // it `<name>_<n>`, depth-first over the partitions).
             var clone: Name = constraint.name;
-            if (removed != parent) if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
+            if (removed != parent) if (self.referencedCloneName(child, constraint, removed.oid, snap)) |name| {
+                clone = name;
+            } else if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
                 var digits: [21]u8 = undefined;
                 const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch unreachable;
                 const base = @min(constraint.name.len, config.name_bytes - suffix.len);
@@ -36459,6 +36997,269 @@ pub fn Database(comptime config: Config) type {
             } else self.messages.print(.detail, "Key is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
             _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(clone.slice());
             return err;
+        }
+
+        // ---- Referenced-side foreign key clones (round 18, ddl lane) -----
+        //
+        // A foreign key into a partitioned table has a pg_constraint row of
+        // its own for every partition of that table, depth first in
+        // PartitionDesc order (addFkRecurseReferenced at ADD, CloneFkReferenced
+        // at CREATE TABLE ... PARTITION OF / ATTACH): fk_clone objects. Their
+        // names are chosen once (ChooseConstraintName over the schema) and
+        // kept; the rest of the row is the foreign key's.
+
+        /// The clone of `parent` (a foreign key's or a clone's OID) of table
+        /// `table_oid` for partition `partition`.
+        fn foreignKeyClone(self: *const Self, table_oid: u32, partition: u32, parent: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .fk_clone or o.target != table_oid or o.grantee != partition or @as(u32, @bitCast(o.sub)) != parent) continue;
+                if (O.visible(o, snap)) return index;
+            }
+            return null;
+        }
+
+        /// The foreign key of `table` a clone belongs to: its parents end on
+        /// one of the table's constraints.
+        fn cloneForeignKey(self: *const Self, table: *const S.Table, clone: *const O.Object, snap: Snapshot) ?*const S.Constraint {
+            var parent: u32 = @bitCast(clone.sub);
+            for (0..16) |_| {
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.oid == parent) return constraint;
+                }
+                const above = self.catalog_objects.byOid(.fk_clone, parent, snap) orelse return null;
+                parent = @bitCast(self.catalog_objects.items[above].sub);
+            }
+            return null;
+        }
+
+        /// The name of foreign key `constraint`'s (of `table`) clone for
+        /// partition `partition`, the constraint ri_ReportViolation names.
+        fn referencedCloneName(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, partition: u32, snap: Snapshot) ?Name {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or o.target != table.oid or o.grantee != partition or !O.visible(o, snap)) continue;
+                const key = self.cloneForeignKey(table, o, snap) orelse continue;
+                if (key.oid == constraint.oid) return o.name;
+            }
+            return null;
+        }
+
+        /// Whether a clone still stands for its foreign key: the key has no
+        /// parent of its own (a partition's copy has no referenced-side rows,
+        /// addFkRecurseReferencing) and each clone's partition is still a
+        /// partition of the table one level up.
+        fn cloneLive(self: *const Self, clone: *const O.Object, snap: Snapshot) bool {
+            const table_slot = self.visibleTableSlot(clone.target, snap) orelse return false;
+            const table = &self.tables[table_slot];
+            var current = clone;
+            for (0..16) |_| {
+                const partition_slot = self.visibleTableSlot(current.grantee, snap) orelse return false;
+                const partition = &self.tables[partition_slot];
+                if (partition.parent == 0 or partition.partition.bound == .none) return false;
+                const parent: u32 = @bitCast(current.sub);
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.oid != parent) continue;
+                    return partition.parent == constraint.ref_oid and self.parentForeignKey(table, constraint, snap) == 0;
+                }
+                const above = self.catalog_objects.byOid(.fk_clone, parent, snap) orelse return false;
+                const next = &self.catalog_objects.items[above];
+                if (next.target != clone.target or partition.parent != next.grantee) return false;
+                current = next;
+            }
+            return false;
+        }
+
+        /// The partition of `parent` after `after` in PartitionDesc order
+        /// (the first for null).
+        fn nextPartition(self: *const Self, parent: u32, after: ?u32, relations: []const K.Found, snap: Snapshot) ?u32 {
+            var best: ?u32 = null;
+            for (relations) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (table.parent != parent or table.partition.bound == .none) continue;
+                if (after) |previous| if (self.partitionDescOrder(table.oid, previous, snap) != .gt) continue;
+                if (best) |current| if (self.partitionDescOrder(table.oid, current, snap) != .lt) continue;
+                best = table.oid;
+            }
+            return best;
+        }
+
+        /// ConstraintNameIsUsed for table `table_oid`: its constraints, its
+        /// primary key and its clones.
+        fn relationConstraintNamed(self: *const Self, table: *const S.Table, name: []const u8, snap: Snapshot) bool {
+            for (table.constraints[0..table.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
+            if (table.primary_constraint_oid != 0) {
+                const pkey = indexName(table) catch Name{};
+                if (types.same(pkey.slice(), name)) return true;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .fk_clone and o.target == table.oid and types.same(o.name.slice(), name) and O.visible(o, snap)) return true;
+            }
+            return false;
+        }
+
+        /// ConstraintNameExists: a constraint `name` in schema `namespace`.
+        fn cloneSchemaConstraintNamed(self: *const Self, namespace: u32, name: []const u8, relations: []const K.Found, snap: Snapshot) bool {
+            for (relations) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (table.namespace == namespace and self.relationConstraintNamed(table, name, snap)) return true;
+            }
+            return false;
+        }
+
+        /// addFkConstraint's name for a clone of `table`: `base` unless the
+        /// table has a constraint of that name, else ChooseConstraintName's
+        /// `base_1`, `base_2`, ... free in the schema.
+        fn cloneConstraintName(self: *const Self, table: *const S.Table, base: Name, relations: []const K.Found, snap: Snapshot) Name {
+            if (!self.relationConstraintNamed(table, base.slice(), snap)) return base;
+            var pass: usize = 1;
+            while (pass < 100000) : (pass += 1) {
+                var digits: [20]u8 = undefined;
+                const label = std.fmt.bufPrint(&digits, "{d}", .{pass}) catch unreachable;
+                const candidate = B.objectName(base.slice(), "", label);
+                if (!self.cloneSchemaConstraintNamed(table.namespace, candidate.slice(), relations, snap)) return candidate;
+            }
+            return base;
+        }
+
+        /// The missing clones of `parent` (a foreign key of `table_slot`'s or
+        /// a clone) for the partitions of `referenced`, recursively. A new
+        /// clone's partitions take `base` as it did (addFkRecurseReferenced);
+        /// an existing clone's new partitions take its name
+        /// (CloneFkReferenced clones that clone).
+        fn addForeignKeyClones(self: *Self, slot: u16, table_slot: usize, referenced: u32, parent: u32, base: Name, relations: []const K.Found, snap: Snapshot, depth: usize) Error!void {
+            if (depth == 16) return;
+            var previous: ?u32 = null;
+            while (self.nextPartition(referenced, previous, relations, self.ownWritesSnapshot(slot, snap))) |partition| : (previous = partition) {
+                const view = self.ownWritesSnapshot(slot, snap);
+                const table = &self.tables[table_slot];
+                if (self.foreignKeyClone(table.oid, partition, parent, view)) |index| {
+                    const existing = &self.catalog_objects.items[index];
+                    const existing_name = existing.name;
+                    try self.addForeignKeyClones(slot, table_slot, partition, existing.oid, existing_name, relations, snap, depth + 1);
+                    continue;
+                }
+                var clone: O.Object = .{ .kind = .fk_clone, .target = table.oid, .grantee = partition, .sub = @bitCast(parent) };
+                clone.name = self.cloneConstraintName(table, base, relations, view);
+                try self.reserveWrites(slot, 1);
+                const index = try self.objectInsert(slot, &clone, true, snap);
+                try self.addForeignKeyClones(slot, table_slot, partition, self.catalog_objects.items[index].oid, base, relations, snap, depth + 1);
+            }
+        }
+
+        /// After DDL: clones whose key, table or partition went (DETACH
+        /// PARTITION, DROP CONSTRAINT, a referencing table attached as a
+        /// partition) are removed, and every foreign key into a partitioned
+        /// table that is not a partition's copy of its parent's gets its
+        /// missing clones. ATTACH removes first (CloneFkReferencing, then
+        /// CloneFkReferenced); DETACH adds first (DetachPartitionFinalize
+        /// clones the detached table's keys before dropping the partition's
+        /// clones).
+        fn syncForeignKeyClones(self: *Self, slot: u16, snap: Snapshot, detach: bool) Error!void {
+            if (self.dialect != .postgres) return;
+            if (!detach) try self.removeForeignKeyClones(slot, snap);
+            try self.addAllForeignKeyClones(slot, snap);
+            if (detach) try self.removeForeignKeyClones(slot, snap);
+        }
+
+        fn addAllForeignKeyClones(self: *Self, slot: u16, snap: Snapshot) Error!void {
+            const view = self.ownWritesSnapshot(slot, snap);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(view, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                for (0..table.constraint_count) |position| {
+                    const constraint = &self.tables[found.slot].constraints[position];
+                    if (constraint.kind != .foreign or self.parentForeignKey(table, constraint, view) != 0) continue;
+                    const referenced = self.visibleTableSlot(constraint.ref_oid, view) orelse continue;
+                    if (self.tables[referenced].relkind != 'p') continue;
+                    try self.addForeignKeyClones(slot, found.slot, constraint.ref_oid, constraint.oid, constraint.name, relations[0..count], snap, 0);
+                }
+            }
+        }
+
+        fn removeForeignKeyClones(self: *Self, slot: u16, snap: Snapshot) Error!void {
+            for (0..self.catalog_objects.items.len) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (o.kind != .fk_clone) continue;
+                const latest = self.ownWritesSnapshot(slot, snap);
+                if (!O.visible(o, latest) or o.xmax.epoch != 0 or self.cloneLive(o, latest)) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
+        /// pg_constraint rows of the clones: the foreign key's row with the
+        /// clone's OID, name, partition, keys in the partition's numbering
+        /// and parent (conislocal false, coninhcount 1).
+        noinline fn foreignKeyCloneRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or !O.visible(o, snapshot)) continue;
+                const table_slot = self.visibleTableSlot(o.target, snapshot) orelse continue;
+                const table = &self.tables[table_slot];
+                const key = self.cloneForeignKey(table, o, snapshot) orelse continue;
+                const referenced_slot = self.visibleTableSlot(key.ref_oid, snapshot) orelse continue;
+                const partition_slot = self.visibleTableSlot(o.grantee, snapshot) orelse continue;
+                var copy = key.*;
+                copy.ref_oid = o.grantee;
+                for (key.refColumns(), 0..) |column, position| {
+                    copy.ref_columns[position] = @intCast(columnIn(&self.tables[referenced_slot], column, &self.tables[partition_slot]) orelse column);
+                }
+                try self.constraintRow(sink, table, o.oid, o.name.slice(), &copy, .foreign, @bitCast(o.sub), snapshot, pool);
+            }
+        }
+
+        /// ATDetachCheckNoForeignKeyRefs: DETACH PARTITION of a referenced
+        /// partition while rows still reference its rows (23503, naming the
+        /// foreign key's clone for it).
+        noinline fn detachForeignKeyRefs(self: *Self, partition_index: usize, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            const partition = &self.tables[partition_index];
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or o.grantee != partition.oid or !O.visible(o, snap)) continue;
+                const table_slot = self.visibleTableSlot(o.target, snap) orelse continue;
+                const table = &self.tables[table_slot];
+                const key = self.cloneForeignKey(table, o, snap) orelse continue;
+                if (key.not_enforced) continue;
+                const referenced_slot = self.visibleTableSlot(key.ref_oid, snap) orelse continue;
+                var refs: [S.key_capacity]S.ColumnNumber = undefined;
+                for (key.refColumns(), 0..) |column, position| {
+                    refs[position] = @intCast(columnIn(&self.tables[referenced_slot], column, partition) orelse return);
+                }
+                // The referencing rows: the table's, or a partitioned
+                // table's leaves.
+                for (relations[0..count]) |found| {
+                    if (found.kind != 'r') continue;
+                    if (found.slot != table_slot and !(table.relkind == 'p' and self.partitionOf(found.slot, table.oid, snap))) continue;
+                    const leaf = &self.tables[found.slot];
+                    var keys: [S.key_capacity]S.ColumnNumber = undefined;
+                    for (key.keyColumns(), 0..) |column, position| {
+                        keys[position] = @intCast(columnIn(table, column, leaf) orelse return);
+                    }
+                    const columns = keys[0..key.column_count];
+                    var row_scratch: S.VersionRowScratch = undefined;
+                    for (leaf.versions[0..leaf.version_high], 0..) |*version, index| {
+                        if (version.rowLink() == 0) continue;
+                        if (version.pendingCreation()) |creation| {
+                            if (!snap.own(creation.tx) or version.deletionOwnedBy(snap)) continue;
+                        } else if (version.hasDeletion() and (version.deletionCsn() != 0 or version.deletionOwnedBy(snap))) continue;
+                        const cells = S.borrowVersionRow(leaf, @intCast(index), &row_scratch);
+                        var has_null = false;
+                        for (columns) |column| has_null = has_null or cells[column] == .null_value;
+                        if (has_null) continue;
+                        if (self.referencedKey(partition_index, refs[0..key.column_count], cells, columns, snap).lookup != .found) continue;
+                        _ = self.raiseWith(error.ForeignKeyViolation).message("removing partition \"{s}\" violates foreign key constraint \"{s}\"", .{ partition.name.slice(), o.name.slice() });
+                        self.messages.put(.detail, "Key ");
+                        self.appendKey(leaf, columns, cells, columns);
+                        self.messages.appendPrint(.detail, " is still referenced from table \"{s}\".", .{table.name.slice()});
+                        _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(o.name.slice());
+                        return error.ForeignKeyViolation;
+                    }
+                }
+            }
         }
 
         /// The OIDs from `ancestor`'s partition down to table `index`
@@ -37926,11 +38727,43 @@ pub fn Database(comptime config: Config) type {
             const constraint = &table.constraints[position];
             if (!constraint.deferrable) return false;
             const tx = &self.txs[slot];
-            for (tx.constraint_modes[0..tx.constraint_mode_count]) |mode| {
-                if (mode.oid == table.oid and types.same(mode.name.slice(), constraint.name.slice())) return mode.deferred;
+            // AfterTriggerSetState: SET CONSTRAINTS naming a partitioned
+            // table's constraint covers its partitions' copies too.
+            var owner: *const S.Table = table;
+            var current: *const S.Constraint = constraint;
+            climb: for (0..16) |_| {
+                for (tx.constraint_modes[0..tx.constraint_mode_count]) |mode| {
+                    if (mode.oid == owner.oid and types.same(mode.name.slice(), current.name.slice())) return mode.deferred;
+                }
+                if (tx.constraint_mode_count == 0 or owner.parent == 0 or owner.partition.bound == .none) break :climb;
+                const parent: *const S.Table = found: {
+                    for (self.tables[0..]) |*candidate| if (candidate.live and candidate.oid == owner.parent) break :found candidate;
+                    break :climb;
+                };
+                current = partitionParentConstraint(parent, owner, current) orelse break :climb;
+                owner = parent;
             }
             if (tx.constraints_all) |deferred| return deferred;
             return constraint.initially_deferred;
+        }
+
+        /// The constraint of partitioned table `parent` that partition
+        /// `child`'s `constraint` comes from (a foreign key's copy, or a key
+        /// on the same columns).
+        fn partitionParentConstraint(parent: *const S.Table, child: *const S.Table, constraint: *const S.Constraint) ?*const S.Constraint {
+            for (parent.constraints[0..parent.constraint_count]) |*candidate| {
+                if (candidate.kind != constraint.kind or candidate.column_count != constraint.column_count) continue;
+                if (constraint.kind == .foreign) {
+                    if (S.sameForeignKey(parent.columns[0..parent.column_count], candidate, child.columns[0..child.column_count], constraint)) return candidate;
+                    continue;
+                }
+                if (constraint.kind == .check) continue;
+                const same = for (candidate.keyColumns(), constraint.keyColumns()) |a, b| {
+                    if (!types.same(parent.columns[a].name.slice(), child.columns[b].name.slice())) break false;
+                } else true;
+                if (same) return candidate;
+            }
+            return null;
         }
 
         /// The partition (leaf) of a partitioned table that admits the row
@@ -39885,6 +40718,12 @@ pub fn Database(comptime config: Config) type {
 
         /// Returns false when a BEFORE ROW trigger or a rule skipped the row.
         fn updateOne(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, snap: Snapshot) Error!bool {
+            return self.updateOneWith(slot, ctx, update, row, old, old_cells, null, snap);
+        }
+
+        /// updateOne; `computed`: the new row, already evaluated and checked
+        /// (remappedConflictUpdate), with no BEFORE ROW hooks or row security.
+        fn updateOneWith(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, computed: ?*const E.Row, snap: Snapshot) Error!bool {
             const tx = &self.txs[slot];
             const table = &self.tables[update.table];
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
@@ -39898,7 +40737,10 @@ pub fn Database(comptime config: Config) type {
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
             var cells: E.Row = undefined;
-            if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
+            if (computed) |given| {
+                if (hooked or secured_row) return error.UnsupportedStatement;
+                cells = given.*;
+            } else if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
                 const settled = table.versions[old].hasDeletion();
@@ -41706,6 +42548,7 @@ pub fn Database(comptime config: Config) type {
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
+                .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
         }
@@ -44053,6 +44896,51 @@ pub fn Database(comptime config: Config) type {
             _ = try P.parse(text, self.workspace.pool(), .standard);
         }
 
+        /// PL/pgSQL's exec_cast_value through pg_cast: a WITH FUNCTION cast
+        /// from `from` to `to` usable in assignment context runs its
+        /// function (with the typmod and `false` for explicit when it takes
+        /// them), as the coercion expression get_cast_hashentry builds
+        /// (plpgsql.sql cast_invoker). Null: no such cast; the caller's
+        /// built-in or I/O conversion applies.
+        pub fn routineUserCast(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!?V.Cell {
+            if (self.objects.casts_end == 0) return null;
+            if (from == .record or to == .record or from == .enum_value or to == .enum_value or types.userBaseType(from) or types.userBaseType(to)) return null;
+            const from_oid = types.typeOid(types.dataTypeOf(from));
+            const to_oid = types.typeOid(types.dataTypeOf(to));
+            if (from_oid == 0 or to_oid == 0 or from_oid == to_oid) return null;
+            const snap = self.routine_snap;
+            const index = self.objects.findCast(from_oid, to_oid, snap) orelse return null;
+            const cast = &self.objects.casts[index];
+            if (cast.method != 'f' or !cast.applies('a')) return null;
+            const routine_index = self.objects.routineByOid(cast.function, snap) orelse return error.UndefinedFunction;
+            const routine = &self.objects.routines[routine_index];
+            var args: [3]V.Cell = .{ value, .{ .integer = typmod }, .{ .boolean = false } };
+            const count: usize = @min(routine.arg_count, 3);
+            var out: V.Cell = .null_value;
+            // fmgr_sql's error context: a one-statement SQL body evaluated
+            // in place (sqlFunctionExpression) has no statement frame of
+            // its own, so the call names its statement 1 (cast_invoker's
+            // `SQL function "sql_to_date" statement 1`).
+            const one_statement = routine.language == 0 and oneStatement(routineText(routine));
+            if (one_statement) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine_index, .number = 1, .source = cast_statement_marker });
+            defer if (one_statement) self.routineContextLeave();
+            routineHookCall(self, routine_index, &args, count, &out) catch |err| {
+                if (one_statement) self.routineContextCapture(err);
+                return err;
+            };
+            return out;
+        }
+
+        /// Marks the statement frame routineUserCast enters for a SQL cast
+        /// function: sqlFunctionStatement runs that statement in it.
+        const cast_statement_marker: []const u8 = "cast";
+
+        fn oneStatement(text_body: []const u8) bool {
+            var statements: R.Statements = .{ .source = text_body };
+            _ = (statements.next() catch return false) orelse return false;
+            return (statements.next() catch return false) == null;
+        }
+
         /// Parses, binds (names read `frame`'s variables) and evaluates an
         /// expression at the top of the statement pool, then restores it.
         pub fn routineEvaluate(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column) Error!V.Cell {
@@ -44237,8 +45125,17 @@ pub fn Database(comptime config: Config) type {
                     .function => n.func == .array_subquery,
                     else => false,
                 };
-                if (reads) return error.UnsupportedStatement;
+                if (!reads) continue;
+                poolRestore(pool, mark);
+                return self.routineAssignSubscriptQueries(frame, source, place, value);
             }
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// The subscripted assignment's array_set over parsed `tree` and
+        /// value `assigned`, bound and evaluated.
+        fn routineArraySet(self: *Self, frame: *R.Frame, source: []const u8, tree: u16, assigned: u16, low: usize) Error!V.Cell {
+            const pool = self.workspace.pool();
             const subscript = &pool.nodes[tree];
             if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
             const base = subscript.b;
@@ -44247,7 +45144,120 @@ pub fn Database(comptime config: Config) type {
             pool.nodes[assigned].next = pool.nodes[base].next;
             pool.nodes[base].next = assigned;
             try pool.raise(tree, assigned);
-            return self.routineValue(frame, source, tree, mark.len, null, null);
+            return self.routineValue(frame, source, tree, low, null, null);
+        }
+
+        /// `arr[(SELECT i)] := (SELECT v)`: PostgreSQL runs the assignment
+        /// as one query (exec_assign_expr over the PLPGSQL_ASSIGN parse),
+        /// so its subscripts and value may read tables. Each subscript
+        /// bound and the value are evaluated as PL/pgSQL expressions
+        /// (`SELECT expr` when they read), into frame cells past the
+        /// routine's variables, and the array_set reads them there.
+        noinline fn routineAssignSubscriptQueries(self: *Self, frame: *R.Frame, source: []const u8, place: R.Span, value: R.Span) Error!V.Cell {
+            var spans: [2 * array_module.max_dims]R.Span = undefined;
+            const bounds = try subscriptBoundSpans(source, place.start, place.end, &spans);
+            const first = frame.variables.count;
+            if (first + bounds + 1 > config.routine_variables) return error.ColumnCapacity;
+            var tys: [2 * array_module.max_dims + 1]types.Type = undefined;
+            const saved_count = frame.variables.count;
+            defer frame.variables.count = saved_count;
+            // The value first, then the subscripts (the assignment query's
+            // target list, then its subscript expressions).
+            for (0..bounds + 1) |k| {
+                const span = if (k == 0) value else spans[k - 1];
+                var ty: types.Type = .unknown;
+                const cell = try self.routineEvaluateTyped(frame, source, span.start, span.end, null, &ty);
+                frame.cells[first + k] = cell;
+                tys[k] = if (ty == .unknown) .text else ty;
+                frame.variables.items[first + k] = .{ .ty = tys[k] };
+            }
+            frame.variables.count = first + bounds + 1;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const tree = try self.routineParse(source, place.start, place.end, pool);
+            const assigned = try self.routineParse(source, value.start, value.end, pool);
+            const subscript = &pool.nodes[tree];
+            if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
+            // The bounds follow the base in the parser's order.
+            var bound = pool.nodes[subscript.b].next;
+            var k: usize = 1;
+            while (bound != ast.none) : (k += 1) {
+                if (k > bounds) return error.UnsupportedStatement;
+                frameCellNode(&pool.nodes[bound], first + k, tys[k]);
+                bound = pool.nodes[bound].next;
+            }
+            if (k != bounds + 1) return error.UnsupportedStatement;
+            frameCellNode(&pool.nodes[assigned], first, tys[0]);
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// A node made a reference to frame cell `index` (a bound routine
+        /// variable, as the binder's bindVariableNode), its links kept.
+        fn frameCellNode(n: *ast.Node, index: usize, ty: types.Type) void {
+            const next = n.next;
+            const depth = n.depth;
+            n.* = .{ .kind = .function, .func = .routine_param, .integer = @intCast(index), .ty = ty, .typmod = -1, .next = next, .depth = depth };
+        }
+
+        /// The source spans of a subscripted target's bound expressions in
+        /// order (each `[lower]`, `[lower:upper]`; an omitted slice bound
+        /// has none), as the parser's subscriptTail reads them.
+        fn subscriptBoundSpans(source: []const u8, start: usize, end: usize, out: []R.Span) Error!usize {
+            var at = start;
+            var count: usize = 0;
+            while (at < end and source[at] != '[') : (at += 1) {
+                if (source[at] == '"') {
+                    at += 1;
+                    while (at < end and source[at] != '"') at += 1;
+                }
+            }
+            while (at < end) {
+                if (source[at] != '[') {
+                    if (source[at] == ' ' or source[at] == '\t' or source[at] == '\n' or source[at] == '\r') {
+                        at += 1;
+                        continue;
+                    }
+                    return error.UnsupportedStatement;
+                }
+                at += 1;
+                var part = at;
+                var depth: usize = 0;
+                while (at < end) : (at += 1) {
+                    switch (source[at]) {
+                        '\'', '"' => |quote| {
+                            at += 1;
+                            while (at < end and source[at] != quote) at += 1;
+                        },
+                        '(', '[' => depth += 1,
+                        ')' => depth -|= 1,
+                        ']' => if (depth == 0) break else {
+                            depth -= 1;
+                        },
+                        ':' => if (depth == 0) {
+                            if (at + 1 < end and source[at + 1] == ':') {
+                                at += 1;
+                                continue;
+                            }
+                            if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                                if (count == out.len) return error.UnsupportedStatement;
+                                out[count] = .{ .start = part, .end = at };
+                                count += 1;
+                            }
+                            part = at + 1;
+                        },
+                        else => {},
+                    }
+                }
+                if (at >= end) return error.Syntax;
+                if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                    if (count == out.len) return error.UnsupportedStatement;
+                    out[count] = .{ .start = part, .end = at };
+                    count += 1;
+                }
+                at += 1;
+            }
+            return count;
         }
 
         /// `(left) = (right)` (simple CASE statement arms).
@@ -44998,7 +46008,7 @@ pub fn Database(comptime config: Config) type {
             if (plans.dml_len != 0) {
                 if (read_only) return error.UnsupportedStatement;
                 self.workspace.security_check = ast.none;
-                if (!self.privilegedRole(snap)) try self.secureQueryRows(source, snap);
+                if (!self.privilegedRole(snap)) try self.secureQueryRows(source, snap, false);
                 try self.queryModifyingCtes(slot, source, snap);
             }
             const work = &self.workspace.query;
@@ -48029,8 +49039,13 @@ pub fn Database(comptime config: Config) type {
         /// Statement `number` of SQL routine `routine` ('SQL function "f"
         /// statement N' in the error context).
         fn sqlFunctionStatement(self: *Self, frame: *R.Frame, text: []const u8, capture: ?*R.Capture, routine: ?usize, number: usize) Error!usize {
-            try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
-            defer self.routineContextLeave();
+            // routineUserCast entered this statement's frame already.
+            const entered = self.context_len != 0 and blk: {
+                const top = &self.context_items[self.context_len - 1];
+                break :blk top.kind == .sql_function and top.source.ptr == cast_statement_marker.ptr and top.number == number and top.routine != null and routine != null and top.routine.? == routine.?;
+            };
+            if (!entered) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
+            defer if (!entered) self.routineContextLeave();
             return self.routineStatement(frame, text, capture) catch |err| {
                 self.routineContextCapture(err);
                 return err;
@@ -50946,7 +51961,7 @@ pub fn Database(comptime config: Config) type {
                         var row: E.Row = @splat(.null_value);
                         const width = @min(capture.count, self.tables[table_index].column_count);
                         for (0..width) |column| row[column] = capture.cells[column];
-                        try self.stageReturning(out.source, out.list, &row, out.staged, out.capacity);
+                        try self.stageReturning(out.source, out.list, &row, .{ null, null }, out.staged, out.capacity);
                     }
                     if (!rule.instead) continue;
                     if (!same_kind) continue;
@@ -51195,6 +52210,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn viewModifyAt(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool, below: ?ViewBelow) Error!void {
+            if (parsed.* == .merge) return self.viewMerge(slot, original, parsed, snap, mode, view, below);
             const event = eventOf(parsed);
             try self.lockTable(slot, view, .row_exclusive);
             const rule_event: u8 = switch (event) {
@@ -51295,6 +52311,218 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// MERGE on a view whose INSTEAD OF triggers carry out every action
+        /// (view_has_instead_trigger; ExecMergeMatched / ExecMergeNotMatched
+        /// on a view): each source row joins the view's rows on ON, and the
+        /// first WHEN that applies fires the view's INSTEAD OF trigger for
+        /// its action, OLD the view row and NEW the row the action builds.
+        /// The view's statement triggers fire around it (BEFORE INSERT,
+        /// UPDATE, DELETE; AFTER the reverse). `below`: rewritten onto this
+        /// view from an automatically updatable view above, whose WITH
+        /// CHECK OPTION conditions apply to the rows the triggers return.
+        noinline fn viewMerge(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, below: ?ViewBelow) Error!void {
+            try self.lockTable(slot, view, .row_exclusive);
+            // matchLocks: rules refuse MERGE (0A000).
+            if (self.anyRule(view, snap)) return self.mergeRules(view);
+            var kinds = [3]bool{ false, false, false };
+            for (parsed.merge.whens[0..parsed.merge.when_count]) |*when| {
+                const action_event = mergeEvent(when.action) orelse continue;
+                if (!self.insteadTriggers(view, action_event, snap)) return error.UnsupportedStatement;
+                switch (when.action) {
+                    .insert => kinds[0] = true,
+                    .update => kinds[1] = true,
+                    .delete => kinds[2] = true,
+                    .nothing => {},
+                }
+            }
+            var before_events: [3]u8 = undefined;
+            var after_events: [3]u8 = undefined;
+            var event_count: usize = 0;
+            for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }, kinds) |event, present| if (present) {
+                before_events[event_count] = event;
+                event_count += 1;
+            };
+            for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
+            try self.statementTriggers(view, tg.tg_before, before_events[0..event_count], snap);
+            const work = &self.workspace.query;
+            const bounds = viewBounds(work);
+            defer restoreBounds(work, bounds);
+            const rows = try self.viewRowList(slot, view, snap);
+            // The statement binds over the view's columns.
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var text = original;
+            if (below) |path| {
+                var role: ?u32 = null;
+                var stop: ?usize = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                if (stop != path.inner) return error.UnsupportedStatement;
+            }
+            const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
+            var context = self.bindContext(source, mode, snap);
+            context.stored_source_start = original.len;
+            context.view_target = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&context, &statement_copy, &bound);
+            if (below != null and self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
+            if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
+            if (below) |path| {
+                const invoker = self.session.role;
+                defer self.session.role = invoker;
+                self.session.role = path.role;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
+            try self.lockSources(slot);
+            const merge = switch (bound) {
+                .merge => |*merge| merge,
+                else => return error.UnsupportedStatement,
+            };
+            var staged: ViewStaging = .{};
+            const affected = try self.viewMergeRows(source, merge, view, rows, &staged, snap);
+            try self.statementTriggers(view, 0, after_events[0..event_count], snap);
+            self.outcome = .{ .affected = affected, .command = .merge };
+            const list = &merge.returning;
+            if (list.count != 0) {
+                if (list.output) return error.UnsupportedStatement;
+                var returned: Returned = .{ .count = list.count, .rows = staged.rows, .base = staged.base, .non_null_columns = list.non_null_columns };
+                @memcpy(returned.names[0..list.count], list.names[0..list.count]);
+                @memcpy(returned.types[0..list.count], list.types[0..list.count]);
+                @memcpy(returned.typmods[0..list.count], list.typmods[0..list.count]);
+                self.outcome.returning = returned;
+            }
+        }
+
+        /// The joined source rows against the view's rows (`rows`, the
+        /// statement snapshot's): MATCHED and NOT MATCHED actions per
+        /// source row, then NOT MATCHED BY SOURCE per view row no source
+        /// row met.
+        noinline fn viewMergeRows(self: *Self, source: []const u8, merge: *const B.Merge, view: usize, rows: X.List, staged: *ViewStaging, snap: Snapshot) Error!usize {
+            const table = &self.tables[view];
+            var ctx = self.evalContext(source);
+            var count: RuleCount = .{};
+            const out: MergeStage = .{ .staged = staged, .capacity = self.routine_result.?.cells.len };
+            const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return 0;
+            // Subqueries run above the joined source rows (as mergePass').
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, false, &ctx);
+            const work = &self.workspace.query;
+            var affected: usize = 0;
+            for (0..joined.list.count) |index| {
+                try self.session.checkpoint();
+                const row = X.rowAt(work, joined.list, index);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                var matched = false;
+                for (0..rows.count) |at| {
+                    var old: E.Row = @splat(.null_value);
+                    const cells = X.rowAt(work, rows, at);
+                    for (0..table.column_count) |column| old[column] = cells[column];
+                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                    if (!try X.keep(&ctx, merge.on, &old)) continue;
+                    matched = true;
+                    if (try self.viewMergeAction(&ctx, merge, view, &old, false, &count, out, snap)) affected += 1;
+                }
+                if (!matched and try self.viewMergeAction(&ctx, merge, view, null, false, &count, out, snap)) affected += 1;
+            }
+            var by_source = false;
+            for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
+            if (by_source) for (0..rows.count) |at| {
+                try self.session.checkpoint();
+                var old: E.Row = @splat(.null_value);
+                const cells = X.rowAt(work, rows, at);
+                for (0..table.column_count) |column| old[column] = cells[column];
+                if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                var matched = false;
+                for (0..joined.list.count) |index| {
+                    const row = X.rowAt(work, joined.list, index);
+                    for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                    if (try X.keep(&ctx, merge.on, &old)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+                for (1..config.relations) |relation| ctx.tuple[relation] = null;
+                if (try self.viewMergeAction(&ctx, merge, view, &old, true, &count, out, snap)) affected += 1;
+            };
+            return affected;
+        }
+
+        /// The first WHEN of its kind whose condition holds, carried out by
+        /// the view's INSTEAD OF trigger (`old` null: NOT MATCHED); true
+        /// when the trigger processed the row.
+        const MergeStage = struct { staged: *ViewStaging, capacity: usize };
+
+        fn viewMergeAction(self: *Self, ctx: *E.Context, merge: *const B.Merge, view: usize, old: ?*E.Row, by_source: bool, count: *RuleCount, out: MergeStage, snap: Snapshot) Error!bool {
+            const table = &self.tables[view];
+            const nulls: E.Row = @splat(.null_value);
+            const view_row: *const E.Row = if (old) |row| row else &nulls;
+            const matched = old != null;
+            for (merge.whens[0..merge.when_count]) |*when| {
+                if (when.matched != matched or (matched and when.by_source != by_source)) continue;
+                if (when.condition != ast.none and !try X.keep(ctx, when.condition, view_row)) continue;
+                const event = mergeEvent(when.action) orelse return false;
+                const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
+                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                switch (when.action) {
+                    .insert => {
+                        var cells: E.Row = undefined;
+                        try D.insertedRow(ctx, table, &when.values, derived, &cells);
+                        if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &cells);
+                        try self.viewMergeReturn(ctx, merge, "INSERT", null, &cells, out);
+                    },
+                    .update => {
+                        var new: E.Row = undefined;
+                        try D.updatedRow(ctx, table, &when.values, derived, old.?, &new);
+                        const before = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_update, &new, old.?, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &new);
+                        try self.viewMergeReturn(ctx, merge, "UPDATE", &before, &new, out);
+                    },
+                    .delete => {
+                        var kept = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, null)) return false;
+                        try self.viewMergeReturn(ctx, merge, "DELETE", old.?, null, out);
+                    },
+                    .nothing => return false,
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// One MERGE ... RETURNING row of a view action, staged as a view
+        /// statement's (stageReturning): relation 0 the action's image of
+        /// the view row (new, or old for DELETE), the sources as bound,
+        /// then OLD, NEW and merge_action()'s row (B.Merge.images).
+        fn viewMergeReturn(self: *Self, ctx: *E.Context, merge: *const B.Merge, action: []const u8, old: ?*const E.Row, new: ?*const E.Row, out: MergeStage) Error!void {
+            const list = &merge.returning;
+            if (list.count == 0) return;
+            const staged = out.staged;
+            if (staged.rows >= out.capacity / @max(list.count, 1)) return error.RowCapacity;
+            const work = &self.workspace.query;
+            const at = try X.stageCells(work, list.count);
+            if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
+            const action_row = [1]Cell{try E.textCell(action)};
+            const images: usize = merge.images;
+            const saved_row = ctx.row;
+            const saved = .{ ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] };
+            defer {
+                ctx.row = saved_row;
+                ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] = saved;
+            }
+            const old_cells: ?[*]const Cell = if (old) |row| row else null;
+            const new_cells: ?[*]const Cell = if (new) |row| row else null;
+            ctx.row = new_cells orelse old_cells;
+            ctx.tuple[images] = old_cells;
+            ctx.tuple[images + 1] = new_cells;
+            ctx.tuple[images + 2] = &action_row;
+            for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
+            staged.rows += 1;
+        }
+
         /// Every row of a view under the statement snapshot, materialized in
         /// the query workspace and kept below its floors while the
         /// statement runs (the caller restores them).
@@ -51342,14 +52570,36 @@ pub fn Database(comptime config: Config) type {
         /// row order.
         const ViewStaging = struct { base: usize = 0, rows: usize = 0 };
 
-        fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
+        /// `images`: the view row's OLD and NEW for RETURNING's old / new
+        /// (PostgreSQL 18; null where the action has none): the row before
+        /// the statement and the row the INSTEAD OF trigger returned.
+        fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, images: [2]?*const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
+            return self.stageReturningJoined(source, list, row, staged, capacity, null, images);
+        }
+
+        /// stageReturning of an UPDATE FROM / DELETE USING row: RETURNING
+        /// also reads the FROM items' matching row `joined` installed
+        /// (keepJoined), as ExecProcessReturning's scan tuple does.
+        /// `images`: the OLD / NEW rows RETURNING old.* / new.* read (the
+        /// view row and the row the INSTEAD OF trigger returned).
+        fn stageReturningJoined(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize, joined: ?*const E.Context, images: [2]?*const E.Row) Error!void {
             if (list.count == 0) return;
             if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
             const at = try X.stageCells(work, list.count);
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
             var ctx = self.evalContext(source);
+            if (comptime config.relations >= B.returning_sources) if (joined) |outer| {
+                // RETURNING binds FROM item r as relation returning_sources + r - 1
+                // (returningSourceRow); keepJoined installed it as r.
+                const first = B.returning_sources;
+                for (1..config.relations - first + 1) |relation| ctx.tuple[first - 1 + relation] = outer.tuple[relation];
+            };
             ctx.row = row;
+            if (comptime config.relations >= 3) {
+                ctx.tuple[1] = if (images[0]) |image| image else null;
+                ctx.tuple[2] = if (images[1]) |image| image else null;
+            }
             for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
             staged.rows += 1;
         }
@@ -51428,7 +52678,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
@@ -51436,7 +52686,7 @@ pub fn Database(comptime config: Config) type {
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else {
                 const nodes = &self.workspace.pool().nodes;
@@ -51455,7 +52705,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             }
             return affected;
@@ -51466,6 +52716,10 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
+            // Sub-selects in WHERE / SET run as updateRows' do (the view's
+            // rows stay below the floors viewRowList raised).
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
@@ -51479,7 +52733,7 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
                 try self.viewChecks(&ctx, view, &new);
                 affected += 1;
-                try self.stageReturning(source, &update.returning, &new, staged, capacity);
+                try self.stageReturningJoined(source, &update.returning, &new, staged, capacity, if (joined != null) &ctx else null, .{ &old, &new });
             }
             return affected;
         }
@@ -51488,6 +52742,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
@@ -51499,7 +52755,7 @@ pub fn Database(comptime config: Config) type {
                 var kept = old;
                 if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan))) continue;
                 affected += 1;
-                try self.stageReturning(source, &delete.returning, &old, staged, capacity);
+                try self.stageReturningJoined(source, &delete.returning, &old, staged, capacity, if (joined != null) &ctx else null, .{ &old, null });
             }
             return affected;
         }
@@ -52663,7 +53919,10 @@ pub fn Database(comptime config: Config) type {
                 if (range.len == 0) continue;
                 for (names) |name| if (sameIdent(text, range, name)) return;
             }
-            for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
+            if (q.values != ast.none) {
+                var row = q.values;
+                while (row != ast.none) : (row = pool.nodes[row].next) try self.substituteViewAt(text, view, shape, names, row, true);
+            } else for (q.targets[0..q.count]) |item_target| try self.substituteViewAt(text, view, shape, names, item_target.expr, true);
             for (q.items[0..q.item_count]) |*item| {
                 try self.substituteViewAt(text, view, shape, names, item.on, true);
                 if (item.query != ast.none and item.query < pool.query_len) try self.substituteViewBlock(text, view, shape, names, item.query, depth + 1);
@@ -52689,23 +53948,48 @@ pub fn Database(comptime config: Config) type {
                 const item_target = pool.returning_targets[list.targets.start + position];
                 if (item_target.star) {
                     if (item_target.expr != ast.none) {
-                        const n = &self.workspace.pool().nodes[item_target.expr];
+                        const n = self.workspace.pool().nodes[item_target.expr];
                         if (n.qualifier.len != 0) {
                             var mine = false;
                             for (names) |name| mine = mine or sameIdent(text.bytes[0..text.len], n.qualifier, name);
-                            if (!mine) return error.UnsupportedStatement;
+                            // `old.*` / `new.*`: the view's columns over
+                            // that image of the base row.
+                            if (!mine and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
+                                for (0..shape.count) |column| {
+                                    if (out.len == config.columns) return error.ColumnCapacity;
+                                    const expr = try self.imageColumn(text, shape, column, n.qualifier, true);
+                                    try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
+                                }
+                                continue;
+                            }
+                            // Another relation's `*` (a MERGE source, an
+                            // UPDATE FROM item) reads that relation.
+                            if (!mine) {
+                                if (out.len == config.columns) return error.ColumnCapacity;
+                                try pool.pushReturning(&out, item_target);
+                                continue;
+                            }
                         }
                     }
                     for (0..shape.count) |column| {
                         if (out.len == config.columns) return error.ColumnCapacity;
                         const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try copyTree(self.workspace.pool(), shape.columns[column]);
                         self.workspace.pool().nodes[expr].next = ast.none;
+                        // Beside a MERGE's sources the columns name the target.
+                        if (self.view_qualifier) |q| {
+                            if (!shape.plain[column]) qualifyBare(self.workspace.pool(), expr, q) else if (self.workspace.pool().nodes[expr].qualifier.len == 0) {
+                                self.workspace.pool().nodes[expr].qualifier = q;
+                            }
+                        }
                         try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                     }
                     continue;
                 }
                 if (out.len == config.columns) return error.ColumnCapacity;
                 var copy = item_target;
+                // OLD / NEW references (PostgreSQL 18) read the base row's
+                // images before the view's own columns are substituted.
+                try self.substituteImages(text, view, shape, list, copy.expr, if (copy.alias == null) &copy.alias else null, 0);
                 // An unaliased column keeps the view column's name.
                 if (copy.alias == null and item_target.expr != ast.none) {
                     if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.pool().nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
@@ -52714,6 +53998,148 @@ pub fn Database(comptime config: Config) type {
                 try pool.pushReturning(&out, copy);
             }
             list.targets = out;
+        }
+
+        /// Whether `ident` names RETURNING's OLD or NEW image (its WITH
+        /// alias, else old / new).
+        fn returningImage(text: []const u8, list: *const A.Returning, ident: ast.Ident) bool {
+            if (ident.len == 0) return false;
+            const wanted = identName(text, ident);
+            const old_name = if (list.old_alias) |alias| identName(text, alias) else literalName("old");
+            const new_name = if (list.new_alias) |alias| identName(text, alias) else literalName("new");
+            return types.same(wanted.slice(), old_name.slice()) or types.same(wanted.slice(), new_name.slice());
+        }
+
+        fn literalName(text: []const u8) Name {
+            var out: Name = .{};
+            @memcpy(out.bytes[0..text.len], text);
+            out.len = text.len;
+            return out;
+        }
+
+        /// View column `column` read from image `image` of the base row
+        /// (ReplaceVarsFromTargetList under RETURNING OLD / NEW): a base
+        /// column qualified with the image, else the column's expression
+        /// over it, NULL when the action has no such image (`wrap`; as
+        /// PostgreSQL's ReturningExpr).
+        fn imageColumn(self: *Self, text: *RewriteText, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
+            const pool = self.workspace.pool();
+            const source_node = shape.columns[column];
+            if (shape.plain[column]) {
+                const id = try pool.add(pool.nodes[source_node]);
+                pool.nodes[id].qualifier = image;
+                pool.nodes[id].next = ast.none;
+                return id;
+            }
+            const copy = try copyTree(pool, source_node);
+            requalify(pool, copy, image);
+            return if (wrap) self.imagePresent(text, image, copy) else copy;
+        }
+
+        /// CASE WHEN image.tableoid IS NOT NULL THEN value END: `value`
+        /// where the action has the image, NULL where it has none.
+        fn imagePresent(self: *Self, text: *RewriteText, image: ast.Ident, value: u16) Error!u16 {
+            const pool = self.workspace.pool();
+            const oid = try pool.add(.{ .kind = .column, .name = try text.ident("tableoid"), .qualifier = image });
+            const present = try pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = oid });
+            const arm = try pool.add(.{ .kind = .when_arm, .a = present, .b = value });
+            return pool.add(.{ .kind = .case_expr, .b = arm });
+        }
+
+        /// The whole-row `old` / `new` of a view: ROW() of the view's
+        /// columns over the image, NULL without it.
+        fn imageRow(self: *Self, text: *RewriteText, shape: *const ViewShape, image: ast.Ident) Error!u16 {
+            const pool = self.workspace.pool();
+            var head: u16 = ast.none;
+            var last: u16 = ast.none;
+            for (0..shape.count) |column| {
+                const item = try self.imageColumn(text, shape, column, image, false);
+                if (last == ast.none) head = item else pool.nodes[last].next = item;
+                last = item;
+            }
+            if (head == ast.none) return error.UnsupportedStatement;
+            const row = try pool.add(.{ .kind = .row_constructor, .b = head });
+            var item = pool.nodes[head].next;
+            while (item != ast.none) : (item = pool.nodes[item].next) try pool.raise(row, item);
+            return self.imagePresent(text, image, row);
+        }
+
+        /// RETURNING's OLD / NEW references under `id` over a view: `old.c`
+        /// becomes imageColumn, a bare `old` imageRow; sub-selects too.
+        /// `alias`: the unaliased target whose expression `id` is, named
+        /// after the view column (or old / new) as FigureColname does.
+        fn substituteImages(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, list: *const A.Returning, id: u16, alias: ?*?ast.Ident, depth: usize) Error!void {
+            if (id == ast.none) return;
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const n = pool.nodes[id];
+            const table = &self.tables[view];
+            if (n.kind == .column and !n.star and n.name.len != 0) {
+                const wanted = identName(text.bytes[0..text.len], n.name);
+                var named: ?usize = null;
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (types.same(column.name.slice(), wanted.slice())) named = index;
+                }
+                if (n.qualifier.len != 0 and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
+                    // Not a view column (tableoid of a view below): the
+                    // base relation's own, or its binder's error.
+                    const column = named orelse return;
+                    const replaced = try self.imageColumn(text, shape, column, n.qualifier, true);
+                    pool.nodes[id] = pool.nodes[replaced];
+                    pool.nodes[id].next = n.next;
+                    if (alias) |slot| slot.* = try text.ident(table.columns[column].name.slice());
+                    return;
+                }
+                if (n.qualifier.len == 0 and named == null and returningImage(text.bytes[0..text.len], list, n.name)) {
+                    const replaced = try self.imageRow(text, shape, n.name);
+                    pool.nodes[id] = pool.nodes[replaced];
+                    pool.nodes[id].next = n.next;
+                    if (alias) |slot| slot.* = n.name;
+                    return;
+                }
+                return;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteImages(text, view, shape, list, item, null, depth);
+            }
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => if (n.integer >= 0 and @as(u64, @intCast(n.integer)) < pool.query_len) {
+                    const root: u16 = @intCast(n.integer);
+                    try self.substituteImagesBlock(text, view, shape, list, root, depth + 1);
+                    // `(SELECT old)` is named after its one output.
+                    const q = &pool.queries[root];
+                    if (alias) |slot| if (n.kind == .scalar_subquery and q.count == 1 and q.set_op == .none) {
+                        if (q.targets[0].alias) |inner| slot.* = inner;
+                    };
+                },
+                else => {},
+            }
+        }
+
+        fn substituteImagesBlock(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, list: *const A.Returning, root: u16, depth: usize) Error!void {
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const q = &pool.queries[root];
+            // A VALUES block has no select list (its `count` is its width):
+            // its rows hold the expressions.
+            if (q.values != ast.none) {
+                var row = q.values;
+                while (row != ast.none) : (row = pool.nodes[row].next) try self.substituteImages(text, view, shape, list, row, null, depth);
+            } else for (q.targets[0..q.count]) |*item_target| {
+                if (item_target.star) continue;
+                try self.substituteImages(text, view, shape, list, item_target.expr, if (item_target.alias == null) &item_target.alias else null, depth);
+            }
+            for (q.items[0..q.item_count]) |*item| {
+                try self.substituteImages(text, view, shape, list, item.on, null, depth);
+                if (item.query != ast.none and item.query < pool.query_len) try self.substituteImagesBlock(text, view, shape, list, item.query, depth + 1);
+            }
+            try self.substituteImages(text, view, shape, list, q.where, null, depth);
+            try self.substituteImages(text, view, shape, list, q.having, null, depth);
+            if (q.set_op != .none) {
+                if (q.left != ast.none) try self.substituteImagesBlock(text, view, shape, list, q.left, depth + 1);
+                if (q.right != ast.none) try self.substituteImagesBlock(text, view, shape, list, q.right, depth + 1);
+            }
         }
 
         /// The base column a view column assignment or INSERT target names
@@ -53191,6 +54617,11 @@ pub fn Database(comptime config: Config) type {
                         names[0] = merge.table.alias orelse merge.table.name;
                         name_count = 1;
                         try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
+                        {
+                            self.view_qualifier = shape.item.alias orelse shape.item.name;
+                            defer self.view_qualifier = null;
+                            try self.rewriteReturning(&text, view, &shape, names[0..name_count], &merge.returning);
+                        }
                         merge.target_where = try self.andWhere(shape.where, merge.target_where);
                         // The substituted references name the base relation
                         // (its alias, else its name): that range name stays
@@ -53237,11 +54668,17 @@ pub fn Database(comptime config: Config) type {
                     // RewriteQuery on the view below: matchLocks refuses
                     // MERGE on a relation with rules (0A000).
                     if (self.anyRule(base, snap)) return self.mergeRules(base);
-                    // A MERGE carried out by the INSTEAD OF triggers of the
-                    // view below is outside the subset; with a trigger for
-                    // only some actions the view below is rewritten in turn
-                    // (and refused, as RewriteQuery does).
-                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) return error.UnsupportedStatement;
+                    // The INSTEAD OF triggers of the view below carry out
+                    // the rewritten MERGE (viewMerge over it, `below`);
+                    // with a trigger for only some actions the view below
+                    // is rewritten in turn (and refused, as RewriteQuery
+                    // does).
+                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) {
+                        const out = below orelse return error.UnsupportedStatement;
+                        try self.restrictedView(base);
+                        out.* = base;
+                        break;
+                    }
                 } else if (self.insteadTriggers(base, event, snap) or self.ruleKind(base, ruleEventOf(event), snap) != .none) {
                     // RewriteQuery on the view below: its INSTEAD OF
                     // triggers or INSTEAD rules carry out the rewritten
@@ -53277,8 +54714,11 @@ pub fn Database(comptime config: Config) type {
         /// base column), and a view with INSTEAD OF triggers for only some
         /// actions is refused.
         fn rewriteMergeTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
-            // RETURNING would name the base relation's columns (0A000).
-            if (merge.returning.targets.len != 0) return error.UnsupportedStatement;
+            // A bare `*` lists the sources' columns before the target's
+            // (transformMergeStmt): outside the rewrite.
+            for (self.workspace.pool().returningOf(merge.returning.targets)) |*item| {
+                if (item.star and (item.expr == ast.none or self.workspace.pool().nodes[item.expr].qualifier.len == 0)) return error.UnsupportedStatement;
+            }
             const pool = self.workspace.pool();
             // The source is in scope too: substituted columns name the target.
             self.view_qualifier = shape.item.alias orelse shape.item.name;
@@ -54627,7 +56067,16 @@ pub fn Database(comptime config: Config) type {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
-            if (self.cursorStreamOn(index, self.sessionState().id)) return self.inUse(index, verb);
+            const session_id = self.sessionState().id;
+            if (self.cursorStreamOn(index, session_id)) return self.inUse(index, verb);
+            // An open cursor keeping its rows still holds its scan of the
+            // table (the portal's executor state keeps the relation
+            // referenced until CLOSE); a held cursor whose transaction
+            // committed was materialized and holds none.
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
+                const scanned = cursor.table orelse continue;
+                if (cursor.used and !cursor.committed and cursor.session == session_id and scanned == index) return self.inUse(index, verb);
+            }
             if (self.nested_depth == 0) return;
             if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
         }
@@ -55165,7 +56614,7 @@ pub fn Database(comptime config: Config) type {
                         if (!trigger.live or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
                         const parent_oid = if (ancestor == direct) trigger.oid else clonedTriggerOid(index, direct);
                         try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
-                            intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
+                            intCell(trigger.constraint_relid), intCell(if (trigger.constraint_oid != 0) clonedConstraintOid(index, member) else 0), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                             if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
                     }
                     current = ancestor;
@@ -55190,6 +56639,10 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.relkind != 'r' and table.relkind != 'p') continue;
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    // A deferrable UNIQUE / PRIMARY KEY / EXCLUDE constraint's
+                    // recheck trigger (index_constraint_create).
+                    if (constraint.deferrable and (constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion))
+                        try uniqueRecheckTriggerRow(sink, table, constraint, if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid);
                     if (constraint.kind != .foreign or constraint.not_enforced) continue;
                     if (foreignKeyTriggerOid(constraint.oid, 0) == 0) continue;
                     const parent = self.parentForeignKey(table, constraint, snapshot);
@@ -55218,6 +56671,24 @@ pub fn Database(comptime config: Config) type {
                 .null_value, .null_value });
         }
 
+        /// The internal AFTER ROW INSERT OR UPDATE constraint trigger of a
+        /// deferrable UNIQUE, PRIMARY KEY or EXCLUDE constraint
+        /// (index_constraint_create): PK_ConstraintTrigger_ or
+        /// Unique_ConstraintTrigger_ and its OID, unique_key_recheck,
+        /// deferrable as the constraint. OIDs derived from the
+        /// constraint's in a range of their own.
+        fn uniqueRecheckTriggerRow(sink: *X.RowSink, table: *const S.Table, constraint: *const S.Constraint, constraint_oid: u32) Error!void {
+            if (constraint_oid < change_log.first_oid or constraint_oid - change_log.first_oid >= 1 << 28) return;
+            const oid = unique_trigger_base | (constraint_oid - change_log.first_oid);
+            var name_buffer: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buffer, "{s}_ConstraintTrigger_{d}", .{ if (constraint.kind == .primary) "PK" else "Unique", oid }) catch unreachable;
+            try sink.add(&.{ intCell(oid), intCell(table.oid), nameCell(name), intCell(1250), intCell(21), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(0),
+                intCell(0), intCell(constraint_oid), boolCell(true), boolCell(constraint.initially_deferred),
+                .null_value, .null_value });
+        }
+
+        const unique_trigger_base: u32 = 0xC000_0000;
+
         /// RI_FKey_<action>_del / _upd (PostgreSQL 18.7's pg_proc OIDs).
         fn foreignKeyActionFunction(action: S.ForeignAction, update: bool) u32 {
             const delete_oid: u32 = switch (action) { .no_action => 1654, .restrict => 1648, .cascade => 1646, .set_null => 1650, .set_default => 1652 };
@@ -55243,6 +56714,15 @@ pub fn Database(comptime config: Config) type {
 
         fn clonedTriggerOid(trigger_index: usize, table_slot: usize) u32 {
             return clone_trigger_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
+        }
+
+        /// OIDs of a cloned constraint trigger's own pg_constraint row
+        /// (tgconstraint of the clone): a range of their own below the
+        /// foreign-key triggers', one per (trigger slot, partition slot).
+        const clone_constraint_base: u32 = 0xD000_0000;
+
+        fn clonedConstraintOid(trigger_index: usize, table_slot: usize) u32 {
+            return clone_constraint_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
         }
 
         /// The trigger slot and partition slot of a clone's OID, when the

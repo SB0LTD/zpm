@@ -659,6 +659,139 @@ fn partitionedIndexes() !void {
     try run("ALTER TABLE ip DETACH PARTITION ip2");
     try expect(index_tree, "ip1_a_idx|ip_a_idx");
     try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
+    try partitionedIndexesNested();
+}
+
+/// indexing.sql: CREATE INDEX over a partition that already has an ON ONLY
+/// index attaches that index and leaves its partitions alone (DefineIndex);
+/// the root stays invalid while a level below it is (round 18).
+fn partitionedIndexesNested() !void {
+    reset();
+    try run("CREATE TABLE xp(a INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE xp1 PARTITION OF xp FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE xp2 PARTITION OF xp FOR VALUES FROM (10) TO (100) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE xp21 PARTITION OF xp2 FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE xp22 PARTITION OF xp2 FOR VALUES FROM (20) TO (30)");
+    try run("CREATE INDEX ON ONLY xp2 (a)");
+    try run("CREATE INDEX ON xp22 (a)");
+    try run("CREATE INDEX ON xp (a)");
+    const tree = "SELECT c.relname, coalesce(i.inhparent::regclass::text, '') FROM pg_class c LEFT JOIN pg_inherits i ON i.inhrelid = c.oid WHERE c.relkind IN ('i', 'I') AND c.relname LIKE 'xp%' ORDER BY c.relname COLLATE \"C\"";
+    try expect(tree, "xp1_a_idx|xp_a_idx;xp22_a_idx|;xp2_a_idx|xp_a_idx;xp_a_idx|");
+    try expect("SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('xp_a_idx', 'xp2_a_idx') ORDER BY 1", "xp2_a_idx|f;xp_a_idx|f");
+}
+
+/// ALTER INDEX on a temporary table's index (constraints.sql): the
+/// unqualified name is found in pg_temp; attaching the partition's index
+/// CREATE INDEX already attached does nothing.
+fn temporaryIndexAttach() !void {
+    reset();
+    try run("CREATE TEMP TABLE t (a integer, b integer) PARTITION BY HASH (a, b)");
+    try run("CREATE TEMP TABLE tp (a integer, b integer, UNIQUE (b, a))");
+    try run("ALTER TABLE t ATTACH PARTITION tp FOR VALUES WITH (MODULUS 1, REMAINDER 0)");
+    try run("CREATE UNIQUE INDEX t_b_idx ON t (b, a)");
+    try run("ALTER INDEX t_b_idx ATTACH PARTITION tp_b_a_key");
+    try run("ALTER INDEX t_b_idx RENAME TO t_b_idx2");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 't_b_idx2'", "1");
+}
+
+/// CHECK constraints through inheritance (inherit.sql): INHERIT refuses
+/// an ENFORCED parent over a NOT ENFORCED child; a diamond child keeps a
+/// dropped CHECK another member still gives as its own; a PRIMARY KEY's
+/// NOT NULL meeting a NO INHERIT one hints at ALTER CONSTRAINT.
+fn inheritedChecks() !void {
+    reset();
+    try run("CREATE TABLE p1 (f1 int CONSTRAINT p1_a_check CHECK (f1 > 0) ENFORCED)");
+    try run("CREATE TABLE p1_c1 (f1 int CONSTRAINT p1_a_check CHECK (f1 > 0) NOT ENFORCED)");
+    try rejectsSaying("ALTER TABLE p1_c1 INHERIT p1", error.InvalidObjectDefinition, "constraint \"p1_a_check\" conflicts with NOT ENFORCED constraint on child table \"p1_c1\"", null, "SELECT count(*) FROM pg_inherits", "0");
+    reset();
+    try run("CREATE TABLE p1 (f1 int CONSTRAINT f1_pos CHECK (f1 > 0))");
+    try run("CREATE TABLE p1_c1 () INHERITS (p1)");
+    try run("CREATE TABLE p1_c2 (CONSTRAINT f1_pos CHECK (f1 > 0)) INHERITS (p1)");
+    try run("CREATE TABLE p1_c1c2 () INHERITS (p1_c1, p1_c2, p1)");
+    try run("ALTER TABLE p1 DROP CONSTRAINT f1_pos");
+    try rejectsSaying("ALTER TABLE p1_c1c2 DROP CONSTRAINT f1_pos", error.InvalidTableDefinition, "cannot drop inherited constraint \"f1_pos\" of relation \"p1_c1c2\"", null,
+        "SELECT conrelid::regclass::text FROM pg_constraint WHERE conname = 'f1_pos' ORDER BY 1", "p1_c1c2;p1_c2");
+    reset();
+    try run("CREATE TABLE inh_nn_lvl1 (a int)");
+    try run("CREATE TABLE inh_nn_lvl2 () INHERITS (inh_nn_lvl1)");
+    try run("CREATE TABLE inh_nn_lvl3 (CONSTRAINT foo NOT NULL a NO INHERIT) INHERITS (inh_nn_lvl2)");
+    try rejectsSaying("ALTER TABLE inh_nn_lvl1 ADD PRIMARY KEY (a)", error.ObjectNotInPrerequisiteState, "cannot change NO INHERIT status of NOT NULL constraint \"foo\" on relation \"inh_nn_lvl3\"",
+        "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.", "SELECT count(*) FROM pg_constraint WHERE contype = 'p'", "0");
+}
+
+/// A self-referencing foreign key whose key comes later in the same
+/// CREATE TABLE (constraints.sql parted_fk_naming); the attached
+/// partition's clone avoids its CHECK's name.
+fn selfReferenceLaterKey() !void {
+    reset();
+    try run("CREATE TABLE parted_fk_naming (id bigint NOT NULL default 1, id_abc bigint, CONSTRAINT dummy_constr FOREIGN KEY (id_abc) REFERENCES parted_fk_naming (id), PRIMARY KEY (id)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE parted_fk_naming_1 (id bigint NOT NULL default 1, id_abc bigint, PRIMARY KEY (id), CONSTRAINT dummy_constr CHECK (true))");
+    try run("ALTER TABLE parted_fk_naming ATTACH PARTITION parted_fk_naming_1 FOR VALUES IN ('1')");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'parted_fk_naming_1'::regclass AND contype = 'f'", "dummy_constr_1");
+    try run("CREATE TABLE selfkey (a int, b int REFERENCES selfkey, PRIMARY KEY (a))");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'selfkey'::regclass AND contype = 'f'", "FOREIGN KEY (b) REFERENCES selfkey(a)");
+}
+
+// ---- referenced-side foreign key clones (round 18) --------------------------
+
+const clone_rows = "SELECT c.conname, c.confrelid::regclass::text, coalesce(p.conname, '-') " ++
+    "FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid WHERE c.conrelid = 'cfk'::regclass AND c.contype = 'f' ORDER BY 1";
+
+/// A foreign key into a partitioned table has a pg_constraint row per
+/// partition (addFkRecurseReferenced depth first, CloneFkReferenced on a
+/// later partition naming after its parent's clone), named in errors,
+/// checked at DETACH and refused as inherited (foreign_key.out).
+fn foreignKeyClones() !void {
+    reset();
+    try run("CREATE TABLE cpk (a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cpk1 PARTITION OF cpk FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE cpk2 PARTITION OF cpk FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cpk21 PARTITION OF cpk2 FOR VALUES FROM (10) TO (15)");
+    try run("CREATE TABLE cfk (a int REFERENCES cpk)");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_1|cpk1|cfk_a_fkey;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
+    try run("CREATE TABLE cpk22 PARTITION OF cpk2 FOR VALUES FROM (15) TO (20)");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_1|cpk1|cfk_a_fkey;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_2_1|cpk22|cfk_a_fkey_2;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
+    try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "5");
+    try expect("SELECT pg_describe_object('pg_constraint'::regclass, oid, 0) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "constraint cfk_a_fkey_1 on table cfk");
+    try run("INSERT INTO cpk VALUES (1), (12)");
+    try run("INSERT INTO cfk VALUES (12)");
+    try rejectsSaying("DELETE FROM cpk WHERE a = 12", error.ForeignKeyViolation, "update or delete on table \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\" on table \"cfk\"",
+        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT count(*) FROM cpk", "2");
+    try rejectsSaying("ALTER TABLE cpk2 DETACH PARTITION cpk21", error.ForeignKeyViolation, "removing partition \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\"",
+        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT relispartition FROM pg_class WHERE relname = 'cpk21'", "t");
+    try rejectsSaying("ALTER TABLE cfk DROP CONSTRAINT cfk_a_fkey_1", error.InvalidTableDefinition, "cannot drop inherited constraint \"cfk_a_fkey_1\" of relation \"cfk\"", null,
+        "SELECT count(*) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "1");
+    try rejectsSaying("ALTER TABLE cfk ALTER CONSTRAINT cfk_a_fkey_1 DEFERRABLE", error.ObjectNotInPrerequisiteState, "cannot alter constraint \"cfk_a_fkey_1\" on relation \"cfk\"",
+        "Constraint \"cfk_a_fkey_1\" is derived from constraint \"cfk_a_fkey\" of relation \"cfk\".", "SELECT condeferrable FROM pg_constraint WHERE conname = 'cfk_a_fkey'", "f");
+    // Unreferenced rows: DETACH drops the partition's clones.
+    try run("ALTER TABLE cpk DETACH PARTITION cpk1");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_2_1|cpk22|cfk_a_fkey_2;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
+    try run("DROP TABLE cfk");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'", "0");
+    try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");
+}
+
+/// ADD COLUMN with a volatile default rewrites the table and evaluates the
+/// default once per row (ATExecAddColumn; fast_default.out).
+fn volatileAddDefault() !void {
+    reset();
+    try run("CREATE TABLE vd (a int)");
+    try run("INSERT INTO vd VALUES (1), (2), (3)");
+    try run("ALTER TABLE vd ADD COLUMN r float8 DEFAULT random()");
+    try expect("SELECT count(DISTINCT r), count(r) FROM vd", "3|3");
+    // (clock_timestamp() takes the same path; this contract runs without a
+    // clock.)
+    try sameState(&.{"SELECT a, r FROM vd ORDER BY a"});
+}
+
+/// create_as_target's OptWith and WITH OIDS (create_table.out).
+fn createTableWith() !void {
+    reset();
+    try rejectsSaying("CREATE TABLE tas_case WITH (\"Fillfactor\" = 10) AS SELECT 1 a", error.InvalidParameterValue, "unrecognized parameter \"Fillfactor\"", null,
+        "SELECT count(*) FROM pg_class WHERE relname = 'tas_case'", "0");
+    try run("CREATE TABLE tas_ok WITH (fillfactor = 70) AS SELECT 1 a");
+    try expect("SELECT reloptions::text FROM pg_class WHERE relname = 'tas_ok'", "{fillfactor=70}");
+    try rejectsAt("CREATE TABLE withoid() WITH OIDS", error.Syntax, 29);
 }
 
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
@@ -863,6 +996,18 @@ fn columnOptionsAndTiming() !void {
     try statement(tx, "INSERT INTO p VALUES (1, 1)");
     try commit(tx);
     try sameState(&.{ timing, "SELECT * FROM f" });
+    // SET CONSTRAINTS on a partitioned table's key defers its partitions'
+    // copies too (AfterTriggerSetState; constraints.out parted_uniq_tbl).
+    try run("CREATE TABLE pu (i int UNIQUE DEFERRABLE, t text) PARTITION BY RANGE (i)");
+    try run("CREATE TABLE pu_1 PARTITION OF pu FOR VALUES FROM (0) TO (10)");
+    const later = try db.begin();
+    try statement(later, "SET CONSTRAINTS pu_i_key DEFERRED");
+    try statement(later, "INSERT INTO pu VALUES (1, 'a')");
+    try statement(later, "INSERT INTO pu VALUES (1, 'b')");
+    try statement(later, "UPDATE pu SET i = 2 WHERE t = 'b'");
+    try commit(later);
+    try sameState(&.{"SELECT i, t FROM pu ORDER BY i"});
+    try expect("SELECT i, t FROM pu ORDER BY i", "1|a;2|b");
 }
 
 // ---- CREATE SCHEMA with schema elements ---------------------------------------
@@ -1221,6 +1366,23 @@ fn addComputedColumns() !void {
     try expect("SELECT b FROM itest13 WHERE a = 5", "5");
 }
 
+/// ADD COLUMN ... AS IDENTITY on a partitioned table (identity.sql
+/// pitest2): the partitions' rows fill from the one sequence, partition by
+/// partition (OID order), and later inserts continue it.
+fn addPartitionedIdentity() !void {
+    reset();
+    try run("CREATE TABLE pitest2 (f1 int NOT NULL, f2 text) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE pitest2_p1 PARTITION OF pitest2 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE pitest2_p2 PARTITION OF pitest2 FOR VALUES FROM (10) TO (20)");
+    try run("INSERT INTO pitest2 VALUES (1, 'a'), (11, 'b')");
+    try run("ALTER TABLE pitest2 ADD COLUMN f3 int GENERATED ALWAYS AS IDENTITY");
+    try run("INSERT INTO pitest2_p2 (f1, f2) VALUES (12, 'c')");
+    try run("INSERT INTO pitest2 (f1, f2) VALUES (2, 'd')");
+    try expect("SELECT tableoid::regclass::text, f1, f3 FROM pitest2 ORDER BY f1", "pitest2_p1|1|1;pitest2_p1|2|4;pitest2_p2|11|2;pitest2_p2|12|3");
+    try expect("SELECT count(*) FROM pg_class WHERE relkind = 'S'", "1");
+    try sameState(&.{"SELECT tableoid::regclass::text, f1, f3 FROM pitest2 ORDER BY f1"});
+}
+
 /// ON DELETE SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
 fn deleteSetColumns() !void {
     reset();
@@ -1366,8 +1528,49 @@ fn coalesceUniqueKeys() !void {
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    // predicate_implied_by: coalesce(a, 1) > 1 implies the index's
+    // coalesce(a, 1) > 0; > -1 does not (42P10).
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 1 DO NOTHING");
+    try rejectsSaying("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > -1 DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT count(*) FROM ic", "1");
     try expect("SELECT a, b FROM ic", "1|2");
     try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
+}
+
+/// insert_conflict.out: a partitioned table's index made ON ONLY is not
+/// valid while a partition lacks an attached index, and
+/// infer_arbiter_indexes skips it (42P10).
+fn onlyIndexArbiter() !void {
+    reset();
+    try run("CREATE TABLE pc (a int, b text) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc11 PARTITION OF pc1 FOR VALUES FROM (0) TO (500)");
+    try run("CREATE UNIQUE INDEX ON ONLY pc1 (a)");
+    try run("INSERT INTO pc VALUES (40, 'forty')");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
+}
+
+/// sequence.out: renaming a SERIAL column's sequence (ALTER TABLE naming
+/// it) keeps the column's default on it, as PostgreSQL's default holds the
+/// sequence's OID; the replica (op 166) and an aborted rename follow.
+fn renamedSerialSequence() !void {
+    reset();
+    const default_text = "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'st'::regclass";
+    try run("CREATE TABLE st (f1 text, f2 serial)");
+    try run("INSERT INTO st VALUES ('a')");
+    try run("ALTER TABLE st_f2_seq RENAME TO st_f2_foo");
+    try run("INSERT INTO st VALUES ('b')");
+    try expect("SELECT f1, f2 FROM st ORDER BY f2", "a|1;b|2");
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try same(try query(&replica, default_text), "nextval('st_f2_foo'::regclass)");
+    var result: DB.Result = .{};
+    const slot = try db.begin();
+    try db.statement(slot, "ALTER SEQUENCE st_f2_foo RENAME TO st_f2_bar", &result, .{});
+    try db.statement(slot, "INSERT INTO st VALUES ('c')", &result, .{});
+    db.abort(slot);
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try run("INSERT INTO st VALUES ('d')");
+    try expect("SELECT f1 FROM st ORDER BY f2", "a;b;d");
 }
 
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
@@ -1569,6 +1772,11 @@ fn generatedAndRouting() !void {
     // CheckAttributeType (CHKATYPE_IS_VIRTUAL).
     try run("CREATE DOMAIN gdom AS int CHECK (VALUE < 10)");
     try rejectsSaying("CREATE TABLE gd1 (a int, b gdom GENERATED ALWAYS AS (a * 2) VIRTUAL)", error.UnsupportedStatement, "virtual generated column \"b\" cannot have a domain type", null, "SELECT count(*) FROM pg_class WHERE relname = 'gd1'", "0");
+    // check_virtual_generated_security: built-in functions and types only.
+    try run("CREATE FUNCTION gvf(a int) RETURNS int AS $$ SELECT a * 3 $$ IMMUTABLE LANGUAGE SQL");
+    try rejectsSaying("CREATE TABLE gu1 (a int, b int GENERATED ALWAYS AS (gvf(a)) VIRTUAL)", error.UnsupportedStatement, "generation expression uses user-defined function", "Virtual generated columns that make use of user-defined functions are not yet supported.", "SELECT count(*) FROM pg_class WHERE relname = 'gu1'", "0");
+    try rejectsSaying("CREATE TABLE gu2 (a gdom, b gdom, c int GENERATED ALWAYS AS (greatest(a, b)) VIRTUAL)", error.UnsupportedStatement, "generation expression uses user-defined type", "Virtual generated columns that make use of user-defined types are not yet supported.", "SELECT count(*) FROM pg_class WHERE relname = 'gu2'", "0");
+    try run("CREATE TABLE gu3 (a int, b int GENERATED ALWAYS AS (gvf(a)) STORED)");
     // ADD COLUMN keeps VIRTUAL.
     try run("CREATE TABLE gadd (a int)");
     try run("ALTER TABLE gadd ADD COLUMN b int GENERATED ALWAYS AS (a * 3) VIRTUAL");
@@ -1838,11 +2046,20 @@ fn round17Ddl() !void {
 pub fn main() !void {
     try generatedAndRouting();
     try addComputedColumns();
+    try addPartitionedIdentity();
+    try temporaryIndexAttach();
+    try inheritedChecks();
+    try selfReferenceLaterKey();
+    try foreignKeyClones();
+    try volatileAddDefault();
+    try createTableWith();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();
     try temporalPartitioned();
     try coalesceUniqueKeys();
+    try onlyIndexArbiter();
+    try renamedSerialSequence();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();

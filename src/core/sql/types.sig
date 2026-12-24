@@ -2203,10 +2203,11 @@ pub fn Values(comptime config: Config) type {
         }
 
         /// Kinds a table stores out of line (value tag 51 carries them;
-        /// arrays and records keep their element-wise tags 21, 57 and 49).
+        /// arrays and records keep their element-wise tags 21, 57 and 49,
+        /// ranges and multiranges (round 18, types lane) 22 and 40).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric, .tsvector, .tsquery, .geo => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric, .tsvector, .tsquery, .geo, .range, .multirange => true,
                 else => false,
             };
         }

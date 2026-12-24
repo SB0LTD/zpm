@@ -941,6 +941,10 @@ fn postgresSemantics() !void {
     try expectError(try a.query("COPY t TO STDOUT WHERE id = 1"), "0A000", "WHERE clause not allowed with COPY TO", null);
     try expectError(try a.query("COPY t FROM STDIN WHERE id = max(n)"), "42803", "aggregate functions are not allowed in COPY FROM WHERE conditions", null);
     try expectError(try a.query("COPY t FROM STDIN WHERE id IN (SELECT 1)"), "0A000", "cannot use subquery in COPY FROM WHERE condition", null);
+    // A whole-row reference uses every column, generated ones too (DoCopy;
+    // generated_stored.out).
+    _ = try a.query("CREATE TABLE gwr (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)");
+    try expectError(try a.query("COPY gwr FROM STDIN WHERE gwr IS NULL"), "42P10", "generated columns are not supported in COPY FROM WHERE conditions", null);
     try expectError(try a.query("COPY (SELECT id FROM t INTO x) TO STDOUT"), "0A000", "COPY (SELECT INTO) is not supported", null);
     // Data errors and their CONTEXT lines.
     try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\nzz\ty\t3\n"), "22P02", "invalid input syntax for type integer: \"zz\"", "COPY t, line 2, column id: \"zz\"");

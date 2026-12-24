@@ -261,6 +261,11 @@ fn familyWrites() !void {
     // A function in FROM is named by its function (returning.sql's foo_f).
     try affects("UPDATE fa SET v = fa.v + generate_series.generate_series - 1 FROM generate_series(1, 1) WHERE fa.id = 4 AND generate_series.generate_series = 1", 1, "");
     try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
+    // A family in FROM / USING reads every member (its tableoid stays
+    // outside *).
+    try affects("UPDATE ONLY fa SET v = fa.v FROM fb f WHERE f.id = fa.id + 4 RETURNING fa.id, f.id, f.w", 1, "1|5|3");
+    try affects("DELETE FROM ONLY fa USING fb f WHERE f.id = fa.id + 10", 0, "");
+    try expect(family_probes[0], "1|0;2|0;3|62;4|7;5|8");
     // A member's own CHECK fails the whole statement (23514), as does an
     // inherited one; nothing changes in any member.
     try run("ALTER TABLE fb ADD CONSTRAINT fb_v CHECK (v <> 99)");
@@ -766,6 +771,28 @@ fn partitionKeys() !void {
     try sameState(&.{ all, names, "SELECT k, v FROM pks ORDER BY k", "SELECT id, k FROM pk5 ORDER BY id" });
 }
 
+/// insert_conflict.out: ON CONFLICT DO UPDATE routed to a partition that
+/// numbers its columns otherwise: the SET list, its WHERE, EXCLUDED and the
+/// target's whole row read the partitioned table's numbering
+/// (map_variable_attnos); the row is written in the partition's.
+fn conflictRemapped() !void {
+    reset();
+    try run("CREATE TABLE pr (a INT, b TEXT, c INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pr1 (c INT, a INT, b TEXT)");
+    try run("CREATE UNIQUE INDEX ON pr (a, b)");
+    try run("ALTER TABLE pr ATTACH PARTITION pr1 FOR VALUES FROM (0) TO (1000)");
+    try run("INSERT INTO pr VALUES (50, 'x', 1)");
+    try run("INSERT INTO pr VALUES (50, 'x', 2) ON CONFLICT (a, b) DO UPDATE SET (a, b, c) = ROW(excluded.*) WHERE pr = (50, text 'x', 1) AND excluded = (50, text 'x', 2)");
+    try expect("SELECT a, b, c FROM pr", "50|x|2");
+    try expect("SELECT c, a, b FROM pr1", "2|50|x");
+    try run("INSERT INTO pr VALUES (50, 'x', 3) ON CONFLICT (a, b) DO UPDATE SET c = excluded.c WHERE pr.c = 9");
+    try expect("SELECT a, b, c FROM pr", "50|x|2");
+    try run("INSERT INTO pr VALUES (50, 'x', 4) ON CONFLICT (a, b) DO UPDATE SET c = pr.c + excluded.c");
+    try expect("SELECT a, b, c FROM pr", "50|x|6");
+    // DO UPDATE still never moves the row out of its partition (0A000).
+    try rejects("INSERT INTO pr VALUES (50, 'x', 5) ON CONFLICT (a, b) DO UPDATE SET a = 5000", error.UnsupportedStatement, "SELECT a, b, c FROM pr", "50|x|6");
+}
+
 // ---- foreign keys checked as the statement ends ----------------------------
 
 fn foreignKeyTiming() !void {
@@ -1109,6 +1136,7 @@ pub fn main() !void {
     try notNullInheritance();
     try attachDetach();
     try partitionKeys();
+    try conflictRemapped();
     try foreignKeyTiming();
     try replicationRole();
     try constraintCommands();

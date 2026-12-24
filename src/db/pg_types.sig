@@ -648,7 +648,7 @@ pub fn Types(comptime Result: type) type {
             if (at != bytes.len) return error.ProtocolViolation;
             if (empty) return Io.RangeText.encoded(&.{ .subtype = Io.dataTypeOf(subtype), .empty = true }) catch error.BufferTooSmall;
             const flag_text = [2]u8{ if (flags & 0x02 != 0) '[' else '(', if (flags & 0x04 != 0) ']' else ')' };
-            return Io.RangeText.construct(Io.typeOfData(data_type), &lower, &upper, &flag_text) catch error.ProtocolViolation;
+            return Io.RangeText.construct(Io.typeOfData(data_type), &lower, &upper, &flag_text, &utc) catch error.ProtocolViolation;
         }
 
         /// tsvectorrecv / tsqueryrecv (B11 wave 7, U-37): the canonical text.

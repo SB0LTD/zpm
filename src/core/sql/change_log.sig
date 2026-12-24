@@ -608,8 +608,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         return;
                     },
                     // Arrays and records longer than a cell keep their
-                    // element-wise tags (21, 57, 49): replay rebuilds them.
-                    .array, .record => 0,
+                    // element-wise tags (21, 57, 49): replay rebuilds them;
+                    // so do ranges and multiranges (22, 40; round 18).
+                    .array, .record, .range, .multirange => 0,
                     // Never stored: a value the heap does not hold is not logged.
                     else => return error.TextCapacity,
                 };
@@ -780,7 +781,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     const value = V.Ranges.decode(span.slice());
                     try writer.int(u8, 22);
                     try writer.int(u32, types.typeOid(value.subtype));
-                    try writer.int(u8, span.bytes[1]);
+                    try writer.int(u8, span.slice()[1]);
                     if (!value.empty and !value.lower.infinite) try encodeValueRaw(writer, &value.lower.value);
                     if (!value.empty and !value.upper.infinite) try encodeValueRaw(writer, &value.upper.value);
                 },
@@ -809,7 +810,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};
                     while (reader.next(&item)) {
-                        try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else types.typeOid(item.data_type));
+                        // A user range or base type field: its ordinal code (round 18,
+                        // types lane; its pg_type OID is 0 and replayed as ub_int4).
+                        try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else typeCode(item.data_type));
                         try writer.int(i32, item.typmod);
                         try encodeValueRaw(writer, &item.cell);
                     }
@@ -2424,7 +2427,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             const made = R.make(subtype, lower, upper, empty) catch return error.InvalidChangeRecord;
             var out: V.Text = .{};
-            R.encode(&made, &out) catch return error.ChangeRecordConflict;
+            R.encode(&made, &out) catch {
+                // A range longer than a cell (round 18, types lane) is
+                // rebuilt in the reader's value region, as arrays are.
+                const values = reader.values orelse return error.ChangeRecordConflict;
+                var sink: V.Arrays.Out = .{ .bytes = values.available(), .wide = true };
+                R.encodeOut(&made, &sink) catch |err| return if (err == error.WorkspaceCapacity) err else error.ChangeRecordConflict;
+                if (sink.len > config.max_value_bytes) return error.ChangeRecordConflict;
+                values.used += sink.len;
+                return .{ .range = V.Text.fromValueBytes(sink.slice()) };
+            };
             return .{ .range = out };
         }
 
@@ -2443,7 +2455,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var builder = V.Records.Builder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
             errdefer builder.discard();
             for (0..count) |_| {
-                const data_type = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
+                const field_code = try reader.int(u32);
+                const data_type = userRangeFromCode(field_code) orelse types.typeFromOid(field_code) orelse return error.InvalidChangeRecord;
                 if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                 const typmod = try reader.int(i32);
                 if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
@@ -2484,7 +2497,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const field_oid = try reader.int(u32);
                 const typmod = try reader.int(i32);
                 const tag = if (reader.position < reader.bytes.len) reader.bytes[reader.position] else return error.InvalidChangeRecord;
-                if (types.typeFromOid(field_oid)) |data_type| {
+                if (userRangeFromCode(field_oid) orelse types.typeFromOid(field_oid)) |data_type| {
                     if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                     if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
                     if (tag == 57 or tag == 49) return error.InvalidChangeRecord;
@@ -2541,19 +2554,77 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (types.isArray(types.typeOfData(range_type)) or types.rangeSubtype(types.typeOfData(range_type)) == null) return error.InvalidChangeRecord;
             const MR = V.Multiranges;
             const total = try reader.int(u16);
+            const first = reader.position;
+            const spilled = if (reader.values) |values| values.used else 0;
             var set: V.Text = .{};
             var scratch_text: V.Text = .{};
             MR.empty(range_type, &set);
             for (0..total) |_| {
-                if (reader.position >= reader.bytes.len or reader.bytes[reader.position] != 22) return error.InvalidChangeRecord;
-                reader.position += 1;
-                const cell = try decodeRange(reader);
+                const cell = try decodeComponent(reader, range_type);
                 const component = V.Ranges.decode(cell.range.slice());
-                if (component.empty or V.Ranges.subtypeOf(cell.range.slice()) != types.dataTypeOf(types.rangeSubtype(types.typeOfData(range_type)).?)) return error.InvalidChangeRecord;
-                MR.add(&set, &component, &scratch_text) catch return error.ChangeRecordConflict;
+                MR.add(&set, &component, &scratch_text) catch |err| {
+                    if (err != error.TextCapacity) return error.ChangeRecordConflict;
+                    reader.position = first;
+                    if (reader.values) |values| values.used = spilled;
+                    return decodeLongMultirange(reader, range_type, total);
+                };
             }
             if (MR.count(set.slice()) != total) return error.InvalidChangeRecord;
             return .{ .multirange = set };
+        }
+
+        /// One tag-22 range of a tag-40 multirange: non-empty, of its
+        /// range type's subtype.
+        fn decodeComponent(reader: *Reader, range_type: types.DataType) Error!V.Cell {
+            if (reader.position >= reader.bytes.len or reader.bytes[reader.position] != 22) return error.InvalidChangeRecord;
+            reader.position += 1;
+            const cell = try decodeRange(reader);
+            const component = V.Ranges.decode(cell.range.slice());
+            if (component.empty or V.Ranges.subtypeOf(cell.range.slice()) != types.dataTypeOf(types.rangeSubtype(types.typeOfData(range_type)).?)) return error.InvalidChangeRecord;
+            return cell;
+        }
+
+        /// A tag-40 multirange longer than a cell (round 18, types lane),
+        /// rebuilt in the reader's value region in two passes: the first
+        /// checks the ranges are canonical (each after the previous one,
+        /// neither overlapping nor touching it) and sizes the result, the
+        /// second writes it, each range's own spills above it.
+        noinline fn decodeLongMultirange(reader: *Reader, range_type: types.DataType, total: u16) Error!V.Cell {
+            const values = reader.values orelse return error.ChangeRecordConflict;
+            const first = reader.position;
+            const mark = values.used;
+            var size: usize = 3;
+            var previous: ?V.Ranges.Range = null;
+            for (0..total) |_| {
+                const cell = try decodeComponent(reader, range_type);
+                const component = V.Ranges.decode(cell.range.slice());
+                if (previous) |before| if (!(V.Multiranges.follows(&before, &component) catch return error.InvalidChangeRecord)) return error.InvalidChangeRecord;
+                previous = component;
+                if (cell.range.slice().len > 0xffff) return error.ChangeRecordConflict;
+                size += 2 + cell.range.slice().len;
+            }
+            values.used = mark;
+            if (size > config.max_value_bytes) return error.ChangeRecordConflict;
+            if (size > values.bytes.len - values.used) return error.WorkspaceCapacity;
+            const out = values.bytes[mark..][0..size];
+            values.used = mark + size;
+            out[0] = @intFromEnum(range_type);
+            out[1] = @truncate(total);
+            out[2] = @truncate(total >> 8);
+            reader.position = first;
+            var at: usize = 3;
+            for (0..total) |_| {
+                const spill = values.used;
+                const cell = try decodeComponent(reader, range_type);
+                const raw = cell.range.slice();
+                if (raw.len > 0xffff) return error.ChangeRecordConflict;
+                out[at] = @truncate(raw.len);
+                out[at + 1] = @truncate(raw.len >> 8);
+                @memcpy(out[at + 2 ..][0..raw.len], raw);
+                at += 2 + raw.len;
+                values.used = spill;
+            }
+            return .{ .multirange = V.Text.fromValueBytes(out) };
         }
 
         fn valueAt(record: []const u8, offset: u32) Error!V.Cell {
@@ -4396,8 +4467,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const new_name = try reader.name();
                         db.replayDropSequence(index, csn);
                         const seq = &db.seqs[index];
+                        const old_name = seq.name;
                         seq.name.len = new_name.len;
                         @memcpy(seq.name.bytes[0..new_name.len], new_name);
+                        // The column defaults naming it follow (ALTER's
+                        // renameSerialDefaults).
+                        try db.renameSerialDefaults(seq.namespace, old_name, seq.name);
                         try db.replayCreateSequence(index, csn);
                     },
                     @intFromEnum(Op.sequence_schema) => {

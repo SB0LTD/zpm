@@ -966,6 +966,79 @@ fn mergePartialTriggers() !void {
     try run("DROP FUNCTION r16_mv1_fn()");
 }
 
+/// Sub-selects in the WHERE (and SET) of a DELETE / UPDATE on a view with
+/// INSTEAD rules (rules.sql shoelace_candelete, round 18): a correlated
+/// EXISTS reads the view's row.
+fn round18Views() !void {
+    try run("CREATE TABLE r18_sh (n text, c int)");
+    try run("INSERT INTO r18_sh VALUES ('a', 1), ('b', 0), ('c', 0)");
+    try run("CREATE VIEW r18_shv AS SELECT n, c FROM r18_sh");
+    try run("CREATE RULE r18_shv_d AS ON DELETE TO r18_shv DO INSTEAD DELETE FROM r18_sh WHERE n = old.n");
+    try run("CREATE RULE r18_shv_u AS ON UPDATE TO r18_shv DO INSTEAD UPDATE r18_sh SET c = new.c WHERE n = old.n");
+    try run("CREATE TABLE r18_cand (n text)");
+    try run("INSERT INTO r18_cand VALUES ('b')");
+    try run("UPDATE r18_shv SET c = (SELECT count(*) FROM r18_cand) + 5 WHERE n IN (SELECT n FROM r18_cand) OR n = 'c'");
+    try expect("SELECT n, c FROM r18_sh ORDER BY n", "a|1;b|6;c|6");
+    try run("DELETE FROM r18_shv WHERE EXISTS (SELECT * FROM r18_cand WHERE r18_cand.n = r18_shv.n)");
+    try expect("SELECT n, c FROM r18_sh ORDER BY n", "a|1;c|6");
+    try run("DROP VIEW r18_shv");
+    try run("DROP TABLE r18_sh, r18_cand");
+    // RETURNING old / new through automatically updatable views
+    // (updatable_views.sql rw_view2, PostgreSQL 18.7's rows): a view
+    // column that is no base column is NULL in the image an action lacks.
+    try run("CREATE TABLE r18_b (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r18_b VALUES (1, 'Row 1'), (3, 'Row 3'), (4, 'Row 4')");
+    try run("CREATE VIEW r18_v1 AS SELECT b AS bb, a AS aa, 'Const1' AS c FROM r18_b WHERE a > 0");
+    try run("CREATE VIEW r18_v2 AS SELECT aa AS aaa, bb AS bbb, c AS c1, 'Const2' AS c2 FROM r18_v1 WHERE aa < 10");
+    try expect("MERGE INTO r18_v2 t USING (VALUES (3, 'R3'), (4, 'R4'), (5, 'R5')) AS v(a, b) ON aaa = v.a WHEN MATCHED AND aaa = 3 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET bbb = v.b WHEN NOT MATCHED THEN INSERT (aaa) VALUES (v.a) RETURNING merge_action(), v.*, (SELECT old), (SELECT (SELECT new)), t.*",
+        "DELETE|3|R3|(3,\"Row 3\",Const1,Const2)|NULL|3|Row 3|Const1|Const2;" ++
+        "UPDATE|4|R4|(4,\"Row 4\",Const1,Const2)|(4,R4,Const1,Const2)|4|R4|Const1|Const2;" ++
+        "INSERT|5|R5|NULL|(5,Unspecified,Const1,Const2)|5|Unspecified|Const1|Const2");
+    try expect("SELECT * FROM r18_v2 ORDER BY aaa", "1|Row 1|Const1|Const2;4|R4|Const1|Const2;5|Unspecified|Const1|Const2");
+    try expect("UPDATE r18_v2 SET bbb = 'x' WHERE aaa = 4 RETURNING old.*, new.*", "4|R4|Const1|Const2|4|x|Const1|Const2");
+    try expect("INSERT INTO r18_v2 (aaa) VALUES (6) RETURNING old.*, new.*", "NULL|NULL|NULL|NULL|6|Unspecified|Const1|Const2");
+    try expect("DELETE FROM r18_v2 WHERE aaa = 6 RETURNING old, new, new.c2", "(6,Unspecified,Const1,Const2)|NULL|NULL");
+    // A VALUES derived table in a RETURNING sub-select: its block has no
+    // select list (the view rewrite walks its rows; this crashed the
+    // server in the round 18 merge). PostgreSQL returns the NOT MATCHED BY
+    // SOURCE row first (its join order); RamSQL returns it last.
+    try expect("MERGE INTO r18_v2 t USING (VALUES (4, 'r4'), (5, 'r5'), (6, 'r6')) AS v(a, b) ON aaa = v.a WHEN MATCHED AND aaa = 4 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET bbb = v.b WHEN NOT MATCHED THEN INSERT (aaa) VALUES (v.a) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET bbb = 'Not matched by source' " ++
+        "RETURNING merge_action(), v.*, old, (SELECT new FROM (VALUES ((SELECT new)))), t.*",
+        "DELETE|4|r4|(4,x,Const1,Const2)|NULL|4|x|Const1|Const2;" ++
+        "UPDATE|5|r5|(5,Unspecified,Const1,Const2)|(5,r5,Const1,Const2)|5|r5|Const1|Const2;" ++
+        "INSERT|6|r6|NULL|(6,Unspecified,Const1,Const2)|6|Unspecified|Const1|Const2;" ++
+        "UPDATE|NULL|NULL|(1,\"Row 1\",Const1,Const2)|(1,\"Not matched by source\",Const1,Const2)|1|Not matched by source|Const1|Const2");
+    try run("UPDATE r18_b SET b = 'Row 1' WHERE a = 1");
+    // An INSTEAD OF trigger view: NEW is the row the trigger returned.
+    try run("CREATE VIEW r18_tv AS SELECT a, b FROM r18_b");
+    try run("CREATE FUNCTION r18_trg() RETURNS trigger AS $$ BEGIN UPDATE r18_b SET b = NEW.b WHERE a = OLD.a; NEW.b := 'T ' || NEW.b; RETURN NEW; END $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_tv_upd INSTEAD OF UPDATE ON r18_tv FOR EACH ROW EXECUTE FUNCTION r18_trg()");
+    try expect("UPDATE r18_tv SET b = 'y' WHERE a = 1 RETURNING old.*, new.*, b", "1|Row 1|1|T y|T y");
+    try run("DROP VIEW r18_tv");
+    try run("DROP FUNCTION r18_trg()");
+    try run("DROP TABLE r18_b CASCADE");
+    // MERGE carried out by a view's INSTEAD OF triggers (updatable_views.sql
+    // rw_view1 with a trigger per action): OLD the view row, NEW the row
+    // the trigger returned.
+    try run("CREATE TABLE r18_mb (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO r18_mb VALUES (1, 'Row 1'), (2, 'Row 2')");
+    try run("CREATE VIEW r18_mv AS SELECT a, b FROM r18_mb");
+    try run("CREATE FUNCTION r18_mv_fn() RETURNS trigger AS $$ BEGIN IF TG_OP = 'INSERT' THEN INSERT INTO r18_mb VALUES (NEW.a, NEW.b); NEW.b := 'T ' || NEW.b; RETURN NEW; " ++
+        "ELSIF TG_OP = 'UPDATE' THEN UPDATE r18_mb SET b = NEW.b WHERE a = OLD.a; RETURN NEW; ELSE DELETE FROM r18_mb WHERE a = OLD.a; RETURN OLD; END IF; END $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_mv_trig INSTEAD OF INSERT OR UPDATE OR DELETE ON r18_mv FOR EACH ROW EXECUTE FUNCTION r18_mv_fn()");
+    try expect("MERGE INTO r18_mv t USING (SELECT x, 'R' || x FROM generate_series(0, 3) x) AS s(a, b) ON t.a = s.a WHEN MATCHED AND t.a <= 1 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED AND s.a > 0 THEN INSERT VALUES (s.a, s.b) RETURNING merge_action(), s.*, old, new, t.*",
+        "DELETE|1|R1|(1,\"Row 1\")|NULL|1|Row 1;UPDATE|2|R2|(2,\"Row 2\")|(2,R2)|2|R2;INSERT|3|R3|NULL|(3,\"T R3\")|3|T R3");
+    try expect("SELECT * FROM r18_mb ORDER BY a", "2|R2;3|R3");
+    try run("MERGE INTO r18_mv t USING (VALUES (2, 'x')) AS s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED BY SOURCE THEN DELETE");
+    try expect("SELECT * FROM r18_mb ORDER BY a", "2|x");
+    try run("DROP VIEW r18_mv");
+    try run("DROP FUNCTION r18_mv_fn()");
+    try run("DROP TABLE r18_mb");
+}
+
 /// Round 17 (views lane): sublinks over VALUES with a row operand, a
 /// written `<> ALL` and whole-row references in pg_get_viewdef
 /// (create_view's tt26v / tt17v); a rule qualification with EXISTS
@@ -1028,7 +1101,28 @@ fn round17Views() !void {
     try run("drop view r17_tt24v");
 }
 
+/// RETURNING of a view statement carried out by INSTEAD OF triggers
+/// (round 18, triggers.out city_view): UPDATE FROM reads the FROM items'
+/// matching row, and old.* / new.* read the view row and the row the
+/// trigger returned (ExecProcessReturning).
+fn round18InsteadReturning() !void {
+    try run("CREATE TABLE r18_c (id int, name text, country text)");
+    try run("CREATE TABLE r18_co (cid int, cname text)");
+    try run("INSERT INTO r18_co VALUES (1, 'UK'), (3, 'USA')");
+    try run("INSERT INTO r18_c VALUES (1, 'London', NULL), (2, 'Birmingham', 'UK')");
+    try run("CREATE VIEW r18_cv AS SELECT id, name, country FROM r18_c");
+    try run("CREATE FUNCTION r18_cv_fn() RETURNS trigger AS $$ BEGIN UPDATE r18_c SET name = NEW.name, country = NEW.country WHERE id = OLD.id; RETURN NEW; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_cv_trig INSTEAD OF UPDATE ON r18_cv FOR EACH ROW EXECUTE PROCEDURE r18_cv_fn()");
+    try expect("UPDATE r18_cv v1 SET country = v2.country FROM r18_cv v2 WHERE v2.name = 'Birmingham' AND v1.name = 'London' RETURNING *", "1|London|UK|2|Birmingham|UK");
+    try expect("UPDATE r18_cv v SET name = 'L2' FROM r18_co co WHERE co.cname = v.country AND v.id = 1 RETURNING co.cid, v.name", "1|L2");
+    try expect("UPDATE r18_cv SET name = 'L3' WHERE id = 1 RETURNING old.name, new.name", "L2|L3");
+    try run("DROP TABLE r18_c CASCADE");
+    try run("DROP TABLE r18_co");
+    try run("DROP FUNCTION r18_cv_fn()");
+}
+
 pub fn main() !void {
+    try round18InsteadReturning();
     try viewBelowInstead();
     try deparseRound13();
     try deparseRound12();
@@ -1054,5 +1148,6 @@ pub fn main() !void {
     try wholeRowsRound16();
     try mergePartialTriggers();
     try round17Views();
+    try round18Views();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

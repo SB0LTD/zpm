@@ -450,6 +450,24 @@ fn cursors() !void {
         .{ "CLOSE h", "C:CLOSE CURSOR" },
         .{ "SELECT count(*) FROM pg_cursors", "T:count;0 C:SELECT 1" },
         .{ "SELECT a, b FROM t ORDER BY a", "T:a,b;1|5;2|7 C:SELECT 2" },
+        // An open cursor keeps its table in use (CheckTableNotInUse,
+        // 55006) until its transaction commits a held cursor.
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DECLARE k CURSOR WITH HOLD FOR SELECT a FROM t", "C:DECLARE CURSOR" },
+        .{ "FETCH k", "T:a;1 C:FETCH 1" },
+        .{ "DROP TABLE t", "E:55006" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DECLARE k CURSOR WITH HOLD FOR SELECT a FROM t", "C:DECLARE CURSOR" },
+        .{ "TRUNCATE t", "E:55006" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "DECLARE k CURSOR WITH HOLD FOR SELECT a FROM t", "C:DECLARE CURSOR" },
+        .{ "COMMIT", "C:COMMIT" },
+        .{ "BEGIN", "C:BEGIN" },
+        .{ "TRUNCATE t", "C:TRUNCATE TABLE" },
+        .{ "ROLLBACK", "C:ROLLBACK" },
+        .{ "CLOSE k", "C:CLOSE CURSOR" },
     });
     // Another session's cursors are not listed.
     try steps(0, &.{
