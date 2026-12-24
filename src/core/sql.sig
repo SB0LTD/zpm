@@ -8031,6 +8031,13 @@ pub fn Database(comptime config: Config) type {
             if (try self.uniqueTaken(slot, destination, cells, 0xffffffff, null, snap)) |_| return error.PrimaryKeyViolation;
             try self.exclusionTaken(slot, destination, cells, 0xffffffff, null, snap);
             try self.checkReferences(slot, destination, cells, null, snap);
+            // WCO_VIEW_CHECK: the moved row, in the numbering of the table
+            // the views' conditions were bound to.
+            if (self.workspace.view_check_count != 0) {
+                var member_cells: E.Row = undefined;
+                remapRow(&self.tables[destination], &self.tables[update.table], cells, &member_cells);
+                try self.viewChecks(ctx, update.table, &member_cells);
+            }
             try self.appendRow(slot, destination, cells, snap);
             return true;
         }
@@ -34135,12 +34142,24 @@ pub fn Database(comptime config: Config) type {
                     const from = q.count;
                     for (0..parent.partition.key_count) |position| self.qualNullTest(parent, position, true, q);
                     const arms = q.count;
+                    // In bound order (PartitionDesc.oids).
+                    var siblings: usize = 0;
                     for (relations[0..relation_count]) |found| {
                         if (found.kind == 'S') continue;
                         const sibling = &self.tables[found.slot];
                         if (sibling.parent != parent.oid or sibling.partition.bound != .range) continue;
-                        self.qualRange(parent, &sibling.partition, false, q);
+                        relations[siblings] = found;
+                        siblings += 1;
                     }
+                    const Bounds = struct {
+                        db: *const Self,
+                        snap: Snapshot,
+                        fn less(scope: @This(), a: K.Found, b: K.Found) bool {
+                            return scope.db.partitionDescOrder(scope.db.tables[a.slot].oid, scope.db.tables[b.slot].oid, scope.snap) == .lt;
+                        }
+                    };
+                    std.sort.insertion(K.Found, relations[0..siblings], Bounds{ .db = self, .snap = snapshot }, Bounds.less);
+                    for (relations[0..siblings]) |found| self.qualRange(parent, &self.tables[found.slot].partition, false, q);
                     if (q.count == arms) {
                         q.count = from;
                         return false;
@@ -37198,13 +37217,13 @@ pub fn Database(comptime config: Config) type {
                 // triggers produced (ExecPartitionCheck).
                 if (table_index != insert.table or self.tables[table_index].partition.bound != .none) {
                     // The bound reads the partition's own numbering.
-                    if (sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
-                        try self.checkPartitionBound(table_index, &cells, snap);
-                    } else {
-                        var leaf_cells: E.Row = undefined;
-                        remapRow(&self.tables[insert.table], &self.tables[table_index], &cells, &leaf_cells);
-                        try self.checkPartitionBound(table_index, &leaf_cells, snap);
-                    }
+                    var leaf_cells: E.Row = undefined;
+                    const same = sameLayout(&self.tables[insert.table], &self.tables[table_index]);
+                    if (!same) remapRow(&self.tables[insert.table], &self.tables[table_index], &cells, &leaf_cells);
+                    self.partitionBound(table_index, if (same) &cells else &leaf_cells, snap) catch |err| {
+                        if (err != error.CheckViolation) return err;
+                        return self.partitionViolationIn(table_index, insert.table, &cells, ctx.modified_columns);
+                    };
                 }
             }
             // Row security checks the row the triggers produced (B11 wave 3).
@@ -39427,10 +39446,18 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        noinline fn partitionViolation(self: *Self, index: usize, cells: *const E.Row) Error {
+        fn partitionViolation(self: *Self, index: usize, cells: *const E.Row) Error {
+            return self.partitionViolationIn(index, index, cells, null);
+        }
+
+        /// ExecPartitionCheckEmitError: the message names partition `index`,
+        /// the failing row is shown in the numbering (and under the
+        /// privileges) of `target`, the table the statement named. `cells`
+        /// are in `target`'s numbering.
+        noinline fn partitionViolationIn(self: *Self, index: usize, target: usize, cells: *const E.Row, modified: ?*const [config.columns]u16) Error {
             const table = &self.tables[index];
             _ = self.raiseWith(error.CheckViolation).message("new row for relation \"{s}\" violates partition constraint", .{table.name.slice()});
-            D.failingRow(&self.messages, &self.session, table, cells, null);
+            D.failingRow(&self.messages, &self.session, &self.tables[target], cells, modified);
             _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
             return error.CheckViolation;
         }
@@ -41311,7 +41338,7 @@ pub fn Database(comptime config: Config) type {
             self.partitionBound(update.table, &cells, snap) catch |err| {
                 // ON CONFLICT DO UPDATE never moves a row (0A000).
                 if (err == error.CheckViolation and self.conflict_routed) return error.UnsupportedStatement;
-                if (err == error.CheckViolation) return self.partitionViolation(update.table, &cells);
+                if (err == error.CheckViolation) return self.partitionViolationIn(update.table, update.table, &cells, &update.values);
                 return err;
             };
             if (table.primary_column) |column| {

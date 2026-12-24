@@ -15919,6 +15919,14 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
+            /// Whether a sort key of `p` holds one of its set-returning calls.
+            fn setSortKey(self: *const Query, p: *const B.Plan) bool {
+                for (p.order[0..p.order_count]) |key| {
+                    for (p.set_calls[0..p.set_call_count]) |call| if (setCallWithin(self.pool, p.targets[key.column], call, false)) return true;
+                }
+                return false;
+            }
+
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
@@ -15926,8 +15934,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted)))) {
                     // PostgreSQL sorts before a select list's set-returning
                     // calls run (make_sort_input_target): their rows keep
-                    // the order they were produced in for equal keys.
-                    if (p.set_call_count != 0) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
+                    // the order they were produced in for equal keys. A key
+                    // that is a set-returning call itself sorts after them.
+                    if (p.set_call_count != 0 and !self.setSortKey(p)) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
                 }
                 if (p.distinct != .none and list.count > 1) {
                     const items = self.handles(list);

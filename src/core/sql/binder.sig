@@ -4162,6 +4162,16 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     return none;
                 },
+                .coalesce, .in_list, .row_constructor, .row_compare, .row_in => {
+                    const first = setCallIn(context, n.a);
+                    if (first != none) return first;
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) {
+                        const found = setCallIn(context, item);
+                        if (found != none) return found;
+                    }
+                    return none;
+                },
                 else => return none,
             }
         }
@@ -24520,6 +24530,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.constant_source_safe=!q.distinct and q.order_count==0 and !q.limit_present and !q.offset_present;
             try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
+            try lowerDistinctSets(context,id);
             if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {
@@ -25029,7 +25040,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A column of the grouped block's child standing for `id`.
         fn groupInputColumn(context:*const Context,id:u16,column:u16) Error!u16 {
             const n=context.node(id);
-            return context.pool.add(.{.kind=.column,.relation=0,.column=column,.ty=n.ty,.typmod=n.typmod,.name=n.name,.collation=n.collation,.collation_state=n.collation_state});
+            return context.pool.add(.{.kind=.column,.relation=0,.column=column,.ty=n.ty,.typmod=n.typmod,.name=n.name,.collation=n.collation,.collation_state=n.collation_state,.reg=n.reg,.nominal=n.nominal,.nominal_array=n.nominal_array});
         }
 
         /// A copy of `id` reading the child block's columns (its own
@@ -25059,6 +25070,46 @@ pub fn Binder(comptime config: types.Config) type {
                 last=lowered;
             }
             return head;
+        }
+
+        /// DISTINCT ON with an ORDER BY none of whose keys returns a set
+        /// (make_sort_input_target): the select list's set-returning calls
+        /// run above the Sort and the Unique, once per kept row. The block's
+        /// input, sorted and made distinct, becomes a child block; this one
+        /// projects the sets over it and applies LIMIT.
+        fn lowerDistinctSets(context:*const Context,id:u16) Error!void {
+            const plans=plansOf(context);const p=&plans.items[id];
+            if(p.distinct!=.on or p.set_call_count==0) return;
+            for(p.order[0..p.order_count]) |key| if(setCallIn(context,p.targets[key.column])!=none) return;
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;Plans.detachColumns(input);
+            input.planned_checked=true;input.planned_error=null;
+            input.count=0;input.width=0;input.order_count=0;input.set_call_count=0;input.unnest_column=none;
+            input.limit=0xffffffffffffffff;input.offset=0;input.limit_expr=none;input.offset_expr=none;input.with_ties=false;
+            for(p.targets[0..p.width],0..) |*target,column| {
+                if(setCallIn(context,target.*)!=none) {target.*=try groupInputTree(context,input,target.*);continue;}
+                const at=try windowInput(context,input,target.*);
+                if(column<p.count) input.collations[at]=p.collations[column];
+                input.window_late[at]=!repeatableWindowInput(context,target.*);
+                target.*=try groupInputColumn(context,target.*,at);
+            }
+            input.width=input.count;
+            try planRoom(context,input,input.count,input.width);
+            for(p.order[0..p.order_count]) |*key| {
+                const at=context.node(p.targets[key.column]).column;
+                for(input.distinct_on[0..input.distinct_on_count],p.distinct_on[0..p.distinct_on_count]) |*on,column| if(column==key.column) {on.*=at;};
+                input.order[input.order_count]=key.*;input.order[input.order_count].column=at;input.order_count+=1;
+            }
+            p.set_call_count=0;p.unnest_column=none;
+            for(p.targets[0..p.width],0..) |target,column| if(setCallIn(context,target)!=none) {
+                try collectSetCalls(context,target,p,.none);
+                if(p.unnest_column==none) p.unnest_column=@intCast(column);
+            };
+            p.distinct=.none;p.distinct_on_count=0;
+            // The child's order is the block's; WITH TIES still compares it.
+            if(!p.with_ties) p.order_count=0;
+            p.source_count=1;p.sources[0]=.{.plan=child};p.where=none;p.general_join=false;
+            p.grouped=false;p.rollup=false;p.key_count=0;p.agg_count=0;p.window_aggregate_count=0;p.having=none;p.grouping_sets=none;
+            p.window_count=0;p.window_partition_len=0;p.window_order_len=0;
         }
 
         fn lowerWindows(context:*const Context,id:u16) Error!void {
