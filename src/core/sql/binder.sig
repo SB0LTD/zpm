@@ -10173,13 +10173,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// Subqueries are allowed (PostgreSQL's policies may read other
         /// tables); they bind against the table's row as correlated scope.
         pub fn bindPolicyText(context: *const Context, text: []const u8, table: usize) Error!u16 {
+            return bindPolicyTextAs(context, text, table, table);
+        }
+
+        /// bindPolicyText over a member of table `named`'s family: the
+        /// expression names the relation its policy is on (a partition's
+        /// new row meets the named root's policies, ExecInitPartitionInfo
+        /// mapping the root's WITH CHECK options), its columns the member's.
+        pub fn bindPolicyTextAs(context: *const Context, text: []const u8, table: usize, named: usize) Error!u16 {
             var sub = context.*;
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
             const id = try P.parseExpression(text, context.pool);
             try policyCalls(&sub, id);
-            const scope = tableScope(&sub, table);
+            var scope = tableScope(&sub, table);
+            scope.rels[0].name = context.tables[named].name;
+            scope.rels[0].namespace = context.tables[named].namespace;
             try typeExpr(&sub, &scope, id);
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
