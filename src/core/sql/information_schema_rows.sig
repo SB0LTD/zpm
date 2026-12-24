@@ -1868,6 +1868,10 @@ pub fn Rows(comptime config: types.Config) type {
                         }
                     } else if (routine.owner_only or self.builtinRestricted(routine.oid)) {
                         out[0] = .{ .grantor = routine.owner, .grantee = routine.owner, .flags = execute, .options = 0 };
+                        if (CO.monitorRoutine(routine.oid)) {
+                            out[1] = .{ .grantor = routine.owner, .grantee = CO.role_pg_monitor, .flags = execute, .options = 0 };
+                            return out[0..2];
+                        }
                         return out[0..1];
                     }
                     out[0] = .{ .grantor = routine.owner, .grantee = CO.public_role, .flags = execute, .options = 0 };

@@ -4531,7 +4531,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const column = try self.identifier();
                     try self.expectWord("WITH");
-                    const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else return error.UnsupportedStatement;
+                    const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else if (try self.takeSymbol(.adjacent)) 3 else return error.UnsupportedStatement;
                     try self.pool.pushName(&out.columns, column, operator);
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -7644,7 +7644,12 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
                 // `a @@ ANY (array)`: a quantified non-comparison operator.
-                if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
+                // `a *= ANY (array)` and the other record_image operators.
+                const image = switch (symbol) {
+                    .star_eq, .star_ne, .star_lt, .star_le, .star_gt, .star_ge => true,
+                    else => false,
+                };
+                if (comparison_op == null and (symbol == .at_at or image) and self.hasQuantifier()) {
                     const after = try self.peek();
                     if (after.kind == .symbol and after.symbol == .lparen) {
                         left = try self.quantified(left, op, op_at);
@@ -9705,7 +9710,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
-                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels")) return true;
+                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
+                    types.same(name, "pg_tablespace_databases")) return true;
             }
             return false;
         }

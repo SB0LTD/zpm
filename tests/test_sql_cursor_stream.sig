@@ -330,6 +330,14 @@ pub fn main() !void {
     try begin();
     try both("SELECT count(*), sum(v), sum(id) FROM q");
     rollback();
+    // A cursor that is no simple scan (an aggregate) still holds the
+    // relations its query reads: same-session DDL on one is 55006
+    // (CheckTableNotInUse; the portal keeps them referenced).
+    try begin();
+    try both("DECLARE agg CURSOR FOR SELECT count(*) FROM q");
+    try both("FETCH 1 FROM agg");
+    try fails("TRUNCATE q", error.ObjectInUse);
+    rollback();
 
     // ---- Snapshot isolation against other transactions' commits ----
     try begin();
@@ -410,5 +418,23 @@ pub fn main() !void {
         try check(err == error.WorkspaceCapacity or err == error.ProgramLimitExceeded or err == error.RowCapacity);
     grants.budget = 4096;
     rollback();
+
+    // ---- A FROM-less query runs at its first FETCH ------------------
+    // DECLARE starts the portal without running it (PortalStart): FETCH
+    // computes the row, so its error comes there, and a portal that failed
+    // cannot run again after ROLLBACK TO (PostgreSQL 18.7 transactions.out:
+    // portal "c" cannot be run, 55000).
+    tx = try db.begin();
+    _ = try db.statement(tx, "DECLARE lazy CURSOR FOR SELECT 1 / (random() * 0)::int", &result, .{});
+    try check(db.sessionUsage().cursor_rows == 0);
+    _ = try db.statement(tx, "DECLARE two CURSOR FOR SELECT 7, 'x'", &result, .{});
+    try db.savepoint(tx, "s");
+    try fails("FETCH lazy", error.DivisionByZero);
+    _ = try db.rollbackTo(tx, "s");
+    try fails("FETCH lazy", error.ObjectNotInPrerequisiteState);
+    _ = try db.rollbackTo(tx, "s");
+    _ = try db.statement(tx, "FETCH ALL FROM two", &result, .{});
+    try check(result.row_count == 1 and result.column_count == 2 and result.row(0)[0] == .integer and result.row(0)[0].integer == 7);
+    db.abort(tx);
     std.debug.print("{{\"suite\":\"sql-cursor-stream\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

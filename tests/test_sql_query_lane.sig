@@ -692,6 +692,24 @@ fn queryLane18() !void {
     try db.execute("DROP TABLE ag18", &result);
 }
 
+/// Round 19 (query lane): ctid follows PostgreSQL's heap without VACUUM:
+/// a new version takes the next position, not a reclaimed one, and a
+/// truncated table starts again at (0,1) (returning.sql after TRUNCATE).
+fn queryLane19() !void {
+    try db.execute("CREATE TABLE ct19 (a int)", &result);
+    try db.execute("INSERT INTO ct19 VALUES (1), (2), (3)", &result);
+    try db.execute("DELETE FROM ct19 WHERE a = 2", &result);
+    try rows("INSERT INTO ct19 VALUES (4) RETURNING ctid", &.{"(0,4)"});
+    try rows("UPDATE ct19 SET a = 5 WHERE a = 4 RETURNING old.ctid, new.ctid", &.{"(0,4)|(0,5)"});
+    try db.execute("TRUNCATE ct19", &result);
+    try db.execute("INSERT INTO ct19 VALUES (1), (2), (3)", &result);
+    try rows("INSERT INTO ct19 VALUES (4) RETURNING ctid", &.{"(0,4)"});
+    try db.execute("DROP TABLE ct19", &result);
+    // record_image operators quantified over a record array
+    // (aggregates.sql: a *= any (array[row(1.0)::avg_rec])).
+    try rows("SELECT row(1.0) *= ANY (ARRAY[row(1.00)]), row(1.0) *= ANY (ARRAY[row(1.00), row(1.0)]), row(1.0) *= ALL (ARRAY[row(1.0), row(1.00)])", &.{"f|t|f"});
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -714,6 +732,7 @@ pub fn main() !void {
     try queryLane16();
     try queryLane17();
     try queryLane18();
+    try queryLane19();
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();

@@ -105,7 +105,27 @@ pub const priv_execute: u32 = 1 << 7;
 
 /// Built-in routines whose default ACL excludes PUBLIC.
 pub fn restrictedRoutine(oid: u32) bool {
-    return oid == 764 or oid == 765 or oid == 767;
+    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid) or readFileRoutine(oid);
+}
+
+/// pg_read_file and pg_read_binary_file, each signature (round 19, types
+/// lane): REVOKE ... FROM public only (system_functions.sql).
+pub fn readFileRoutine(oid: u32) bool {
+    return switch (oid) {
+        2624, 3293, 3826, 6208, 3827, 3295, 3828, 6209 => true,
+        else => false,
+    };
+}
+
+/// Restricted built-ins initdb also grants EXECUTE on to pg_monitor
+/// (system_functions.sql; round 19, types lane): pg_current_logfile()
+/// and (text), pg_ls_archive_statusdir, pg_ls_summariesdir,
+/// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and pg_ls_replslotdir.
+pub fn monitorRoutine(oid: u32) bool {
+    return switch (oid) {
+        3800, 3801, 5031, 6400, 6270, 6271, 6272 => true,
+        else => false,
+    };
 }
 
 /// The plpgsql row of pg_extension (installed in every PostgreSQL
@@ -222,6 +242,15 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
     for (words, 0..) |word, index| std.mem.writeInt(u32, out[index * 4 ..][0..4], word, .little);
     return words.len * 4;
+}
+
+/// The operator class a pg_amop / pg_amproc row came with (CREATE
+/// OPERATOR CLASS: its OID after the member's words), 0 for a family
+/// member (ALTER OPERATOR FAMILY ... ADD).
+pub fn memberClass(function: bool, bytes: []const u8) u32 {
+    const words: usize = if (function) 1 else 2;
+    if (bytes.len != (words + 1) * 4) return 0;
+    return memberWord(bytes, words);
 }
 
 pub fn memberWord(bytes: []const u8, index: usize) u32 {
@@ -4907,8 +4936,8 @@ pub fn Objects(comptime config: types.Config) type {
                 // Round 2 (routines lane): a user operator.
                 .operator => has_name and o.owner != 0 and o.target != 0 and o.sub != 0 and o.grant_flags & ~(operator_merges | operator_hashes) == 0 and
                     o.role_count == 0 and o.split == 0 and validOperatorName(o.name.slice()) and decodeOperatorInfo(o.textSlice()) != null,
-                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and o.text_len == 8,
-                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.text_len == 4,
+                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and (o.text_len == 8 or o.text_len == 12),
+                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and (o.text_len == 4 or o.text_len == 8),
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;

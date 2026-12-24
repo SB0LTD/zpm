@@ -1444,6 +1444,16 @@ fn rowSecurity() !void {
     try fails("UPDATE tdd_a SET v = NULL WHERE id = 2", error.InsufficientPrivilege);
     const deleted = try replicate("DELETE FROM tdd_a WHERE g = 2");
     try check(deleted.affected_rows == 1);
+    // A cursor over the secured table alone is a simple scan of it (the
+    // policies are its WHERE), so WHERE CURRENT OF reaches its row; the
+    // UPDATE's own policies still filter it (rowsecurity: current_check).
+    {
+        const cursor_tx = try db.begin();
+        try statement(cursor_tx, "DECLARE rc CURSOR FOR SELECT id FROM tdd_a");
+        try same(try rows(cursor_tx, "FETCH 1 FROM rc"), "2");
+        try same(try rows(cursor_tx, "UPDATE tdd_a SET v = v + 1 WHERE CURRENT OF rc RETURNING id, v"), "2|22");
+        db.abort(cursor_tx);
+    }
     try as("ramsql");
     try expect("SELECT * FROM tdd_a ORDER BY id", "1|1|10;2|1|21;4|2|NULL;6|6|61;7|7|701");
     try sameState();
@@ -1631,6 +1641,30 @@ fn rowSecurity() !void {
     try run("DROP TABLE tdd_a");
     try expect(count, "0");
     try sameState();
+}
+
+/// A policy over the whole row (rowsecurity's Bug #16006 `rls_tbl >=
+/// ROW(1,1,1)`) stores the reference as `t.*` and applies to reads and
+/// new rows; has_type_privilege reads a schema-qualified type name.
+fn wholeRowPolicies() !void {
+    try reset();
+    try run("CREATE ROLE alice");
+    try run("GRANT SELECT, INSERT ON tdd_b TO alice");
+    try run("ALTER TABLE tdd_b ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY whole ON tdd_b USING (tdd_b >= ROW(3, 0))");
+    // PostgreSQL shows (tdd_b.* >= ROW(3, 0)); the reference is stored
+    // as `tdd_b.*` (the ROW's fields still carry ruleutils' casts here).
+    try check(std.mem.startsWith(u8, try query(&db, "SELECT qual FROM pg_policies WHERE policyname = 'whole'"), "(tdd_b.* >= ROW("));
+    try as("alice");
+    try run("INSERT INTO tdd_b VALUES (4, 44)");
+    try fails("INSERT INTO tdd_b VALUES (2, 22)", error.InsufficientPrivilege);
+    try expect("SELECT id FROM tdd_b ORDER BY id", "3;4;5");
+    try as("ramsql");
+    try sameState();
+    try run("CREATE SCHEMA tns");
+    try run("CREATE DOMAIN tns.dom AS int");
+    try run("REVOKE USAGE ON DOMAIN tns.dom FROM PUBLIC");
+    try expect("SELECT has_type_privilege('alice', 'tns.dom', 'USAGE'), has_type_privilege('ramsql', 'tns.dom', 'USAGE')", "f|t");
 }
 
 // ---- foreign-data wrappers, servers and publications ------------------------------
@@ -2732,6 +2766,7 @@ pub fn main() !void {
     try relationDiscovery();
     try rowSecurity();
     try rowSecuritySetting();
+    try wholeRowPolicies();
     try foreignAndPublications();
     try changeRecords();
     try capacities();

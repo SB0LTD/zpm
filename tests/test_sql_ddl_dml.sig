@@ -763,7 +763,8 @@ fn partitionKeys() !void {
     try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pkx'::regclass AND contype <> 'n'", "pkx_pkey");
     try rejects("INSERT INTO pk5 VALUES (2, 3)", error.PrimaryKeyViolation, "SELECT id FROM pk5 ORDER BY id", "1;2");
     try run("CREATE TABLE pky (id INT, k INT)");
-    try rejects("ALTER TABLE pk5 ATTACH PARTITION pky FOR VALUES IN (4)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_inherits", "6");
+    // 6 partitions and their 6 keys' indexes under the parents' (round 19).
+    try rejects("ALTER TABLE pk5 ATTACH PARTITION pky FOR VALUES IN (4)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_inherits", "12");
     try run("CREATE TABLE pkz (k INT NOT NULL, v TEXT)");
     try run("INSERT INTO pkz VALUES (5, 'e')");
     try run("ALTER TABLE pks ATTACH PARTITION pkz FOR VALUES IN (5)");
@@ -1127,6 +1128,34 @@ fn rowSecurity() !void {
     try sameState(&.{all});
 }
 
+// A row an UPDATE moves to another partition meets the root's policies,
+// named as the root (update.sql, RLS policies with update-row-movement):
+// PERMISSIVE first, then each RESTRICTIVE one by name.
+fn movedRowSecurity() !void {
+    reset();
+    try run("CREATE TABLE mp (a TEXT, c INT) PARTITION BY LIST (a)");
+    try run("CREATE TABLE mp_a PARTITION OF mp FOR VALUES IN ('a')");
+    try run("CREATE TABLE mp_b (c INT, a TEXT)");
+    try run("ALTER TABLE mp ATTACH PARTITION mp_b FOR VALUES IN ('b')");
+    try run("CREATE TABLE lim (c1 INT)");
+    try run("INSERT INTO lim VALUES (120)");
+    try run("CREATE ROLE mu");
+    try run("GRANT ALL ON mp, lim TO mu");
+    try run("ALTER TABLE mp ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY mp_all ON mp FOR SELECT USING (true)");
+    try run("CREATE POLICY mp_upd ON mp FOR UPDATE USING (true) WITH CHECK (c % 2 = 0)");
+    try run("CREATE POLICY mp_sub ON mp AS RESTRICTIVE FOR UPDATE USING (true) WITH CHECK ((SELECT mp.c <= c1 FROM lim))");
+    try run("INSERT INTO mp VALUES ('a', 200), ('a', 10)");
+    try run("SET ROLE mu");
+    const moved = "SELECT COUNT(*) FROM mp WHERE a = 'b'";
+    try rejectsSaying("UPDATE mp SET a = 'b', c = 122 WHERE c = 200", error.InsufficientPrivilege, "new row violates row-level security policy \"mp_sub\" for table \"mp\"", null, moved, "0");
+    try rejectsSaying("UPDATE mp SET a = 'b', c = 119 WHERE c = 200", error.InsufficientPrivilege, "new row violates row-level security policy for table \"mp\"", null, moved, "0");
+    try affects("UPDATE mp SET a = 'b', c = 120 WHERE c = 200", 1, "");
+    try run("RESET ROLE");
+    try expect("SELECT a, c FROM mp_b", "b|120");
+    try sameState(&.{"SELECT a, c FROM mp ORDER BY c"});
+}
+
 pub fn main() !void {
     try truncateOnly();
     try familyWrites();
@@ -1142,11 +1171,13 @@ pub fn main() !void {
     try constraintCommands();
     try rowLockStrength();
     try rowSecurity();
+    try movedRowSecurity();
     try columnCommands();
     try searchPath();
     try regressDml();
     try partitionShapes();
     try satisfiesHashPartition();
+    try userHashOpclassPartition();
     try referencedPartitions();
     try partitionedReferentialActions();
     try crossPartitionReferences();
@@ -1158,6 +1189,7 @@ pub fn main() !void {
     try partitionPrimaryKeyOption();
     try truncateForeignKeys();
     try failingRowColumns();
+    try selfReferentialCascade();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -1674,6 +1706,48 @@ fn satisfiesHashPartition() !void {
     try expect("SELECT satisfies_hash_partition('si'::regclass, 4, 0, VARIADIC ARRAY[0, 0]) = satisfies_hash_partition('si'::regclass, 4, 0, 0, 0)", "t");
 }
 
+/// A user hash operator class on a partition key (test_setup.sql's
+/// part_test_int4_ops / part_test_text_ops): its extended hash function
+/// (support 2, called with the partition seed) hashes the key, for routing
+/// and satisfies_hash_partition alike (hash_part.out, insert.out).
+fn userHashOpclassPartition() !void {
+    reset();
+    try run("CREATE FUNCTION part_hashint4_noop(value int4, seed int8) RETURNS int8 AS $$ SELECT value + seed $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE OPERATOR CLASS part_test_int4_ops FOR TYPE int4 USING hash AS OPERATOR 1 =, FUNCTION 2 part_hashint4_noop(int4, int8)");
+    try run("CREATE FUNCTION part_hashtext_length(value text, seed int8) RETURNS int8 AS $$ SELECT length(coalesce(value, ''))::int8 $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE OPERATOR CLASS part_test_text_ops FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 part_hashtext_length(text, int8)");
+    try run("CREATE TABLE mchash (a int, b text) PARTITION BY HASH (a part_test_int4_ops, b part_test_text_ops)");
+    try expect("SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, 0, ''::text)", "f");
+    try expect("SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, 2, ''::text)", "t");
+    try expect("SELECT pg_get_partkeydef('mchash'::regclass)", "HASH (a part_test_int4_ops, b part_test_text_ops)");
+    try run("CREATE TABLE mcinthash (a int, b int) PARTITION BY HASH (a part_test_int4_ops, b part_test_int4_ops)");
+    try expect("SELECT satisfies_hash_partition('mcinthash'::regclass, 4, 0, VARIADIC ARRAY[0, 0])", "f");
+    try expect("SELECT satisfies_hash_partition('mcinthash'::regclass, 4, 0, VARIADIC ARRAY[0, 1])", "t");
+    try rejectsSaying("CREATE TABLE hbad (a int) PARTITION BY HASH (a part_test_text_ops)", error.TypeMismatch, "operator class \"part_test_text_ops\" does not accept data type integer", null, "SELECT COUNT(*) FROM pg_class WHERE relname = 'hbad'", "0");
+    try rejectsSaying("CREATE TABLE hbad (a int) PARTITION BY HASH (a no_such_ops)", error.UndefinedObject, "operator class \"no_such_ops\" does not exist for access method \"hash\"", null, "SELECT COUNT(*) FROM pg_class WHERE relname = 'hbad'", "0");
+    // insert.out: with part_test_int4_ops a value's remainder is its own.
+    try run("CREATE TABLE hp (a int) PARTITION BY HASH (a part_test_int4_ops)");
+    try run("CREATE TABLE hp0 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
+    try run("CREATE TABLE hp1 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 1)");
+    try run("CREATE TABLE hp2 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 2)");
+    try run("CREATE TABLE hp3 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 3)");
+    try run("INSERT INTO hp SELECT generate_series(1, 10)");
+    try expect("SELECT tableoid::regclass::text, string_agg(a::text, ',' ORDER BY a) FROM hp GROUP BY 1 ORDER BY 1", "hp0|4,8;hp1|1,5,9;hp2|2,6,10;hp3|3,7");
+    try rejectsSaying("INSERT INTO hp0 VALUES (11)", error.CheckViolation, "new row for relation \"hp0\" violates partition constraint", null, "SELECT COUNT(*) FROM hp", "10");
+    try run("INSERT INTO hp3 VALUES (11)");
+    try expect("SELECT COUNT(*) FROM hp WHERE a = 11", "1");
+    // DefineOpClass: the items are the family's pg_amop / pg_amproc rows;
+    // DROP OPERATOR CLASS takes them and leaves the family.
+    try expect("SELECT p.amprocnum, p.amproc::regproc::text FROM pg_amproc p JOIN pg_opclass c ON c.opcfamily = p.amprocfamily WHERE c.opcname = 'part_test_int4_ops'", "2|part_hashint4_noop");
+    try expect("SELECT COUNT(*) FROM pg_amop p JOIN pg_opclass c ON c.opcfamily = p.amopfamily WHERE c.opcname = 'part_test_int4_ops' AND p.amopstrategy = 1", "1");
+    try run("DROP TABLE hp");
+    try run("DROP TABLE mchash");
+    try run("DROP TABLE mcinthash");
+    try run("DROP OPERATOR CLASS part_test_int4_ops USING hash");
+    try expect("SELECT COUNT(*) FROM pg_amproc p JOIN pg_opfamily f ON f.oid = p.amprocfamily WHERE f.opfname = 'part_test_int4_ops'", "0");
+    try expect("SELECT COUNT(*) FROM pg_opfamily WHERE opfname = 'part_test_int4_ops'", "1");
+}
+
 /// Foreign keys to a partitioned table (CloneFkReferenced): a key is found
 /// in whichever leaf holds it, deleting it there runs the action, and
 /// TRUNCATE of a partition reaches the referencing tables.
@@ -1864,6 +1938,20 @@ fn reorderedReturning() !void {
 /// ExecBuildSlotValueDescription (privileges.sql): without SELECT on the
 /// table the DETAIL names the columns the role may read or the statement
 /// writes; a partition's row is described through its root.
+/// A foreign key to its own table ON UPDATE CASCADE (foreign_key.sql bug
+/// #6268, PostgreSQL 18.7): the RI action runs after the row is updated,
+/// so it cascades into the new version.
+fn selfReferentialCascade() !void {
+    reset();
+    try run("CREATE TABLE selfref (a int PRIMARY KEY, b int, FOREIGN KEY (b) REFERENCES selfref (a) ON UPDATE CASCADE ON DELETE CASCADE)");
+    try run("INSERT INTO selfref (a, b) VALUES (0, 0), (1, 1)");
+    try run("UPDATE selfref SET a = 123 WHERE a = 0");
+    try expect("SELECT a, b FROM selfref ORDER BY a", "1|1;123|123");
+    try run("UPDATE selfref SET a = 456 WHERE a = 123");
+    try expect("SELECT a, b FROM selfref ORDER BY a", "1|1;456|456");
+    try sameState(&.{"SELECT a, b FROM selfref ORDER BY a"});
+}
+
 fn failingRowColumns() !void {
     reset();
     try run("CREATE ROLE frc");

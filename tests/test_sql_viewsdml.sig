@@ -1121,7 +1121,70 @@ fn round18InsteadReturning() !void {
     try run("DROP FUNCTION r18_cv_fn()");
 }
 
+/// Round 19 (views lane): RETURNING old.* / new.* of a statement an
+/// unconditional INSTEAD rule with RETURNING answers (updatable_views.sql
+/// "view on top of view with rules", PostgreSQL 18.7's rows): an INSERT
+/// action has no OLD, a DELETE no NEW, an UPDATE's OLD is the action's
+/// RETURNING list read with its target's old values.
+fn round19RuleReturning() !void {
+    try run("CREATE TABLE r19_b (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r19_b SELECT i, 'Row ' || i FROM generate_series(-2, 2) g(i)");
+    try run("CREATE VIEW r19_v1 AS SELECT * FROM r19_b WHERE a > 0 OFFSET 0");
+    try run("CREATE VIEW r19_v2 AS SELECT * FROM r19_v1 WHERE a < 10");
+    try run("CREATE RULE r19_v1_ins AS ON INSERT TO r19_v1 DO INSTEAD INSERT INTO r19_b VALUES (NEW.a, NEW.b) RETURNING *");
+    try run("CREATE RULE r19_v1_upd AS ON UPDATE TO r19_v1 DO INSTEAD UPDATE r19_b SET b = NEW.b WHERE a = OLD.a RETURNING NEW.*");
+    try run("CREATE RULE r19_v1_del AS ON DELETE TO r19_v1 DO INSTEAD DELETE FROM r19_b WHERE a = OLD.a RETURNING OLD.*");
+    try expect("INSERT INTO r19_v2 VALUES (3, 'Row 3') RETURNING old.*, new.*", "NULL|NULL|3|Row 3");
+    try expect("UPDATE r19_v2 SET b = 'R3' WHERE a = 3 RETURNING old.*, new.*", "3|R3|3|R3");
+    try run("DROP RULE r19_v1_upd ON r19_v1");
+    try run("CREATE RULE r19_v1_upd AS ON UPDATE TO r19_v1 DO INSTEAD UPDATE r19_b SET b = NEW.b WHERE a = OLD.a RETURNING *");
+    try expect("UPDATE r19_v2 SET b = 'Row three' WHERE a = 3 RETURNING old.*, new.*", "3|R3|3|Row three");
+    try expect("DELETE FROM r19_v2 WHERE a = 3 RETURNING old.*, new.*", "3|Row three|NULL|NULL");
+    try expect("SELECT * FROM r19_v2 ORDER BY a", "1|Row 1;2|Row 2");
+    try run("DROP TABLE r19_b CASCADE");
+    // ON CONFLICT DO UPDATE through a view over a partitioned table whose
+    // partition orders its columns otherwise (updatable_views.sql
+    // uv_upsert_ptv): the conflicting row must be visible through the
+    // view (WCO_VIEW_CONFLICT_CHECK, 55000), read in the base's numbering.
+    try run("create table r19_up (id int primary key, secret int, vis boolean) partition by range (id)");
+    try run("create table r19_up1 (vis boolean, secret int, id int not null)");
+    try run("alter table r19_up attach partition r19_up1 for values from (0) to (100)");
+    try run("insert into r19_up values (1, 111, false), (2, 222, true)");
+    try run("create view r19_upv as select * from r19_up where vis");
+    try fails("insert into r19_upv values (1, 0, true) on conflict (id) do update set secret = 0 returning *", "conflicting row is not visible through view \"r19_upv\"", null, null);
+    try expect("insert into r19_upv values (2, 0, true) on conflict (id) do update set secret = 333 returning *", "2|333|t");
+    try expect("select * from r19_up order by id", "1|111|f;2|333|t");
+    try run("drop view r19_upv");
+    try run("drop table r19_up");
+    // A view reading a function that returns a table's row type depends on
+    // the columns it reads (create_view.sql tt14v, process_function_rte_ref).
+    try run("create table r19_t14 (f1 text, f2 text, f3 text, f4 text)");
+    try run("insert into r19_t14 values ('foo', 'bar', 'baz', '42')");
+    try run("alter table r19_t14 drop column f2");
+    try run("create function r19_f14() returns setof r19_t14 as $$ declare rec1 record; begin for rec1 in select * from r19_t14 loop return next rec1; end loop; end; $$ language plpgsql");
+    try run("create view r19_v14 as select t.* from r19_f14() t");
+    try fails("alter table r19_t14 drop column f3", "cannot drop column f3 of table r19_t14 because other objects depend on it", "view r19_v14 depends on column f3 of table r19_t14", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try fails("alter table r19_t14 alter column f4 type integer using f4::integer", "cannot alter type of a column used by a view or rule", "rule _RETURN on view r19_v14 depends on column \"f4\"", null);
+    try run("drop view r19_v14");
+    try run("create view r19_v14 as select t.f1, t.f4 from r19_f14() t");
+    try run("alter table r19_t14 drop column f3");
+    try expect("select * from r19_v14", "foo|42");
+    try run("drop view r19_v14");
+    try run("drop function r19_f14()");
+    try run("drop table r19_t14");
+    // MERGE ... RETURNING old / new / t.* through a view whose column is a
+    // sub-select over the base row (updatable_views.sql rw_view1's d).
+    try run("CREATE TABLE r19_mb (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r19_mb VALUES (1, 'Row 1'), (3, 'Row 3')");
+    try run("CREATE VIEW r19_mv AS SELECT *, 'Const' AS c, (SELECT concat('b: ', b)) AS d FROM r19_mb WHERE a > 0");
+    try expect("MERGE INTO r19_mv t USING (VALUES (1, 'ROW 1')) AS v(a, b) ON t.a = v.a WHEN MATCHED THEN UPDATE SET b = v.b RETURNING merge_action(), old, new, old.*, new.*, t.*",
+        "UPDATE|(1,\"Row 1\",Const,\"b: Row 1\")|(1,\"ROW 1\",Const,\"b: ROW 1\")|1|Row 1|Const|b: Row 1|1|ROW 1|Const|b: ROW 1|1|ROW 1|Const|b: ROW 1");
+    try expect("SELECT * FROM r19_mb ORDER BY a", "1|ROW 1;3|Row 3");
+    try run("DROP TABLE r19_mb CASCADE");
+}
+
 pub fn main() !void {
+    try round19RuleReturning();
     try round18InsteadReturning();
     try viewBelowInstead();
     try deparseRound13();

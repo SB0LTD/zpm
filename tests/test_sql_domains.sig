@@ -883,6 +883,12 @@ fn baseTypeDomains() !void {
     // A second shell in the same schema (its empty array name is no clash),
     // made by a C-style function's unknown result type (compute_return_type).
     try run("CREATE FUNCTION int42_in(cstring) RETURNS int42 LANGUAGE internal IMMUTABLE STRICT AS 'int4in'");
+    // RETURNS internal (a planner support function, misc_functions.sql;
+    // round 19): pg_catalog's pseudo-type 2281, never a new shell type.
+    try run("CREATE FUNCTION w19_support(internal) RETURNS internal LANGUAGE internal STRICT AS 'int4in'");
+    try expect("SELECT prorettype, pronargs FROM pg_proc WHERE proname = 'w19_support'", "2281|1");
+    try expect("SELECT count(*) FROM pg_type WHERE typname = 'internal' AND typnamespace <> 'pg_catalog'::regnamespace", "0");
+    try run("DROP FUNCTION w19_support(internal)");
     try sameState(&.{
         "SELECT typname, typtype, typinput FROM pg_type WHERE typname IN ('myvarchar', 'int42', '_myvarchar', '_int42') ORDER BY 1",
         "SELECT proname, pronargs, prorettype FROM pg_proc WHERE proname IN ('myvarcharin', 'myvarcharout', 'myvarcharsend', 'int42_in') ORDER BY 1",
