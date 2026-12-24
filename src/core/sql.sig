@@ -2091,7 +2091,7 @@ pub fn Database(comptime config: Config) type {
                 if (limits[position].exact()) |cell| key[position] = cell else exact = false;
             }
             if (exact) {
-                const hash: ?u64 = if (partition.strategy == .hash) (S.partitionRowHash(partition, key[0..n]) orelse return true) else null;
+                const hash: ?u64 = if (partition.strategy == .hash) ((db.partitionKeyHash(partition, key[0..n]) catch return true) orelse return true) else null;
                 if (child.partition.bound != .default) return S.partitionContains(&child.partition, key[0..n], hash);
                 // DEFAULT holds the key only when no sibling's bound does.
                 for (members) |slot| {
@@ -32415,7 +32415,13 @@ pub fn Database(comptime config: Config) type {
                 const class = partition.opclasses[position];
                 if (class != 0) {
                     const default_class: u32 = if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_catalog.btreeClass(data_type);
-                    if (class != default_class) if (opclassNameOf(class)) |name| {
+                    if (class >= CO.first_oid) {
+                        // A user class (get_opclass_name): its name.
+                        if (self.catalog_objects.byOid(.opclass, class, self.seq_snap)) |found| {
+                            text.add(" ");
+                            text.ident(self.catalog_objects.items[found].name.slice());
+                        }
+                    } else if (class != default_class) if (opclassNameOf(class)) |name| {
                         text.add(" ");
                         text.add(name);
                     };
@@ -33797,6 +33803,55 @@ pub fn Database(comptime config: Config) type {
         /// values one per key column of the key's types (binary coercible;
         /// a VARIADIC array's element type exactly), NULLs skipped by the
         /// row hash (compute_partition_hash_value).
+        /// compute_partition_hash_value (partbounds.c): each non-null key
+        /// hashed with the partition seed, combined with hash_combine64.
+        /// A key whose operator class is a user one hashes through the
+        /// class's extended hash support function (FunctionCall2Coll);
+        /// built-in classes keep the built-in hash (no catalog read).
+        fn partitionKeyHash(self: *const Self, partition: *const S.Partition, key: []const Cell) Error!?u64 {
+            var user = false;
+            for (partition.opclasses[0..key.len]) |class| user = user or class >= CO.first_oid;
+            if (!user) return S.partitionRowHash(partition, key);
+            const partition_key = @import("sql/partition_key.sig");
+            var row: u64 = 0;
+            for (key, 0..) |*cell, position| {
+                if (cell.* == .null_value) continue;
+                const class = partition.opclasses[position];
+                const hash = if (class >= CO.first_oid)
+                    try @constCast(self).userKeyHash(class, cell)
+                else
+                    S.PartitionBounds.hashCell(cell, partition.key_types[position], partition_key.hash_partition_seed) orelse return null;
+                row = partition_key.hashCombine64(row, hash);
+            }
+            return row;
+        }
+
+        /// A user hash operator class's support function 2 (its family's
+        /// pg_amproc row for the class's input type) called on `cell` and
+        /// the partition seed; its bigint result read as uint64.
+        noinline fn userKeyHash(self: *Self, class: u32, cell: *const Cell) Error!u64 {
+            const partition_key = @import("sql/partition_key.sig");
+            const snapshot = self.seq_snap;
+            const index = self.catalog_objects.byOid(.opclass, class, snapshot) orelse return error.UndefinedObject;
+            const opclass = &self.catalog_objects.items[index];
+            const family: u32 = @bitCast(opclass.sub);
+            const input = opclass.flags;
+            var routine_oid: u32 = 0;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .amproc or o.target != family or o.flags != 2 or !O.visible(o, snapshot)) continue;
+                if (o.grantee != input or @as(u32, @bitCast(o.sub)) != input) continue;
+                routine_oid = CO.memberWord(o.textSlice(), 0);
+                break;
+            }
+            const routine = self.objects.routineByOid(routine_oid, self.routine_snap) orelse return error.UndefinedFunction;
+            const args = [2]Cell{ cell.*, .{ .integer = @bitCast(partition_key.hash_partition_seed) } };
+            var out: Cell = .null_value;
+            try routineHookDefaults(self, routine, &args, args.len, 0, &out);
+            // FunctionCall2Coll: a NULL result is an error.
+            if (out == .null_value) return self.raiseWith(error.InternalError).message("function {d} returned NULL", .{routine_oid}).raise();
+            return @bitCast(out.integer);
+        }
+
         fn postgresHashPartitionSatisfies(ptr: *anyopaque, oid: u32, modulus: i64, remainder: i64, keys_ptr: *const anyopaque, key_types: []const ast.Type, variadic: bool) Error!bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const keys: [*]const Cell = @ptrCast(@alignCast(keys_ptr));
@@ -33823,7 +33878,7 @@ pub fn Database(comptime config: Config) type {
                 if (variadic) return builder.message("column {d} of the partition key has type \"{s}\", but supplied value is of type \"{s}\"", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
                 return builder.message("column {d} of the partition key has type {s}, but supplied value is of type {s}", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
             }
-            const row = S.partitionRowHash(partition, keys[0..key_types.len]) orelse return error.UnsupportedStatement;
+            const row = (try self.partitionKeyHash(partition, keys[0..key_types.len])) orelse return error.UnsupportedStatement;
             return row % @as(u64, @intCast(modulus)) == @as(u64, @intCast(remainder));
         }
 
@@ -34589,7 +34644,7 @@ pub fn Database(comptime config: Config) type {
                     };
                     var key: [S.partition_keys]Cell = undefined;
                     const n = try S.partitionKeyValues(&parent.partition, cells, &key);
-                    const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                    const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                     if (S.partitionContains(bound, key[0..n], hash))
                         return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
                 }
@@ -36140,7 +36195,7 @@ pub fn Database(comptime config: Config) type {
                         };
                         var key: [S.partition_keys]Cell = undefined;
                         const n = try S.partitionKeyValues(&parent.partition, cells, &key);
-                        const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                        const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                         if (S.partitionContains(&table.partition, key[0..n], hash))
                             return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
                     }
@@ -38788,7 +38843,7 @@ pub fn Database(comptime config: Config) type {
                 } else row = cells;
                 var key: [S.partition_keys]Cell = undefined;
                 const n = try S.partitionKeyValues(&parent.partition, row, &key);
-                const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key[0..n]) orelse return error.UnsupportedStatement) else null;
+                const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key[0..n])) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
                 var relations: [K.relation_rows]K.Found = undefined;
@@ -38910,7 +38965,7 @@ pub fn Database(comptime config: Config) type {
             if (table.parent == 0 or table.partition.bound == .none) return;
             const parent_slot = self.visibleTableSlot(table.parent, snap) orelse return;
             const parent = &self.tables[parent_slot];
-            const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key) orelse return error.UnsupportedStatement) else null;
+            const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key)) orelse return error.UnsupportedStatement) else null;
             if (table.partition.bound != .default) {
                 if (!S.partitionContains(&table.partition, key, hash)) return error.CheckViolation;
                 return;
