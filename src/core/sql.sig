@@ -44134,11 +44134,11 @@ pub fn Database(comptime config: Config) type {
         pub fn routineUserCast(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!?V.Cell {
             if (self.objects.casts_end == 0) return null;
             if (from == .record or to == .record or from == .enum_value or to == .enum_value or types.userBaseType(from) or types.userBaseType(to)) return null;
-            const source = types.typeOid(types.dataTypeOf(from));
-            const target = types.typeOid(types.dataTypeOf(to));
-            if (source == 0 or target == 0 or source == target) return null;
+            const from_oid = types.typeOid(types.dataTypeOf(from));
+            const to_oid = types.typeOid(types.dataTypeOf(to));
+            if (from_oid == 0 or to_oid == 0 or from_oid == to_oid) return null;
             const snap = self.routine_snap;
-            const index = self.objects.findCast(source, target, snap) orelse return null;
+            const index = self.objects.findCast(from_oid, to_oid, snap) orelse return null;
             const cast = &self.objects.casts[index];
             if (cast.method != 'f' or !cast.applies('a')) return null;
             const routine_index = self.objects.routineByOid(cast.function, snap) orelse return error.UndefinedFunction;
