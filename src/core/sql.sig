@@ -52937,9 +52937,11 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
             var count: RuleCount = .{};
+            var queries: X.StatementQueries = .{};
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
                 const rows = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, insert.plan, snap, &self.session, work);
+                self.statementQueries(&queries, source, snap, false, &ctx);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
@@ -52948,10 +52950,12 @@ pub fn Database(comptime config: Config) type {
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap, returning);
                 }
             } else if (insert.rows == ast.none) {
+                self.statementQueries(&queries, source, snap, true, &ctx);
                 var cells: E.Row = undefined;
                 try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                 try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap, returning);
             } else {
+                self.statementQueries(&queries, source, snap, true, &ctx);
                 const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
                 while (row != ast.none) : (row = nodes[row].next) {
@@ -52978,6 +52982,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, from, offsets, snap);
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             var count: RuleCount = .{};
             const high = table.row_high;
             for (0..high) |row| {
@@ -53619,9 +53625,12 @@ pub fn Database(comptime config: Config) type {
             const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
+            // Sub-selects in VALUES, defaults and RETURNING (viewUpdate's).
+            var queries: X.StatementQueries = .{};
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
                 const rows = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, insert.plan, snap, &self.session, work);
+                self.statementQueries(&queries, source, snap, false, &ctx);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
@@ -53633,6 +53642,7 @@ pub fn Database(comptime config: Config) type {
                     try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else if (insert.rows == ast.none) {
+                self.statementQueries(&queries, source, snap, true, &ctx);
                 var cells: E.Row = undefined;
                 try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
@@ -53641,6 +53651,7 @@ pub fn Database(comptime config: Config) type {
                     try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else {
+                self.statementQueries(&queries, source, snap, true, &ctx);
                 const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
                 while (row != ast.none) : (row = nodes[row].next) {
