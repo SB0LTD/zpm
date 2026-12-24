@@ -44517,9 +44517,11 @@ pub fn Database(comptime config: Config) type {
             const serial = self.cursors.slots[index].serial;
             self.fetchFromCursor(slot, index, fetch, result) catch |err| {
                 // PortalRunFetch marks the portal failed on any error (a
-                // parked statement runs again).
+                // parked statement runs again). A refused scroll direction
+                // (55000, NO SCROLL) is checked before the portal runs and
+                // leaves it usable, as the transaction stays open here.
                 const after = &self.cursors.slots[index];
-                if (err != error.WouldBlock and after.used and after.serial == serial) after.failed = true;
+                if (err != error.WouldBlock and err != error.ObjectNotInPrerequisiteState and after.used and after.serial == serial) after.failed = true;
                 return err;
             };
         }
