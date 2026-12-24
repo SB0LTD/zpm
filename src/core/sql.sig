@@ -51147,7 +51147,9 @@ pub fn Database(comptime config: Config) type {
             if (definition.duplicate_events != 0)
                 return self.raiseWith(error.Syntax).message("duplicate trigger events specified at or near \"{s}\"", .{source[definition.duplicate_events - 1 ..][0..2]}).position(definition.duplicate_events - 1).raise();
             const table_index = try self.namedTable(&definition.table, snap);
-            try self.lockTable(slot, table_index, .access_exclusive);
+            // CreateTriggerFiringOn opens the relation with
+            // ShareRowExclusiveLock.
+            try self.lockTable(slot, table_index, .share_row_exclusive);
             const table = &self.tables[table_index];
             const kind = definition.tgtype;
             const row = kind & tg.tg_row != 0;
@@ -56101,6 +56103,14 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ try objectTextCell("virtualxid"), .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid),
                     .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
                     boolCell(true), boolCell(true), .null_value });
+                // A transaction with an xid holds ExclusiveLock on it
+                // (XactLockTableInsert); the xid is the one
+                // pg_current_xact_id reports (epoch + 2).
+                if (tx.xid_assigned or tx.write_len != 0) {
+                    try sink.add(&.{ try objectTextCell("transactionid"), .null_value, .null_value, .null_value, .null_value, .null_value,
+                        intCell(@as(i64, tx.epoch) + 2), .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
+                        boolCell(true), boolCell(false), .null_value });
+                }
                 for (0..config.tables) |table| {
                     const modes = self.locks.modes[table][slot];
                     if (modes == 0) continue;

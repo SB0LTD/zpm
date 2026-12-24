@@ -1059,6 +1059,14 @@ fn roundNineteen() !void {
     try run("INSERT INTO gp19 (f1, f2) VALUES (1, 1), (11, 3)");
     try run("UPDATE gp19 SET f1 = 12 WHERE f2 = 1");
     try expect("SELECT tableoid::regclass::text, f2, f3 FROM gp19 ORDER BY f2", "gp19_2|1|22;gp19_2|3|66");
+    // pg_locks: a transaction with an xid holds ExclusiveLock on it
+    // (alter_table's my_locks finds its locks through that row), and
+    // CREATE TRIGGER takes ShareRowExclusiveLock.
+    const locks = try db.begin();
+    try statement(locks, "CREATE TRIGGER g19lk BEFORE DELETE ON g19 FOR EACH ROW EXECUTE FUNCTION g19ok()");
+    try same(try rows(locks, "SELECT locktype, mode, granted, fastpath FROM pg_locks WHERE transactionid = pg_current_xact_id()::xid"), "transactionid|ExclusiveLock|t|f");
+    try same(try rows(locks, "SELECT mode FROM pg_locks WHERE relation = 'g19'::regclass AND virtualtransaction = (SELECT virtualtransaction FROM pg_locks WHERE transactionid = pg_current_xact_id()::xid)"), "ShareRowExclusiveLock");
+    db.abort(locks);
     try sameState(&.{ "SELECT * FROM g19", "SELECT f1, f2, f3 FROM gp19 ORDER BY f2" });
 }
 
