@@ -4877,9 +4877,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard) {
                 // create_as_target's table_access_method_clause.
                 if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
+                // create_as_target's OptWith (round 18).
+                if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                 out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);
-                if (out.on_commit != null or out.access_method != null) return error.Syntax;
+                if (out.on_commit != null or out.access_method != null or out.option_count != 0) return error.Syntax;
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
@@ -4938,6 +4940,7 @@ pub fn Parser(comptime config: types.Config) type {
                             }
                             try self.expectSymbol(.rparen);
                             if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
+                            if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                             out.on_commit = try self.onCommit();
                             try self.expectWord("AS");
                             return self.createAs(out);
@@ -5037,7 +5040,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (!self.isWord("WITH")) return;
             const next = try self.peek();
-            if (next.kind != .symbol or next.symbol != .lparen) return;
+            // OptWith is `WITH reloptions` only: WITH OIDS fails at OIDS.
+            if (next.kind != .symbol or next.symbol != .lparen) {
+                try self.advance();
+                return error.Syntax;
+            }
             try self.advance();
             try self.relOptionList(&out.options, &out.option_count, true);
         }
