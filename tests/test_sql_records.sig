@@ -807,6 +807,26 @@ fn alterTypes() !void {
     try run("CREATE TYPE at7 AS (w at6, ws at6[], n INT)");
     try expect("SELECT attribute_name, data_type, attribute_udt_schema, attribute_udt_name, ordinal_position FROM information_schema.attributes WHERE udt_name = 'at7' ORDER BY ordinal_position", "w|USER-DEFINED|public|at6|1;ws|ARRAY|public|_at6|2;n|integer|pg_catalog|int4|3");
     try expect("SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'at7') ORDER BY attnum", "w|at6;ws|at6[];n|integer");
+    // ALTER TYPE ... CASCADE alters the typed tables and, through them,
+    // their inheritance children (alter_table.sql test_type2, PostgreSQL
+    // 18.7: test_tbl2 and test_tbl2_subclass end with aa integer, c text).
+    try run("CREATE TYPE att2 AS (a INT, b TEXT)");
+    try run("CREATE TABLE att2_tbl OF att2");
+    try run("CREATE TABLE att2_sub () INHERITS (att2_tbl)");
+    try run("INSERT INTO att2_tbl VALUES (1, 'x')");
+    try fails("ALTER TYPE att2 ADD ATTRIBUTE c TEXT", error.DependentObjects);
+    try run("ALTER TYPE att2 ADD ATTRIBUTE c TEXT CASCADE");
+    try expect("SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'att2_sub'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "a|integer;b|text;c|text");
+    try run("ALTER TYPE att2 ALTER ATTRIBUTE b TYPE VARCHAR CASCADE");
+    try expect("SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'att2_tbl'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "a|integer;b|character varying;c|text");
+    try run("ALTER TYPE att2 DROP ATTRIBUTE b CASCADE");
+    try run("ALTER TYPE att2 RENAME ATTRIBUTE a TO aa CASCADE");
+    try expect("SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'att2_tbl'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "aa|integer;c|text");
+    try expect("SELECT attname FROM pg_attribute WHERE attrelid = 'att2_sub'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "aa;c");
+    try expect("SELECT * FROM att2_tbl", "1|NULL");
+    try sameState(&.{ "SELECT * FROM att2_tbl", "SELECT attname FROM pg_attribute WHERE attrelid = 'att2_sub'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum" });
+    try run("DROP TABLE att2_sub, att2_tbl");
+    try run("DROP TYPE att2");
     try sameState(&.{ "SELECT v, pg_typeof(v) FROM att", "SELECT ROW()::at4", "SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname" });
 }
 

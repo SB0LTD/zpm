@@ -13508,9 +13508,109 @@ pub fn Database(comptime config: Config) type {
                 .attributes => try self.alterAttributes(source, change, &next, snap),
                 .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
+            // The typed tables of the type, before it changes (CASCADE
+            // alters them after it, ATTypedTableRecursion).
+            var typed: [config.tables]u32 = undefined;
+            var typed_count: usize = 0;
+            if (change.form == .attributes) for (self.tables[0..]) |*table| {
+                if (!table.live or table.dead_csn != 0 or table.pending_drop) continue;
+                if (self.typedTableType(table.oid) != old.oid) continue;
+                typed[typed_count] = table.oid;
+                typed_count += 1;
+            };
+            var had: [config.columns]Name = undefined;
+            var had_count: usize = 0;
+            if (typed_count != 0) {
+                var fields = old.compositeFields();
+                while (fields.next()) |field| : (had_count += 1) {
+                    if (had_count == had.len or field.name.len > config.name_bytes) break;
+                    @memcpy(had[had_count].bytes[0..field.name.len], field.name);
+                    had[had_count].len = field.name.len;
+                }
+            }
             try self.reserveWrites(slot, 2);
             self.objectDelete(slot, index, snap);
             _ = try self.objectInsert(slot, &next, false, snap);
+            if (typed_count != 0) try self.alterTypedTables(slot, source, change, typed[0..typed_count], had[0..had_count]);
+        }
+
+        /// ALTER TYPE ... CASCADE over the type's typed tables
+        /// (ATTypedTableRecursion): each attribute action runs as the
+        /// matching ALTER TABLE column action on every typed table (and
+        /// from there its inheritance children), in PostgreSQL's passes
+        /// (DROP, ALTER TYPE, ADD, RENAME). A DROP IF EXISTS of an
+        /// attribute the type lacked does not recurse (ATExecDropColumn).
+        noinline fn alterTypedTables(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, typed: []const u32, had: []const Name) Error!void {
+            var text: [2048]u8 = undefined;
+            for ([_]@TypeOf(change.actions[0].kind){ .drop, .alter, .add, .rename }) |pass| for (change.actions[0..change.count]) |*action| {
+                if (action.kind != pass) continue;
+                const name = objectName(source, action.name);
+                if (action.kind == .drop and action.if_exists) {
+                    const present = for (had) |*field| {
+                        if (types.same(field.slice(), name.slice())) break true;
+                    } else false;
+                    if (!present) continue;
+                }
+                for (typed) |oid| {
+                    const step = self.routineSnapshot(slot, true);
+                    const table_slot = self.visibleTableSlot(oid, step) orelse continue;
+                    const table = &self.tables[table_slot];
+                    var used: usize = 0;
+                    try appendText(&text, &used, "ALTER TABLE ");
+                    try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+                    try appendText(&text, &used, ".");
+                    try appendQuoted(&text, &used, table.name.slice());
+                    switch (action.kind) {
+                        .add => {
+                            try appendText(&text, &used, " ADD COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            try appendText(&text, &used, " ");
+                            try appendText(&text, &used, source[action.type_span.start..][0..action.type_span.len]);
+                        },
+                        .drop => {
+                            try appendText(&text, &used, " DROP COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            if (action.cascade) try appendText(&text, &used, " CASCADE");
+                        },
+                        .alter => {
+                            try appendText(&text, &used, " ALTER COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            try appendText(&text, &used, " TYPE ");
+                            try appendText(&text, &used, source[action.type_span.start..][0..action.type_span.len]);
+                        },
+                        .rename => {
+                            try appendText(&text, &used, " RENAME COLUMN ");
+                            try appendQuoted(&text, &used, name.slice());
+                            try appendText(&text, &used, " TO ");
+                            try appendQuoted(&text, &used, objectName(source, action.new_name).slice());
+                        },
+                    }
+                    const generated = text[0..used];
+                    const pool = self.workspace.pool();
+                    const mark = poolMark(pool);
+                    defer poolRestore(pool, mark);
+                    const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
+                    var statement_copy = top.command;
+                    var context = self.bindContext(generated, .standard, step);
+                    context.typed_recursion = true;
+                    const ddl_mark = self.ddl.len;
+                    defer self.ddl.len = ddl_mark;
+                    var bound: B.Bound = undefined;
+                    B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                        self.pending_notices.sortByGroup();
+                        self.flushPendingNotices();
+                        return err;
+                    };
+                    self.pending_notices.sortByGroup();
+                    self.flushPendingNotices();
+                    if (bound == .noop) continue;
+                    if (bound != .alter_table) return error.UnsupportedStatement;
+                    try self.checkPrivileges(&bound, step);
+                    const definition = bound.alter_table;
+                    try self.alterTable(slot, definition, step);
+                    if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+                }
+            };
         }
 
         /// A renamed composite type's array type name: `_` prefixes until
