@@ -1575,10 +1575,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.expr(scope, n.b);
             const left = typeOf(self.node(n.a));
             const right = typeOf(self.node(n.b));
-            const signature = R.operator(name, left, right) orelse return error.UnsupportedStatement;
+            const signature = R.operator(name, left, right) orelse return self.anyConcat(n, name, left, right);
             try self.coerce(&n.a, signature.args[0], -1);
             try self.coerce(&n.b, signature.args[1], -1);
             try setType(n, signature.result, -1);
+        }
+
+        /// textanycat / anytextcat (text || anynonarray, anynonarray ||
+        /// text), outside the operator table: a text (or unknown) side
+        /// with a non-array side of another type is text; the other side
+        /// keeps its type (`'111'::text || i`).
+        fn anyConcat(self: *Self, n: *ast.Node, name: []const u8, left: u32, right: u32) Error!void {
+            if (!std.mem.eql(u8, name, "||")) return error.UnsupportedStatement;
+            const known = struct {
+                fn nonArray(oid: u32) bool {
+                    return oid != R.UNKNOWN and oid != R.TEXT and R.category(oid) != 'A' and R.category(oid) != 'P';
+                }
+            };
+            if ((left == R.TEXT or left == R.UNKNOWN) and known.nonArray(right)) {
+                try self.coerce(&n.a, R.TEXT, -1);
+            } else if ((right == R.TEXT or right == R.UNKNOWN) and known.nonArray(left)) {
+                try self.coerce(&n.b, R.TEXT, -1);
+            } else return error.UnsupportedStatement;
+            try setType(n, R.TEXT, -1);
         }
 
         /// Annotates expression `id` under `scope` (transformExpr).
@@ -1586,6 +1605,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (id == none) return error.UnsupportedStatement;
             const n = self.node(id);
             if (n.order != none or n.within_group) return error.UnsupportedStatement;
+            // A JSON aggregate as a window function stays outside.
+            if (n.window != none and self.jsonAggregateKind(n) != null) return error.UnsupportedStatement;
             if (n.window != none) return self.windowFunction(scope, id);
             switch (n.kind) {
                 .null_literal, .text_literal => try setType(n, R.UNKNOWN, -1),
@@ -1728,7 +1749,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .at_zone => try self.atZone(scope, id),
                 .aggregate => return error.UnsupportedStatement,
                 .scalar_subquery => {
-                    if (n.func == .array_subquery or n.func == .json_array_subquery) return error.UnsupportedStatement;
+                    if (n.func == .json_array_subquery) {
+                        // transformJsonArrayQueryConstructor: (SELECT
+                        // JSON_ARRAYAGG(a RETURNING type) FROM (query) q(a))
+                        // over the query's one column.
+                        try self.query(@intCast(n.integer), scope, false);
+                        const block = self.outputBlock(@intCast(n.integer));
+                        if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
+                        if (n.cast_type == .bytea) return error.UnsupportedStatement;
+                        return setType(n, try castTarget(n), castTypmod(n));
+                    }
+                    if (n.func == .array_subquery) return error.UnsupportedStatement;
                     try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
                     if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
@@ -2178,6 +2209,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 n.integer = 1;
                 return setType(n, oid, -1);
             }
+            if (n.func == .json_constructor) return self.jsonConstructor(scope, id);
+            if (n.func == .is_json) return self.jsonIsPredicate(scope, id);
+            if (self.jsonAggregateKind(n)) |object| return self.jsonAggregate(scope, id, object);
             switch (n.func) {
                 .none => if (n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
                     types.same(self.ident(n.name).slice(), "xmlconcat"))
@@ -2452,6 +2486,116 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, target, typmod);
             n.cast_type = n.ty;
             n.typmod = typmod;
+        }
+
+        /// A JsonValueExpr's `value FORMAT JSON [ENCODING UTF8]` (the
+        /// parser's json cast with bit 0 set, bit 1 ENCODING).
+        fn jsonFormatWrapper(n: *const ast.Node) bool {
+            return n.kind == .cast and n.cast_type == .json and !n.domain_cast and n.integer & 1 != 0 and n.a != none;
+        }
+
+        /// JSON_OBJECTAGG (true) / JSON_ARRAYAGG (false) call, or null.
+        fn jsonAggregateKind(self: *const Self, n: *const ast.Node) ?bool {
+            if (n.kind != .function or n.func != .none or n.qualifier.len != 0 or n.name.quoted) return null;
+            const name = self.ident(n.name);
+            if (types.same(name.slice(), "json_objectagg")) return true;
+            if (types.same(name.slice(), "json_arrayagg")) return false;
+            return null;
+        }
+
+        /// transformJsonValueExpr: an unknown literal is text (a string
+        /// type's implicit cast to text is left outside the subset).
+        fn jsonValueArg(self: *Self, scope: *const Scope, slot: *u16) Error!void {
+            const n = self.node(slot.*);
+            const value_slot: *u16 = if (jsonFormatWrapper(n)) &n.a else slot;
+            try self.expr(scope, value_slot.*);
+            switch (typeOf(self.node(value_slot.*))) {
+                R.UNKNOWN => try self.coerce(value_slot, R.TEXT, -1),
+                R.VARCHAR, R.BPCHAR, R.NAME => return error.UnsupportedStatement,
+                else => {},
+            }
+            if (value_slot != slot) {
+                const inner = self.node(n.a);
+                try setType(n, typeOf(inner), typmodOf(inner));
+            }
+        }
+
+        /// transformJsonObjectConstructor / transformJsonArrayConstructor:
+        /// JSON_OBJECT keys as they are, values (and JSON_ARRAY's
+        /// elements) as JsonValueExprs; the result is the RETURNING type
+        /// (json, or jsonb when an argument is jsonb:
+        /// transformJsonConstructorOutput).
+        fn jsonConstructor(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            const form = n.integer & 3;
+            // JSON_SCALAR / JSON_SERIALIZE / JSON(), a RETURNING domain or
+            // an unrecorded RETURNING format stay outside.
+            if (form > 1 or n.integer & (16 | 128 | 256) != 0 or n.star) return error.UnsupportedStatement;
+            var have_jsonb = false;
+            var slot: *u16 = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                if (form == 0 and position % 2 == 0) try self.expr(scope, slot.*) else try self.jsonValueArg(scope, slot);
+                if (typeOf(self.node(slot.*)) == R.JSONB) have_jsonb = true;
+                slot = &self.node(slot.*).next;
+            }
+            if (form == 0 and position % 2 != 0) return error.UnsupportedStatement;
+            var oid: u32 = if (have_jsonb) R.JSONB else R.JSON;
+            var typmod: i32 = -1;
+            if (n.integer & 512 != 0) {
+                oid = try castTarget(n);
+                typmod = castTypmod(n);
+            }
+            // RETURNING bytea FORMAT JSON without ENCODING is not recorded.
+            if (oid == R.BYTEA and n.integer & 1024 == 0) return error.UnsupportedStatement;
+            return setType(n, oid, typmod);
+        }
+
+        /// transformJsonIsPredicate: the operand as text when unknown
+        /// (transformJsonParseArg); IS NOT JSON is NOT (... IS JSON).
+        fn jsonIsPredicate(self: *Self, scope: *const Scope, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.b == none or self.node(n.b).next != none) return error.UnsupportedStatement;
+            try self.expr(scope, n.b);
+            switch (typeOf(self.node(n.b))) {
+                R.UNKNOWN => try self.coerce(&n.b, R.TEXT, -1),
+                R.TEXT, R.JSON, R.JSONB, R.BYTEA => {},
+                else => return error.UnsupportedStatement,
+            }
+            try setType(n, R.BOOL, -1);
+            if (n.integer & 8 == 0) return;
+            var positive = n.*;
+            positive.integer &= ~@as(i64, 8);
+            positive.next = none;
+            const inner = try self.pool.add(positive);
+            const next = n.next;
+            n.* = .{ .kind = .not_op, .a = inner, .next = next };
+            try setType(n, R.BOOL, -1);
+        }
+
+        /// transformJsonObjectAgg / transformJsonArrayAgg: the key as it
+        /// is, the value a JsonValueExpr, FILTER boolean; the result is the
+        /// RETURNING type (json by default).
+        fn jsonAggregate(self: *Self, scope: *const Scope, id: u16, object: bool) Error!void {
+            const n = self.node(id);
+            if (n.distinct or n.star or n.within_group or n.order != none or n.window != none or n.b == none) return error.UnsupportedStatement;
+            if (object) {
+                try self.expr(scope, n.b);
+                const value: *u16 = &self.node(n.b).next;
+                if (value.* == none) return error.UnsupportedStatement;
+                try self.jsonValueArg(scope, value);
+                if (self.node(value.*).next != none) return error.UnsupportedStatement;
+            } else {
+                try self.jsonValueArg(scope, &n.b);
+                if (self.node(n.b).next != none) return error.UnsupportedStatement;
+            }
+            if (n.c != none) {
+                try self.expr(scope, n.c);
+                try self.coerceBool(&n.c);
+            }
+            const oid: u32 = if (n.integer & 4 != 0) R.JSONB else if (n.integer & 8 != 0) try castTarget(n) else R.JSON;
+            const typmod: i32 = if (n.integer & 8 != 0) castTypmod(n) else -1;
+            return setType(n, oid, typmod);
         }
 
         /// transformJsonFuncExpr (JSON_EXISTS / JSON_VALUE / JSON_QUERY):
@@ -2860,7 +3004,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (n.collate_clause) return false;
                 switch (n.kind) {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
-                    .function => return n.func != .array_any,
+                    // A JsonIsPredicate is simple where a NullTest is.
+                    .function => if (n.func != .is_json) return n.func != .array_any,
                     .at_zone => return true,
                     .field_select => return true,
                     .coalesce, .nullif, .case_expr => return true,
@@ -2896,7 +3041,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                                     else => false,
                                 };
                             } else return false,
-                            .function => return !isImplicit(p),
+                            .function => return !isImplicit(p) and p.func != .is_json,
                             .coalesce, .nullif, .case_expr, .when_arm => return true,
                             .cast => return false,
                             else => return false,
@@ -2908,10 +3053,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // BooleanTest, DistinctExpr.
                 switch (n.kind) {
                     .binary, .like, .unary, .scalar_subquery, .exists_subquery, .in_subquery, .test_op => {},
+                    .function => if (n.func != .is_json) return false,
                     else => return false,
                 }
                 return switch (p.kind) {
-                    .function => p.func != .array_any,
+                    .function => p.func != .array_any and p.func != .is_json,
                     .cast => false,
                     .and_op, .or_op, .not_op, .coalesce, .nullif, .case_expr, .when_arm => true,
                     else => false,
@@ -3134,6 +3280,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
+                if (n.func == .json_constructor) return self.jsonConstructorText(id);
+                if (n.func == .is_json) return self.jsonIsText(id);
+                if (self.rules.jsonAggregateKind(n)) |object| return self.jsonAggregateText(id, object);
                 switch (n.func) {
                     .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
                     else => {},
@@ -3388,6 +3537,128 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const default_behavior: ast.JsonTableColumn.Behavior = if (n.integer == 0) .false_value else .null_value;
                 try Self.jsonBehaviorText(self, spec.on_empty, column.b, default_behavior, " ON EMPTY");
                 try Self.jsonBehaviorText(self, spec.on_error, column.c, default_behavior, " ON ERROR");
+                try self.out.byte(')');
+            }
+
+            /// A JsonValueExpr (get_rule_expr of its raw expression, then
+            /// get_json_format) or another constructor argument.
+            fn jsonValueText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                if (jsonFormatWrapper(n)) {
+                    try self.expr(n.a, false);
+                    try self.add(" FORMAT JSON");
+                    if (n.integer & 2 != 0) try self.add(" ENCODING UTF8");
+                    return;
+                }
+                try self.expr(id, true);
+            }
+
+            /// get_json_returning (json_format_by_default): the type, and
+            /// the FORMAT a bytea result was given.
+            fn jsonReturningText(self: *Printer, n: *const ast.Node, encoding: bool) Error!void {
+                try self.add(" RETURNING ");
+                try formatType(typeOf(n), typmodOf(n), self.out);
+                if (encoding and typeOf(n) == R.BYTEA) try self.add(" FORMAT JSON ENCODING UTF8");
+            }
+
+            /// get_json_constructor_options: ABSENT ON NULL (objects) or
+            /// NULL ON NULL (arrays) when not the default, WITH UNIQUE
+            /// KEYS, RETURNING.
+            fn jsonOptionsText(self: *Printer, n: *const ast.Node, object: bool, absent_on_null: bool, unique: bool, encoding: bool) Error!void {
+                if (absent_on_null) {
+                    if (object) try self.add(" ABSENT ON NULL");
+                } else if (!object) try self.add(" NULL ON NULL");
+                if (unique) try self.add(" WITH UNIQUE KEYS");
+                try self.jsonReturningText(n, encoding);
+            }
+
+            /// get_json_constructor: JSON_OBJECT(key : value, ...) /
+            /// JSON_ARRAY(value, ...) with its options.
+            fn jsonConstructorText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                const object = n.integer & 3 == 0;
+                try self.add(if (object) "JSON_OBJECT(" else "JSON_ARRAY(");
+                var item = n.b;
+                var index: usize = 0;
+                while (item != none) : ({
+                    item = self.node(item).next;
+                    index += 1;
+                }) {
+                    if (index > 0) try self.add(if (object and index % 2 != 0) " : " else ", ");
+                    try self.jsonValueText(item);
+                }
+                try self.jsonOptionsText(n, object, n.integer & 4 != 0, n.integer & 8 != 0, n.integer & 1024 != 0);
+                try self.out.byte(')');
+            }
+
+            /// get_json_agg_constructor over get_agg_expr_helper:
+            /// JSON_OBJECTAGG(key : value options) / JSON_ARRAYAGG(value
+            /// options), then FILTER.
+            fn jsonAggregateText(self: *Printer, id: u16, object: bool) Error!void {
+                const n = self.node(id);
+                try self.add(if (object) "JSON_OBJECTAGG(" else "JSON_ARRAYAGG(");
+                if (object) {
+                    try self.expr(n.b, true);
+                    try self.add(" : ");
+                    try self.jsonValueText(self.node(n.b).next);
+                } else try self.jsonValueText(n.b);
+                try self.jsonOptionsText(n, object, n.integer & 1 != 0, n.integer & 2 != 0, false);
+                if (n.c != none) {
+                    try self.add(") FILTER (WHERE ");
+                    try self.expr(n.c, false);
+                }
+                try self.out.byte(')');
+            }
+
+            /// get_rule_expr's JsonIsPredicate.
+            fn jsonIsText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                if (!self.flags.paren) try self.out.byte('(');
+                try self.exprParen(n.b, true, id);
+                try self.add(" IS JSON");
+                try self.add(switch (n.integer & 3) {
+                    1 => " ARRAY",
+                    2 => " OBJECT",
+                    3 => " SCALAR",
+                    else => "",
+                });
+                if (n.integer & 4 != 0) try self.add(" WITH UNIQUE KEYS");
+                if (!self.flags.paren) try self.out.byte(')');
+            }
+
+            /// transformJsonArrayQueryConstructor's sublink, as
+            /// get_sublink_expr prints it: (SELECT JSON_ARRAYAGG(q.a
+            /// RETURNING type) AS "json_arrayagg" FROM (query) q(a)).
+            fn jsonArraySubqueryText(self: *Printer, id: u16) Error!void {
+                const n = self.node(id);
+                const index: u16 = @intCast(n.integer);
+                try self.out.byte('(');
+                var level = self.*;
+                if (level.flags.indent) {
+                    level.indent += indent_std;
+                    try level.out.byte(' ');
+                }
+                try level.add("SELECT JSON_ARRAYAGG(");
+                try level.quote("q");
+                try level.out.byte('.');
+                try level.quote("a");
+                try level.jsonReturningText(n, false);
+                try level.add(") AS ");
+                try level.quote("json_arrayagg");
+                try level.keyword(" FROM ", -indent_std, indent_std, 2);
+                try level.out.byte('(');
+                try self.rules.printQuery(&level, index, self.scope, false, null, true, level.indent);
+                try level.out.byte(')');
+                try level.out.byte(' ');
+                try level.quote("q");
+                // set_relation_column_names: the alias list prints when it
+                // renames the query's column.
+                const column = self.rules.targetName(self.rules.outputBlock(index), 0);
+                if (!std.mem.eql(u8, column.slice(), "a")) {
+                    try level.out.byte('(');
+                    try level.quote("a");
+                    try level.out.byte(')');
+                }
                 try self.out.byte(')');
             }
 
@@ -3656,6 +3927,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             fn sublink(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
+                if (n.kind == .scalar_subquery and n.func == .json_array_subquery) return self.jsonArraySubqueryText(id);
                 // NOT IN is NOT (= ANY); a written `<> ALL` (`boolean`)
                 // is stored alike.
                 const not_in = n.kind == .in_subquery and n.negated and n.op == .eq and !n.boolean;

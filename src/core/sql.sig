@@ -6916,8 +6916,12 @@ pub fn Database(comptime config: Config) type {
                         self.outcome = .{ .affected = 0, .command = .merge };
                         return;
                     }
-                    // Trigger-updatable MERGE is outside the subset.
-                    if (all_triggers) return error.UnsupportedStatement;
+                    // view_has_instead_trigger: the view's INSTEAD OF
+                    // triggers carry out every action.
+                    if (all_triggers) {
+                        if (explain) |options| return self.explainViewTarget(slot, view, parsed, result, options);
+                        return self.viewMerge(slot, original, parsed, snap, mode, view, null);
+                    }
                 } else {
                     const event = eventOf(parsed);
                     const rule_event: u8 = switch (event) {
@@ -51125,7 +51129,7 @@ pub fn Database(comptime config: Config) type {
                         var row: E.Row = @splat(.null_value);
                         const width = @min(capture.count, self.tables[table_index].column_count);
                         for (0..width) |column| row[column] = capture.cells[column];
-                        try self.stageReturning(out.source, out.list, &row, out.staged, out.capacity);
+                        try self.stageReturning(out.source, out.list, &row, .{ null, null }, out.staged, out.capacity);
                     }
                     if (!rule.instead) continue;
                     if (!same_kind) continue;
@@ -51374,6 +51378,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn viewModifyAt(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool, below: ?ViewBelow) Error!void {
+            if (parsed.* == .merge) return self.viewMerge(slot, original, parsed, snap, mode, view, below);
             const event = eventOf(parsed);
             try self.lockTable(slot, view, .row_exclusive);
             const rule_event: u8 = switch (event) {
@@ -51474,6 +51479,218 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// MERGE on a view whose INSTEAD OF triggers carry out every action
+        /// (view_has_instead_trigger; ExecMergeMatched / ExecMergeNotMatched
+        /// on a view): each source row joins the view's rows on ON, and the
+        /// first WHEN that applies fires the view's INSTEAD OF trigger for
+        /// its action, OLD the view row and NEW the row the action builds.
+        /// The view's statement triggers fire around it (BEFORE INSERT,
+        /// UPDATE, DELETE; AFTER the reverse). `below`: rewritten onto this
+        /// view from an automatically updatable view above, whose WITH
+        /// CHECK OPTION conditions apply to the rows the triggers return.
+        noinline fn viewMerge(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, below: ?ViewBelow) Error!void {
+            try self.lockTable(slot, view, .row_exclusive);
+            // matchLocks: rules refuse MERGE (0A000).
+            if (self.anyRule(view, snap)) return self.mergeRules(view);
+            var kinds = [3]bool{ false, false, false };
+            for (parsed.merge.whens[0..parsed.merge.when_count]) |*when| {
+                const action_event = mergeEvent(when.action) orelse continue;
+                if (!self.insteadTriggers(view, action_event, snap)) return error.UnsupportedStatement;
+                switch (when.action) {
+                    .insert => kinds[0] = true,
+                    .update => kinds[1] = true,
+                    .delete => kinds[2] = true,
+                    .nothing => {},
+                }
+            }
+            var before_events: [3]u8 = undefined;
+            var after_events: [3]u8 = undefined;
+            var event_count: usize = 0;
+            for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }, kinds) |event, present| if (present) {
+                before_events[event_count] = event;
+                event_count += 1;
+            };
+            for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
+            try self.statementTriggers(view, tg.tg_before, before_events[0..event_count], snap);
+            const work = &self.workspace.query;
+            const bounds = viewBounds(work);
+            defer restoreBounds(work, bounds);
+            const rows = try self.viewRowList(slot, view, snap);
+            // The statement binds over the view's columns.
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var text = original;
+            if (below) |path| {
+                var role: ?u32 = null;
+                var stop: ?usize = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                if (stop != path.inner) return error.UnsupportedStatement;
+            }
+            const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
+            var context = self.bindContext(source, mode, snap);
+            context.stored_source_start = original.len;
+            context.view_target = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            try B.bindInto(&context, &statement_copy, &bound);
+            if (below != null and self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
+            if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
+            if (below) |path| {
+                const invoker = self.session.role;
+                defer self.session.role = invoker;
+                self.session.role = path.role;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
+            try self.lockSources(slot);
+            const merge = switch (bound) {
+                .merge => |*merge| merge,
+                else => return error.UnsupportedStatement,
+            };
+            var staged: ViewStaging = .{};
+            const affected = try self.viewMergeRows(source, merge, view, rows, &staged, snap);
+            try self.statementTriggers(view, 0, after_events[0..event_count], snap);
+            self.outcome = .{ .affected = affected, .command = .merge };
+            const list = &merge.returning;
+            if (list.count != 0) {
+                if (list.output) return error.UnsupportedStatement;
+                var returned: Returned = .{ .count = list.count, .rows = staged.rows, .base = staged.base, .non_null_columns = list.non_null_columns };
+                @memcpy(returned.names[0..list.count], list.names[0..list.count]);
+                @memcpy(returned.types[0..list.count], list.types[0..list.count]);
+                @memcpy(returned.typmods[0..list.count], list.typmods[0..list.count]);
+                self.outcome.returning = returned;
+            }
+        }
+
+        /// The joined source rows against the view's rows (`rows`, the
+        /// statement snapshot's): MATCHED and NOT MATCHED actions per
+        /// source row, then NOT MATCHED BY SOURCE per view row no source
+        /// row met.
+        noinline fn viewMergeRows(self: *Self, source: []const u8, merge: *const B.Merge, view: usize, rows: X.List, staged: *ViewStaging, snap: Snapshot) Error!usize {
+            const table = &self.tables[view];
+            var ctx = self.evalContext(source);
+            var count: RuleCount = .{};
+            const out: MergeStage = .{ .staged = staged, .capacity = self.routine_result.?.cells.len };
+            const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return 0;
+            // Subqueries run above the joined source rows (as mergePass').
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, false, &ctx);
+            const work = &self.workspace.query;
+            var affected: usize = 0;
+            for (0..joined.list.count) |index| {
+                try self.session.checkpoint();
+                const row = X.rowAt(work, joined.list, index);
+                for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                var matched = false;
+                for (0..rows.count) |at| {
+                    var old: E.Row = @splat(.null_value);
+                    const cells = X.rowAt(work, rows, at);
+                    for (0..table.column_count) |column| old[column] = cells[column];
+                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                    if (!try X.keep(&ctx, merge.on, &old)) continue;
+                    matched = true;
+                    if (try self.viewMergeAction(&ctx, merge, view, &old, false, &count, out, snap)) affected += 1;
+                }
+                if (!matched and try self.viewMergeAction(&ctx, merge, view, null, false, &count, out, snap)) affected += 1;
+            }
+            var by_source = false;
+            for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
+            if (by_source) for (0..rows.count) |at| {
+                try self.session.checkpoint();
+                var old: E.Row = @splat(.null_value);
+                const cells = X.rowAt(work, rows, at);
+                for (0..table.column_count) |column| old[column] = cells[column];
+                if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, &old)) continue;
+                var matched = false;
+                for (0..joined.list.count) |index| {
+                    const row = X.rowAt(work, joined.list, index);
+                    for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                    if (try X.keep(&ctx, merge.on, &old)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+                for (1..config.relations) |relation| ctx.tuple[relation] = null;
+                if (try self.viewMergeAction(&ctx, merge, view, &old, true, &count, out, snap)) affected += 1;
+            };
+            return affected;
+        }
+
+        /// The first WHEN of its kind whose condition holds, carried out by
+        /// the view's INSTEAD OF trigger (`old` null: NOT MATCHED); true
+        /// when the trigger processed the row.
+        const MergeStage = struct { staged: *ViewStaging, capacity: usize };
+
+        fn viewMergeAction(self: *Self, ctx: *E.Context, merge: *const B.Merge, view: usize, old: ?*E.Row, by_source: bool, count: *RuleCount, out: MergeStage, snap: Snapshot) Error!bool {
+            const table = &self.tables[view];
+            const nulls: E.Row = @splat(.null_value);
+            const view_row: *const E.Row = if (old) |row| row else &nulls;
+            const matched = old != null;
+            for (merge.whens[0..merge.when_count]) |*when| {
+                if (when.matched != matched or (matched and when.by_source != by_source)) continue;
+                if (when.condition != ast.none and !try X.keep(ctx, when.condition, view_row)) continue;
+                const event = mergeEvent(when.action) orelse return false;
+                const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
+                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                switch (when.action) {
+                    .insert => {
+                        var cells: E.Row = undefined;
+                        try D.insertedRow(ctx, table, &when.values, derived, &cells);
+                        if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &cells);
+                        try self.viewMergeReturn(ctx, merge, "INSERT", null, &cells, out);
+                    },
+                    .update => {
+                        var new: E.Row = undefined;
+                        try D.updatedRow(ctx, table, &when.values, derived, old.?, &new);
+                        const before = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_update, &new, old.?, plan, count, snap, null)) return false;
+                        try self.viewChecks(ctx, view, &new);
+                        try self.viewMergeReturn(ctx, merge, "UPDATE", &before, &new, out);
+                    },
+                    .delete => {
+                        var kept = old.?.*;
+                        if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, null)) return false;
+                        try self.viewMergeReturn(ctx, merge, "DELETE", old.?, null, out);
+                    },
+                    .nothing => return false,
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// One MERGE ... RETURNING row of a view action, staged as a view
+        /// statement's (stageReturning): relation 0 the action's image of
+        /// the view row (new, or old for DELETE), the sources as bound,
+        /// then OLD, NEW and merge_action()'s row (B.Merge.images).
+        fn viewMergeReturn(self: *Self, ctx: *E.Context, merge: *const B.Merge, action: []const u8, old: ?*const E.Row, new: ?*const E.Row, out: MergeStage) Error!void {
+            const list = &merge.returning;
+            if (list.count == 0) return;
+            const staged = out.staged;
+            if (staged.rows >= out.capacity / @max(list.count, 1)) return error.RowCapacity;
+            const work = &self.workspace.query;
+            const at = try X.stageCells(work, list.count);
+            if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
+            const action_row = [1]Cell{try E.textCell(action)};
+            const images: usize = merge.images;
+            const saved_row = ctx.row;
+            const saved = .{ ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] };
+            defer {
+                ctx.row = saved_row;
+                ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] = saved;
+            }
+            const old_cells: ?[*]const Cell = if (old) |row| row else null;
+            const new_cells: ?[*]const Cell = if (new) |row| row else null;
+            ctx.row = new_cells orelse old_cells;
+            ctx.tuple[images] = old_cells;
+            ctx.tuple[images + 1] = new_cells;
+            ctx.tuple[images + 2] = &action_row;
+            for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
+            staged.rows += 1;
+        }
+
         /// Every row of a view under the statement snapshot, materialized in
         /// the query workspace and kept below its floors while the
         /// statement runs (the caller restores them).
@@ -51521,7 +51738,10 @@ pub fn Database(comptime config: Config) type {
         /// row order.
         const ViewStaging = struct { base: usize = 0, rows: usize = 0 };
 
-        fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
+        /// `images`: the view row's OLD and NEW for RETURNING's old / new
+        /// (PostgreSQL 18; null where the action has none): the row before
+        /// the statement and the row the INSTEAD OF trigger returned.
+        fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, images: [2]?*const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
             if (list.count == 0) return;
             if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
@@ -51529,6 +51749,10 @@ pub fn Database(comptime config: Config) type {
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
             var ctx = self.evalContext(source);
             ctx.row = row;
+            if (comptime config.relations >= 3) {
+                ctx.tuple[1] = if (images[0]) |image| image else null;
+                ctx.tuple[2] = if (images[1]) |image| image else null;
+            }
             for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
             staged.rows += 1;
         }
@@ -51607,7 +51831,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
@@ -51615,7 +51839,7 @@ pub fn Database(comptime config: Config) type {
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
                 }
             } else {
                 const nodes = &self.workspace.pool().nodes;
@@ -51634,7 +51858,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
                 }
             }
             return affected;
@@ -51645,6 +51869,10 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
+            // Sub-selects in WHERE / SET run as updateRows' do (the view's
+            // rows stay below the floors viewRowList raised).
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
@@ -51658,7 +51886,7 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
                 try self.viewChecks(&ctx, view, &new);
                 affected += 1;
-                try self.stageReturning(source, &update.returning, &new, staged, capacity);
+                try self.stageReturning(source, &update.returning, &new, .{ &old, &new }, staged, capacity);
             }
             return affected;
         }
@@ -51667,6 +51895,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
@@ -51678,7 +51908,7 @@ pub fn Database(comptime config: Config) type {
                 var kept = old;
                 if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan))) continue;
                 affected += 1;
-                try self.stageReturning(source, &delete.returning, &old, staged, capacity);
+                try self.stageReturning(source, &delete.returning, &old, .{ &old, null }, staged, capacity);
             }
             return affected;
         }
@@ -52868,23 +53098,48 @@ pub fn Database(comptime config: Config) type {
                 const item_target = pool.returning_targets[list.targets.start + position];
                 if (item_target.star) {
                     if (item_target.expr != ast.none) {
-                        const n = &self.workspace.pool().nodes[item_target.expr];
+                        const n = self.workspace.pool().nodes[item_target.expr];
                         if (n.qualifier.len != 0) {
                             var mine = false;
                             for (names) |name| mine = mine or sameIdent(text.bytes[0..text.len], n.qualifier, name);
-                            if (!mine) return error.UnsupportedStatement;
+                            // `old.*` / `new.*`: the view's columns over
+                            // that image of the base row.
+                            if (!mine and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
+                                for (0..shape.count) |column| {
+                                    if (out.len == config.columns) return error.ColumnCapacity;
+                                    const expr = try self.imageColumn(text, shape, column, n.qualifier, true);
+                                    try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
+                                }
+                                continue;
+                            }
+                            // Another relation's `*` (a MERGE source, an
+                            // UPDATE FROM item) reads that relation.
+                            if (!mine) {
+                                if (out.len == config.columns) return error.ColumnCapacity;
+                                try pool.pushReturning(&out, item_target);
+                                continue;
+                            }
                         }
                     }
                     for (0..shape.count) |column| {
                         if (out.len == config.columns) return error.ColumnCapacity;
                         const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try copyTree(self.workspace.pool(), shape.columns[column]);
                         self.workspace.pool().nodes[expr].next = ast.none;
+                        // Beside a MERGE's sources the columns name the target.
+                        if (self.view_qualifier) |q| {
+                            if (!shape.plain[column]) qualifyBare(self.workspace.pool(), expr, q) else if (self.workspace.pool().nodes[expr].qualifier.len == 0) {
+                                self.workspace.pool().nodes[expr].qualifier = q;
+                            }
+                        }
                         try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                     }
                     continue;
                 }
                 if (out.len == config.columns) return error.ColumnCapacity;
                 var copy = item_target;
+                // OLD / NEW references (PostgreSQL 18) read the base row's
+                // images before the view's own columns are substituted.
+                try self.substituteImages(text, view, shape, list, copy.expr, if (copy.alias == null) &copy.alias else null, 0);
                 // An unaliased column keeps the view column's name.
                 if (copy.alias == null and item_target.expr != ast.none) {
                     if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.pool().nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
@@ -52893,6 +53148,143 @@ pub fn Database(comptime config: Config) type {
                 try pool.pushReturning(&out, copy);
             }
             list.targets = out;
+        }
+
+        /// Whether `ident` names RETURNING's OLD or NEW image (its WITH
+        /// alias, else old / new).
+        fn returningImage(text: []const u8, list: *const A.Returning, ident: ast.Ident) bool {
+            if (ident.len == 0) return false;
+            const wanted = identName(text, ident);
+            const old_name = if (list.old_alias) |alias| identName(text, alias) else literalName("old");
+            const new_name = if (list.new_alias) |alias| identName(text, alias) else literalName("new");
+            return types.same(wanted.slice(), old_name.slice()) or types.same(wanted.slice(), new_name.slice());
+        }
+
+        fn literalName(text: []const u8) Name {
+            var out: Name = .{};
+            @memcpy(out.bytes[0..text.len], text);
+            out.len = text.len;
+            return out;
+        }
+
+        /// View column `column` read from image `image` of the base row
+        /// (ReplaceVarsFromTargetList under RETURNING OLD / NEW): a base
+        /// column qualified with the image, else the column's expression
+        /// over it, NULL when the action has no such image (`wrap`; as
+        /// PostgreSQL's ReturningExpr).
+        fn imageColumn(self: *Self, text: *RewriteText, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
+            const pool = self.workspace.pool();
+            const source_node = shape.columns[column];
+            if (shape.plain[column]) {
+                const id = try pool.add(pool.nodes[source_node]);
+                pool.nodes[id].qualifier = image;
+                pool.nodes[id].next = ast.none;
+                return id;
+            }
+            const copy = try copyTree(pool, source_node);
+            requalify(pool, copy, image);
+            return if (wrap) self.imagePresent(text, image, copy) else copy;
+        }
+
+        /// CASE WHEN image.tableoid IS NOT NULL THEN value END: `value`
+        /// where the action has the image, NULL where it has none.
+        fn imagePresent(self: *Self, text: *RewriteText, image: ast.Ident, value: u16) Error!u16 {
+            const pool = self.workspace.pool();
+            const oid = try pool.add(.{ .kind = .column, .name = try text.ident("tableoid"), .qualifier = image });
+            const present = try pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = oid });
+            const arm = try pool.add(.{ .kind = .when_arm, .a = present, .b = value });
+            return pool.add(.{ .kind = .case_expr, .b = arm });
+        }
+
+        /// The whole-row `old` / `new` of a view: ROW() of the view's
+        /// columns over the image, NULL without it.
+        fn imageRow(self: *Self, text: *RewriteText, shape: *const ViewShape, image: ast.Ident) Error!u16 {
+            const pool = self.workspace.pool();
+            var head: u16 = ast.none;
+            var last: u16 = ast.none;
+            for (0..shape.count) |column| {
+                const item = try self.imageColumn(text, shape, column, image, false);
+                if (last == ast.none) head = item else pool.nodes[last].next = item;
+                last = item;
+            }
+            if (head == ast.none) return error.UnsupportedStatement;
+            const row = try pool.add(.{ .kind = .row_constructor, .b = head });
+            var item = pool.nodes[head].next;
+            while (item != ast.none) : (item = pool.nodes[item].next) try pool.raise(row, item);
+            return self.imagePresent(text, image, row);
+        }
+
+        /// RETURNING's OLD / NEW references under `id` over a view: `old.c`
+        /// becomes imageColumn, a bare `old` imageRow; sub-selects too.
+        /// `alias`: the unaliased target whose expression `id` is, named
+        /// after the view column (or old / new) as FigureColname does.
+        fn substituteImages(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, list: *const A.Returning, id: u16, alias: ?*?ast.Ident, depth: usize) Error!void {
+            if (id == ast.none) return;
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const n = pool.nodes[id];
+            const table = &self.tables[view];
+            if (n.kind == .column and !n.star and n.name.len != 0) {
+                const wanted = identName(text.bytes[0..text.len], n.name);
+                var named: ?usize = null;
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (types.same(column.name.slice(), wanted.slice())) named = index;
+                }
+                if (n.qualifier.len != 0 and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
+                    // Not a view column (tableoid of a view below): the
+                    // base relation's own, or its binder's error.
+                    const column = named orelse return;
+                    const replaced = try self.imageColumn(text, shape, column, n.qualifier, true);
+                    pool.nodes[id] = pool.nodes[replaced];
+                    pool.nodes[id].next = n.next;
+                    if (alias) |slot| slot.* = try text.ident(table.columns[column].name.slice());
+                    return;
+                }
+                if (n.qualifier.len == 0 and named == null and returningImage(text.bytes[0..text.len], list, n.name)) {
+                    const replaced = try self.imageRow(text, shape, n.name);
+                    pool.nodes[id] = pool.nodes[replaced];
+                    pool.nodes[id].next = n.next;
+                    if (alias) |slot| slot.* = n.name;
+                    return;
+                }
+                return;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteImages(text, view, shape, list, item, null, depth);
+            }
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => if (n.integer >= 0 and @as(u64, @intCast(n.integer)) < pool.query_len) {
+                    const root: u16 = @intCast(n.integer);
+                    try self.substituteImagesBlock(text, view, shape, list, root, depth + 1);
+                    // `(SELECT old)` is named after its one output.
+                    const q = &pool.queries[root];
+                    if (alias) |slot| if (n.kind == .scalar_subquery and q.count == 1 and q.set_op == .none) {
+                        if (q.targets[0].alias) |inner| slot.* = inner;
+                    };
+                },
+                else => {},
+            }
+        }
+
+        fn substituteImagesBlock(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, list: *const A.Returning, root: u16, depth: usize) Error!void {
+            if (depth == config.subqueries) return error.StackDepthExceeded;
+            const pool = self.workspace.pool();
+            const q = &pool.queries[root];
+            for (q.targets[0..q.count]) |*item_target| {
+                if (item_target.star) continue;
+                try self.substituteImages(text, view, shape, list, item_target.expr, if (item_target.alias == null) &item_target.alias else null, depth);
+            }
+            for (q.items[0..q.item_count]) |*item| {
+                try self.substituteImages(text, view, shape, list, item.on, null, depth);
+                if (item.query != ast.none and item.query < pool.query_len) try self.substituteImagesBlock(text, view, shape, list, item.query, depth + 1);
+            }
+            try self.substituteImages(text, view, shape, list, q.where, null, depth);
+            try self.substituteImages(text, view, shape, list, q.having, null, depth);
+            if (q.set_op != .none) {
+                if (q.left != ast.none) try self.substituteImagesBlock(text, view, shape, list, q.left, depth + 1);
+                if (q.right != ast.none) try self.substituteImagesBlock(text, view, shape, list, q.right, depth + 1);
+            }
         }
 
         /// The base column a view column assignment or INSERT target names
@@ -53370,6 +53762,11 @@ pub fn Database(comptime config: Config) type {
                         names[0] = merge.table.alias orelse merge.table.name;
                         name_count = 1;
                         try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
+                        {
+                            self.view_qualifier = shape.item.alias orelse shape.item.name;
+                            defer self.view_qualifier = null;
+                            try self.rewriteReturning(&text, view, &shape, names[0..name_count], &merge.returning);
+                        }
                         merge.target_where = try self.andWhere(shape.where, merge.target_where);
                         // The substituted references name the base relation
                         // (its alias, else its name): that range name stays
@@ -53416,11 +53813,17 @@ pub fn Database(comptime config: Config) type {
                     // RewriteQuery on the view below: matchLocks refuses
                     // MERGE on a relation with rules (0A000).
                     if (self.anyRule(base, snap)) return self.mergeRules(base);
-                    // A MERGE carried out by the INSTEAD OF triggers of the
-                    // view below is outside the subset; with a trigger for
-                    // only some actions the view below is rewritten in turn
-                    // (and refused, as RewriteQuery does).
-                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) return error.UnsupportedStatement;
+                    // The INSTEAD OF triggers of the view below carry out
+                    // the rewritten MERGE (viewMerge over it, `below`);
+                    // with a trigger for only some actions the view below
+                    // is rewritten in turn (and refused, as RewriteQuery
+                    // does).
+                    if (self.mergeUntriggered(base, &rewritten.merge, snap) == null) {
+                        const out = below orelse return error.UnsupportedStatement;
+                        try self.restrictedView(base);
+                        out.* = base;
+                        break;
+                    }
                 } else if (self.insteadTriggers(base, event, snap) or self.ruleKind(base, ruleEventOf(event), snap) != .none) {
                     // RewriteQuery on the view below: its INSTEAD OF
                     // triggers or INSTEAD rules carry out the rewritten
@@ -53456,8 +53859,11 @@ pub fn Database(comptime config: Config) type {
         /// base column), and a view with INSTEAD OF triggers for only some
         /// actions is refused.
         fn rewriteMergeTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
-            // RETURNING would name the base relation's columns (0A000).
-            if (merge.returning.targets.len != 0) return error.UnsupportedStatement;
+            // A bare `*` lists the sources' columns before the target's
+            // (transformMergeStmt): outside the rewrite.
+            for (self.workspace.pool().returningOf(merge.returning.targets)) |*item| {
+                if (item.star and (item.expr == ast.none or self.workspace.pool().nodes[item.expr].qualifier.len == 0)) return error.UnsupportedStatement;
+            }
             const pool = self.workspace.pool();
             // The source is in scope too: substituted columns name the target.
             self.view_qualifier = shape.item.alias orelse shape.item.name;
