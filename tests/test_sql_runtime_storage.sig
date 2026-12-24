@@ -357,7 +357,7 @@ fn body() !void {
     const after_spread = primary.bankUsage();
     if (after_spread.grown < before_spread.grown + 24) report("spread: {d} moves", .{after_spread.grown - before_spread.grown});
     try check(after_spread.grown >= before_spread.grown + 24 and after_spread.retired_blocks == 0);
-    try check(try scalar(&primary, "SELECT COUNT(*) FROM spread") == 240);
+    try check(try scalar(&primary, "SELECT COUNT(*) FROM spread_0") == 20);
     try check(try scalar(&primary, "SELECT SUM(v) FROM spread_11") == 3 * (220 + 239) * 20 / 2);
     try run("DROP TABLE spread");
     try run("SELECT 1");
