@@ -35121,7 +35121,7 @@ pub fn Database(comptime config: Config) type {
         /// findDependentObjects visits each object once.
         fn dropTableIn(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot, chain: ?*const DropChain) Error!usize {
             var link: DropChain = .{ .index = index, .outer = chain, .planned = if (chain) |outer| outer.planned else false };
-            try self.checkNotInUse(index, "DROP TABLE");
+            try self.checkNotInUse(index, "DROP TABLE", snap);
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
             try self.lockTable(slot, index, .access_exclusive);
@@ -35260,7 +35260,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
-            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE");
+            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE", snap);
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
             current.csn = self.csn;
@@ -35314,7 +35314,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE");
+            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE", snap);
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
             if (alter.command == .alter_table) try self.tableRewriteEvent(slot, alter, source, snap);
@@ -56118,7 +56118,7 @@ pub fn Database(comptime config: Config) type {
         /// DDL on a table a suspended statement uses (55006, PostgreSQL's
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
-        fn checkNotInUse(self: *Self, index: usize, verb: []const u8) Error!void {
+        fn checkNotInUse(self: *Self, index: usize, verb: []const u8, snap: Snapshot) Error!void {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
@@ -56127,13 +56127,61 @@ pub fn Database(comptime config: Config) type {
             // An open cursor keeping its rows still holds its scan of the
             // table (the portal's executor state keeps the relation
             // referenced until CLOSE); a held cursor whose transaction
-            // committed was materialized and holds none.
+            // committed was materialized and holds none. One that is not a
+            // simply updatable scan names the relations it reads in its
+            // query (a join, system columns, a routine's cursor).
             for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
-                const scanned = cursor.table orelse continue;
-                if (cursor.used and !cursor.committed and cursor.session == session_id and scanned == index) return self.inUse(index, verb);
+                if (!cursor.used or cursor.committed or cursor.session != session_id) continue;
+                if (cursor.table) |scanned| {
+                    if (scanned == index) return self.inUse(index, verb);
+                    continue;
+                }
+                if (self.cursorReads(cursor, index, snap)) return self.inUse(index, verb);
             }
             if (self.nested_depth == 0) return;
             if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
+        }
+
+        /// Whether an open cursor's query names table `index` as a FROM
+        /// item: its DECLARE text (or a routine cursor's query) parsed
+        /// again into the pool's free end, off every read path (DDL only).
+        fn cursorReads(self: *Self, cursor: anytype, index: usize, snap: Snapshot) bool {
+            const declared = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
+            var end = declared.len;
+            while (end != 0 and (declared[end - 1] == ';' or std.ascii.isWhitespace(declared[end - 1]))) end -= 1;
+            var probe = R.Cursor.init(declared[0..end], 0) catch return false;
+            var start: usize = 0;
+            if (probe.is("declare")) {
+                // DECLARE name [options] CURSOR [WITH[OUT] HOLD] FOR query.
+                while (true) {
+                    if (probe.atEnd()) return false;
+                    if (probe.is("for")) {
+                        probe.advance() catch return false;
+                        start = probe.current.start;
+                        break;
+                    }
+                    probe.advance() catch return false;
+                }
+            }
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            _ = P.parseQueryAt(declared[0..end], start, end, pool) catch return false;
+            const wanted = self.tables[index].name.slice();
+            for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                for (query.items[0..query.item_count]) |*item| {
+                    if (item.query != ast.none or item.name.len == 0) continue;
+                    const name = identName(declared, item.name);
+                    if (!types.same(name.slice(), wanted)) continue;
+                    const namespace = if (item.schema) |schema| blk: {
+                        const schema_name = identName(declared, schema);
+                        break :blk (self.tempQualifier(schema_name.slice()) catch null) orelse namespaceFor(&self.catalog, schema_name.slice(), snap);
+                    } else self.pathRelation(self.session.role, name.slice(), snap) catch null;
+                    const found = self.catalog.findIn(namespace orelse continue, name.slice(), snap) orelse continue;
+                    if (found.kind != 'S' and found.slot == index) return true;
+                }
+            }
+            return false;
         }
 
         /// CheckTableNotInUse's words (55006).
