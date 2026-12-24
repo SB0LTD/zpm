@@ -24825,6 +24825,15 @@ pub fn Binder(comptime config: types.Config) type {
             for(p.windows[0..p.window_count]) |*win| {
                 if(p.limit!=0 and win.mutable_keys) for(p.window_late[0..p.width]) |late| {if(late) return error.UnsupportedStatement;};
                 if(win.kind==.aggregate) {
+                    // A user aggregate evaluates its arguments and FILTER at
+                    // each frame row it adds, again after a restart, as
+                    // advance_windowaggregate (volatile inputs only turn
+                    // moving-aggregate mode off: initialize_peragg). Without
+                    // LIMIT every row is computed, beside other windows too.
+                    if(win.aggregate.kind==.user and p.limit==0xffffffffffffffff and !win.offset_repeatable) {
+                        for(p.window_late[0..p.width]) |late| if(late) return error.UnsupportedStatement;
+                        continue;
+                    }
                     if(p.limit!=0 and !win.offset_repeatable) {
                         const full=win.frame==.full or (win.frame==.default and win.order_count==0);
                         if(p.window_count!=1) {
