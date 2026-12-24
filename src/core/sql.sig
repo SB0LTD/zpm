@@ -7136,9 +7136,14 @@ pub fn Database(comptime config: Config) type {
                             if (found.kind != 'S') try self.attachPartitionIndexes(slot, self.tables[found.slot].oid, null, snap);
                         }
                     }
+                    try self.syncForeignKeyClones(slot, snap, false);
                     break :blk created;
                 },
-                .drop_table => |index| try self.dropTable(slot, index, false, snap),
+                .drop_table => |index| blk: {
+                    const dropped = try self.dropTable(slot, index, false, snap);
+                    try self.syncForeignKeyClones(slot, snap, false);
+                    break :blk dropped;
+                },
                 .create_sequence => |*create| blk: {
                     // OWNED BY: the sequence follows its table's owner
                     // (process_owned_by's same-owner rule, 22023).
@@ -7281,6 +7286,7 @@ pub fn Database(comptime config: Config) type {
                     var attached_drops: [64]u32 = undefined;
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
+                    if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
@@ -7290,6 +7296,7 @@ pub fn Database(comptime config: Config) type {
                     if (definition.partition_parent != null) {
                         if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
+                    try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -10409,6 +10416,7 @@ pub fn Database(comptime config: Config) type {
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
+                .fk_clone => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
@@ -25423,6 +25431,18 @@ pub fn Database(comptime config: Config) type {
                         writer.add(relationKindName(table.relkind));
                         writer.add(" ");
                         writer.add(name_buffer[0..len]);
+                    } else if (self.catalog_objects.byOid(.fk_clone, oid, snap)) |index| {
+                        // A referenced-side foreign key clone (round 18).
+                        const clone = &self.catalog_objects.items[index];
+                        const table_slot = self.visibleTableSlot(clone.target, snap) orelse return null;
+                        const table = &self.tables[table_slot];
+                        const len = (try relationDisplayName(self, table.oid, &name_buffer)) orelse return null;
+                        writer.add("constraint ");
+                        writer.add(clone.name.slice());
+                        writer.add(" on ");
+                        writer.add(relationKindName(table.relkind));
+                        writer.add(" ");
+                        writer.add(name_buffer[0..len]);
                     } else {
                         const index = self.catalog_objects.byOid(.domain_constraint, oid, snap) orelse return null;
                         writer.add("constraint ");
@@ -30319,6 +30339,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_constraint => {
                     try self.relationSchemaViewRows(session_values, snapshot, pool, view, sink, relations[0..count]);
                     try self.domainConstraintRows(snapshot, sink);
+                    try self.foreignKeyCloneRows(snapshot, pool, sink);
                 },
                 .pg_enum => for (&self.catalog_objects.items) |*object| {
                     if (object.kind != .enum_type or !O.visible(object, snapshot)) continue;
@@ -30891,11 +30912,11 @@ pub fn Database(comptime config: Config) type {
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
                         if (table.primary_constraint_oid != 0) {
-                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, snapshot, pool);
+                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, 0, snapshot, pool);
                         }
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind == .primary) continue;
-                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, snapshot, pool);
+                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
@@ -31722,7 +31743,9 @@ pub fn Database(comptime config: Config) type {
 
         /// noinline: its operator-vector texts stay out of the catalog
         /// fill frames (the 4 MiB stack gate's fillSchemaViewRows chain).
-        noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
+        /// `clone_parent`: a referenced-side clone's conparentid (round 18;
+        /// 0 for the table's own constraints).
+        noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, clone_parent: u32, snapshot: Snapshot, pool: *A.Pool) Error!void {
             const period: u8 = if (constraint) |item| (if (kind == .exclusion or kind == .foreign) item.period else 0) else 0;
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
@@ -31741,10 +31764,10 @@ pub fn Database(comptime config: Config) type {
             var pf: V.Text = .{};
             var pp: V.Text = .{};
             var ff: V.Text = .{};
-            const local = (kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited;
+            const local = clone_parent == 0 and ((kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited);
             // A partition's clone of its parent's foreign key: conparentid
             // the parent's, one inheritance (CloneFkReferencing).
-            const parent_constraint: u32 = if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
+            const parent_constraint: u32 = if (clone_parent != 0) clone_parent else if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
             const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else if (parent_constraint != 0) 1 else 0;
             // Index constraints and foreign keys never reach inheritance
             // children (index_constraint_create, addFkConstraint); a
@@ -31752,7 +31775,7 @@ pub fn Database(comptime config: Config) type {
             const no_inherit = switch (kind) {
                 .check => constraint != null and constraint.?.no_inherit,
                 .primary, .unique, .exclusion => table.partition.bound == .none,
-                .foreign => table.partition.bound == .none and table.relkind != 'p',
+                .foreign => clone_parent == 0 and table.partition.bound == .none and table.relkind != 'p',
             };
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = label },
@@ -36473,7 +36496,9 @@ pub fn Database(comptime config: Config) type {
             // the constraint's clone for it (addFkRecurseReferenced names
             // it `<name>_<n>`, depth-first over the partitions).
             var clone: Name = constraint.name;
-            if (removed != parent) if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
+            if (removed != parent) if (self.referencedCloneName(child, constraint, removed.oid, snap)) |name| {
+                clone = name;
+            } else if (self.cloneNumber(parent, removed, constraint.oid, snap)) |number| {
                 var digits: [21]u8 = undefined;
                 const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch unreachable;
                 const base = @min(constraint.name.len, config.name_bytes - suffix.len);
@@ -36489,6 +36514,269 @@ pub fn Database(comptime config: Config) type {
             } else self.messages.print(.detail, "Key is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
             _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(clone.slice());
             return err;
+        }
+
+        // ---- Referenced-side foreign key clones (round 18, ddl lane) -----
+        //
+        // A foreign key into a partitioned table has a pg_constraint row of
+        // its own for every partition of that table, depth first in
+        // PartitionDesc order (addFkRecurseReferenced at ADD, CloneFkReferenced
+        // at CREATE TABLE ... PARTITION OF / ATTACH): fk_clone objects. Their
+        // names are chosen once (ChooseConstraintName over the schema) and
+        // kept; the rest of the row is the foreign key's.
+
+        /// The clone of `parent` (a foreign key's or a clone's OID) of table
+        /// `table_oid` for partition `partition`.
+        fn foreignKeyClone(self: *const Self, table_oid: u32, partition: u32, parent: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .fk_clone or o.target != table_oid or o.grantee != partition or @as(u32, @bitCast(o.sub)) != parent) continue;
+                if (O.visible(o, snap)) return index;
+            }
+            return null;
+        }
+
+        /// The foreign key of `table` a clone belongs to: its parents end on
+        /// one of the table's constraints.
+        fn cloneForeignKey(self: *const Self, table: *const S.Table, clone: *const O.Object, snap: Snapshot) ?*const S.Constraint {
+            var parent: u32 = @bitCast(clone.sub);
+            for (0..16) |_| {
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.oid == parent) return constraint;
+                }
+                const above = self.catalog_objects.byOid(.fk_clone, parent, snap) orelse return null;
+                parent = @bitCast(self.catalog_objects.items[above].sub);
+            }
+            return null;
+        }
+
+        /// The name of foreign key `constraint`'s (of `table`) clone for
+        /// partition `partition`, the constraint ri_ReportViolation names.
+        fn referencedCloneName(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, partition: u32, snap: Snapshot) ?Name {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or o.target != table.oid or o.grantee != partition or !O.visible(o, snap)) continue;
+                const key = self.cloneForeignKey(table, o, snap) orelse continue;
+                if (key.oid == constraint.oid) return o.name;
+            }
+            return null;
+        }
+
+        /// Whether a clone still stands for its foreign key: the key has no
+        /// parent of its own (a partition's copy has no referenced-side rows,
+        /// addFkRecurseReferencing) and each clone's partition is still a
+        /// partition of the table one level up.
+        fn cloneLive(self: *const Self, clone: *const O.Object, snap: Snapshot) bool {
+            const table_slot = self.visibleTableSlot(clone.target, snap) orelse return false;
+            const table = &self.tables[table_slot];
+            var current = clone;
+            for (0..16) |_| {
+                const partition_slot = self.visibleTableSlot(current.grantee, snap) orelse return false;
+                const partition = &self.tables[partition_slot];
+                if (partition.parent == 0 or partition.partition.bound == .none) return false;
+                const parent: u32 = @bitCast(current.sub);
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.oid != parent) continue;
+                    return partition.parent == constraint.ref_oid and self.parentForeignKey(table, constraint, snap) == 0;
+                }
+                const above = self.catalog_objects.byOid(.fk_clone, parent, snap) orelse return false;
+                const next = &self.catalog_objects.items[above];
+                if (next.target != clone.target or partition.parent != next.grantee) return false;
+                current = next;
+            }
+            return false;
+        }
+
+        /// The partition of `parent` after `after` in PartitionDesc order
+        /// (the first for null).
+        fn nextPartition(self: *const Self, parent: u32, after: ?u32, relations: []const K.Found, snap: Snapshot) ?u32 {
+            var best: ?u32 = null;
+            for (relations) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (table.parent != parent or table.partition.bound == .none) continue;
+                if (after) |previous| if (self.partitionDescOrder(table.oid, previous, snap) != .gt) continue;
+                if (best) |current| if (self.partitionDescOrder(table.oid, current, snap) != .lt) continue;
+                best = table.oid;
+            }
+            return best;
+        }
+
+        /// ConstraintNameIsUsed for table `table_oid`: its constraints, its
+        /// primary key and its clones.
+        fn relationConstraintNamed(self: *const Self, table: *const S.Table, name: []const u8, snap: Snapshot) bool {
+            for (table.constraints[0..table.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
+            if (table.primary_constraint_oid != 0) {
+                const pkey = indexName(table) catch Name{};
+                if (types.same(pkey.slice(), name)) return true;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .fk_clone and o.target == table.oid and types.same(o.name.slice(), name) and O.visible(o, snap)) return true;
+            }
+            return false;
+        }
+
+        /// ConstraintNameExists: a constraint `name` in schema `namespace`.
+        fn schemaConstraintNamed(self: *const Self, namespace: u32, name: []const u8, relations: []const K.Found, snap: Snapshot) bool {
+            for (relations) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                if (table.namespace == namespace and self.relationConstraintNamed(table, name, snap)) return true;
+            }
+            return false;
+        }
+
+        /// addFkConstraint's name for a clone of `table`: `base` unless the
+        /// table has a constraint of that name, else ChooseConstraintName's
+        /// `base_1`, `base_2`, ... free in the schema.
+        fn cloneConstraintName(self: *const Self, table: *const S.Table, base: Name, relations: []const K.Found, snap: Snapshot) Name {
+            if (!self.relationConstraintNamed(table, base.slice(), snap)) return base;
+            var pass: usize = 1;
+            while (pass < 100000) : (pass += 1) {
+                var digits: [20]u8 = undefined;
+                const label = std.fmt.bufPrint(&digits, "{d}", .{pass}) catch unreachable;
+                const candidate = B.objectName(base.slice(), "", label);
+                if (!self.schemaConstraintNamed(table.namespace, candidate.slice(), relations, snap)) return candidate;
+            }
+            return base;
+        }
+
+        /// The missing clones of `parent` (a foreign key of `table_slot`'s or
+        /// a clone) for the partitions of `referenced`, recursively. A new
+        /// clone's partitions take `base` as it did (addFkRecurseReferenced);
+        /// an existing clone's new partitions take its name
+        /// (CloneFkReferenced clones that clone).
+        fn addForeignKeyClones(self: *Self, slot: u16, table_slot: usize, referenced: u32, parent: u32, base: Name, relations: []const K.Found, snap: Snapshot, depth: usize) Error!void {
+            if (depth == 16) return;
+            var previous: ?u32 = null;
+            while (self.nextPartition(referenced, previous, relations, self.ownWritesSnapshot(slot, snap))) |partition| : (previous = partition) {
+                const view = self.ownWritesSnapshot(slot, snap);
+                const table = &self.tables[table_slot];
+                if (self.foreignKeyClone(table.oid, partition, parent, view)) |index| {
+                    const existing = &self.catalog_objects.items[index];
+                    const existing_name = existing.name;
+                    try self.addForeignKeyClones(slot, table_slot, partition, existing.oid, existing_name, relations, snap, depth + 1);
+                    continue;
+                }
+                var clone: O.Object = .{ .kind = .fk_clone, .target = table.oid, .grantee = partition, .sub = @bitCast(parent) };
+                clone.name = self.cloneConstraintName(table, base, relations, view);
+                try self.reserveWrites(slot, 1);
+                const index = try self.objectInsert(slot, &clone, true, snap);
+                try self.addForeignKeyClones(slot, table_slot, partition, self.catalog_objects.items[index].oid, base, relations, snap, depth + 1);
+            }
+        }
+
+        /// After DDL: clones whose key, table or partition went (DETACH
+        /// PARTITION, DROP CONSTRAINT, a referencing table attached as a
+        /// partition) are removed, and every foreign key into a partitioned
+        /// table that is not a partition's copy of its parent's gets its
+        /// missing clones. ATTACH removes first (CloneFkReferencing, then
+        /// CloneFkReferenced); DETACH adds first (DetachPartitionFinalize
+        /// clones the detached table's keys before dropping the partition's
+        /// clones).
+        fn syncForeignKeyClones(self: *Self, slot: u16, snap: Snapshot, detach: bool) Error!void {
+            if (self.dialect != .postgres) return;
+            if (!detach) try self.removeForeignKeyClones(slot, snap);
+            try self.addAllForeignKeyClones(slot, snap);
+            if (detach) try self.removeForeignKeyClones(slot, snap);
+        }
+
+        fn addAllForeignKeyClones(self: *Self, slot: u16, snap: Snapshot) Error!void {
+            const view = self.ownWritesSnapshot(slot, snap);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(view, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &self.tables[found.slot];
+                for (0..table.constraint_count) |position| {
+                    const constraint = &self.tables[found.slot].constraints[position];
+                    if (constraint.kind != .foreign or self.parentForeignKey(table, constraint, view) != 0) continue;
+                    const referenced = self.visibleTableSlot(constraint.ref_oid, view) orelse continue;
+                    if (self.tables[referenced].relkind != 'p') continue;
+                    try self.addForeignKeyClones(slot, found.slot, constraint.ref_oid, constraint.oid, constraint.name, relations[0..count], snap, 0);
+                }
+            }
+        }
+
+        fn removeForeignKeyClones(self: *Self, slot: u16, snap: Snapshot) Error!void {
+            for (0..self.catalog_objects.items.len) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (o.kind != .fk_clone) continue;
+                const latest = self.ownWritesSnapshot(slot, snap);
+                if (!O.visible(o, latest) or o.xmax.epoch != 0 or self.cloneLive(o, latest)) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
+        /// pg_constraint rows of the clones: the foreign key's row with the
+        /// clone's OID, name, partition, keys in the partition's numbering
+        /// and parent (conislocal false, coninhcount 1).
+        noinline fn foreignKeyCloneRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or !O.visible(o, snapshot)) continue;
+                const table_slot = self.visibleTableSlot(o.target, snapshot) orelse continue;
+                const table = &self.tables[table_slot];
+                const key = self.cloneForeignKey(table, o, snapshot) orelse continue;
+                const referenced_slot = self.visibleTableSlot(key.ref_oid, snapshot) orelse continue;
+                const partition_slot = self.visibleTableSlot(o.grantee, snapshot) orelse continue;
+                var copy = key.*;
+                copy.ref_oid = o.grantee;
+                for (key.refColumns(), 0..) |column, position| {
+                    copy.ref_columns[position] = @intCast(columnIn(&self.tables[referenced_slot], column, &self.tables[partition_slot]) orelse column);
+                }
+                try self.constraintRow(sink, table, o.oid, o.name.slice(), &copy, .foreign, @bitCast(o.sub), snapshot, pool);
+            }
+        }
+
+        /// ATDetachCheckNoForeignKeyRefs: DETACH PARTITION of a referenced
+        /// partition while rows still reference its rows (23503, naming the
+        /// foreign key's clone for it).
+        noinline fn detachForeignKeyRefs(self: *Self, partition_index: usize, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            const partition = &self.tables[partition_index];
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or o.grantee != partition.oid or !O.visible(o, snap)) continue;
+                const table_slot = self.visibleTableSlot(o.target, snap) orelse continue;
+                const table = &self.tables[table_slot];
+                const key = self.cloneForeignKey(table, o, snap) orelse continue;
+                if (key.not_enforced) continue;
+                const referenced_slot = self.visibleTableSlot(key.ref_oid, snap) orelse continue;
+                var refs: [S.key_capacity]S.ColumnNumber = undefined;
+                for (key.refColumns(), 0..) |column, position| {
+                    refs[position] = @intCast(columnIn(&self.tables[referenced_slot], column, partition) orelse return);
+                }
+                // The referencing rows: the table's, or a partitioned
+                // table's leaves.
+                for (relations[0..count]) |found| {
+                    if (found.kind != 'r') continue;
+                    if (found.slot != table_slot and !(table.relkind == 'p' and self.partitionOf(found.slot, table.oid, snap))) continue;
+                    const leaf = &self.tables[found.slot];
+                    var keys: [S.key_capacity]S.ColumnNumber = undefined;
+                    for (key.keyColumns(), 0..) |column, position| {
+                        keys[position] = @intCast(columnIn(table, column, leaf) orelse return);
+                    }
+                    const columns = keys[0..key.column_count];
+                    var row_scratch: S.VersionRowScratch = undefined;
+                    for (leaf.versions[0..leaf.version_high], 0..) |*version, index| {
+                        if (version.rowLink() == 0) continue;
+                        if (version.pendingCreation()) |creation| {
+                            if (!snap.own(creation.tx) or version.deletionOwnedBy(snap)) continue;
+                        } else if (version.hasDeletion() and (version.deletionCsn() != 0 or version.deletionOwnedBy(snap))) continue;
+                        const cells = S.borrowVersionRow(leaf, @intCast(index), &row_scratch);
+                        var has_null = false;
+                        for (columns) |column| has_null = has_null or cells[column] == .null_value;
+                        if (has_null) continue;
+                        if (self.referencedKey(partition_index, refs[0..key.column_count], cells, columns, snap).lookup != .found) continue;
+                        _ = self.raiseWith(error.ForeignKeyViolation).message("removing partition \"{s}\" violates foreign key constraint \"{s}\"", .{ partition.name.slice(), o.name.slice() });
+                        self.messages.put(.detail, "Key ");
+                        self.appendKey(leaf, columns, cells, columns);
+                        self.messages.appendPrint(.detail, " is still referenced from table \"{s}\".", .{table.name.slice()});
+                        _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(o.name.slice());
+                        return error.ForeignKeyViolation;
+                    }
+                }
+            }
         }
 
         /// The OIDs from `ancestor`'s partition down to table `index`
@@ -41736,6 +42024,7 @@ pub fn Database(comptime config: Config) type {
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
+                .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
         }

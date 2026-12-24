@@ -26660,7 +26660,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const table = &context.tables[found.slot];
                 if (table.namespace == namespace and memberConstraintNamed(table.constraints[0..table.constraint_count], name)) return true;
             }
-            return false;
+            return foreignKeyCloneNamed(context, 0, namespace, name) != null;
         }
 
         fn inPrimaryKey(out: *const AlterTable, column: usize) bool {
@@ -27460,6 +27460,8 @@ pub fn Binder(comptime config: types.Config) type {
                     for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
                         if ((constraint.kind == .check or constraint.kind == .foreign) and types.same(constraint.name.slice(), name.slice())) break :blk true;
                     }
+                    // A referenced-side clone (refused as inherited below).
+                    if (foreignKeyCloneNamed(context, keyed.oid, 0, name.slice()) != null) break :blk true;
                     break :blk notNullColumn(keyed.name, keyed.columns[0..keyed.column_count], name.slice()) != null;
                 },
                 else => false,
@@ -28303,6 +28305,10 @@ pub fn Binder(comptime config: types.Config) type {
                         dropped = true;
                         break;
                     };
+                    // A referenced-side foreign key clone is inherited
+                    // (coninhcount 1; round 18).
+                    if (!dropped and context.family_target == null and foreignKeyCloneNamed(context, entry.oid, 0, name.slice()) != null)
+                        return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
                     if (!dropped) {
                         if (!drop.if_exists) return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                         skipNotice(context, "00000", "constraint \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), out.name.slice() });
@@ -28542,6 +28548,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // PostgreSQL 18 changes the timing of foreign keys only
                     // (42809); 42704 when the table has no such constraint.
                     const name = familyForeignName(context, found.slot, toName(context, timing.name), out);
+                    try derivedConstraint(context, entry, name.slice());
                     var named = false;
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
@@ -28565,6 +28572,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // PostgreSQL 18 alters the enforceability of foreign
                     // keys only (42809); ENFORCED checks the rows (ddl-dml).
                     const name = familyForeignName(context, found.slot, toName(context, alter_enforced.name), out);
+                    try derivedConstraint(context, entry, name.slice());
                     var named = false;
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
@@ -30239,7 +30247,79 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.namespace != namespace or types.same(entry.name.slice(), table_name)) continue;
                 for (entry.constraints[0..entry.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
             }
-            return false;
+            return foreignKeyCloneNamed(context, 0, namespace, name) != null;
+        }
+
+        const CatalogObject = catalog_objects.Objects(config).Object;
+
+        /// A referenced-side foreign key clone (round 18, ddl lane) named
+        /// `name`: table `oid`'s, or (oid 0) any table's of `namespace`.
+        fn foreignKeyCloneNamed(context: *const Context, oid: u32, namespace: u32, name: []const u8) ?*const CatalogObject {
+            const objects = compositeCatalog(context) orelse return null;
+            for (&objects.items) |*o| {
+                if (o.kind != .fk_clone or !types.same(o.name.slice(), name) or !catalog_objects.Objects(config).visible(o, context.snapshot)) continue;
+                if (oid != 0) {
+                    if (o.target == oid) return o;
+                    continue;
+                }
+                const slot = findTableOid(context, o.target) orelse continue;
+                if (context.tables[slot].namespace == namespace) return o;
+            }
+            return null;
+        }
+
+        /// The foreign key of `table` a clone comes from (its parents end on
+        /// one of the table's constraints).
+        fn cloneRoot(context: *const Context, table: *const S.Table, clone: *const CatalogObject) ?*const S.Constraint {
+            const objects = compositeCatalog(context) orelse return null;
+            var parent: u32 = @bitCast(clone.sub);
+            for (0..16) |_| {
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.oid == parent) return constraint;
+                }
+                const above = objects.byOid(.fk_clone, parent, context.snapshot) orelse return null;
+                parent = @bitCast(objects.items[above].sub);
+            }
+            return null;
+        }
+
+        /// ATExecAlterConstraint refuses a constraint with a parent (a
+        /// partition's copy of its parent's foreign key, or a referenced-side
+        /// clone), naming the topmost one (55000).
+        fn derivedConstraint(context: *const Context, entry: *const S.Table, name: []const u8) Error!void {
+            if (context.family_target != null) return;
+            var table = entry;
+            var key: ?*const S.Constraint = null;
+            for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and types.same(constraint.name.slice(), name)) key = constraint;
+            }
+            if (key) |own| {
+                var current = own;
+                var moved = false;
+                climb: for (0..16) |_| {
+                    if (!current.inherited or table.parent == 0 or table.partition.bound == .none) break :climb;
+                    const slot = findTableOid(context, table.parent) orelse break :climb;
+                    const above = &context.tables[slot];
+                    const owner: *const S.Constraint = found: {
+                        for (above.constraints[0..above.constraint_count]) |*candidate| {
+                            if (S.sameForeignKey(above.columns[0..above.column_count], candidate, table.columns[0..table.column_count], current)) break :found candidate;
+                        }
+                        break :climb;
+                    };
+                    table = above;
+                    current = owner;
+                    moved = true;
+                }
+                if (!moved) return;
+                return fail(context, error.ObjectNotInPrerequisiteState).message("cannot alter constraint \"{s}\" on relation \"{s}\"", .{ name, entry.name.slice() })
+                    .detail("Constraint \"{s}\" is derived from constraint \"{s}\" of relation \"{s}\".", .{ name, current.name.slice(), table.name.slice() })
+                    .hint("You may alter the constraint it derives from instead.", .{}).raise();
+            }
+            const clone = foreignKeyCloneNamed(context, entry.oid, 0, name) orelse return;
+            const root = cloneRoot(context, entry, clone) orelse return;
+            return fail(context, error.ObjectNotInPrerequisiteState).message("cannot alter constraint \"{s}\" on relation \"{s}\"", .{ name, entry.name.slice() })
+                .detail("Constraint \"{s}\" is derived from constraint \"{s}\" of relation \"{s}\".", .{ name, root.name.slice(), entry.name.slice() })
+                .hint("You may alter the constraint it derives from instead.", .{}).raise();
         }
 
         /// ChooseConstraintName / ChooseRelationName: label, then label1,

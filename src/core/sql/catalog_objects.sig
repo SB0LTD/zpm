@@ -198,6 +198,14 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// (pg_inherits for indexes, IndexSetParentIndex): `target` the
     /// partition's index, `grantee` the parent index. No OID of its own.
     index_inherits = 150,
+    // DDL lane (round 18): kind 151.
+    /// A foreign key's pg_constraint row for one partition of the
+    /// partitioned table it references (addFkRecurseReferenced /
+    /// CloneFkReferenced): oid, name, the referencing table (`target`,
+    /// conrelid), the partition (`grantee`, confrelid) and the clone one
+    /// level up or the foreign key itself (`sub`, conparentid). The rest
+    /// of the row is the foreign key's.
+    fk_clone = 151,
     // Near lane (round 11): kind 160.
     /// A tablespace (pg_tablespace row): oid, name, owner, spcoptions in
     /// text (`name=value` entries). Only in-place tablespaces: a RAM
@@ -4097,6 +4105,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
+                .fk_clone => a.oid == b.oid,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
                 .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger, .operator, .amop, .amproc => a.oid == b.oid,
@@ -4687,7 +4696,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
-                raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or
+                raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
                 raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
@@ -4722,6 +4731,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 .index_inherits => o.oid == 0 and o.target != 0 and o.grantee != 0 and o.target != o.grantee and o.sub == 0,
+                .fk_clone => o.oid >= first_oid and o.target != 0 and o.grantee != 0 and o.sub != 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
                 // legacy grantor) or the grantor's OID. Grant rows carry
                 // their ACL position in `oid` (0 on legacy rows).
@@ -4862,6 +4872,7 @@ pub fn Objects(comptime config: types.Config) type {
                     o.split == o.text_len and o.text_len % 2 == 0 and o.text_len <= 2 * publication_column_capacity,
                 .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .index_inherits => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .fk_clone => has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
                 .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and
@@ -5399,6 +5410,7 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!self.explicitPublication(target) or (grantee != 2200 and grantee < first_oid) or !ctx.objectSchemaLive(grantee)) return error.ChangeRecordConflict;
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
+                    .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);
                         const member_live = self.roleExists(grantee);

@@ -713,6 +713,45 @@ fn selfReferenceLaterKey() !void {
     try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'selfkey'::regclass AND contype = 'f'", "FOREIGN KEY (b) REFERENCES selfkey(a)");
 }
 
+// ---- referenced-side foreign key clones (round 18) --------------------------
+
+const clone_rows = "SELECT string_agg(c.conname || ':' || c.confrelid::regclass::text || ':' || coalesce(p.conname, '-'), ',' ORDER BY c.conname) " ++
+    "FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid WHERE c.conrelid = 'cfk'::regclass AND c.contype = 'f'";
+
+/// A foreign key into a partitioned table has a pg_constraint row per
+/// partition (addFkRecurseReferenced depth first, CloneFkReferenced on a
+/// later partition naming after its parent's clone), named in errors,
+/// checked at DETACH and refused as inherited (foreign_key.out).
+fn foreignKeyClones() !void {
+    reset();
+    try run("CREATE TABLE cpk (a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cpk1 PARTITION OF cpk FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE cpk2 PARTITION OF cpk FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE cpk21 PARTITION OF cpk2 FOR VALUES FROM (10) TO (15)");
+    try run("CREATE TABLE cfk (a int REFERENCES cpk)");
+    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_1:cpk1:cfk_a_fkey,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try run("CREATE TABLE cpk22 PARTITION OF cpk2 FOR VALUES FROM (15) TO (20)");
+    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_1:cpk1:cfk_a_fkey,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_2_1:cpk22:cfk_a_fkey_2,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "5");
+    try expect("SELECT pg_describe_object('pg_constraint'::regclass, oid, 0) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "constraint cfk_a_fkey_1 on table cfk");
+    try run("INSERT INTO cpk VALUES (1), (12)");
+    try run("INSERT INTO cfk VALUES (12)");
+    try rejectsSaying("DELETE FROM cpk WHERE a = 12", error.ForeignKeyViolation, "update or delete on table \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\" on table \"cfk\"",
+        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT count(*) FROM cpk", "2");
+    try rejectsSaying("ALTER TABLE cpk2 DETACH PARTITION cpk21", error.ForeignKeyViolation, "removing partition \"cpk21\" violates foreign key constraint \"cfk_a_fkey_3\"",
+        "Key (a)=(12) is still referenced from table \"cfk\".", "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'cpk21'::regclass", "1");
+    try rejectsSaying("ALTER TABLE cfk DROP CONSTRAINT cfk_a_fkey_1", error.InvalidTableDefinition, "cannot drop inherited constraint \"cfk_a_fkey_1\" of relation \"cfk\"", null,
+        "SELECT count(*) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "1");
+    try rejectsSaying("ALTER TABLE cfk ALTER CONSTRAINT cfk_a_fkey_1 DEFERRABLE", error.ObjectNotInPrerequisiteState, "cannot alter constraint \"cfk_a_fkey_1\" on relation \"cfk\"",
+        "Constraint \"cfk_a_fkey_1\" is derived from constraint \"cfk_a_fkey\" of relation \"cfk\".", "SELECT condeferrable FROM pg_constraint WHERE conname = 'cfk_a_fkey'", "f");
+    // Unreferenced rows: DETACH drops the partition's clones.
+    try run("ALTER TABLE cpk DETACH PARTITION cpk1");
+    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_2_1:cpk22:cfk_a_fkey_2,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try run("DROP TABLE cfk");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'", "0");
+    try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1911,6 +1950,7 @@ pub fn main() !void {
     try temporaryIndexAttach();
     try inheritedChecks();
     try selfReferenceLaterKey();
+    try foreignKeyClones();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();
