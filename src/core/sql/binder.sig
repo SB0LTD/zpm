@@ -14425,11 +14425,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // it (DefineIndex: CompareIndexInfo); otherwise it gets its
                 // own, named after the partition.
                 for (entry.indexes[0..entry.index_count]) |*existing| {
-                    if (existing.unique == definition.unique and existing.hash == definition.hash and existing.method == definition.method and
-                        std.mem.eql(S.ColumnNumber, existing.keyColumns(), definition.keyColumns()) and
-                        std.mem.eql(u8, existing.expressions.slice(), definition.expressions.slice()) and
-                        std.mem.eql(u8, existing.predicate.slice(), definition.predicate.slice()))
-                    {
+                    // CompareIndexInfo: operator classes, sort options and
+                    // INCLUDE columns too.
+                    const columns = entry.columns[0..entry.column_count];
+                    if (S.sameIndex(columns, existing, columns, &definition)) {
                         bound.* = .{ .noop = .create_index };
                         return;
                     }
