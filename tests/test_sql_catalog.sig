@@ -160,8 +160,8 @@ fn dumpDiscovery() !void {
     try expect("SELECT tableoid, amopstrategy, amopopr FROM pg_amop WHERE amopfamily=1976 AND amoplefttype=23 AND amoprighttype=23 ORDER BY amopstrategy",
         "2602|1|97;2602|2|523;2602|3|96;2602|4|525;2602|5|521");
     // PostgreSQL 18.7's support functions (pg_amproc.dat; psql \dAp * pg_catalog.uuid_ops).
-    try expect("SELECT am.amname, ap.amprocnum, p.proname FROM pg_amproc ap JOIN pg_opfamily f ON f.oid = ap.amprocfamily "
-        ++ "JOIN pg_am am ON am.oid = f.opfmethod JOIN pg_proc p ON p.oid = ap.amproc WHERE f.opfname = 'uuid_ops' ORDER BY 1, 2",
+    try expect("SELECT am.amname, ap.amprocnum, ap.amproc::regproc::text FROM pg_amproc ap JOIN pg_opfamily f ON f.oid = ap.amprocfamily "
+        ++ "JOIN pg_am am ON am.oid = f.opfmethod WHERE f.opfname = 'uuid_ops' ORDER BY 1, 2",
         "btree|1|uuid_cmp;btree|2|uuid_sortsupport;btree|4|btequalimage;btree|6|uuid_skipsupport;hash|1|uuid_hash;hash|2|uuid_hash_extended");
     try expect("SELECT ap.amproc::regprocedure::text FROM pg_amproc ap WHERE ap.amprocfamily = 1970 AND ap.amproclefttype = 701 AND ap.amprocrighttype = 701 ORDER BY ap.amprocnum",
         "btfloat8cmp(double precision,double precision);btfloat8sortsupport(internal);in_range(double precision,double precision,double precision,boolean,boolean)");
