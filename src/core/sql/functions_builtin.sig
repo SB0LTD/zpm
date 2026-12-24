@@ -1752,28 +1752,34 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (key_shape.count() != value_shape.count()) return describe(ctx, error.ArraySubscriptError, "mismatched array dimensions", .{});
                 pairs = key_shape.count();
             }
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: Out = .{ .bytes = &buffer };
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            objectPairs(ctx, &result.out, keys, if (second_id == none) null else second.array.slice(), pairs) catch |err| return result.failure(err);
+            if (jsonb) return result.finishJsonb(ctx.session);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        /// jsonObject's members; `values` null: they alternate with the keys.
+        fn objectPairs(ctx: *const E.Context, out: *Out, keys: []const u8, values: ?[]const u8, pairs: usize) Error!void {
+            const A = V.Arrays;
             var key_reader = A.Reader.init(keys);
-            var value_reader = A.Reader.init(if (second_id == none) keys else second.array.slice());
+            var value_reader = A.Reader.init(values orelse keys);
             try out.byte('{');
             for (0..pairs) |index| {
                 if (ctx.session.control) |c| try c.checkpoint();
                 var key: V.Cell = .null_value;
                 var item: V.Cell = .null_value;
                 _ = key_reader.next(&key);
-                if (second_id == none) {
+                if (values == null) {
                     _ = key_reader.next(&item);
                 } else _ = value_reader.next(&item);
                 if (key == .null_value) return describe(ctx, error.NullValueNotAllowed, "null value not allowed for object key", .{});
                 if (index != 0) try out.append(", ");
-                try json_build.escaped(&out, key.text.slice());
+                try json_build.escaped(out, key.text.slice());
                 try out.append(" : ");
-                if (item == .null_value) try out.append("null") else try json_build.escaped(&out, item.text.slice());
+                if (item == .null_value) try out.append("null") else try json_build.escaped(out, item.text.slice());
             }
             try out.byte('}');
-            if (jsonb) return Io.jsonbCellIn(out.slice(), ctx.session);
-            return .{ .text = try Io.textIn(out.slice(), ctx.session) };
         }
 
         /// json_strip_nulls(json [, strip_in_arrays]): the document without

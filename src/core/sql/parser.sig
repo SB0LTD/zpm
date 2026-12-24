@@ -8582,7 +8582,13 @@ pub fn Parser(comptime config: types.Config) type {
                     // `qualifier` names it, `star` marks it; the binder
                     // resolves it.
                     const named = try self.qualifiedName();
-                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    if (named.schema != null or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    // `symmetric`: the type's array type (`type[]`).
+                    if (try self.takeSymbol(.lbracket)) {
+                        try self.expectSymbol(.rbracket);
+                        if (self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                        column.symmetric = true;
+                    }
                     column.qualifier = named.name;
                     column.star = true;
                     column.cast_type = .unknown;

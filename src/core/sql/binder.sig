@@ -22606,6 +22606,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = ty;
             n.typmod = typmod;
             n.nominal = column.nominal;
+            n.nominal_array = column.nominal_array;
             n.constant = false;
         }
 
@@ -22692,7 +22693,7 @@ pub fn Binder(comptime config: types.Config) type {
             const index = (try userTypeLookup(context, column.qualifier, .{}, .domain, true)) orelse {
                 if (populated) if (try userTypeLookup(context, column.qualifier, .{}, .composite_type, true)) |composite| {
                     // A composite type: record with the type's OID.
-                    column.cast_type = .record;
+                    column.cast_type = if (column.symmetric) types.arrayType(.record).? else .record;
                     column.typmod = @intCast(compositeCatalog(context).?.items[composite].oid);
                     return;
                 };
@@ -22700,7 +22701,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (populated) {
                     const found: ?usize = resolveTable(context, column.qualifier) catch null;
                     if (found) |slot| if (row_types.hasRowType(context.tables[slot].relkind)) {
-                        column.cast_type = .record;
+                        column.cast_type = if (column.symmetric) types.arrayType(.record).? else .record;
                         column.typmod = @intCast(row_types.rowTypeOf(context.tables[slot].oid));
                         return;
                     };
@@ -22715,6 +22716,12 @@ pub fn Binder(comptime config: types.Config) type {
             column.cast_type = info.base;
             column.typmod = info.typmod;
             column.nominal = object.oid;
+            if (column.symmetric) {
+                if (types.isArray(info.base) or info.base == .record) return error.UnsupportedStatement;
+                column.cast_type = types.arrayType(info.base) orelse return error.UnsupportedStatement;
+                column.nominal = object.oid + 1;
+                column.nominal_array = true;
+            }
         }
 
         fn partitionAncestorsName(context: *const Context, name: ast.Ident, schema: ?ast.Ident) bool {
