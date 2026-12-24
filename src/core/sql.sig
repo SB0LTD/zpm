@@ -40936,17 +40936,38 @@ pub fn Database(comptime config: Config) type {
             if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
-            try self.referencedChange(slot, update.table, old_cells, &cells, snap);
-            // A referential action of this statement may have replaced it.
-            if (table.versions[old].hasDeletion()) return true;
+            // A foreign key of the table to itself with an action: the
+            // RI trigger runs after the row is updated (an AFTER trigger),
+            // so its action finds the new version (bug #6268).
+            if (selfReferentialAction(table)) {
+                var prior: E.Row = old_cells.*;
+                try self.viewChecks(ctx, update.table, &cells);
+                try self.placeUpdate(slot, update.table, row, old, &cells, snap);
+                try self.referencedChange(slot, update.table, &prior, &cells, snap);
+            } else {
+                try self.referencedChange(slot, update.table, old_cells, &cells, snap);
+                // A referential action of this statement may have replaced it.
+                if (table.versions[old].hasDeletion()) return true;
+                try self.viewChecks(ctx, update.table, &cells);
+                try self.placeUpdate(slot, update.table, row, old, &cells, snap);
+            }
             _ = tx;
-            try self.viewChecks(ctx, update.table, &cells);
-            try self.placeUpdate(slot, update.table, row, old, &cells, snap);
             if (mysqlAutoColumn(table)) |column| {
                 if (update.values[column] != ast.none) try self.mysqlSetCounter(slot,
                     try self.identitySequence(update.table, column), cells[column].integer);
             }
             return true;
+        }
+
+        /// Whether `table` has an enforced foreign key to itself whose ON
+        /// UPDATE action writes (CASCADE, SET NULL, SET DEFAULT).
+        fn selfReferentialAction(table: *const S.Table) bool {
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                if (constraint.ref_oid != table.oid) continue;
+                if (constraint.on_update == .cascade or constraint.on_update == .set_null or constraint.on_update == .set_default) return true;
+            }
+            return false;
         }
 
         fn deleteRows(self: *Self, slot: u16, source: []const u8, delete: *const B.Delete, snap: Snapshot) Error!usize {
