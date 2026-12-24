@@ -999,6 +999,9 @@ fn windowAggregates() !void {
     const abc = " FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(i, v) ";
     try expect("SELECT wlog_strict(v::text) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a+'b';a+'b'-'a'+'c'");
     try expect("SELECT wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a*'b';b*'c'");
+    // Beside another window too (window.sql: inverse / noinverse).
+    try expect("SELECT wlog_strict(v::text) OVER w, wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a|a;a+'b'|a*'b';a+'b'-'a'+'c'|b*'c'");
+    try expect("SELECT wlog_strict(v::text) FILTER (WHERE true) OVER w, wlog_strict(v::text) FILTER (WHERE random() >= 0) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a|a;a+'b'|a*'b';a+'b'-'a'+'c'|b*'c'");
     try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i)" ++ abc ++ "ORDER BY i", "a;a*'b';a*'b'*'c'");
     try expect("SELECT wlog_strict(v::text) OVER ()" ++ abc ++ "ORDER BY i", "a*'b'*'c';a*'b'*'c';a*'b'*'c'");
     try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW)" ++ abc ++ "ORDER BY i", "a;b;c");

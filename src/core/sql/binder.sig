@@ -11920,6 +11920,13 @@ pub fn Binder(comptime config: types.Config) type {
                         values = @intCast(context.node(item).integer & 31);
                         item = context.node(item).b;
                     }
+                    // assign_ordered_set_collations: a single aggregated
+                    // argument (the WITHIN GROUP key) of a non-variadic
+                    // ordered-set aggregate merges too (percentile_disc,
+                    // mode: the result is the sorted input's).
+                    const ordered_set = ast.orderedSetAggregate(n.agg) and @intFromEnum(n.agg) < @intFromEnum(ast.Agg.hypothetical_rank) and
+                        values != std.math.maxInt(usize) and ast.AggregateInput.decode(context.node(n.a).integer).keys == 1;
+                    if (ordered_set) values += 1;
                     var index: usize = 0;
                     while (item != none and index < values) : (index += 1) {
                         try Collations.add(context, item, &merged);
@@ -24910,6 +24917,15 @@ pub fn Binder(comptime config: types.Config) type {
             for(p.windows[0..p.window_count]) |*win| {
                 if(p.limit!=0 and win.mutable_keys) for(p.window_late[0..p.width]) |late| {if(late) return error.UnsupportedStatement;};
                 if(win.kind==.aggregate) {
+                    // A user aggregate evaluates its arguments and FILTER at
+                    // each frame row it adds, again after a restart, as
+                    // advance_windowaggregate (volatile inputs only turn
+                    // moving-aggregate mode off: initialize_peragg). Without
+                    // LIMIT every row is computed, beside other windows too.
+                    if(win.aggregate.kind==.user and p.limit==0xffffffffffffffff and !win.offset_repeatable) {
+                        for(p.window_late[0..p.width]) |late| if(late) return error.UnsupportedStatement;
+                        continue;
+                    }
                     if(p.limit!=0 and !win.offset_repeatable) {
                         const full=win.frame==.full or (win.frame==.default and win.order_count==0);
                         if(p.window_count!=1) {

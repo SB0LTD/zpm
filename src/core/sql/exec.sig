@@ -15457,9 +15457,14 @@ pub fn Exec(comptime config: types.Config) type {
                         // An ordinary aggregate with ORDER BY: its transition
                         // over the sorted (and DISTINCT) inputs.
                         _ = hypothetical;
+                        // The transition's input type is the argument's, not
+                        // the aggregate_input node's (text): avg(int4 ORDER
+                        // BY ...) sums integers (int4_avg_accum).
+                        var plain = agg.*;
+                        if (self.inputNode(agg.arg)) plain.arg_ty = self.pool.nodes[members[0]].ty;
                         var acc: Accumulator = .{};
-                        for (sorted.handles) |handle| try self.accumulate(agg, &acc, &self.work.cells[handle]);
-                        return self.finishAggregate(agg, &acc);
+                        for (sorted.handles) |handle| try self.accumulate(&plain, &acc, &self.work.cells[handle]);
+                        return self.finishAggregate(&plain, &acc);
                     },
                 }
             }
