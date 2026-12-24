@@ -943,6 +943,19 @@ fn baseTypeComposites() !void {
     // record_in and the table's row type read the fields through the base types.
     try expect("SELECT '(abc,7)'::default_test_row", "(abc,7)");
     try expect("SELECT d FROM default_test d", "(zippo,42)");
+    // Stored records with base type fields, flat (tag 57) and nested (tag
+    // 49), replay as their own base types (round 18: the fields' pg_type
+    // OID 0 came back as int4-like int42, a text one a conflict).
+    try run("CREATE TABLE base_rows (r default_test_row)");
+    try run("INSERT INTO base_rows VALUES ('(abc,7)')");
+    try run("CREATE TYPE base_outer AS (i default_test_row, n int)");
+    try run("CREATE TABLE base_nested (o base_outer)");
+    try run("INSERT INTO base_nested VALUES (ROW(ROW('xyz', 9)::default_test_row, 3))");
+    try expect("SELECT r FROM base_rows", "(abc,7)");
+    try expect("SELECT o FROM base_nested", "(\"(xyz,9)\",3)");
+    try sameState(&.{ "SELECT r FROM base_rows", "SELECT o FROM base_nested" });
+    try run("DROP TABLE base_nested, base_rows");
+    try run("DROP TYPE base_outer");
     // COMMENT ON COLUMN of an attribute (get_object_address_attribute).
     try rejects("COMMENT ON COLUMN default_test_row.nope IS 'bad comment'", error.ColumnNotFound);
     try check(std.mem.eql(u8, db.messages.text(.message), "column \"nope\" of relation \"default_test_row\" does not exist"));

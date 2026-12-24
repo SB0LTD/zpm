@@ -809,7 +809,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};
                     while (reader.next(&item)) {
-                        try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else types.typeOid(item.data_type));
+                        // A user range or base type field: its ordinal code (round 18,
+                        // types lane; its pg_type OID is 0 and replayed as ub_int4).
+                        try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else typeCode(item.data_type));
                         try writer.int(i32, item.typmod);
                         try encodeValueRaw(writer, &item.cell);
                     }
@@ -2443,7 +2445,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var builder = V.Records.Builder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
             errdefer builder.discard();
             for (0..count) |_| {
-                const data_type = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
+                const field_code = try reader.int(u32);
+                const data_type = userRangeFromCode(field_code) orelse types.typeFromOid(field_code) orelse return error.InvalidChangeRecord;
                 if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                 const typmod = try reader.int(i32);
                 if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
@@ -2484,7 +2487,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const field_oid = try reader.int(u32);
                 const typmod = try reader.int(i32);
                 const tag = if (reader.position < reader.bytes.len) reader.bytes[reader.position] else return error.InvalidChangeRecord;
-                if (types.typeFromOid(field_oid)) |data_type| {
+                if (userRangeFromCode(field_oid) orelse types.typeFromOid(field_oid)) |data_type| {
                     if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                     if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
                     if (tag == 57 or tag == 49) return error.InvalidChangeRecord;
