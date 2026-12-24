@@ -44125,6 +44125,31 @@ pub fn Database(comptime config: Config) type {
             _ = try P.parse(text, self.workspace.pool(), .standard);
         }
 
+        /// PL/pgSQL's exec_cast_value through pg_cast: a WITH FUNCTION cast
+        /// from `from` to `to` usable in assignment context runs its
+        /// function (with the typmod and `false` for explicit when it takes
+        /// them), as the coercion expression get_cast_hashentry builds
+        /// (plpgsql.sql cast_invoker). Null: no such cast; the caller's
+        /// built-in or I/O conversion applies.
+        pub fn routineUserCast(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!?V.Cell {
+            if (self.objects.casts_end == 0) return null;
+            if (from == .record or to == .record or from == .enum_value or to == .enum_value or types.userBaseType(from) or types.userBaseType(to)) return null;
+            const source = types.typeOid(types.dataTypeOf(from));
+            const target = types.typeOid(types.dataTypeOf(to));
+            if (source == 0 or target == 0 or source == target) return null;
+            const snap = self.routine_snap;
+            const index = self.objects.findCast(source, target, snap) orelse return null;
+            const cast = &self.objects.casts[index];
+            if (cast.method != 'f' or !cast.applies('a')) return null;
+            const routine_index = self.objects.routineByOid(cast.function, snap) orelse return error.UndefinedFunction;
+            const routine = &self.objects.routines[routine_index];
+            var args: [3]V.Cell = .{ value, .{ .integer = typmod }, .{ .boolean = false } };
+            const count: usize = @min(routine.arg_count, 3);
+            var out: V.Cell = .null_value;
+            try routineHookCall(self, routine_index, &args, count, &out);
+            return out;
+        }
+
         /// Parses, binds (names read `frame`'s variables) and evaluates an
         /// expression at the top of the statement pool, then restores it.
         pub fn routineEvaluate(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column) Error!V.Cell {

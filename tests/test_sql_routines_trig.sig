@@ -1011,6 +1011,15 @@ fn roundEighteen() !void {
     try run("ALTER TABLE tc18 ADD CONSTRAINT tc18_u UNIQUE (a) DEFERRABLE");
     try run("CREATE TABLE tc18_2 PARTITION OF tc18 FOR VALUES FROM (10) TO (20)");
     try expect("SELECT tgrelid::regclass::text, count(*) FROM pg_trigger WHERE tgrelid IN ('tc18'::regclass, 'tc18_1'::regclass, 'tc18_2'::regclass) GROUP BY 1 ORDER BY 1", "tc18|1;tc18_1|1;tc18_2|1");
+    // PL/pgSQL casts through pg_cast: an assignment cast WITH FUNCTION
+    // runs its function, whose error context comes first (plpgsql.sql
+    // cast_invoker).
+    try run("CREATE FUNCTION int_to_d18(integer) RETURNS date AS $$ SELECT CASE WHEN $1 < 0 THEN $1::text::date ELSE date '2000-01-01' + $1 END $$ LANGUAGE sql IMMUTABLE STRICT");
+    try run("CREATE CAST (integer AS date) WITH FUNCTION int_to_d18(integer) AS ASSIGNMENT");
+    try run("CREATE FUNCTION cast_inv18(integer) RETURNS date AS $$ BEGIN RETURN $1; END $$ LANGUAGE plpgsql");
+    try returns("SELECT cast_inv18(5)::text", "2000-01-06");
+    try run("CREATE FUNCTION cast_wrap18() RETURNS text AS $$ DECLARE c text; d date; BEGIN d := cast_inv18(-1); RETURN 'none'; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN c; END $$ LANGUAGE plpgsql");
+    try returns("SELECT cast_wrap18()", "SQL function \"int_to_d18\" statement 1\nPL/pgSQL function cast_inv18(integer) while casting return value to function's return type\nPL/pgSQL function cast_wrap18() line 1 at assignment");
 }
 
 pub fn main() !void {

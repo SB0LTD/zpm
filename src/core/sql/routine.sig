@@ -4349,6 +4349,9 @@ pub fn Routines(comptime config: types.Config) type {
                     // Another enum type converts through its text, as
                     // PL/pgSQL's I/O coercion.
                     const other_enum = cell == .enum_value and to == .enum_value and typmod > 0 and @as(i64, cell.enum_value.type_oid) != typmod;
+                    if (cell != .null_value and from != to and from != .unknown) {
+                        if (try self.host.routineUserCast(cell, from, to, typmod)) |converted| return converted;
+                    }
                     if (cell != .null_value and (from != to or other_enum) and from != .unknown) {
                         const session = self.host.routineSession();
                         if (!other_enum and (value_module.castable(from, to, .assignment) or (value_module.integral(from) and value_module.integral(to)))) {
