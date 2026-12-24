@@ -659,6 +659,25 @@ fn partitionedIndexes() !void {
     try run("ALTER TABLE ip DETACH PARTITION ip2");
     try expect(index_tree, "ip1_a_idx|ip_a_idx");
     try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
+    try partitionedIndexesNested();
+}
+
+/// indexing.sql: CREATE INDEX over a partition that already has an ON ONLY
+/// index attaches that index and leaves its partitions alone (DefineIndex);
+/// the root stays invalid while a level below it is (round 18).
+fn partitionedIndexesNested() !void {
+    reset();
+    try run("CREATE TABLE xp(a INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE xp1 PARTITION OF xp FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE xp2 PARTITION OF xp FOR VALUES FROM (10) TO (100) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE xp21 PARTITION OF xp2 FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE xp22 PARTITION OF xp2 FOR VALUES FROM (20) TO (30)");
+    try run("CREATE INDEX ON ONLY xp2 (a)");
+    try run("CREATE INDEX ON xp22 (a)");
+    try run("CREATE INDEX ON xp (a)");
+    const tree = "SELECT c.relname, coalesce(i.inhparent::regclass::text, '') FROM pg_class c LEFT JOIN pg_inherits i ON i.inhrelid = c.oid WHERE c.relkind IN ('i', 'I') AND c.relname LIKE 'xp%' ORDER BY c.relname COLLATE \"C\"";
+    try expect(tree, "xp1_a_idx|xp_a_idx;xp22_a_idx|;xp2_a_idx|xp_a_idx;xp_a_idx|");
+    try expect("SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('xp_a_idx', 'xp2_a_idx') ORDER BY 1", "xp2_a_idx|f;xp_a_idx|f");
 }
 
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
