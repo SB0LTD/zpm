@@ -3545,8 +3545,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// get_json_constructor_options: ABSENT ON NULL (objects) or
             /// NULL ON NULL (arrays) when not the default, WITH UNIQUE
             /// KEYS, RETURNING.
-            fn jsonOptionsText(self: *Printer, n: *const ast.Node, object: bool, absent: bool, unique: bool, encoding: bool) Error!void {
-                if (absent) {
+            fn jsonOptionsText(self: *Printer, n: *const ast.Node, object: bool, absent_on_null: bool, unique: bool, encoding: bool) Error!void {
+                if (absent_on_null) {
                     if (object) try self.add(" ABSENT ON NULL");
                 } else if (!object) try self.add(" NULL ON NULL");
                 if (unique) try self.add(" WITH UNIQUE KEYS");

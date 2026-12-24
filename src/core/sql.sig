@@ -51446,11 +51446,11 @@ pub fn Database(comptime config: Config) type {
         fn viewMergeAction(self: *Self, ctx: *E.Context, merge: *const B.Merge, view: usize, old: ?*E.Row, by_source: bool, count: *RuleCount, out: MergeStage, snap: Snapshot) Error!bool {
             const table = &self.tables[view];
             const nulls: E.Row = @splat(.null_value);
-            const target: *const E.Row = if (old) |row| row else &nulls;
+            const view_row: *const E.Row = if (old) |row| row else &nulls;
             const matched = old != null;
             for (merge.whens[0..merge.when_count]) |*when| {
                 if (when.matched != matched or (matched and when.by_source != by_source)) continue;
-                if (when.condition != ast.none and !try X.keep(ctx, when.condition, target)) continue;
+                if (when.condition != ast.none and !try X.keep(ctx, when.condition, view_row)) continue;
                 const event = mergeEvent(when.action) orelse return false;
                 const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
                 const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
