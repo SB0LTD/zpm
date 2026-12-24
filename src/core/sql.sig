@@ -52834,7 +52834,23 @@ pub fn Database(comptime config: Config) type {
 
         /// Affected rows the command tag reports for an unconditional
         /// INSTEAD rule: the last INSTEAD action of the original's kind.
-        const RuleCount = struct { last: ?usize = null, total: usize = 0, kind_rule: usize = 0, kind_statement: usize = 0 };
+        const RuleCount = struct { last: ?usize = null, total: usize = 0, kind_rule: usize = 0, kind_statement: usize = 0, pass: RulePass = .all };
+
+        /// rewriteRuleAction's keeporig: an action whose rule never
+        /// mentions the changed row runs once when the statement has no
+        /// WHERE or FROM that could tie it to the rows: `before` the rows
+        /// (the ones ahead of the first per-row action) or `after` them;
+        /// `rows` are the others. `all`: every action runs per row.
+        const RulePass = enum { all, before, rows, after };
+
+        /// Whether `text` (a rule's qualification or action) names OLD or
+        /// NEW.
+        fn ruleMentionsRow(text: []const u8) Error!bool {
+            if (text.len == 0) return false;
+            var cursor = try R.Cursor.init(text, 0);
+            while (!cursor.atEnd()) : (try cursor.advance()) if (cursor.is("old") or cursor.is("new")) return true;
+            return false;
+        }
 
         /// One action statement with NEW / OLD of a row of `table_index`,
         /// run as a nested statement under a volatile snapshot.
@@ -52885,9 +52901,12 @@ pub fn Database(comptime config: Config) type {
         fn applyRuleActions(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*E.Row, kind: u8, count: *RuleCount, snap: Snapshot, returning: ?RuleReturn) Error!void {
             var list: [config.rules]RC.RuleIndex = undefined;
             const rules = self.ruleActionList(table_index, event, snap, &list);
+            const pass = count.pass;
+            var row_seen = false;
             for (list[0..rules]) |position| {
                 const rule = &self.objects.rules[position];
-                if (rule.where.len != 0) {
+                const row_rule = pass != .all and try ruleMentionsRow(rule.where.slice());
+                if (rule.where.len != 0 and (!row_rule or pass == .rows)) {
                     var frame: R.Frame = .{};
                     var old_copy: E.Row = undefined;
                     if (old) |row| old_copy = row.*;
@@ -52911,6 +52930,12 @@ pub fn Database(comptime config: Config) type {
                     const text = action[span.start..span.end];
                     // NOTIFY runs once per statement (notifyRuleActions).
                     if (types.keyword(R.firstWordOf(text), "notify")) continue;
+                    if (pass != .all) {
+                        const by_row = row_rule or try ruleMentionsRow(text);
+                        row_seen = row_seen or by_row;
+                        const wanted: RulePass = if (by_row) .rows else if (row_seen) .after else .before;
+                        if (wanted != pass) continue;
+                    }
                     const word = R.firstWordOf(text);
                     const same_kind = switch (kind) {
                         '3' => types.keyword(word, "insert"),
@@ -52933,6 +52958,8 @@ pub fn Database(comptime config: Config) type {
                     const ran = self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
                     self.rule_old_returning = saved_old_returning;
                     const rows = try ran;
+                    // Only the action's first row is kept.
+                    if (returns and capture.rows > 1) return self.raiseWith(error.UnsupportedStatement).message("a rule action whose RETURNING list returns more than one row for a changed row is not supported", .{}).raise();
                     if (returns and capture.rows != 0 and capture.count != 0) {
                         const out = returning.?;
                         var row: E.Row = @splat(.null_value);
@@ -53016,6 +53043,12 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, from, offsets, snap);
             var count: RuleCount = .{};
+            const once = where == ast.none and from == ast.none;
+            if (once) {
+                count.pass = .before;
+                try self.applyRuleActions(table_index, event, null, null, event, &count, snap, returning);
+                count.pass = .rows;
+            }
             const high = table.row_high;
             for (0..high) |row| {
                 try self.session.checkpoint();
@@ -53031,6 +53064,10 @@ pub fn Database(comptime config: Config) type {
                     try D.updatedRowDeferred(&ctx, table, assigned, derived, &old, &new);
                     try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap, returning);
                 } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap, returning);
+            }
+            if (once) {
+                count.pass = .after;
+                try self.applyRuleActions(table_index, event, null, null, event, &count, snap, returning);
             }
             try self.notifyRuleActions(table_index, event, snap);
             return count.total;
@@ -53648,6 +53685,14 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// The rule actions of an UPDATE / DELETE of the whole view that do
+        /// not read its rows (RulePass), `before` or `after` the rows.
+        fn viewRulesOnce(self: *Self, view: usize, plan: ViewPlan, pass: RulePass, count: *RuleCount, snap: Snapshot, returning: ?RuleReturn) Error!void {
+            count.pass = pass;
+            try self.applyRuleActions(view, plan.rule_event, null, null, plan.rule_event, count, snap, returning);
+            count.pass = .rows;
+        }
+
         noinline fn viewInsert(self: *Self, slot: u16, source: []const u8, insert: *const B.Insert, view: usize, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             _ = slot;
             if (insert.conflict.action != .none or insert.replace) return error.UnsupportedStatement;
@@ -53710,6 +53755,8 @@ pub fn Database(comptime config: Config) type {
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
+            const once = update.where == ast.none and joined == null;
+            if (once) try self.viewRulesOnce(view, plan, .before, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan));
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -53724,6 +53771,7 @@ pub fn Database(comptime config: Config) type {
                 affected += 1;
                 try self.stageReturningJoined(source, &update.returning, &new, staged, capacity, if (joined != null) &ctx else null, .{ &old, &new });
             }
+            if (once) try self.viewRulesOnce(view, plan, .after, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan));
             return affected;
         }
 
@@ -53734,6 +53782,8 @@ pub fn Database(comptime config: Config) type {
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
+            const once = delete.where == ast.none and joined == null;
+            if (once) try self.viewRulesOnce(view, plan, .before, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan));
             var affected: usize = 0;
             for (0..rows.count) |index| {
                 try self.session.checkpoint();
@@ -53746,6 +53796,7 @@ pub fn Database(comptime config: Config) type {
                 affected += 1;
                 try self.stageReturningJoined(source, &delete.returning, &old, staged, capacity, if (joined != null) &ctx else null, .{ &old, null });
             }
+            if (once) try self.viewRulesOnce(view, plan, .after, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan));
             return affected;
         }
 
