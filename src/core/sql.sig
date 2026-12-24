@@ -57740,7 +57740,7 @@ pub fn Database(comptime config: Config) type {
                 const aggregate = routine.kind == 'a';
                 const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else if (regressNative(routine.language)) c_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
             }
         }
 

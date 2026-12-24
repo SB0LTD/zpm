@@ -6508,8 +6508,71 @@ pub fn Binder(comptime config: types.Config) type {
             if(generatedConstant(context,bound.offset)) _=try generatedValue(context,bound.offset);
         }
 
-        fn valueWindowName(context:*const Context,n:*const ast.Node) bool {
+        /// The built-in window function window call `n` is: its own name, or
+        /// the function a user window function names (windowRoutine).
+        fn windowName(context:*const Context,n:*const ast.Node) V.Name {
+            if(n.window!=none and n.column!=0 and n.column<=routine_catalog.window_symbols.len) return literalName(routine_catalog.window_symbols[n.column-1].name);
+            return toName(context,n.name);
+        }
+
+        /// A call with OVER of a user window function (CREATE FUNCTION ...
+        /// LANGUAGE internal WINDOW AS 'window_nth_value'): its arguments in
+        /// the parameters' order, named ones placed and DEFAULTs added, then
+        /// typed as the built-in's (func_get_detail). False: `n` names none.
+        fn windowRoutine(context:*const Context,n:*ast.Node) Error!bool {
+            const set=context.routines orelse return false;
+            var single:[1]u32=.{catalog.public_namespace};
+            const path=callPath(context,n,&single) catch return false;
             const name=toName(context,n.name);
+            var chosen:?usize=null;
+            for(set.routines[0..set.routines_end],0..) |*routine,index| {
+                if(!routine.live or routine.windowFunction()==null or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(),name.slice())) continue;
+                if(routineHidden(set,index,path,context.snapshot)) continue;
+                // Overloads would need the arguments' types first.
+                if(chosen!=null) return error.AmbiguousFunction;
+                chosen=index;
+            }
+            const routine=&set.routines[chosen orelse return false];
+            if(n.star or n.c!=none) return error.UndefinedFunction;
+            var values:[config.routine_args]u16=@splat(none);
+            var item=n.b;var position:usize=0;
+            while(item!=none) : (position+=1) {
+                const arg=context.node(item);
+                const next=arg.next;
+                var value_id=item;var at=position;
+                if(arg.kind==.named_argument) {
+                    if(arg.name.len==0) return error.UndefinedFunction;
+                    value_id=arg.a;
+                    const wanted=toName(context,arg.name);
+                    at=for(routine.arg_names[0..routine.arg_count],0..) |*known,index| {
+                        if(types.same(known.slice(),wanted.slice())) break index;
+                    } else return error.UndefinedFunction;
+                }
+                if(at>=routine.arg_count or values[at]!=none) return error.UndefinedFunction;
+                values[at]=value_id;item=next;
+            }
+            for(values[0..routine.arg_count],0..) |*value_id,input| if(value_id.*==none) {
+                if(input<routine.arg_count-routine.default_count) return error.UndefinedFunction;
+                // A DEFAULT is its own text: only a constant whose value the
+                // node holds outlives reading it.
+                const text=routine.defaultText(input);
+                const id=P.parseExpression(text,context.pool) catch return error.UndefinedFunction;
+                const kind=context.node(id).kind;
+                if(kind!=.int_literal and kind!=.null_literal) return error.UnsupportedStatement;
+                value_id.*=id;
+            };
+            n.b=none;var last:u16=none;
+            for(values[0..routine.arg_count]) |id| {
+                context.node(id).next=none;
+                if(last==none) n.b=id else context.node(last).next=id;
+                last=id;
+            }
+            n.column=@intCast(routine.windowFunction().?+1);
+            return true;
+        }
+
+        fn valueWindowName(context:*const Context,n:*const ast.Node) bool {
+            const name=windowName(context,n);
             return types.same(name.slice(),"first_value") or types.same(name.slice(),"last_value") or types.same(name.slice(),"nth_value");
         }
         fn typeValueArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
@@ -6517,7 +6580,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(n.c!=none) return error.UnsupportedStatement;
             if(n.star or n.b==none) return error.UndefinedFunction;
             const first=n.b;const second=context.node(first).next;
-            const name=toName(context,n.name);const nth=types.same(name.slice(),"nth_value");
+            const name=windowName(context,n);const nth=types.same(name.slice(),"nth_value");
             if(nth) {if(second==none or context.node(second).next!=none) return error.UndefinedFunction;}
             else if(second!=none) return error.UndefinedFunction;
             try typeExpr(context,&inner,first);
@@ -6533,7 +6596,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn offsetWindowName(context:*const Context,n:*const ast.Node) bool {
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             return types.same(name.slice(),"lag") or types.same(name.slice(),"lead");
         }
         fn typeOffsetArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
@@ -6561,14 +6624,14 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn rankWindowName(context:*const Context,n:*const ast.Node) bool {
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             return types.same(name.slice(),"rank") or types.same(name.slice(),"dense_rank") or types.same(name.slice(),"row_number") or types.same(name.slice(),"percent_rank") or types.same(name.slice(),"cume_dist");
         }
         fn typeRankArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
             var inner=scope.*;inner.windows=false;inner.inside_window=true;
             var item=n.b;
             while(item!=none) : (item=context.node(item).next) try typeExpr(context,&inner,item);
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             if(n.b!=none) return if(types.same(name.slice(),"row_number")) error.UndefinedFunction else error.WrongObjectType;
             // Native PostgreSQL also accepts zero-argument window calls as fn(*).
             n.ty=if(types.same(name.slice(),"percent_rank") or types.same(name.slice(),"cume_dist")) .float8 else .int8;
@@ -6661,7 +6724,8 @@ pub fn Binder(comptime config: types.Config) type {
             const spec=&context.pool.windows[n.window];
             try inheritWindow(context,spec,scope.window_defs,none);
             var inner=scope.*;inner.windows=false;inner.inside_window=true;inner.clause=.window_argument;
-            const name=toName(context,n.name);
+            if(n.func==.none and n.column==0 and aggregateKind(context,n)==.none and !rankWindowName(context,n) and !offsetWindowName(context,n) and !valueWindowName(context,n)) _=try windowRoutine(context,n);
+            const name=windowName(context,n);
             const tile=types.same(name.slice(),"ntile");
             const ranking=rankWindowName(context,n) or tile;
             const offset_window=offsetWindowName(context,n);
@@ -17851,6 +17915,7 @@ pub fn Binder(comptime config: types.Config) type {
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
             if (routine.kind == 'p') return procedureCalled(context, n, name.slice(), values[0..count]);
+            if (routine.windowFunction() != null) return failAt(context, error.WrongObjectType, identStart(n.name)).message("window function {s} requires an OVER clause", .{name.slice()}).raise();
             if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
                 var line: [config.name_bytes + 64]u8 = undefined;
                 const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
@@ -24802,7 +24867,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.window_count==p.windows.len) return over(context, .windows, error.StatementTooComplex);
                 const spec=&context.pool.windows[n.window];
                 var win:Window=.{.frame=spec.frame,.start=spec.start,.end=spec.end,.exclude=spec.exclude,.output_node=id};
-                const name=toName(context,n.name);
+                const name=windowName(context,n);
                 win.kind=if(types.same(name.slice(),"rank")) .rank else if(types.same(name.slice(),"dense_rank")) .dense_rank else if(types.same(name.slice(),"row_number")) .row_number else if(types.same(name.slice(),"lag")) .lag else if(types.same(name.slice(),"lead")) .lead else if(types.same(name.slice(),"percent_rank")) .percent_rank else if(types.same(name.slice(),"cume_dist")) .cume_dist else if(types.same(name.slice(),"ntile")) .ntile else if(types.same(name.slice(),"first_value")) .first_value else if(types.same(name.slice(),"last_value")) .last_value else if(types.same(name.slice(),"nth_value")) .nth_value else .aggregate;
                 if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                     win.offset_repeatable=repeatableFrameInput(context,spec.start.offset) and repeatableFrameInput(context,spec.end.offset);
@@ -31425,17 +31490,17 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
-        /// FOREIGN KEY ... REFERENCES table [(columns)]: the referenced
-        /// columns default to its primary key and must be exactly a primary
-        /// key or non-deferrable UNIQUE constraint or index of it (42830);
-        /// the column types must match (42804). A reference to the table
-        /// being created keeps ref_oid 0 until CREATE assigns its OID.
         /// transformFkeyCheckAttrs: a unique index a foreign key may
         /// reference has neither a predicate nor expression elements.
         fn referencedIndex(index: *const S.Index) bool {
             return index.unique and index.predicate.slice().len == 0 and index.expressions.slice().len == 0;
         }
 
+        /// FOREIGN KEY ... REFERENCES table [(columns)]: the referenced
+        /// columns default to its primary key and must be exactly a primary
+        /// key or non-deferrable UNIQUE constraint or index of it (42830);
+        /// the column types must match (42804). A reference to the table
+        /// being created keeps ref_oid 0 until CREATE assigns its OID.
         fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize, later: []const Ast.ConstraintDef) Error!void {
             const columns = out.columns;
             // Temporal foreign keys (PostgreSQL 18; tableddl lane): the last
@@ -31578,8 +31643,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // ALTER TABLE ... ADD FOREIGN KEY onto the table itself: its
                 // unique indexes (by column name, as the same statement may
                 // have changed the numbering).
-                if (context.catalog.findIn(out.namespace, out.name.slice(), context.snapshot)) |slot| {
-                    const existing = &context.tables[slot];
+                if (context.catalog.findIn(out.namespace, out.name.slice(), context.snapshot)) |found| if (found.kind != 'S') {
+                    const existing = &context.tables[found.slot];
                     for (existing.indexes[0..existing.index_count]) |*index| {
                         if (!referencedIndex(index)) continue;
                         var key_used: [config.columns]bool = @splat(false);
@@ -31588,7 +31653,7 @@ pub fn Binder(comptime config: types.Config) type {
                         } else true;
                         if (complete and std.mem.eql(bool, &key_used, &used)) unique = true;
                     }
-                }
+                };
                 for (columns, 0..) |*column, index| {
                     if (column.primary_key) {
                         var exact = true;
