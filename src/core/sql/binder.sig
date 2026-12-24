@@ -29863,6 +29863,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (wanted != have) return fail(context, error.CollationMismatch).message("child table \"{s}\" has different collation for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                 }
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
+                if (column.not_null and !column.not_null_no_inherit and own.not_null_no_inherit)
+                    return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with non-inherited constraint on child table \"{s}\"", .{ notNullName(entry.name, own).slice(), entry.name.slice() }).raise();
                 // MergeConstraintsIntoExisting: a valid parent constraint
                 // does not merge into a NOT VALID one (42P17).
                 if (column.not_null and !column.not_null_state.invalid and own.not_null_state.invalid) return notValidChildConflict(context, entry.name, own);
@@ -30504,11 +30506,6 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ action, parent.name.slice() })
                     .detail("This operation is not supported for tables.", .{}).raise();
             }
-            const index = try partitionNamed(context, reference);
-            const entry = &context.tables[index];
-            if (entry.parent != parent.oid or entry.partition.bound == .none) return fail(context, error.TableNotFound).message("relation \"{s}\" is not a partition of relation \"{s}\"", .{ entry.name.slice(), parent.name.slice() }).raise();
-            if (detach.finalize) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot complete detaching partition \"{s}\"", .{entry.name.slice()})
-                .detail("There's no pending concurrent detach.", .{}).raise();
             if (detach.concurrently) {
                 var slots: [K.relation_rows]usize = undefined;
                 const count = visibleTables(context, &slots);
@@ -30518,6 +30515,11 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.ObjectNotInPrerequisiteState).message("cannot detach partitions concurrently when a default partition exists", .{}).raise();
                 }
             }
+            const index = try partitionNamed(context, reference);
+            const entry = &context.tables[index];
+            if (entry.parent != parent.oid or entry.partition.bound == .none) return fail(context, error.TableNotFound).message("relation \"{s}\" is not a partition of relation \"{s}\"", .{ entry.name.slice(), parent.name.slice() }).raise();
+            if (detach.finalize) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot complete detaching partition \"{s}\"", .{entry.name.slice()})
+                .detail("There's no pending concurrent detach.", .{}).raise();
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);

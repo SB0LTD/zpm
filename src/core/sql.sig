@@ -6944,6 +6944,19 @@ pub fn Database(comptime config: Config) type {
             switch (parsed.*) {
                 .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CREATE INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
                 .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("DROP INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
+                .alter_table => |*alter| for (self.workspace.pool().actionsOf(alter.actions)) |*action| switch (action.*) {
+                    .detach_partition => |*detach| if (detach.concurrently and !self.statement_outside_block)
+                        return self.raiseWith(error.ActiveSqlTransaction).message("ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
+                    // ATExecAttachPartition: ownership comes before the
+                    // comparison of the two tables' columns.
+                    .attach_partition => |*attach| if (!self.privilegedRole(snap)) {
+                        if (self.dependRelation(original, alter.table.schema, alter.table.name, snap)) |parent| if (parent.kind == 'p') {
+                            try self.needOwner(parent.slot, snap);
+                            if (self.dependRelation(original, attach.table.schema, attach.table.name, snap)) |child| if (child.kind == 'r' or child.kind == 'p') try self.needOwner(child.slot, snap);
+                        };
+                    },
+                    else => {},
+                },
                 else => {},
             }
             var statement_copy: A.Statement = undefined;
@@ -36995,7 +37008,7 @@ pub fn Database(comptime config: Config) type {
                         const n = try S.partitionKeyValues(&parent.partition, cells, &key);
                         const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                         if (S.partitionContains(&table.partition, key[0..n], hash))
-                            return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
+                            return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{other.name.slice()}).raise();
                     }
                 }
             }
