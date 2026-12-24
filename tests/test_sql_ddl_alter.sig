@@ -765,6 +765,16 @@ fn volatileAddDefault() !void {
     try sameState(&.{"SELECT a, r, t FROM vd ORDER BY a"});
 }
 
+/// create_as_target's OptWith and WITH OIDS (create_table.out).
+fn createTableWith() !void {
+    reset();
+    try rejectsSaying("CREATE TABLE tas_case WITH (\"Fillfactor\" = 10) AS SELECT 1 a", error.InvalidParameterValue, "unrecognized parameter \"Fillfactor\"", null,
+        "SELECT count(*) FROM pg_class WHERE relname = 'tas_case'", "0");
+    try run("CREATE TABLE tas_ok WITH (fillfactor = 70) AS SELECT 1 a");
+    try expect("SELECT reloptions::text FROM pg_class WHERE relname = 'tas_ok'", "{fillfactor=70}");
+    try rejectsAt("CREATE TABLE withoid() WITH OIDS", error.Syntax, 29);
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1965,6 +1975,7 @@ pub fn main() !void {
     try selfReferenceLaterKey();
     try foreignKeyClones();
     try volatileAddDefault();
+    try createTableWith();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();
