@@ -146,6 +146,10 @@ pub const Fn = enum(u8) {
     // no name entry; the select list unnests its oid[] like
     // pg_listening_channels.
     pg_tablespace_databases,
+    // pg_current_logfile([text]) -> text (misc.c; round 19 types): no
+    // logging collector writes current_logfiles here, so NULL after the
+    // format check; EXECUTE is the owner's and pg_monitor's.
+    pg_current_logfile,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -248,6 +252,7 @@ const entries = [_]Entry{
     .{ .name = "gist_translate_cmptype_common", .f = .gist_translate_cmptype_common },
     .{ .name = "textcat", .f = .textcat },
     .{ .name = "int4mul", .f = .int4mul },
+    .{ .name = "pg_current_logfile", .f = .pg_current_logfile },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -303,6 +308,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_split_walfile_name, .pg_sequence_parameters => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_tablespace_databases => 's',
+        .pg_current_logfile => 'v',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1437,6 +1443,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_notification_queue_usage => return .{ .float8 = 0 },
                 .pg_listening_channels => return listeningChannels(ctx),
                 .pg_tablespace_databases => return tablespaceDatabases(ctx, n),
+                .pg_current_logfile => return currentLogfile(ctx, n),
                 .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
@@ -2797,6 +2804,26 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             }
             try Io.finishArray(&writer, ctx.session);
             return .{ .array = out };
+        }
+
+        /// pg_current_logfile([format]) (misc.c): EXECUTE first (the
+        /// function's ACL), then the format check (22023); without a
+        /// logging collector there is no current_logfiles file: NULL.
+        noinline fn currentLogfile(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var scratch: [1]u8 = undefined;
+            _ = try hook.call(hook.ptr, .builtin_execute, "pg_current_logfile", "", if (args.count == 0) 3800 else 3801, 0, 0, &scratch);
+            if (args.count == 1 and !args.any_null) {
+                const format_name = textOf(&cells[0]);
+                if (!std.mem.eql(u8, format_name, "stderr") and !std.mem.eql(u8, format_name, "csvlog") and !std.mem.eql(u8, format_name, "jsonlog")) {
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("log format \"{s}\" is not supported", .{format_name})
+                        .hint("The supported log formats are \"stderr\", \"csvlog\", and \"jsonlog\".", .{});
+                    return error.InvalidParameterValue;
+                }
+            }
+            return .null_value;
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

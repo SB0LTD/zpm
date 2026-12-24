@@ -4760,6 +4760,16 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_listening_channels => return builtinSignature(context, n, args[0..count], &[_]T{}, types.arrayType(.text).?),
                 .pg_tablespace_databases => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, types.arrayType(.oid).?),
+                .pg_current_logfile => {
+                    // proisstrict false: a NULL format reads as none.
+                    if (count > 1) return error.UndefinedFunction;
+                    if (count == 1) {
+                        const ty = context.node(args[0]).ty;
+                        if (ty != .unknown and !value.castable(ty, .text, .implicit)) return error.UndefinedFunction;
+                        args[0] = try convert(context, args[0], .text, -1, .implicit);
+                    }
+                    finishBuiltin(context, n, args[0..count], .text, false);
+                },
                 .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
                 .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {

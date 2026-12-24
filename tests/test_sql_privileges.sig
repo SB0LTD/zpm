@@ -595,6 +595,30 @@ fn tablespaceDatabases() !void {
     try expect("SELECT count(*) FROM (SELECT pg_tablespace_databases(NULL) AS pts) s", "0");
 }
 
+/// Built-ins PUBLIC may not execute and pg_monitor may (system_functions.sql;
+/// round 19, types lane; misc_functions.sql): has_function_privilege, the
+/// default ACL in pg_proc and pg_init_privs, a REVOKE storing the ACL and
+/// its replay, and pg_current_logfile() without a logging collector.
+fn monitorRoutines() !void {
+    resetDirect();
+    try run("CREATE ROLE w19_mon");
+    const probe = "SELECT has_function_privilege('w19_mon', 'pg_ls_logicalsnapdir()', 'EXECUTE'),"
+        ++ "has_function_privilege('w19_mon', 'pg_ls_replslotdir(text)', 'EXECUTE'),"
+        ++ "has_function_privilege('w19_mon', 'pg_current_logfile()', 'EXECUTE')";
+    try expect(probe, "f|f|f");
+    try run("GRANT pg_monitor TO w19_mon");
+    try expect(probe, "t|t|t");
+    try expect("SELECT proacl::text FROM pg_proc WHERE oid = 3800", "{ramsql=X/ramsql,pg_monitor=X/ramsql}");
+    try expect("SELECT initprivs::text FROM pg_init_privs WHERE objoid = 6272", "{ramsql=X/ramsql,pg_monitor=X/ramsql}");
+    try run("REVOKE EXECUTE ON FUNCTION pg_current_logfile() FROM pg_monitor");
+    try expect(probe, "t|t|f");
+    try expect("SELECT proacl::text FROM pg_proc WHERE oid = 3800", "{ramsql=X/ramsql}");
+    try run("GRANT EXECUTE ON FUNCTION pg_current_logfile() TO w19_mon");
+    try expect(probe, "t|t|t");
+    try expect("SELECT pg_current_logfile() IS NULL, pg_current_logfile('csvlog') IS NULL, pg_current_logfile(NULL) IS NULL", "t|t|t");
+    try sameReplica(&db);
+}
+
 pub fn main(init: std.process.Init) !void {
     for (&oracle.programs) |*program| {
         runProgram(program) catch |err| {
@@ -610,6 +634,7 @@ pub fn main(init: std.process.Init) !void {
     try capacity();
     try concurrency();
     try tablespaceDatabases();
+    try monitorRoutines();
     var summary: [160]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,
         "privileges: {d} programs, {d} assertions, {d} records replayed\n", .{ oracle.programs.len, assertions, records_applied }));

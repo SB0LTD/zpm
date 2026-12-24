@@ -105,7 +105,18 @@ pub const priv_execute: u32 = 1 << 7;
 
 /// Built-in routines whose default ACL excludes PUBLIC.
 pub fn restrictedRoutine(oid: u32) bool {
-    return oid == 764 or oid == 765 or oid == 767;
+    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid);
+}
+
+/// Restricted built-ins initdb also grants EXECUTE on to pg_monitor
+/// (system_functions.sql; round 19, types lane): pg_current_logfile()
+/// and (text), pg_ls_archive_statusdir, pg_ls_summariesdir,
+/// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and pg_ls_replslotdir.
+pub fn monitorRoutine(oid: u32) bool {
+    return switch (oid) {
+        3800, 3801, 5031, 6400, 6270, 6271, 6272 => true,
+        else => false,
+    };
 }
 
 /// The plpgsql row of pg_extension (installed in every PostgreSQL

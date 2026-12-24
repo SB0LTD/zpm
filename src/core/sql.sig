@@ -24946,11 +24946,15 @@ pub fn Database(comptime config: Config) type {
 
         /// EXECUTE on a restricted built-in routine through its ACL rows.
         fn builtinExecute(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
+            var stored = false;
             for (&self.catalog_objects.items) |*entry| {
-                if (entry.kind != .builtin_routine_acl or entry.target != oid or entry.flags & CO.priv_execute == 0 or !O.visible(entry, snap)) continue;
+                if (entry.kind != .builtin_routine_acl or entry.target != oid or !O.visible(entry, snap)) continue;
+                stored = true;
+                if (entry.flags & CO.priv_execute == 0) continue;
                 if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(role, entry.grantee, true, snap)) return true;
             }
-            return false;
+            // An ACL never changed: initdb's pg_monitor grant.
+            return !stored and CO.monitorRoutine(oid) and self.catalog_objects.memberOf(role, CO.role_pg_monitor, true, snap);
         }
 
         const InquiryFunction = union(enum) { routine: usize, builtin: u32 };
@@ -30816,10 +30820,11 @@ pub fn Database(comptime config: Config) type {
                     try sink.add(&.{ intCell(namespace.oid), intCell(class), intCell(0), .{ .pg_internal_char = 'i' }, acl });
                 }
                 const function_acl = try @import("sql/catalog_acl.sig").Acl(V).ownerOnly(CO.bootstrap_name, "X");
+                const monitor_acl = try @import("sql/catalog_acl.sig").Acl(V).ownerAndRole(CO.bootstrap_name, "X", "pg_monitor", "X");
                 const function_class = catalog_module.bootstrapRelationOid(.pg_proc).?;
                 for (catalog_module.builtin_callbacks) |callback| {
                     if (!callback.owner_execute_only) continue;
-                    try sink.add(&.{ intCell(callback.oid), intCell(function_class), intCell(0), .{ .pg_internal_char = 'i' }, function_acl });
+                    try sink.add(&.{ intCell(callback.oid), intCell(function_class), intCell(0), .{ .pg_internal_char = 'i' }, if (CO.monitorRoutine(callback.oid)) monitor_acl else function_acl });
                 }
                 return true;
             }
@@ -44706,6 +44711,17 @@ pub fn Database(comptime config: Config) type {
                     const entry = catalog_module.databaseEntry(provider, @intCast(x), a) orelse return .{ .integer = -1 };
                     return .{ .integer = entry.row.oid };
                 },
+                .builtin_execute => {
+                    // has_function_privilege's rule for a built-in row.
+                    var current = self.seq_snap;
+                    current.csn = @max(current.csn, self.csn);
+                    if (x < 0 or x > 0xffff_ffff) return error.UndefinedFunction;
+                    const oid: u32 = @intCast(x);
+                    if (!CO.restrictedRoutine(oid) or self.privilegedRole(current) or
+                        self.catalog_objects.memberOf(self.session.role, CO.bootstrap_role, true, current) or
+                        self.builtinExecute(oid, self.session.role, current)) return .{};
+                    return self.denied("permission denied for function {s}", .{a});
+                },
             }
         }
 
@@ -47654,7 +47670,12 @@ pub fn Database(comptime config: Config) type {
                 graph.add(.{ .grantor = entry.owner, .grantee = entry.grantee, .flags = entry.flags, .options = entry.grant_flags, .original = index });
                 owner_present = owner_present or (entry.owner == graph.owner and entry.grantee == graph.owner);
             }
-            if (!owner_present) graph.add(.{ .grantor = graph.owner, .grantee = graph.owner, .flags = CO.priv_execute, .options = 0 });
+            if (!owner_present) {
+                graph.add(.{ .grantor = graph.owner, .grantee = graph.owner, .flags = CO.priv_execute, .options = 0 });
+                // initdb's GRANT EXECUTE ... TO pg_monitor, until the ACL
+                // is first changed (the change stores it as a row).
+                if (CO.monitorRoutine(oid)) graph.add(.{ .grantor = graph.owner, .grantee = CO.role_pg_monitor, .flags = CO.priv_execute, .options = 0 });
+            }
             return graph;
         }
 

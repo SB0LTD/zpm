@@ -635,7 +635,11 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // pg_database entry at index `x` (`a`: the session's database name);
     // integer -1 for an index with no visible entry, null_value past the
     // last index.
-    tablespace_database };
+    tablespace_database,
+    // EXECUTE on restricted built-in routine `x` (`a`: its name) for the
+    // current role: 42501 "permission denied for function" when not held
+    // (round 19, types lane).
+    builtin_execute };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
