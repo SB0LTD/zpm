@@ -1085,8 +1085,20 @@ pub fn Exec(comptime config: types.Config) type {
                 var node = p.function;
                 while (node != none) : (node = self.pool.nodes[node].next) {
                     if (count == lists.len) return error.StatementTooComplex;
-                    const child = &self.plans.items[@intCast(self.pool.nodes[node].integer)];
-                    lists[count] = try self.tableFunction(child, outer);
+                    const child_id: u16 = @intCast(self.pool.nodes[node].integer);
+                    const child = &self.plans.items[child_id];
+                    // ExecReScanFunctionScan: a LATERAL ROWS FROM runs again
+                    // for each outer row only the functions whose arguments
+                    // changed; the others' rows are kept.
+                    const kept = p.correlated and !child.correlated and (outer == null or outer.?.frame == null);
+                    if (kept) {
+                        const cache = &self.work.cache[child_id];
+                        if (!cache.valid) {
+                            cache.rows = try self.persist(try self.tableFunction(child, outer), child.count);
+                            cache.valid = true;
+                        }
+                        lists[count] = cache.rows;
+                    } else lists[count] = try self.tableFunction(child, outer);
                     widths[count] = child.count;
                     longest = @max(longest, lists[count].count);
                     count += 1;
@@ -5200,7 +5212,11 @@ pub fn Exec(comptime config: types.Config) type {
                 const judged_before = judged.*;
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
-                const lateral = source.lateral and end == j;
+                const tracks = source.join == .right or source.join == .full;
+                // The nullable side of a RIGHT or FULL join reads no item
+                // before it (check_lateral_ref_ok, bound so), only blocks
+                // further out: it runs once, under this block's context.
+                const lateral = source.lateral and end == j and !tracks;
                 // WHERE conjuncts over the items before a LATERAL item are
                 // judged before it runs for a left tuple: a tuple they
                 // reject yields no row of the result, whatever the item
@@ -5241,13 +5257,11 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
                 } else if (end == j) {
-                    right = try self.leafTuples(p, j, try self.sourceRows(source, outer, false, j, none));
+                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, none));
                 } else {
                     var group_judged: ?usize = null;
                     right = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
                 }
-                const tracks = source.join == .right or source.join == .full;
-                if (lateral and tracks) return error.InvalidColumnReference;
                 const outer_join = source.join == .left or source.join == .full;
                 // PostgreSQL's nested loop of a two-item cross join runs the
                 // item with the larger estimate outermost (crossOuterSecond).

@@ -17512,6 +17512,15 @@ pub fn Binder(comptime config: types.Config) type {
             return p.correlated or p.decor.count != 0;
         }
 
+        /// The block may read a column of the block it is evaluated in. One
+        /// that reads only blocks further out has the same rows for every
+        /// tuple of its FROM siblings.
+        fn readsParent(p: *const Plan) bool {
+            if (p.param_count == param_overflow) return true;
+            for (p.params[0..p.param_count]) |param| if (param.level == 1) return true;
+            return false;
+        }
+
         /// The composite type under domain `oid` (0: no domain over one).
         fn domainComposite(context: *const Context, oid: u32) u32 {
             const typed = routineValueType(context, oid, -1) orelse return 0;
@@ -24085,7 +24094,7 @@ pub fn Binder(comptime config: types.Config) type {
                     source.plan = rel.plan;
                     rel.name = toName(context, item.name);
                     source.lateral = plans.items[rel.plan].correlated;
-                    if (source.lateral and (item.join == .right or item.join == .full)) {
+                    if (source.lateral and (item.join == .right or item.join == .full) and readsParent(&plans.items[rel.plan])) {
                         // check_lateral_ref_ok: at the reference (42P10).
                         if (outerColumnRef(context, item.function)) |ref| if (ref.relation < scope.rel_count) {
                             const name = scope.rels[ref.relation].name;
@@ -24114,7 +24123,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (item.join_alias) rel.join_query = item.query;
                     // PostgreSQL: the combining JOIN type must be INNER or
                     // LEFT for a LATERAL reference (42P10).
-                    if (source.lateral and (item.join == .right or item.join == .full)) return error.InvalidColumnReference;
+                    if (source.lateral and (item.join == .right or item.join == .full) and readsParent(&plans.items[rel.plan])) return error.InvalidColumnReference;
                 } else if (item.query != none) {
                     // Derived tables are not LATERAL: they see enclosing blocks
                     // only; an expanded view sees neither (it is a stored query).
