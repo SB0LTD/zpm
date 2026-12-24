@@ -1712,6 +1712,11 @@ fn generatedAndRouting() !void {
     // CheckAttributeType (CHKATYPE_IS_VIRTUAL).
     try run("CREATE DOMAIN gdom AS int CHECK (VALUE < 10)");
     try rejectsSaying("CREATE TABLE gd1 (a int, b gdom GENERATED ALWAYS AS (a * 2) VIRTUAL)", error.UnsupportedStatement, "virtual generated column \"b\" cannot have a domain type", null, "SELECT count(*) FROM pg_class WHERE relname = 'gd1'", "0");
+    // check_virtual_generated_security: built-in functions and types only.
+    try run("CREATE FUNCTION gvf(a int) RETURNS int AS $$ SELECT a * 3 $$ IMMUTABLE LANGUAGE SQL");
+    try rejectsSaying("CREATE TABLE gu1 (a int, b int GENERATED ALWAYS AS (gvf(a)) VIRTUAL)", error.UnsupportedStatement, "generation expression uses user-defined function", "Virtual generated columns that make use of user-defined functions are not yet supported.", "SELECT count(*) FROM pg_class WHERE relname = 'gu1'", "0");
+    try rejectsSaying("CREATE TABLE gu2 (a gdom, b gdom, c int GENERATED ALWAYS AS (greatest(a, b)) VIRTUAL)", error.UnsupportedStatement, "generation expression uses user-defined type", "Virtual generated columns that make use of user-defined types are not yet supported.", "SELECT count(*) FROM pg_class WHERE relname = 'gu2'", "0");
+    try run("CREATE TABLE gu3 (a int, b int GENERATED ALWAYS AS (gvf(a)) STORED)");
     // ADD COLUMN keeps VIRTUAL.
     try run("CREATE TABLE gadd (a int)");
     try run("ALTER TABLE gadd ADD COLUMN b int GENERATED ALWAYS AS (a * 3) VIRTUAL");

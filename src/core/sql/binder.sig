@@ -9552,6 +9552,7 @@ pub fn Binder(comptime config: types.Config) type {
                 generatedReferences(&sub, assigned, table) catch |err| return shiftedPosition(context, err, base);
                 try simplifyGenerated(&sub, assigned);
                 if (!immutableGenerated(&sub, assigned)) return fail(context, error.InvalidObjectDefinition).message("generation expression is not immutable", .{}).raise();
+                if (column.virtual) virtualGeneratedSecurity(&sub, assigned) catch |err| return shiftedPosition(context, err, base);
             }
             // Store an index, never a pointer into temporary CREATE metadata.
             for (context.pool.nodes[start..context.pool.len]) |*n| {
@@ -9738,6 +9739,40 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) try generatedReferences(context, item, table);
             } else try generatedReferences(context, n.b, table);
+        }
+
+        /// check_virtual_generated_security (PostgreSQL 18): a virtual
+        /// generated column's expression uses built-in functions and types
+        /// only (0A000 at the first offending node, top down).
+        fn virtualGeneratedSecurity(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .function and n.func == .routine) {
+                const builder = if (expressionStart(context, id)) |offset| failAt(context, error.UnsupportedStatement, offset) else fail(context, error.UnsupportedStatement);
+                return builder.message("generation expression uses user-defined function", .{})
+                    .detail("Virtual generated columns that make use of user-defined functions are not yet supported.", .{}).raise();
+            }
+            if (userTypedNode(context, id)) {
+                const builder = if (expressionStart(context, id)) |offset| failAt(context, error.UnsupportedStatement, offset) else fail(context, error.UnsupportedStatement);
+                return builder.message("generation expression uses user-defined type", .{})
+                    .detail("Virtual generated columns that make use of user-defined types are not yet supported.", .{}).raise();
+            }
+            try virtualGeneratedSecurity(context, n.a);
+            try virtualGeneratedSecurity(context, n.c);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try virtualGeneratedSecurity(context, item);
+            } else try virtualGeneratedSecurity(context, n.b);
+        }
+
+        /// exprType of a node is a user type: a domain, enum, composite or
+        /// user base type; GREATEST / LEAST over one takes its type
+        /// (select_common_type of equal inputs).
+        fn userTypedNode(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            if (n.nominal != 0 or n.ty == .enum_value or (n.ty == .record and n.typmod > 0) or types.userBaseType(n.ty)) return true;
+            if (n.kind == .function and (n.func == .greatest or n.func == .least) and n.b != none) return userTypedNode(context, n.b);
+            return false;
         }
 
         fn knownNull(context: *const Context, id: u16) bool {
