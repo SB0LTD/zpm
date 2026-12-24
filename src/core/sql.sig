@@ -35849,7 +35849,9 @@ pub fn Database(comptime config: Config) type {
                 if (origin != S.added_column and alter.rewrites[column] != ast.none) changes = true;
             }
             for (0..source.column_count) |column| changes = changes or !kept[column];
-            const row_routine = changes and self.rowTypeRoutine(source, snap);
+            var row_usage: B.ColumnUsage = .{ .table = alter.table };
+            if (changes) self.rowTypeRoutines(source, &row_usage, snap);
+            const row_routine = row_usage.row_routine_count != 0;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
@@ -35857,7 +35859,7 @@ pub fn Database(comptime config: Config) type {
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
                 if (!depends and !row_routine) continue;
-                var columns_used: B.ColumnUsage = .{ .table = alter.table, .row_type = if (row_routine) row_types.rowTypeOf(source.oid) else 0 };
+                var columns_used = row_usage;
                 if (depends) {
                     try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
                 } else {
@@ -36035,15 +36037,23 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// A live routine returns `table`'s row type (its columns are a
-        /// function RTE's in a view reading it; process_function_rte_ref).
-        fn rowTypeRoutine(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
-            if (!row_types.hasRowType(table.relkind)) return false;
+        /// Routines returning `table`'s row type (its composite, or the
+        /// TABLE columns a `rowtype` routine keeps while they are still the
+        /// table's), into `into` (a view reading one
+        /// in FROM depends on the columns it reads; process_function_rte_ref).
+        fn rowTypeRoutines(self: *const Self, table: *const S.Table, into: *B.ColumnUsage, snap: Snapshot) void {
+            if (!row_types.hasRowType(table.relkind)) return;
             const row_type = row_types.rowTypeOf(table.oid);
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                if (routine.live and routine.out_count == 0 and routine.return_oid == row_type and routine.stamp.visible(snap)) return true;
+                if (!routine.live or !routine.stamp.visible(snap)) continue;
+                const same = if (routine.out_count == 0) routine.return_oid == row_type else routine.rowtype and routine.out_count == table.column_count and (for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (!types.same(routine.out_names[index].slice(), column.name.slice()) or routine.out_oids[index] != types.typeOid(column.data_type)) break false;
+                } else true);
+                if (!same) continue;
+                if (into.row_routine_count == into.row_routines.len) return;
+                into.row_routines[into.row_routine_count] = routine.oid;
+                into.row_routine_count += 1;
             }
-            return false;
         }
 
         /// Binds view `view`'s stored query as a nested statement, recording

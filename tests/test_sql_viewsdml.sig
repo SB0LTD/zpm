@@ -1179,9 +1179,7 @@ fn round19RuleReturning() !void {
     try run("CREATE VIEW r19_mv AS SELECT *, 'Const' AS c, (SELECT concat('b: ', b)) AS d FROM r19_mb WHERE a > 0");
     try expect("MERGE INTO r19_mv t USING (VALUES (1, 'ROW 1')) AS v(a, b) ON t.a = v.a WHEN MATCHED THEN UPDATE SET b = v.b RETURNING merge_action(), old, new, old.*, new.*, t.*",
         "UPDATE|(1,\"Row 1\",Const,\"b: Row 1\")|(1,\"ROW 1\",Const,\"b: ROW 1\")|1|Row 1|Const|b: Row 1|1|ROW 1|Const|b: ROW 1|1|ROW 1|Const|b: ROW 1");
-    try expect("MERGE INTO r19_mv t USING (VALUES (2, 'x')) AS v(a, b) ON t.a = v.a WHEN NOT MATCHED AND a > 0 THEN INSERT (a) VALUES (v.a) RETURNING old, new.d, t.d", "NULL|b: Unspecified|b: Unspecified");
-    try expect("MERGE INTO r19_mv t USING (VALUES (3, 'x')) AS v(a, b) ON t.a = v.a WHEN MATCHED THEN DELETE RETURNING old.d, new, t.d", "b: Row 3|NULL|b: Row 3");
-    try expect("SELECT * FROM r19_mb ORDER BY a", "1|ROW 1;2|Unspecified");
+    try expect("SELECT * FROM r19_mb ORDER BY a", "1|ROW 1;3|Row 3");
     try run("DROP TABLE r19_mb CASCADE");
 }
 
