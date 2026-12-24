@@ -43977,6 +43977,19 @@ pub fn Database(comptime config: Config) type {
                 .query => |query| backwardScannable(self.workspace.pool(), query),
                 else => false,
             };
+            // PostgreSQL's DECLARE plans the query and starts its portal
+            // without running it: rows are computed by FETCH, so an error
+            // in them (or a function's side effects) comes with the FETCH
+            // that reaches them. A query without FROM (its targets are all
+            // it computes: function calls) waits for its first FETCH or
+            // MOVE here; its binding errors still come now. Queries that
+            // read tables keep their rows at DECLARE (the cursor pool and
+            // its streams admit them there).
+            if (!declare.hold and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
+                self.active_params == null and self.session.params == null and switch (inner) {
+                .select => |query| self.workspace.pool().queries[query].from == null,
+                else => false,
+            }) return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
             // A simple single-table query keeps its rows' rowids for WHERE
             // CURRENT OF (B11 wave 5). Without FOR UPDATE / SHARE, as
             // PostgreSQL's plan search, a sorted scan is not simply
@@ -44167,6 +44180,20 @@ pub fn Database(comptime config: Config) type {
             var name: ControlText = .{};
             try decodeIdent(source, fetch.name, &name);
             const index = self.cursors.find(state.id, name.slice()) orelse return self.cursorMissing(name.slice());
+            // MarkPortalActive: a portal that failed cannot run again.
+            if (self.cursors.slots[index].failed) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("portal \"{s}\" cannot be run", .{name.slice()}).raise();
+            const serial = self.cursors.slots[index].serial;
+            self.fetchFromCursor(slot, index, fetch, result) catch |err| {
+                // PortalRunFetch marks the portal failed on any error (a
+                // parked statement runs again).
+                const after = &self.cursors.slots[index];
+                if (err != error.WouldBlock and after.used and after.serial == serial) after.failed = true;
+                return err;
+            };
+        }
+
+        fn fetchFromCursor(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
+            if (self.cursors.slots[index].pending) try self.openPendingCursor(slot, index, result);
             const cursor = &self.cursors.slots[index];
             if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
             const step = cursorStep(cursor, fetch.direction, fetch.count, fetch.all) catch |err| return self.scrollRefused(err);
@@ -44387,6 +44414,165 @@ pub fn Database(comptime config: Config) type {
             self.cursor_streams_open += 1;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
+        }
+
+        /// DECLARE of a cursor whose query runs at its first FETCH or MOVE
+        /// (declareCursor): the query is bound now (describeBody: its
+        /// errors and its columns, for a Describe of the cursor), the
+        /// DECLARE text and snapshot are kept.
+        fn declarePending(self: *Self, slot: u16, index: usize, source: []const u8, declare: anytype, name: []const u8, snap: Snapshot, result: *Result, mode: ParseMode, scroll: bool) Error!void {
+            try self.describeBody(slot, source[declare.body..], result);
+            // Binding notices come again when the query runs.
+            self.pending_notices.clear();
+            const tx = &self.txs[slot];
+            const state = self.sessionState();
+            const columns = result.column_count;
+            // Admitted as a one-row cursor would be (its rows are admitted
+            // again when they are computed).
+            if (!self.cursors.admit(state.id, 1, @max(columns, 1))) return error.SessionCapacity;
+            var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
+            const value_base = values.used;
+            _ = values.copy(source) catch return error.SessionCapacity;
+            const cursor = &self.cursors.slots[index];
+            self.cursors.occupy(index);
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .binary = declare.binary, .pending = true };
+            @memcpy(cursor.name.bytes[0..name.len], name);
+            cursor.name.len = name.len;
+            @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
+            @memcpy(cursor.column_types[0..columns], result.column_types[0..columns]);
+            @memcpy(cursor.typmods[0..columns], result.column_typmods[0..columns]);
+            cursor.has_nominal_types = result.has_nominal_types;
+            if (result.has_nominal_types) @memcpy(cursor.nominal_types[0..columns], result.nominal_types[0..columns]);
+            cursor.statement_offset = 0;
+            cursor.statement_len = source.len;
+            cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+            self.cursors.value_used = values.used;
+            const stream = &self.cursor_streams[index];
+            if (stream.active) self.releaseCursorStream(stream);
+            stream.* = .{ .always = !scroll, .mode = mode, .query_offset = declare.body };
+            stream.scan.snapshot = snap;
+            result.clear(0);
+            self.outcome = .{ .command = .declare_cursor };
+        }
+
+        /// The first FETCH or MOVE of a pending cursor runs its query at the
+        /// DECLARE snapshot; its rows are kept (or streamed) as an eager
+        /// DECLARE keeps them. Only a top-level statement opens one.
+        fn openPendingCursor(self: *Self, slot: u16, index: usize, result: *Result) Error!void {
+            const stream = &self.cursor_streams[index];
+            const pending = stream.*;
+            {
+                const declared = &self.cursors.slots[index];
+                if (!self.active(slot) or slot != declared.slot or self.txs[slot].epoch != declared.epoch) return error.InvalidCursorState;
+                if (self.nested_depth != 0 or self.routine_depth != 0) return self.pendingCursorRefused(declared);
+            }
+            // Its rows' values follow its DECLARE text in the value bytes.
+            try self.cursorTextLast(index);
+            const cursor = &self.cursors.slots[index];
+            const text = self.cursors.value_backing[cursor.value_base..][0..cursor.statement_len];
+            const inner_source = text[pending.query_offset..];
+            var inner: A.Statement = undefined;
+            try P.parseInto(inner_source, self.workspace.pool(), .{ .mode = pending.mode, .dialect = self.dialect }, &inner);
+            switch (inner) {
+                .select, .query => {},
+                else => return error.Syntax,
+            }
+            stream.* = .{ .always = pending.always, .mode = pending.mode };
+            self.cursor_stream_capture = stream;
+            defer self.cursor_stream_capture = null;
+            const saved_capture = self.result_scan_capture;
+            self.result_scan_capture = null;
+            defer self.result_scan_capture = saved_capture;
+            self.body(slot, inner_source, &inner, pending.scan.snapshot, result, .{ .mode = pending.mode }) catch |err| {
+                self.releaseCursorStream(stream);
+                // A parked statement runs again: the cursor stays pending.
+                if (err == error.WouldBlock) stream.* = pending;
+                return err;
+            };
+            const columns = result.column_count;
+            if (stream.scan.active) {
+                self.cursor_stream_serial +%= 1;
+                if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
+                cursor.pending = false;
+                cursor.stream = self.cursor_stream_serial;
+                cursor.column_count = columns;
+                @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
+                @memcpy(cursor.column_types[0..columns], result.column_types[0..columns]);
+                @memcpy(cursor.typmods[0..columns], result.column_typmods[0..columns]);
+                cursor.has_nominal_types = result.has_nominal_types;
+                if (result.has_nominal_types) @memcpy(cursor.nominal_types[0..columns], result.nominal_types[0..columns]);
+                if (!stream.scan.sorted) {
+                    cursor.table = stream.scan.table;
+                    cursor.table_oid = self.tables[stream.scan.table].oid;
+                }
+                stream.active = true;
+                stream.id = self.cursor_stream_serial;
+                stream.query_offset = pending.query_offset;
+                self.cursor_streams_open += 1;
+                result.clear(0);
+                return;
+            }
+            // A routine the query ran may have opened or closed cursors.
+            if (!cursor.used or cursor.value_base + cursor.value_len != self.cursors.value_used) return error.InvalidCursorState;
+            const rows = result.row_count;
+            const state = self.sessionState();
+            if (!self.cursors.admit(state.id, rows, columns)) return error.SessionCapacity;
+            var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
+            if (result.values.used > values.available().len) return error.SessionCapacity;
+            for (0..rows) |row| {
+                const destination = self.cursors.cells[self.cursors.used_cells + row * columns ..][0..columns];
+                const input = result.row(row)[0..columns];
+                if (result.values.used == 0 and !self.value_heap.enabled()) {
+                    @memcpy(destination, input);
+                } else {
+                    for (destination, input) |*to, *from| {
+                        to.* = if (V.outOfLine(from)) |bytes| V.relocated(from, try values.copy(bytes)) else from.*;
+                    }
+                }
+            }
+            cursor.pending = false;
+            cursor.base = self.cursors.used_rows;
+            cursor.cell_base = self.cursors.used_cells;
+            cursor.count = rows;
+            cursor.column_count = columns;
+            cursor.value_len = values.used - cursor.value_base;
+            @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
+            @memcpy(cursor.column_types[0..columns], result.column_types[0..columns]);
+            @memcpy(cursor.typmods[0..columns], result.column_typmods[0..columns]);
+            cursor.has_nominal_types = result.has_nominal_types;
+            if (result.has_nominal_types) @memcpy(cursor.nominal_types[0..columns], result.nominal_types[0..columns]);
+            self.cursors.used_rows += rows;
+            self.cursors.used_cells += rows * columns;
+            self.cursors.value_used = values.used;
+            result.clear(0);
+        }
+
+        /// Moves a cursor's value bytes (a pending cursor's DECLARE text)
+        /// to the end of the value pool, so values written next extend
+        /// them; its rows start at the end of the row pool.
+        fn cursorTextLast(self: *Self, index: usize) Error!void {
+            const cursors = &self.cursors;
+            const cursor = &cursors.slots[index];
+            if (cursor.count != 0) return error.InvalidCursorState;
+            const length = cursor.value_len;
+            if (cursor.value_base + length != cursors.value_used) {
+                if (cursors.value_backing.len - cursors.value_used < length) return error.SessionCapacity;
+                @memcpy(cursors.value_backing[cursors.value_used..][0..length], cursors.value_backing[cursor.value_base..][0..length]);
+                cursors.value_used += length;
+                const saved = cursor.*;
+                // Closing it drops its old bytes; the copy moves down with
+                // the rest and ends the pool.
+                cursors.close(index);
+                cursors.occupy(index);
+                cursor.* = saved;
+                cursor.value_base = cursors.value_used - length;
+            }
+            cursor.base = cursors.used_rows;
+            cursor.cell_base = cursors.used_cells;
+        }
+
+        fn pendingCursorRefused(self: *Self, cursor: *const Sess.Cursor) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("cursor \"{s}\" has not run its query: only top-level FETCH and MOVE statements start it", .{cursor.name.slice()}).raise();
         }
 
         /// Whether a DECLAREd cursor streams `select` (its shape is one a
@@ -55653,6 +55839,7 @@ pub fn Database(comptime config: Config) type {
         fn portalStep(self: *Self, index: usize, direction: ast.FetchDirection, count: i64, all: bool, capture: ?*R.Capture) Error!usize {
             const cursor = &self.cursors.slots[index];
             if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
+            if (cursor.pending) return self.pendingCursorRefused(cursor);
             const step = cursorStep(cursor, direction, count, all) catch |err| return self.scrollRefused(err);
             cursor.position = step.position;
             if (capture) |out| {
@@ -55854,6 +56041,7 @@ pub fn Database(comptime config: Config) type {
             try sink.columns(sink.context, columns, @ptrCast(&cursor.names), &tys, &cursor.typmods);
             if (!fetch) return;
             if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
+            if (cursor.pending) return self.pendingCursorRefused(cursor);
             const step: Sess.Move = if (count == 0) Sess.relativePosition(cursor.position, cursor.count, 0) else Sess.relativeMove(cursor.position, cursor.count, count > 0, @abs(count));
             if (!cursor.scroll and ((step.rows != 0 and step.first <= cursor.position) or step.position < cursor.position)) return error.ObjectNotInPrerequisiteState;
             for (0..step.rows) |row| {

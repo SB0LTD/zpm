@@ -618,6 +618,14 @@ pub fn Sessions(comptime config: types.Config) type {
             /// DECLARE ... BINARY (pg_cursors.is_binary; rows still go out
             /// in the client's format).
             binary: bool = false,
+            /// DECLARE bound its query but did not run it (PortalStart
+            /// without a run): the first FETCH or MOVE runs it at the
+            /// DECLARE snapshot (Database.cursor_streams keeps that
+            /// snapshot, the parse mode and the query's offset).
+            pending: bool = false,
+            /// A FETCH or MOVE failed in it (MarkPortalFailed): it can no
+            /// longer run, even after ROLLBACK TO a savepoint it outlived.
+            failed: bool = false,
             /// pg_cursors (E121-08): the DECLARE text, kept in the cursor's
             /// value bytes at this offset from value_base, and its time.
             statement_offset: usize = 0,

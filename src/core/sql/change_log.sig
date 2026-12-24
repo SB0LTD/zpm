@@ -2777,7 +2777,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .primary => {
                         primary_entries += 1;
                         if (constraint.column_count == 0 or !includeText(&constraint, out.count) or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
-                        if (constraint.column_count == 1) {
+                        // A DEFERRABLE key never flags its column (the
+                        // binder marks only an immediate one-column key).
+                        if (constraint.column_count == 1 and !constraint.deferrable) {
                             if (flagged != constraint.columns[0]) return error.InvalidChangeRecord;
                         } else {
                             if (flagged != null) return error.InvalidChangeRecord;

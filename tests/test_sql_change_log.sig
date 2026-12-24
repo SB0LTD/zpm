@@ -785,6 +785,31 @@ fn lateCompositePrimaryKey() !void {
     try check(try integer(&duplicates, "SELECT sum(v) FROM t") == 3);
 }
 
+/// A DEFERRABLE one-column PRIMARY KEY (the binder flags no column as the
+/// table's immediate key) replays (it was InvalidChangeRecord); the restored
+/// key still rejects a duplicate.
+fn deferrablePrimaryKey() !void {
+    var db: DB = .{};
+    var log: Log = .{};
+    const define = try db.begin();
+    try run(&db, define, "CREATE TABLE t(id INTEGER PRIMARY KEY DEFERRABLE, v INTEGER)");
+    try run(&db, define, "INSERT INTO t VALUES (1,3),(2,4)");
+    try log.commit(&db, define);
+    const deferred = try db.begin();
+    try run(&db, deferred, "CREATE TABLE u(a INTEGER, b INTEGER, PRIMARY KEY (a, b) DEFERRABLE INITIALLY DEFERRED)");
+    try run(&db, deferred, "INSERT INTO u VALUES (1,1),(1,2)");
+    try log.commit(&db, deferred);
+
+    var recovered: DB = .{};
+    try log.replay(&recovered);
+    try check(try integer(&recovered, "SELECT sum(v) FROM t") == 7);
+    try check(try integer(&recovered, "SELECT count(*) FROM u") == 2);
+    var result: DB.Result = .{};
+    if (recovered.execute("INSERT INTO t VALUES (2,5)", &result)) |_| {
+        return error.RestoredDeferrableAcceptedDuplicate;
+    } else |_| try check(try integer(&recovered, "SELECT count(*) FROM t") == 2);
+}
+
 /// Replay still rejects genuine OID conflicts atomically: a used table, key
 /// index or sequence OID, an OID below first_oid or at the top, and two
 /// creates of one OID in a record. An unused OID below the counter is
@@ -1158,6 +1183,7 @@ pub fn main(init: std.process.Init) !void {
     try addIdentityToColumn();
     try multipleIdentityColumns();
     try lateCompositePrimaryKey();
+    try deferrablePrimaryKey();
     try oidConflicts();
     try keyedIndexCollision();
     try explicitPrimaryIdentity();
