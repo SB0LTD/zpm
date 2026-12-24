@@ -24489,9 +24489,22 @@ pub fn Database(comptime config: Config) type {
         /// ON CONFLICT DO UPDATE through views: the conflicting row must be
         /// visible through each of them, innermost first (55000).
         fn viewConflictChecks(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            if (self.workspace.view_check_count == 0 or table_slot != self.workspace.view_check_table) return;
+            if (self.workspace.view_check_count == 0) return;
+            const base = self.workspace.view_check_table;
+            // A conflicting row in a partition of the view's partitioned
+            // base: the quals read the base's column numbering (the
+            // rewriter's conflict check is translated per partition).
+            var base_cells: E.Row = undefined;
+            var row = cells;
+            if (table_slot != base) {
+                if (self.tables[base].relkind != 'p' or !self.descends(table_slot, base)) return;
+                if (sameLayout(&self.tables[table_slot], &self.tables[base])) {
+                    base_cells = cells.*;
+                } else remapRow(&self.tables[table_slot], &self.tables[base], cells, &base_cells);
+                row = &base_cells;
+            }
             var sub = ctx.*;
-            sub.row = cells;
+            sub.row = row;
             var at = self.workspace.view_check_count;
             while (at > 0) {
                 at -= 1;

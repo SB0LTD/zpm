@@ -1142,6 +1142,20 @@ fn round19RuleReturning() !void {
     try expect("DELETE FROM r19_v2 WHERE a = 3 RETURNING old.*, new.*", "3|Row three|NULL|NULL");
     try expect("SELECT * FROM r19_v2 ORDER BY a", "1|Row 1;2|Row 2");
     try run("DROP TABLE r19_b CASCADE");
+    // ON CONFLICT DO UPDATE through a view over a partitioned table whose
+    // partition orders its columns otherwise (updatable_views.sql
+    // uv_upsert_ptv): the conflicting row must be visible through the
+    // view (WCO_VIEW_CONFLICT_CHECK, 55000), read in the base's numbering.
+    try run("create table r19_up (id int primary key, secret int, vis boolean) partition by range (id)");
+    try run("create table r19_up1 (vis boolean, secret int, id int not null)");
+    try run("alter table r19_up attach partition r19_up1 for values from (0) to (100)");
+    try run("insert into r19_up values (1, 111, false), (2, 222, true)");
+    try run("create view r19_upv as select * from r19_up where vis");
+    try fails("insert into r19_upv values (1, 0, true) on conflict (id) do update set secret = 0 returning *", "conflicting row is not visible through view \"r19_upv\"", null, null);
+    try expect("insert into r19_upv values (2, 0, true) on conflict (id) do update set secret = 333 returning *", "2|333|t");
+    try expect("select * from r19_up order by id", "1|111|f;2|333|t");
+    try run("drop view r19_upv");
+    try run("drop table r19_up");
 }
 
 pub fn main() !void {
