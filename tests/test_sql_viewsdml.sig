@@ -1121,7 +1121,31 @@ fn round18InsteadReturning() !void {
     try run("DROP FUNCTION r18_cv_fn()");
 }
 
+/// Round 19 (views lane): RETURNING old.* / new.* of a statement an
+/// unconditional INSTEAD rule with RETURNING answers (updatable_views.sql
+/// "view on top of view with rules", PostgreSQL 18.7's rows): an INSERT
+/// action has no OLD, a DELETE no NEW, an UPDATE's OLD is the action's
+/// RETURNING list read with its target's old values.
+fn round19RuleReturning() !void {
+    try run("CREATE TABLE r19_b (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r19_b SELECT i, 'Row ' || i FROM generate_series(-2, 2) g(i)");
+    try run("CREATE VIEW r19_v1 AS SELECT * FROM r19_b WHERE a > 0 OFFSET 0");
+    try run("CREATE VIEW r19_v2 AS SELECT * FROM r19_v1 WHERE a < 10");
+    try run("CREATE RULE r19_v1_ins AS ON INSERT TO r19_v1 DO INSTEAD INSERT INTO r19_b VALUES (NEW.a, NEW.b) RETURNING *");
+    try run("CREATE RULE r19_v1_upd AS ON UPDATE TO r19_v1 DO INSTEAD UPDATE r19_b SET b = NEW.b WHERE a = OLD.a RETURNING NEW.*");
+    try run("CREATE RULE r19_v1_del AS ON DELETE TO r19_v1 DO INSTEAD DELETE FROM r19_b WHERE a = OLD.a RETURNING OLD.*");
+    try expect("INSERT INTO r19_v2 VALUES (3, 'Row 3') RETURNING old.*, new.*", "NULL|NULL|3|Row 3");
+    try expect("UPDATE r19_v2 SET b = 'R3' WHERE a = 3 RETURNING old.*, new.*", "3|R3|3|R3");
+    try run("DROP RULE r19_v1_upd ON r19_v1");
+    try run("CREATE RULE r19_v1_upd AS ON UPDATE TO r19_v1 DO INSTEAD UPDATE r19_b SET b = NEW.b WHERE a = OLD.a RETURNING *");
+    try expect("UPDATE r19_v2 SET b = 'Row three' WHERE a = 3 RETURNING old.*, new.*", "3|R3|3|Row three");
+    try expect("DELETE FROM r19_v2 WHERE a = 3 RETURNING old.*, new.*", "3|Row three|NULL|NULL");
+    try expect("SELECT * FROM r19_v2 ORDER BY a", "1|Row 1;2|Row 2");
+    try run("DROP TABLE r19_b CASCADE");
+}
+
 pub fn main() !void {
+    try round19RuleReturning();
     try round18InsteadReturning();
     try viewBelowInstead();
     try deparseRound13();

@@ -4427,6 +4427,10 @@ pub fn Database(comptime config: Config) type {
         /// across partitions logs a delete and an insert).
         family_root: ?usize = null,
         family_returning: CommandTag = .none,
+        /// An INSTEAD UPDATE rule action answering a view statement's
+        /// RETURNING (applyRuleActions): its first row again with the
+        /// action target's OLD image, for the statement's old.*.
+        rule_old_returning: ?*RuleOldReturning = null,
         /// MERGE ... RETURNING: the running statement's rows (mergeReturn)
         /// and, once done, where they are in the query workspace.
         merge_returned: ?*MergeReturned = null,
@@ -9181,6 +9185,17 @@ pub fn Database(comptime config: Config) type {
                     };
                     if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
+                    if (comptime config.relations >= 3) if (self.rule_old_returning) |old| if (!old.filled and old.depth == self.routine_depth) {
+                        // The rule action's RETURNING once more with its
+                        // target's OLD image (no old row: NULLs).
+                        old.filled = true;
+                        const image = ctx.row;
+                        defer ctx.row = image;
+                        ctx.row = ctx.tuple[1];
+                        if (ctx.row != null) for (list.targets[0..@min(width, old.cells.len)], 0..) |id, column| {
+                            old.cells[column] = try ownCell(try E.eval(&ctx, id));
+                        };
+                    };
                 }
                 row += 1;
             }
@@ -51913,6 +51928,13 @@ pub fn Database(comptime config: Config) type {
         /// RETURNING list (rewriteHandler's RETURNING substitution).
         const RuleReturn = struct { source: []const u8, list: *const B.Returning, staged: *ViewStaging, capacity: usize };
 
+        /// rewriteHandler's ReplaceVarsFromTargetList with a returning type
+        /// (PostgreSQL 18, SetVarReturningType): the view statement's old.*
+        /// reads the rule action's RETURNING list with the action target's
+        /// old values. returnRows fills it for the action statement run at
+        /// routine depth `depth` (not a trigger's statement deeper down).
+        const RuleOldReturning = struct { cells: [config.columns]Cell = @splat(.null_value), depth: usize, filled: bool = false };
+
         /// The rule actions of one row: each rule whose qualification holds
         /// runs its statements in order. `count` collects the rows of the
         /// last INSTEAD action of `kind` ('3' INSERT, '2' UPDATE, '4' DELETE).
@@ -51955,13 +51977,36 @@ pub fn Database(comptime config: Config) type {
                     // statement's RETURNING (one row per action run).
                     var capture: R.Capture = .{};
                     const returns = returning != null and rule.instead and rule.where.len == 0 and ruleTextReturns(text);
-                    const rows = try self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
+                    // RETURNING old.* / new.* of the statement read the
+                    // action's row as its OLD / NEW (rewriteHandler,
+                    // PostgreSQL 18): an INSERT action has no OLD, a DELETE
+                    // no NEW; an UPDATE's OLD is its RETURNING list with the
+                    // target's old values.
+                    const action_update = types.keyword(word, "update");
+                    var old_returning: RuleOldReturning = .{ .depth = self.routine_depth + 1 };
+                    const saved_old_returning = self.rule_old_returning;
+                    if (returns and action_update) self.rule_old_returning = &old_returning;
+                    const ran = self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
+                    self.rule_old_returning = saved_old_returning;
+                    const rows = try ran;
                     if (returns and capture.rows != 0 and capture.count != 0) {
                         const out = returning.?;
                         var row: E.Row = @splat(.null_value);
+                        var old_row: E.Row = @splat(.null_value);
                         const width = @min(capture.count, self.tables[table_index].column_count);
-                        for (0..width) |column| row[column] = capture.cells[column];
-                        try self.stageReturning(out.source, out.list, &row, .{ null, null }, out.staged, out.capacity);
+                        for (0..width) |column| {
+                            row[column] = capture.cells[column];
+                            old_row[column] = old_returning.cells[column];
+                        }
+                        const images: [2]?*const E.Row = if (types.keyword(word, "insert"))
+                            .{ null, &row }
+                        else if (types.keyword(word, "delete"))
+                            .{ &row, null }
+                        else if (action_update and old_returning.filled)
+                            .{ &old_row, &row }
+                        else
+                            .{ null, null };
+                        try self.stageReturning(out.source, out.list, &row, images, out.staged, out.capacity);
                     }
                     if (!rule.instead) continue;
                     if (!same_kind) continue;
