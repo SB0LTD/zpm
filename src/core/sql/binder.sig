@@ -23608,6 +23608,7 @@ pub fn Binder(comptime config: types.Config) type {
                 on = try bindCondition(context, scope, item.on, .join_condition);
             }
             p.sources[k].on = on;
+            if (on != none and last == k and item.lateral and p.sources[k].lateral and (item.join == .inner or item.join == .left)) try keyLateralBlock(context, p, k);
             if (p.sources[k].table) |table| if ((item.join == .inner or item.join == .left) and last == k and !p.general_join) {
                 p.sources[k].probe = joinProbe(context, table, on, k);
                 if (p.sources[k].probe == none) {
@@ -23620,6 +23621,61 @@ pub fn Binder(comptime config: types.Config) type {
             // Its constituent relation names still qualify their tableoid.
             if (item.join != .first and !item.comma_separated) {
                 for (scope.rels[first .. last + 1]) |*relation| relation.catalog_qualified_only = true;
+            }
+        }
+
+        /// The `column = column` conjuncts of LATERAL item k's ON clause
+        /// between a plain column of its block and an item before it are
+        /// also conditions of the block (PostgreSQL gets them there by
+        /// pulling the subquery up): a row they reject is no match of the
+        /// outer row either way. The block then reads one key's rows for
+        /// each outer row (Exec.memoReady), not all of them. The ON clause
+        /// stays as written.
+        noinline fn keyLateralBlock(context: *const Context, p: *Plan, k: usize) Error!void {
+            const child = &plansOf(context).items[p.sources[k].plan];
+            if (child.set_op != .none or child.values != none or child.function != none or child.dml != no_dml or child.grouped or child.rollup or
+                child.grouping_sets != none or child.window_count != 0 or child.unnest_column != none or child.set_call_count != 0 or
+                child.distinct != .none or child.limit_expr != none or child.offset_expr != none or child.with_ties or
+                child.limit != 0xffffffffffffffff or child.offset != 0 or child.locking or child.carry or
+                child.decor.count != 0 or child.range.term != none or child.source_count != 1 or child.general_join or child.sources[0].table == null) return;
+            var stack: [config.expr_depth + 2]u16 = undefined;
+            var used: usize = 1;
+            stack[0] = p.sources[k].on;
+            while (used != 0) {
+                used -= 1;
+                const n = context.node(stack[used]).*;
+                if (n.kind == .and_op) {
+                    if (used + 2 > stack.len) return;
+                    stack[used] = n.b;
+                    stack[used + 1] = n.a;
+                    used += 2;
+                    continue;
+                }
+                if (JHP.keyPair(context.pool, stack[used], k) == null) continue;
+                const copy = try cloneTree(context, stack[used]);
+                var kept = true;
+                for ([_]u16{ context.node(copy).a, context.node(copy).b }) |side| {
+                    const column = context.node(JHP.keyColumn(context.pool, side).?);
+                    if (column.level != 0) {
+                        kept = false;
+                    } else if (column.relation == k) {
+                        if (column.column >= child.count) {
+                            kept = false;
+                            continue;
+                        }
+                        const inner = context.node(child.targets[column.column]);
+                        if (inner.kind != .column or inner.level != 0 or inner.ty != column.ty) {
+                            kept = false;
+                        } else column.* = inner.*;
+                        column.next = none;
+                    } else {
+                        if (column.column == table_oid_column) kept = false;
+                        column.level = 1;
+                        noteOuter(child, .{ .level = 1, .relation = @intCast(column.relation), .column = @intCast(column.column) });
+                    }
+                }
+                if (!kept) continue;
+                child.where = if (child.where == none) copy else try context.pool.add(.{ .kind = .and_op, .a = child.where, .b = copy, .ty = .boolean });
             }
         }
 
