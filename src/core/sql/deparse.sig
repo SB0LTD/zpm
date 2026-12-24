@@ -244,7 +244,18 @@ pub fn Deparse(comptime config: types.Config) type {
                     }
                     try w.bytes(")");
                 },
-                .row_constructor => try rowText(context, n.b, null, w),
+                .row_constructor => {
+                    // A bound whole-row reference (`t` or `t.*`): get_variable's
+                    // `refname.*` for a whole-row Var below the top level.
+                    if (n.star) {
+                        const ref = if (n.qualifier.len != 0) n.qualifier else n.name;
+                        if (ref.len == 0 or n.text.end > n.text.start) return error.UnsupportedStatement;
+                        try w.bytes(ref.span.slice(context.source));
+                        try w.bytes(".*");
+                        return;
+                    }
+                    try rowText(context, n.b, null, w);
+                },
                 .row_compare => {
                     if (n.a != none) {
                         try w.bytes("(");
@@ -283,7 +294,9 @@ pub fn Deparse(comptime config: types.Config) type {
                     try w.bytes("::text");
                 },
                 .column => {
-                    if (n.qualifier.len != 0 or n.star) return error.UnsupportedStatement;
+                    // A column a whole-row reference expanded has no name
+                    // of its own (ruleutils prints the reference itself).
+                    if (n.qualifier.len != 0 or n.star or n.name.len == 0) return error.UnsupportedStatement;
                     try w.bytes(n.name.span.slice(context.source));
                 },
                 .binary => {

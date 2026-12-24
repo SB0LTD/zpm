@@ -25427,6 +25427,15 @@ pub fn Database(comptime config: Config) type {
                             break :blk null;
                         },
                         .name => |name| blk: {
+                            // A schema-qualified or quoted name: regtypein's
+                            // type (namedTypeOid), not a search-path name.
+                            if (std.mem.indexOfAny(u8, name, ".\"") != null) {
+                                const oid = (try self.namedTypeOid(std.mem.trim(u8, name, " \t\r\n"))) orelse break :blk null;
+                                for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
+                                    if (self.catalog_objects.byOid(kind, oid, snap)) |index| break :blk index;
+                                }
+                                break :blk null;
+                            }
                             var path: [routine_path_capacity]u32 = undefined;
                             const count = self.routinePath(snap, &path);
                             for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
