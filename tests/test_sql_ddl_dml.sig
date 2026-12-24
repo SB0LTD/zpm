@@ -763,7 +763,8 @@ fn partitionKeys() !void {
     try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'pkx'::regclass AND contype <> 'n'", "pkx_pkey");
     try rejects("INSERT INTO pk5 VALUES (2, 3)", error.PrimaryKeyViolation, "SELECT id FROM pk5 ORDER BY id", "1;2");
     try run("CREATE TABLE pky (id INT, k INT)");
-    try rejects("ALTER TABLE pk5 ATTACH PARTITION pky FOR VALUES IN (4)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_inherits", "6");
+    // 6 partitions and their 6 keys' indexes under the parents' (round 19).
+    try rejects("ALTER TABLE pk5 ATTACH PARTITION pky FOR VALUES IN (4)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_inherits", "12");
     try run("CREATE TABLE pkz (k INT NOT NULL, v TEXT)");
     try run("INSERT INTO pkz VALUES (5, 'e')");
     try run("ALTER TABLE pks ATTACH PARTITION pkz FOR VALUES IN (5)");
