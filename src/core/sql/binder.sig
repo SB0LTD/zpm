@@ -1164,7 +1164,12 @@ pub fn Binder(comptime config: types.Config) type {
         pub const ColumnUsage = struct { table: usize, used: [config.columns]bool = @splat(false),
             /// A block groups by the table's primary key and reads other
             /// columns through it (the view depends on the constraint).
-            primary_key: bool = false };
+            primary_key: bool = false,
+            /// Routines (OIDs) returning SETOF the table's row type: a
+            /// column of one in FROM is the table's column
+            /// (process_function_rte_ref).
+            row_routines: [4]u32 = @splat(0),
+            row_routine_count: usize = 0 };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -17531,6 +17536,22 @@ pub fn Binder(comptime config: types.Config) type {
             return typed.domain;
         }
 
+        /// Column `column` of relation `rel` is a result column of a
+        /// routine in FROM that `usage` lists (one returning SETOF its
+        /// table).
+        fn rowRoutineColumn(context: *const Context, rel: *const Relation, usage: *const ColumnUsage, column: usize) bool {
+            if (rel.plan == none or rel.cte != no_cte) return false;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .routine or plan.function == none) return false;
+            const call = context.node(plan.function);
+            if (call.kind != .function or call.func != .routine) return false;
+            const set = context.routines orelse return false;
+            const routine = &set.routines[@intCast(call.integer)];
+            if (routine.out_count != 0 and column >= routine.out_count) return false;
+            for (usage.row_routines[0..usage.row_routine_count]) |oid| if (oid == routine.oid) return true;
+            return false;
+        }
+
         fn bindColumn(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, relation: usize, column: usize) void {
             const rel = &owner.rels[relation];
             if (systemWhich(context, rel, column)) |which| {
@@ -17552,9 +17573,11 @@ pub fn Binder(comptime config: types.Config) type {
                 markCorrelated(context, scope, level, relation, column);
                 return;
             }
-            if (context.column_usage) |usage| if (rel.table) |table| {
-                if (table == usage.table and column < config.columns) usage.used[column] = true;
-            };
+            if (context.column_usage) |usage| {
+                if (rel.table) |table| {
+                    if (table == usage.table and column < config.columns) usage.used[column] = true;
+                } else if (usage.row_routine_count != 0 and column < config.columns and rowRoutineColumn(context, rel, usage, column)) usage.used[column] = true;
+            }
             n.relation = @intCast(relation);
             n.column = @intCast(column);
             n.level = level;
@@ -26747,6 +26770,25 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// A visible view or materialized view that reads relation `oid`.
+        /// A routine returns SETOF `entry`'s row type (RETURNS SETOF
+        /// table, its columns still the table's): views reading it in FROM
+        /// depend on the columns they read (the engine's alterViewCheck).
+        fn rowTypeSetRoutine(context: *const Context, entry: *const S.Table) bool {
+            const set = context.routines orelse return false;
+            if (!row_types.hasRowType(entry.relkind)) return false;
+            const row_type = row_types.rowTypeOf(entry.oid);
+            for (&set.routines) |*routine| {
+                if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
+                if (routine.out_count == 0 and routine.return_oid == row_type) return true;
+                if (!routine.rowtype or routine.out_count != entry.column_count) continue;
+                const same = for (entry.columns[0..entry.column_count], 0..) |*column, index| {
+                    if (!types.same(routine.out_names[index].slice(), column.name.slice())) break false;
+                } else true;
+                if (same) return true;
+            }
+            return false;
+        }
+
         fn dependentViews(context: *const Context, oid: u32) bool {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
@@ -27979,7 +28021,7 @@ pub fn Binder(comptime config: types.Config) type {
             // Views keep their stored text: their tables keep column names.
             // Dropped and retyped columns are checked against each view's
             // column usage by the engine (ddl-alter, wave 5).
-            if (dependentViews(context, entry.oid)) for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+            if (dependentViews(context, entry.oid) or rowTypeSetRoutine(context, entry)) for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .drop_column, .alter_type => out.view_check = true,
                 // RENAME is refused after its own checks (below).
                 else => {},

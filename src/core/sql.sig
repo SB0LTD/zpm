@@ -4461,6 +4461,10 @@ pub fn Database(comptime config: Config) type {
         /// across partitions logs a delete and an insert).
         family_root: ?usize = null,
         family_returning: CommandTag = .none,
+        /// An INSTEAD UPDATE rule action answering a view statement's
+        /// RETURNING (applyRuleActions): its first row again with the
+        /// action target's OLD image, for the statement's old.*.
+        rule_old_returning: ?*RuleOldReturning = null,
         /// MERGE ... RETURNING: the running statement's rows (mergeReturn)
         /// and, once done, where they are in the query workspace.
         merge_returned: ?*MergeReturned = null,
@@ -9225,6 +9229,17 @@ pub fn Database(comptime config: Config) type {
                     };
                     if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
+                    if (comptime config.relations >= 3) if (self.rule_old_returning) |old| if (!old.filled and old.depth == self.routine_depth) {
+                        // The rule action's RETURNING once more with its
+                        // target's OLD image (no old row: NULLs).
+                        old.filled = true;
+                        const image = ctx.row;
+                        defer ctx.row = image;
+                        ctx.row = ctx.tuple[1];
+                        if (ctx.row != null) for (list.targets[0..@min(width, old.cells.len)], 0..) |id, column| {
+                            old.cells[column] = try ownCell(try E.eval(&ctx, id));
+                        };
+                    };
                 }
                 row += 1;
             }
@@ -24783,9 +24798,22 @@ pub fn Database(comptime config: Config) type {
         /// ON CONFLICT DO UPDATE through views: the conflicting row must be
         /// visible through each of them, innermost first (55000).
         fn viewConflictChecks(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            if (self.workspace.view_check_count == 0 or table_slot != self.workspace.view_check_table) return;
+            if (self.workspace.view_check_count == 0) return;
+            const base = self.workspace.view_check_table;
+            // A conflicting row in a partition of the view's partitioned
+            // base: the quals read the base's column numbering (the
+            // rewriter's conflict check is translated per partition).
+            var base_cells: E.Row = undefined;
+            var row = cells;
+            if (table_slot != base) {
+                if (self.tables[base].relkind != 'p' or !self.descends(table_slot, base)) return;
+                if (sameLayout(&self.tables[table_slot], &self.tables[base])) {
+                    base_cells = cells.*;
+                } else remapRow(&self.tables[table_slot], &self.tables[base], cells, &base_cells);
+                row = &base_cells;
+            }
             var sub = ctx.*;
-            sub.row = cells;
+            sub.row = row;
             var at = self.workspace.view_check_count;
             while (at > 0) {
                 at -= 1;
@@ -36235,15 +36263,32 @@ pub fn Database(comptime config: Config) type {
             }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
+            // process_function_rte_ref: a view reading a function in FROM
+            // that returns this relation's row type depends on the columns
+            // it reads, though it names no relation.
+            var changes = false;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin != S.added_column and alter.rewrites[column] != ast.none) changes = true;
+            }
+            for (0..source.column_count) |column| changes = changes or !kept[column];
+            var row_usage: B.ColumnUsage = .{ .table = alter.table };
+            if (changes) self.rowTypeRoutines(source, &row_usage, snap);
+            const row_routine = row_usage.row_routine_count != 0;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
                 if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
-                if (!depends) continue;
-                var columns_used: B.ColumnUsage = .{ .table = alter.table };
-                try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
+                if (!depends and !row_routine) continue;
+                var columns_used = row_usage;
+                if (depends) {
+                    try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
+                } else {
+                    // Only its function columns can tie it to the relation:
+                    // a view that does not bind is no dependent of it.
+                    self.viewColumnUsage(slot, found.slot, &columns_used, snap) catch continue;
+                }
                 if (alter.dropped_primary) |constraint| if (columns_used.primary_key) {
                     return self.raiseWith(error.DependentObjects).message("cannot drop constraint {s} on {f} because other objects depend on it", .{ constraint.slice(), self.relationLabel(source) })
                         .detail("{f} depends on constraint {s} on {f}", .{ self.relationLabel(view), constraint.slice(), self.relationLabel(source) })
@@ -36411,6 +36456,25 @@ pub fn Database(comptime config: Config) type {
                 std.mem.copyForwards(u8, buffer[0..text.len], text);
                 rewrite.extras.query.len = @intCast(text.len);
                 try self.alterTable(slot, rewrite, snap);
+            }
+        }
+
+        /// Routines returning `table`'s row type (its composite, or the
+        /// TABLE columns a `rowtype` routine keeps while they are still the
+        /// table's), into `into` (a view reading one
+        /// in FROM depends on the columns it reads; process_function_rte_ref).
+        fn rowTypeRoutines(self: *const Self, table: *const S.Table, into: *B.ColumnUsage, snap: Snapshot) void {
+            if (!row_types.hasRowType(table.relkind)) return;
+            const row_type = row_types.rowTypeOf(table.oid);
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live or !routine.stamp.visible(snap)) continue;
+                const same = if (routine.out_count == 0) routine.return_oid == row_type else routine.rowtype and routine.out_count == table.column_count and (for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (!types.same(routine.out_names[index].slice(), column.name.slice()) or routine.out_oids[index] != types.typeOid(column.data_type)) break false;
+                } else true);
+                if (!same) continue;
+                if (into.row_routine_count == into.row_routines.len) return;
+                into.row_routines[into.row_routine_count] = routine.oid;
+                into.row_routine_count += 1;
             }
         }
 
@@ -52769,6 +52833,13 @@ pub fn Database(comptime config: Config) type {
         /// RETURNING list (rewriteHandler's RETURNING substitution).
         const RuleReturn = struct { source: []const u8, list: *const B.Returning, staged: *ViewStaging, capacity: usize };
 
+        /// rewriteHandler's ReplaceVarsFromTargetList with a returning type
+        /// (PostgreSQL 18, SetVarReturningType): the view statement's old.*
+        /// reads the rule action's RETURNING list with the action target's
+        /// old values. returnRows fills it for the action statement run at
+        /// routine depth `depth` (not a trigger's statement deeper down).
+        const RuleOldReturning = struct { cells: [config.columns]Cell = @splat(.null_value), depth: usize, filled: bool = false };
+
         /// The rule actions of one row: each rule whose qualification holds
         /// runs its statements in order. `count` collects the rows of the
         /// last INSTEAD action of `kind` ('3' INSERT, '2' UPDATE, '4' DELETE).
@@ -52811,13 +52882,36 @@ pub fn Database(comptime config: Config) type {
                     // statement's RETURNING (one row per action run).
                     var capture: R.Capture = .{};
                     const returns = returning != null and rule.instead and rule.where.len == 0 and ruleTextReturns(text);
-                    const rows = try self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
+                    // RETURNING old.* / new.* of the statement read the
+                    // action's row as its OLD / NEW (rewriteHandler,
+                    // PostgreSQL 18): an INSERT action has no OLD, a DELETE
+                    // no NEW; an UPDATE's OLD is its RETURNING list with the
+                    // target's old values.
+                    const action_update = types.keyword(word, "update");
+                    var old_returning: RuleOldReturning = .{ .depth = self.routine_depth + 1 };
+                    const saved_old_returning = self.rule_old_returning;
+                    if (returns and action_update) self.rule_old_returning = &old_returning;
+                    const ran = self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
+                    self.rule_old_returning = saved_old_returning;
+                    const rows = try ran;
                     if (returns and capture.rows != 0 and capture.count != 0) {
                         const out = returning.?;
                         var row: E.Row = @splat(.null_value);
+                        var old_row: E.Row = @splat(.null_value);
                         const width = @min(capture.count, self.tables[table_index].column_count);
-                        for (0..width) |column| row[column] = capture.cells[column];
-                        try self.stageReturning(out.source, out.list, &row, .{ null, null }, out.staged, out.capacity);
+                        for (0..width) |column| {
+                            row[column] = capture.cells[column];
+                            old_row[column] = old_returning.cells[column];
+                        }
+                        const images: [2]?*const E.Row = if (types.keyword(word, "insert"))
+                            .{ null, &row }
+                        else if (types.keyword(word, "delete"))
+                            .{ &row, null }
+                        else if (action_update and old_returning.filled)
+                            .{ &old_row, &row }
+                        else
+                            .{ null, null };
+                        try self.stageReturning(out.source, out.list, &row, images, out.staged, out.capacity);
                     }
                     if (!rule.instead) continue;
                     if (!same_kind) continue;
@@ -54650,6 +54744,48 @@ pub fn Database(comptime config: Config) type {
             return pool.add(n);
         }
 
+        /// View column `column`'s expression as a tree of its own: a copy,
+        /// or for one holding a sub-select (whose blocks copyTree does not
+        /// copy) the definition parsed again, as viewCheckWhere does.
+        fn viewColumnTree(self: *Self, view: usize, shape: *const ViewShape, text: *RewriteText, column: usize) Error!u16 {
+            const pool = self.workspace.pool();
+            const source_node = shape.columns[column];
+            if (!whereHasSubquery(pool, source_node)) return copyTree(pool, source_node);
+            const again = try self.viewShape(view, text, false);
+            if (column >= again.count or again.plain[column]) return error.UnsupportedStatement;
+            const fresh = again.columns[column];
+            pool.nodes[fresh].next = ast.none;
+            return fresh;
+        }
+
+        /// The select list, WHERE and HAVING of a sub-select with no FROM
+        /// items under `id`: every column there reads the outer row (the
+        /// view's base relation), so requalify / qualifyBare reach them.
+        fn outerBlockColumns(pool: *A.Pool, id: u16, qualifier: ast.Ident, bare_only: bool, depth: usize) void {
+            const n = &pool.nodes[id];
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {},
+                else => return,
+            }
+            if (depth == config.subqueries or n.integer < 0 or @as(u64, @intCast(n.integer)) >= pool.query_len) return;
+            const q = &pool.queries[@intCast(n.integer)];
+            if (q.item_count != 0 or q.set_op != .none or q.values != ast.none) return;
+            for (q.targets[0..q.count]) |item_target| if (!item_target.star) qualifyAt(pool, item_target.expr, qualifier, bare_only, depth + 1);
+            qualifyAt(pool, q.where, qualifier, bare_only, depth + 1);
+            qualifyAt(pool, q.having, qualifier, bare_only, depth + 1);
+        }
+
+        fn qualifyAt(pool: *A.Pool, id: u16, qualifier: ast.Ident, bare_only: bool, depth: usize) void {
+            if (id == ast.none) return;
+            const n = &pool.nodes[id];
+            if (n.kind == .column and !n.star and (!bare_only or n.qualifier.len == 0)) n.qualifier = qualifier;
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) qualifyAt(pool, item, qualifier, bare_only, depth);
+            }
+            outerBlockColumns(pool, id, qualifier, bare_only, depth);
+        }
+
         fn copyChain(pool: *A.Pool, head: u16) Error!u16 {
             var first: u16 = ast.none;
             var last: u16 = ast.none;
@@ -54813,7 +54949,7 @@ pub fn Database(comptime config: Config) type {
                             if (!mine and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
                                 for (0..shape.count) |column| {
                                     if (out.len == config.columns) return error.ColumnCapacity;
-                                    const expr = try self.imageColumn(text, shape, column, n.qualifier, true);
+                                    const expr = try self.imageColumn(text, view, shape, column, n.qualifier, true);
                                     try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                                 }
                                 continue;
@@ -54829,7 +54965,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     for (0..shape.count) |column| {
                         if (out.len == config.columns) return error.ColumnCapacity;
-                        const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try copyTree(self.workspace.pool(), shape.columns[column]);
+                        const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try self.viewColumnTree(view, shape, text, column);
                         self.workspace.pool().nodes[expr].next = ast.none;
                         // Beside a MERGE's sources the columns name the target.
                         if (self.view_qualifier) |q| {
@@ -54878,7 +55014,7 @@ pub fn Database(comptime config: Config) type {
         /// column qualified with the image, else the column's expression
         /// over it, NULL when the action has no such image (`wrap`; as
         /// PostgreSQL's ReturningExpr).
-        fn imageColumn(self: *Self, text: *RewriteText, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
+        fn imageColumn(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
             const pool = self.workspace.pool();
             const source_node = shape.columns[column];
             if (shape.plain[column]) {
@@ -54887,7 +55023,7 @@ pub fn Database(comptime config: Config) type {
                 pool.nodes[id].next = ast.none;
                 return id;
             }
-            const copy = try copyTree(pool, source_node);
+            const copy = try self.viewColumnTree(view, shape, text, column);
             requalify(pool, copy, image);
             return if (wrap) self.imagePresent(text, image, copy) else copy;
         }
@@ -54904,12 +55040,12 @@ pub fn Database(comptime config: Config) type {
 
         /// The whole-row `old` / `new` of a view: ROW() of the view's
         /// columns over the image, NULL without it.
-        fn imageRow(self: *Self, text: *RewriteText, shape: *const ViewShape, image: ast.Ident) Error!u16 {
+        fn imageRow(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, image: ast.Ident) Error!u16 {
             const pool = self.workspace.pool();
             var head: u16 = ast.none;
             var last: u16 = ast.none;
             for (0..shape.count) |column| {
-                const item = try self.imageColumn(text, shape, column, image, false);
+                const item = try self.imageColumn(text, view, shape, column, image, false);
                 if (last == ast.none) head = item else pool.nodes[last].next = item;
                 last = item;
             }
@@ -54940,14 +55076,14 @@ pub fn Database(comptime config: Config) type {
                     // Not a view column (tableoid of a view below): the
                     // base relation's own, or its binder's error.
                     const column = named orelse return;
-                    const replaced = try self.imageColumn(text, shape, column, n.qualifier, true);
+                    const replaced = try self.imageColumn(text, view, shape, column, n.qualifier, true);
                     pool.nodes[id] = pool.nodes[replaced];
                     pool.nodes[id].next = n.next;
                     if (alias) |slot| slot.* = try text.ident(table.columns[column].name.slice());
                     return;
                 }
                 if (n.qualifier.len == 0 and named == null and returningImage(text.bytes[0..text.len], list, n.name)) {
-                    const replaced = try self.imageRow(text, shape, n.name);
+                    const replaced = try self.imageRow(text, view, shape, n.name);
                     pool.nodes[id] = pool.nodes[replaced];
                     pool.nodes[id].next = n.next;
                     if (alias) |slot| slot.* = n.name;
@@ -55762,24 +55898,12 @@ pub fn Database(comptime config: Config) type {
 
         /// Unqualified column references under `id` read relation `qualifier`.
         fn qualifyBare(pool: *A.Pool, id: u16, qualifier: ast.Ident) void {
-            if (id == ast.none) return;
-            const n = &pool.nodes[id];
-            if (n.kind == .column and !n.star and n.qualifier.len == 0) n.qualifier = qualifier;
-            for ([_]u16{ n.a, n.b, n.c }) |child| {
-                var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) qualifyBare(pool, item, qualifier);
-            }
+            qualifyAt(pool, id, qualifier, true, 0);
         }
 
         /// Every column reference under `id` reads relation `qualifier`.
         fn requalify(pool: *A.Pool, id: u16, qualifier: ast.Ident) void {
-            if (id == ast.none) return;
-            const n = &pool.nodes[id];
-            if (n.kind == .column and !n.star) n.qualifier = qualifier;
-            for ([_]u16{ n.a, n.b, n.c }) |child| {
-                var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) requalify(pool, item, qualifier);
-            }
+            qualifyAt(pool, id, qualifier, false, 0);
         }
 
         fn andWhere(self: *Self, view_where: u16, where: u16) Error!u16 {
