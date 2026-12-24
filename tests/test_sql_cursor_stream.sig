@@ -330,6 +330,14 @@ pub fn main() !void {
     try begin();
     try both("SELECT count(*), sum(v), sum(id) FROM q");
     rollback();
+    // A cursor that is no simple scan (an aggregate) still holds the
+    // relations its query reads: same-session DDL on one is 55006
+    // (CheckTableNotInUse; the portal keeps them referenced).
+    try begin();
+    try both("DECLARE agg CURSOR FOR SELECT count(*) FROM q");
+    try both("FETCH 1 FROM agg");
+    try fails("TRUNCATE q", error.ObjectInUse);
+    rollback();
 
     // ---- Snapshot isolation against other transactions' commits ----
     try begin();
