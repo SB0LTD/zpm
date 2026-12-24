@@ -14502,11 +14502,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // it (DefineIndex: CompareIndexInfo); otherwise it gets its
                 // own, named after the partition.
                 for (entry.indexes[0..entry.index_count]) |*existing| {
-                    if (existing.unique == definition.unique and existing.hash == definition.hash and existing.method == definition.method and
-                        std.mem.eql(S.ColumnNumber, existing.keyColumns(), definition.keyColumns()) and
-                        std.mem.eql(u8, existing.expressions.slice(), definition.expressions.slice()) and
-                        std.mem.eql(u8, existing.predicate.slice(), definition.predicate.slice()))
-                    {
+                    // CompareIndexInfo: operator classes, sort options and
+                    // INCLUDE columns too.
+                    const columns = entry.columns[0..entry.column_count];
+                    if (S.sameIndex(columns, existing, columns, &definition)) {
                         bound.* = .{ .noop = .create_index };
                         return;
                     }
@@ -14940,14 +14939,14 @@ pub fn Binder(comptime config: types.Config) type {
             for (slots[0..count]) |slot| {
                 const entry = &context.tables[slot];
                 if (entry.namespace != namespace) continue;
-                for (entry.constraints[0..entry.constraint_count]) |*item| {
-                    if (item.kind != .unique and item.kind != .primary and item.kind != .exclusion) continue;
-                    if (!types.same(item.name.slice(), wanted.slice())) continue;
+                if (namedKeyOf(entry.name, entry.columns[0..entry.column_count], entry.constraints[0..entry.constraint_count], wanted.slice())) |key| {
+                    // A partition's index attached to its parent's: the
+                    // parent index requires it (DEPENDENCY_PARTITION_PRI).
+                    if (attachedKeyParent(context, entry, &key)) |parent|
+                        return fail(context, error.DependentObjects).message("cannot drop index {s} because index {s} requires it", .{ wanted.slice(), parent.name.slice() })
+                            .hint("You can drop index {s} instead.", .{parent.name.slice()}).raise();
                     return constraintIndexDrop(context, wanted.slice(), entry.name.slice());
                 }
-                const pkey = objectName(entry.name.slice(), "", "pkey");
-                if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(pkey.slice(), wanted.slice()))
-                    return constraintIndexDrop(context, wanted.slice(), entry.name.slice());
             }
             if (indexNameTaken(context, namespace, wanted.slice())) return error.DependentObjects;
             if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot)) |found| return wrongRelationKind(context, drop.name, "an index", found.kind);
@@ -22787,11 +22786,22 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// FROM [pg_catalog.]pg_show_all_settings() with no arguments.
         fn showAllSettings(context: *const Context, item: *const Ast.FromItem) bool {
-            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return false;
+            return catalogFunctionView(context, item) != null;
+        }
+
+        /// A catalog function in FROM with no arguments that reads a
+        /// catalog view's rows: pg_show_all_settings() (pg_settings) and
+        /// pg_available_extensions() (its own three columns).
+        fn catalogFunctionView(context: *const Context, item: *const Ast.FromItem) ?catalog.View {
+            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return null;
+            if (item.function == none) return null;
             const call = context.node(item.function);
-            if (call.kind != .function or call.b != none or call.star or call.distinct) return false;
-            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return false;
-            return types.same(toName(context, item.name).slice(), "pg_show_all_settings");
+            if (call.kind != .function or call.b != none or call.star or call.distinct) return null;
+            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return null;
+            const name = toName(context, item.name);
+            if (types.same(name.slice(), "pg_show_all_settings")) return .pg_settings;
+            if (types.same(name.slice(), "pg_available_extensions")) return .available_extensions_function;
+            return null;
         }
 
         /// A function in FROM (B11) as a plan of its own: generate_series
@@ -24032,11 +24042,13 @@ pub fn Binder(comptime config: types.Config) type {
                 var source: Source = .{ .join = item.join, .group_end = item.group_end };
                 if (item.function != none and showAllSettings(context, item)) {
                     // pg_show_all_settings(): the function the pg_settings
-                    // view selects from, with the view's rows.
-                    rel.view = .pg_settings;
-                    rel.catalog_oid = catalog.bootstrapRelationOid(.pg_settings) orelse 0;
+                    // view selects from, with the view's rows; likewise
+                    // pg_available_extensions().
+                    const view = catalogFunctionView(context, item).?;
+                    rel.view = view;
+                    rel.catalog_oid = catalog.bootstrapRelationOid(view) orelse 0;
                     rel.name = toName(context, item.name);
-                    source.view = .pg_settings;
+                    source.view = view;
                 } else if (item.function != none) {
                     // A function in FROM is implicitly LATERAL (B11).
                     // transformFromClauseItem: the left side of every
@@ -27737,6 +27749,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity, .drop_identity, .set_generated, .identity_options, .restart_identity => true,
                 // Column defaults recurse too (ATSimpleRecursion).
                 .set_default, .drop_default => true,
+                // REPLICA IDENTITY takes partitioned tables and never
+                // recurses (ATSimplePermissions ATT_PARTITIONED_TABLE).
+                .replica_identity => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -27764,6 +27779,9 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     // A referenced-side clone (refused as inherited below).
                     if (foreignKeyCloneNamed(context, keyed.oid, 0, name.slice()) != null) break :blk true;
+                    // A key constraint goes with its partitions' attached
+                    // ones (dropconstraint_internal).
+                    if (namedKeyOf(keyed.name, keyed.columns[0..keyed.column_count], keyed.constraints[0..keyed.constraint_count], name.slice()) != null) break :blk true;
                     break :blk notNullColumn(keyed.name, keyed.columns[0..keyed.column_count], name.slice()) != null;
                 },
                 else => false,
@@ -27932,6 +27950,14 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .drop_constraint => |*drop| {
                     const name = toName(context, drop.name);
+                    // A partition's key constraint attached to its parent's
+                    // is dropped with that one (dropconstraint_internal);
+                    // a partitioned table's takes its partitions' along.
+                    if (namedKeyOf(entry.name, entry.columns[0..entry.column_count], entry.constraints[0..entry.constraint_count], name.slice())) |key| {
+                        if (attachedKeyParent(context, entry, &key) != null)
+                            return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                        if (entry.relkind == 'p' and hasChildren(context, entry.oid)) out.family_type = true;
+                    }
                     if (!alter.only and hasChildren(context, entry.oid)) for (out.columns[0..out.count]) |*column| {
                         if (column.not_null and !column.not_null_no_inherit and types.same(notNullName(out.name, column).slice(), name.slice())) out.family_type = true;
                     };
@@ -28579,6 +28605,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (notNullColumn(root.name, root.columns[0..root.column_count], name.slice())) |root_at| {
                             if (alterColumn(out, root.columns[root_at].name.slice())) |position| dropMemberNotNull(context, entry, root.oid, out, position);
                         }
+                        if (namedKeyOf(root.name, root.columns[0..root.column_count], root.constraints[0..root.constraint_count], name.slice())) |key| dropMemberKey(out, &key);
                         continue;
                     }
                     var dropped = false;
@@ -29847,6 +29874,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.check_constraint[out.constraint_count] = true;
                 out.constraint_count += 1;
             }
+            try attachedDescendantPrimary(context, parent, entry);
             // A primary key added to a keyless table is added alone (the
             // late primary-key rewrite), outside the subset otherwise.
             if (!S.keyed(entry)) {
@@ -30509,6 +30537,141 @@ pub fn Binder(comptime config: types.Config) type {
                 if (types.same(column.name.slice(), name)) return position;
             }
             return null;
+        }
+
+        /// A PRIMARY KEY / UNIQUE / EXCLUDE constraint of a table by name
+        /// (the implicit single-column primary key by `<table>_pkey`): its
+        /// kind and the names of its key columns.
+        const NamedKey = struct {
+            kind: S.ConstraintKind,
+            name: V.Name,
+            constraint: ?S.Constraint = null,
+            keys: [S.key_capacity]V.Name = undefined,
+            count: usize = 0,
+
+            fn add(self: *NamedKey, name: V.Name) void {
+                if (self.count == self.keys.len) return;
+                self.keys[self.count] = name;
+                self.count += 1;
+            }
+
+            /// Whether `other` (of the same table family) has this key: the
+            /// same kind and key columns by name (CompareIndexInfo).
+            fn same(self: *const NamedKey, other: *const NamedKey) bool {
+                if (self.kind != other.kind or self.count != other.count or self.count == 0) return false;
+                for (self.keys[0..self.count], other.keys[0..other.count]) |a, b| if (!types.same(a.slice(), b.slice())) return false;
+                const mine = self.constraint orelse return other.constraint == null or self.kind == .primary;
+                const theirs = other.constraint orelse return self.kind == .primary;
+                if (mine.period != theirs.period or mine.nulls_not_distinct != theirs.nulls_not_distinct) return false;
+                if (self.kind == .exclusion) return std.mem.eql(S.ExclusionOperator, mine.operators[0..mine.column_count], theirs.operators[0..theirs.column_count]);
+                return true;
+            }
+        };
+
+        fn namedKeyOf(table_name: V.Name, columns: []const V.Column, constraints: []const S.Constraint, name: []const u8) ?NamedKey {
+            for (constraints) |*constraint| {
+                if (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .exclusion) continue;
+                if (!types.same(constraint.name.slice(), name)) continue;
+                var out: NamedKey = .{ .kind = constraint.kind, .name = constraint.name, .constraint = constraint.* };
+                for (constraint.keyColumns()) |column| if (column < columns.len) out.add(columns[column].name);
+                return out;
+            }
+            for (constraints) |*constraint| if (constraint.kind == .primary) return null;
+            const pkey = objectName(table_name.slice(), "", "pkey");
+            if (!types.same(pkey.slice(), name)) return null;
+            for (columns) |*column| if (column.primary_key) {
+                var out: NamedKey = .{ .kind = .primary, .name = pkey };
+                out.add(column.name);
+                return out;
+            };
+            return null;
+        }
+
+        /// Every key constraint of a table, as NamedKey, in turn.
+        fn keyAt(table_name: V.Name, columns: []const V.Column, constraints: []const S.Constraint, at: usize) ?NamedKey {
+            if (at < constraints.len) {
+                const constraint = &constraints[at];
+                return namedKeyOf(table_name, columns, constraints, constraint.name.slice()) orelse
+                    NamedKey{ .kind = .check, .name = .{} };
+            }
+            if (at > constraints.len) return null;
+            return namedKeyOf(table_name, columns, constraints, objectName(table_name.slice(), "", "pkey").slice()) orelse NamedKey{ .kind = .check, .name = .{} };
+        }
+
+        /// The key constraint of `table` that matches `key`, if any.
+        fn matchingKey(table: *const S.Table, key: *const NamedKey) ?NamedKey {
+            var at: usize = 0;
+            while (keyAt(table.name, table.columns[0..table.column_count], table.constraints[0..table.constraint_count], at)) |candidate| : (at += 1) {
+                if (candidate.kind == .check) continue;
+                if (key.same(&candidate)) return candidate;
+            }
+            return null;
+        }
+
+        /// The parent's key constraint a partition's `key` is attached to
+        /// (Database.keyConstraintParent derives the same).
+        fn attachedKeyParent(context: *const Context, entry: *const S.Table, key: *const NamedKey) ?NamedKey {
+            if (entry.parent == 0 or entry.partition.bound == .none) return null;
+            const slot = findTableOid(context, entry.parent) orelse return null;
+            return matchingKey(&context.tables[slot], key);
+        }
+
+        /// A partition's key constraint attached to the dropped one of the
+        /// partitioned table goes with it (dropconstraint_internal,
+        /// findDependentObjects).
+        fn dropMemberKey(out: *AlterTable, root_key: *const NamedKey) void {
+            var at: usize = 0;
+            while (keyAt(out.name, out.columns[0..out.count], out.constraints[0..out.constraint_count], at)) |candidate| : (at += 1) {
+                if (candidate.kind == .check or !root_key.same(&candidate)) continue;
+                if (candidate.kind == .primary) {
+                    for (out.columns[0..out.count]) |*column| column.primary_key = false;
+                    out.dropped_primary = candidate.name;
+                    out.view_check = true;
+                }
+                for (out.constraints[0..out.constraint_count], 0..) |*constraint, position| {
+                    if (!types.same(constraint.name.slice(), candidate.name.slice())) continue;
+                    removeConstraint(out, position);
+                    break;
+                }
+                return;
+            }
+        }
+
+        fn primaryKeyOf(table: *const S.Table) ?NamedKey {
+            var at: usize = 0;
+            while (keyAt(table.name, table.columns[0..table.column_count], table.constraints[0..table.constraint_count], at)) |candidate| : (at += 1) {
+                if (candidate.kind == .primary) return candidate;
+            }
+            return null;
+        }
+
+        /// Whether `table` is a partition (at any depth) of table `oid`.
+        fn descendsFrom(context: *const Context, table: *const S.Table, oid: u32) bool {
+            var current = table;
+            var depth: usize = 0;
+            while (current.parent != 0 and depth < 64) : (depth += 1) {
+                if (current.parent == oid) return true;
+                const slot = findTableOid(context, current.parent) orelse return false;
+                current = &context.tables[slot];
+            }
+            return false;
+        }
+
+        /// ATTACH PARTITION of a partitioned table: the parent's primary
+        /// key recurses into its partitions (DefineIndex), so one with a
+        /// different primary key of its own is 42P16.
+        fn attachedDescendantPrimary(context: *const Context, parent: *const S.Table, entry: *const S.Table) Error!void {
+            if (entry.relkind != 'p') return;
+            const key = primaryKeyOf(parent) orelse return;
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const child = &context.tables[slot];
+                if (child.oid == entry.oid or (child.relkind != 'r' and child.relkind != 'p')) continue;
+                if (!descendsFrom(context, child, entry.oid)) continue;
+                const own = primaryKeyOf(child) orelse continue;
+                if (!key.same(&own)) return multiplePrimaryKeys(context, child.name.slice());
+            }
         }
 
         /// The visible table slot with `oid`.
@@ -31367,6 +31530,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty = types.typeOfData(out.columns[column].data_type);
                     if (types.rangeSubtype(ty) == null and ty != .box and ty != .circle and ty != .polygon) return error.UndefinedFunction;
                     entry.operators[position] = .overlap;
+                } else if (operator == 3) {
+                    // -|- over a range column (range_ops, gist).
+                    if (types.rangeSubtype(types.typeOfData(out.columns[column].data_type)) == null) return error.UndefinedFunction;
+                    entry.operators[position] = .adjacent;
                 } else entry.operators[position] = .equal;
             }
         }
@@ -32893,7 +33060,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     for (partition.keyColumns()) |key| if (key != S.expression_key) for (constraint.keyColumns(), 0..) |column, position| {
                         if (column == key and constraint.operators[position] != .equal)
-                            return fail(context, error.UnsupportedStatement).message("cannot match partition key to index on column \"{s}\" using non-equal operator \"&&\"", .{columns[key].name.slice()}).raise();
+                            return fail(context, error.UnsupportedStatement).message("cannot match partition key to index on column \"{s}\" using non-equal operator \"{s}\"", .{ columns[key].name.slice(), constraint.operators[position].text() }).raise();
                     };
                     try partitionedKeyCovers(context, table_name, kind, columns, constraint.keyColumns(), partition);
                 },

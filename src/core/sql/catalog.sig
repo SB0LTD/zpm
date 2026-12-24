@@ -105,7 +105,11 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_shdepend,
     // Planner statistics (round 10, catalog lane): the engine keeps none,
     // so both have their columns and no rows.
-    pg_statistic, pg_stats };
+    pg_statistic, pg_stats,
+    // pg_available_extensions() in FROM (near lane round 19): the
+    // function the view selects from (name, default_version, comment).
+    // Not a relation: only the binder's FROM function names it.
+    available_extensions_function };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1666,6 +1670,7 @@ const pg_stats_columns = [_]ViewColumn{
     col("range_empty_frac", .float4), col("range_bounds_histogram", types.catalog_anyarray),
 };
 const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
+const available_extensions_function_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("comment", .text) };
 const pg_sequences_columns = [_]ViewColumn{ col("schemaname", .name), col("sequencename", .name), col("sequenceowner", .name), col("data_type", .regtype), col("start_value", .int8), col("min_value", .int8), col("max_value", .int8), col("increment_by", .int8), col("cycle", .boolean), col("cache_size", .int8), col("last_value", .int8) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
@@ -1839,6 +1844,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
+        .available_extensions_function => &available_extensions_function_columns,
         .pg_statistic => &pg_statistic_columns,
         .pg_stats => &pg_stats_columns,
         .ramsql_stat_server => &ramsql_stat_server_columns,
