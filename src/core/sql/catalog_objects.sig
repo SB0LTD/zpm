@@ -224,6 +224,15 @@ pub fn encodeMember(words: []const u32, out: []u8) usize {
     return words.len * 4;
 }
 
+/// The operator class a pg_amop / pg_amproc row came with (CREATE
+/// OPERATOR CLASS: its OID after the member's words), 0 for a family
+/// member (ALTER OPERATOR FAMILY ... ADD).
+pub fn memberClass(function: bool, bytes: []const u8) u32 {
+    const words: usize = if (function) 1 else 2;
+    if (bytes.len != (words + 1) * 4) return 0;
+    return memberWord(bytes, words);
+}
+
 pub fn memberWord(bytes: []const u8, index: usize) u32 {
     return std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
 }
@@ -4907,8 +4916,8 @@ pub fn Objects(comptime config: types.Config) type {
                 // Round 2 (routines lane): a user operator.
                 .operator => has_name and o.owner != 0 and o.target != 0 and o.sub != 0 and o.grant_flags & ~(operator_merges | operator_hashes) == 0 and
                     o.role_count == 0 and o.split == 0 and validOperatorName(o.name.slice()) and decodeOperatorInfo(o.textSlice()) != null,
-                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and o.text_len == 8,
-                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.text_len == 4,
+                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and (o.text_len == 8 or o.text_len == 12),
+                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and (o.text_len == 4 or o.text_len == 8),
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;

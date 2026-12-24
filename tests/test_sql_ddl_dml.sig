@@ -1705,6 +1705,16 @@ fn userHashOpclassPartition() !void {
     try rejectsSaying("INSERT INTO hp0 VALUES (11)", error.CheckViolation, "new row for relation \"hp0\" violates partition constraint", null, "SELECT COUNT(*) FROM hp", "10");
     try run("INSERT INTO hp3 VALUES (11)");
     try expect("SELECT COUNT(*) FROM hp WHERE a = 11", "1");
+    // DefineOpClass: the items are the family's pg_amop / pg_amproc rows;
+    // DROP OPERATOR CLASS takes them and leaves the family.
+    try expect("SELECT p.amprocnum, p.amproc::regproc::text FROM pg_amproc p JOIN pg_opclass c ON c.opcfamily = p.amprocfamily WHERE c.opcname = 'part_test_int4_ops'", "2|part_hashint4_noop");
+    try expect("SELECT COUNT(*) FROM pg_amop p JOIN pg_opclass c ON c.opcfamily = p.amopfamily WHERE c.opcname = 'part_test_int4_ops' AND p.amopstrategy = 1", "1");
+    try run("DROP TABLE hp");
+    try run("DROP TABLE mchash");
+    try run("DROP TABLE mcinthash");
+    try run("DROP OPERATOR CLASS part_test_int4_ops USING hash");
+    try expect("SELECT COUNT(*) FROM pg_amproc p JOIN pg_opfamily f ON f.oid = p.amprocfamily WHERE f.opfname = 'part_test_int4_ops'", "0");
+    try expect("SELECT COUNT(*) FROM pg_opfamily WHERE opfname = 'part_test_int4_ops'", "1");
 }
 
 /// Foreign keys to a partitioned table (CloneFkReferenced): a key is found
