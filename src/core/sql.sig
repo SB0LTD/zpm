@@ -4550,6 +4550,9 @@ pub fn Database(comptime config: Config) type {
         /// REFRESH MATERIALIZED VIEW's query is running as the view's
         /// owner (SECURITY_RESTRICTED_OPERATION, InSecurityRestrictedOperation).
         security_restricted: bool = false,
+        /// VACUUM or ANALYZE is running (vacuum's in_vacuum): an index
+        /// expression that itself runs one is refused.
+        in_vacuum: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
@@ -35300,6 +35303,8 @@ pub fn Database(comptime config: Config) type {
             self.session.role = saved_role;
             self.security_restricted = saved_restricted;
             const count = try filled;
+            // refresh_by_heap_swap builds the view's indexes again.
+            if (!refresh.concurrently) try self.evaluateIndexes(index, null, self.ownWritesSnapshot(slot, snap));
             if (refresh.concurrently) {
                 // refresh_by_match_merge looks for the unique index after
                 // the query ran: a function in it may have dropped it.
@@ -35980,6 +35985,8 @@ pub fn Database(comptime config: Config) type {
                 // So does a unique partial index's predicate (B11 wave 7).
                 if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
             }
+            if (alter.command == .create_index and alter.extras.index_count != 0 and source.row_high != 0)
+                try self.evaluateIndex(index, alter.table, &copy.indexes[alter.extras.index_count - 1], .{ .created = true }, self.ownWritesSnapshot(slot, snap));
             if (alter.command == .create_index and copy.index_count != 0) try self.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
@@ -43753,6 +43760,9 @@ pub fn Database(comptime config: Config) type {
                     self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
+                    if (self.in_vacuum) return self.raiseWith(error.UnsupportedStatement).message("{s} cannot be executed from VACUUM or ANALYZE", .{if (spec.operation == .vacuum) "VACUUM" else "ANALYZE"}).raise();
+                    self.in_vacuum = true;
+                    defer self.in_vacuum = false;
                     if (spec.operation == .vacuum and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
                     if (spec.target_count == 0) {
                         // Every table of the database the role may maintain.
@@ -43857,6 +43867,16 @@ pub fn Database(comptime config: Config) type {
                                         self.notice(.notice).message("table \"{s}\" has no indexes to reindex", .{table.name.slice()}).send();
                                 }
                             }
+                            const only: ?[]const u8 = if (found.index != null) identName(source, item.name).slice() else null;
+                            if (table.relkind != 'p') try self.evaluateIndexes(found.table, only, snap) else if (only == null) {
+                                // ReindexPartitions.
+                                for (0..config.tables) |member| {
+                                    const candidate = &self.tables[member];
+                                    if (!candidate.live or candidate.relkind != 'r' or !self.descendsFrom(member, table.oid)) continue;
+                                    if (self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                                    try self.evaluateIndexes(member, null, snap);
+                                }
+                            }
                             if (spec.verbose and table.relkind != 'p') self.reindexVerbose(table, if (found.index != null) identName(source, item.name).slice() else null, spec.concurrently);
                         },
                         .schema => {
@@ -43903,10 +43923,94 @@ pub fn Database(comptime config: Config) type {
                         if (!namesIndex(table, index_name.slice())) return self.raiseWith(error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ index_name.slice(), table.name.slice() }).raise();
                         try self.lockTable(slot, index, .access_exclusive);
                         try self.compactTable(table);
+                        // cluster_rel: the rows sorted by the index, then
+                        // every index built again.
+                        try self.evaluateIndexes(index, index_name.slice(), snap);
+                        try self.evaluateIndexes(index, null, snap);
                     }
                 },
             }
             self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// The indexes (or the one named `only`) of table slot `index` built
+        /// again: see evaluateIndex.
+        fn evaluateIndexes(self: *Self, index: usize, only: ?[]const u8, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            if (table.row_high == 0) return;
+            var latest = snap;
+            latest.csn = self.csn;
+            for (0..table.index_count) |position| {
+                const entry = &table.indexes[position];
+                if (only) |name| if (!std.mem.eql(u8, entry.name.slice(), name)) continue;
+                try self.evaluateIndex(index, index, entry, .{}, latest);
+            }
+        }
+
+        const EvaluateIndex = struct { created: bool = false };
+
+        /// The predicate and expressions of an index evaluated for every row
+        /// of table slot `rows`, as an index build does (index_build,
+        /// ANALYZE's compute_index_stats): as the table's owner, in a
+        /// security-restricted operation, with RestrictSearchPath. The index
+        /// itself keeps no such entries, so a build again (not `created`)
+        /// matters only for what the functions it calls do; one whose text
+        /// does not name each function's schema is left alone, for the
+        /// caller's search path must not choose what the owner runs.
+        noinline fn evaluateIndex(self: *Self, bound: usize, rows: usize, index: *const S.Index, options: EvaluateIndex, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or (index.expressions.len == 0 and index.predicate.len == 0)) return;
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            var context = self.bindContext(index.expressions.slice(), .standard, snap);
+            if (!options.created) {
+                context.namespace_usage = null;
+                context.type_usage = null;
+                context.report = null;
+            }
+            const first: usize = pool.len;
+            var sources: [config.columns][]const u8 = undefined;
+            var roots: [config.columns]u16 = undefined;
+            const count = B.bindKeyExpressions(&context, bound, index, &sources, &roots) catch |err| return if (options.created) err else {};
+            const predicate: u16 = if (index.predicate.len == 0) ast.none else B.bindKeyPredicate(&context, bound, index) catch |err| return if (options.created) err else {};
+            if (!options.created) {
+                var calls = false;
+                for (pool.nodes[first..pool.len]) |*n| {
+                    if (n.kind != .function or n.func != .routine) continue;
+                    if (n.qualifier.len == 0) return;
+                    calls = true;
+                }
+                if (!calls) return;
+            }
+            const saved_role = self.session.role;
+            const saved_restricted = self.security_restricted;
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            defer {
+                state.values.search_path = saved_path;
+                self.session.role = saved_role;
+                self.security_restricted = saved_restricted;
+            }
+            self.session.role = self.catalog_objects.owner(self.tables[rows].oid, snap);
+            self.security_restricted = true;
+            try state.values.search_path.set(restricted_search_path);
+            const table = &self.tables[rows];
+            var scratch: S.VersionRowScratch = undefined;
+            for (0..table.row_high) |row| {
+                if (table.rows[row].newest == 0) continue;
+                try self.session.checkpoint();
+                const version = S.visibleAt(table, row, snap) orelse continue;
+                var ctx = self.evalContext(index.predicate.slice());
+                ctx.row = S.borrowVersionRow(table, version, &scratch);
+                if (predicate != ast.none) {
+                    const kept = try E.eval(&ctx, predicate);
+                    if (kept != .boolean or !kept.boolean) continue;
+                }
+                for (sources[0..count], roots[0..count]) |text, root| {
+                    ctx.source = text;
+                    _ = try E.eval(&ctx, root);
+                }
+            }
         }
 
         /// REINDEX (VERBOSE): reindex_index's INFO per index rebuilt (the
@@ -44015,6 +44119,8 @@ pub fn Database(comptime config: Config) type {
             const now = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
+                // VACUUM FULL rebuilds the table's indexes (cluster_rel).
+                if (spec.full) try self.evaluateIndexes(index, null, snap);
                 stats.vacuum_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now;
@@ -44022,6 +44128,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (spec.operation == .analyze or spec.analyze) {
                 if (table.summary.valid) try self.analyzeTable(table);
+                // compute_index_stats: the expressions' statistics.
+                try self.evaluateIndexes(index, null, snap);
                 stats.analyze_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_analyze_us = now;

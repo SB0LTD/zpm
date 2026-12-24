@@ -14203,6 +14203,47 @@ pub fn Binder(comptime config: types.Config) type {
             return used;
         }
 
+        /// Appends an index expression (or predicate) to a definition with
+        /// the schema of each user function it calls written out: a stored
+        /// index keeps its functions whatever the search path of the session
+        /// that evaluates it later. `span` of `source` was just bound into
+        /// the pool's nodes from `first_node`.
+        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: *V.Text) Error!void {
+            const base = out.len;
+            const text = span.slice(source);
+            const limit: usize = @as(usize, span.start) + span.len;
+            var copied: usize = span.start;
+            while (true) {
+                // The next call in text order.
+                var next: ?*const ast.Node = null;
+                for (context.pool.nodes[first_node..context.pool.len]) |*n| {
+                    if (n.kind != .function or n.func != .routine or n.qualifier.len != 0 or n.name.len == 0) continue;
+                    const start = identStart(n.name);
+                    if (start < copied or start >= limit) continue;
+                    if (next) |earlier| if (identStart(earlier.name) <= start) continue;
+                    next = n;
+                }
+                const call = next orelse break;
+                const start = identStart(call.name);
+                const routine = &context.routines.?.routines[@intCast(call.integer)];
+                var schema: V.Name = .{};
+                const name = context.catalog.schemaName(routine.namespace, context.snapshot, &schema.bytes) orelse
+                    if (routine.namespace == catalog.public_namespace) "public" else "";
+                if (name.len != 0 and types.same(toName(context, call.name).slice(), routine.name.slice())) {
+                    try appendText(out, source[copied..start]);
+                    try appendIdentifier(out, name);
+                    try appendText(out, ".");
+                    copied = start;
+                }
+                // Past this name: the next search starts after it.
+                const past = start + 1;
+                try appendText(out, source[copied..past]);
+                copied = past;
+            }
+            try appendText(out, source[copied..limit]);
+            std.debug.assert(out.len >= base + text.len);
+        }
+
         /// An index expression bound in place in the statement (its
         /// positions are the statement's).
         fn bindIndexSpan(context: *const Context, span: ast.Span, table: usize) Error!u16 {
@@ -14465,10 +14506,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // column (ComputeIndexAttrs: no position); an expression
                     // reports positions in the statement.
                     if (element.node == none) try indexColumnCollation(context, entry, text);
+                    const first_node: usize = context.pool.len;
                     const root = try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index));
                     // DefineIndex: CheckUsageOnTypesInSingleRelExpr, type
                     // names schema-qualified (round 15, security lane).
                     if (element.node != none) try typeUsage(context, root, true, true);
+                    expressions.len -= text.len;
+                    try qualifiedCalls(context, context.source, element.expression, first_node, &expressions);
                     key_type = context.node(root).ty;
                     // ConstructTupleDescriptor's CheckAttributeType: an
                     // anonymous record is no index column (42P16), named as
@@ -14500,9 +14544,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const text = create.predicate.slice(context.source);
                 if (text.len > config.text_bytes) return error.TextCapacity;
                 try indexSystemColumns(context, text, entry);
+                const first_node: usize = context.pool.len;
                 try typeUsage(context, try bindIndexText(context, text, index, true), false, true);
-                definition.predicate.len = text.len;
-                @memcpy(definition.predicate.bytes[0..text.len], text);
+                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &definition.predicate);
             }
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
