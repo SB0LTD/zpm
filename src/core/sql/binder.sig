@@ -760,12 +760,37 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
                 if (!index.unique) continue;
+                // infer_arbiter_indexes skips an index that is not valid.
+                if (!arbiterIndexValid(context, entry, index.oid)) continue;
                 if (!sameColumnSet(index.keyColumns(), used) and !collatedColumnSet(context, table, index, used)) continue;
                 // A partial index arbitrates when the WHERE implies it.
                 if (index.predicate.len != 0 and !try conflictPredicateImplied(context, table, index, where)) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
+        }
+
+        /// indisvalid of a partitioned table's index: an index made ON ONLY
+        /// is valid once every partition has an index attached to it
+        /// (validatePartitionedIndex; the executor's partitionedIndexValid).
+        fn arbiterIndexValid(context: *const Context, entry: *const S.Table, oid: u32) bool {
+            if (entry.relkind != 'p') return true;
+            const objects = context.composite_types orelse context.user_type_catalog orelse return true;
+            const Objects = catalog_objects.Objects(config);
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const child = &context.tables[slot];
+                if (child.parent != entry.oid or child.partition.bound == .none) continue;
+                const attached = for (child.indexes[0..child.index_count]) |*index| {
+                    const linked = for (&objects.items) |*o| {
+                        if (o.kind == .index_inherits and o.target == index.oid and o.grantee == oid and Objects.visible(o, context.snapshot)) break true;
+                    } else false;
+                    if (linked) break true;
+                } else false;
+                if (!attached) return false;
+            }
+            return true;
         }
 
         /// infer_arbiter_indexes: an inference column without COLLATE or

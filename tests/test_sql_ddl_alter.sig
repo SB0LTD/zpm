@@ -1374,6 +1374,23 @@ fn coalesceUniqueKeys() !void {
     try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
 }
 
+/// insert_conflict.out: a partitioned table's index made ON ONLY is not
+/// valid while a partition lacks an attached index, and
+/// infer_arbiter_indexes skips it (42P10); attached, it arbitrates.
+fn onlyIndexArbiter() !void {
+    reset();
+    try run("CREATE TABLE pc (a int, b text) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc11 PARTITION OF pc1 FOR VALUES FROM (0) TO (500)");
+    try run("CREATE UNIQUE INDEX ON ONLY pc1 (a)");
+    try run("INSERT INTO pc VALUES (40, 'forty')");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
+    try run("CREATE UNIQUE INDEX pc11_a ON pc11 (a)");
+    try run("ALTER INDEX pc1_a_idx ATTACH PARTITION pc11_a");
+    try run("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b");
+    try expect("SELECT b FROM pc", "cuarenta");
+}
+
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
 fn likeComments() !void {
     reset();
@@ -1847,6 +1864,7 @@ pub fn main() !void {
     try rowTypeInUse();
     try temporalPartitioned();
     try coalesceUniqueKeys();
+    try onlyIndexArbiter();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();
