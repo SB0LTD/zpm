@@ -1001,6 +1001,16 @@ fn roundEighteen() !void {
     try run("CREATE CONSTRAINT TRIGGER ct18 AFTER UPDATE ON pt18 FROM ref18 FOR EACH ROW EXECUTE FUNCTION ctf18()");
     try expect("SELECT t.tgrelid::regclass::text, c.conname, c.contype, c.conrelid::regclass::text, t.tgconstrrelid::regclass::text, c.confrelid FROM pg_trigger t JOIN pg_constraint c ON t.tgconstraint = c.oid WHERE tgname = 'ct18' ORDER BY 1",
         "pt18|ct18|t|pt18|ref18|0;pt18_1|ct18|t|pt18_1|ref18|0");
+    // A deferrable UNIQUE / PRIMARY KEY has its internal recheck trigger
+    // (index_constraint_create), on each partition too.
+    try run("CREATE TABLE tu18 (a int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, b int UNIQUE DEFERRABLE, c int UNIQUE)");
+    try expect("SELECT regexp_replace(tgname, '[0-9]+', 'N'), tgfoid::regproc::text, tgtype, tgdeferrable, tginitdeferred, tgisinternal FROM pg_trigger WHERE tgrelid = 'tu18'::regclass ORDER BY tgname",
+        "PK_ConstraintTrigger_N|unique_key_recheck|21|t|t|t;Unique_ConstraintTrigger_N|unique_key_recheck|21|t|f|t");
+    try run("CREATE TABLE tc18 (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE tc18_1 PARTITION OF tc18 FOR VALUES FROM (0) TO (10)");
+    try run("ALTER TABLE tc18 ADD CONSTRAINT tc18_u UNIQUE (a) DEFERRABLE");
+    try run("CREATE TABLE tc18_2 PARTITION OF tc18 FOR VALUES FROM (10) TO (20)");
+    try expect("SELECT tgrelid::regclass::text, count(*) FROM pg_trigger WHERE tgrelid IN ('tc18'::regclass, 'tc18_1'::regclass, 'tc18_2'::regclass) GROUP BY 1 ORDER BY 1", "tc18|1;tc18_1|1;tc18_2|1");
 }
 
 pub fn main() !void {

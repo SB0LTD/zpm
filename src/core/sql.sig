@@ -55280,6 +55280,10 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.relkind != 'r' and table.relkind != 'p') continue;
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    // A deferrable UNIQUE / PRIMARY KEY / EXCLUDE constraint's
+                    // recheck trigger (index_constraint_create).
+                    if (constraint.deferrable and (constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion))
+                        try uniqueRecheckTriggerRow(sink, table, constraint, if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid);
                     if (constraint.kind != .foreign or constraint.not_enforced) continue;
                     if (foreignKeyTriggerOid(constraint.oid, 0) == 0) continue;
                     const parent = self.parentForeignKey(table, constraint, snapshot);
@@ -55307,6 +55311,24 @@ pub fn Database(comptime config: Config) type {
                 intCell(other), intCell(constraint.oid), boolCell(follows_constraint and constraint.deferrable), boolCell(follows_constraint and constraint.initially_deferred),
                 .null_value, .null_value });
         }
+
+        /// The internal AFTER ROW INSERT OR UPDATE constraint trigger of a
+        /// deferrable UNIQUE, PRIMARY KEY or EXCLUDE constraint
+        /// (index_constraint_create): PK_ConstraintTrigger_ or
+        /// Unique_ConstraintTrigger_ and its OID, unique_key_recheck,
+        /// deferrable as the constraint. OIDs derived from the
+        /// constraint's in a range of their own.
+        fn uniqueRecheckTriggerRow(sink: *X.RowSink, table: *const S.Table, constraint: *const S.Constraint, constraint_oid: u32) Error!void {
+            if (constraint_oid < change_log.first_oid or constraint_oid - change_log.first_oid >= 1 << 28) return;
+            const oid = unique_trigger_base | (constraint_oid - change_log.first_oid);
+            var name_buffer: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buffer, "{s}_ConstraintTrigger_{d}", .{ if (constraint.kind == .primary) "PK" else "Unique", oid }) catch unreachable;
+            try sink.add(&.{ intCell(oid), intCell(table.oid), nameCell(name), intCell(1250), intCell(21), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(0),
+                intCell(0), intCell(constraint_oid), boolCell(true), boolCell(constraint.initially_deferred),
+                .null_value, .null_value });
+        }
+
+        const unique_trigger_base: u32 = 0xC000_0000;
 
         /// RI_FKey_<action>_del / _upd (PostgreSQL 18.7's pg_proc OIDs).
         fn foreignKeyActionFunction(action: S.ForeignAction, update: bool) u32 {
