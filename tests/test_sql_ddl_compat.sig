@@ -527,8 +527,9 @@ fn smallForms() !void {
     try exec("CREATE UNIQUE INDEX mv2_a ON mv2 (a)");
     try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv2", error.UnsupportedStatement, "CONCURRENTLY cannot be used when the materialized view is not populated");
     // The unique index is looked for after the query ran (matview.sql:
-    // the view's own query drops it).
-    try exec("CREATE FUNCTION mv3_drop() RETURNS bool AS $$ BEGIN EXECUTE 'DROP INDEX IF EXISTS mv3_i'; RETURN true; END; $$ LANGUAGE plpgsql");
+    // the view's own query drops it; qualified, as REFRESH runs with a
+    // restricted search_path).
+    try exec("CREATE FUNCTION mv3_drop() RETURNS bool AS $$ BEGIN EXECUTE 'DROP INDEX IF EXISTS public.mv3_i'; RETURN true; END; $$ LANGUAGE plpgsql");
     try exec("CREATE MATERIALIZED VIEW mv3 AS SELECT 1 AS i WHERE mv3_drop()");
     try exec("CREATE UNIQUE INDEX mv3_i ON mv3 (i)");
     try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv3", error.UnsupportedStatement, "could not find suitable unique index on materialized view \"mv3\"");

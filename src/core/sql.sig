@@ -38729,8 +38729,8 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             // AfterTriggerSetState: SET CONSTRAINTS naming a partitioned
             // table's constraint covers its partitions' copies too.
-            var owner = table;
-            var current = constraint;
+            var owner: *const S.Table = table;
+            var current: *const S.Constraint = constraint;
             climb: for (0..16) |_| {
                 for (tx.constraint_modes[0..tx.constraint_mode_count]) |mode| {
                     if (mode.oid == owner.oid and types.same(mode.name.slice(), current.name.slice())) return mode.deferred;
