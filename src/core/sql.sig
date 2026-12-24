@@ -23844,8 +23844,20 @@ pub fn Database(comptime config: Config) type {
         /// columns.
         fn checkColumnReads(self: *const Self, snap: Snapshot) Error!void {
             const reads = &self.workspace.column_reads;
+            if (reads.checked.count() == 0) return;
+            // ExecCheckPermissions walks the range table in order: the
+            // bound plans' FROM items first, as the statement names them.
+            var done = reads.checked;
+            const plans = &self.workspace.plans;
+            for (plans.items[0..plans.len]) |*plan| {
+                for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table_slot| {
+                    if (table_slot >= config.tables or !done.isSet(table_slot)) continue;
+                    done.unset(table_slot);
+                    try self.needColumnReads(table_slot, snap);
+                };
+            }
             for (0..config.tables) |table_slot| {
-                if (reads.checked.isSet(table_slot)) try self.needColumnReads(table_slot, snap);
+                if (done.isSet(table_slot)) try self.needColumnReads(table_slot, snap);
             }
         }
 
