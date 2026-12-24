@@ -27889,6 +27889,27 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// RenameRelation of a sequence: PostgreSQL's column defaults hold
+        /// its OID, so every default nextval('old'::regclass) (the text a
+        /// SERIAL column keeps here) names the sequence anew. The ALTER
+        /// rewrites them, abort writes the old name back and replay of the
+        /// rename (op 166) repeats it (sequence.out: a renamed serial
+        /// sequence still feeds its column).
+        pub fn renameSerialDefaults(self: *Self, namespace: u32, from: Name, to: Name) Error!void {
+            // A text no column can hold names no default.
+            const old_text = B.serialDefault(self.serialQualifier(namespace), from) catch |err| {
+                if (err == error.TextCapacity) return;
+                return err;
+            };
+            for (&self.tables) |*table| {
+                if (!table.live) continue;
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default) continue;
+                    if (std.mem.eql(u8, column.expression.slice(), old_text.slice())) column.expression = try B.serialDefault(self.serialQualifier(namespace), to);
+                }
+            }
+        }
+
         /// The schema a serial default spells (none for public).
         fn serialQualifier(self: *const Self, namespace: u32) ?[]const u8 {
             if (namespace == catalog_module.public_namespace or self.temporaryNamespace(namespace)) return null;
@@ -27984,7 +28005,10 @@ pub fn Database(comptime config: Config) type {
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
-            if (rename) |name| copy.name = name;
+            if (rename) |name| {
+                copy.name = name;
+                try self.renameSerialDefaults(seq.namespace, seq.name, name);
+            }
             if (namespace) |to_namespace| copy.namespace = to_namespace;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;
@@ -30529,11 +30553,13 @@ pub fn Database(comptime config: Config) type {
             while (cursor.next(pages, snapshot)) |item| {
                 var data: Cell = .null_value;
                 if (include_data) {
-                    data = .{ .bytea = .{} };
+                    // A page (LOBLKSIZE, 2048 bytes) longer than a cell is
+                    // borrowed from the page store out of line, as a table
+                    // scan borrows its long values (largeobject.out's
+                    // pg_largeobject EXCEPT).
                     const bytes = pages.versionBytes(item.version);
-                    if (bytes.len > data.bytea.bytes.len) return error.TextCapacity;
-                    data.bytea.len = bytes.len;
-                    @memcpy(data.bytea.bytes[0..bytes.len], bytes);
+                    if (bytes.len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+                    data = .{ .bytea = V.Text.fromValueBytes(bytes) };
                 }
                 try sink.add(&.{ intCell(item.key.oid), intCell(item.key.page), data });
             }
@@ -34411,9 +34437,22 @@ pub fn Database(comptime config: Config) type {
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
-            if (create.plan != ast.none) return self.fillFromPlan(slot, index, source, create.plan, snap);
-            return 0;
+            if (create.plan == ast.none) return 0;
+            // CREATE MATERIALIZED VIEW runs its query under RestrictSearchPath
+            // (ExecCreateTableAs, PostgreSQL 17+); CREATE TABLE AS does not.
+            if (table.relkind == 'm') {
+                const state = self.sessionState();
+                const saved_path = state.values.search_path;
+                defer state.values.search_path = saved_path;
+                try state.values.search_path.set(restricted_search_path);
+                return self.fillFromPlan(slot, index, source, create.plan, snap);
+            }
+            return self.fillFromPlan(slot, index, source, create.plan, snap);
         }
+
+        /// RestrictSearchPath: the search_path of maintenance operations
+        /// running user code (materialized view population and refresh).
+        const restricted_search_path = "pg_catalog, pg_temp";
 
         /// check_default_partition_contents for CREATE TABLE ... PARTITION
         /// OF: no row of the parent's DEFAULT partition (or its own
@@ -34586,7 +34625,12 @@ pub fn Database(comptime config: Config) type {
             const saved_restricted = self.security_restricted;
             self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
             self.security_restricted = true;
+            // ... with RestrictSearchPath (PostgreSQL 17+).
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            try state.values.search_path.set(restricted_search_path);
             const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
+            state.values.search_path = saved_path;
             self.session.role = saved_role;
             self.security_restricted = saved_restricted;
             const count = try filled;
@@ -36265,7 +36309,7 @@ pub fn Database(comptime config: Config) type {
 
         /// ON CONFLICT through a partitioned table (ddl-dml, wave 4): the
         /// arbiter of `root` as the routed partition's equivalent key.
-        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter) Error!B.Arbiter {
+        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter, snap: Snapshot) Error!B.Arbiter {
             const parent = &self.tables[root];
             const leaf = &self.tables[partition];
             switch (arbiter) {
@@ -36296,18 +36340,27 @@ pub fn Database(comptime config: Config) type {
                     }
                     return error.UnsupportedStatement;
                 },
-                .index => return error.UnsupportedStatement,
+                // ExecInitPartitionInfo: the partition's index attached
+                // (at any depth) to the arbiter index.
+                .index => |position| {
+                    const wanted = parent.indexes[position].oid;
+                    for (leaf.indexes[0..leaf.index_count], 0..) |*candidate, index| {
+                        var current = candidate.oid;
+                        for (0..config.tables) |_| {
+                            current = self.indexParent(current, snap) orelse break;
+                            if (current == wanted) return .{ .index = index };
+                        }
+                    }
+                    return error.UnsupportedStatement;
+                },
             }
         }
 
         /// DO UPDATE of a row a partitioned table's INSERT routed to a
-        /// partition: the bound SET list over the partition (same column
-        /// layout) with the partition's CHECK constraints. A new row that
-        /// would leave the partition is 0A000, as in PostgreSQL.
+        /// partition: the bound SET list over the partition with the
+        /// partition's CHECK constraints. A new row that would leave the
+        /// partition is 0A000, as in PostgreSQL.
         noinline fn routedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
-            // SET and its EXCLUDED reads are bound in the target's column
-            // numbering: a partition ordering them otherwise is outside.
-            if (!sameLayout(&self.tables[update.table], &self.tables[table_index])) return error.UnsupportedStatement;
             var routed = update.*;
             routed.table = table_index;
             routed.checks = @splat(ast.none);
@@ -36316,7 +36369,76 @@ pub fn Database(comptime config: Config) type {
             try B.bindFlaggedChecks(&context, table_index, &flags, &routed.checks);
             self.conflict_routed = true;
             defer self.conflict_routed = false;
-            return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            if (sameLayout(&self.tables[update.table], &self.tables[table_index])) return self.conflictUpdate(slot, ctx, table_index, &routed, version, proposed, snap);
+            return self.remappedConflictUpdate(slot, ctx, table_index, update, &routed, version, proposed, snap);
+        }
+
+        /// routedConflictUpdate into a partition numbering its columns
+        /// otherwise (ExecInitPartitionInfo's map_variable_attnos): the SET
+        /// list, its WHERE and EXCLUDED, bound in the target's numbering,
+        /// read the rows converted to it; the new row is converted back and
+        /// written in the partition's. BEFORE ROW triggers, conditional
+        /// rules, row security and generated columns of such a partition
+        /// stay outside (0A000).
+        noinline fn remappedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, routed: *B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
+            const root = &self.tables[update.table];
+            const table = &self.tables[table_index];
+            if (self.rowHooks(table_index, routine_catalog.tg_update, '2', snap) or self.securedTarget(table_index)) return error.UnsupportedStatement;
+            for (table.columns[0..table.column_count]) |*column| if (column.default_kind == .generated) return error.UnsupportedStatement;
+            // The partition's SET columns (only which are set is read).
+            for (table.columns[0..table.column_count], 0..) |*column, position| {
+                routed.values[position] = ast.none;
+                for (root.columns[0..root.column_count], 0..) |*source, at| {
+                    if (types.same(source.name.slice(), column.name.slice())) {
+                        routed.values[position] = update.values[at];
+                        break;
+                    }
+                }
+            }
+            const entry = &table.versions[version];
+            if (entry.pendingCreation()) |creation| {
+                if (snap.own(creation.tx) and creation.cid == snap.cid) return self.conflictTwice();
+            }
+            var waits: L.Set = .{};
+            const goal = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
+                .wait => return self.parkRow(slot, waits, table_index, version, .write),
+                .ready => |newest| newest,
+                .skip, .authored => return self.conflictTwice(),
+            };
+            if (transactionSnapshot(self.txs[slot].isolation) and table.versions[goal].creationAfter(snap)) return error.SerializationFailure;
+            const row = table.versions[goal].rowSlot();
+            const previous_row = ctx.row;
+            const previous_excluded = ctx.tuple[1];
+            defer {
+                ctx.row = previous_row;
+                ctx.tuple[1] = previous_excluded;
+            }
+            var row_scratch: S.VersionRowScratch = undefined;
+            const old = S.borrowVersionRow(table, goal, &row_scratch);
+            try self.viewConflictChecks(ctx, table_index, old);
+            try self.securityCheckKind(ctx, table_index, old, .conflict);
+            var old_root: E.Row = undefined;
+            var proposed_root: E.Row = undefined;
+            remapRow(table, root, old, &old_root);
+            remapRow(table, root, proposed, &proposed_root);
+            ctx.tuple[1] = &proposed_root;
+            if (!try X.keep(ctx, update.where, &old_root)) {
+                try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
+                if (try self.locks.grantRow(table_index, table.rows[row].rowid, slot, .update)) |granted| try M.recordLock(self, slot, granted);
+                return 0;
+            }
+            var new_root: E.Row = undefined;
+            try D.updatedRow(ctx, root, &update.values, .{ .defaults = &update.defaults, .generated = &update.generated }, &old_root, &new_root);
+            var cells: E.Row = undefined;
+            remapRow(root, table, &new_root, &cells);
+            ctx.modified_columns = &routed.values;
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+            }
+            try D.checkRow(ctx, table, &routed.checks, &cells);
+            self.conflict_updating = true;
+            defer self.conflict_updating = false;
+            return @intFromBool(try self.updateOneWith(slot, ctx, routed, row, goal, old, &cells, snap));
         }
 
         /// A primary-key replacement is one real delete and one insert. More
@@ -36469,7 +36591,7 @@ pub fn Database(comptime config: Config) type {
             const conflict = &insert.conflict;
             if (conflict.action != .none) {
                 // Through a partitioned table the routed partition's key arbitrates.
-                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter);
+                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter, snap);
                 if (try self.arbiterTaken(slot, table_index, arbiter, &cells, snap)) |version| switch (conflict.action) {
                     .nothing, .none => return 0,
                     .update => {
@@ -40492,6 +40614,12 @@ pub fn Database(comptime config: Config) type {
 
         /// Returns false when a BEFORE ROW trigger or a rule skipped the row.
         fn updateOne(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, snap: Snapshot) Error!bool {
+            return self.updateOneWith(slot, ctx, update, row, old, old_cells, null, snap);
+        }
+
+        /// updateOne; `computed`: the new row, already evaluated and checked
+        /// (remappedConflictUpdate), with no BEFORE ROW hooks or row security.
+        fn updateOneWith(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, computed: ?*const E.Row, snap: Snapshot) Error!bool {
             const tx = &self.txs[slot];
             const table = &self.tables[update.table];
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
@@ -40505,7 +40633,10 @@ pub fn Database(comptime config: Config) type {
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
             var cells: E.Row = undefined;
-            if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
+            if (computed) |given| {
+                if (hooked or secured_row) return error.UnsupportedStatement;
+                cells = given.*;
+            } else if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
                 const settled = table.versions[old].hasDeletion();

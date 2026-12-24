@@ -4467,8 +4467,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const new_name = try reader.name();
                         db.replayDropSequence(index, csn);
                         const seq = &db.seqs[index];
+                        const old_name = seq.name;
                         seq.name.len = new_name.len;
                         @memcpy(seq.name.bytes[0..new_name.len], new_name);
+                        // The column defaults naming it follow (ALTER's
+                        // renameSerialDefaults).
+                        try db.renameSerialDefaults(seq.namespace, old_name, seq.name);
                         try db.replayCreateSequence(index, csn);
                     },
                     @intFromEnum(Op.sequence_schema) => {

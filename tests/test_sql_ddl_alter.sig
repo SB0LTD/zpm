@@ -1509,8 +1509,49 @@ fn coalesceUniqueKeys() !void {
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    // predicate_implied_by: coalesce(a, 1) > 1 implies the index's
+    // coalesce(a, 1) > 0; > -1 does not (42P10).
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 1 DO NOTHING");
+    try rejectsSaying("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > -1 DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT count(*) FROM ic", "1");
     try expect("SELECT a, b FROM ic", "1|2");
     try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
+}
+
+/// insert_conflict.out: a partitioned table's index made ON ONLY is not
+/// valid while a partition lacks an attached index, and
+/// infer_arbiter_indexes skips it (42P10).
+fn onlyIndexArbiter() !void {
+    reset();
+    try run("CREATE TABLE pc (a int, b text) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (0) TO (1000) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pc11 PARTITION OF pc1 FOR VALUES FROM (0) TO (500)");
+    try run("CREATE UNIQUE INDEX ON ONLY pc1 (a)");
+    try run("INSERT INTO pc VALUES (40, 'forty')");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
+}
+
+/// sequence.out: renaming a SERIAL column's sequence (ALTER TABLE naming
+/// it) keeps the column's default on it, as PostgreSQL's default holds the
+/// sequence's OID; the replica (op 166) and an aborted rename follow.
+fn renamedSerialSequence() !void {
+    reset();
+    const default_text = "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'st'::regclass";
+    try run("CREATE TABLE st (f1 text, f2 serial)");
+    try run("INSERT INTO st VALUES ('a')");
+    try run("ALTER TABLE st_f2_seq RENAME TO st_f2_foo");
+    try run("INSERT INTO st VALUES ('b')");
+    try expect("SELECT f1, f2 FROM st ORDER BY f2", "a|1;b|2");
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try same(try query(&replica, default_text), "nextval('st_f2_foo'::regclass)");
+    var result: DB.Result = .{};
+    const slot = try db.begin();
+    try db.statement(slot, "ALTER SEQUENCE st_f2_foo RENAME TO st_f2_bar", &result, .{});
+    try db.statement(slot, "INSERT INTO st VALUES ('c')", &result, .{});
+    db.abort(slot);
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try run("INSERT INTO st VALUES ('d')");
+    try expect("SELECT f1 FROM st ORDER BY f2", "a;b;d");
 }
 
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
@@ -1998,6 +2039,8 @@ pub fn main() !void {
     try rowTypeInUse();
     try temporalPartitioned();
     try coalesceUniqueKeys();
+    try onlyIndexArbiter();
+    try renamedSerialSequence();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();

@@ -17,6 +17,7 @@
 //! (infallible: stamps every write with the next csn, advances csn, releases
 //! locks, bumps wake_epoch). Abort undoes the whole write set, releases every
 //! lock and bumps wake_epoch.
+const std = @import("std");
 const types = @import("types.sig");
 const storage = @import("storage.sig");
 const exclusive = @import("exclusive.sig");
@@ -343,6 +344,11 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .alter_sequence => {
                         const copy = &db.seqs[entry.table];
+                        // A rolled-back RENAME: the defaults name the old one.
+                        if (comptime @hasDecl(@TypeOf(db.*), "renameSerialDefaults")) {
+                            const old = &db.seqs[entry.old];
+                            if (!std.mem.eql(u8, copy.name.slice(), old.name.slice())) db.renameSerialDefaults(old.namespace, copy.name, old.name) catch {};
+                        }
                         copy.live = false;
                         copy.pending_create = false;
                         tx.seq_dirty.remove(entry.table);

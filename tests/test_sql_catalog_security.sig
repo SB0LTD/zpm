@@ -328,6 +328,24 @@ fn refreshRestricted() !void {
     try run("DROP ROLE sro_owner");
 }
 
+/// CREATE MATERIALIZED VIEW and REFRESH run the query under
+/// RestrictSearchPath (namespace.sql's test_maint_search_path): search_path
+/// reads pg_catalog, pg_temp inside, the session's again after; CREATE
+/// TABLE AS keeps the session's.
+fn restrictedSearchPath() !void {
+    try run("CREATE SCHEMA rsp");
+    try run("SET search_path = rsp");
+    try run("CREATE MATERIALIZED VIEW rsp.mv AS SELECT current_setting('search_path') AS p");
+    try expect("SELECT p FROM rsp.mv", "pg_catalog, pg_temp");
+    try run("REFRESH MATERIALIZED VIEW rsp.mv");
+    try expect("SELECT p FROM rsp.mv", "pg_catalog, pg_temp");
+    try run("CREATE TABLE rsp.t AS SELECT current_setting('search_path') AS p");
+    try expect("SELECT p FROM rsp.t", "rsp");
+    try expect("SELECT current_setting('search_path')", "rsp");
+    try run("RESET search_path");
+    try run("DROP SCHEMA rsp CASCADE");
+}
+
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
 /// Views of roles other than superusers: CREATE on the schema suffices;
 /// a view reads its relations with its owner's privileges and row
@@ -2693,6 +2711,7 @@ pub fn main() !void {
     try partitionKeyDescription();
     try ownedMaterializedViews();
     try refreshRestricted();
+    try restrictedSearchPath();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();
