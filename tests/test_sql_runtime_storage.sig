@@ -343,10 +343,11 @@ fn body() !void {
     report("tables: {d} small at {d} bytes each, big {d} rows in {d} bytes; arena {d} of {d} words in use, {d} tables moved",
         .{ small_count, small_words * 8, primary.tables[big_slot].rows.len, primary.tableBankHeld(big_slot) * 8, after_big.used_words, after_big.arena_words, after_big.grown });
     // One statement growing many tables: 12 leaves of 20 rows each move
-    // twice (8 -> 16 -> 32 row slots), 72 retired blocks, more than the
-    // inline list holds; the rest spill into the arena until it ends
+    // twice (8 -> 16 -> 32 row slots), each move retiring its bank, index
+    // runs and typed block: 72 retired blocks, more than the inline list
+    // holds; the rest spill into the arena until it ends
     // (partition_aggregate's 30,000-row INSERT into pagg_tab_ml).
-    try run("CREATE TABLE spread (id INT, v INT) PARTITION BY RANGE (id)");
+    try run("CREATE TABLE spread (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id)");
     for (0..12) |leaf| {
         var buffer: [128]u8 = undefined;
         try run(try std.fmt.bufPrint(&buffer, "CREATE TABLE spread_{d} PARTITION OF spread FOR VALUES FROM ({d}) TO ({d})", .{ leaf, leaf * 20, leaf * 20 + 20 }));
