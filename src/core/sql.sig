@@ -27652,6 +27652,24 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// RenameRelation of a sequence: PostgreSQL's column defaults hold
+        /// its OID, so every default nextval('old'::regclass) (the text a
+        /// SERIAL column keeps here) names the sequence anew. The ALTER
+        /// rewrites them, abort writes the old name back and replay of the
+        /// rename (op 166) repeats it (sequence.out: a renamed serial
+        /// sequence still feeds its column).
+        pub fn renameSerialDefaults(self: *Self, namespace: u32, from: Name, to: Name) Error!void {
+            const old_text = try B.serialDefault(self.serialQualifier(namespace), from);
+            const new_text = try B.serialDefault(self.serialQualifier(namespace), to);
+            for (&self.tables) |*table| {
+                if (!table.live) continue;
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default) continue;
+                    if (std.mem.eql(u8, column.expression.slice(), old_text.slice())) column.expression = new_text;
+                }
+            }
+        }
+
         /// The schema a serial default spells (none for public).
         fn serialQualifier(self: *const Self, namespace: u32) ?[]const u8 {
             if (namespace == catalog_module.public_namespace or self.temporaryNamespace(namespace)) return null;
@@ -27747,7 +27765,10 @@ pub fn Database(comptime config: Config) type {
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
-            if (rename) |name| copy.name = name;
+            if (rename) |name| {
+                copy.name = name;
+                try self.renameSerialDefaults(seq.namespace, seq.name, name);
+            }
             if (namespace) |to_namespace| copy.namespace = to_namespace;
             if (ownership) |dependency| {
                 copy.owner = dependency.table;

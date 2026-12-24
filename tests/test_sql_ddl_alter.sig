@@ -1391,6 +1391,29 @@ fn onlyIndexArbiter() !void {
     try expect("SELECT b FROM pc", "cuarenta");
 }
 
+/// sequence.out: renaming a SERIAL column's sequence (ALTER TABLE naming
+/// it) keeps the column's default on it, as PostgreSQL's default holds the
+/// sequence's OID; the replica (op 166) and an aborted rename follow.
+fn renamedSerialSequence() !void {
+    reset();
+    const default_text = "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'st'::regclass";
+    try run("CREATE TABLE st (f1 text, f2 serial)");
+    try run("INSERT INTO st VALUES ('a')");
+    try run("ALTER TABLE st_f2_seq RENAME TO st_f2_foo");
+    try run("INSERT INTO st VALUES ('b')");
+    try expect("SELECT f1, f2 FROM st ORDER BY f2", "a|1;b|2");
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try same(try query(&replica, default_text), "nextval('st_f2_foo'::regclass)");
+    var result: DB.Result = .{};
+    const slot = try db.begin();
+    try db.statement(slot, "ALTER SEQUENCE st_f2_foo RENAME TO st_f2_bar", &result, .{});
+    try db.statement(slot, "INSERT INTO st VALUES ('c')", &result, .{});
+    db.abort(slot);
+    try expect(default_text, "nextval('st_f2_foo'::regclass)");
+    try run("INSERT INTO st VALUES ('d')");
+    try expect("SELECT f1 FROM st ORDER BY f2", "a;b;d");
+}
+
 /// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
 fn likeComments() !void {
     reset();
@@ -1865,6 +1888,7 @@ pub fn main() !void {
     try temporalPartitioned();
     try coalesceUniqueKeys();
     try onlyIndexArbiter();
+    try renamedSerialSequence();
     try likeComments();
     try catalogAndArrayTypmod();
     try compositeArrayDomain();
