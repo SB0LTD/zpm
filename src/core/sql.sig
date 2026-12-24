@@ -13886,6 +13886,8 @@ pub fn Database(comptime config: Config) type {
                         // of the type (0A000, naming the storing column).
                         if (self.compositeStoredColumn(object.oid, snap)) |user|
                             return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ object.name.slice(), user.table.name.slice(), user.table.columns[user.column].name.slice() }).raise();
+                        const expression = self.typeExpressionUser(object.oid, object.name.slice(), object.target, snap);
+                        if (expression.len != 0) return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because {s} uses it", .{ object.name.slice(), expression.slice() }).raise();
                         const end = action.type_span.start + action.type_span.len;
                         const field = try P.parseFieldTypeAt(source[0..end], action.type_span.start, pool);
                         try self.rangeSelfContainment(source[0..end], field.user_name, field.user_schema, object.oid, snap);
@@ -15705,7 +15707,9 @@ pub fn Database(comptime config: Config) type {
             // A new column without one reads as NULL (types).
             var rewrite = alter.identity_fill != null;
             for (alter.columns[0..alter.count], alter.sources[0..alter.count], 0..) |*column, origin, position| {
-                if (alter.rewrites[position] != ast.none) rewrite = true;
+                // SET EXPRESSION of a virtual column stores nothing.
+                const virtual_expression = column.virtual and origin < source.column_count and source.columns[origin].virtual;
+                if (alter.rewrites[position] != ast.none and !virtual_expression) rewrite = true;
                 if (origin == S.added_column) {
                     // DEFAULT NULL stores nothing: old rows read the new
                     // field as NULL (types); any other value rewrites.
@@ -15715,7 +15719,7 @@ pub fn Database(comptime config: Config) type {
                     if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
                 }
             }
-            if ((reshaped or rewrite) and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) {
+            if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type) != null) {
                 if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
                     const table = &self.tables[user.table];
                     // A view's dependency is its _RETURN rule's (pg_depend).
@@ -15725,6 +15729,183 @@ pub fn Database(comptime config: Config) type {
                 };
                 return error.UnsupportedStatement;
             }
+            if (rewrite) {
+                const user = self.typeExpressionUser(row_type, source.name.slice(), source.namespace, snap);
+                if (user.len != 0) return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because {s} uses its row type", .{ source.name.slice(), user.slice() }).raise();
+            }
+        }
+
+        /// find_composite_type_dependencies' stored expressions: the object
+        /// (getObjectDescription) whose expression names type `oid`, or
+        /// whose index column or partition key has it; empty for none. An
+        /// SQL function's string body and a routine's signature are no use.
+        noinline fn typeExpressionUser(self: *Self, oid: u32, name: []const u8, namespace: u32, snap: Snapshot) ExtensionDetail {
+            var out: ExtensionDetail = .{};
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const table = &self.tables[relation.slot];
+                if (table.pending_drop) continue;
+                if (table.relkind == 'v' or table.relkind == 'm') {
+                    if (!self.namesType(S.extrasOf(table).query.slice(), name, namespace)) continue;
+                    self.callerLine(&out, "rule _RETURN on {f}", .{self.relationLabel(table)});
+                    return out;
+                }
+                var keys = std.mem.splitScalar(u8, table.partition.expressions.slice(), 0);
+                while (keys.next()) |key| {
+                    if (!self.namesType(key, name, namespace) and !self.expressionYields(key, oid, table, snap)) continue;
+                    self.callerLine(&out, "{f}", .{self.relationLabel(table)});
+                    return out;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default and column.default_kind != .generated) continue;
+                    if (!self.namesType(column.expression.slice(), name, namespace)) continue;
+                    self.callerLine(&out, "default value for column {s} of {f}", .{ column.name.slice(), self.relationLabel(table) });
+                    return out;
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .check or !self.namesType(constraint.expression.slice(), name, namespace)) continue;
+                    self.callerLine(&out, "constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(table) });
+                    return out;
+                }
+                for (table.indexes[0..table.index_count]) |*index| {
+                    var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
+                    while (parts.next()) |part| {
+                        if (!self.expressionYields(part, oid, table, snap)) continue;
+                        var title: Name = undefined;
+                        self.expressionTitle(part, &title);
+                        self.callerLine(&out, "column \"{s}.{s}\"", .{ index.name.slice(), title.slice() });
+                        return out;
+                    }
+                    var names = self.namesType(index.predicate.slice(), name, namespace);
+                    parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
+                    while (parts.next()) |part| names = names or self.namesType(part, name, namespace);
+                    if (!names) continue;
+                    self.callerLine(&out, "index {s}", .{index.name.slice()});
+                    return out;
+                }
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live or !routine.stamp.visible(snap) or ownDropped(&routine.stamp, snap) or !routineHasDepends(routine)) continue;
+                var uses = routine.sql_form != 0 and routine.language == 0 and self.namesType(routine.body.slice(), name, namespace);
+                if (routine.default_count <= routine.arg_count) for (routine.arg_count - routine.default_count..routine.arg_count) |position| {
+                    // A default is a constant of the parameter's type.
+                    uses = uses or routine.arg_oids[position] == oid or self.namesType(routine.defaultText(position), name, namespace);
+                };
+                if (!uses) continue;
+                var text: [2 * type_text_bytes]u8 = undefined;
+                self.callerLine(&out, "function {s}", .{self.procedureText(routine, &text)});
+                return out;
+            }
+            for (&self.catalog_objects.items) |*object| {
+                if (object.kind != .domain or !O.visible(object, snap)) continue;
+                if (!self.namesType(object.domainDefault(), name, namespace)) continue;
+                self.callerLine(&out, "type {s}", .{object.name.slice()});
+                return out;
+            }
+            return out;
+        }
+
+        /// Whether `text` casts to type `name` (of `namespace`, when it
+        /// qualifies the name): `::name` or CAST(... AS name).
+        fn namesType(self: *const Self, text: []const u8, name: []const u8, namespace: u32) bool {
+            if (text.len < name.len + 2) return false;
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = std.math.maxInt(usize) };
+            // Bit 0: the innermost open parenthesis is CAST's.
+            var casts: u64 = 0;
+            var after_cast = false;
+            var wanted = false;
+            while (true) {
+                const token = tokens.next() catch return false;
+                if (token.kind == .end) return false;
+                const word = token.kind == .word or token.kind == .quoted_word;
+                if (wanted and word) {
+                    const raw = token.raw(text);
+                    var after = tokens;
+                    const dot = after.next() catch return false;
+                    if (dot.kind == .symbol and dot.symbol == .dot) {
+                        const member = after.next() catch return false;
+                        if ((member.kind == .word or member.kind == .quoted_word) and types.same(member.raw(text), name) and types.same(raw, self.namespaceName(namespace))) return true;
+                    } else if (types.same(raw, name)) return true;
+                }
+                wanted = (token.kind == .symbol and token.symbol == .cast) or
+                    (token.kind == .word and casts & 1 != 0 and std.ascii.eqlIgnoreCase(token.raw(text), "as"));
+                if (token.kind == .symbol and token.symbol == .lparen) casts = (casts << 1) | @intFromBool(after_cast);
+                if (token.kind == .symbol and token.symbol == .rparen) casts >>= 1;
+                after_cast = token.kind == .word and std.ascii.eqlIgnoreCase(token.raw(text), "cast");
+            }
+        }
+
+        /// Whether stored expression `text` over `table` has type `oid` (or
+        /// its array type): a cast's target, a function's result, or the
+        /// whole row of the table itself.
+        fn expressionYields(self: *Self, text: []const u8, oid: u32, table: *const S.Table, snap: Snapshot) bool {
+            if (text.len == 0) return false;
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const id = P.parseExpressionAt(text, 0, text.len, pool) catch return false;
+            const node = &pool.nodes[id];
+            switch (node.kind) {
+                .column => {
+                    if (row_types.rowTypeOf(table.oid) != oid) return false;
+                    const name = identName(text, node.name);
+                    for (table.columns[0..table.column_count]) |*column| if (types.same(column.name.slice(), name.slice())) return false;
+                    return types.same(table.name.slice(), name.slice());
+                },
+                .cast => {
+                    if (node.name.len == 0) return false;
+                    const name = identName(text, node.name);
+                    if (self.catalog_objects.byOid(.composite_type, oid, snap)) |index| return types.same(self.catalog_objects.items[index].name.slice(), name.slice());
+                    const slot = self.rowTypeTable(oid, snap) orelse return false;
+                    return types.same(self.tables[slot].name.slice(), name.slice());
+                },
+                .function => {
+                    if (node.name.len == 0) return false;
+                    var args: usize = 0;
+                    var argument = node.b;
+                    while (argument != ast.none) : (argument = pool.nodes[argument].next) args += 1;
+                    const found = self.dependRoutine(text, node, args, 0, snap) orelse return false;
+                    for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                        if (!routine.live or routine.oid != found or !routine.stamp.visible(snap)) continue;
+                        return routine.return_oid == oid or (routine.return_oid == types.record_array_oid and routine.return_typmod == @as(i64, oid));
+                    }
+                    return false;
+                },
+                else => return false,
+            }
+        }
+
+        /// FigureIndexColname of a stored index expression that is a cast
+        /// or a call.
+        fn expressionTitle(self: *Self, text: []const u8, out: *Name) void {
+            out.* = literalName("expr");
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            var id = P.parseExpressionAt(text, 0, text.len, pool) catch return;
+            while (pool.nodes[id].kind == .cast and pool.nodes[id].a != ast.none) id = pool.nodes[id].a;
+            const node = &pool.nodes[id];
+            switch (node.kind) {
+                .column, .function => if (node.name.len != 0) {
+                    out.* = identName(text, node.name);
+                },
+                .row_constructor => out.* = literalName("row"),
+                else => {},
+            }
+        }
+
+        /// Whether view `table`'s rule names row type `oid`: a cast to it
+        /// or a read of its relation. A column a function merely returns
+        /// depends on the function.
+        fn viewStoresType(self: *const Self, table: *const S.Table, oid: u32) bool {
+            const relation = row_types.relationOfRowType(oid) orelse return true;
+            for (table.depends[0..table.depend_count]) |known| if (known == relation) return true;
+            for (self.tables[0..]) |*source| {
+                if (source.live and source.oid == relation and source.dead_csn == 0 and self.namesType(S.extrasOf(table).query.slice(), source.name.slice(), source.namespace)) return true;
+            }
+            return false;
         }
 
         /// The first column of another table storing row type `oid` (or an
@@ -15753,7 +15934,8 @@ pub fn Database(comptime config: Config) type {
                     if (dropped_here) continue;
                 }
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return .{ .table = index, .column = position };
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid) and
+                        (table.relkind != 'v' or self.viewStoresType(table, oid))) return .{ .table = index, .column = position };
                 }
             }
             return null;
