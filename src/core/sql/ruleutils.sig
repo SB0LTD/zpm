@@ -1994,6 +1994,23 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(self.node(id), common, -1);
         }
 
+        /// A cast coerce_type adds nothing for: its operand stands in its
+        /// place, keeping the cast's COLLATE clause (`(c::text) COLLATE
+        /// "C"` over a text column is the CollateExpr `(c COLLATE "C")`).
+        fn elideCast(n: *ast.Node, inner: *const ast.Node) void {
+            const next = n.next;
+            const collate = n.collate_clause;
+            const which = n.collation;
+            const state = n.collation_state;
+            n.* = inner.*;
+            n.next = next;
+            if (collate) {
+                n.collate_clause = true;
+                n.collation = which;
+                n.collation_state = state;
+            }
+        }
+
         fn castExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             if (n.domain_cast or n.enum_cast or n.flat_record_cast) return error.UnsupportedStatement;
@@ -2040,9 +2057,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // coerce_type adds nothing for an expression already of the
             // type (and no typmod): `(SELECT array[...])::text[]`.
             if (inner.kind == .scalar_subquery and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
-                const next = n.next;
-                n.* = inner.*;
-                n.next = next;
+                elideCast(n, inner);
                 return;
             }
             if (typeOf(inner) == R.UNKNOWN and (inner.kind == .text_literal or inner.kind == .null_literal)) {
@@ -2052,9 +2067,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // coerce_type adds nothing for a column already of the type
             // and typmod: `f2::numeric` over a numeric column is `f2`.
             if (inner.kind == .column and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
-                const next = n.next;
-                n.* = inner.*;
-                n.next = next;
+                elideCast(n, inner);
                 return;
             }
             // `symmetric` marks a cast that is not a FuncExpr.
