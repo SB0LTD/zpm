@@ -744,6 +744,7 @@ fn queryLane20() !void {
     try detailIs("Returned row contains 3 attributes, but query expects 2.");
     try fails("WITH a(b) AS (VALUES (row(1,2,3))) SELECT * FROM a, coalesce(b) AS c(d int, e int, f float)", "function return row and query-specified return row do not match", null, null);
     try detailIs("Returned type integer at ordinal position 3, but query expects double precision.");
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x", "OFFSET in a recursive query is not implemented", "1) SELECT * FROM x", null);
     // A LATERAL block's ON key reads the block's output for each outer row.
     try db.execute("CREATE TABLE t20 (a int, b int)", &result);
     try db.execute("INSERT INTO t20 VALUES (1, 1), (2, 2), (3, 9)", &result);

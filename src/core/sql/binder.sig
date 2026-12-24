@@ -19769,7 +19769,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // recursive body (checkWellFormedRecursion). With SQLite semantics
                 // ORDER BY and FETCH ... WITH TIES are refused and LIMIT / OFFSET
                 // bind below with SQLite's meaning (lang_with.html).
-                if (!context.session.sqlite_semantics) try recursiveClauses(context, body) else {
+                if (!context.session.sqlite_semantics) try recursiveClauses(context, cte, body) else {
                     if (body.order_count != 0) return fail(context, error.UnsupportedStatement).message("ORDER BY in a recursive query is not implemented", .{}).raise();
                     if (body.with_ties) return fail(context, error.UnsupportedStatement).message("FETCH ... WITH TIES in a recursive query is not implemented", .{}).raise();
                 }
@@ -20063,7 +20063,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// checkWellFormedRecursion's clause checks on a recursive UNION
         /// (0A000): ORDER BY, OFFSET, LIMIT and FOR UPDATE/SHARE.
-        fn recursiveClauses(context: *const Context, body: *const Ast.Select) Error!void {
+        fn recursiveClauses(context: *const Context, cte: *const Ast.Cte, body: *const Ast.Select) Error!void {
             const Check = struct { present: bool, what: []const u8, at: u16 };
             const checks = [_]Check{
                 .{ .present = body.order_count != 0, .what = "ORDER BY", .at = if (body.order_count != 0) body.order[0].expr else none },
@@ -20072,9 +20072,39 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .present = body.lock.strength != .none or body.lock.all_strength != .none, .what = "FOR UPDATE/SHARE", .at = none },
             };
             for (checks) |check| if (check.present) {
-                const builder = if (frameStart(context, check.at)) |start| failAt(context, error.UnsupportedStatement, start) else fail(context, error.UnsupportedStatement);
+                // A constant count was folded: its place is read from the text.
+                const located = frameStart(context, check.at) orelse if (check.what[0] == 'O' and check.what[1] == 'F') recursiveOffset(context, cte) else null;
+                const builder = if (located) |start| failAt(context, error.UnsupportedStatement, start) else fail(context, error.UnsupportedStatement);
                 return builder.message("{s} in a recursive query is not implemented", .{check.what}).raise();
             };
+        }
+
+        /// The expression after OFFSET at the level of a WITH query's body.
+        fn recursiveOffset(context: *const Context, cte: *const Ast.Cte) ?usize {
+            const source = context.source;
+            if (context.stored_source_start != 0) return null;
+            var at = keywordAfter(source, identStart(cte.name), "as") orelse return null;
+            var depth: usize = 0;
+            while (at < source.len) : (at += 1) {
+                const byte = source[at];
+                if (byte == '"' or byte == '\'') {
+                    at += 1;
+                    while (at < source.len and source[at] != byte) at += 1;
+                } else if (byte == '(') {
+                    depth += 1;
+                } else if (byte == ')') {
+                    if (depth <= 1) return null;
+                    depth -= 1;
+                } else if (depth == 1 and std.ascii.isAlphabetic(byte)) {
+                    const start = at;
+                    while (at + 1 < source.len and (std.ascii.isAlphanumeric(source[at + 1]) or source[at + 1] == '_')) at += 1;
+                    if (!std.ascii.eqlIgnoreCase(source[start .. at + 1], "offset")) continue;
+                    at += 1;
+                    while (at < source.len and std.ascii.isWhitespace(source[at])) at += 1;
+                    return if (at < source.len) at else null;
+                }
+            }
+            return null;
         }
 
         /// The output column of `p` named by `node` (a name-only column node).
