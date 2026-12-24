@@ -977,6 +977,18 @@ fn columnOptionsAndTiming() !void {
     try statement(tx, "INSERT INTO p VALUES (1, 1)");
     try commit(tx);
     try sameState(&.{ timing, "SELECT * FROM f" });
+    // SET CONSTRAINTS on a partitioned table's key defers its partitions'
+    // copies too (AfterTriggerSetState; constraints.out parted_uniq_tbl).
+    try run("CREATE TABLE pu (i int UNIQUE DEFERRABLE, t text) PARTITION BY RANGE (i)");
+    try run("CREATE TABLE pu_1 PARTITION OF pu FOR VALUES FROM (0) TO (10)");
+    const later = try db.begin();
+    try statement(later, "SET CONSTRAINTS pu_i_key DEFERRED");
+    try statement(later, "INSERT INTO pu VALUES (1, 'a')");
+    try statement(later, "INSERT INTO pu VALUES (1, 'b')");
+    try statement(later, "UPDATE pu SET i = 2 WHERE t = 'b'");
+    try commit(later);
+    try sameState(&.{"SELECT i, t FROM pu ORDER BY i"});
+    try expect("SELECT i, t FROM pu ORDER BY i", "1|a;2|b");
 }
 
 // ---- CREATE SCHEMA with schema elements ---------------------------------------

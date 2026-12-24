@@ -38244,11 +38244,43 @@ pub fn Database(comptime config: Config) type {
             const constraint = &table.constraints[position];
             if (!constraint.deferrable) return false;
             const tx = &self.txs[slot];
-            for (tx.constraint_modes[0..tx.constraint_mode_count]) |mode| {
-                if (mode.oid == table.oid and types.same(mode.name.slice(), constraint.name.slice())) return mode.deferred;
+            // AfterTriggerSetState: SET CONSTRAINTS naming a partitioned
+            // table's constraint covers its partitions' copies too.
+            var owner = table;
+            var current = constraint;
+            climb: for (0..16) |_| {
+                for (tx.constraint_modes[0..tx.constraint_mode_count]) |mode| {
+                    if (mode.oid == owner.oid and types.same(mode.name.slice(), current.name.slice())) return mode.deferred;
+                }
+                if (tx.constraint_mode_count == 0 or owner.parent == 0 or owner.partition.bound == .none) break :climb;
+                const parent: *const S.Table = found: {
+                    for (self.tables[0..]) |*candidate| if (candidate.live and candidate.oid == owner.parent) break :found candidate;
+                    break :climb;
+                };
+                current = partitionParentConstraint(parent, owner, current) orelse break :climb;
+                owner = parent;
             }
             if (tx.constraints_all) |deferred| return deferred;
             return constraint.initially_deferred;
+        }
+
+        /// The constraint of partitioned table `parent` that partition
+        /// `child`'s `constraint` comes from (a foreign key's copy, or a key
+        /// on the same columns).
+        fn partitionParentConstraint(parent: *const S.Table, child: *const S.Table, constraint: *const S.Constraint) ?*const S.Constraint {
+            for (parent.constraints[0..parent.constraint_count]) |*candidate| {
+                if (candidate.kind != constraint.kind or candidate.column_count != constraint.column_count) continue;
+                if (constraint.kind == .foreign) {
+                    if (S.sameForeignKey(parent.columns[0..parent.column_count], candidate, child.columns[0..child.column_count], constraint)) return candidate;
+                    continue;
+                }
+                if (constraint.kind == .check) continue;
+                const same = for (candidate.keyColumns(), constraint.keyColumns()) |a, b| {
+                    if (!types.same(parent.columns[a].name.slice(), child.columns[b].name.slice())) break false;
+                } else true;
+                if (same) return candidate;
+            }
+            return null;
         }
 
         /// The partition (leaf) of a partitioned table that admits the row
