@@ -700,6 +700,19 @@ fn inheritedChecks() !void {
         "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.", "SELECT count(*) FROM pg_constraint WHERE contype = 'p'", "0");
 }
 
+/// A self-referencing foreign key whose key comes later in the same
+/// CREATE TABLE (constraints.sql parted_fk_naming); the attached
+/// partition's clone avoids its CHECK's name.
+fn selfReferenceLaterKey() !void {
+    reset();
+    try run("CREATE TABLE parted_fk_naming (id bigint NOT NULL default 1, id_abc bigint, CONSTRAINT dummy_constr FOREIGN KEY (id_abc) REFERENCES parted_fk_naming (id), PRIMARY KEY (id)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE parted_fk_naming_1 (id bigint NOT NULL default 1, id_abc bigint, PRIMARY KEY (id), CONSTRAINT dummy_constr CHECK (true))");
+    try run("ALTER TABLE parted_fk_naming ATTACH PARTITION parted_fk_naming_1 FOR VALUES IN ('1')");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'parted_fk_naming_1'::regclass AND contype = 'f'", "dummy_constr_1");
+    try run("CREATE TABLE selfkey (a int, b int REFERENCES selfkey, PRIMARY KEY (a))");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'selfkey'::regclass AND contype = 'f'", "FOREIGN KEY (b) REFERENCES selfkey(a)");
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1897,6 +1910,7 @@ pub fn main() !void {
     try addPartitionedIdentity();
     try temporaryIndexAttach();
     try inheritedChecks();
+    try selfReferenceLaterKey();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();

@@ -30538,7 +30538,7 @@ pub fn Binder(comptime config: types.Config) type {
                 named[named_count] = .{ .name = toName(context, ident) };
                 named_count += 1;
             };
-            for (definitions) |*definition| {
+            for (definitions, 0..) |*definition, definition_index| {
                 var entry: S.Constraint = .{ .nulls_not_distinct = definition.nulls_not_distinct, .deferrable = definition.deferrable, .initially_deferred = definition.initially_deferred, .not_enforced = definition.not_enforced, .no_inherit = definition.no_inherit and definition.kind == .check, .kind = switch (definition.kind) {
                     .check => .check,
                     .unique => .unique,
@@ -30623,7 +30623,7 @@ pub fn Binder(comptime config: types.Config) type {
                             name2_len += take;
                         }
                     },
-                    .foreign => try bindForeignKey(context, definition, out, &entry, &name2, &name2_len),
+                    .foreign => try bindForeignKey(context, definition, out, &entry, &name2, &name2_len, definitions[definition_index + 1 ..]),
                     .exclusion => try bindExclusion(context, definition, out, &entry, &name2, &name2_len),
                     .primary => {
                         for (entry.keyColumns()) |column| out.columns[column].not_null = true;
@@ -30733,7 +30733,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// key or non-deferrable UNIQUE constraint or index of it (42830);
         /// the column types must match (42804). A reference to the table
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
-        fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
+        fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize, later: []const Ast.ConstraintDef) Error!void {
             const columns = out.columns;
             // Temporal foreign keys (PostgreSQL 18; tableddl lane): the last
             // column pair is the period, covered by the referenced rows.
@@ -30815,6 +30815,18 @@ pub fn Binder(comptime config: types.Config) type {
                     if (keys.len == 0 and parent == null) for (candidates) |*constraint| if (constraint.kind == .primary) {
                         keys = constraint.keyColumns();
                     };
+                    // ... or one listed after the foreign key.
+                    var later_keys: [S.key_capacity]S.ColumnNumber = undefined;
+                    if (keys.len == 0 and parent == null) for (later) |*key| if (key.kind == .primary and !key.without_overlaps) {
+                        var count: usize = 0;
+                        for (context.pool.namesOf(key.columns)) |ident| {
+                            if (count == later_keys.len) break;
+                            later_keys[count] = @intCast(definitionColumn(columns, toName(context, ident).slice()) orelse break);
+                            count += 1;
+                        }
+                        keys = later_keys[0..count];
+                        break;
+                    };
                     if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
                     // transformFkeyGetPrimaryKey: a WITHOUT OVERLAPS key
                     // needs PERIOD on the referencing side, before the counts.
@@ -30870,6 +30882,22 @@ pub fn Binder(comptime config: types.Config) type {
                 for (out.constraints[0..out.constraint_count.*]) |*constraint| {
                     if ((constraint.kind == .unique or constraint.kind == .primary) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                     if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                }
+                // A self reference sees the whole CREATE TABLE: a key listed
+                // after the foreign key counts too (transformFKConstraints
+                // runs after the index constraints).
+                for (later) |*key| {
+                    if ((key.kind != .unique and key.kind != .primary) or key.deferrable or key.without_overlaps) continue;
+                    var key_used: [config.columns]bool = @splat(false);
+                    var complete = true;
+                    for (context.pool.namesOf(key.columns)) |ident| {
+                        const column = definitionColumn(columns, toName(context, ident).slice()) orelse {
+                            complete = false;
+                            break;
+                        };
+                        key_used[column] = true;
+                    }
+                    if (complete and std.mem.eql(bool, &key_used, &used)) unique = true;
                 }
             }
             if (!unique) {
