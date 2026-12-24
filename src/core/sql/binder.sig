@@ -10791,6 +10791,13 @@ pub fn Binder(comptime config: types.Config) type {
             if(!(try foldableScalar(context,n.a)) or !(try foldableScalar(context,n.c))) return false;
             if(!listOwner(n.kind)) return (try foldableScalar(context,n.b));
             var item=n.b;while(item!=none):(item=context.node(item).next) if(!(try foldableScalar(context,item))) return false;
+            // parse_tsquery's NOTICE for a query without lexemes: PostgreSQL
+            // sends it when it folds the call; a planning probe sends none,
+            // so such a call is left to run (and send it) at execution.
+            if(n.kind==.function and (n.func==.to_tsquery or n.func==.plainto_tsquery or n.func==.phraseto_tsquery)) {
+                const cell=generatedValue(context,id) catch |err| {if(planningControlError(err)) return err;return false;};
+                if(cell==.tsquery and cell.tsquery.slice().len==0) return false;
+            }
             return true;
         }
 
