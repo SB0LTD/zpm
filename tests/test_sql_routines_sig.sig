@@ -964,7 +964,7 @@ fn opFamilyMembers() !void {
     for ([_][]const u8{ "DROP OPERATOR FAMILY of4 USING btree", "DROP OPERATOR FAMILY of13 USING hash", "DROP OPERATOR FAMILY of16 USING gist",
         "DROP FUNCTION fn_of12(int4, int2)", "DROP FUNCTION fn_of14(int4)", "DROP ROLE of_user" }) |text| try run(text);
     try expect("SELECT count(*) FROM pg_amop WHERE oid >= 16384", "0");
-    try expect("SELECT count(*) FROM pg_amproc", "0");
+    try expect("SELECT count(*) FROM pg_amproc WHERE oid >= 16384", "0");
 }
 
 /// User aggregates as window functions (round 2, routines lane):

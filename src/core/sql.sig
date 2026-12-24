@@ -151,6 +151,7 @@ const role_password = @import("sql/role_password.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
+const index_operator_data = @import("sql/index_operator_data.sig");
 const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
@@ -7298,10 +7299,13 @@ pub fn Database(comptime config: Config) type {
                     if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
                     try self.alterTable(slot, definition, snap);
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
-                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
+                    // CREATE INDEX: the partitions that kept an equivalent
+                    // index of their own (round 18).
+                    var kept: KeptIndexes = .{};
+                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap, if (definition.command == .create_index) &kept else null);
                     // The partitioned index hierarchy (round 7, ddl lane).
                     if (definition.command == .create_index and definition.family_type and definition.extras.index_count != 0)
-                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap);
+                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap, &kept);
                     if (definition.partition_parent != null) {
                         if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
@@ -7534,7 +7538,35 @@ pub fn Database(comptime config: Config) type {
         /// descendant is bound again with the statement (USING over the
         /// member's own columns; members share the root's column prefix)
         /// and rewritten the same way, inside the statement.
-        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot) Error!void {
+        /// CREATE INDEX on a partitioned table: the partitions that kept an
+        /// equivalent index of their own. DefineIndex attaches such an
+        /// index and does not recurse below it.
+        const KeptIndexes = struct {
+            // Past 64 such partitions the rest are recursed into as before.
+            oids: [64]u32 = undefined,
+            count: usize = 0,
+
+            fn note(self: *KeptIndexes, oid: u32) void {
+                if (self.count == self.oids.len) return;
+                self.oids[self.count] = oid;
+                self.count += 1;
+            }
+        };
+
+        /// Whether a strict ancestor of table `member` kept its own index.
+        fn belowKeptIndex(self: *const Self, kept: *const KeptIndexes, member: usize, snap: Snapshot) bool {
+            if (kept.count == 0) return false;
+            var parent = self.tables[member].parent;
+            var depth: usize = 0;
+            while (parent != 0 and depth < 32) : (depth += 1) {
+                for (kept.oids[0..kept.count]) |oid| if (oid == parent) return true;
+                const at = self.visibleTableSlot(parent, snap) orelse return false;
+                parent = self.tables[at].parent;
+            }
+            return false;
+        }
+
+        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot, kept: ?*KeptIndexes) Error!void {
             var members: [config.tables]usize = undefined;
             // ADD COLUMN visits a child once per inheritance path, depth
             // first (later visits merge, ATExecAddColumn); other actions
@@ -7563,6 +7595,7 @@ pub fn Database(comptime config: Config) type {
             var pruned_below: ?u8 = null;
             var visited: [config.tables]bool = @splat(false);
             for (members[1..count], 1..) |member, at| {
+                if (kept) |list| if (self.belowKeptIndex(list, member, snap)) continue;
                 if (adds_only and columns_only) {
                     if (pruned_below) |depth| {
                         if (depths[at] > depth) continue;
@@ -7605,8 +7638,12 @@ pub fn Database(comptime config: Config) type {
                 // recursion sends them column by column (one recursion per
                 // action in PostgreSQL).
                 if (!adds_only) self.flushPendingNotices();
-                // CREATE INDEX: a partition with an equivalent index keeps it.
-                if (bound == .noop) continue;
+                // CREATE INDEX: a partition with an equivalent index keeps it,
+                // and its own partitions are left as they are.
+                if (bound == .noop) {
+                    if (kept) |list| list.note(self.tables[member].oid);
+                    continue;
+                }
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);
@@ -10558,16 +10595,23 @@ pub fn Database(comptime config: Config) type {
             if (table.relkind != 'p') return true;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
-            for (relations[0..count]) |found| {
+            return self.partitionedIndexValidIn(relations[0..count], table, oid, snap, 0);
+        }
+
+        /// An attached index of a partitioned partition counts only when
+        /// it is valid itself (an invalid child keeps its ancestors
+        /// invalid: DefineIndex, validatePartitionedIndex).
+        fn partitionedIndexValidIn(self: *const Self, relations: []const K.Found, table: *const S.Table, oid: u32, snap: Snapshot, depth: usize) bool {
+            if (table.relkind != 'p') return true;
+            if (depth > 32) return false;
+            for (relations) |found| {
                 if (found.kind == 'S') continue;
                 const child = &self.tables[found.slot];
                 if (child.parent != table.oid or child.partition.bound == .none) continue;
                 var attached = false;
                 for (child.indexes[0..child.index_count]) |*index| {
                     if (self.indexParent(index.oid, snap) != oid) continue;
-                    // One level down only: deeper levels were checked when
-                    // their own index was attached.
-                    attached = true;
+                    attached = self.partitionedIndexValidIn(relations, child, index.oid, snap, depth + 1);
                     break;
                 }
                 if (!attached) return false;
@@ -10605,7 +10649,7 @@ pub fn Database(comptime config: Config) type {
         /// CREATE INDEX on a partitioned table (not ONLY): after every
         /// partition took its index, each level attaches its index to the
         /// one above, parents first.
-        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot) Error!void {
+        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot, kept: *const KeptIndexes) Error!void {
             const after = self.ownWritesSnapshot(slot, snap);
             const root_slot = self.visibleTableSlot(root_oid, after) orelse return;
             var root_index: u32 = 0;
@@ -10618,6 +10662,7 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| {
                 const table = &self.tables[member];
                 if (table.partition.bound == .none) continue;
+                if (self.belowKeptIndex(kept, member, after)) continue;
                 const parent_slot = self.visibleTableSlot(table.parent, self.ownWritesSnapshot(slot, snap)) orelse continue;
                 const parent = &self.tables[parent_slot];
                 // The parent's index on the chain to the root's new one.
@@ -26692,6 +26737,28 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// pg_get_functiondef of the LANGUAGE sql operator functions that
+        /// system_functions.sql defines as `RETURN $2 + $1` (the
+        /// commutated date/time additions); other built-ins are C (null).
+        fn builtinSqlOperatorDefinition(op: *const operator_catalog.Operator, out: []u8) Error!?usize {
+            const commuted = [_]u32{ 1296, 1298, 1848, 2546, 2547, 2548, 2549, 2550 };
+            if (std.mem.indexOfScalar(u32, &commuted, op.function_oid) == null) return null;
+            var writer: CatalogTextWriter = .{ .out = out };
+            writer.add("CREATE OR REPLACE FUNCTION pg_catalog.");
+            writer.add(op.function_name);
+            writer.add("(");
+            writer.add(try functionTypeName(op.left));
+            writer.add(", ");
+            writer.add(try functionTypeName(op.right));
+            writer.add(")\n RETURNS ");
+            writer.add(try functionTypeName(op.result));
+            writer.add("\n LANGUAGE sql\n ");
+            writer.add(if (op.volatility == 's') "STABLE" else "IMMUTABLE");
+            writer.add(" PARALLEL SAFE STRICT COST 1\nRETURN ($2 + $1)\n");
+            if (writer.shortened) return error.TextCapacity;
+            return writer.len;
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             // pg_get_function_sqlbody: a RETURN / BEGIN ATOMIC body.
             if (kind == .function_sqlbody) {
@@ -26722,7 +26789,7 @@ pub fn Database(comptime config: Config) type {
             } else if (operatorFunction(oid)) |op| {
                 // An operator's implementation function (int4pl ...): its
                 // pg_proc row lists the operator's operand types.
-                if (kind == .function_definition) return null;
+                if (kind == .function_definition) return builtinSqlOperatorDefinition(op, out);
                 operator_args = .{ op.left, op.right };
                 args = if (op.left == 0) operator_args[1..2] else operator_args[0..2];
                 result = op.result;
@@ -29351,8 +29418,14 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (family.oid == oid) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true,
+                .opfamily => {
+                    for (ops.btree_families) |family| if (family.oid == oid) return true;
+                    for (index_operator_data.families) |family| if (family.oid == oid) return true;
+                },
+                .opclass => {
+                    for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true;
+                    for (index_operator_data.classes) |class| if (class.oid == oid) return true;
+                },
                 .operator => {
                     for (operator_catalog.operators) |op| if (op.oid == oid) return true;
                     return null;
@@ -29388,16 +29461,28 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(other.name.slice(), object.name.slice())) return false;
                 }
                 // A built-in of that name in pg_catalog hides it too.
-                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice())) return false;
+                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice(), object.grantee)) return false;
             }
             return false;
         }
 
-        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8) bool {
+        /// A built-in object of `kind` named `name` (an operator class or
+        /// family: of access method `method`).
+        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8, method: u32) bool {
             const ops = @import("sql/index_operator_catalog.sig");
             switch (kind) {
-                .opfamily => for (ops.btree_families) |family| if (types.same(family.name, name)) return true,
-                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true,
+                .opfamily => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| if (types.same(family.name, name)) return true;
+                    }
+                    for (index_operator_data.families) |family| if (family.method == method and types.same(family.name, name)) return true;
+                },
+                .opclass => {
+                    if (method == catalog_module.btree_access_method) {
+                        for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true;
+                    }
+                    for (index_operator_data.classes) |class| if (class.method == method and types.same(class.name, name)) return true;
+                },
                 .ts_config => return types.same(catalog_module.simple_configuration.name, name),
                 .ts_dict => return types.same(catalog_module.simple_dictionary.name, name),
                 .ts_parser => return types.same(catalog_module.text_parser.name, name),
@@ -30655,6 +30740,10 @@ pub fn Database(comptime config: Config) type {
             // separately registered support-procedure routines.
             // User families' members (ALTER OPERATOR FAMILY ... ADD).
             if (view == .pg_amproc) {
+                // The built-in btree and hash families' support functions.
+                for (index_operator_data.procedures) |entry| {
+                    try sink.add(&.{ intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right), intCell(entry.number), .{ .regproc = entry.target } });
+                }
                 for (&self.catalog_objects.items) |*o| {
                     if (o.kind != .amproc or !O.visible(o, snapshot)) continue;
                     try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), .{ .regproc = CO.memberWord(o.textSlice(), 0) } });
@@ -30667,6 +30756,14 @@ pub fn Database(comptime config: Config) type {
                         intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
+                    });
+                }
+                // The other access methods' built-in families.
+                for (index_operator_data.operators) |entry| {
+                    try sink.add(&.{
+                        intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
+                        intCell(entry.number), .{ .pg_internal_char = entry.purpose }, intCell(entry.target),
+                        intCell(entry.method), intCell(entry.sort_family),
                     });
                 }
                 for (&self.catalog_objects.items) |*o| {
@@ -30767,6 +30864,13 @@ pub fn Database(comptime config: Config) type {
                         try sink.add(&.{ intCell(class.oid), method, nameCell(class.name), namespace, owner,
                             intCell(family.oid), intCell(types.typeOid(class.input)), boolCell(true), intCell(0) });
                     }
+                }
+                // The other access methods' built-in classes and families.
+                if (view == .pg_opfamily) {
+                    for (index_operator_data.families) |family| try sink.add(&.{ intCell(family.oid), intCell(family.method), nameCell(family.name), namespace, owner });
+                } else for (index_operator_data.classes) |class| {
+                    try sink.add(&.{ intCell(class.oid), intCell(class.method), nameCell(class.name), namespace, owner,
+                        intCell(class.family), intCell(class.input), boolCell(class.default), intCell(class.key) });
                 }
                 try self.ddlCatalogRows(view, snapshot, sink);
                 return true;

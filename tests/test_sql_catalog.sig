@@ -159,7 +159,12 @@ fn dumpDiscovery() !void {
     try run("SET search_path TO DEFAULT");
     try expect("SELECT tableoid, amopstrategy, amopopr FROM pg_amop WHERE amopfamily=1976 AND amoplefttype=23 AND amoprighttype=23 ORDER BY amopstrategy",
         "2602|1|97;2602|2|523;2602|3|96;2602|4|525;2602|5|521");
-    try expect("SELECT amproc FROM pg_amproc WHERE amprocfamily=1976", "");
+    // PostgreSQL 18.7's support functions (pg_amproc.dat; psql \dAp * pg_catalog.uuid_ops).
+    try expect("SELECT am.amname, ap.amprocnum, ap.amproc::regproc::text FROM pg_amproc ap JOIN pg_opfamily f ON f.oid = ap.amprocfamily "
+        ++ "JOIN pg_am am ON am.oid = f.opfmethod WHERE f.opfname = 'uuid_ops' ORDER BY 1, 2",
+        "btree|1|uuid_cmp;btree|2|uuid_sortsupport;btree|4|btequalimage;btree|6|uuid_skipsupport;hash|1|uuid_hash;hash|2|uuid_hash_extended");
+    try expect("SELECT ap.amproc::regprocedure::text FROM pg_amproc ap WHERE ap.amprocfamily = 1970 AND ap.amproclefttype = 701 AND ap.amprocrighttype = 701 ORDER BY ap.amprocnum",
+        "btfloat8cmp(double precision,double precision);btfloat8sortsupport(internal);in_range(double precision,double precision,double precision,boolean,boolean)");
     try expect("SELECT label,provider,classoid,objoid,objsubid FROM pg_seclabels ORDER BY classoid,objoid,objsubid", "");
     try expect("SELECT setdatabase,setrole,unnest(setconfig) FROM pg_db_role_setting", "");
     try expect("SELECT v.id, pg_catalog.unnest(v.a) AS item FROM "
@@ -214,12 +219,21 @@ fn typeDiscovery() !void {
 }
 
 fn indexOperatorDiscovery() !void {
-    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass", "26|21");
+    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass WHERE opcmethod = 403", "26|21");
+    // Other access methods' classes (psql \dAc brin pg*.oid*, \dAf spgist).
+    try expect("SELECT c.opcname, c.opcdefault, f.opfname, pg_opclass_is_visible(c.oid) FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily "
+        ++ "WHERE c.opcmethod = 3580 AND c.opcintype = 26 ORDER BY 1",
+        "oid_bloom_ops|f|oid_bloom_ops|t;oid_minmax_multi_ops|f|oid_minmax_multi_ops|t;oid_minmax_ops|t|oid_minmax_ops|t");
+    try expect("SELECT f.opfname, (SELECT string_agg(format_type(oc.opcintype, NULL), ', ') FROM pg_opclass oc WHERE oc.opcfamily = f.oid) "
+        ++ "FROM pg_opfamily f WHERE f.opfmethod = 4000 ORDER BY 1",
+        "box_ops|box;kd_point_ops|point;network_ops|inet;poly_ops|polygon;quad_point_ops|point;range_ops|anyrange;text_ops|text");
+    try expect("SELECT o.amopopr::regoperator::text, o.amopstrategy FROM pg_amop o JOIN pg_opfamily f ON f.oid = o.amopfamily "
+        ++ "WHERE f.opfname = 'jsonb_path_ops' ORDER BY 2", "@>(jsonb,jsonb)|7;@?(jsonb,jsonpath)|15;@@(jsonb,jsonpath)|16");
     try expect("SELECT c.tableoid,c.oid,a.amname,t.typname,f.opfname,c.opcdefault,c.opckeytype "
         ++ "FROM pg_opclass c JOIN pg_am a ON a.oid=c.opcmethod JOIN pg_type t ON t.oid=c.opcintype "
-        ++ "JOIN pg_opfamily f ON f.oid=c.opcfamily AND f.opfmethod=a.oid WHERE c.opcname='int4_ops'",
+        ++ "JOIN pg_opfamily f ON f.oid=c.opcfamily AND f.opfmethod=a.oid WHERE c.opcname='int4_ops' AND a.amname='btree'",
         "2616|1978|btree|int4|integer_ops|t|0");
-    try expect("SELECT tableoid,oid,opfmethod,opfnamespace,opfowner FROM pg_opfamily WHERE opfname='integer_ops'",
+    try expect("SELECT tableoid,oid,opfmethod,opfnamespace,opfowner FROM pg_opfamily WHERE opfname='integer_ops' AND opfmethod=403",
         "2753|1976|403|11|10");
     // Physical order as pg_opclass.dat lists the family (psql \dAf).
     try expect("SELECT string_agg(format_type(opcintype, NULL), ', ') FROM pg_opclass WHERE opcfamily = 1976", "smallint, integer, bigint");

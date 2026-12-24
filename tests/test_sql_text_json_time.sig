@@ -395,6 +395,10 @@ fn lexical() !void {
     try check(notices.count == 7 and std.mem.eql(u8, notices.state[0..notices.state_len], "00000"));
     try rows("SELECT to_tsquery('english', 'cats'), websearch_to_tsquery('english', 'cats')", "'cat'|'cat'");
     try check(notices.count == 7);
+    // Inside a folded call the NOTICE still comes once (tsearch.out
+    // ts_headline over an empty query; round 18).
+    try rows("SELECT ts_headline('english', '', to_tsquery('english', ''))", "");
+    try check(notices.count == 8 and std.mem.eql(u8, notices.message[0..notices.message_len], "text-search query doesn't contain lexemes: \"\""));
 }
 
 fn numeric() !void {
