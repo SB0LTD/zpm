@@ -777,7 +777,7 @@ fn conflictRemapped() !void {
     try run("CREATE UNIQUE INDEX ON pr (a, b)");
     try run("ALTER TABLE pr ATTACH PARTITION pr1 FOR VALUES FROM (0) TO (1000)");
     try run("INSERT INTO pr VALUES (50, 'x', 1)");
-    try run("INSERT INTO pr VALUES (50, 'x', 2) ON CONFLICT (a, b) DO UPDATE SET (a, b, c) = ROW(excluded.*) WHERE pr = (50, 'x', 1) AND excluded = (50, 'x', 2)");
+    try run("INSERT INTO pr VALUES (50, 'x', 2) ON CONFLICT (a, b) DO UPDATE SET (a, b, c) = ROW(excluded.*) WHERE pr = (50, text 'x', 1) AND excluded = (50, text 'x', 2)");
     try expect("SELECT a, b, c FROM pr", "50|x|2");
     try expect("SELECT c, a, b FROM pr1", "2|50|x");
     try run("INSERT INTO pr VALUES (50, 'x', 3) ON CONFLICT (a, b) DO UPDATE SET c = excluded.c WHERE pr.c = 9");

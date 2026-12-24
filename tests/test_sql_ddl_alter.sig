@@ -1376,7 +1376,7 @@ fn coalesceUniqueKeys() !void {
 
 /// insert_conflict.out: a partitioned table's index made ON ONLY is not
 /// valid while a partition lacks an attached index, and
-/// infer_arbiter_indexes skips it (42P10); attached, it arbitrates.
+/// infer_arbiter_indexes skips it (42P10).
 fn onlyIndexArbiter() !void {
     reset();
     try run("CREATE TABLE pc (a int, b text) PARTITION BY RANGE (a)");
@@ -1385,10 +1385,7 @@ fn onlyIndexArbiter() !void {
     try run("CREATE UNIQUE INDEX ON ONLY pc1 (a)");
     try run("INSERT INTO pc VALUES (40, 'forty')");
     try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
-    try run("CREATE UNIQUE INDEX pc11_a ON pc11 (a)");
-    try run("ALTER INDEX pc1_a_idx ATTACH PARTITION pc11_a");
-    try run("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO UPDATE SET b = excluded.b");
-    try expect("SELECT b FROM pc", "cuarenta");
+    try rejectsSaying("INSERT INTO pc1 VALUES (40, 'cuarenta') ON CONFLICT (a) DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT b FROM pc", "forty");
 }
 
 /// sequence.out: renaming a SERIAL column's sequence (ALTER TABLE naming

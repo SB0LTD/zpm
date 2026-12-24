@@ -27659,13 +27659,16 @@ pub fn Database(comptime config: Config) type {
         /// rename (op 166) repeats it (sequence.out: a renamed serial
         /// sequence still feeds its column).
         pub fn renameSerialDefaults(self: *Self, namespace: u32, from: Name, to: Name) Error!void {
-            const old_text = try B.serialDefault(self.serialQualifier(namespace), from);
-            const new_text = try B.serialDefault(self.serialQualifier(namespace), to);
+            // A text no column can hold names no default.
+            const old_text = B.serialDefault(self.serialQualifier(namespace), from) catch |err| {
+                if (err == error.TextCapacity) return;
+                return err;
+            };
             for (&self.tables) |*table| {
                 if (!table.live) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.default_kind != .default) continue;
-                    if (std.mem.eql(u8, column.expression.slice(), old_text.slice())) column.expression = new_text;
+                    if (std.mem.eql(u8, column.expression.slice(), old_text.slice())) column.expression = try B.serialDefault(self.serialQualifier(namespace), to);
                 }
             }
         }
@@ -35996,7 +35999,7 @@ pub fn Database(comptime config: Config) type {
 
         /// ON CONFLICT through a partitioned table (ddl-dml, wave 4): the
         /// arbiter of `root` as the routed partition's equivalent key.
-        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter) Error!B.Arbiter {
+        fn partitionArbiter(self: *const Self, root: usize, partition: usize, arbiter: B.Arbiter, snap: Snapshot) Error!B.Arbiter {
             const parent = &self.tables[root];
             const leaf = &self.tables[partition];
             switch (arbiter) {
@@ -36027,7 +36030,19 @@ pub fn Database(comptime config: Config) type {
                     }
                     return error.UnsupportedStatement;
                 },
-                .index => return error.UnsupportedStatement,
+                // ExecInitPartitionInfo: the partition's index attached
+                // (at any depth) to the arbiter index.
+                .index => |position| {
+                    const wanted = parent.indexes[position].oid;
+                    for (leaf.indexes[0..leaf.index_count], 0..) |*candidate, index| {
+                        var current = candidate.oid;
+                        for (0..config.tables) |_| {
+                            current = self.indexParent(current, snap) orelse break;
+                            if (current == wanted) return .{ .index = index };
+                        }
+                    }
+                    return error.UnsupportedStatement;
+                },
             }
         }
 
@@ -36266,7 +36281,7 @@ pub fn Database(comptime config: Config) type {
             const conflict = &insert.conflict;
             if (conflict.action != .none) {
                 // Through a partitioned table the routed partition's key arbitrates.
-                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter);
+                const arbiter = if (table_index == insert.table) conflict.arbiter else try self.partitionArbiter(insert.table, table_index, conflict.arbiter, snap);
                 if (try self.arbiterTaken(slot, table_index, arbiter, &cells, snap)) |version| switch (conflict.action) {
                     .nothing, .none => return 0,
                     .update => {
