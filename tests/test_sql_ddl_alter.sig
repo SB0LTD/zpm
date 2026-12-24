@@ -715,8 +715,8 @@ fn selfReferenceLaterKey() !void {
 
 // ---- referenced-side foreign key clones (round 18) --------------------------
 
-const clone_rows = "SELECT string_agg(c.conname || ':' || c.confrelid::regclass::text || ':' || coalesce(p.conname, '-'), ',' ORDER BY c.conname) " ++
-    "FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid WHERE c.conrelid = 'cfk'::regclass AND c.contype = 'f'";
+const clone_rows = "SELECT c.conname, c.confrelid::regclass::text, coalesce(p.conname, '-') " ++
+    "FROM pg_constraint c LEFT JOIN pg_constraint p ON p.oid = c.conparentid WHERE c.conrelid = 'cfk'::regclass AND c.contype = 'f' ORDER BY 1";
 
 /// A foreign key into a partitioned table has a pg_constraint row per
 /// partition (addFkRecurseReferenced depth first, CloneFkReferenced on a
@@ -729,9 +729,9 @@ fn foreignKeyClones() !void {
     try run("CREATE TABLE cpk2 PARTITION OF cpk FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
     try run("CREATE TABLE cpk21 PARTITION OF cpk2 FOR VALUES FROM (10) TO (15)");
     try run("CREATE TABLE cfk (a int REFERENCES cpk)");
-    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_1:cpk1:cfk_a_fkey,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_1|cpk1|cfk_a_fkey;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
     try run("CREATE TABLE cpk22 PARTITION OF cpk2 FOR VALUES FROM (15) TO (20)");
-    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_1:cpk1:cfk_a_fkey,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_2_1:cpk22:cfk_a_fkey_2,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_1|cpk1|cfk_a_fkey;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_2_1|cpk22|cfk_a_fkey_2;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
     try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "5");
     try expect("SELECT pg_describe_object('pg_constraint'::regclass, oid, 0) FROM pg_constraint WHERE conname = 'cfk_a_fkey_1'", "constraint cfk_a_fkey_1 on table cfk");
     try run("INSERT INTO cpk VALUES (1), (12)");
@@ -746,7 +746,7 @@ fn foreignKeyClones() !void {
         "Constraint \"cfk_a_fkey_1\" is derived from constraint \"cfk_a_fkey\" of relation \"cfk\".", "SELECT condeferrable FROM pg_constraint WHERE conname = 'cfk_a_fkey'", "f");
     // Unreferenced rows: DETACH drops the partition's clones.
     try run("ALTER TABLE cpk DETACH PARTITION cpk1");
-    try expect(clone_rows, "cfk_a_fkey:cpk:-,cfk_a_fkey_2:cpk2:cfk_a_fkey,cfk_a_fkey_2_1:cpk22:cfk_a_fkey_2,cfk_a_fkey_3:cpk21:cfk_a_fkey_2");
+    try expect(clone_rows, "cfk_a_fkey|cpk|-;cfk_a_fkey_2|cpk2|cfk_a_fkey;cfk_a_fkey_2_1|cpk22|cfk_a_fkey_2;cfk_a_fkey_3|cpk21|cfk_a_fkey_2");
     try run("DROP TABLE cfk");
     try expect("SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'", "0");
     try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");

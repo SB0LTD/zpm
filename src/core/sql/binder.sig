@@ -27325,6 +27325,16 @@ pub fn Binder(comptime config: types.Config) type {
                 if (err == error.UndefinedSchema) return relationMissing(context, child_ref.schema, child_ref.name);
                 return err;
             };
+            // A partition's UNIQUE / PRIMARY KEY index matching the parent
+            // index: CREATE INDEX on the partitioned table already took it
+            // for that partition, and attaching it again is quiet
+            // (ATExecAttachPartitionIdx).
+            if (secondaryIndexNamed(context, child_namespace, child_name.slice()) == null and
+                constraintIndexMatches(context, child_namespace, child_name.slice(), parent_table, &parent_table.indexes[parent.position]))
+            {
+                bound.* = .{ .noop = .alter_table };
+                return true;
+            }
             const child = secondaryIndexNamed(context, child_namespace, child_name.slice()) orelse {
                 // RangeVarCallbackForAttachIndex: "is not an index" (42809).
                 if (context.catalog.findIn(child_namespace, child_name.slice(), context.snapshot) != null)
@@ -27336,6 +27346,29 @@ pub fn Binder(comptime config: types.Config) type {
             alterOfInto(context, child.slot, .alter_table, out);
             out.attach_index = .{ context.tables[child.slot].indexes[child.position].oid, parent_table.indexes[parent.position].oid };
             return true;
+        }
+
+        /// A UNIQUE or PRIMARY KEY constraint `name` of a partition of
+        /// `parent_table` in `namespace` whose key equals unique index
+        /// `index`'s (plain columns, same names in order).
+        fn constraintIndexMatches(context: *const Context, namespace: u32, name: []const u8, parent_table: *const S.Table, index: *const S.Index) bool {
+            if (!index.unique) return false;
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace or entry.parent != parent_table.oid or entry.partition.bound == .none) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                    if ((constraint.kind != .unique and constraint.kind != .primary) or !types.same(constraint.name.slice(), name)) continue;
+                    const keys = index.keyColumns();
+                    if (keys.len != constraint.column_count) return false;
+                    for (keys, constraint.keyColumns()) |a, b| {
+                        if (a == S.expression_key or !types.same(parent_table.columns[a].name.slice(), entry.columns[b].name.slice())) return false;
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
 
         fn bindIndexRename(context: *const Context, namespace: u32, name: []const u8, to: V.Name, bound: *Bound) Error!bool {

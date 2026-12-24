@@ -35284,7 +35284,8 @@ pub fn Database(comptime config: Config) type {
                 if (isolation_snapshot and S.visibleAt(source, row, snap) != kept) return error.SerializationFailure;
                 if (kept) |version| {
                     const old_cells = S.borrowVersionRow(source, version, &row_scratch);
-                    if (alter.identity_fill) |column| if (shared_sequence) |position| {
+                    if (alter.identity_fill) |column| {
+                    if (shared_sequence) |position| {
                         const seq = &self.seqs[position];
                         const out = Q.next(seq) catch |err| return self.sequenceFailure(seq, err);
                         if (out.logged) {
@@ -35302,6 +35303,7 @@ pub fn Database(comptime config: Config) type {
                         fill.last = identity_next;
                         fill.count += 1;
                         identity_next +%= spec.increment;
+                    }
                     }
                     for (alter.rewrites[0..alter.count], 0..) |id, column| {
                         if (id == ast.none) continue;
@@ -36615,7 +36617,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ConstraintNameExists: a constraint `name` in schema `namespace`.
-        fn schemaConstraintNamed(self: *const Self, namespace: u32, name: []const u8, relations: []const K.Found, snap: Snapshot) bool {
+        fn cloneSchemaConstraintNamed(self: *const Self, namespace: u32, name: []const u8, relations: []const K.Found, snap: Snapshot) bool {
             for (relations) |found| {
                 if (found.kind != 'r' and found.kind != 'p') continue;
                 const table = &self.tables[found.slot];
@@ -36634,7 +36636,7 @@ pub fn Database(comptime config: Config) type {
                 var digits: [20]u8 = undefined;
                 const label = std.fmt.bufPrint(&digits, "{d}", .{pass}) catch unreachable;
                 const candidate = B.objectName(base.slice(), "", label);
-                if (!self.schemaConstraintNamed(table.namespace, candidate.slice(), relations, snap)) return candidate;
+                if (!self.cloneSchemaConstraintNamed(table.namespace, candidate.slice(), relations, snap)) return candidate;
             }
             return base;
         }
