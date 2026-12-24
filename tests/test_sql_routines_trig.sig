@@ -992,6 +992,15 @@ fn roundEighteen() !void {
     try completes("WITH c AS (INSERT INTO w1 VALUES (43)) INSERT INTO w1 VALUES (44)", .insert, 1);
     try expect("SELECT what FROM wlog ORDER BY n", "w2t=hello;w1t=42;w1t=43,44");
     try expect("SELECT string_agg(a::text, ',' ORDER BY a) FROM w1", "42,43,44");
+    // A constraint trigger has its pg_constraint row (contype t), and so
+    // does each partition's clone, with its own (triggers.out).
+    try run("CREATE TABLE ref18 (a int)");
+    try run("CREATE TABLE pt18 (a int, b text) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pt18_1 PARTITION OF pt18 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE FUNCTION ctf18() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
+    try run("CREATE CONSTRAINT TRIGGER ct18 AFTER UPDATE ON pt18 FROM ref18 FOR EACH ROW EXECUTE FUNCTION ctf18()");
+    try expect("SELECT t.tgrelid::regclass::text, c.conname, c.contype, c.conrelid::regclass::text, t.tgconstrrelid::regclass::text, c.confrelid FROM pg_trigger t JOIN pg_constraint c ON t.tgconstraint = c.oid WHERE tgname = 'ct18' ORDER BY 1",
+        "pt18|ct18|t|pt18|ref18|0;pt18_1|ct18|t|pt18_1|ref18|0");
 }
 
 pub fn main() !void {

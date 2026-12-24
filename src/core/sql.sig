@@ -30934,6 +30934,7 @@ pub fn Database(comptime config: Config) type {
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
+                        try self.constraintTriggerConstraintRows(sink, table, found.slot, snapshot);
                     },
                     .pg_indexes => {
                         var text: [512]u8 = undefined;
@@ -31862,6 +31863,43 @@ pub fn Database(comptime config: Config) type {
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
             _ = table;
             return !column.not_null_state.inherited_only;
+        }
+
+        /// pg_constraint rows (contype 't') of the constraint triggers on
+        /// `table`: CREATE CONSTRAINT TRIGGER's CreateConstraintEntry
+        /// (named as the trigger, no keys, no parent, local, NO INHERIT),
+        /// and one of its own for each clone of a partitioned ancestor's
+        /// constraint row trigger (CloneRowTriggersToPartition creates the
+        /// clone with a new constraint).
+        noinline fn constraintTriggerConstraintRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, slot: usize, snapshot: Snapshot) Error!void {
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                if (!trigger.live or trigger.constraint_oid == 0 or trigger.table_oid != table.oid or !trigger.stamp.visible(snapshot)) continue;
+                try constraintTriggerRow(sink, table, trigger, trigger.constraint_oid);
+            }
+            if (!clone_trigger_oids or table.parent == 0 or table.partition.bound == .none) return;
+            var current = slot;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                const level = &self.tables[current];
+                if (level.parent == 0 or level.partition.bound == .none) break;
+                const ancestor = self.visibleTableSlot(level.parent, snapshot) orelse break;
+                for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
+                    if (!trigger.live or trigger.constraint_oid == 0 or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
+                    try constraintTriggerRow(sink, table, trigger, clonedConstraintOid(index, slot));
+                }
+                current = ancestor;
+            }
+        }
+
+        fn constraintTriggerRow(sink: *X.RowSink, table: *const S.Table, trigger: *const RC.Trigger, oid: u32) Error!void {
+            try sink.add(&.{
+                intCell(oid), nameCell(trigger.name.slice()), intCell(table.namespace), .{ .pg_internal_char = 't' },
+                boolCell(trigger.deferrable), boolCell(trigger.initially_deferred), boolCell(true), boolCell(true),
+                intCell(table.oid), intCell(0), intCell(0), intCell(0), intCell(0),
+                .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                boolCell(true), intCell(0), boolCell(true), boolCell(false),
+                .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
+            });
         }
 
         fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool, valid: bool) Error!void {
@@ -55217,7 +55255,7 @@ pub fn Database(comptime config: Config) type {
                         if (!trigger.live or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
                         const parent_oid = if (ancestor == direct) trigger.oid else clonedTriggerOid(index, direct);
                         try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
-                            intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
+                            intCell(trigger.constraint_relid), intCell(if (trigger.constraint_oid != 0) clonedConstraintOid(index, member) else 0), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                             if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
                     }
                     current = ancestor;
@@ -55295,6 +55333,15 @@ pub fn Database(comptime config: Config) type {
 
         fn clonedTriggerOid(trigger_index: usize, table_slot: usize) u32 {
             return clone_trigger_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
+        }
+
+        /// OIDs of a cloned constraint trigger's own pg_constraint row
+        /// (tgconstraint of the clone): a range of their own below the
+        /// foreign-key triggers', one per (trigger slot, partition slot).
+        const clone_constraint_base: u32 = 0xD000_0000;
+
+        fn clonedConstraintOid(trigger_index: usize, table_slot: usize) u32 {
+            return clone_constraint_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
         }
 
         /// The trigger slot and partition slot of a clone's OID, when the
