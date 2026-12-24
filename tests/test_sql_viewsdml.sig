@@ -1028,7 +1028,28 @@ fn round17Views() !void {
     try run("drop view r17_tt24v");
 }
 
+/// RETURNING of a view statement carried out by INSTEAD OF triggers
+/// (round 18, triggers.out city_view): UPDATE FROM reads the FROM items'
+/// matching row, and old.* / new.* read the view row and the row the
+/// trigger returned (ExecProcessReturning).
+fn round18InsteadReturning() !void {
+    try run("CREATE TABLE r18_c (id int, name text, country text)");
+    try run("CREATE TABLE r18_co (cid int, cname text)");
+    try run("INSERT INTO r18_co VALUES (1, 'UK'), (3, 'USA')");
+    try run("INSERT INTO r18_c VALUES (1, 'London', NULL), (2, 'Birmingham', 'UK')");
+    try run("CREATE VIEW r18_cv AS SELECT id, name, country FROM r18_c");
+    try run("CREATE FUNCTION r18_cv_fn() RETURNS trigger AS $$ BEGIN UPDATE r18_c SET name = NEW.name, country = NEW.country WHERE id = OLD.id; RETURN NEW; END; $$ LANGUAGE plpgsql");
+    try run("CREATE TRIGGER r18_cv_trig INSTEAD OF UPDATE ON r18_cv FOR EACH ROW EXECUTE PROCEDURE r18_cv_fn()");
+    try expect("UPDATE r18_cv v1 SET country = v2.country FROM r18_cv v2 WHERE v2.name = 'Birmingham' AND v1.name = 'London' RETURNING *", "1|London|UK|2|Birmingham|UK");
+    try expect("UPDATE r18_cv v SET name = 'L2' FROM r18_co co WHERE co.cname = v.country AND v.id = 1 RETURNING co.cid, v.name", "1|L2");
+    try expect("UPDATE r18_cv SET name = 'L3' WHERE id = 1 RETURNING old.name, new.name", "L2|L3");
+    try run("DROP TABLE r18_c CASCADE");
+    try run("DROP TABLE r18_co");
+    try run("DROP FUNCTION r18_cv_fn()");
+}
+
 pub fn main() !void {
+    try round18InsteadReturning();
     try viewBelowInstead();
     try deparseRound13();
     try deparseRound12();

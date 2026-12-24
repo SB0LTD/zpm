@@ -51343,12 +51343,30 @@ pub fn Database(comptime config: Config) type {
         const ViewStaging = struct { base: usize = 0, rows: usize = 0 };
 
         fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
+            return self.stageReturningJoined(source, list, row, staged, capacity, null, .{ null, null });
+        }
+
+        /// stageReturning of an UPDATE FROM / DELETE USING row: RETURNING
+        /// also reads the FROM items' matching row `joined` installed
+        /// (keepJoined), as ExecProcessReturning's scan tuple does.
+        /// `images`: the OLD / NEW rows RETURNING old.* / new.* read (the
+        /// view row and the row the INSTEAD OF trigger returned).
+        fn stageReturningJoined(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize, joined: ?*const E.Context, images: [2]?*const E.Row) Error!void {
             if (list.count == 0) return;
             if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
             const at = try X.stageCells(work, list.count);
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
             var ctx = self.evalContext(source);
+            if (comptime config.relations >= B.returning_sources) if (joined) |outer| {
+                // RETURNING binds FROM item r as relation returning_sources + r - 1
+                // (returningSourceRow); keepJoined installed it as r.
+                const first = B.returning_sources;
+                for (1..config.relations - first + 1) |relation| ctx.tuple[first - 1 + relation] = outer.tuple[relation];
+            };
+            if (comptime config.relations >= 3) for (images, 1..) |image, relation| {
+                if (image) |cells| ctx.tuple[relation] = cells;
+            };
             ctx.row = row;
             for (list.targets[0..list.count], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
             staged.rows += 1;
@@ -51428,7 +51446,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
@@ -51436,7 +51454,7 @@ pub fn Database(comptime config: Config) type {
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else {
                 const nodes = &self.workspace.pool().nodes;
@@ -51455,7 +51473,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             }
             return affected;
@@ -51479,7 +51497,7 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
                 try self.viewChecks(&ctx, view, &new);
                 affected += 1;
-                try self.stageReturning(source, &update.returning, &new, staged, capacity);
+                try self.stageReturningJoined(source, &update.returning, &new, staged, capacity, if (joined != null) &ctx else null, .{ &old, &new });
             }
             return affected;
         }
@@ -51499,7 +51517,7 @@ pub fn Database(comptime config: Config) type {
                 var kept = old;
                 if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan))) continue;
                 affected += 1;
-                try self.stageReturning(source, &delete.returning, &old, staged, capacity);
+                try self.stageReturningJoined(source, &delete.returning, &old, staged, capacity, if (joined != null) &ctx else null, .{ &old, null });
             }
             return affected;
         }
