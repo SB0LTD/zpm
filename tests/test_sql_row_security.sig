@@ -331,6 +331,32 @@ fn oneColumnComposite() !void {
     try run("DROP ROLE rs_f");
 }
 
+/// ON CONFLICT DO UPDATE through a view: the conflicting row meets the
+/// policies before the view's WHERE sees it (rowsecurity.sql's
+/// leaky_document_view).
+fn conflictThroughView() !void {
+    try run("CREATE ROLE rs_c");
+    try run("CREATE FUNCTION seen(t TEXT) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'seen %', t; RETURN true; END $$");
+    try run("CREATE TABLE oc (id INTEGER PRIMARY KEY, v TEXT)");
+    try run("INSERT INTO oc VALUES (1, 'mine'), (20, 'secret')");
+    try run("ALTER TABLE oc ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY oc_s ON oc FOR SELECT USING (true)");
+    try run("CREATE POLICY oc_i ON oc FOR INSERT WITH CHECK (true)");
+    try run("CREATE POLICY oc_u ON oc FOR UPDATE USING (id < 10)");
+    try run("CREATE VIEW oc_v WITH (security_barrier, security_invoker) AS SELECT * FROM oc WHERE seen(v)");
+    try run("GRANT ALL ON oc, oc_v TO rs_c");
+    try as("rs_c");
+    notices.len = 0;
+    try failsMessage("INSERT INTO oc_v VALUES (20, 'x') ON CONFLICT (id) DO UPDATE SET v = excluded.v", error.InsufficientPrivilege, "new row violates row-level security policy (USING expression) for table \"oc\"");
+    try same(notices.text[0..notices.len], "");
+    try notes("INSERT INTO oc_v VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = excluded.v", "seen mine");
+    try as("ramsql");
+    try both("SELECT id, v FROM oc ORDER BY id", "1|x;20|secret");
+    try run("DROP TABLE oc CASCADE");
+    try run("DROP FUNCTION seen(TEXT)");
+    try run("DROP ROLE rs_c");
+}
+
 /// ALTER SCHEMA RENAME (namespace.sql): every stored text follows, undo
 /// puts it back, the replica answers the same.
 fn schemaRename() !void {
@@ -502,6 +528,7 @@ pub fn main() !void {
     try policySubqueries();
     try policyNames();
     try oneColumnComposite();
+    try conflictThroughView();
     try schemaRename();
     try maintenanceSearchPath();
     try dropOwned();
