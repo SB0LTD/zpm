@@ -54838,25 +54838,25 @@ pub fn Database(comptime config: Config) type {
         /// references qualified with the view's name are the view's (an
         /// outer reference, e.g. a WITH CHECK OPTION condition's EXISTS);
         /// they become references qualified with the base relation's.
-        fn substituteView(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16) Error!void {
+        fn substituteView(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16) Error!void {
             return self.substituteViewAt(text, view, shape, names, id, false);
         }
 
-        fn substituteViewAt(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16, nested: bool) Error!void {
+        fn substituteViewAt(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16, nested: bool) Error!void {
             if (id == ast.none) return;
             const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             const outer = !nested or (n.kind == .column and n.qualifier.len != 0);
             // A whole-row reference to the view (`f(v)`): ROW() of the
             // view's columns over the base relation (ReplaceVarsFromTargetList).
-            if (!nested and self.viewWholeRow(text, view, n, names)) {
+            if (!nested and self.viewWholeRow(text.bytes[0..text.len], view, n, names)) {
                 const keep_next = n.next;
                 const qualifier = self.view_qualifier;
                 var head: u16 = ast.none;
                 var last: u16 = ast.none;
                 for (0..shape.count) |column| {
                     const source_node = shape.columns[column];
-                    const item = if (shape.plain[column]) try pool.add(pool.nodes[source_node]) else try copyTree(pool, source_node);
+                    const item = if (shape.plain[column]) try pool.add(pool.nodes[source_node]) else try self.viewColumnTree(view, shape, text, column);
                     if (shape.plain[column]) {
                         if (pool.nodes[item].qualifier.len == 0) if (qualifier) |q| {
                             pool.nodes[item].qualifier = q;
@@ -54870,7 +54870,7 @@ pub fn Database(comptime config: Config) type {
                 pool.nodes[id] = .{ .kind = .row_constructor, .b = head, .next = keep_next };
                 return;
             }
-            if (outer) if (try self.viewColumnOf(text, view, n, names)) |column| {
+            if (outer) if (try self.viewColumnOf(text.bytes[0..text.len], view, n, names)) |column| {
                 const keep_next = n.next;
                 const source_node = shape.columns[column];
                 const qualifier: ?ast.Ident = if (nested) self.view_qualifier orelse shape.item.alias orelse shape.item.name else self.view_qualifier;
@@ -54882,7 +54882,7 @@ pub fn Database(comptime config: Config) type {
                         n.qualifier = q;
                     };
                 } else {
-                    const copy = try copyTree(pool, source_node);
+                    const copy = try self.viewColumnTree(view, shape, text, column);
                     if (qualifier) |q| qualifyBare(pool, copy, q);
                     pool.nodes[id] = pool.nodes[copy];
                 }
@@ -54903,7 +54903,7 @@ pub fn Database(comptime config: Config) type {
         /// The view's outer references in query block `root` (its select
         /// list, FROM conditions and derived tables, WHERE, HAVING and
         /// set-operation operands).
-        fn substituteViewBlock(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, root: u16, depth: usize) Error!void {
+        fn substituteViewBlock(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, root: u16, depth: usize) Error!void {
             if (depth == config.subqueries) return error.StackDepthExceeded;
             const pool = self.workspace.pool();
             const q = &pool.queries[root];
@@ -54911,7 +54911,7 @@ pub fn Database(comptime config: Config) type {
             for (q.items[0..q.item_count]) |*item| {
                 const range = item.alias orelse item.name;
                 if (range.len == 0) continue;
-                for (names) |name| if (sameIdent(text, range, name)) return;
+                for (names) |name| if (sameIdent(text.bytes[0..text.len], range, name)) return;
             }
             if (q.values != ast.none) {
                 var row = q.values;
@@ -54988,7 +54988,7 @@ pub fn Database(comptime config: Config) type {
                 if (copy.alias == null and item_target.expr != ast.none) {
                     if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.pool().nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
                 }
-                try self.substituteView(text.bytes[0..text.len], view, shape, names, copy.expr);
+                try self.substituteView(text, view, shape, names, copy.expr);
                 try pool.pushReturning(&out, copy);
             }
             list.targets = out;
@@ -55547,7 +55547,7 @@ pub fn Database(comptime config: Config) type {
                         if (insert.alias) |alias| {
                             names[0] = alias;
                         }
-                        if (insert.conflict) |*conflict| try self.rewriteConflictTarget(current, view, &shape, names[0..name_count], conflict);
+                        if (insert.conflict) |*conflict| try self.rewriteConflictTarget(&text, view, &shape, names[0..name_count], conflict);
                         // The base columns, as a new name list of the statement.
                         const name_pool = self.workspace.pool();
                         var columns: ast.Run = .{};
@@ -55582,9 +55582,9 @@ pub fn Database(comptime config: Config) type {
                         defer self.view_qualifier = null;
                         for (self.workspace.pool().assignmentsMut(update.assignments)) |*item| {
                             item.column = try self.viewTargetColumn(current, view, &shape, item.column, .update);
-                            try self.substituteView(current, view, &shape, names[0..name_count], item.value);
+                            try self.substituteView(&text, view, &shape, names[0..name_count], item.value);
                         }
-                        try self.substituteView(current, view, &shape, names[0..name_count], update.where);
+                        try self.substituteView(&text, view, &shape, names[0..name_count], update.where);
                         update.where = try self.andWhere(shape.where, update.where);
                         try self.rewriteReturning(&text, view, &shape, names[0..name_count], &update.returning);
                         update.schema = shape.item.schema;
@@ -55599,7 +55599,7 @@ pub fn Database(comptime config: Config) type {
                         name_count = 1;
                         if (joined) self.view_qualifier = shape.item.alias orelse shape.item.name;
                         defer self.view_qualifier = null;
-                        try self.substituteView(current, view, &shape, names[0..name_count], delete.where);
+                        try self.substituteView(&text, view, &shape, names[0..name_count], delete.where);
                         delete.where = try self.andWhere(shape.where, delete.where);
                         try self.rewriteReturning(&text, view, &shape, names[0..name_count], &delete.returning);
                         delete.schema = shape.item.schema;
@@ -55610,7 +55610,7 @@ pub fn Database(comptime config: Config) type {
                     .merge => |*merge| {
                         names[0] = merge.table.alias orelse merge.table.name;
                         name_count = 1;
-                        try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
+                        try self.rewriteMergeTarget(&text, view, &shape, names[0..name_count], merge, snap);
                         {
                             self.view_qualifier = shape.item.alias orelse shape.item.name;
                             defer self.view_qualifier = null;
@@ -55628,7 +55628,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (writes) {
                     // Conditions of the views above read this view's columns.
-                    for (self.workspace.view_checks[0..self.workspace.view_check_count]) |check| try self.substituteView(current, view, &shape, names[0..name_count], check);
+                    for (self.workspace.view_checks[0..self.workspace.view_check_count]) |check| try self.substituteView(&text, view, &shape, names[0..name_count], check);
                     const option = self.tables[view].check_option;
                     // ON CONFLICT DO UPDATE acts on an existing row, which
                     // must be visible through the view.
@@ -55707,7 +55707,8 @@ pub fn Database(comptime config: Config) type {
         /// SET and INSERT columns its columns (0A000 for one that is not a
         /// base column), and a view with INSTEAD OF triggers for only some
         /// actions is refused.
-        fn rewriteMergeTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
+        fn rewriteMergeTarget(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
+            const current = text.bytes[0..text.len];
             // A bare `*` lists the sources' columns before the target's
             // (transformMergeStmt): outside the rewrite.
             for (self.workspace.pool().returningOf(merge.returning.targets)) |*item| {
@@ -55717,14 +55718,17 @@ pub fn Database(comptime config: Config) type {
             // The source is in scope too: substituted columns name the target.
             self.view_qualifier = shape.item.alias orelse shape.item.name;
             defer self.view_qualifier = null;
-            try self.substituteView(current, view, shape, names, merge.on);
-            try self.substituteView(current, view, shape, names, merge.target_where);
+            try self.substituteView(text, view, shape, names, merge.on);
+            try self.substituteView(text, view, shape, names, merge.target_where);
             for (merge.whens[0..merge.when_count]) |*when| {
-                try self.substituteView(current, view, shape, names, when.condition);
+                // WHEN NOT MATCHED [BY TARGET] does not see the target: its
+                // condition and values read the source alone, whose columns
+                // may be named like the view's.
+                if (when.matched) try self.substituteView(text, view, shape, names, when.condition);
                 switch (when.action) {
                     .update => for (pool.assignmentsMut(when.assignments)) |*item| {
                         item.column = try self.viewTargetColumn(current, view, shape, item.column, .merge_update);
-                        try self.substituteView(current, view, shape, names, item.value);
+                        try self.substituteView(text, view, shape, names, item.value);
                     },
                     .insert => {
                         var columns: ast.Run = .{};
@@ -55743,10 +55747,6 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                         when.columns = columns;
-                        if (when.values != ast.none) {
-                            var item = pool.nodes[when.values].b;
-                            while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteView(current, view, shape, names, item);
-                        }
                     },
                     .delete, .nothing => {},
                 }
@@ -55789,7 +55789,8 @@ pub fn Database(comptime config: Config) type {
         /// (rewriteTargetView): the arbiter columns, SET columns and every
         /// reference to the view's columns, EXCLUDED's included, read the
         /// base relation's.
-        fn rewriteConflictTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, conflict: *A.OnConflict) Error!void {
+        fn rewriteConflictTarget(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, names: []const ast.Ident, conflict: *A.OnConflict) Error!void {
+            const current = text.bytes[0..text.len];
             const pool = self.workspace.pool();
             self.view_qualifier = shape.item.alias orelse shape.item.name;
             defer self.view_qualifier = null;
@@ -55801,17 +55802,17 @@ pub fn Database(comptime config: Config) type {
             conflict.columns = columns;
             for (pool.nodeListOf(conflict.expressions)) |id| {
                 try self.substituteExcluded(current, view, shape, id);
-                try self.substituteView(current, view, shape, names, id);
+                try self.substituteView(text, view, shape, names, id);
             }
             for (pool.assignmentsMut(conflict.assignments)) |*item| {
                 item.column = try self.viewTargetColumn(current, view, shape, item.column, .insert);
                 try self.substituteExcluded(current, view, shape, item.value);
-                try self.substituteView(current, view, shape, names, item.value);
+                try self.substituteView(text, view, shape, names, item.value);
             }
             try self.substituteExcluded(current, view, shape, conflict.where);
-            try self.substituteView(current, view, shape, names, conflict.where);
+            try self.substituteView(text, view, shape, names, conflict.where);
             try self.substituteExcluded(current, view, shape, conflict.index_where);
-            try self.substituteView(current, view, shape, names, conflict.index_where);
+            try self.substituteView(text, view, shape, names, conflict.index_where);
         }
 
         /// EXCLUDED.column of a view becomes EXCLUDED's base column, or the
