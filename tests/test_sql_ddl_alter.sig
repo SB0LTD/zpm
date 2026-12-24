@@ -752,6 +752,19 @@ fn foreignKeyClones() !void {
     try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");
 }
 
+/// ADD COLUMN with a volatile default rewrites the table and evaluates the
+/// default once per row (ATExecAddColumn; fast_default.out).
+fn volatileAddDefault() !void {
+    reset();
+    try run("CREATE TABLE vd (a int)");
+    try run("INSERT INTO vd VALUES (1), (2), (3)");
+    try run("ALTER TABLE vd ADD COLUMN r float8 DEFAULT random()");
+    try expect("SELECT count(DISTINCT r), count(r) FROM vd", "3|3");
+    try run("ALTER TABLE vd ADD COLUMN t timestamptz DEFAULT clock_timestamp()");
+    try expect("SELECT count(t) FROM vd", "3");
+    try sameState(&.{"SELECT a, r, t FROM vd ORDER BY a"});
+}
+
 // ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
 
 fn multiActionKeys() !void {
@@ -1951,6 +1964,7 @@ pub fn main() !void {
     try inheritedChecks();
     try selfReferenceLaterKey();
     try foreignKeyClones();
+    try volatileAddDefault();
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();

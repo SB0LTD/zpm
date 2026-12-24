@@ -26344,23 +26344,45 @@ pub fn Binder(comptime config: types.Config) type {
         /// A default that must be evaluated per row (volatile function or
         /// subquery): ALTER TABLE ADD COLUMN would need a table rewrite.
         fn volatileDefault(context: *const Context, id: u16) bool {
+            return volatileNode(context, id, true);
+        }
+
+        /// A volatile call ADD COLUMN evaluates for each existing row in the
+        /// rewrite (clock_timestamp(), random() and other VOLATILE
+        /// built-ins: ATExecAddColumn's contain_volatile_functions).
+        fn rowVolatileDefault(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and (n.func == .clock_timestamp or n.func == .builtin_volatile)) return true;
+            if (rowVolatileDefault(context, n.a) or rowVolatileDefault(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (rowVolatileDefault(context, item)) return true;
+                return false;
+            }
+            return rowVolatileDefault(context, n.b);
+        }
+
+        /// volatileDefault; `clock`: whether clock_timestamp() counts.
+        fn volatileNode(context: *const Context, id: u16, clock: bool) bool {
             if (id == none) return false;
             const n = context.node(id);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => return true,
                 .function => switch (n.func) {
-                    .nextval, .setval, .currval, .lastval, .identity_next, .clock_timestamp, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export, .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return true,
+                    .clock_timestamp => if (clock) return true,
+                    .nextval, .setval, .currval, .lastval, .identity_next, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export, .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return true,
                     else => {},
                 },
                 else => {},
             }
-            if (volatileDefault(context, n.a) or volatileDefault(context, n.c)) return true;
+            if (volatileNode(context, n.a, clock) or volatileNode(context, n.c, clock)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = context.node(item).next) if (volatileDefault(context, item)) return true;
+                while (item != none) : (item = context.node(item).next) if (volatileNode(context, item, clock)) return true;
                 return false;
             }
-            return volatileDefault(context, n.b);
+            return volatileNode(context, n.b, clock);
         }
 
         /// NUL-separated index expression texts.
@@ -27802,13 +27824,25 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (column.default_kind == .default and definition.serial == 0) {
                         const id = try bindExpressionText(context, &column, null, -1);
-                        if (volatileDefault(context, id)) return error.UnsupportedStatement;
+                        if (volatileNode(context, id, false)) return error.UnsupportedStatement;
                         // A default (not a NULL constant) gives the rows a
                         // new value: forbidden while a column stores this
                         // table's row type (find_composite_type_dependencies).
                         if (!knownNull(context, id) and row_types.hasRowType(context.tables[found.slot].relkind))
                             try rowTypeNotUsed(context, &context.tables[found.slot]);
-                        out.fills[out.count] = id;
+                        if (rowVolatileDefault(context, id)) {
+                            // A volatile default takes a value per row: the
+                            // table is rewritten (AT_REWRITE_DEFAULT_VAL),
+                            // as an added stored generated column is.
+                            if (context.dialect != .postgres or entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement;
+                            var sub = context.*;
+                            sub.source = text;
+                            const parsed = try P.parseExpression(sub.source, context.pool);
+                            const scope = tableScope(&sub, index);
+                            try typeExpr(&sub, &scope, parsed);
+                            out.rewrites[out.count] = try assignment(&sub, parsed, &column);
+                            out.rewrite_spans[out.count] = definition.expression;
+                        } else out.fills[out.count] = id;
                     }
 
                     column.not_null_no_inherit = column.not_null and definition.not_null_no_inherit;
