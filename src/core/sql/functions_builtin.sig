@@ -150,6 +150,9 @@ pub const Fn = enum(u8) {
     // logging collector writes current_logfiles here, so NULL after the
     // format check; EXECUTE is the owner's and pg_monitor's.
     pg_current_logfile,
+    // pg_read_file / pg_read_binary_file(text [, int8, int8] [, bool])
+    // (genfile.c; round 19 types): through the server's file streams.
+    pg_read_file, pg_read_binary_file,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -253,6 +256,8 @@ const entries = [_]Entry{
     .{ .name = "textcat", .f = .textcat },
     .{ .name = "int4mul", .f = .int4mul },
     .{ .name = "pg_current_logfile", .f = .pg_current_logfile },
+    .{ .name = "pg_read_file", .f = .pg_read_file },
+    .{ .name = "pg_read_binary_file", .f = .pg_read_binary_file },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -308,7 +313,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_split_walfile_name, .pg_sequence_parameters => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_tablespace_databases => 's',
-        .pg_current_logfile => 'v',
+        .pg_current_logfile, .pg_read_file, .pg_read_binary_file => 'v',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1444,6 +1449,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_listening_channels => return listeningChannels(ctx),
                 .pg_tablespace_databases => return tablespaceDatabases(ctx, n),
                 .pg_current_logfile => return currentLogfile(ctx, n),
+                .pg_read_file, .pg_read_binary_file => return readServerFile(ctx, n, f == .pg_read_binary_file),
                 .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
@@ -2824,6 +2830,43 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 }
             }
             return .null_value;
+        }
+
+        /// pg_read_file / pg_read_binary_file (genfile.c): EXECUTE first
+        /// (the function's ACL), a NULL argument gives NULL (strict), a
+        /// negative length is 22023, then the Database checks the path and
+        /// reads the file; text is verified as UTF8 (pg_verifymbstr).
+        noinline fn readServerFile(ctx: *const E.Context, n: *const ast.Node, binary: bool) Error!V.Cell {
+            var cells: [4]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            const oids = if (binary) [4]i64{ 3828, 6209, 3827, 3295 } else [4]i64{ 3826, 6208, 2624, 3293 };
+            if (args.count == 0 or args.count > 4) return error.UndefinedFunction;
+            var scratch: [1]u8 = undefined;
+            _ = try hook.call(hook.ptr, .builtin_execute, if (binary) "pg_read_binary_file" else "pg_read_file", "", oids[args.count - 1], 0, 0, &scratch);
+            if (args.any_null) return .null_value;
+            const ranged = args.count >= 3;
+            const offset: i64 = if (ranged) cells[1].integer else 0;
+            const length: i64 = if (ranged) cells[2].integer else -1;
+            const missing_ok = (args.count == 2 and cells[1].boolean) or (args.count == 4 and cells[3].boolean);
+            if (ranged and length < 0) {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("requested length cannot be negative", .{});
+                return error.InvalidParameterValue;
+            }
+            var inline_buffer: [config.text_bytes]u8 = undefined;
+            const region = ctx.session.value_bytes;
+            const out: []u8 = if (region) |values| values.available() else &inline_buffer;
+            const reply = try hook.call(hook.ptr, .read_server_file, textOf(&cells[0]), "", offset, length, @intFromBool(missing_ok), out);
+            if (reply.null_value) return .null_value;
+            const bytes = out[0..reply.len];
+            if (!binary) if (@import("encoding.sig").verify(@import("encoding.sig").utf8, bytes)) |failure| {
+                var list: [64]u8 = undefined;
+                if (ctx.session.report) |report| _ = report.begin(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"UTF8\": {s}", .{@import("encoding.sig").byteList(bytes[failure.at..][0..failure.len], &list)});
+                return error.CharacterNotInRepertoire;
+            };
+            if (bytes.len > config.text_bytes) region.?.used += bytes.len;
+            const text = V.Text.fromValueBytes(bytes);
+            return if (binary) .{ .bytea = text } else .{ .text = text };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

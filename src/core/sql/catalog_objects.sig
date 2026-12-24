@@ -105,7 +105,16 @@ pub const priv_execute: u32 = 1 << 7;
 
 /// Built-in routines whose default ACL excludes PUBLIC.
 pub fn restrictedRoutine(oid: u32) bool {
-    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid);
+    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid) or readFileRoutine(oid);
+}
+
+/// pg_read_file and pg_read_binary_file, each signature (round 19, types
+/// lane): REVOKE ... FROM public only (system_functions.sql).
+pub fn readFileRoutine(oid: u32) bool {
+    return switch (oid) {
+        2624, 3293, 3826, 6208, 3827, 3295, 3828, 6209 => true,
+        else => false,
+    };
 }
 
 /// Restricted built-ins initdb also grants EXECUTE on to pg_monitor

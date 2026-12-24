@@ -4777,6 +4777,16 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_listening_channels => return builtinSignature(context, n, args[0..count], &[_]T{}, types.arrayType(.text).?),
                 .pg_tablespace_databases => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, types.arrayType(.oid).?),
+                .pg_read_file, .pg_read_binary_file => {
+                    const result: T = if (f == .pg_read_file) .text else .bytea;
+                    return switch (count) {
+                        1 => builtinSignature(context, n, args[0..1], &[_]T{.text}, result),
+                        2 => builtinSignature(context, n, args[0..2], &[_]T{ .text, .boolean }, result),
+                        3 => builtinSignature(context, n, args[0..3], &[_]T{ .text, .int8, .int8 }, result),
+                        4 => builtinSignature(context, n, args[0..4], &[_]T{ .text, .int8, .int8, .boolean }, result),
+                        else => error.UndefinedFunction,
+                    };
+                },
                 .pg_current_logfile => {
                     // proisstrict false: a NULL format reads as none.
                     if (count > 1) return error.UndefinedFunction;

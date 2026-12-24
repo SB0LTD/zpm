@@ -1160,6 +1160,16 @@ const monitor_callbacks = [_]BuiltinCallback{
     .{ .oid = 6270, .name = "pg_ls_logicalsnapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
     .{ .oid = 6271, .name = "pg_ls_logicalmapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
     .{ .oid = 6272, .name = "pg_ls_replslotdir", .args = &.{25}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "slot_name", "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    // pg_read_file / pg_read_binary_file: PUBLIC may not execute them
+    // (catalog_objects.readFileRoutine).
+    .{ .oid = 2624, .name = "pg_read_file", .args = &.{ 25, 20, 20 }, .result = 25, .volatility = 'v', .source = "pg_read_file_off_len", .owner_execute_only = true },
+    .{ .oid = 3293, .name = "pg_read_file", .args = &.{ 25, 20, 20, 16 }, .result = 25, .volatility = 'v', .source = "pg_read_file_off_len_missing", .owner_execute_only = true },
+    .{ .oid = 3826, .name = "pg_read_file", .args = &.{25}, .result = 25, .volatility = 'v', .source = "pg_read_file_all", .owner_execute_only = true },
+    .{ .oid = 6208, .name = "pg_read_file", .args = &.{ 25, 16 }, .result = 25, .volatility = 'v', .source = "pg_read_file_all_missing", .owner_execute_only = true },
+    .{ .oid = 3827, .name = "pg_read_binary_file", .args = &.{ 25, 20, 20 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_off_len", .owner_execute_only = true },
+    .{ .oid = 3295, .name = "pg_read_binary_file", .args = &.{ 25, 20, 20, 16 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_off_len_missing", .owner_execute_only = true },
+    .{ .oid = 3828, .name = "pg_read_binary_file", .args = &.{25}, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_all", .owner_execute_only = true },
+    .{ .oid = 6209, .name = "pg_read_binary_file", .args = &.{ 25, 16 }, .result = 17, .volatility = 'v', .source = "pg_read_binary_file_all_missing", .owner_execute_only = true },
 };
 
 /// The trigger functions of foreign keys' internal triggers (pg_trigger
