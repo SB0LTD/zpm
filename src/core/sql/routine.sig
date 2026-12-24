@@ -827,34 +827,44 @@ pub fn Routines(comptime config: types.Config) type {
                     if (!try cursor.takeSymbol(.comma)) break;
                     continue;
                 }
-                if (try cursor.take("function")) m.function = true else try cursor.expect("operator");
-                if (cursor.current.kind != .integer) return error.Syntax;
-                m.number = std.math.cast(i64, cursor.current.integer) orelse return error.Syntax;
-                try cursor.advance();
-                if (!m.function) {
-                    if (!out.drop) m.op = try operatorName(cursor, pool);
-                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
-                    if (!out.drop and try cursor.take("for")) {
-                        if (!try cursor.take("search")) {
-                            try cursor.expect("order");
-                            try cursor.expect("by");
-                            m.order_by = true;
-                            m.sort_family = try functionName(cursor);
-                        }
-                    }
-                } else {
-                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
-                    if (!out.drop) {
-                        m.func = try functionName(cursor);
-                        if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.args, &m.arg_count);
-                        if (m.arg_count > m.args.len) return error.ProgramLimitExceeded;
-                    }
-                }
+                m = try familyMember(cursor, pool, out.drop);
                 out.members[out.count] = m;
                 out.count += 1;
                 if (!try cursor.takeSymbol(.comma)) break;
             }
             try finish(cursor);
+        }
+
+        /// One `OPERATOR n op [(types)] [FOR SEARCH | FOR ORDER BY family]`
+        /// or `FUNCTION n [(types)] name(args)` item (gram.y opclass_item),
+        /// the cursor at OPERATOR or FUNCTION; DROP items name no operator
+        /// or function. ALTER OPERATOR FAMILY and CREATE OPERATOR CLASS.
+        pub fn familyMember(cursor: *Cursor, pool: anytype, drop: bool) Error!OpFamilyMember {
+            var m: OpFamilyMember = .{};
+            if (try cursor.take("function")) m.function = true else try cursor.expect("operator");
+            if (cursor.current.kind != .integer) return error.Syntax;
+            m.number = std.math.cast(i64, cursor.current.integer) orelse return error.Syntax;
+            try cursor.advance();
+            if (!m.function) {
+                if (!drop) m.op = try operatorName(cursor, pool);
+                if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                if (!drop and try cursor.take("for")) {
+                    if (!try cursor.take("search")) {
+                        try cursor.expect("order");
+                        try cursor.expect("by");
+                        m.order_by = true;
+                        m.sort_family = try functionName(cursor);
+                    }
+                }
+            } else {
+                if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                if (!drop) {
+                    m.func = try functionName(cursor);
+                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.args, &m.arg_count);
+                    if (m.arg_count > m.args.len) return error.ProgramLimitExceeded;
+                }
+            }
+            return m;
         }
 
         // ---- operators (round 2, routines lane) ---------------------------

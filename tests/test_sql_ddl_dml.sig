@@ -1177,6 +1177,7 @@ pub fn main() !void {
     try regressDml();
     try partitionShapes();
     try satisfiesHashPartition();
+    try userHashOpclassPartition();
     try referencedPartitions();
     try partitionedReferentialActions();
     try crossPartitionReferences();
@@ -1703,6 +1704,48 @@ fn satisfiesHashPartition() !void {
     try expect("SELECT COUNT(*) FROM sh0 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 0, a, b) OR satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
     try expect("SELECT COUNT(*) FROM sh1 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
     try expect("SELECT satisfies_hash_partition('si'::regclass, 4, 0, VARIADIC ARRAY[0, 0]) = satisfies_hash_partition('si'::regclass, 4, 0, 0, 0)", "t");
+}
+
+/// A user hash operator class on a partition key (test_setup.sql's
+/// part_test_int4_ops / part_test_text_ops): its extended hash function
+/// (support 2, called with the partition seed) hashes the key, for routing
+/// and satisfies_hash_partition alike (hash_part.out, insert.out).
+fn userHashOpclassPartition() !void {
+    reset();
+    try run("CREATE FUNCTION part_hashint4_noop(value int4, seed int8) RETURNS int8 AS $$ SELECT value + seed $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE OPERATOR CLASS part_test_int4_ops FOR TYPE int4 USING hash AS OPERATOR 1 =, FUNCTION 2 part_hashint4_noop(int4, int8)");
+    try run("CREATE FUNCTION part_hashtext_length(value text, seed int8) RETURNS int8 AS $$ SELECT length(coalesce(value, ''))::int8 $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE OPERATOR CLASS part_test_text_ops FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 part_hashtext_length(text, int8)");
+    try run("CREATE TABLE mchash (a int, b text) PARTITION BY HASH (a part_test_int4_ops, b part_test_text_ops)");
+    try expect("SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, 0, ''::text)", "f");
+    try expect("SELECT satisfies_hash_partition('mchash'::regclass, 4, 0, 2, ''::text)", "t");
+    try expect("SELECT pg_get_partkeydef('mchash'::regclass)", "HASH (a part_test_int4_ops, b part_test_text_ops)");
+    try run("CREATE TABLE mcinthash (a int, b int) PARTITION BY HASH (a part_test_int4_ops, b part_test_int4_ops)");
+    try expect("SELECT satisfies_hash_partition('mcinthash'::regclass, 4, 0, VARIADIC ARRAY[0, 0])", "f");
+    try expect("SELECT satisfies_hash_partition('mcinthash'::regclass, 4, 0, VARIADIC ARRAY[0, 1])", "t");
+    try rejectsSaying("CREATE TABLE hbad (a int) PARTITION BY HASH (a part_test_text_ops)", error.TypeMismatch, "operator class \"part_test_text_ops\" does not accept data type integer", null, "SELECT COUNT(*) FROM pg_class WHERE relname = 'hbad'", "0");
+    try rejectsSaying("CREATE TABLE hbad (a int) PARTITION BY HASH (a no_such_ops)", error.UndefinedObject, "operator class \"no_such_ops\" does not exist for access method \"hash\"", null, "SELECT COUNT(*) FROM pg_class WHERE relname = 'hbad'", "0");
+    // insert.out: with part_test_int4_ops a value's remainder is its own.
+    try run("CREATE TABLE hp (a int) PARTITION BY HASH (a part_test_int4_ops)");
+    try run("CREATE TABLE hp0 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
+    try run("CREATE TABLE hp1 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 1)");
+    try run("CREATE TABLE hp2 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 2)");
+    try run("CREATE TABLE hp3 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 3)");
+    try run("INSERT INTO hp SELECT generate_series(1, 10)");
+    try expect("SELECT tableoid::regclass::text, string_agg(a::text, ',' ORDER BY a) FROM hp GROUP BY 1 ORDER BY 1", "hp0|4,8;hp1|1,5,9;hp2|2,6,10;hp3|3,7");
+    try rejectsSaying("INSERT INTO hp0 VALUES (11)", error.CheckViolation, "new row for relation \"hp0\" violates partition constraint", null, "SELECT COUNT(*) FROM hp", "10");
+    try run("INSERT INTO hp3 VALUES (11)");
+    try expect("SELECT COUNT(*) FROM hp WHERE a = 11", "1");
+    // DefineOpClass: the items are the family's pg_amop / pg_amproc rows;
+    // DROP OPERATOR CLASS takes them and leaves the family.
+    try expect("SELECT p.amprocnum, p.amproc::regproc::text FROM pg_amproc p JOIN pg_opclass c ON c.opcfamily = p.amprocfamily WHERE c.opcname = 'part_test_int4_ops'", "2|part_hashint4_noop");
+    try expect("SELECT COUNT(*) FROM pg_amop p JOIN pg_opclass c ON c.opcfamily = p.amopfamily WHERE c.opcname = 'part_test_int4_ops' AND p.amopstrategy = 1", "1");
+    try run("DROP TABLE hp");
+    try run("DROP TABLE mchash");
+    try run("DROP TABLE mcinthash");
+    try run("DROP OPERATOR CLASS part_test_int4_ops USING hash");
+    try expect("SELECT COUNT(*) FROM pg_amproc p JOIN pg_opfamily f ON f.oid = p.amprocfamily WHERE f.opfname = 'part_test_int4_ops'", "0");
+    try expect("SELECT COUNT(*) FROM pg_opfamily WHERE opfname = 'part_test_int4_ops'", "1");
 }
 
 /// Foreign keys to a partitioned table (CloneFkReferenced): a key is found

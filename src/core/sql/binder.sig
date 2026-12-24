@@ -32618,7 +32618,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (element.opclass) |ident| {
                     const class_name = toName(context, ident);
                     // ResolveOpClass: a built-in class of another access
-                    // method or type (a user class keeps the default rules).
+                    // method or type; a user hash class over a column is
+                    // kept (its extended hash function hashes the key).
+                    var user_class: u32 = 0;
                     if (column_index) |found| if (!types.same(class_name.slice(), "oid_ops")) {
                         const key_type = types.typeOfData(columns[found].data_type);
                         switch (IC.namedClass(.btree, out.strategy == .hash, class_name.slice(), key_type)) {
@@ -32627,15 +32629,40 @@ pub fn Binder(comptime config: types.Config) type {
                                 var buffer: [64]u8 = undefined;
                                 return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ class_name.slice(), typeNameText(key_type, &buffer) }).raise();
                             },
-                            .unknown => if (IC.builtinClassName(class_name.slice()))
-                                return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ class_name.slice(), method }).raise(),
+                            .unknown => {
+                                if (IC.builtinClassName(class_name.slice()))
+                                    return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ class_name.slice(), method }).raise();
+                                if (out.strategy == .hash) user_class = try userHashOpclass(context, class_name.slice(), columns[found].data_type);
+                            },
                         }
                     };
-                    out.opclasses[position] = partitionOpclass(class_name.slice(), out.strategy == .hash, if (column_index) |found| columns[found].data_type else null);
+                    out.opclasses[position] = if (user_class != 0) user_class else partitionOpclass(class_name.slice(), out.strategy == .hash, if (column_index) |found| columns[found].data_type else null);
                 }
             }
             out.key_count = @intCast(spec.count);
             out.expressions = texts;
+        }
+
+        /// A user operator class of the hash access method named `name` on
+        /// the search path (OpclassnameGetOpcid, as ResolveOpClass looks
+        /// it up): its OID; 42804 when its input type is not the key's,
+        /// 42704 when none exists; 0 without a catalog.
+        fn userHashOpclass(context: *const Context, name: []const u8, data_type: types.DataType) Error!u32 {
+            const store = compositeCatalog(context) orelse return 0;
+            const Store = catalog_objects.Objects(config);
+            const path: []const u32 = if (context.routine_path_known) context.routine_path else &.{catalog.public_namespace};
+            for (path) |namespace| {
+                for (&store.items) |*o| {
+                    if (o.kind != .opclass or o.grantee != catalog.hash_access_method or o.target != namespace) continue;
+                    if (!Store.visible(o, context.snapshot) or !types.same(o.name.slice(), name)) continue;
+                    if (o.flags != types.typeOid(data_type)) {
+                        var buffer: [64]u8 = undefined;
+                        return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ name, typeNameText(types.typeOfData(data_type), &buffer) }).raise();
+                    }
+                    return o.oid;
+                }
+            }
+            return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name, "hash" }).raise();
         }
 
         /// An explicit operator class: a built-in class's OID, else 0 (a

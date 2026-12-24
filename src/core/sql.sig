@@ -2091,7 +2091,7 @@ pub fn Database(comptime config: Config) type {
                 if (limits[position].exact()) |cell| key[position] = cell else exact = false;
             }
             if (exact) {
-                const hash: ?u64 = if (partition.strategy == .hash) (S.partitionRowHash(partition, key[0..n]) orelse return true) else null;
+                const hash: ?u64 = if (partition.strategy == .hash) ((db.partitionKeyHash(partition, key[0..n]) catch return true) orelse return true) else null;
                 if (child.partition.bound != .default) return S.partitionContains(&child.partition, key[0..n], hash);
                 // DEFAULT holds the key only when no sibling's bound does.
                 for (members) |slot| {
@@ -19275,7 +19275,98 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.objectInsert(slot, &family, true, snap);
                 object.sub = @bitCast(family.oid);
             }
-            _ = try self.objectInsert(slot, &object, true, snap);
+            const created = try self.objectInsert(slot, &object, true, snap);
+            if (kind == .opclass and object.grantee == catalog_module.hash_access_method) try self.opClassMembers(slot, source, create, created, snap);
+        }
+
+        /// DefineOpClass's OPERATOR and FUNCTION items of a hash class
+        /// (storeOperators, then storeProcedures): pg_amop / pg_amproc rows
+        /// of the class's family whose text ends with the class's OID, so
+        /// they go with the class (PostgreSQL's internal dependency).
+        /// Operator types left out are the class's input type
+        /// (processTypesSpec); STORAGE is not kept. Other access methods'
+        /// items are not kept.
+        noinline fn opClassMembers(self: *Self, slot: u16, source: []const u8, create: *const CO.DdlObject, class_index: usize, snap: Snapshot) Error!void {
+            if (comptime O.text_capacity < 12) return;
+            const class_oid = self.catalog_objects.items[class_index].oid;
+            const family_oid: u32 = @bitCast(self.catalog_objects.items[class_index].sub);
+            const input = self.catalog_objects.items[class_index].flags;
+            const method = self.catalog_objects.items[class_index].grantee;
+            var latest = snap;
+            latest.csn = self.csn;
+            const limits = opFamilyLimits(method);
+            var family_owner = self.catalog_objects.items[class_index].owner;
+            var family_name: []const u8 = self.catalog_objects.items[class_index].name.slice();
+            if (self.catalog_objects.byOid(.opfamily, family_oid, latest)) |found| {
+                family_owner = self.catalog_objects.items[found].owner;
+                family_name = self.catalog_objects.items[found].name.slice();
+            }
+            var cursor = try R.Cursor.init(source, create.for_type.start + create.for_type.len);
+            while (!cursor.atEnd() and !cursor.is("as")) try cursor.advance();
+            if (cursor.atEnd()) return;
+            try cursor.advance();
+            var members: [32]FamilyMember = undefined;
+            var count: usize = 0;
+            while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
+                if (cursor.is("storage")) {
+                    var depth: usize = 0;
+                    while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
+                        if (depth == 0 and cursor.symbol(.comma)) break;
+                        if (cursor.symbol(.lparen)) depth += 1;
+                        if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                        try cursor.advance();
+                    }
+                } else {
+                    const item = try R.familyMember(&cursor, self.workspace.pool(), false);
+                    var member: FamilyMember = .{ .function = item.function, .number = item.number };
+                    const limit = if (item.function) limits.support else limits.strategies;
+                    if (item.number <= 0 or item.number > limit)
+                        return self.badMember("invalid {s} number {d}, must be between 1 and {d}", .{ if (item.function) "function" else "operator", item.number, limit });
+                    if (!item.function) {
+                        if (item.type_count > 2) return self.raiseWith(error.Syntax).message("one or two argument types must be specified", .{}).raise();
+                        const left: R.Arg = if (item.type_count > 0) item.types[0] else .{ .oid = input };
+                        const right: R.Arg = if (item.type_count > 1) item.types[1] else left;
+                        const signature: R.OperatorSignature = .{ .op = item.op, .left = left, .right = right };
+                        const operator = (try self.operatorWithArgs(&signature, false, latest)).?;
+                        if (item.order_by) member.sort_family = try self.sortFamilyOid(&item.sort_family, latest);
+                        if (member.sort_family != 0) {
+                            if (!limits.order_by_op) return self.badMember("access method \"{s}\" does not support ordering operators", .{accessMethodName(method)});
+                        } else if (operator.result != 16) return self.badMember("index search operators must return boolean", .{});
+                        member.object = operator.oid;
+                        member.left = try self.aggregateArgOid(&left, latest);
+                        member.right = try self.aggregateArgOid(&right, latest);
+                    } else {
+                        var args: [3]u32 = undefined;
+                        for (item.args[0..item.arg_count], 0..) |*arg, at| args[at] = try self.memberArgOid(arg, latest);
+                        const function = (try self.exactFunction(&item.func, args[0..item.arg_count], latest, false)).?;
+                        member.object = function.oid;
+                        try self.opFamilyTypes(&item, &member, latest);
+                        try self.opFamilyProcTypes(&member, limits, args[0..item.arg_count], function.result);
+                    }
+                    if (count == members.len) return error.ProgramLimitExceeded;
+                    try self.addFamilyMember(members[0..count], member);
+                    members[count] = member;
+                    count += 1;
+                }
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            if (!cursor.atEnd() and !cursor.symbol(.semicolon)) return error.Syntax;
+            for ([_]bool{ false, true }) |functions| {
+                for (members[0..count]) |member| {
+                    if (member.function != functions or self.familyMemberRow(family_oid, member, latest) == null) continue;
+                    var left: [type_text_bytes]u8 = undefined;
+                    var right: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.DuplicateObject).message("{s} {d}({s},{s}) already exists in operator family \"{s}\"", .{ if (functions) "function" else "operator", member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right), family_name }).raise();
+                }
+            }
+            try self.reserveWrites(slot, count);
+            for (members[0..count]) |member| {
+                var object: O.Object = .{ .kind = if (member.function) .amproc else .amop, .target = family_oid, .owner = family_owner, .grantee = member.left, .sub = @bitCast(member.right), .flags = @intCast(member.number), .grant_flags = @intFromBool(member.sort_family != 0) };
+                const words = [3]u32{ member.object, member.sort_family, class_oid };
+                const function_words = [2]u32{ member.object, class_oid };
+                object.text_len = @intCast(CO.encodeMember(if (member.function) &function_words else &words, &object.text));
+                _ = try self.objectInsert(slot, &object, true, snap);
+            }
         }
 
         /// check_object_ownership for a lane object (or a statistics
@@ -19378,7 +19469,7 @@ pub fn Database(comptime config: Config) type {
             return switch (o.kind) {
                 .ts_dict, .ts_config => o.grantee == oid,
                 .opclass => @as(u32, @bitCast(o.sub)) == oid,
-                .amop, .amproc => o.target == oid,
+                .amop, .amproc => o.target == oid or CO.memberClass(o.kind == .amproc, o.textSlice()) == oid,
                 else => false,
             };
         }
@@ -32690,7 +32781,13 @@ pub fn Database(comptime config: Config) type {
                 const class = partition.opclasses[position];
                 if (class != 0) {
                     const default_class: u32 = if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_catalog.btreeClass(data_type);
-                    if (class != default_class) if (opclassNameOf(class)) |name| {
+                    if (class >= CO.first_oid) {
+                        // A user class (get_opclass_name): its name.
+                        if (self.catalog_objects.byOid(.opclass, class, self.seq_snap)) |found| {
+                            text.add(" ");
+                            text.ident(self.catalog_objects.items[found].name.slice());
+                        }
+                    } else if (class != default_class) if (opclassNameOf(class)) |name| {
                         text.add(" ");
                         text.add(name);
                     };
@@ -34072,6 +34169,55 @@ pub fn Database(comptime config: Config) type {
         /// values one per key column of the key's types (binary coercible;
         /// a VARIADIC array's element type exactly), NULLs skipped by the
         /// row hash (compute_partition_hash_value).
+        /// compute_partition_hash_value (partbounds.c): each non-null key
+        /// hashed with the partition seed, combined with hash_combine64.
+        /// A key whose operator class is a user one hashes through the
+        /// class's extended hash support function (FunctionCall2Coll);
+        /// built-in classes keep the built-in hash (no catalog read).
+        fn partitionKeyHash(self: *const Self, partition: *const S.Partition, key: []const Cell) Error!?u64 {
+            var user = false;
+            for (partition.opclasses[0..key.len]) |class| user = user or class >= CO.first_oid;
+            if (!user) return S.partitionRowHash(partition, key);
+            const partition_key = @import("sql/partition_key.sig");
+            var row: u64 = 0;
+            for (key, 0..) |*cell, position| {
+                if (cell.* == .null_value) continue;
+                const class = partition.opclasses[position];
+                const hash = if (class >= CO.first_oid)
+                    try @constCast(self).userKeyHash(class, cell)
+                else
+                    S.PartitionBounds.hashCell(cell, partition.key_types[position], partition_key.hash_partition_seed) orelse return null;
+                row = partition_key.hashCombine64(row, hash);
+            }
+            return row;
+        }
+
+        /// A user hash operator class's support function 2 (its family's
+        /// pg_amproc row for the class's input type) called on `cell` and
+        /// the partition seed; its bigint result read as uint64.
+        noinline fn userKeyHash(self: *Self, class: u32, cell: *const Cell) Error!u64 {
+            const partition_key = @import("sql/partition_key.sig");
+            const snapshot = self.seq_snap;
+            const index = self.catalog_objects.byOid(.opclass, class, snapshot) orelse return error.UndefinedObject;
+            const opclass = &self.catalog_objects.items[index];
+            const family: u32 = @bitCast(opclass.sub);
+            const input = opclass.flags;
+            var routine_oid: u32 = 0;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .amproc or o.target != family or o.flags != 2 or !O.visible(o, snapshot)) continue;
+                if (o.grantee != input or @as(u32, @bitCast(o.sub)) != input) continue;
+                routine_oid = CO.memberWord(o.textSlice(), 0);
+                break;
+            }
+            const routine = self.objects.routineByOid(routine_oid, self.routine_snap) orelse return error.UndefinedFunction;
+            const args = [2]Cell{ cell.*, .{ .integer = @bitCast(partition_key.hash_partition_seed) } };
+            var out: Cell = .null_value;
+            try routineHookDefaults(self, routine, &args, args.len, 0, &out);
+            // FunctionCall2Coll: a NULL result is an error.
+            if (out == .null_value) return self.raiseWith(error.InternalError).message("function {d} returned NULL", .{routine_oid}).raise();
+            return @bitCast(out.integer);
+        }
+
         fn postgresHashPartitionSatisfies(ptr: *anyopaque, oid: u32, modulus: i64, remainder: i64, keys_ptr: *const anyopaque, key_types: []const ast.Type, variadic: bool) Error!bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const keys: [*]const Cell = @ptrCast(@alignCast(keys_ptr));
@@ -34098,7 +34244,7 @@ pub fn Database(comptime config: Config) type {
                 if (variadic) return builder.message("column {d} of the partition key has type \"{s}\", but supplied value is of type \"{s}\"", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
                 return builder.message("column {d} of the partition key has type {s}, but supplied value is of type {s}", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
             }
-            const row = S.partitionRowHash(partition, keys[0..key_types.len]) orelse return error.UnsupportedStatement;
+            const row = (try self.partitionKeyHash(partition, keys[0..key_types.len])) orelse return error.UnsupportedStatement;
             return row % @as(u64, @intCast(modulus)) == @as(u64, @intCast(remainder));
         }
 
@@ -34865,7 +35011,7 @@ pub fn Database(comptime config: Config) type {
                     };
                     var key: [S.partition_keys]Cell = undefined;
                     const n = try S.partitionKeyValues(&parent.partition, cells, &key);
-                    const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                    const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                     if (S.partitionContains(bound, key[0..n], hash))
                         return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
                 }
@@ -36416,7 +36562,7 @@ pub fn Database(comptime config: Config) type {
                         };
                         var key: [S.partition_keys]Cell = undefined;
                         const n = try S.partitionKeyValues(&parent.partition, cells, &key);
-                        const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                        const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                         if (S.partitionContains(&table.partition, key[0..n], hash))
                             return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
                     }
@@ -39110,7 +39256,7 @@ pub fn Database(comptime config: Config) type {
                 } else row = cells;
                 var key: [S.partition_keys]Cell = undefined;
                 const n = try S.partitionKeyValues(&parent.partition, row, &key);
-                const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key[0..n]) orelse return error.UnsupportedStatement) else null;
+                const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key[0..n])) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
                 var relations: [K.relation_rows]K.Found = undefined;
@@ -39232,7 +39378,7 @@ pub fn Database(comptime config: Config) type {
             if (table.parent == 0 or table.partition.bound == .none) return;
             const parent_slot = self.visibleTableSlot(table.parent, snap) orelse return;
             const parent = &self.tables[parent_slot];
-            const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key) orelse return error.UnsupportedStatement) else null;
+            const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key)) orelse return error.UnsupportedStatement) else null;
             if (table.partition.bound != .default) {
                 if (!S.partitionContains(&table.partition, key, hash)) return error.CheckViolation;
                 return;
