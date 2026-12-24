@@ -1995,7 +1995,24 @@ pub fn Binder(comptime config: types.Config) type {
             // (ctid, xmin, cmin, xmax, cmax) after its own: `function` is
             // an integer node, the table index, or -1 - the catalog view.
             // Only a block that names a system column reads it.
-            heap_rows };
+            heap_rows,
+            // pg_ls_archive_statusdir / pg_ls_summariesdir /
+            // pg_ls_logicalsnapdir / pg_ls_logicalmapdir /
+            // pg_ls_replslotdir (round 19, types lane): `function` is the
+            // call, its `integer` the ServerFiles.
+            server_files };
+
+        /// The server-directory listings of genfile.c a FROM item may call.
+        pub const ServerFiles = enum(u8) { archive_status, summaries, logical_snapshots, logical_mappings, replslot };
+
+        fn serverFileListing(name: []const u8) ?ServerFiles {
+            if (types.same(name, "pg_ls_archive_statusdir")) return .archive_status;
+            if (types.same(name, "pg_ls_summariesdir")) return .summaries;
+            if (types.same(name, "pg_ls_logicalsnapdir")) return .logical_snapshots;
+            if (types.same(name, "pg_ls_logicalmapdir")) return .logical_mappings;
+            if (types.same(name, "pg_ls_replslotdir")) return .replslot;
+            return null;
+        }
 
 
         /// A bound query block of the general engine (design §4.9). Its
@@ -22789,6 +22806,20 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSignature(context, call, &.{types.arrayType(.text).?}, .text, true);
                 series = .options_to_table;
                 ty = .text;
+            } else if (context.dialect == .postgres and !call.name.quoted and serverFileListing(name.slice()) != null and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                const which = serverFileListing(name.slice()).?;
+                if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+                if (which == .replslot) {
+                    if (call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
+                    try typeExpr(context, &inner, call.b);
+                    try bindSignature(context, call, &.{.text}, .text, false);
+                } else if (call.b != none) return error.UndefinedFunction;
+                call.integer = @intFromEnum(which);
+                call.ty = .record;
+                series = .server_files;
+                ty = .text;
             } else if (unnestName(context, item.name, item.schema)) {
                 unnest_count = try bindUnnestArguments(context, &inner, call, &unnest_types);
                 if (unnest_count == 0) {
@@ -22961,6 +22992,18 @@ pub fn Binder(comptime config: types.Config) type {
                 const dropped = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "original", .ty = .boolean }, .{ .name = "normal", .ty = .boolean }, .{ .name = "is_temporary", .ty = .boolean }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "address_names", .ty = comptime types.arrayType(.text).? }, .{ .name = "address_args", .ty = comptime types.arrayType(.text).? } };
                 const commands = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "command_tag", .ty = .text }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "in_extension", .ty = .boolean }, .{ .name = "command", .ty = .text } };
                 const fields: []const FB.RecordField = if (context.node(item.function).integer == 0) &dropped else &commands;
+                try roomColumns(context, p, fields.len);
+                for (fields, 0..) |field, column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                    p.names[column] = literalName(field.name);
+                    p.tys[column] = field.ty;
+                    p.typmods[column] = -1;
+                }
+                p.count = fields.len;
+            }
+            if (series == .server_files) {
+                // proallargtypes' OUT columns (name, size, modification).
+                const fields = [_]FB.RecordField{ .{ .name = "name", .ty = .text }, .{ .name = "size", .ty = .int8 }, .{ .name = "modification", .ty = .timestamptz } };
                 try roomColumns(context, p, fields.len);
                 for (fields, 0..) |field, column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });

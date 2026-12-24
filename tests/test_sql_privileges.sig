@@ -595,6 +595,16 @@ fn tablespaceDatabases() !void {
     try expect("SELECT count(*) FROM (SELECT pg_tablespace_databases(NULL) AS pts) s", "0");
 }
 
+fn failsWith(source: []const u8, wanted: anyerror) !void {
+    var result: DB.Result = .{};
+    db.execute(source, &result) catch |err| {
+        if (err != wanted) std.debug.print("{s}\n  wanted {s}\n  got    {s}\n", .{ source, @errorName(wanted), @errorName(err) });
+        return check(err == wanted);
+    };
+    std.debug.print("{s}\n  wanted {s}\n  got    success\n", .{ source, @errorName(wanted) });
+    return check(false);
+}
+
 /// Built-ins PUBLIC may not execute and pg_monitor may (system_functions.sql;
 /// round 19, types lane; misc_functions.sql): has_function_privilege, the
 /// default ACL in pg_proc and pg_init_privs, a REVOKE storing the ACL and
@@ -616,6 +626,19 @@ fn monitorRoutines() !void {
     try run("GRANT EXECUTE ON FUNCTION pg_current_logfile() TO w19_mon");
     try expect(probe, "t|t|t");
     try expect("SELECT pg_current_logfile() IS NULL, pg_current_logfile('csvlog') IS NULL, pg_current_logfile(NULL) IS NULL", "t|t|t");
+    // genfile.c's listings: archive_status and summaries are missing_ok,
+    // the logical decoding directories are not there, no slot exists.
+    try expect("SELECT count(*) >= 0 AS ok FROM pg_ls_archive_statusdir()", "t");
+    try expect("SELECT count(*), max(name), max(size), max(modification) FROM pg_ls_summariesdir()", "0|NULL|NULL|NULL");
+    try expect("SELECT * FROM pg_ls_replslotdir(NULL)", "");
+    try failsWith("SELECT * FROM pg_ls_logicalsnapdir()", error.UndefinedFile);
+    try failsWith("SELECT * FROM pg_ls_replslotdir('w19_slot')", error.UndefinedObject);
+    // EXECUTE is checked first (42501 for a role without it).
+    try run("CREATE ROLE w19_out");
+    try run("SET ROLE w19_out");
+    try failsWith("SELECT * FROM pg_ls_summariesdir()", error.InsufficientPrivilege);
+    try failsWith("SELECT pg_current_logfile()", error.InsufficientPrivilege);
+    try run("RESET ROLE");
     try sameReplica(&db);
 }
 

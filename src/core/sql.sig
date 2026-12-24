@@ -3224,7 +3224,7 @@ pub fn Database(comptime config: Config) type {
                     // database hooks (ACLs, routines, transition tables) or
                     // its XML scratch region.
                     switch (block.series) {
-                        .acl_explode, .routine, .transition, .xml_table, .heap_rows => return error.UnsupportedStatement,
+                        .acl_explode, .routine, .transition, .xml_table, .heap_rows, .server_files => return error.UnsupportedStatement,
                         // ts_stat runs its query through the xml_query hook.
                         .text_search => if (self.workspace.nodes.nodes[block.function].integer == @intFromEnum(text_search_module.SetFunction.stat)) return error.UnsupportedStatement,
                         else => {},

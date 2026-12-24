@@ -1122,6 +1122,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .partition_tree) return self.partitionTreeRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
                 if (p.series == .event_objects) return self.eventObjectRows(p);
+                if (p.series == .server_files) return self.serverFileRows(p, &ctx);
                 if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
@@ -1175,7 +1176,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows => unreachable,
+                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows, .server_files => unreachable,
                 }
                 if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
@@ -1346,6 +1347,47 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// pg_event_trigger_dropped_objects / ddl_commands: the rows
             /// the session's catalog hook reports for the firing command.
+            /// pg_ls_archive_statusdir, pg_ls_summariesdir,
+            /// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and
+            /// pg_ls_replslotdir (genfile.c; round 19, types lane): EXECUTE
+            /// first (the function's ACL), then the directory. RamSQL keeps
+            /// no WAL archive status, WAL summaries, logical decoding files
+            /// or replication slots: the first two are missing_ok (no
+            /// rows), the logical directories are not there (58P01), and no
+            /// slot of the given name exists (42704).
+            noinline fn serverFileRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const call = &self.pool.nodes[p.function];
+                const which: B.ServerFiles = @enumFromInt(call.integer);
+                const hook = self.session.engine orelse return error.UnsupportedStatement;
+                const Listing = struct { oid: i64, name: []const u8 };
+                const listing: Listing = switch (which) {
+                    .archive_status => .{ .oid = 5031, .name = "pg_ls_archive_statusdir" },
+                    .summaries => .{ .oid = 6400, .name = "pg_ls_summariesdir" },
+                    .logical_snapshots => .{ .oid = 6270, .name = "pg_ls_logicalsnapdir" },
+                    .logical_mappings => .{ .oid = 6271, .name = "pg_ls_logicalmapdir" },
+                    .replslot => .{ .oid = 6272, .name = "pg_ls_replslotdir" },
+                };
+                var scratch: [1]u8 = undefined;
+                _ = try hook.call(hook.ptr, .builtin_execute, listing.name, "", listing.oid, 0, 0, &scratch);
+                switch (which) {
+                    .archive_status, .summaries => {},
+                    .logical_snapshots, .logical_mappings => {
+                        const directory = if (which == .logical_snapshots) "pg_logical/snapshots" else "pg_logical/mappings";
+                        if (self.session.report) |report| _ = report.begin(error.UndefinedFile).message("could not open directory \"{s}\": No such file or directory", .{directory});
+                        return error.UndefinedFile;
+                    },
+                    .replslot => {
+                        // A strict function: a NULL slot name gives no rows.
+                        const slot = try E.eval(ctx, call.b);
+                        if (slot == .null_value) return self.finish(p, rows);
+                        if (self.session.report) |report| _ = report.begin(error.UndefinedObject).message("replication slot \"{s}\" does not exist", .{slot.text.slice()});
+                        return error.UndefinedObject;
+                    },
+                }
+                return self.finish(p, rows);
+            }
+
             noinline fn eventObjectRows(self: *Query, p: *const B.Plan) Error!List {
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
                 const hook = self.session.sequences orelse return error.UnsupportedStatement;
