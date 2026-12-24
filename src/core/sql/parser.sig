@@ -6646,6 +6646,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn fromItem(self: *Self, out: *Ast.Select, kind: ast.JoinKind) Error!void {
             if (out.item_count == config.relations) return self.over(.relations, error.StatementTooComplex);
             var item: Ast.FromItem = .{ .join = kind };
+            var unnamed = false;
             // LATERAL (B11): the item sees the FROM items before it.
             if (self.mode == .standard and try self.takeWord("LATERAL")) {
                 item.lateral = true;
@@ -6718,8 +6719,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and try self.takeWord("ONLY")) item.only = true;
                 // ONLY (name): the parenthesized form (S111, ddl-dml).
                 const wrapped = item.only and try self.takeSymbol(.lparen);
-                item.name = try self.identifier();
-                if (self.mode == .standard and try self.takeSymbol(.dot)) {
+                // func_expr_common_subexpr: the SQL-syntax functions are
+                // FROM items as written (CURRENT_DATE, CAST(... AS ...)).
+                const sql_syntax = !item.only and try self.fromSyntaxFunction();
+                item.name = if (sql_syntax) .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len } else try self.identifier();
+                // FigureColname gives these another name than the word.
+                unnamed = sql_syntax and (wordIs(self.source, self.current, "cast") or wordIs(self.source, self.current, "trim") or wordIs(self.source, self.current, "collation"));
+                if (sql_syntax) {
+                    item.function = try self.primary();
+                } else if (self.mode == .standard and try self.takeSymbol(.dot)) {
                     item.schema = item.name;
                     item.name = try self.identifier();
                     try self.catalogTail(&item.schema, &item.name);
@@ -6727,8 +6735,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (wrapped) try self.expectSymbol(.rparen);
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
-                if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                if (sql_syntax or (self.mode == .standard and !item.only and self.isSymbol(.lparen))) {
+                    if (!sql_syntax) item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
                         self.from_call = true;
                         const call = try self.functionCall(item.name);
                         // `schema.f(...)`: the call names its schema, as
@@ -6761,6 +6769,7 @@ pub fn Parser(comptime config: types.Config) type {
                 coldefs_only = true;
             }
             item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
+            if (unnamed and item.alias == null) return error.UnsupportedStatement;
             // `alias (column, ...)`: column aliases (B11).
             if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
                 // ROWS FROM's own definition list and outer aliases.
@@ -9185,6 +9194,20 @@ pub fn Parser(comptime config: types.Config) type {
             node.text = .{ .start = start, .end = end, .len = end - start };
             node.integer = @intFromBool(months);
             return id;
+        }
+
+        /// Whether a FROM item starts with a function of gram.y's
+        /// func_expr_common_subexpr that is not written `name(args)`.
+        fn fromSyntaxFunction(self: *Self) Error!bool {
+            if (self.mode != .standard or self.tokens.dialect != .postgres or self.current.kind != .word) return false;
+            const token = self.current;
+            inline for (.{ "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp" }) |word| if (wordIs(self.source, token, word)) return true;
+            const lparen = lparenNext(try self.peek());
+            inline for (.{ "current_user", "current_role", "session_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
+            if (wordIs(self.source, token, "collation")) return wordIs(self.source, try self.peek(), "for");
+            if (!lparen) return false;
+            inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize" }) |word| if (wordIs(self.source, token, word)) return true;
+            return false;
         }
 
         /// SQL-syntax functions of gram.y func_expr_common_subexpr: TRIM,

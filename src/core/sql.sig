@@ -52422,7 +52422,7 @@ pub fn Database(comptime config: Config) type {
             if (action.len > config.routine_bytes) return error.TextCapacity;
             if (action.len != 0) try self.ruleWithAction(action);
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
-            if (action.len != 0) try self.ruleActionColumns(table_index, action, definition.action.start);
+            if (action.len != 0) try self.ruleActionColumns(table_index, action, definition.action.start, definition.event);
             if (action.len != 0) try self.ruleReturningList(table_index, action, definition.instead, where.len != 0, snap);
             if (self.objects.ruleWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findRule(table.oid, definition.name.slice(), snap);
@@ -52711,7 +52711,7 @@ pub fn Database(comptime config: Config) type {
         /// nothing (42703), with PostgreSQL's DETAIL when the rule's
         /// relation has that column. `base` is the action's offset in the
         /// statement.
-        fn ruleActionColumns(self: *Self, table_index: usize, action: []const u8, base: usize) Error!void {
+        fn ruleActionColumns(self: *Self, table_index: usize, action: []const u8, base: usize, event: u8) Error!void {
             var statements: R.Statements = .{ .source = action };
             while (try statements.next()) |span| {
                 const text = action[span.start..span.end];
@@ -52726,6 +52726,15 @@ pub fn Database(comptime config: Config) type {
                     if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
                     if (n.name.span.start >= values_end) continue;
                     const name = identName(text, n.name);
+                    // OLD / NEW alone: the whole row of the event's relation.
+                    if (std.mem.eql(u8, name.slice(), "old")) {
+                        if (event == '3') return error.InvalidObjectDefinition;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, name.slice(), "new")) {
+                        if (event == '4') return error.InvalidObjectDefinition;
+                        continue;
+                    }
                     const start = base + span.start + (if (n.name.quoted and n.name.span.start != 0) n.name.span.start - 1 else n.name.span.start);
                     const table = &self.tables[table_index];
                     const known = for (table.columns[0..table.column_count]) |*column| {
