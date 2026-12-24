@@ -1165,6 +1165,9 @@ const foreign_key_trigger_callbacks = [_]BuiltinCallback{
     .{ .oid = 1653, .name = "RI_FKey_setdefault_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
     .{ .oid = 1654, .name = "RI_FKey_noaction_del", .args = &.{}, .result = 2279, .volatility = 'v' },
     .{ .oid = 1655, .name = "RI_FKey_noaction_upd", .args = &.{}, .result = 2279, .volatility = 'v' },
+    // A deferrable UNIQUE / PRIMARY KEY / EXCLUDE constraint's internal
+    // trigger function (round 18, plpgsql lane; catalog row only).
+    .{ .oid = 1250, .name = "unique_key_recheck", .args = &.{}, .result = 2279, .volatility = 'v' },
     // trigfuncs.c (round 14, plpgsql lane): the engine runs it as a
     // trigger function (sql.sig builtinTrigger).
     .{ .oid = 1291, .name = "suppress_redundant_updates_trigger", .args = &.{}, .result = 2279, .volatility = 'v' },

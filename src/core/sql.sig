@@ -7207,6 +7207,7 @@ pub fn Database(comptime config: Config) type {
                     // fireASTriggers: AFTER UPDATE before AFTER INSERT.
                     const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
                     try self.statementTriggers(insert.table, 0, after_events, snap);
+                    try self.modifyingCteStatements(insert.table, after_events, snap);
                     try self.cascadedStatements(snap, null);
                     if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
@@ -7237,6 +7238,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
                     const affected = try self.updateRows(slot, source, update, original);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
+                    try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, original);
                     break :blk affected;
                 },
                 .delete => |*delete| blk: {
@@ -7260,6 +7262,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
                     const affected = try self.deleteRows(slot, source, delete, original);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
+                    try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, original);
                     break :blk affected;
                 },
                 .truncate => |*truncate| blk: {
@@ -7390,6 +7393,7 @@ pub fn Database(comptime config: Config) type {
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
                     try self.statementTriggers(merge.table, 0, after_events[0..event_count], snap);
+                    try self.modifyingCteStatements(merge.table, after_events[0..event_count], snap);
                     try self.cascadedStatements(snap, null);
                     if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
@@ -8864,6 +8868,36 @@ pub fn Database(comptime config: Config) type {
 
         fn modifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
             return self.modifyingCtesFiring(slot, source, snap, false);
+        }
+
+        /// The AFTER STATEMENT triggers of an INSERT / UPDATE / DELETE /
+        /// MERGE statement's data-modifying WITH entries: ExecPostprocessPlan
+        /// finishes them after the statement, so their AS events queue
+        /// behind its own (triggers.sql's wCTE transition tables). One per
+        /// table and event: the statement's own (`main_events` on
+        /// `main_table`) or an earlier entry's covers it, its transition
+        /// table holding every row (AfterTriggerSaveEvent's
+        /// cancel_prior_stmt_triggers).
+        fn modifyingCteStatements(self: *Self, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+            const plans = &self.workspace.plans;
+            for (0..plans.dml_len) |k| {
+                const table, const event = cteEvent(&plans.dml[k]);
+                if (table == main_table and std.mem.indexOfScalar(u8, main_events, event) != null) continue;
+                const fired = for (plans.dml[0..k]) |*earlier| {
+                    const earlier_table, const earlier_event = cteEvent(earlier);
+                    if (earlier_table == table and earlier_event == event) break true;
+                } else false;
+                if (fired) continue;
+                try self.statementTriggers(table, 0, &.{event}, snap);
+            }
+        }
+
+        fn cteEvent(dml: *const B.DmlBound) struct { usize, u8 } {
+            return switch (dml.*) {
+                .insert => |*insert| .{ insert.table, routine_catalog.tg_insert },
+                .update => |*update| .{ update.table, routine_catalog.tg_update },
+                .delete => |*delete| .{ delete.table, routine_catalog.tg_delete },
+            };
         }
 
         /// The data-modifying WITH entries of a query (SELECT): each fires
@@ -31104,6 +31138,7 @@ pub fn Database(comptime config: Config) type {
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
+                        try self.constraintTriggerConstraintRows(sink, table, found.slot, snapshot);
                     },
                     .pg_indexes => {
                         var text: [512]u8 = undefined;
@@ -32034,6 +32069,43 @@ pub fn Database(comptime config: Config) type {
         fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
             _ = table;
             return !column.not_null_state.inherited_only;
+        }
+
+        /// pg_constraint rows (contype 't') of the constraint triggers on
+        /// `table`: CREATE CONSTRAINT TRIGGER's CreateConstraintEntry
+        /// (named as the trigger, no keys, no parent, local, NO INHERIT),
+        /// and one of its own for each clone of a partitioned ancestor's
+        /// constraint row trigger (CloneRowTriggersToPartition creates the
+        /// clone with a new constraint).
+        noinline fn constraintTriggerConstraintRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, slot: usize, snapshot: Snapshot) Error!void {
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                if (!trigger.live or trigger.constraint_oid == 0 or trigger.table_oid != table.oid or !trigger.stamp.visible(snapshot)) continue;
+                try constraintTriggerRow(sink, table, trigger, trigger.constraint_oid);
+            }
+            if (!clone_trigger_oids or table.parent == 0 or table.partition.bound == .none) return;
+            var current = slot;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                const level = &self.tables[current];
+                if (level.parent == 0 or level.partition.bound == .none) break;
+                const ancestor = self.visibleTableSlot(level.parent, snapshot) orelse break;
+                for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
+                    if (!trigger.live or trigger.constraint_oid == 0 or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
+                    try constraintTriggerRow(sink, table, trigger, clonedConstraintOid(index, slot));
+                }
+                current = ancestor;
+            }
+        }
+
+        fn constraintTriggerRow(sink: *X.RowSink, table: *const S.Table, trigger: *const RC.Trigger, oid: u32) Error!void {
+            try sink.add(&.{
+                intCell(oid), nameCell(trigger.name.slice()), intCell(table.namespace), .{ .pg_internal_char = 't' },
+                boolCell(trigger.deferrable), boolCell(trigger.initially_deferred), boolCell(true), boolCell(true),
+                intCell(table.oid), intCell(0), intCell(0), intCell(0), intCell(0),
+                .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                boolCell(true), intCell(0), boolCell(true), boolCell(false),
+                .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
+            });
         }
 
         fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool, valid: bool) Error!void {
@@ -44589,6 +44661,51 @@ pub fn Database(comptime config: Config) type {
             _ = try P.parse(text, self.workspace.pool(), .standard);
         }
 
+        /// PL/pgSQL's exec_cast_value through pg_cast: a WITH FUNCTION cast
+        /// from `from` to `to` usable in assignment context runs its
+        /// function (with the typmod and `false` for explicit when it takes
+        /// them), as the coercion expression get_cast_hashentry builds
+        /// (plpgsql.sql cast_invoker). Null: no such cast; the caller's
+        /// built-in or I/O conversion applies.
+        pub fn routineUserCast(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!?V.Cell {
+            if (self.objects.casts_end == 0) return null;
+            if (from == .record or to == .record or from == .enum_value or to == .enum_value or types.userBaseType(from) or types.userBaseType(to)) return null;
+            const from_oid = types.typeOid(types.dataTypeOf(from));
+            const to_oid = types.typeOid(types.dataTypeOf(to));
+            if (from_oid == 0 or to_oid == 0 or from_oid == to_oid) return null;
+            const snap = self.routine_snap;
+            const index = self.objects.findCast(from_oid, to_oid, snap) orelse return null;
+            const cast = &self.objects.casts[index];
+            if (cast.method != 'f' or !cast.applies('a')) return null;
+            const routine_index = self.objects.routineByOid(cast.function, snap) orelse return error.UndefinedFunction;
+            const routine = &self.objects.routines[routine_index];
+            var args: [3]V.Cell = .{ value, .{ .integer = typmod }, .{ .boolean = false } };
+            const count: usize = @min(routine.arg_count, 3);
+            var out: V.Cell = .null_value;
+            // fmgr_sql's error context: a one-statement SQL body evaluated
+            // in place (sqlFunctionExpression) has no statement frame of
+            // its own, so the call names its statement 1 (cast_invoker's
+            // `SQL function "sql_to_date" statement 1`).
+            const one_statement = routine.language == 0 and oneStatement(routineText(routine));
+            if (one_statement) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine_index, .number = 1, .source = cast_statement_marker });
+            defer if (one_statement) self.routineContextLeave();
+            routineHookCall(self, routine_index, &args, count, &out) catch |err| {
+                if (one_statement) self.routineContextCapture(err);
+                return err;
+            };
+            return out;
+        }
+
+        /// Marks the statement frame routineUserCast enters for a SQL cast
+        /// function: sqlFunctionStatement runs that statement in it.
+        const cast_statement_marker: []const u8 = "cast";
+
+        fn oneStatement(text_body: []const u8) bool {
+            var statements: R.Statements = .{ .source = text_body };
+            _ = (statements.next() catch return false) orelse return false;
+            return (statements.next() catch return false) == null;
+        }
+
         /// Parses, binds (names read `frame`'s variables) and evaluates an
         /// expression at the top of the statement pool, then restores it.
         pub fn routineEvaluate(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column) Error!V.Cell {
@@ -44773,8 +44890,17 @@ pub fn Database(comptime config: Config) type {
                     .function => n.func == .array_subquery,
                     else => false,
                 };
-                if (reads) return error.UnsupportedStatement;
+                if (!reads) continue;
+                poolRestore(pool, mark);
+                return self.routineAssignSubscriptQueries(frame, source, place, value);
             }
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// The subscripted assignment's array_set over parsed `tree` and
+        /// value `assigned`, bound and evaluated.
+        fn routineArraySet(self: *Self, frame: *R.Frame, source: []const u8, tree: u16, assigned: u16, low: usize) Error!V.Cell {
+            const pool = self.workspace.pool();
             const subscript = &pool.nodes[tree];
             if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
             const base = subscript.b;
@@ -44783,7 +44909,120 @@ pub fn Database(comptime config: Config) type {
             pool.nodes[assigned].next = pool.nodes[base].next;
             pool.nodes[base].next = assigned;
             try pool.raise(tree, assigned);
-            return self.routineValue(frame, source, tree, mark.len, null, null);
+            return self.routineValue(frame, source, tree, low, null, null);
+        }
+
+        /// `arr[(SELECT i)] := (SELECT v)`: PostgreSQL runs the assignment
+        /// as one query (exec_assign_expr over the PLPGSQL_ASSIGN parse),
+        /// so its subscripts and value may read tables. Each subscript
+        /// bound and the value are evaluated as PL/pgSQL expressions
+        /// (`SELECT expr` when they read), into frame cells past the
+        /// routine's variables, and the array_set reads them there.
+        noinline fn routineAssignSubscriptQueries(self: *Self, frame: *R.Frame, source: []const u8, place: R.Span, value: R.Span) Error!V.Cell {
+            var spans: [2 * array_module.max_dims]R.Span = undefined;
+            const bounds = try subscriptBoundSpans(source, place.start, place.end, &spans);
+            const first = frame.variables.count;
+            if (first + bounds + 1 > config.routine_variables) return error.ColumnCapacity;
+            var tys: [2 * array_module.max_dims + 1]types.Type = undefined;
+            const saved_count = frame.variables.count;
+            defer frame.variables.count = saved_count;
+            // The value first, then the subscripts (the assignment query's
+            // target list, then its subscript expressions).
+            for (0..bounds + 1) |k| {
+                const span = if (k == 0) value else spans[k - 1];
+                var ty: types.Type = .unknown;
+                const cell = try self.routineEvaluateTyped(frame, source, span.start, span.end, null, &ty);
+                frame.cells[first + k] = cell;
+                tys[k] = if (ty == .unknown) .text else ty;
+                frame.variables.items[first + k] = .{ .ty = tys[k] };
+            }
+            frame.variables.count = first + bounds + 1;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const tree = try self.routineParse(source, place.start, place.end, pool);
+            const assigned = try self.routineParse(source, value.start, value.end, pool);
+            const subscript = &pool.nodes[tree];
+            if (subscript.kind != .function or subscript.func != .array_subscript) return error.UnsupportedStatement;
+            // The bounds follow the base in the parser's order.
+            var bound = pool.nodes[subscript.b].next;
+            var k: usize = 1;
+            while (bound != ast.none) : (k += 1) {
+                if (k > bounds) return error.UnsupportedStatement;
+                frameCellNode(&pool.nodes[bound], first + k, tys[k]);
+                bound = pool.nodes[bound].next;
+            }
+            if (k != bounds + 1) return error.UnsupportedStatement;
+            frameCellNode(&pool.nodes[assigned], first, tys[0]);
+            return self.routineArraySet(frame, source, tree, assigned, mark.len);
+        }
+
+        /// A node made a reference to frame cell `index` (a bound routine
+        /// variable, as the binder's bindVariableNode), its links kept.
+        fn frameCellNode(n: *ast.Node, index: usize, ty: types.Type) void {
+            const next = n.next;
+            const depth = n.depth;
+            n.* = .{ .kind = .function, .func = .routine_param, .integer = @intCast(index), .ty = ty, .typmod = -1, .next = next, .depth = depth };
+        }
+
+        /// The source spans of a subscripted target's bound expressions in
+        /// order (each `[lower]`, `[lower:upper]`; an omitted slice bound
+        /// has none), as the parser's subscriptTail reads them.
+        fn subscriptBoundSpans(source: []const u8, start: usize, end: usize, out: []R.Span) Error!usize {
+            var at = start;
+            var count: usize = 0;
+            while (at < end and source[at] != '[') : (at += 1) {
+                if (source[at] == '"') {
+                    at += 1;
+                    while (at < end and source[at] != '"') at += 1;
+                }
+            }
+            while (at < end) {
+                if (source[at] != '[') {
+                    if (source[at] == ' ' or source[at] == '\t' or source[at] == '\n' or source[at] == '\r') {
+                        at += 1;
+                        continue;
+                    }
+                    return error.UnsupportedStatement;
+                }
+                at += 1;
+                var part = at;
+                var depth: usize = 0;
+                while (at < end) : (at += 1) {
+                    switch (source[at]) {
+                        '\'', '"' => |quote| {
+                            at += 1;
+                            while (at < end and source[at] != quote) at += 1;
+                        },
+                        '(', '[' => depth += 1,
+                        ')' => depth -|= 1,
+                        ']' => if (depth == 0) break else {
+                            depth -= 1;
+                        },
+                        ':' => if (depth == 0) {
+                            if (at + 1 < end and source[at + 1] == ':') {
+                                at += 1;
+                                continue;
+                            }
+                            if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                                if (count == out.len) return error.UnsupportedStatement;
+                                out[count] = .{ .start = part, .end = at };
+                                count += 1;
+                            }
+                            part = at + 1;
+                        },
+                        else => {},
+                    }
+                }
+                if (at >= end) return error.Syntax;
+                if (std.mem.trim(u8, source[part..at], " \t\r\n").len != 0) {
+                    if (count == out.len) return error.UnsupportedStatement;
+                    out[count] = .{ .start = part, .end = at };
+                    count += 1;
+                }
+                at += 1;
+            }
+            return count;
         }
 
         /// `(left) = (right)` (simple CASE statement arms).
@@ -48565,8 +48804,13 @@ pub fn Database(comptime config: Config) type {
         /// Statement `number` of SQL routine `routine` ('SQL function "f"
         /// statement N' in the error context).
         fn sqlFunctionStatement(self: *Self, frame: *R.Frame, text: []const u8, capture: ?*R.Capture, routine: ?usize, number: usize) Error!usize {
-            try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
-            defer self.routineContextLeave();
+            // routineUserCast entered this statement's frame already.
+            const entered = self.context_len != 0 and blk: {
+                const top = &self.context_items[self.context_len - 1];
+                break :blk top.kind == .sql_function and top.source.ptr == cast_statement_marker.ptr and top.number == number and top.routine != null and routine != null and top.routine.? == routine.?;
+            };
+            if (!entered) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
+            defer if (!entered) self.routineContextLeave();
             return self.routineStatement(frame, text, capture) catch |err| {
                 self.routineContextCapture(err);
                 return err;
@@ -52095,12 +52339,27 @@ pub fn Database(comptime config: Config) type {
         /// (PostgreSQL 18; null where the action has none): the row before
         /// the statement and the row the INSTEAD OF trigger returned.
         fn stageReturning(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, images: [2]?*const E.Row, staged: *ViewStaging, capacity: usize) Error!void {
+            return self.stageReturningJoined(source, list, row, staged, capacity, null, images);
+        }
+
+        /// stageReturning of an UPDATE FROM / DELETE USING row: RETURNING
+        /// also reads the FROM items' matching row `joined` installed
+        /// (keepJoined), as ExecProcessReturning's scan tuple does.
+        /// `images`: the OLD / NEW rows RETURNING old.* / new.* read (the
+        /// view row and the row the INSTEAD OF trigger returned).
+        fn stageReturningJoined(self: *Self, source: []const u8, list: *const B.Returning, row: *const E.Row, staged: *ViewStaging, capacity: usize, joined: ?*const E.Context, images: [2]?*const E.Row) Error!void {
             if (list.count == 0) return;
             if (staged.rows >= capacity / @max(list.count, 1)) return error.RowCapacity;
             const work = &self.workspace.query;
             const at = try X.stageCells(work, list.count);
             if (staged.rows == 0) staged.base = at else if (at != staged.base + staged.rows * list.count) return error.WorkspaceCapacity;
             var ctx = self.evalContext(source);
+            if (comptime config.relations >= B.returning_sources) if (joined) |outer| {
+                // RETURNING binds FROM item r as relation returning_sources + r - 1
+                // (returningSourceRow); keepJoined installed it as r.
+                const first = B.returning_sources;
+                for (1..config.relations - first + 1) |relation| ctx.tuple[first - 1 + relation] = outer.tuple[relation];
+            };
             ctx.row = row;
             if (comptime config.relations >= 3) {
                 ctx.tuple[1] = if (images[0]) |image| image else null;
@@ -52184,7 +52443,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
@@ -52192,7 +52451,7 @@ pub fn Database(comptime config: Config) type {
                 if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             } else {
                 const nodes = &self.workspace.pool().nodes;
@@ -52211,7 +52470,7 @@ pub fn Database(comptime config: Config) type {
                     if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     try self.viewChecks(&ctx, view, &cells);
                     affected += 1;
-                    try self.stageReturning(source, &insert.returning, &cells, .{ null, &cells }, staged, capacity);
+                    try self.stageReturningJoined(source, &insert.returning, &cells, staged, capacity, null, .{ null, &cells });
                 }
             }
             return affected;
@@ -52239,7 +52498,7 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
                 try self.viewChecks(&ctx, view, &new);
                 affected += 1;
-                try self.stageReturning(source, &update.returning, &new, .{ &old, &new }, staged, capacity);
+                try self.stageReturningJoined(source, &update.returning, &new, staged, capacity, if (joined != null) &ctx else null, .{ &old, &new });
             }
             return affected;
         }
@@ -52261,7 +52520,7 @@ pub fn Database(comptime config: Config) type {
                 var kept = old;
                 if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan))) continue;
                 affected += 1;
-                try self.stageReturning(source, &delete.returning, &old, .{ &old, null }, staged, capacity);
+                try self.stageReturningJoined(source, &delete.returning, &old, staged, capacity, if (joined != null) &ctx else null, .{ &old, null });
             }
             return affected;
         }
@@ -56112,7 +56371,7 @@ pub fn Database(comptime config: Config) type {
                         if (!trigger.live or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
                         const parent_oid = if (ancestor == direct) trigger.oid else clonedTriggerOid(index, direct);
                         try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
-                            intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
+                            intCell(trigger.constraint_relid), intCell(if (trigger.constraint_oid != 0) clonedConstraintOid(index, member) else 0), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                             if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
                     }
                     current = ancestor;
@@ -56137,6 +56396,10 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.relkind != 'r' and table.relkind != 'p') continue;
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    // A deferrable UNIQUE / PRIMARY KEY / EXCLUDE constraint's
+                    // recheck trigger (index_constraint_create).
+                    if (constraint.deferrable and (constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion))
+                        try uniqueRecheckTriggerRow(sink, table, constraint, if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid);
                     if (constraint.kind != .foreign or constraint.not_enforced) continue;
                     if (foreignKeyTriggerOid(constraint.oid, 0) == 0) continue;
                     const parent = self.parentForeignKey(table, constraint, snapshot);
@@ -56165,6 +56428,24 @@ pub fn Database(comptime config: Config) type {
                 .null_value, .null_value });
         }
 
+        /// The internal AFTER ROW INSERT OR UPDATE constraint trigger of a
+        /// deferrable UNIQUE, PRIMARY KEY or EXCLUDE constraint
+        /// (index_constraint_create): PK_ConstraintTrigger_ or
+        /// Unique_ConstraintTrigger_ and its OID, unique_key_recheck,
+        /// deferrable as the constraint. OIDs derived from the
+        /// constraint's in a range of their own.
+        fn uniqueRecheckTriggerRow(sink: *X.RowSink, table: *const S.Table, constraint: *const S.Constraint, constraint_oid: u32) Error!void {
+            if (constraint_oid < change_log.first_oid or constraint_oid - change_log.first_oid >= 1 << 28) return;
+            const oid = unique_trigger_base | (constraint_oid - change_log.first_oid);
+            var name_buffer: [40]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buffer, "{s}_ConstraintTrigger_{d}", .{ if (constraint.kind == .primary) "PK" else "Unique", oid }) catch unreachable;
+            try sink.add(&.{ intCell(oid), intCell(table.oid), nameCell(name), intCell(1250), intCell(21), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(0),
+                intCell(0), intCell(constraint_oid), boolCell(true), boolCell(constraint.initially_deferred),
+                .null_value, .null_value });
+        }
+
+        const unique_trigger_base: u32 = 0xC000_0000;
+
         /// RI_FKey_<action>_del / _upd (PostgreSQL 18.7's pg_proc OIDs).
         fn foreignKeyActionFunction(action: S.ForeignAction, update: bool) u32 {
             const delete_oid: u32 = switch (action) { .no_action => 1654, .restrict => 1648, .cascade => 1646, .set_null => 1650, .set_default => 1652 };
@@ -56190,6 +56471,15 @@ pub fn Database(comptime config: Config) type {
 
         fn clonedTriggerOid(trigger_index: usize, table_slot: usize) u32 {
             return clone_trigger_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
+        }
+
+        /// OIDs of a cloned constraint trigger's own pg_constraint row
+        /// (tgconstraint of the clone): a range of their own below the
+        /// foreign-key triggers', one per (trigger slot, partition slot).
+        const clone_constraint_base: u32 = 0xD000_0000;
+
+        fn clonedConstraintOid(trigger_index: usize, table_slot: usize) u32 {
+            return clone_constraint_base + @as(u32, @intCast(trigger_index * config.tables + table_slot));
         }
 
         /// The trigger slot and partition slot of a clone's OID, when the

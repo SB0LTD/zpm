@@ -601,8 +601,8 @@ pub fn Binder(comptime config: types.Config) type {
             const q = &context.pool.queries[with];
             env.parent = context.dml_ctes;
             // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE / DELETE:
-            // the entries run first (Database.modifyingCtes); WITH ...
-            // INSERT ... VALUES refuses them in the parser.
+            // the entries run first (Database.modifyingCtes), as for WITH
+            // ... INSERT ... VALUES.
             try bindWithList(context, q, null, env, false);
             return env;
         }
@@ -25919,6 +25919,8 @@ pub fn Binder(comptime config: types.Config) type {
                     var with_env: CteEnv = .{};
                     var with_context = context.*;
                     if (insert.with != none and context.plans != null) with_context.dml_ctes = try bindDmlWith(context, insert.with, &with_env);
+                    // Data-modifying entries need the plans that run them.
+                    if (insert.with != none and context.plans == null) for (context.pool.queries[insert.with].ctes[0..context.pool.queries[insert.with].cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                     switch (insert.source) {
                         .values => if (try singleRowSets(context, insert)) |block| {
                             // transformInsertStmt: a single VALUES row is a

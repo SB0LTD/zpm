@@ -976,6 +976,59 @@ fn roundFourteen() !void {
     try run("DROP FUNCTION r14_keep()");
 }
 
+/// Data-modifying WITH entries of an INSERT ... VALUES (round 18,
+/// triggers.sql wCTEs): they run, and their AFTER STATEMENT triggers fire
+/// after the statement's own, once per table and event, the transition
+/// table holding every row of the table (PostgreSQL 18.7 triggers.out).
+fn roundEighteen() !void {
+    reset();
+    try run("CREATE TABLE w1(a int)");
+    try run("CREATE TABLE w2(a text)");
+    try run("CREATE TABLE wlog(n serial, what text)");
+    try run("CREATE FUNCTION wdump() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO wlog(what) SELECT TG_NAME || '=' || string_agg(a::text, ',' ORDER BY a::text) FROM new_table; RETURN NULL; END$$");
+    try run("CREATE TRIGGER w1t AFTER INSERT ON w1 REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION wdump()");
+    try run("CREATE TRIGGER w2t AFTER INSERT ON w2 REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION wdump()");
+    try completes("WITH c AS (INSERT INTO w1 VALUES (42)) INSERT INTO w2 VALUES ('hello')", .insert, 1);
+    try completes("WITH c AS (INSERT INTO w1 VALUES (43)) INSERT INTO w1 VALUES (44)", .insert, 1);
+    try expect("SELECT what FROM wlog ORDER BY n", "w2t=hello;w1t=42;w1t=43,44");
+    try expect("SELECT string_agg(a::text, ',' ORDER BY a) FROM w1", "42,43,44");
+    // A constraint trigger has its pg_constraint row (contype t), and so
+    // does each partition's clone, with its own (triggers.out).
+    try run("CREATE TABLE ref18 (a int)");
+    try run("CREATE TABLE pt18 (a int, b text) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE pt18_1 PARTITION OF pt18 FOR VALUES FROM (0) TO (10)");
+    try run("CREATE FUNCTION ctf18() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
+    try run("CREATE CONSTRAINT TRIGGER ct18 AFTER UPDATE ON pt18 FROM ref18 FOR EACH ROW EXECUTE FUNCTION ctf18()");
+    try expect("SELECT t.tgrelid::regclass::text, c.conname, c.contype, c.conrelid::regclass::text, t.tgconstrrelid::regclass::text, c.confrelid FROM pg_trigger t JOIN pg_constraint c ON t.tgconstraint = c.oid WHERE tgname = 'ct18' ORDER BY 1",
+        "pt18|ct18|t|pt18|ref18|0;pt18_1|ct18|t|pt18_1|ref18|0");
+    // A deferrable UNIQUE / PRIMARY KEY has its internal recheck trigger
+    // (index_constraint_create), on each partition too.
+    // (A deferrable PRIMARY KEY's CREATE TABLE does not replay from the
+    // change log yet: InvalidChangeRecord, reported for the ddl lane.)
+    try run("CREATE TABLE tu18 (a int, b int UNIQUE DEFERRABLE INITIALLY DEFERRED, c int UNIQUE DEFERRABLE, d int UNIQUE)");
+    try expect("SELECT regexp_replace(tgname, '[0-9]+', 'N'), tgfoid::regproc::text, tgtype, tgdeferrable, tginitdeferred, tgisinternal FROM pg_trigger WHERE tgrelid = 'tu18'::regclass ORDER BY tginitdeferred DESC",
+        "Unique_ConstraintTrigger_N|unique_key_recheck|21|t|t|t;Unique_ConstraintTrigger_N|unique_key_recheck|21|t|f|t");
+    try run("CREATE TABLE tc18 (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE tc18_1 PARTITION OF tc18 FOR VALUES FROM (0) TO (10)");
+    try run("ALTER TABLE tc18 ADD CONSTRAINT tc18_u UNIQUE (a) DEFERRABLE");
+    try run("CREATE TABLE tc18_2 PARTITION OF tc18 FOR VALUES FROM (10) TO (20)");
+    try expect("SELECT tgrelid::regclass::text, count(*) FROM pg_trigger WHERE tgrelid IN ('tc18'::regclass, 'tc18_1'::regclass, 'tc18_2'::regclass) GROUP BY 1 ORDER BY 1", "tc18|1;tc18_1|1;tc18_2|1");
+    // PL/pgSQL casts through pg_cast: an assignment cast WITH FUNCTION
+    // runs its function, whose error context comes first (plpgsql.sql
+    // cast_invoker).
+    try run("CREATE FUNCTION int_to_d18(integer) RETURNS date AS $$ SELECT CASE WHEN $1 < 0 THEN $1::text::date ELSE date '2000-01-01' + $1 END $$ LANGUAGE sql IMMUTABLE STRICT");
+    try run("CREATE CAST (integer AS date) WITH FUNCTION int_to_d18(integer) AS ASSIGNMENT");
+    try run("CREATE FUNCTION cast_inv18(integer) RETURNS date AS $$ BEGIN RETURN $1; END $$ LANGUAGE plpgsql");
+    try returns("SELECT cast_inv18(5)::text", "2000-01-06");
+    try run("CREATE FUNCTION cast_wrap18() RETURNS text AS $$ DECLARE c text; d date; BEGIN d := cast_inv18(-1); RETURN 'none'; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN c; END $$ LANGUAGE plpgsql");
+    // Subscripted assignment whose subscripts and value read queries
+    // (plpgsql.sql nonsimple_expr_test).
+    try run("CREATE FUNCTION nonsimple18() RETURNS text AS $$ DECLARE arr text[]; lr text; i integer; s int[] := '{1,2,3,4}'; BEGIN arr := array[array['foo','bar'], array['baz','quux']]; lr := 'fool'; i := 1; " ++
+        "arr[(SELECT i)][(SELECT i+1)] := (SELECT lr); s[(SELECT 2):(SELECT 3)] := (SELECT '{9,8}'::int[]); RETURN arr::text || ' ' || s::text; END; $$ LANGUAGE plpgsql");
+    try returns("SELECT nonsimple18()", "{{foo,fool},{baz,quux}} {1,9,8,4}");
+    try returns("SELECT cast_wrap18()", "SQL function \"int_to_d18\" statement 1\nPL/pgSQL function cast_inv18(integer) while casting return value to function's return type\nPL/pgSQL function cast_wrap18() line 1 at assignment");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -992,5 +1045,6 @@ pub fn main() !void {
     try roundTwoLeftovers();
     try roundTwelve();
     try roundFourteen();
+    try roundEighteen();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
