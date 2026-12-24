@@ -705,6 +705,9 @@ fn queryLane19() !void {
     try db.execute("INSERT INTO ct19 VALUES (1), (2), (3)", &result);
     try rows("INSERT INTO ct19 VALUES (4) RETURNING ctid", &.{"(0,4)"});
     try db.execute("DROP TABLE ct19", &result);
+    // record_image operators quantified over a record array
+    // (aggregates.sql: a *= any (array[row(1.0)::avg_rec])).
+    try rows("SELECT row(1.0) *= ANY (ARRAY[row(1.00)]), row(1.0) *= ANY (ARRAY[row(1.00), row(1.0)]), row(1.0) *= ALL (ARRAY[row(1.0), row(1.00)])", &.{"f|t|f"});
 }
 
 pub fn main() !void {

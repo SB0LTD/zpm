@@ -8528,6 +8528,20 @@ pub fn Binder(comptime config: types.Config) type {
                     var right = context.node(left).next;
                     // `v @@ ANY / ALL (tsquery[])` (and tsquery @@ tsvector[]).
                     if (n.symmetric) {
+                        // record_image_* over a record array's elements
+                        // (make_scalar_array_op: the operator yields boolean).
+                        switch (n.op) {
+                            .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
+                                if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(.record) orelse return error.UndefinedFunction);
+                                if (context.node(right).ty != (types.arrayType(.record) orelse return error.UndefinedFunction)) return error.UndefinedFunction;
+                                if (context.node(left).ty == .unknown) try coerce(context, left, .record);
+                                if (context.node(left).ty != .record) return error.UndefinedFunction;
+                                n.ty = .boolean;
+                                n.constant = isConstant(context, left) and isConstant(context, right);
+                                return;
+                            },
+                            else => {},
+                        }
                         if (n.op != .path_match) return error.UndefinedFunction;
                         const left_ty = context.node(left).ty;
                         const element_ty: ast.Type = if (left_ty == .tsquery) .tsvector else .tsquery;

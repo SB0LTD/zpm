@@ -914,6 +914,34 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     }
                     continue;
                 }
+                switch (n.op) {
+                    // record_image_* (strict per element); ALL (symmetric
+                    // + negated) stops at the first element it rejects.
+                    .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
+                        if (left == .null_value or cell == .null_value) {
+                            unknown = true;
+                            continue;
+                        }
+                        if (left != .record or cell != .record) return error.TypeMismatch;
+                        const a = left.record.slice();
+                        const b = cell.record.slice();
+                        const matched = if (n.op == .image_eq or n.op == .image_ne) (try V.Records.imageEqual(a, b)) == (n.op == .image_eq) else blk: {
+                            const order = try V.Records.imageCompare(a, b);
+                            break :blk switch (n.op) {
+                                .image_lt => order < 0,
+                                .image_le => order <= 0,
+                                .image_gt => order > 0,
+                                else => order >= 0,
+                            };
+                        };
+                        if (matched != (n.symmetric and n.negated)) {
+                            found = true;
+                            break;
+                        }
+                        continue;
+                    },
+                    else => {},
+                }
                 if (n.integer & ast.regex_any_flag != 0) {
                     // textregexeq / textregexne (and ~*): strict per element.
                     if (left == .null_value or cell == .null_value) {
