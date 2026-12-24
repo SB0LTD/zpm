@@ -31717,14 +31717,30 @@ pub fn Database(comptime config: Config) type {
                 var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
                 var names: [2 * config.columns]Name = undefined;
                 var attnum: usize = 0;
-                for (entry.keys) |column| {
+                for (entry.keys, 0..) |column, position| {
                     const key = self.indexKey(scope, table, column, &expressions);
                     names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else indexExpressionName(scope, key.expression, names[0..attnum]);
                     attnum += 1;
+                    // The operator class's storage type (opckeytype) when it
+                    // has one (ConstructTupleDescriptor): anyelement is the
+                    // key's element type (gin array_ops).
+                    var data_type = key.data_type;
+                    var typmod = key.typmod;
+                    const class = index_catalog.classOid(entry.method(), entry.hash(), entry.opclass(position), types.typeOfData(key.data_type), 0);
+                    const stored: u32 = for (index_operator_data.classes) |item| {
+                        if (item.oid == class) break item.key;
+                    } else 0;
+                    if (stored == 2283) { // anyelement
+                        if (types.elementData(key.data_type)) |element| data_type = element;
+                    } else if (stored != 0) if (types.typeFromOid(stored)) |found| if (found != key.data_type) {
+                        data_type = found;
+                        typmod = -1;
+                    };
                     // An index column of a table column has its attstorage
-                    // (ATExecSetStorage carries it to the indexes).
-                    const attstorage: u8 = if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
-                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
+                    // (ATExecSetStorage carries it to the indexes), unless
+                    // the class stores another type.
+                    const attstorage: u8 = if (data_type != key.data_type) 0 else if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
+                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), data_type, typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
                 }
                 for (entry.includes()) |column| {
                     const definition = &table.columns[column];
