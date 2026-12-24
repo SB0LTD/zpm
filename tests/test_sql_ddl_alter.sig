@@ -1366,6 +1366,10 @@ fn coalesceUniqueKeys() !void {
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (coalesce(a, 0)) DO NOTHING");
     try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING");
+    // predicate_implied_by: coalesce(a, 1) > 1 implies the index's
+    // coalesce(a, 1) > 0; > -1 does not (42P10).
+    try run("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 1 DO NOTHING");
+    try rejectsSaying("INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > -1 DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, "SELECT count(*) FROM ic", "1");
     try expect("SELECT a, b FROM ic", "1|2");
     try rejectsSaying("INSERT INTO ic VALUES (NULL, 3), (0, 4)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ic1\"", null, "SELECT count(*) FROM ic", "1");
 }

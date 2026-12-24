@@ -13074,8 +13074,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// A comparison of a column with an integer literal, column first.
-        const IntegerTerm = struct { column: u16, op: ast.Op, value: i64 };
+        /// A comparison of an expression with an integer literal,
+        /// expression first (operator_predicate_proof: the non-constant
+        /// inputs must be equal, a column or any immutable expression).
+        const IntegerTerm = struct { expr: u16, op: ast.Op, value: i64 };
 
         fn integerTerm(context: *const Context, id: u16) ?IntegerTerm {
             const n = context.node(id);
@@ -13084,11 +13086,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .eq, .lt, .le, .gt, .ge => {},
                 else => return null,
             }
-            if (indexedColumn(context, n.a)) |column| {
-                const literal = literalInteger(context, n.b) orelse return null;
-                return .{ .column = column, .op = n.op, .value = literal };
+            if (literalInteger(context, n.b)) |literal| {
+                if (literalInteger(context, n.a) != null) return null;
+                return .{ .expr = n.a, .op = n.op, .value = literal };
             }
-            const column = indexedColumn(context, n.b) orelse return null;
             const literal = literalInteger(context, n.a) orelse return null;
             const op: ast.Op = switch (n.op) {
                 .lt => .gt,
@@ -13097,7 +13098,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .ge => .le,
                 else => n.op,
             };
-            return .{ .column = column, .op = op, .value = literal };
+            return .{ .expr = n.b, .op = op, .value = literal };
+        }
+
+        /// The same non-constant input of two integer comparisons: one
+        /// column (through value-keeping casts) or equal expressions.
+        fn sameTermInput(context: *const Context, a: u16, b: u16) bool {
+            if (indexedColumn(context, a)) |column| return if (indexedColumn(context, b)) |other| column == other else false;
+            if (indexedColumn(context, b) != null) return false;
+            return sameIndexExpr(context, a, b, 0);
         }
 
         /// Whether WHERE conjunct `term` implies partial-index predicate
@@ -13122,7 +13131,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const want = integerTerm(context, part) orelse return false;
             const have = integerTerm(context, term) orelse return false;
-            if (want.column != have.column) return false;
+            if (!sameTermInput(context, want.expr, have.expr)) return false;
             const k = want.value;
             const v = have.value;
             return switch (want.op) {
