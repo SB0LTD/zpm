@@ -1665,11 +1665,15 @@ pub fn Parser(comptime config: types.Config) type {
                         _ = try self.collationName();
                         element.expression = try self.storedSpan(open_at);
                     }
-                } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
-                    // index_elem's func_expr_windowless: `lower(t)` needs
-                    // no extra parentheses (B11 wave 5).
+                } else if ((self.current.kind == .word or self.current.kind == .quoted_word) and (try self.peek()).kind == .symbol and
+                    ((try self.peek()).symbol == .lparen or (try self.peek()).symbol == .dot))
+                {
+                    // index_elem's func_expr_windowless: `lower(t)` and
+                    // `s.f(t)` need no extra parentheses (B11 wave 5).
                     const start = self.tokenStart();
+                    const qualified = (try self.peek()).symbol == .dot;
                     element.node = try self.expression();
+                    if (qualified and self.pool.nodes[element.node].kind != .function) return error.Syntax;
                     element.expression = try self.storedSpan(start);
                 } else {
                     element.column = try self.identifier();
@@ -5637,6 +5641,7 @@ pub fn Parser(comptime config: types.Config) type {
                         // level of the statement (0A000).
                         cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
+                        cte.dml_block = @intCast(self.pool.query_len);
                         cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else if (self.isWord("DELETE")) .delete else .merge;
                         try self.advance();
                         self.nested += 1;

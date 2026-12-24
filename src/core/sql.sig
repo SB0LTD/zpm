@@ -20966,7 +20966,7 @@ pub fn Database(comptime config: Config) type {
         /// roles own (a view reading it, a foreign key to it, a column of
         /// its type, a member of its schema, a trigger or a routine using
         /// it, a server of its wrapper) is 2BP01.
-        noinline fn ownedDependents(self: *const Self, roles: []const u32, snap: Snapshot) Error!void {
+        noinline fn ownedDependents(self: *Self, roles: []const u32, snap: Snapshot) Error!void {
             const Owned = struct {
                 fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
                     if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
@@ -20988,49 +20988,90 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     if (seq.owner == 0 and std.mem.indexOfScalar(u32, roles, self.sequenceOwner(found.slot, snap)) == null and
-                        Owned.schema(self, roles, seq.namespace, snap)) return error.DependentObjects;
+                        Owned.schema(self, roles, seq.namespace, snap)) return self.ownedRefusal();
                     continue;
                 }
                 const table = &self.tables[found.slot];
                 if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.owner(table.oid, snap)) != null) continue;
-                if (Owned.schema(self, roles, table.namespace, snap)) return error.DependentObjects;
-                for (table.depends[0..table.depend_count]) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+                if (Owned.schema(self, roles, table.namespace, snap)) return self.ownedRefusal();
+                for (table.depends[0..table.depend_count]) |oid| if (Owned.has(self, roles, oid, snap)) return self.ownedRefused(null, table, oid, snap);
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
-                    if (constraint.kind == .foreign and constraint.ref_oid != table.oid and Owned.has(self, roles, constraint.ref_oid, snap)) return error.DependentObjects;
+                    if (constraint.kind == .foreign and constraint.ref_oid != table.oid and Owned.has(self, roles, constraint.ref_oid, snap)) return self.ownedRefused(constraint.name.slice(), table, constraint.ref_oid, snap);
                 }
                 for (table.columns[0..table.column_count]) |*column| {
-                    if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                    if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return self.ownedColumnRefused(table, column, @intCast(column.typmod), snap);
                     // A column of a domain (or its array type) or of an
                     // enum the roles own (domains lane).
-                    if (column.domain != 0 and (Owned.has(self, roles, column.domain, snap) or Owned.has(self, roles, column.domain -% 1, snap))) return error.DependentObjects;
+                    if (column.domain != 0) {
+                        const domain = self.elementDomain(column.domain, snap);
+                        if (Owned.has(self, roles, domain, snap)) return self.ownedColumnRefused(table, column, domain, snap);
+                    }
                     if ((column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value) and column.typmod > 0 and
-                        Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                        Owned.has(self, roles, @intCast(column.typmod), snap)) return self.ownedColumnRefused(table, column, @intCast(column.typmod), snap);
                 }
                 for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
                     if (!trigger.live or trigger.table_oid != table.oid or !trigger.stamp.visible(snap)) continue;
                     for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                         if (routine.live and routine.oid == trigger.function_oid and routine.stamp.visible(snap) and
-                            std.mem.indexOfScalar(u32, roles, routine.owner) != null) return error.DependentObjects;
+                            std.mem.indexOfScalar(u32, roles, routine.owner) != null) return self.ownedRefusal();
                     }
                 }
             }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or !routine.stamp.visible(snap) or std.mem.indexOfScalar(u32, roles, routine.owner) != null) continue;
-                if (Owned.schema(self, roles, routine.namespace, snap) or Owned.has(self, roles, routine.return_oid, snap)) return error.DependentObjects;
-                for (routine.args()) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+                if (Owned.schema(self, roles, routine.namespace, snap) or Owned.has(self, roles, routine.return_oid, snap)) return self.ownedRefusal();
+                for (routine.args()) |oid| if (Owned.has(self, roles, oid, snap)) return self.ownedRefusal();
             }
             for (&self.catalog_objects.items) |*o| {
                 if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
-                if ((CO.userType(o.kind) or o.kind == .collation or (CO.ddlKind(o.kind) and o.kind != .language)) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                if ((CO.userType(o.kind) or o.kind == .collation or (CO.ddlKind(o.kind) and o.kind != .language)) and Owned.schema(self, roles, o.target, snap)) return self.ownedRefusal();
                 // A domain over a type the roles own (domains lane).
                 if (o.kind == .domain and o.domain.version != 1 and o.domain.base_oid >= change_log.first_oid and
-                    (Owned.has(self, roles, o.domain.base_oid, snap) or Owned.has(self, roles, o.domain.base_oid -% 1, snap))) return error.DependentObjects;
+                    Owned.has(self, roles, self.elementDomain(o.domain.base_oid, snap), snap)) return self.ownedRefusal();
                 if (o.kind == .server) {
                     if (self.catalog_objects.byOid(.fdw, o.target, snap)) |fdw| {
-                        if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return error.DependentObjects;
+                        if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return self.ownedRefusal();
                     }
                 }
             }
+        }
+
+        /// The type a stored domain reference names: the domain of an
+        /// array type (its OID follows the type's), else itself.
+        fn elementDomain(self: *const Self, oid: u32, snap: Snapshot) u32 {
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
+            for (kinds) |kind| if (self.catalog_objects.byOid(kind, oid, snap) != null) return oid;
+            for (kinds) |kind| if (self.catalog_objects.byOid(kind, oid -% 1, snap) != null) return oid -% 1;
+            return oid;
+        }
+
+        /// performMultipleDeletions' refusal of DROP OWNED (2BP01).
+        fn ownedRefusal(self: *Self) Error {
+            return self.raiseWith(error.DependentObjects).message("cannot drop desired object(s) because other objects depend on them", .{})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+        }
+
+        /// ownedRefusal naming a relation (or its foreign key) that depends
+        /// on the roles' object `oid`.
+        fn ownedRefused(self: *Self, constraint: ?[]const u8, table: *const S.Table, oid: u32, snap: Snapshot) Error {
+            const err = self.ownedRefusal();
+            if (constraint) |name| self.messages.appendPrint(.detail, "constraint {s} on ", .{name});
+            self.messages.appendPrint(.detail, "{f} depends on ", .{self.relationLabel(table)});
+            self.ownedName(oid, snap);
+            return err;
+        }
+
+        fn ownedColumnRefused(self: *Self, table: *const S.Table, column: *const V.Column, oid: u32, snap: Snapshot) Error {
+            const err = self.ownedRefusal();
+            self.messages.appendPrint(.detail, "column {s} of {f} depends on ", .{ column.name.slice(), self.relationLabel(table) });
+            self.ownedName(oid, snap);
+            return err;
+        }
+
+        fn ownedName(self: *Self, oid: u32, snap: Snapshot) void {
+            if (self.visibleTableSlot(oid, snap)) |found| return self.messages.appendPrint(.detail, "{f}", .{self.relationLabel(&self.tables[found])});
+            var buffer: [type_text_bytes]u8 = undefined;
+            self.messages.appendPrint(.detail, "type {s}", .{self.typeText(oid, "", &buffer)});
         }
 
         /// DROP of a routine the roles own: the triggers and casts using it
@@ -22357,7 +22398,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog.dropSchema(visible.slot, latest, tx.ref(slot), snap.cid, 0, &changes) != 1) return error.SerializationFailure;
             const old_version = changes[0].version;
             tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(changes[0].relation), .old = old_version }) catch unreachable;
-            _ = try self.catalog.createSchema(visible.slot, schema.oid, to.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
+            try self.catalog.renameSchema(visible.slot, schema.oid, to.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(changes[0].relation), .new = changes[0].version }) catch unreachable;
             tx.push(.{ .kind = .rename_schema, .table = @intCast(visible.slot), .old = old_version, .new = changes[0].version | (if (before) schema_renamed_before else 0) }) catch unreachable;
             schema.pending_rename = true;
@@ -22553,7 +22594,7 @@ pub fn Database(comptime config: Config) type {
                             const dot = inner.next() catch continue;
                             if (dot.kind != .symbol or dot.symbol != .dot) continue;
                             const nested: SchemaWords = .{ .text = inner.source, .name = self.name };
-                            if (!nested.names(first)) continue;
+                            if (!nested.namesInLiteral(first)) continue;
                             const quoted: usize = @intFromBool(first.kind == .quoted_word);
                             return .{ .start = token.start + first.start - quoted, .end = token.start + first.end + quoted, .qualifies = true, .literal = true };
                         },
@@ -22572,6 +22613,23 @@ pub fn Database(comptime config: Config) type {
                 if (token.len > decoded.len) return false;
                 lexer.decodeQuotedWith(self.text, token.quoted(), '"', &decoded);
                 return types.same(decoded[0..token.len], self.name);
+            }
+
+            /// `names` of an identifier inside a string constant, whose
+            /// apostrophes are doubled there.
+            fn namesInLiteral(self: *const SchemaWords, token: lexer.Token) bool {
+                if (token.kind == .word) return self.names(token);
+                var decoded: [2 * config.name_bytes]u8 = undefined;
+                if (token.len > decoded.len) return false;
+                lexer.decodeQuotedWith(self.text, token.quoted(), '"', &decoded);
+                var at: usize = 0;
+                var length: usize = 0;
+                while (at < token.len) : (at += 1) {
+                    if (length == self.name.len or decoded[at] != self.name[length]) return false;
+                    length += 1;
+                    if (decoded[at] == '\'') at += 1;
+                }
+                return length == self.name.len;
             }
         };
 
@@ -33716,7 +33774,7 @@ pub fn Database(comptime config: Config) type {
             var text: ruleutils_module.Out = .{ .buf = out };
             const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = old_new };
             RU.expression(&env, pool, source, id, owner, top, top_typmod, ruleutils_module.Flags.of(pretty), &text) catch |err| {
-                if (err == error.TextCapacity) return err;
+                std.debug.print("DBGX {s} {s}\n", .{ @errorName(err), source });if (err == error.TextCapacity) return err;
                 return null;
             };
             return text.len;
@@ -48348,24 +48406,35 @@ pub fn Database(comptime config: Config) type {
         fn routineSettingValues(state: *Sess.State, routine: *const RC.Routine, into: *Sess.Values) Error!void {
             for (0..routine.setting_count) |index| {
                 const setting = try routineSetting(routine.setting(index));
+                if (setting.caller) continue;
                 try assignSetting(state, into, setting.which, setting.name, setting.kind, setting.value.slice());
             }
         }
 
         /// One proconfig entry: its name, the setting it names and its
         /// value (a quoted string's content).
-        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{} };
+        /// `caller`: client_min_messages, which the caller (Store) keeps;
+        /// enterScope sets it there and leaveScope puts it back.
+        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{}, caller: bool = false };
+
+        fn messageLevel(value: []const u8) Error!void {
+            for ([_][]const u8{ "debug5", "debug4", "debug3", "debug2", "debug1", "debug", "log", "info", "notice", "warning", "error" }) |level| {
+                if (std.ascii.eqlIgnoreCase(level, value)) return;
+            }
+            return error.InvalidSettingValue;
+        }
 
         fn routineSetting(entry: []const u8) Error!RoutineSetting {
             const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
             const name = entry[0..eq];
             const raw = entry[eq + 1 ..];
-            const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
+            const caller = Sess.sameInsensitive(name, "client_min_messages");
+            const which = if (caller) .known else settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
             switch (which) {
                 .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
                 else => {},
             }
-            var out: RoutineSetting = .{ .name = name, .which = which };
+            var out: RoutineSetting = .{ .name = name, .which = which, .caller = caller };
             if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
                 var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
                 out.value.len = cursor.string(&out.value.bytes) catch return error.InvalidSettingValue;
@@ -48391,6 +48460,7 @@ pub fn Database(comptime config: Config) type {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return err;
                 const setting = routineSetting(entry) catch |failure| return self.settingFailure(failure, entry[0..eq], entry[eq + 1 ..]);
+                if (setting.caller) continue;
                 assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |failure|
                     return self.settingFailure(failure, setting.name, setting.value.slice());
             }
@@ -48484,6 +48554,10 @@ pub fn Database(comptime config: Config) type {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
                 const setting = routineSetting(entry) catch |err| return self.settingFailure(err, entry[0..eq], entry[eq + 1 ..]);
+                if (setting.caller) {
+                    messageLevel(setting.value.slice()) catch |err| return self.settingFailure(err, setting.name, setting.value.slice());
+                    continue;
+                }
                 assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |err| {
                     // check_default_text_search_config under PGC_S_TEST
                     // (ProcedureCreate): a missing configuration is a
@@ -48509,7 +48583,31 @@ pub fn Database(comptime config: Config) type {
             definer: ?u32 = null,
             /// routine_saved index (the routine's nesting level).
             level: usize = 0,
+            /// client_min_messages before the routine's own clause.
+            messages: [16]u8 = undefined,
+            messages_len: usize = 0,
+            /// Set for the transaction; outside a block a SET LOCAL holds
+            /// nothing, so there the session's value is set and put back.
+            messages_local: bool = true,
         };
+
+        /// `SET client_min_messages` of a routine: the caller's setting
+        /// holds the value until leaveScope.
+        fn enterMessages(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
+            const provider = self.settings_provider orelse return;
+            for (0..routine.setting_count) |index| {
+                const setting = try routineSetting(routine.setting(index));
+                if (!setting.caller) continue;
+                if (scope.messages_len == 0) scope.messages_len = provider.show(provider.context, setting.name, &scope.messages) orelse return;
+                scope.messages_local = true;
+                _ = try provider.set(provider.context, setting.name, setting.value.slice(), true, false);
+                var now: [16]u8 = undefined;
+                const length = provider.show(provider.context, setting.name, &now) orelse return;
+                if (std.ascii.eqlIgnoreCase(now[0..length], setting.value.slice()) or !std.mem.eql(u8, now[0..length], scope.messages[0..scope.messages_len])) continue;
+                scope.messages_local = false;
+                _ = try provider.set(provider.context, setting.name, setting.value.slice(), false, false);
+            }
+        }
 
         fn enterScope(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
             if (routine.setting_count == 0 and !routine.security_definer) return;
@@ -48526,6 +48624,10 @@ pub fn Database(comptime config: Config) type {
                     state.values = self.routine_saved[scope.level];
                     return self.routineSettingFailure(routine, err);
                 };
+                self.enterMessages(routine, scope) catch |err| {
+                    state.values = self.routine_saved[scope.level];
+                    return err;
+                };
                 scope.settings = true;
                 self.routine_configured += 1;
             }
@@ -48541,6 +48643,9 @@ pub fn Database(comptime config: Config) type {
                 var restored = self.routine_saved[scope.level];
                 keepPlainSets(state, &restored);
                 state.values = restored;
+                if (scope.messages_len != 0) if (self.settings_provider) |provider| {
+                    _ = provider.set(provider.context, "client_min_messages", scope.messages[0..scope.messages_len], scope.messages_local, false) catch {};
+                };
                 self.routine_configured -= 1;
             }
             self.routine_definer = scope.definer;
@@ -58979,7 +59084,8 @@ pub fn Database(comptime config: Config) type {
             self.replayDropSchema(index, csn);
             schema.name = new;
             try self.schemaTexts(&old, &new, null);
-            try self.replayCreateSchema(index, csn);
+            var changes: [K.max_changes]K.Change = undefined;
+            try self.catalog.renameSchema(index, schema.oid, name, .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
         }
 
         /// Replay hook: a committed DROP SCHEMA.

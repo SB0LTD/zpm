@@ -473,6 +473,32 @@ fn advisoryUnlockWarnings() !void {
     try check((try frameCount(held, 'N')) == 0);
 }
 
+/// A function's own SET client_min_messages holds for the call, in and
+/// outside a transaction block, and after an error; an unknown level is
+/// refused at CREATE (privileges.sql's terminate_nothrow).
+fn functionMessages() !void {
+    try fresh();
+    var bytes = try run(0, "CREATE FUNCTION quiet(i int) RETURNS bool LANGUAGE plpgsql SECURITY DEFINER SET client_min_messages = error AS $$ BEGIN RAISE NOTICE 'inside'; RETURN 1 / i > 0; EXCEPTION WHEN OTHERS THEN RETURN false; END $$");
+    try check((try frameCount(bytes, 'E')) == 0);
+    _ = try run(0, "CREATE FUNCTION breaks() RETURNS int LANGUAGE plpgsql SET client_min_messages = error AS $$ BEGIN RAISE EXCEPTION 'stop'; END $$");
+    _ = try run(0, "CREATE FUNCTION loud() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'outside'; RETURN 1; END $$");
+    for ([_][]const u8{ "", "BEGIN", "" }) |begin| {
+        if (begin.len != 0) _ = try run(0, begin);
+        bytes = try run(0, "SELECT quiet(1), quiet(0)");
+        try check((try frameCount(bytes, 'N')) == 0 and (try frameCount(bytes, 'E')) == 0 and (try frameCount(bytes, 'D')) == 1);
+        bytes = try run(0, "SELECT quiet(1), loud()");
+        try check((try frameCount(bytes, 'N')) == 1);
+        if (begin.len != 0) _ = try run(0, "COMMIT");
+        bytes = try run(0, "SELECT breaks()");
+        try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "stop"));
+        bytes = try run(0, "SELECT loud()");
+        try check((try frameCount(bytes, 'N')) == 1);
+    }
+    bytes = try run(0, "CREATE FUNCTION bad() RETURNS int LANGUAGE sql SET client_min_messages = nosuch AS 'SELECT 1'");
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "22023"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "invalid value for parameter \"client_min_messages\": \"nosuch\""));
+}
+
 /// The report itself: fields cut at UTF-8 boundaries, appends, positions,
 /// a SQLSTATE override and the cleared state.
 fn reportBounds() !void {
@@ -637,6 +663,7 @@ pub fn main(init: std.process.Init) !void {
     try reportBounds();
     try timers();
     try noticeCapacity();
+    try functionMessages();
     try advisoryUnlockWarnings();
     try extendedPositions();
     try nearPositions();

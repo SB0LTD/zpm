@@ -2055,6 +2055,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The data-modifying body sits below the statement's top
             /// level: the binder reports PostgreSQL's 0A000 at the name.
             dml_nested: bool = false,
+            /// Its first query block: the binder's second parse takes the
+            /// blocks of the first, which expandRelations expanded.
+            dml_block: u16 = 0,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.

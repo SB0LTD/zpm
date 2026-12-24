@@ -2063,6 +2063,21 @@ pub fn Catalog(comptime config: types.Config) type {
             return 1;
         }
 
+        /// ALTER SCHEMA RENAME after dropSchema marked the old version: the
+        /// schema keeps its row, a new version of it holds the new name.
+        pub fn renameSchema(self: *Self, slot: usize, oid: u32, name: []const u8, xmin: storage.TxRef, cid: u32, csn: u64, horizon: u64, out: *[max_changes]Change) Error!void {
+            const relations = self.relation(.relations);
+            SC.ensureVersions(relations, 1, horizon) catch return error.CatalogCapacity;
+            const row = SC.findRow(relations, schemaRow(slot)) orelse return self.addRenamed(slot, oid, name, xmin, cid, csn, horizon, out);
+            const cells = [_]CV.Cell{ int(oid), text(name), text("n"), int(0), int(@intCast(slot)) };
+            out[0] = .{ .relation = .relations, .version = SC.createVersion(relations, .{ .row = row, .xmin = xmin, .cid = cid, .csn = csn, .older = relations.rows[row].newest }, &cells) };
+        }
+
+        /// The old version was reclaimed already (replay, no reader left).
+        fn addRenamed(self: *Self, slot: usize, oid: u32, name: []const u8, xmin: storage.TxRef, cid: u32, csn: u64, horizon: u64, out: *[max_changes]Change) Error!void {
+            _ = try self.createSchema(slot, oid, name, xmin, cid, csn, horizon, out);
+        }
+
         /// The name a schema's row version holds (ALTER SCHEMA RENAME puts
         /// the old one back when it is undone).
         pub fn schemaVersionName(self: *const Self, version: u32) CV.Name {

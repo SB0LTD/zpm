@@ -19978,7 +19978,11 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8, local: *const CteEnv) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
+            const first_block = context.pool.query_len;
             var statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            // Its query blocks were expanded (views, families, row security)
+            // where the statement's own parse put them, in the same order.
+            for (first_block..context.pool.query_len, cte.dml_block..) |block, expanded| context.pool.queries[block] = context.pool.queries[expanded];
             if (context.cte_security) |security| for (security.starts[0..security.len], security.ids[0..security.len]) |start, security_id| {
                 if (start != cte.dml_start) continue;
                 switch (statement) {

@@ -2292,8 +2292,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (n.distinct or n.c != none) return error.UnsupportedStatement;
             const name = self.ident(n.name);
-            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return error.UnsupportedStatement;
+            const user_schema = n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog");
             if (n.star) {
+                if (user_schema) return error.UnsupportedStatement;
                 if (!types.same(name.slice(), "count")) return error.UnsupportedStatement;
                 n.integer = 2;
                 return setType(n, R.INT8, -1);
@@ -2308,7 +2309,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 inputs[count] = typeOf(self.node(item));
                 count += 1;
             }
-            const chosen = R.function(name.slice(), inputs[0..count]) orelse return error.UnsupportedStatement;
+            const chosen = (if (user_schema) null else R.function(name.slice(), inputs[0..count])) orelse return self.userCall(id);
             var slot: *u16 = &n.b;
             var position: usize = 0;
             while (slot.* != none) : (position += 1) {
@@ -2322,6 +2323,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
             } else chosen.result;
             try setType(n, result, if (chosen.polymorphic and chosen.result != R.ANYARRAY) typmodOf(self.node(n.b)) else -1);
         }
+
+        /// A call of a user function in an expression, its arguments
+        /// analyzed: they coerce to the declared types, and the printer
+        /// writes its schema where the search path does not find it.
+        fn userCall(self: *Self, id: u16) Error!void {
+            const n = self.node(id);
+            if (n.func != .none or n.window != none) return error.UnsupportedStatement;
+            var called: FromFunction = .{};
+            try self.userFunction(id, &called);
+            if (called.kind != .scalar or called.oid == 0) return error.UnsupportedStatement;
+            var slot: *u16 = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                const declared = called.args[position];
+                if (declared != 0) try self.coerce(slot, declared, -1) else if (typeOf(self.node(slot.*)) == R.UNKNOWN) return error.UnsupportedStatement;
+                slot = &self.node(slot.*).next;
+            }
+            n.integer = user_call;
+            try setType(n, called.oid, called.typmod);
+        }
+
+        /// Marks a function node userCall analyzed (`integer`).
+        const user_call = 3;
 
         /// Analyzes query block `index` under `parent` (transformSelectStmt);
         /// `sealed`: the parent level's columns are out of reach (a FROM
@@ -3400,6 +3424,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     else => {},
                 }
                 const name = self.rules.ident(n.name);
+                if (n.func == .none and n.integer == user_call) {
+                    // generate_function_name.
+                    var called: FromFunction = .{};
+                    try self.rules.userFunction(id, &called);
+                    if (!called.visible) {
+                        try self.quote(called.schema);
+                        try self.out.byte('.');
+                    }
+                }
                 try self.quote(name.slice());
                 try self.out.byte('(');
                 if (n.star) {
