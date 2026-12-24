@@ -44699,6 +44699,13 @@ pub fn Database(comptime config: Config) type {
                     return .{};
                 },
                 .row_description => return self.rowDescription(@intCast(@max(x, 0)), a, out),
+                .tablespace_database => {
+                    // Every database lives in pg_default here.
+                    const provider = self.catalog.databases orelse return .{ .null_value = true };
+                    if (x < 0 or @as(u64, @intCast(x)) >= provider.capacity) return .{ .null_value = true };
+                    const entry = catalog_module.databaseEntry(provider, @intCast(x), a) orelse return .{ .integer = -1 };
+                    return .{ .integer = entry.row.oid };
+                },
             }
         }
 
@@ -46606,6 +46613,17 @@ pub fn Database(comptime config: Config) type {
             // internal function a missing type made a shell type.
             if (resolved.return_user.named() and cstringType(&resolved.return_user) and (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language))) {
                 resolved.return_oid = cstring_oid;
+                resolved.return_typmod = -1;
+                resolved.return_user = .{};
+            }
+            // `internal` (pg_type 2281) is a pseudo-type of pg_catalog: a C
+            // or internal function may return it (a planner support
+            // function), never a shell type of that name.
+            if (resolved.return_user.named() and !resolved.return_user.array and !resolved.return_user.typmod and types.same(resolved.return_user.name.slice(), "internal") and
+                (!resolved.return_user.has_schema or types.same(resolved.return_user.schema.slice(), "pg_catalog")) and
+                (resolved.language == R.internal_language or resolved.language == R.c_language or regressNative(resolved.language)))
+            {
+                resolved.return_oid = 2281;
                 resolved.return_typmod = -1;
                 resolved.return_user = .{};
             }

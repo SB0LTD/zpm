@@ -583,6 +583,18 @@ fn concurrency() !void {
     try check(db.usage().pending_versions == 0 and db.usage().transactions == 0);
 }
 
+/// pg_tablespace_databases(oid) (misc.c; round 19, types lane): every
+/// database lives in pg_default, pg_global never has one (a WARNING and
+/// no rows), a NULL argument gives no rows (strict).
+fn tablespaceDatabases() !void {
+    resetDirect();
+    try expect("SELECT pg_tablespace_databases(1663)", "16300");
+    try expect("SELECT count(*) > 0 FROM (SELECT pg_tablespace_databases(oid) AS pts FROM pg_tablespace "
+        ++ "WHERE spcname = 'pg_default') pts JOIN pg_database db ON pts.pts = db.oid", "t");
+    try expect("SELECT count(*) FROM (SELECT pg_tablespace_databases(1664) AS pts) s", "0");
+    try expect("SELECT count(*) FROM (SELECT pg_tablespace_databases(NULL) AS pts) s", "0");
+}
+
 pub fn main(init: std.process.Init) !void {
     for (&oracle.programs) |*program| {
         runProgram(program) catch |err| {
@@ -597,6 +609,7 @@ pub fn main(init: std.process.Init) !void {
     try craftedRecords();
     try capacity();
     try concurrency();
+    try tablespaceDatabases();
     var summary: [160]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,
         "privileges: {d} programs, {d} assertions, {d} records replayed\n", .{ oracle.programs.len, assertions, records_applied }));

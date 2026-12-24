@@ -142,6 +142,10 @@ pub const Fn = enum(u8) {
     // pg_listening_channels, setof text): no name entry; the select list
     // unnests it (binder selectSetBuiltin; r15 security).
     pg_listening_channels,
+    // pg_tablespace_databases(oid) -> setof oid (misc.c; round 19 types):
+    // no name entry; the select list unnests its oid[] like
+    // pg_listening_channels.
+    pg_tablespace_databases,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -298,6 +302,7 @@ pub fn volatility(f: Fn) u8 {
         // field selection read stable or volatile calls.
         .pg_split_walfile_name, .pg_sequence_parameters => 's',
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
+        .pg_tablespace_databases => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1431,6 +1436,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .pg_notification_queue_usage => return .{ .float8 = 0 },
                 .pg_listening_channels => return listeningChannels(ctx),
+                .pg_tablespace_databases => return tablespaceDatabases(ctx, n),
                 .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
@@ -2743,6 +2749,51 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (reply.null_value) return error.UnsupportedStatement;
                 const element = try E.textCell(name[0..reply.len]);
                 try writer.append(&element);
+            }
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = out };
+        }
+
+        /// pg_tablespace_databases(oid) (misc.c): the databases with
+        /// files in a tablespace as an oid[]; the select list unnests it.
+        /// Every database lives in pg_default; pg_global never has one
+        /// (WARNING), and any other OID is no tablespace (WARNING).
+        noinline fn tablespaceDatabases(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            const tablespace: u32 = @truncate(@as(u64, @bitCast(cells[0].integer)));
+            var scratch: [1]u8 = undefined;
+            // Two passes over the provider's entries: count, then write.
+            var count: u32 = 0;
+            if (tablespace == 1663) {
+                var index: i64 = 0;
+                while (true) : (index += 1) {
+                    const reply = try hook.call(hook.ptr, .tablespace_database, ctx.session.database, "", index, 0, 0, &scratch);
+                    if (reply.null_value) break;
+                    if (reply.integer >= 0) count += 1;
+                }
+            } else {
+                var message: [48]u8 = undefined;
+                const text = if (tablespace == 1664) "global tablespace never has databases" else std.fmt.bufPrint(&message, "{d} is not a tablespace OID", .{tablespace}) catch unreachable;
+                _ = try hook.call(hook.ptr, .notice, text, "", 0, 0, 1, &scratch);
+            }
+            var shape: array_module.Shape = .{ .element = .oid, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = @intCast(count);
+            var out: V.Text = .{};
+            var writer = try Io.arrayWriter(&out, &shape, ctx.session);
+            if (count != 0) {
+                var index: i64 = 0;
+                var written: u32 = 0;
+                while (written < count) : (index += 1) {
+                    const reply = try hook.call(hook.ptr, .tablespace_database, ctx.session.database, "", index, 0, 0, &scratch);
+                    if (reply.null_value) return error.UnsupportedStatement;
+                    if (reply.integer < 0) continue;
+                    const element: V.Cell = .{ .integer = reply.integer };
+                    try writer.append(&element);
+                    written += 1;
+                }
             }
             try Io.finishArray(&writer, ctx.session);
             return .{ .array = out };

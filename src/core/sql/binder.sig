@@ -3930,7 +3930,8 @@ pub fn Binder(comptime config: types.Config) type {
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
-            if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n);
+            if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n, .pg_listening_channels, .text);
+            if (types.same(name.slice(), "pg_tablespace_databases")) return listeningChannelsCall(context, scope, n, .pg_tablespace_databases, .oid);
             const series = types.same(name.slice(), "generate_series");
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
@@ -3982,16 +3983,17 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// pg_listening_channels(): setof text, as unnest over the
         /// built-in's array of the session's channels (the column keeps
-        /// the call's name).
-        fn listeningChannelsCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+        /// the call's name); pg_tablespace_databases(oid): setof oid, the
+        /// same way (round 19, types lane).
+        fn listeningChannelsCall(context: *const Context, scope: *const Scope, n: *ast.Node, f: FB.Fn, element: ast.Type) Error!bool {
             if (n.window != none) return overNotWindow(context, n);
             const seen = try setCallSlot(context, scope, n);
             var inner = n.*;
             inner.next = none;
             const inner_id = try context.pool.add(inner);
-            try typeBuiltinScalar(context, scope, context.node(inner_id), .pg_listening_channels);
+            try typeBuiltinScalar(context, scope, context.node(inner_id), f);
             n.b = inner_id;
-            n.ty = .text;
+            n.ty = element;
             n.func = .srf_unnest;
             n.typmod = -1;
             n.constant = false;
@@ -4757,6 +4759,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_listening_channels => return builtinSignature(context, n, args[0..count], &[_]T{}, types.arrayType(.text).?),
+                .pg_tablespace_databases => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, types.arrayType(.oid).?),
                 .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
                 .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
