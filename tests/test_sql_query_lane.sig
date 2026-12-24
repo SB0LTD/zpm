@@ -710,6 +710,99 @@ fn queryLane19() !void {
     try rows("SELECT row(1.0) *= ANY (ARRAY[row(1.00)]), row(1.0) *= ANY (ARRAY[row(1.00), row(1.0)]), row(1.0) *= ALL (ARRAY[row(1.0), row(1.00)])", &.{"f|t|f"});
 }
 
+var value_heap: [2 << 20]u8 align(16) = undefined;
+var value_scratch: [2 << 20]u8 align(16) = undefined;
+var result_values: [1 << 20]u8 = undefined;
+
+/// The DETAIL of the last failure.
+fn detailIs(expected: []const u8) !void {
+    const got = db.messages.text(.detail);
+    if (!std.mem.eql(u8, got, expected)) std.debug.print("detail \"{s}\" want \"{s}\"\n", .{ got, expected });
+    try check(std.mem.eql(u8, got, expected));
+}
+
+/// Round 20 (query lane): rangefuncs, subselect, with, returning and
+/// SQL/JSON statements that differed from PostgreSQL 18.7.
+fn queryLane20() !void {
+    // FULL JOIN of items that read only outer blocks (bug #15741).
+    try rows("SELECT * FROM (VALUES (1),(2)) v1(r1) LEFT JOIN LATERAL (SELECT * FROM generate_series(1, v1.r1) AS gs1 LEFT JOIN LATERAL (SELECT * FROM generate_series(1, gs1) AS gs2 LEFT JOIN generate_series(1, gs2) AS gs3 ON TRUE) AS ss1 ON TRUE FULL JOIN generate_series(1, v1.r1) AS gs4 ON FALSE) AS ss0 ON TRUE ORDER BY r1, gs1 NULLS LAST, gs2, gs3, gs4", &.{
+        "1|1|1|1|NULL", "1|NULL|NULL|NULL|1", "2|1|1|1|NULL", "2|2|1|1|NULL", "2|2|2|1|NULL", "2|2|2|2|NULL", "2|NULL|NULL|NULL|1", "2|NULL|NULL|NULL|2",
+    });
+    // ROWS FROM: only the function whose arguments changed is called again.
+    try db.execute("CREATE TYPE r20 AS (i int, s bigint)", &result);
+    try db.execute("CREATE SEQUENCE s20a", &result);
+    try db.execute("CREATE SEQUENCE s20b", &result);
+    try db.execute("CREATE FUNCTION f20a(int, int) RETURNS TABLE (i int, s bigint) AS $$ SELECT i, nextval('s20a') FROM generate_series($1, $2) i $$ LANGUAGE sql", &result);
+    try db.execute("CREATE FUNCTION f20b(int, int) RETURNS SETOF r20 AS $$ begin for i in $1..$2 loop return next (i, nextval('s20b')); end loop; end; $$ LANGUAGE plpgsql", &result);
+    try rows("SELECT * FROM (VALUES (1),(2),(3)) v(r), ROWS FROM (f20a(11,11), f20b(10+r,13))", &.{ "1|11|1|11|1", "1|NULL|NULL|12|2", "1|NULL|NULL|13|3", "2|11|1|12|4", "2|NULL|NULL|13|5", "3|11|1|13|6" });
+    try db.execute("DROP FUNCTION f20a(int, int)", &result);
+    try db.execute("DROP FUNCTION f20b(int, int)", &result);
+    try db.execute("DROP TYPE r20", &result);
+    // COALESCE of records in FROM with a column definition list.
+    try rows("WITH a(b) AS (VALUES (row(1,2,3))) SELECT c.* FROM a, coalesce(b) AS c(d int, e int, f int)", &.{"1|2|3"});
+    try fails("WITH a(b) AS (VALUES (row(1,2,3))) SELECT * FROM a, coalesce(b) AS c(d int, e int)", "function return row and query-specified return row do not match", null, null);
+    try detailIs("Returned row contains 3 attributes, but query expects 2.");
+    try fails("WITH a(b) AS (VALUES (row(1,2,3))) SELECT * FROM a, coalesce(b) AS c(d int, e int, f float)", "function return row and query-specified return row do not match", null, null);
+    try detailIs("Returned type integer at ordinal position 3, but query expects double precision.");
+    // A LATERAL block's ON key reads the block's output for each outer row.
+    try db.execute("CREATE TABLE t20 (a int, b int)", &result);
+    try db.execute("INSERT INTO t20 VALUES (1, 1), (2, 2), (3, 9)", &result);
+    try rows("SELECT t1.a, ss.x, ss.b FROM t20 t1 LEFT JOIN LATERAL (SELECT t1.a + t2.a AS x, t2.b FROM t20 t2) ss ON t1.a = ss.b ORDER BY 1", &.{ "1|2|1", "2|4|2", "3|NULL|NULL" });
+    // x IN (SELECT ...) over a user `=` operator.
+    try fails("SELECT * FROM t20 WHERE a::int8 IN (SELECT '1'::text)", "operator does not exist: bigint = text", "IN (", "No operator matches the given name and argument types. You might need to add explicit type casts.");
+    try db.execute("CREATE FUNCTION eq20(int8, text) RETURNS boolean AS $$ SELECT $1::text = $2 $$ LANGUAGE sql", &result);
+    try db.execute("CREATE OPERATOR = (procedure = eq20, leftarg = int8, rightarg = text)", &result);
+    try rows("SELECT q FROM (VALUES (1::int8), (2), (NULL)) v(q) WHERE q IN (SELECT a::text FROM t20 WHERE a <> 2)", &.{"1"});
+    try rows("SELECT q, q IN (SELECT x FROM (VALUES ('1'), (NULL)) w(x)), q NOT IN (SELECT a::text FROM t20) FROM (VALUES (1::int8), (7)) v(q)", &.{ "1|t|f", "7|NULL|t" });
+    try db.execute("DROP OPERATOR = (int8, text)", &result);
+    try db.execute("DROP FUNCTION eq20(int8, text)", &result);
+    // Sub-selects in statements a view's rule rewrites.
+    try db.execute("CREATE VIEW v20 AS SELECT * FROM t20 WHERE a > 0", &result);
+    try db.execute("CREATE RULE v20_ins AS ON INSERT TO v20 DO INSTEAD INSERT INTO t20 VALUES (new.a, new.b)", &result);
+    try db.execute("INSERT INTO v20 (a, b) VALUES (4, (SELECT max(b) FROM t20))", &result);
+    try rows("SELECT b FROM t20 WHERE a = 4", &.{"9"});
+    try db.execute("CREATE RULE v20_upd AS ON UPDATE TO v20 DO INSTEAD UPDATE t20 SET b = new.b WHERE a = new.a", &result);
+    try db.execute("UPDATE v20 SET b = 11 FROM int4(4) i WHERE a = i AND a = (SELECT max(a) FROM t20)", &result);
+    try rows("SELECT b FROM t20 WHERE a = 4", &.{"11"});
+    try db.execute("DROP VIEW v20", &result);
+    // A rule action that reads neither OLD nor NEW runs once; as the
+    // rewrite of a WITH entry it supplies the entry's rows.
+    try db.execute("CREATE RULE t20_del AS ON DELETE TO t20 DO INSTEAD INSERT INTO t20 VALUES (42, 0) RETURNING *", &result);
+    try rows("WITH t AS (DELETE FROM t20 RETURNING *) SELECT * FROM t", &.{"42|0"});
+    try rows("SELECT count(*) FROM t20", &.{"5"});
+    try db.execute("DROP RULE t20_del ON t20", &result);
+    // RETURNING new.x in a trigger function: the trigger's row or the
+    // written one (42702).
+    try db.execute("CREATE VIEW v20 AS SELECT * FROM t20", &result);
+    try db.execute("CREATE FUNCTION trg20() RETURNS trigger AS $$ begin update t20 set b = new.b where a = old.a returning new.a into new.a; return new; end $$ LANGUAGE plpgsql", &result);
+    try db.execute("CREATE TRIGGER v20_trg INSTEAD OF UPDATE ON v20 FOR EACH ROW EXECUTE FUNCTION trg20()", &result);
+    try fails("UPDATE v20 SET b = 5 WHERE a = 1", "column reference \"new.a\" is ambiguous", null, null);
+    try detailIs("It could refer to either a PL/pgSQL variable or a table column.");
+    try db.execute("CREATE OR REPLACE FUNCTION trg20() RETURNS trigger AS $$ begin update t20 set b = new.b where a = old.a returning with (new as n) n.a into new.a; return new; end $$ LANGUAGE plpgsql", &result);
+    try rows("UPDATE v20 SET b = 5 WHERE a = 1 RETURNING a, b", &.{"1|5"});
+    try db.execute("DROP VIEW v20", &result);
+    try db.execute("DROP FUNCTION trg20()", &result);
+    // JSON_QUERY RETURNING an array of a composite type or a domain.
+    try db.execute("CREATE TYPE rec20 AS (a int, t text)", &result);
+    try rows("SELECT * FROM unnest(JSON_QUERY(jsonb '[{\"a\": 1, \"t\": \"x\"}, {\"a\": 2}]', '$' RETURNING rec20[]))", &.{ "1|x", "2|NULL" });
+    try db.execute("DROP TYPE rec20", &result);
+    try db.execute("CREATE DOMAIN dom20 AS int CHECK (VALUE > 0)", &result);
+    try rows("SELECT JSON_QUERY(jsonb '[1, 2]', '$' RETURNING dom20[]), JSON_QUERY(jsonb '[\"x\"]', '$' RETURNING dom20[] DEFAULT '{11}' ON ERROR), JSON_QUERY(jsonb '[-1]', '$' RETURNING dom20[])", &.{"{1,2}|{11}|NULL"});
+    try db.execute("DROP DOMAIN dom20", &result);
+    // With value memory: documents longer than a cell.
+    try db.bindValueMemory(&value_heap, &value_scratch, 1 << 20);
+    result.bindValueMemory(&result_values);
+    try rows("SELECT count(*) FROM (SELECT json_object_keys(json_object(array_agg(g))) FROM (SELECT unnest(array[repeat('f', 100) || n, n::text]) AS g FROM generate_series(1, 25) AS n) x) y", &.{"25"});
+    try rows("SELECT xpath('/t/z/text()', ('<t><g>' || repeat('<r><c>1</c></r>', 2000) || '</g><z>7</z></t>')::xml)", &.{"{7}"});
+    try db.execute("SET max_stack_depth = '100kB'", &result);
+    for ([_][]const u8{ "SELECT repeat('[', 10000)::json", "SELECT repeat('{\"a\":', 10000)::jsonb" }) |source|
+        try fails(source, "stack depth limit exceeded", null, "Increase the configuration parameter \"max_stack_depth\" (currently 100kB), after ensuring the platform's stack depth limit is adequate.");
+    try db.execute("RESET max_stack_depth", &result);
+    try db.execute("CREATE TABLE ck20 (js text, i int, CONSTRAINT ck20_c CHECK (JSON_QUERY(js::jsonb, '$.a' RETURNING char(5) OMIT QUOTES EMPTY ARRAY ON EMPTY) > 'a' COLLATE \"C\"))", &result);
+    try rows("SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name = 'ck20_c'", &.{"(JSON_QUERY((js)::jsonb, '$.\"a\"' RETURNING character(5) WITHOUT WRAPPER OMIT QUOTES EMPTY ARRAY ON EMPTY) > ('a'::bpchar COLLATE \"C\"))"});
+    try db.execute("DROP TABLE ck20", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -737,5 +830,6 @@ pub fn main() !void {
     try mergeReturningCells();
     try mergeReturningSubqueries();
     try viewsLane18();
+    try queryLane20();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

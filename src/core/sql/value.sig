@@ -3276,7 +3276,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .jsonb => switch (cell) {
-                    .text => |*value| try jsonbCellIn(value.slice(), session),
+                    .text => |*value| jsonbCellIn(value.slice(), session) catch |err| return jsonInputFailure(session, err, value.slice(), true),
                     .jsonb => cell,
                     else => return error.CannotCoerce,
                 },

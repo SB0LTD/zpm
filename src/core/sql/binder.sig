@@ -19340,7 +19340,7 @@ pub fn Binder(comptime config: types.Config) type {
             outer.next = none;
             const left = try context.pool.add(outer);
             const placed = n.text.start != 0 and n.text.end == n.text.start;
-            const comparison = try context.pool.add(.{ .kind = .binary, .op = .eq, .a = left, .b = p.targets[0], .text = .{ .start = if (placed) n.text.start + 1 else 0, .end = 0 } });
+            const comparison = try context.pool.add(.{ .kind = .binary, .op = .eq, .a = left, .b = p.targets[0], .text = .{ .start = if (placed) n.text.start + 1 else 0, .end = 0, .len = 0 } });
             try selectUserOperator(context, scope, comparison, "=");
             if (context.node(comparison).ty != .boolean) return false;
             noteOuter(p, column);
