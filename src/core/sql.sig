@@ -30292,11 +30292,13 @@ pub fn Database(comptime config: Config) type {
             while (cursor.next(pages, snapshot)) |item| {
                 var data: Cell = .null_value;
                 if (include_data) {
-                    data = .{ .bytea = .{} };
+                    // A page (LOBLKSIZE, 2048 bytes) longer than a cell is
+                    // borrowed from the page store out of line, as a table
+                    // scan borrows its long values (largeobject.out's
+                    // pg_largeobject EXCEPT).
                     const bytes = pages.versionBytes(item.version);
-                    if (bytes.len > data.bytea.bytes.len) return error.TextCapacity;
-                    data.bytea.len = bytes.len;
-                    @memcpy(data.bytea.bytes[0..bytes.len], bytes);
+                    if (bytes.len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+                    data = .{ .bytea = V.Text.fromValueBytes(bytes) };
                 }
                 try sink.add(&.{ intCell(item.key.oid), intCell(item.key.page), data });
             }
