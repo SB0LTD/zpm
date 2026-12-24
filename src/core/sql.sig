@@ -2421,8 +2421,12 @@ pub fn Database(comptime config: Config) type {
                         }
                         const first_secured = pool.query_len;
                         // A lone plain item of a block without WHERE takes
-                        // its policies as that WHERE (secureItem).
-                        const merge = q.item_count == 1 and q.where == ast.none and item.alias == null and item.column_aliases == ast.none and
+                        // its policies as that WHERE (secureItem). A WHERE
+                        // that reads no column (nor a subquery) leaks no row
+                        // data: PostgreSQL runs it first (contain_leaked_vars
+                        // is false), then the policies.
+                        const leakproof_where = q.where == ast.none or (!containsKind(pool, q.where, .column) and !whereHasSubquery(pool, q.where));
+                        const merge = q.item_count == 1 and leakproof_where and item.alias == null and item.column_aliases == ast.none and
                             item.sample_method == 0 and q.lock.strength == .none and !locked;
                         var merged = false;
                         const merge_base = if (length == 0) source.len else length;
@@ -2449,7 +2453,7 @@ pub fn Database(comptime config: Config) type {
                                     policy_parents[introduced] = @intCast(block);
                                     block_roles[introduced] = item_role;
                                 }
-                                q.where = secured;
+                                q.where = if (q.where == ast.none) secured else try pool.add(.{ .kind = .and_op, .a = q.where, .b = secured });
                                 merged_bytes += length - merge_base;
                                 continue;
                             }
@@ -24568,9 +24572,10 @@ pub fn Database(comptime config: Config) type {
             // A family read through the named table: its policies filter
             // every member's rows (the expansion reads the members).
             const family = !only and (table.relkind == 'p' or db.hasChildren(table.oid, snap));
-            // The only item of a block with no WHERE of its own: the
-            // policies become that WHERE (the planner pulls the security
-            // subquery up; no user qual to order around them), so the
+            // The only item of a block with no WHERE of its own (or one
+            // that reads no column): the policies become (join) that WHERE
+            // (the planner pulls the security subquery up; no leaky user
+            // qual to order around them), so the
             // block stays a simple scan of the table (a cursor over it is
             // simply updatable). Policy quals need no SELECT: only with
             // the table's own SELECT, whose column reads they cannot fail.
