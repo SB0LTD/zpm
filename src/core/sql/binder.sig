@@ -18393,7 +18393,20 @@ pub fn Binder(comptime config: types.Config) type {
             if (qualifier) |q| {
                 const record = variables.rowRecord(q.slice());
                 if (record != 0) if (variables.record_table) |table| {
-                    if (relationNamed(scope, q.slice())) return false;
+                    if (!variables.conflict_variable and relationNamed(scope, q.slice())) {
+                        // plpgsql_post_column_ref (42702): both the
+                        // trigger's row and a relation (RETURNING's OLD and
+                        // NEW) have the column.
+                        if (variables.conflict_error and relationColumn(context, scope, q.slice(), wanted.slice()) and
+                            for (table.columns[0..table.column_count]) |*column| {
+                                if (types.same(column.name.slice(), wanted.slice())) break true;
+                            } else false)
+                        {
+                            return failAt(context, error.AmbiguousColumn, identStart(n.qualifier)).message("column reference \"{s}.{s}\" is ambiguous", .{ q.slice(), wanted.slice() })
+                                .detail("It could refer to either a PL/pgSQL variable or a table column.", .{}).raise();
+                        }
+                        return false;
+                    }
                     for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (!types.same(column.name.slice(), wanted.slice())) continue;
                         bindVariableNode(n, record, 0, @intCast(index), types.typeOfData(column.data_type), column.typmod);
@@ -18519,6 +18532,14 @@ pub fn Binder(comptime config: types.Config) type {
             var current: ?*const Scope = scope;
             while (current) |s| : (current = s.parent) {
                 for (s.rels[s.rel_first..s.rel_count]) |*rel| if (types.same(rel.name.slice(), name)) return true;
+            }
+            return false;
+        }
+
+        fn relationColumn(context: *const Context, scope: *const Scope, relation: []const u8, name: []const u8) bool {
+            var current: ?*const Scope = scope;
+            while (current) |s| : (current = s.parent) {
+                for (s.rels[s.rel_first..s.rel_count]) |*rel| if (types.same(rel.name.slice(), relation)) return selectableColumn(context, rel, name, true) != null;
             }
             return false;
         }
