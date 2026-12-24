@@ -35841,15 +35841,30 @@ pub fn Database(comptime config: Config) type {
             }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
+            // process_function_rte_ref: a view reading a function in FROM
+            // that returns this relation's row type depends on the columns
+            // it reads, though it names no relation.
+            var changes = false;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin != S.added_column and alter.rewrites[column] != ast.none) changes = true;
+            }
+            for (0..source.column_count) |column| changes = changes or !kept[column];
+            const row_routine = changes and self.rowTypeRoutine(source, snap);
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
                 if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
-                if (!depends) continue;
-                var columns_used: B.ColumnUsage = .{ .table = alter.table };
-                try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
+                if (!depends and !row_routine) continue;
+                var columns_used: B.ColumnUsage = .{ .table = alter.table, .row_type = if (row_routine) row_types.rowTypeOf(source.oid) else 0 };
+                if (depends) {
+                    try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
+                } else {
+                    // Only its function columns can tie it to the relation:
+                    // a view that does not bind is no dependent of it.
+                    self.viewColumnUsage(slot, found.slot, &columns_used, snap) catch continue;
+                }
                 if (alter.dropped_primary) |constraint| if (columns_used.primary_key) {
                     return self.raiseWith(error.DependentObjects).message("cannot drop constraint {s} on {f} because other objects depend on it", .{ constraint.slice(), self.relationLabel(source) })
                         .detail("{f} depends on constraint {s} on {f}", .{ self.relationLabel(view), constraint.slice(), self.relationLabel(source) })
@@ -36022,6 +36037,17 @@ pub fn Database(comptime config: Config) type {
 
         /// Binds view `view`'s stored query as a nested statement, recording
         /// which columns of `usage.table` it references.
+        /// A live routine returns `table`'s row type (its columns are a
+        /// function RTE's in a view reading it; process_function_rte_ref).
+        fn rowTypeRoutine(self: *const Self, table: *const S.Table, snap: Snapshot) bool {
+            if (!row_types.hasRowType(table.relkind)) return false;
+            const row_type = row_types.rowTypeOf(table.oid);
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (routine.live and routine.out_count == 0 and routine.return_oid == row_type and routine.stamp.visible(snap)) return true;
+            }
+            return false;
+        }
+
         noinline fn viewColumnUsage(self: *Self, slot: u16, view: usize, columns_used: *B.ColumnUsage, snap: Snapshot) Error!void {
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);

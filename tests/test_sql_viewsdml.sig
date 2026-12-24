@@ -1156,6 +1156,22 @@ fn round19RuleReturning() !void {
     try expect("select * from r19_up order by id", "1|111|f;2|333|t");
     try run("drop view r19_upv");
     try run("drop table r19_up");
+    // A view reading a function that returns a table's row type depends on
+    // the columns it reads (create_view.sql tt14v, process_function_rte_ref).
+    try run("create table r19_t14 (f1 text, f2 text, f3 text, f4 text)");
+    try run("insert into r19_t14 values ('foo', 'bar', 'baz', '42')");
+    try run("alter table r19_t14 drop column f2");
+    try run("create function r19_f14() returns setof r19_t14 as $$ declare rec1 record; begin for rec1 in select * from r19_t14 loop return next rec1; end loop; end; $$ language plpgsql");
+    try run("create view r19_v14 as select t.* from r19_f14() t");
+    try fails("alter table r19_t14 drop column f3", "cannot drop column f3 of table r19_t14 because other objects depend on it", "view r19_v14 depends on column f3 of table r19_t14", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try fails("alter table r19_t14 alter column f4 type integer using f4::integer", "cannot alter type of a column used by a view or rule", "rule _RETURN on view r19_v14 depends on column \"f4\"", null);
+    try run("drop view r19_v14");
+    try run("create view r19_v14 as select t.f1, t.f4 from r19_f14() t");
+    try run("alter table r19_t14 drop column f3");
+    try expect("select * from r19_v14", "foo|42");
+    try run("drop view r19_v14");
+    try run("drop function r19_f14()");
+    try run("drop table r19_t14");
 }
 
 pub fn main() !void {

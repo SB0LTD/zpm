@@ -1164,7 +1164,11 @@ pub fn Binder(comptime config: types.Config) type {
         pub const ColumnUsage = struct { table: usize, used: [config.columns]bool = @splat(false),
             /// A block groups by the table's primary key and reads other
             /// columns through it (the view depends on the constraint).
-            primary_key: bool = false };
+            primary_key: bool = false,
+            /// The table's row type when a routine returns it: a column of
+            /// a function in FROM returning it is the table's column
+            /// (process_function_rte_ref); 0: not looked for.
+            row_type: u32 = 0 };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -17455,6 +17459,19 @@ pub fn Binder(comptime config: types.Config) type {
             return typed.domain;
         }
 
+        /// The composite type a routine in FROM returns, its columns the
+        /// type's fields (no OUT parameters); 0 for any other relation.
+        fn functionRowType(context: *const Context, rel: *const Relation) u32 {
+            if (rel.plan == none or rel.cte != no_cte) return 0;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .routine or !plan.split_record or plan.function == none) return 0;
+            const call = context.node(plan.function);
+            if (call.kind != .function or call.func != .routine) return 0;
+            const set = context.routines orelse return 0;
+            const routine = &set.routines[@intCast(call.integer)];
+            return if (routine.out_count == 0) routine.return_oid else 0;
+        }
+
         fn bindColumn(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, relation: usize, column: usize) void {
             const rel = &owner.rels[relation];
             if (systemWhich(context, rel, column)) |which| {
@@ -17476,9 +17493,11 @@ pub fn Binder(comptime config: types.Config) type {
                 markCorrelated(context, scope, level, relation, column);
                 return;
             }
-            if (context.column_usage) |usage| if (rel.table) |table| {
-                if (table == usage.table and column < config.columns) usage.used[column] = true;
-            };
+            if (context.column_usage) |usage| {
+                if (rel.table) |table| {
+                    if (table == usage.table and column < config.columns) usage.used[column] = true;
+                } else if (usage.row_type != 0 and column < config.columns and functionRowType(context, rel) == usage.row_type) usage.used[column] = true;
+            }
             n.relation = @intCast(relation);
             n.column = @intCast(column);
             n.level = level;
