@@ -6667,7 +6667,9 @@ pub fn Parser(comptime config: types.Config) type {
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
                 if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else if (item.schema == null and self.tokens.dialect == .postgres and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "coalesce")) try self.arguments(.coalesce, false) else blk: {
+                        // func_expr_common_subexpr's COALESCE stands above;
+                        // any other name is a call.
                         self.from_call = true;
                         const call = try self.functionCall(item.name);
                         // `schema.f(...)`: the call names its schema, as

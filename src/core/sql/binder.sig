@@ -22974,6 +22974,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.function = item.function;
             p.series = series;
             p.ordinality = item.ordinality;
+            if (context.node(item.function).kind == .coalesce and ty == .record) return bindCoalescedRecord(context, id, item);
             // A series has no per-row expression; planning validation sees a
             // typed NULL placeholder (the generator reads `function`).
             try roomColumns(context, p, 1);
@@ -23121,6 +23122,32 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count += 1;
             }
             p.width = p.count;
+            return id;
+        }
+
+        /// COALESCE over records in FROM: the column definition list is the
+        /// row's shape, which every row is checked against as it is read
+        /// (tupledesc_match; Exec.recordColumns).
+        noinline fn bindCoalescedRecord(context: *const Context, id: u16, item: *const Ast.FromItem) Error!u16 {
+            if (item.column_aliases == none or !context.node(item.column_aliases).boolean) return coldefsRequired(context, item.name);
+            const p = &plansOf(context).items[id];
+            p.function = item.function;
+            p.ordinality = item.ordinality;
+            var alias = item.column_aliases;
+            var column: usize = 0;
+            while (alias != none) : (alias = context.node(alias).next) {
+                const definition = context.node(alias);
+                if (!definition.boolean or definition.star) return error.UnsupportedStatement;
+                try jsonSetColumn(context, p, column, toName(context, definition.name), definition.cast_type, definition.typmod);
+                column += 1;
+            }
+            if (item.ordinality) {
+                try jsonSetColumn(context, p, column, literalName("ordinality"), .int8, -1);
+                column += 1;
+            }
+            p.count = column;
+            p.width = column;
+            p.split_record = true;
             return id;
         }
 
@@ -23410,7 +23437,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (alias != none) : (alias = context.node(alias).next) {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
-                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .routine and anonymousRecordCall(context, p.function))) return failAt(context, error.Syntax, identStart(context.node(alias).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .none and p.split_record and p.function != none and context.node(p.function).kind == .coalesce) and !(p.series == .routine and anonymousRecordCall(context, p.function))) return failAt(context, error.Syntax, identStart(context.node(alias).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;

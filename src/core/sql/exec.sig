@@ -1271,10 +1271,27 @@ pub fn Exec(comptime config: types.Config) type {
                 const value = try E.eval(ctx, p.function);
                 if (value == .null_value) return;
                 if (value != .record) return error.TypeMismatch;
-                var reader = V.Records.Reader.init(value.record.slice());
+                const bytes = value.record.slice();
+                var reader = V.Records.Reader.init(bytes);
                 var field: V.Records.Field = .{};
+                // An anonymous record under a column definition list
+                // (tupledesc_match, execSRF.c).
+                const listed = self.pool.nodes[p.function].kind == .coalesce;
+                if (listed and V.Records.count(bytes) != columns) {
+                    const given = V.Records.count(bytes);
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                        .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ given, if (given == 1) "" else "s", columns });
+                    return error.TypeMismatch;
+                }
                 var column: usize = 0;
-                while (column < columns and reader.next(&field)) : (column += 1) target[column] = field.cell;
+                while (column < columns and reader.next(&field)) : (column += 1) {
+                    if (listed and types.typeOfData(field.data_type) != p.tys[column]) {
+                        if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                            .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), column + 1, types.sqlTypeName(types.dataTypeOf(p.tys[column])) });
+                        return error.TypeMismatch;
+                    }
+                    target[column] = field.cell;
+                }
             }
 
             fn partitionAncestorRows(self: *Query, p: *const B.Plan, ctx: *E.Context) Error!List {
