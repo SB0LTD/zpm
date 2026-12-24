@@ -966,6 +966,25 @@ fn mergePartialTriggers() !void {
     try run("DROP FUNCTION r16_mv1_fn()");
 }
 
+/// Sub-selects in the WHERE (and SET) of a DELETE / UPDATE on a view with
+/// INSTEAD rules (rules.sql shoelace_candelete, round 18): a correlated
+/// EXISTS reads the view's row.
+fn round18Views() !void {
+    try run("CREATE TABLE r18_sh (n text, c int)");
+    try run("INSERT INTO r18_sh VALUES ('a', 1), ('b', 0), ('c', 0)");
+    try run("CREATE VIEW r18_shv AS SELECT n, c FROM r18_sh");
+    try run("CREATE RULE r18_shv_d AS ON DELETE TO r18_shv DO INSTEAD DELETE FROM r18_sh WHERE n = old.n");
+    try run("CREATE RULE r18_shv_u AS ON UPDATE TO r18_shv DO INSTEAD UPDATE r18_sh SET c = new.c WHERE n = old.n");
+    try run("CREATE TABLE r18_cand (n text)");
+    try run("INSERT INTO r18_cand VALUES ('b')");
+    try run("UPDATE r18_shv SET c = (SELECT count(*) FROM r18_cand) + 5 WHERE n IN (SELECT n FROM r18_cand) OR n = 'c'");
+    try expect("SELECT n, c FROM r18_sh ORDER BY n", "a|1;b|6;c|6");
+    try run("DELETE FROM r18_shv WHERE EXISTS (SELECT * FROM r18_cand WHERE r18_cand.n = r18_shv.n)");
+    try expect("SELECT n, c FROM r18_sh ORDER BY n", "a|1;c|6");
+    try run("DROP VIEW r18_shv");
+    try run("DROP TABLE r18_sh, r18_cand");
+}
+
 /// Round 17 (views lane): sublinks over VALUES with a row operand, a
 /// written `<> ALL` and whole-row references in pg_get_viewdef
 /// (create_view's tt26v / tt17v); a rule qualification with EXISTS
@@ -1054,5 +1073,6 @@ pub fn main() !void {
     try wholeRowsRound16();
     try mergePartialTriggers();
     try round17Views();
+    try round18Views();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

@@ -51466,6 +51466,10 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
+            // Sub-selects in WHERE / SET run as updateRows' do (the view's
+            // rows stay below the floors viewRowList raised).
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
@@ -51488,6 +51492,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, joined == null, &ctx);
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             for (0..rows.count) |index| {
