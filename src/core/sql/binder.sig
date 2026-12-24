@@ -31327,6 +31327,31 @@ pub fn Binder(comptime config: types.Config) type {
         /// Implicit casts whose two sides the engine's key lookups compare
         /// exactly (integers to numeric or float, float4 to float8, cidr to
         /// inet).
+        /// Whether the referencing column's value reaches the referenced
+        /// type only through a CREATE CAST function: a value of a type
+        /// made by CREATE TYPE (built-in pairs compare directly).
+        pub fn foreignCastNeeded(child: *const V.Column, parent: *const V.Column) bool {
+            return switch (child.data_type) {
+                .enum_value => parent.data_type != .enum_value or child.typmod != parent.typmod,
+                .record => parent.data_type != .record,
+                else => false,
+            };
+        }
+
+        /// ATAddForeignKeyConstraint's implicit coercion by a WITH FUNCTION
+        /// cast of one argument, which the RI checks then run.
+        fn foreignCast(context: *const Context, child: *const V.Column, parent: *const V.Column) bool {
+            if (!foreignCastNeeded(child, parent) or child.typmod <= 0) return false;
+            const set = context.routines orelse return false;
+            const target = valueTypeOid(types.typeOfData(parent.data_type), parent.typmod) orelse return false;
+            const cast = &set.casts[set.findCast(@intCast(child.typmod), target, context.snapshot) orelse return false];
+            if (cast.method != 'f' or !cast.applies('i')) return false;
+            for (set.routines[0..set.routines_end]) |*routine| {
+                if (routine.live and routine.oid == cast.function and routine.stamp.visible(context.snapshot)) return routine.arg_count == 1;
+            }
+            return false;
+        }
+
         fn foreignWidening(child: types.Type, parent: types.Type) bool {
             const integer = child == .int2 or child == .int4 or child == .int8;
             return switch (parent) {
@@ -31559,7 +31584,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Two enum columns compare only within one enum type (its
                 // OID is the column typmod).
                 const other_enum = a == .enum_value and b == .enum_value and columns[child].typmod != parent_columns[key].typmod;
-                if ((a != b and !integral and !textual and !foreignWidening(a, b)) or other_enum) {
+                if (((a != b and !integral and !textual and !foreignWidening(a, b)) or other_enum) and !foreignCast(context, &columns[child], &parent_columns[key])) {
                     var a_buffer: [64]u8 = undefined;
                     var b_buffer: [64]u8 = undefined;
                     const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");

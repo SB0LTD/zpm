@@ -36769,7 +36769,12 @@ pub fn Database(comptime config: Config) type {
                 // An added FOREIGN KEY: every existing row must reference a row.
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .foreign or !alter.check_constraint[position]) continue;
-                    if (!try self.foreignKeySkippedReport(table, constraint, cells)) self.referencedRow(slot, index, constraint, cells, snap) catch |err| {
+                    if (try self.foreignKeySkippedReport(table, constraint, cells)) continue;
+                    if (self.castForeignKey(table, constraint, snap)) |parent_index| {
+                        if (!try self.castReference(table, constraint, parent_index, cells, snap)) return self.foreignKeyViolation(table, constraint, cells, snap);
+                        continue;
+                    }
+                    self.referencedRow(slot, index, constraint, cells, snap) catch |err| {
                         if (err == error.ForeignKeyViolation) return self.foreignKeyViolation(table, constraint, cells, snap);
                         return err;
                     };
@@ -38686,7 +38691,16 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
-                if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
+                if (old) |previous| {
+                    if (self.castForeignKey(table, constraint, snap)) |parent_index| {
+                        // ri_CompareWithCast converts both keys first.
+                        var before: E.Row = undefined;
+                        var after: E.Row = undefined;
+                        try self.castKey(table, constraint, parent_index, previous, &before, snap);
+                        try self.castKey(table, constraint, parent_index, cells, &after, snap);
+                        if (!S.keyChanged(constraint, &before, &after)) continue;
+                    } else if (!S.keyChanged(constraint, previous, cells)) continue;
+                }
                 const skipped = self.foreignKeySkippedReport(table, constraint, cells) catch |err| {
                     // A deferred MATCH FULL mix fails at COMMIT.
                     if (!constraint.deferrable) return err;
@@ -38707,6 +38721,87 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// Whether a referencing key column reaches the referenced type
+        /// through a cast function (B.foreignCastNeeded).
+        fn castsKey(table: *const S.Table, constraint: *const S.Constraint, parent: *const S.Table) bool {
+            for (constraint.keyColumns(), constraint.refColumns()) |child, key| {
+                if (B.foreignCastNeeded(&table.columns[child], &parent.columns[key])) return true;
+            }
+            return false;
+        }
+
+        /// The referenced table of a foreign key castsKey holds for.
+        fn castForeignKey(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, snap: Snapshot) ?usize {
+            for (constraint.keyColumns()) |child| {
+                const data_type = table.columns[child].data_type;
+                if (data_type == .enum_value or data_type == .record) break;
+            } else return null;
+            const parent = self.visibleTableSlot(constraint.ref_oid, snap) orelse return null;
+            return if (castsKey(table, constraint, &self.tables[parent])) parent else null;
+        }
+
+        /// `cells` with its key converted to the referenced types by the
+        /// cast functions, as the running role (EXECUTE is checked).
+        noinline fn castKey(self: *Self, table: *const S.Table, constraint: *const S.Constraint, parent_index: usize, cells: *const E.Row, out: *E.Row, snap: Snapshot) Error!void {
+            out.* = cells.*;
+            const parent = &self.tables[parent_index];
+            const saved_snap = self.routine_snap;
+            self.routine_snap = snap;
+            defer self.routine_snap = saved_snap;
+            for (constraint.keyColumns(), constraint.refColumns()) |child, key| {
+                const column = &table.columns[child];
+                const target = &parent.columns[key];
+                if (!B.foreignCastNeeded(column, target) or cells[child] == .null_value) continue;
+                const target_oid = if (columnTypeOid(target) != 0) columnTypeOid(target) else types.typeOid(target.data_type);
+                const cast = self.objects.findCast(@intCast(column.typmod), target_oid, snap) orelse return error.UndefinedFunction;
+                const function = self.objects.casts[cast].function;
+                const index = for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, position| {
+                    if (routine.live and routine.oid == function and routine.stamp.visible(snap)) break position;
+                } else return error.UndefinedFunction;
+                const args = [1]V.Cell{cells[child]};
+                try routineHookCall(self, index, &args, 1, &out[child]);
+            }
+        }
+
+        /// RI_FKey_check for such a key: the query converts it, as the
+        /// referenced table's owner and under its own error context line.
+        noinline fn castReference(self: *Self, table: *const S.Table, constraint: *const S.Constraint, parent_index: usize, cells: *const E.Row, snap: Snapshot) Error!bool {
+            const parent = &self.tables[parent_index];
+            var text: [1024]u8 = undefined;
+            var query: ContextWriter = .{ .out = &text };
+            self.referenceQuery(&query, table, constraint, parent);
+            try self.routineContextEnter(.{ .kind = .statement, .source = text[0..query.len] });
+            defer self.routineContextLeave();
+            const role = self.session.role;
+            self.session.role = self.catalog_objects.owner(parent.oid, snap);
+            defer self.session.role = role;
+            var converted: E.Row = undefined;
+            try self.castKey(table, constraint, parent_index, cells, &converted, snap);
+            return (try self.referencedReference(parent_index, constraint, constraint.refColumns(), &converted, constraint.keyColumns(), snap)).lookup != .missing;
+        }
+
+        /// ri_triggers.c's query text of that check.
+        fn referenceQuery(self: *Self, out: *ContextWriter, table: *const S.Table, constraint: *const S.Constraint, parent: *const S.Table) void {
+            out.add("SELECT 1 FROM ");
+            if (parent.relkind != 'p') out.add("ONLY ");
+            out.add("\"");
+            out.add(self.namespaceName(parent.namespace));
+            out.add("\".\"");
+            out.add(parent.name.slice());
+            out.add("\" x");
+            for (constraint.keyColumns(), constraint.refColumns(), 1..) |child, key, position| {
+                const target = &parent.columns[key];
+                out.add(if (position == 1) " WHERE \"" else " AND \"");
+                out.add(target.name.slice());
+                out.add("\" OPERATOR(pg_catalog.=) $");
+                out.number(position);
+                if (!B.foreignCastNeeded(&table.columns[child], target)) continue;
+                out.add("::pg_catalog.");
+                out.add(@tagName(types.typeOfData(target.data_type)));
+            }
+            out.add(" FOR KEY SHARE OF x");
+        }
+
         fn referencedRow(self: *Self, slot: u16, table_index: usize, constraint: *const S.Constraint, cells: *const E.Row, snap: Snapshot) Error!void {
             const table = &self.tables[table_index];
             if (constraint.ref_oid == table.oid) {
@@ -38719,6 +38814,9 @@ pub fn Database(comptime config: Config) type {
             }
             const parent_index = if (constraint.ref_oid == table.oid) table_index else (self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation);
             if (parent_index != table_index) try self.lockTable(slot, parent_index, .access_share);
+            // A key a cast function converts is checked when the statement
+            // ends, as the AFTER trigger does: the function may write.
+            if (castsKey(table, constraint, &self.tables[parent_index])) return error.ForeignKeyViolation;
             const located = try self.referencedReference(parent_index, constraint, constraint.refColumns(), cells, constraint.keyColumns(), snap);
             const row_table = located.table;
             if (row_table != parent_index and row_table != table_index) try self.lockTable(slot, row_table, .access_share);
@@ -38899,12 +38997,24 @@ pub fn Database(comptime config: Config) type {
                 self.ri_pairs[index].end = tx.write_len;
             };
             const root = self.foreignKeyRoot(child_index, constraint, snap);
+            const cast_parent = self.castForeignKey(child, constraint, snap);
             var version: u32 = 0;
             while (version < child.version_high) : (version += 1) {
                 const entry = &child.versions[version];
                 if (entry.rowLink() == 0) continue;
                 var equal = true;
-                for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
+                if (cast_parent) |parent_index| {
+                    var latest = snap;
+                    latest.csn = @max(latest.csn, self.csn);
+                    if (S.visibleAt(child, entry.rowSlot(), latest) != version) continue;
+                    var stored: E.Row = undefined;
+                    var converted: E.Row = undefined;
+                    S.copyVersionRow(child, version, &stored);
+                    try self.castKey(child, constraint, parent_index, &stored, &converted, snap);
+                    for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
+                        if (converted[column] == .null_value or keyOrder(&converted[column], &old[key]) != 0) equal = false;
+                    }
+                } else for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
                     var temporary: V.Cell = undefined;
                     const stored = S.borrowVersionCell(child, version, column, &temporary);
                     if (stored.* == .null_value or keyOrder(stored, &old[key]) != 0) equal = false;
@@ -39249,6 +39359,10 @@ pub fn Database(comptime config: Config) type {
                     .foreign => {
                         if (try self.foreignKeySkippedReport(table, constraint, cells)) continue;
                         const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
+                        if (castsKey(table, constraint, &self.tables[parent_index])) {
+                            if (!try self.castReference(table, constraint, parent_index, cells, snap)) return self.foreignKeyViolation(table, constraint, cells, snap);
+                            continue;
+                        }
                         if ((try self.referencedReference(parent_index, constraint, constraint.refColumns(), cells, constraint.keyColumns(), snap)).lookup == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },
                     else => {},
@@ -39356,6 +39470,20 @@ pub fn Database(comptime config: Config) type {
             } else if (self.referencedKey(self.tableSlotOf(referenced), constraint.refColumns(), old, constraint.refColumns(), snap).lookup != .missing) return;
             if (constraint.period == 'f') {
                 if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
+                return;
+            }
+            if (self.castForeignKey(child, constraint, snap)) |parent_index| {
+                var stored: E.Row = undefined;
+                var converted: E.Row = undefined;
+                for (0..child.row_high) |row| {
+                    if (child.rows[row].newest == 0) continue;
+                    S.copyVersionRow(child, S.visibleAt(child, row, snap) orelse continue, &stored);
+                    try self.castKey(child, constraint, parent_index, &stored, &converted, snap);
+                    const equal = for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
+                        if (converted[column] == .null_value or keyOrder(&converted[column], &old[key]) != 0) break false;
+                    } else true;
+                    if (equal) return self.referencedViolation(referenced, removed, child, constraint, old, action == .restrict, snap);
+                }
                 return;
             }
             if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
