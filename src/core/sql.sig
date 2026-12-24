@@ -53878,6 +53878,48 @@ pub fn Database(comptime config: Config) type {
             return pool.add(n);
         }
 
+        /// View column `column`'s expression as a tree of its own: a copy,
+        /// or for one holding a sub-select (whose blocks copyTree does not
+        /// copy) the definition parsed again, as viewCheckWhere does.
+        fn viewColumnTree(self: *Self, view: usize, shape: *const ViewShape, text: *RewriteText, column: usize) Error!u16 {
+            const pool = self.workspace.pool();
+            const source_node = shape.columns[column];
+            if (!whereHasSubquery(pool, source_node)) return copyTree(pool, source_node);
+            const again = try self.viewShape(view, text, false);
+            if (column >= again.count or again.plain[column]) return error.UnsupportedStatement;
+            const fresh = again.columns[column];
+            pool.nodes[fresh].next = ast.none;
+            return fresh;
+        }
+
+        /// The select list, WHERE and HAVING of a sub-select with no FROM
+        /// items under `id`: every column there reads the outer row (the
+        /// view's base relation), so requalify / qualifyBare reach them.
+        fn outerBlockColumns(pool: *A.Pool, id: u16, qualifier: ast.Ident, bare_only: bool, depth: usize) void {
+            const n = &pool.nodes[id];
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {},
+                else => return,
+            }
+            if (depth == config.subqueries or n.integer < 0 or @as(u64, @intCast(n.integer)) >= pool.query_len) return;
+            const q = &pool.queries[@intCast(n.integer)];
+            if (q.item_count != 0 or q.set_op != .none or q.values != ast.none) return;
+            for (q.targets[0..q.count]) |item_target| if (!item_target.star) qualifyAt(pool, item_target.expr, qualifier, bare_only, depth + 1);
+            qualifyAt(pool, q.where, qualifier, bare_only, depth + 1);
+            qualifyAt(pool, q.having, qualifier, bare_only, depth + 1);
+        }
+
+        fn qualifyAt(pool: *A.Pool, id: u16, qualifier: ast.Ident, bare_only: bool, depth: usize) void {
+            if (id == ast.none) return;
+            const n = &pool.nodes[id];
+            if (n.kind == .column and !n.star and (!bare_only or n.qualifier.len == 0)) n.qualifier = qualifier;
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) qualifyAt(pool, item, qualifier, bare_only, depth);
+            }
+            outerBlockColumns(pool, id, qualifier, bare_only, depth);
+        }
+
         fn copyChain(pool: *A.Pool, head: u16) Error!u16 {
             var first: u16 = ast.none;
             var last: u16 = ast.none;
@@ -54041,7 +54083,7 @@ pub fn Database(comptime config: Config) type {
                             if (!mine and returningImage(text.bytes[0..text.len], list, n.qualifier)) {
                                 for (0..shape.count) |column| {
                                     if (out.len == config.columns) return error.ColumnCapacity;
-                                    const expr = try self.imageColumn(text, shape, column, n.qualifier, true);
+                                    const expr = try self.imageColumn(text, view, shape, column, n.qualifier, true);
                                     try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                                 }
                                 continue;
@@ -54057,7 +54099,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     for (0..shape.count) |column| {
                         if (out.len == config.columns) return error.ColumnCapacity;
-                        const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try copyTree(self.workspace.pool(), shape.columns[column]);
+                        const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try self.viewColumnTree(view, shape, text, column);
                         self.workspace.pool().nodes[expr].next = ast.none;
                         // Beside a MERGE's sources the columns name the target.
                         if (self.view_qualifier) |q| {
@@ -54106,7 +54148,7 @@ pub fn Database(comptime config: Config) type {
         /// column qualified with the image, else the column's expression
         /// over it, NULL when the action has no such image (`wrap`; as
         /// PostgreSQL's ReturningExpr).
-        fn imageColumn(self: *Self, text: *RewriteText, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
+        fn imageColumn(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, column: usize, image: ast.Ident, wrap: bool) Error!u16 {
             const pool = self.workspace.pool();
             const source_node = shape.columns[column];
             if (shape.plain[column]) {
@@ -54115,7 +54157,7 @@ pub fn Database(comptime config: Config) type {
                 pool.nodes[id].next = ast.none;
                 return id;
             }
-            const copy = try copyTree(pool, source_node);
+            const copy = try self.viewColumnTree(view, shape, text, column);
             requalify(pool, copy, image);
             return if (wrap) self.imagePresent(text, image, copy) else copy;
         }
@@ -54132,12 +54174,12 @@ pub fn Database(comptime config: Config) type {
 
         /// The whole-row `old` / `new` of a view: ROW() of the view's
         /// columns over the image, NULL without it.
-        fn imageRow(self: *Self, text: *RewriteText, shape: *const ViewShape, image: ast.Ident) Error!u16 {
+        fn imageRow(self: *Self, text: *RewriteText, view: usize, shape: *const ViewShape, image: ast.Ident) Error!u16 {
             const pool = self.workspace.pool();
             var head: u16 = ast.none;
             var last: u16 = ast.none;
             for (0..shape.count) |column| {
-                const item = try self.imageColumn(text, shape, column, image, false);
+                const item = try self.imageColumn(text, view, shape, column, image, false);
                 if (last == ast.none) head = item else pool.nodes[last].next = item;
                 last = item;
             }
@@ -54168,14 +54210,14 @@ pub fn Database(comptime config: Config) type {
                     // Not a view column (tableoid of a view below): the
                     // base relation's own, or its binder's error.
                     const column = named orelse return;
-                    const replaced = try self.imageColumn(text, shape, column, n.qualifier, true);
+                    const replaced = try self.imageColumn(text, view, shape, column, n.qualifier, true);
                     pool.nodes[id] = pool.nodes[replaced];
                     pool.nodes[id].next = n.next;
                     if (alias) |slot| slot.* = try text.ident(table.columns[column].name.slice());
                     return;
                 }
                 if (n.qualifier.len == 0 and named == null and returningImage(text.bytes[0..text.len], list, n.name)) {
-                    const replaced = try self.imageRow(text, shape, n.name);
+                    const replaced = try self.imageRow(text, view, shape, n.name);
                     pool.nodes[id] = pool.nodes[replaced];
                     pool.nodes[id].next = n.next;
                     if (alias) |slot| slot.* = n.name;
@@ -54990,24 +55032,12 @@ pub fn Database(comptime config: Config) type {
 
         /// Unqualified column references under `id` read relation `qualifier`.
         fn qualifyBare(pool: *A.Pool, id: u16, qualifier: ast.Ident) void {
-            if (id == ast.none) return;
-            const n = &pool.nodes[id];
-            if (n.kind == .column and !n.star and n.qualifier.len == 0) n.qualifier = qualifier;
-            for ([_]u16{ n.a, n.b, n.c }) |child| {
-                var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) qualifyBare(pool, item, qualifier);
-            }
+            qualifyAt(pool, id, qualifier, true, 0);
         }
 
         /// Every column reference under `id` reads relation `qualifier`.
         fn requalify(pool: *A.Pool, id: u16, qualifier: ast.Ident) void {
-            if (id == ast.none) return;
-            const n = &pool.nodes[id];
-            if (n.kind == .column and !n.star) n.qualifier = qualifier;
-            for ([_]u16{ n.a, n.b, n.c }) |child| {
-                var item = child;
-                while (item != ast.none) : (item = pool.nodes[item].next) requalify(pool, item, qualifier);
-            }
+            qualifyAt(pool, id, qualifier, false, 0);
         }
 
         fn andWhere(self: *Self, view_where: u16, where: u16) Error!u16 {
