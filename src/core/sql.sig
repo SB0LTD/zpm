@@ -13565,9 +13565,9 @@ pub fn Database(comptime config: Config) type {
                     try appendQuoted(&text, &used, table.name.slice());
                     switch (action.kind) {
                         .add => {
+                            // ADD ATTRIBUTE's span is the attribute name
+                            // and its type, as written.
                             try appendText(&text, &used, " ADD COLUMN ");
-                            try appendQuoted(&text, &used, name.slice());
-                            try appendText(&text, &used, " ");
                             try appendText(&text, &used, source[action.type_span.start..][0..action.type_span.len]);
                         },
                         .drop => {
