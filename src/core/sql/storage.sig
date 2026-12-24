@@ -6105,9 +6105,18 @@ pub fn Storage(comptime config: types.Config) type {
             return version;
         }
 
+        /// A version slot as PostgreSQL's heap places tuples without VACUUM
+        /// (the ctid systemValues shows): past the high-water mark while
+        /// it has room, a reclaimed slot only once it is full; a table
+        /// holding no version starts again at slot 0 (TRUNCATE's new
+        /// storage once its old versions are reclaimed).
         fn allocVersion(table: *Table) u32 {
+            if (table.version_used == 0) {
+                table.version_high = 0;
+                table.version_free = 0;
+            }
             table.version_used += 1;
-            if (table.version_free != 0) {
+            if (table.version_free != 0 and table.version_high == table.versions.len) {
                 const version = table.version_free - 1;
                 table.version_free = table.versions[version].olderLink();
                 return version;

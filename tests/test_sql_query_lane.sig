@@ -692,6 +692,21 @@ fn queryLane18() !void {
     try db.execute("DROP TABLE ag18", &result);
 }
 
+/// Round 19 (query lane): ctid follows PostgreSQL's heap without VACUUM:
+/// a new version takes the next position, not a reclaimed one, and a
+/// truncated table starts again at (0,1) (returning.sql after TRUNCATE).
+fn queryLane19() !void {
+    try db.execute("CREATE TABLE ct19 (a int)", &result);
+    try db.execute("INSERT INTO ct19 VALUES (1), (2), (3)", &result);
+    try db.execute("DELETE FROM ct19 WHERE a = 2", &result);
+    try rows("INSERT INTO ct19 VALUES (4) RETURNING ctid", &.{"(0,4)"});
+    try rows("UPDATE ct19 SET a = 5 WHERE a = 4 RETURNING old.ctid, new.ctid", &.{"(0,4)|(0,5)"});
+    try db.execute("TRUNCATE ct19", &result);
+    try db.execute("INSERT INTO ct19 VALUES (1), (2), (3)", &result);
+    try rows("INSERT INTO ct19 VALUES (4) RETURNING ctid", &.{"(0,4)"});
+    try db.execute("DROP TABLE ct19", &result);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -714,6 +729,7 @@ pub fn main() !void {
     try queryLane16();
     try queryLane17();
     try queryLane18();
+    try queryLane19();
     try mergeSubPartitions();
     try mergeReturningCells();
     try mergeReturningSubqueries();
