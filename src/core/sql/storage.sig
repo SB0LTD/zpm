@@ -1632,6 +1632,20 @@ pub fn Storage(comptime config: types.Config) type {
         /// reloptions order (PostgreSQL keeps them as written): set when
         /// security_invoker precedes security_barrier.
         pub const view_invoker_first: u8 = 16;
+        /// Table.view_flags of a table (never durable): some row's virtual
+        /// generated column failed to compute and is stored NULL, so reads
+        /// of the table compute its virtual columns (PostgreSQL raises the
+        /// error when such a column is read).
+        pub const virtual_errors: u8 = 128;
+
+        /// Replay of a row: its NULL virtual column may be one that failed
+        /// (the log does not say), so reads compute it.
+        pub fn noteVirtualNulls(table: *Table, cells: []const V.Cell) void {
+            if (table.view_flags & virtual_errors != 0) return;
+            for (table.columns[0..@min(table.column_count, cells.len)], cells[0..@min(table.column_count, cells.len)]) |*column, *cell| {
+                if (column.virtual and cell.* == .null_value) table.view_flags |= virtual_errors;
+            }
+        }
 
         /// INHERITS parents of one table beyond the first (PostgreSQL has
         /// no limit; inherit.sql and test_setup use up to three).
@@ -3290,7 +3304,9 @@ pub fn Storage(comptime config: types.Config) type {
                 table.primary_column = index;
             };
             setConstraints(table, constraints);
+            const failed = table.view_flags & virtual_errors;
             setExtras(table, extras);
+            table.view_flags |= failed;
         }
 
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
@@ -3318,7 +3334,9 @@ pub fn Storage(comptime config: types.Config) type {
                 table.primary_column = index;
             };
             setConstraints(table, constraints);
+            const failed = table.view_flags & virtual_errors;
             setExtras(table, extras);
+            table.view_flags |= failed;
             rebuildIndexes(table);
             rebuildHints(table);
         }

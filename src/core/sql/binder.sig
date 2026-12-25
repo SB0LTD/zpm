@@ -4997,6 +4997,15 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
                 .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
+                .pg_relation_filenode => {
+                    // A regclass argument: an untyped literal is a name.
+                    if (count == 1 and context.node(args[0]).ty == .unknown) args[0] = try regArgument(context, args[0], .regclass);
+                    return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .oid);
+                },
+                .pg_filenode_relation => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid }, .oid);
+                    n.reg = .regclass;
+                },
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     // A regclass argument: an untyped literal is a relation
                     // name (regclassin; 42P01 when missing).
@@ -10291,6 +10300,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // A routine parameter is a Param, no function call
                     // (an inlined SQL body's arguments; round 16).
                     .routine_param => {},
+                    // coerce_type runs the input function of a literal at
+                    // once: 'name'::regclass is a constant.
+                    .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {
+                        const literal = if (n.b == none) return false else context.node(n.b);
+                        if (literal.kind != .text_literal and !(literal.kind == .cast and context.node(literal.a).kind == .text_literal)) return false;
+                        return true;
+                    },
                     // A user routine counts when declared IMMUTABLE
                     // (contain_mutable_functions reads provolatile).
                     else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n) and
@@ -10427,7 +10443,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn simplifyGenerated(context: *const Context, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
-            if (n.kind == .column) return;
+            if (n.kind == .column or n.kind == .catalog_tableoid) return;
             if (n.kind == .case_expr) {
                 try simplifyGenerated(context, n.a);
                 const known = n.a == none or generatedConstant(context, n.a);
@@ -14168,7 +14184,13 @@ pub fn Binder(comptime config: types.Config) type {
                 try context.pool.raise(cast_id, id);
                 return cast_id;
             };
+            if (target == .oid and column.typmod < -1) {
+                const kind = ast.regKind(column.typmod);
+                if (kind != .none and (ty == .unknown or ty == .text or ty == .name or ty == .varchar)) return regAssignment(context, id, kind);
+            }
             if (ty == .unknown) {
+                // int2vectorin / oidvectorin read the literal.
+                if (vectorTypmod(column.typmod) and types.isArray(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
                 // A user base type's input routine is its typmod's (the
                 // type OID): the literal reads through it.
@@ -14196,6 +14218,26 @@ pub fn Binder(comptime config: types.Config) type {
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// A string assigned to a reg type column: read by the type's input
+        /// function, in place (a list holding `id` keeps it).
+        fn regAssignment(context: *const Context, id: u16, reg: ast.Reg) Error!u16 {
+            if (context.node(id).kind == .null_literal) {
+                try coerce(context, id, .oid);
+                return id;
+            }
+            if (context.node(id).ty == .varchar) {
+                const text = try convert(context, id, .text, -1, .assignment);
+                if (text != id) return regArgument(context, text, reg);
+            }
+            const inner = try context.pool.add(context.node(id).*);
+            const next = context.node(id).next;
+            const call = try regArgument(context, inner, reg);
+            context.node(id).* = context.node(call).*;
+            context.node(id).next = next;
+            try context.pool.raise(id, inner);
+            return id;
         }
 
         /// transformAssignedExpr's 42804 when no assignment cast exists:
@@ -14776,6 +14818,93 @@ pub fn Binder(comptime config: types.Config) type {
             if (collation.collatable(ty)) return;
             var buffer: [64]u8 = undefined;
             return fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{typeNameText(ty, &buffer)}).raise();
+        }
+
+        /// One expression of CREATE STATISTICS (transformStatsStmt, then
+        /// CreateStatistics' checks), bound in place in the statement:
+        /// the column a bare reference names, or null with the text to
+        /// store appended to `out`. `several`: the statement lists more
+        /// than one element.
+        pub fn bindStatisticsExpression(context: *const Context, span: ast.Span, table: usize, several: bool, id_out: *u16, out: *V.Text) Error!?usize {
+            const entry = &context.tables[table];
+            const first_node = context.pool.len;
+            const id = try P.parseExpressionAt(context.source, span.start, span.start + span.len, context.pool);
+            try statisticsCalls(context, id);
+            const system = checkSystemColumn(context, id, entry) != null;
+            if (system) return fail(context, error.UnsupportedStatement).message("statistics creation on system columns is not supported", .{}).raise();
+            var seen: [config.columns]bool = @splat(false);
+            referencedColumns(context, id, entry.columns[0..entry.column_count], &seen);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
+            for (context.pool.nodes[first_node..context.pool.len]) |*n| {
+                if (n.kind == .catalog_tableoid) return fail(context, error.UnsupportedStatement).message("statistics creation on system columns is not supported", .{}).raise();
+            }
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| {
+                if (seen[position] and column.virtual) return virtualStatistics(context);
+            }
+            const n = context.node(id);
+            if (n.kind == .column and n.level == 0 and n.relation == 0) {
+                try statisticsColumn(context, table, n.column);
+                return n.column;
+            }
+            if (several) sortableType(n.ty) catch return fail(context, error.UnsupportedStatement)
+                .message("expression cannot be used in multivariate statistics because its type {s} has no default btree operator class", .{valueTypeName(context, n.ty, n.typmod)}).raise();
+            id_out.* = id;
+            if (out.len != 0) try appendText(out, "\x00");
+            try qualifiedCalls(context, context.source, span, first_node, out);
+            return null;
+        }
+
+        /// CreateStatistics' checks of a listed column.
+        pub fn statisticsColumn(context: *const Context, table: usize, position: usize) Error!void {
+            const column = &context.tables[table].columns[position];
+            if (column.virtual) return virtualStatistics(context);
+            const ty = types.typeOfData(column.data_type);
+            sortableType(ty) catch return fail(context, error.UnsupportedStatement)
+                .message("column \"{s}\" cannot be used in statistics because its type {s} has no default btree operator class", .{ column.name.slice(), valueTypeName(context, ty, column.typmod) }).raise();
+        }
+
+        fn virtualStatistics(context: *const Context) Error {
+            return fail(context, error.UnsupportedStatement).message("statistics creation on virtual generated columns is not supported", .{}).raise();
+        }
+
+        /// Whether two bound statistics expressions are equal.
+        pub fn sameStatisticsExpression(context: *const Context, a: u16, b: u16) bool {
+            return sameIndexExpr(context, a, b, 0);
+        }
+
+        /// EXPR_KIND_STATS_EXPRESSION's placement errors, at the call.
+        fn statisticsCalls(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in statistics expression", .{}).raise(),
+                else => {},
+            }
+            try statisticsCalls(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try statisticsCalls(context, item);
+            } else try statisticsCalls(context, n.b);
+            try statisticsCalls(context, n.c);
+            if ((n.kind != .aggregate and n.kind != .function) or n.name.len == 0) return;
+            const name = toName(context, n.name);
+            if (n.window != none) return failAt(context, error.WindowingError, callStart(n)).message("window functions are not allowed in statistics expressions", .{}).raise();
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return failAt(context, error.GroupingError, callStart(n)).message("aggregate functions are not allowed in statistics expressions", .{}).raise();
+            if (setReturningName(name.slice()))
+                return failAt(context, error.UnsupportedStatement, callStart(n)).message("set-returning functions are not allowed in statistics expressions", .{}).raise();
+        }
+
+        /// The columns (of `columns`, by name) stored expression `text`
+        /// names.
+        pub fn expressionColumns(context: *const Context, text: []const u8, columns: []const V.Column) Error![config.columns]bool {
+            return textColumns(context, text, columns);
+        }
+
+        /// Stored expression `text` with column `from` renamed.
+        pub fn renamedExpression(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            return renameReferences(text, from, to);
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -18412,9 +18541,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
-                // A regclass (regtype, ...) output column of a FROM item
+                // A regclass (regtype, ...) column of a table or FROM item
                 // keeps printing names.
-                if (n.ty == .oid and rel.table == null and rel.view == null) n.reg = ast.regKind(n.typmod);
+                if (n.ty == .oid and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
@@ -30316,6 +30445,21 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         if (merged_existing) continue;
                     }
+                    // A NOT NULL constraint the statement adds by name comes
+                    // before the key's own (transformIndexConstraints keeps
+                    // an explicitly named one).
+                    if (definition.kind == .primary) for (context.pool.namesOf(definition.columns)) |ident| {
+                        const key = toName(context, ident);
+                        const at = alterColumn(out, key.slice()) orelse continue;
+                        if (out.columns[at].not_null) continue;
+                        for (context.pool.actionsOf(alter.actions)) |*other| {
+                            if (other.* != .add_not_null) continue;
+                            const element = &other.add_not_null;
+                            if (element.name == null or element.no_inherit or element.not_valid or !types.same(toName(context, element.column).slice(), key.slice())) continue;
+                            try setNotNull(context, alter.only, &context.tables[found.slot], out, at, toName(context, element.name.?), false, false, .add);
+                            break;
+                        }
+                    };
                     // Bound in place (a failure fails the statement); only
                     // the NOT NULL flags are kept to see which it sets.
                     const added = out.constraint_count;
@@ -30402,7 +30546,7 @@ pub fn Binder(comptime config: types.Config) type {
                         var parent_oids: [1 + S.more_parent_capacity]u32 = undefined;
                         if (parentsGiveNotNull(context, S.parentsOf(entry, &parent_oids), column.name.slice()))
                             return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
-                        if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
+                        if (inPrimaryKey(out, position)) return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is in a primary key", .{out.columns[position].name.slice()}).raise();
                         switch (column.default_kind) {
                             .identity_always, .identity_by_default => return error.Syntax,
                             else => {},
@@ -31206,7 +31350,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether two stored CHECK / DEFAULT texts are the same expression
         /// (blanks and outer parentheses aside).
-        fn sameExpressionText(a: []const u8, b: []const u8) bool {
+        pub fn sameExpressionText(a: []const u8, b: []const u8) bool {
             const x = trimParens(a);
             const y = trimParens(b);
             var i: usize = 0;
@@ -33394,12 +33538,19 @@ pub fn Binder(comptime config: types.Config) type {
             entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
-                context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else try relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name);
+                context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name) catch |err| {
+                // ATAddForeignKeyConstraint opens it by table_openrv.
+                if (err == error.TableNotFound) return relationMissingPlain(context, definition.ref_table.schema, definition.ref_table.name);
+                return err;
+            };
             const self_reference = namespace == out.namespace and types.same(referenced_name.slice(), out.name.slice());
             var parent_columns: []const V.Column = columns;
             var parent: ?*const S.Table = null;
             if (!self_reference) {
-                const slot = try resolveQualified(context, definition.ref_table.schema, definition.ref_table.name);
+                const slot = resolveQualified(context, definition.ref_table.schema, definition.ref_table.name) catch |err| {
+                    if (err == error.TableNotFound) return relationMissingPlain(context, definition.ref_table.schema, definition.ref_table.name);
+                    return err;
+                };
                 const table = &context.tables[slot];
                 // A partitioned table is referenced through its partitions.
                 if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
@@ -35016,7 +35167,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A partition key element as a column for coercion and messages
         /// (the column, else its type under the expression's text).
-        fn partitionKeyColumn(entry: *const S.Table, position: usize) V.Column {
+        fn partitionKeyColumn(context: *const Context, entry: *const S.Table, position: usize) V.Column {
             const key = entry.partition.keys[position];
             if (key != S.expression_key) return entry.columns[key];
             var column: V.Column = .{ .data_type = entry.partition.key_types[position] };
@@ -35027,6 +35178,15 @@ pub fn Binder(comptime config: types.Config) type {
             }
             var text: []const u8 = "";
             for (0..ordinal + 1) |_| text = parts.next() orelse "";
+            // A row value key: its composite type.
+            if (column.data_type == .record) {
+                const index = findTableOid(context, entry.oid) orelse return column;
+                var sources: [S.partition_keys][]const u8 = undefined;
+                var roots: [S.partition_keys]u16 = undefined;
+                var key_types: [S.partition_keys]ast.Type = undefined;
+                const count = bindPartitionKeyExpressions(context, index, &entry.partition, &sources, &roots, &key_types) catch 0;
+                if (ordinal < count) column.typmod = context.node(roots[ordinal]).typmod;
+            }
             column.name.len = @min(text.len, column.name.bytes.len);
             @memcpy(column.name.bytes[0..column.name.len], text[0..column.name.len]);
             return column;
@@ -35075,7 +35235,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .list => {
                     if (strategy != .list) return failAt(context, error.InvalidTableDefinition, spec.start).message("invalid bound specification for a {s} partition", .{label}).raise();
                     bound.bound = .list;
-                    const key = partitionKeyColumn(entry, 0);
+                    const key = partitionKeyColumn(context, entry, 0);
                     for (spec.values[0..spec.count], spec.starts[0..spec.count]) |id, start| {
                         const cell = try partitionBoundValue(context, &empty, id, start, &key);
                         // Duplicate values are kept once.
@@ -35111,7 +35271,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 try bound.push(&absent);
                                 continue;
                             }
-                            const key = partitionKeyColumn(entry, position);
+                            const key = partitionKeyColumn(context, entry, position);
                             const cell = try partitionBoundValue(context, &empty, spec.values[at], spec.starts[at], &key);
                             if (cell == .null_value) return fail(context, error.InvalidTableDefinition).message("cannot specify NULL in range bound", .{}).raise();
                             try bound.push(&cell);
@@ -35162,7 +35322,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// evaluated (a NULL is kept: LIST allows it, RANGE rejects it).
         fn partitionBoundValue(context: *const Context, scope: *const Scope, id: u16, start: u32, column: *const V.Column) Error!V.Cell {
             try partitionBoundShape(context, id, start);
-            try typeExpr(context, scope, id);
+            typeExpr(context, scope, id) catch |err| {
+                // `(1+1) COLLATE c` over a type without collations: at the
+                // COLLATE keyword.
+                if (err == error.TypeMismatch) if (context.report) |report| if (report.active and report.position == 0 and std.mem.startsWith(u8, report.text(.message), "collations are not supported")) {
+                    if (collateKeyword(context.source, start)) |at| report.at(at);
+                };
+                return err;
+            };
             const assigned = assignment(context, id, column) catch |err| switch (err) {
                 error.TypeMismatch, error.CannotCoerce, error.UndefinedFunction => {
                     var buffer: [64]u8 = undefined;

@@ -1500,14 +1500,15 @@ fn statisticsDefinitions() !void {
     try sameState(&.{ discovery, ordinal });
     // pg_get_statisticsobjdef (ruleutils.c): the kinds only when some are
     // off; NULL for an OID that is no statistics object (rules.out).
-    try expect("SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext ORDER BY stxnamespace::regnamespace::text", "CREATE STATISTICS handoff.s ON \"B Col\", c FROM public.stats_tbl;CREATE STATISTICS public.s (ndistinct, mcv) ON a, \"B Col\" FROM public.stats_tbl");
+    try expect("SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext ORDER BY stxnamespace::regnamespace::text", "CREATE STATISTICS handoff.s ON \"B Col\", c FROM stats_tbl;CREATE STATISTICS public.s (ndistinct, mcv) ON a, \"B Col\" FROM stats_tbl");
     try expect("SELECT pg_get_statisticsobjdef(0)", "NULL");
     try run("CREATE STATISTICS IF NOT EXISTS s ON a,c FROM stats_tbl");
     try rejects("CREATE STATISTICS s ON a,c FROM stats_tbl", error.DuplicateObject, discovery, original);
     try rejects("CREATE STATISTICS dup ON a,a FROM stats_tbl", error.DuplicateColumn, discovery, original);
     try rejects("CREATE STATISTICS single ON a FROM stats_tbl", error.InvalidObjectDefinition, discovery, original);
     try rejects("CREATE STATISTICS wrong ON absent,c FROM stats_tbl", error.ColumnNotFound, discovery, original);
-    try rejects("CREATE STATISTICS expr ON (a + 1), c FROM stats_tbl", error.UnsupportedStatement, discovery, original);
+    // An expression reads this table's columns only (42703).
+    try rejects("CREATE STATISTICS expr ON (absent + 1), c FROM stats_tbl", error.ColumnNotFound, discovery, original);
     try rejects("ALTER STATISTICS s SET STATISTICS -2", error.InvalidParameterValue, discovery, original);
     try rejects("DROP SCHEMA handoff RESTRICT", error.DependentObjects, discovery, original);
     try rejects("DROP STATISTICS s, no_such_stats", error.UndefinedObject, discovery, original);

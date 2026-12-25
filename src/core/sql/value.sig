@@ -248,7 +248,10 @@ pub const LargeObjectFileHook = struct {
 };
 
 pub const VisibleKind = enum { opfamily, opclass, operator, conversion, ts_config, ts_dict, ts_parser, ts_template, statistics_obj, collation };
-pub const SizeKind = enum { relation, table, indexes, total };
+/// `filenode`: a relation's file number (its OID; null without storage);
+/// `filenode_relation`: the relation of a file number (null for none or a
+/// temporary one).
+pub const SizeKind = enum { relation, table, indexes, total, filenode, filenode_relation };
 
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
@@ -586,6 +589,38 @@ pub fn regOutput(session: *const Session, reg: ast.Reg, oid: u32, out: []u8) Err
         .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
         else => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(reg), oid, out) else null,
     };
+}
+
+/// The input function of a reg type (regclassin, ...) for a value read as
+/// text: an OID in digits, `-` (no object) or a name the session's catalog
+/// hooks look up.
+pub fn regInput(session: *const Session, reg: ast.Reg, input: []const u8) Error!u32 {
+    if (std.mem.eql(u8, input, "-")) return 0;
+    if (input.len != 0 and std.mem.indexOfNone(u8, input, "0123456789") == null)
+        return std.fmt.parseInt(u32, input, 10) catch error.NumericValueOutOfRange;
+    if (reg == .regtype) {
+        try regtypeNameCheck(session, input);
+        if (types.typeByName(input)) |data_type| return types.typeOid(data_type);
+    }
+    const hook = session.sequences orelse return error.UnsupportedStatement;
+    const found: ?u32 = switch (reg) {
+        .none => null,
+        .regclass => blk: {
+            const oid = try hook.call(hook.ptr, .regclass, input, 0, 0, true);
+            break :blk if (oid < 0) null else @intCast(oid);
+        },
+        .regtype => blk: {
+            if (hook.type_oid) |lookup| {
+                const oid = lookup(hook.ptr, input) catch |err| if (err == error.UndefinedObject) null else return err;
+                if (oid) |known| break :blk known;
+            }
+            break :blk types.regtypeInput(input) catch null;
+        },
+        .regnamespace => if (hook.namespace_lookup) |lookup| try lookup(hook.ptr, input, true) else null,
+        .regprocedure => if (hook.procedure_lookup) |lookup| try lookup(hook.ptr, input, true) else null,
+        else => if (hook.reg_lookup) |lookup| try lookup(hook.ptr, @intFromEnum(reg), input, true) else null,
+    };
+    return found orelse error.UndefinedObject;
 }
 
 /// Read-only composite layouts (Session.composites).
@@ -1548,7 +1583,8 @@ pub fn Io(comptime config: types.Config) type {
                 var reader = V.Records.Reader.init(bytes);
                 var item: V.Records.Field = .{};
                 const found = while (sources.next()) |source| {
-                    if (!reader.next(&item)) break false;
+                    // A column added after the row was formed reads as NULL.
+                    if (!reader.next(&item)) item = .{ .data_type = types.typeFromOid(source.oid) orelse break false, .typmod = source.typmod };
                     if (std.mem.eql(u8, source.name, field.name)) break source.oid == field.oid;
                 } else false;
                 if (!found) {
@@ -2451,6 +2487,13 @@ pub fn Io(comptime config: types.Config) type {
             var value: numeric.Numeric = .{};
             value.setCoef(bits);
             return .{ .numeric = value };
+        }
+
+        /// parse() for a table column: a reg type column (typmod its
+        /// marker) reads names.
+        pub fn parseColumn(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            if (ty == .oid and ast.regKind(typmod) != .none) return .{ .integer = try regInput(session, ast.regKind(typmod), input) };
+            return parse(ty, typmod, input, session);
         }
 
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {

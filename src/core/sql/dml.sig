@@ -103,6 +103,9 @@ pub fn Dml(comptime config: types.Config) type {
             /// The NOT NULL pass waits (an UPDATE through a partitioned
             /// table: the row's partition is decided first, ExecUpdateAct).
             defer_not_null: bool = false,
+            /// The statement reads the row it writes (RETURNING): a virtual
+            /// column that fails to compute fails the statement.
+            reads_row: bool = false,
         };
 
         /// The bound CHECK constraints over an existing row (ALTER TABLE).
@@ -339,11 +342,35 @@ pub fn Dml(comptime config: types.Config) type {
                 var sub = ctx.*;
                 sub.source = column.expression.slice();
                 sub.row = cells;
-                const evaluated = try E.eval(&sub, id);
                 // A NULL is left to the row's NOT NULL pass, which names
                 // the column and the row (ExecConstraints).
-                cells[index] = try storeNullable(column, evaluated, ctx.session);
+                cells[index] = generatedCell(&sub, column, id) catch |err| blk: {
+                    if (!column.virtual or !virtualDeferred(ctx.session, table, derived, column, err)) return err;
+                    break :blk .null_value;
+                };
             }
+        }
+
+        fn generatedCell(sub: *const E.Context, column: *const V.Column, id: u16) Error!V.Cell {
+            const evaluated = try E.eval(sub, id);
+            return storeNullable(column, evaluated, sub.session);
+        }
+
+        /// PostgreSQL computes a virtual generated column when it is read:
+        /// a data error (class 22) there does not fail the write, unless a
+        /// constraint or RETURNING reads the column. The row stores NULL
+        /// and the table's reads compute the column (S.virtual_errors).
+        noinline fn virtualDeferred(session: *const value.Session, table: *const S.Table, derived: Derived, column: *const V.Column, err: Error) bool {
+            if (derived.reads_row or column.not_null or table.relkind != 'r') return false;
+            const state = messages.softInputState(err) orelse return false;
+            if (state[0] != '2' or state[1] != '2') return false;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .check and std.mem.indexOf(u8, constraint.expression.slice(), column.name.slice()) != null) return false;
+            }
+            if (session.report) |report| report.reset();
+            // The table is one of the database's own (bound by the statement).
+            @constCast(table).view_flags |= S.virtual_errors;
+            return true;
         }
 
         /// `values[c]` none or a default_value node takes the column default.

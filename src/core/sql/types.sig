@@ -1527,9 +1527,37 @@ pub const NominalColumnType = struct {
     representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary } = .scalar,
 };
 
+/// A column of a reg type (an OID whose typmod names the type), int2vector
+/// or oidvector: the typmod is ast.sig's marker.
+pub fn markedColumn(data_type: DataType, typmod: i32) bool {
+    const ast = @import("ast.sig");
+    if (data_type == .oid) return ast.regKind(typmod) != .none;
+    if (data_type == comptime arrayData(.smallint).?) return typmod == ast.int2vector_typmod;
+    if (data_type == comptime arrayData(.oid).?) return typmod == ast.oidvector_typmod;
+    return false;
+}
+
+/// The pg_type OID a marked column shows (0 for any other column).
+pub fn markedTypeOid(data_type: DataType, typmod: i32) u32 {
+    if (typmod >= -1 or !markedColumn(data_type, typmod)) return 0;
+    const ast = @import("ast.sig");
+    return switch (typmod) {
+        ast.int2vector_typmod => 22,
+        ast.oidvector_typmod => 30,
+        else => ast.regOid(ast.regKind(typmod)),
+    };
+}
+
+/// The pg_type OID of a column's type, built-in or marked.
+pub fn columnTypeOid(data_type: DataType, typmod: i32) u32 {
+    const marked = markedTypeOid(data_type, typmod);
+    return if (marked != 0) marked else typeOid(data_type);
+}
+
 /// The durable typmod constraints shared by table and composite definitions.
 /// An array's typmod belongs to its element type.
 pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32) bool {
+    if (typmod < -1 and markedColumn(data_type, typmod)) return true;
     return switch (elementData(data_type) orelse data_type) {
         .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
         .numeric => typmod == -1 or blk: {

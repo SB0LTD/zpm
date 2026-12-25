@@ -92,7 +92,7 @@ pub const Fn = enum(u8) {
     // (RamSQL keeps no relation files: 0 bytes), and the *_is_visible tests
     // of catalogs whose objects all live in pg_catalog.
     pg_notification_queue_usage, pg_char_to_encoding, pg_size_pretty,
-    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size,
+    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size, pg_relation_filenode, pg_filenode_relation,
     pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
     pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
     pg_statistics_obj_is_visible, pg_collation_is_visible,
@@ -216,6 +216,8 @@ const entries = [_]Entry{
     .{ .name = "pg_relation_size", .f = .pg_relation_size },
     .{ .name = "pg_total_relation_size", .f = .pg_total_relation_size },
     .{ .name = "pg_indexes_size", .f = .pg_indexes_size },
+    .{ .name = "pg_relation_filenode", .f = .pg_relation_filenode },
+    .{ .name = "pg_filenode_relation", .f = .pg_filenode_relation },
     .{ .name = "pg_opfamily_is_visible", .f = .pg_opfamily_is_visible },
     .{ .name = "pg_opclass_is_visible", .f = .pg_opclass_is_visible },
     .{ .name = "pg_operator_is_visible", .f = .pg_operator_is_visible },
@@ -1256,7 +1258,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// check_float8_array: a one-dimensional float8 array of `width`
-        /// non-NULL elements (XX000 otherwise).
+        /// non-NULL elements (.pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v'000 otherwise).
         fn float8State(ctx: *const E.Context, cell: *const V.Cell, width: usize, name: []const u8, out: *[6]f64) Error!void {
             const shape = V.Arrays.shape(cell.array.slice());
             if (shape.ndim != 1 or shape.dims[0] != width or shape.has_nulls)
@@ -1281,6 +1283,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 // pg_char_to_encoding: -1 for a name no encoding has.
                 .pg_char_to_encoding => return .{ .integer = if (catalog.encodingId(cells[0].text.slice())) |id| id else -1 },
                 .pg_size_pretty => return sizePretty(cells[0].integer),
+                // dbsize.c: the file a relation with storage has (NULL for
+                // a view, a partitioned table or no relation), and the
+                // relation a file belongs to (never a temporary one).
+                .pg_relation_filenode, .pg_filenode_relation => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const find = hook.relation_size orelse return error.UnsupportedStatement;
+                    const by_file = f == .pg_filenode_relation;
+                    const wanted = cells[@intFromBool(by_file)].integer;
+                    if (wanted == 0) return .null_value;
+                    // Everything lives in the default tablespace.
+                    if (by_file and cells[0].integer != 0 and cells[0].integer != 1663) return .null_value;
+                    const found = find(hook.ptr, if (by_file) .filenode_relation else .filenode, @intCast(wanted & 0xffff_ffff)) orelse return .null_value;
+                    return .{ .integer = found };
+                },
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const size = hook.relation_size orelse return error.UnsupportedStatement;
@@ -1450,7 +1466,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_tablespace_databases => return tablespaceDatabases(ctx, n),
                 .pg_current_logfile => return currentLogfile(ctx, n),
                 .pg_read_file, .pg_read_binary_file => return readServerFile(ctx, n, f == .pg_read_binary_file),
-                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
+                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size, .pg_relation_filenode, .pg_filenode_relation,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return catalogCall(ctx, n, f),
