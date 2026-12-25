@@ -1561,6 +1561,8 @@ pub fn Database(comptime config: Config) type {
             live: bool = false,
             pending_create: bool = false,
             pending_drop: bool = false,
+            /// `creator` renamed it (ALTER SCHEMA ... RENAME TO).
+            pending_rename: bool = false,
             creator: u16 = 0,
             dead_csn: u64 = 0,
             oid: u32 = 0,
@@ -2290,7 +2292,31 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// Query blocks from `first` on that came with the row-security
+        /// expression appended at `start` of the expansion (`length` bytes
+        /// in use): a policy of table `oid` applied for `role`.
+        const PolicySeed = struct { first: usize, start: usize, length: usize, oid: u32, role: u32 };
+
         fn expandRelations(db: *const Self, workspace: *Workspace, source: []const u8, snap: Snapshot, bound_statement: *A.Statement, role: u32, session: *const value_module.Session) Error![]const u8 {
+            return expandBlocks(db, workspace, source, snap, bound_statement, role, session, null);
+        }
+
+        /// Whether two names were written in the same text of an expanded
+        /// statement (the statement itself, or one stored text appended to
+        /// it): a WITH name is visible within its own text only.
+        fn sameText(workspace: *const Workspace, starts: []const u32, a: usize, b: usize) bool {
+            const low = @min(a, b);
+            const high = @max(a, b);
+            for (starts) |start| if (start > low and start <= high) return false;
+            for (workspace.inline_text[0..workspace.inline_count]) |range| if (range[0] > low and range[0] <= high) return false;
+            return true;
+        }
+
+        /// The relations of a statement's query blocks expanded (views,
+        /// families, row security, SQL routine bodies); with `seed` only
+        /// those a target's row-security expression brought in
+        /// (fireRIRrules walks securityQuals and withCheckOptions too).
+        fn expandBlocks(db: *const Self, workspace: *Workspace, source: []const u8, snap: Snapshot, bound_statement: *A.Statement, role: u32, session: *const value_module.Session, seed: ?PolicySeed) Error![]const u8 {
             // Privileges and row security apply to roles other than superusers (B11 wave 3).
             const privileged = role == CO.bootstrap_role or db.catalog_objects.superuser(role, snap);
             // Analyzing a view definition or an unpopulated materialized
@@ -2303,10 +2329,12 @@ pub fn Database(comptime config: Config) type {
             };
             const tables = db.tables[0..];
             const catalog = &db.catalog;
-            workspace.expanded_count = 0;
-            workspace.column_reads.reset();
-            workspace.view_qualifier_count = 0;
-            workspace.temp_view_count = 0;
+            if (seed == null) {
+                workspace.expanded_count = 0;
+                workspace.column_reads.reset();
+                workspace.view_qualifier_count = 0;
+                workspace.temp_view_count = 0;
+            }
             const temp_namespace = db.ownTempNamespace();
             const pool = workspace.pool();
             if (bound_statement.* == .create_view) try db.viewRoutineQualifiers(workspace, source, temp_namespace, snap);
@@ -2353,12 +2381,30 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             var block: usize = 0;
-            workspace.inline_count = 0;
-            workspace.inline_source_len = 0;
             var scanned: usize = 0;
+            // Where each stored text with query blocks of its own starts.
+            var text_starts: [types.queryBlocks(config)]u32 = undefined;
+            var text_count: usize = 0;
+            if (seed) |policy| {
+                length = policy.length;
+                block = policy.first;
+                tracked_queries = policy.first;
+                policy_tracked = pool.query_len;
+                for (policy.first..pool.query_len) |introduced| {
+                    policy_origins[introduced] = policy.oid;
+                    policy_parents[introduced] = ast.none;
+                    block_roles[introduced] = policy.role;
+                }
+                text_starts[0] = @intCast(policy.start);
+                text_count = 1;
+            } else {
+                workspace.inline_count = 0;
+                workspace.inline_source_len = 0;
+            }
             while (true) : (block += 1) {
-                // SQL routine calls of every block expanded so far (B11 wave 4).
-                try inlineBodies(db, workspace, &length, source, snap, &scanned);
+                // SQL routine calls of every block expanded so far (B11 wave
+                // 4); a target's policy expression calls them as they are.
+                if (seed == null) try inlineBodies(db, workspace, &length, source, snap, &scanned);
                 if (block >= pool.query_len) break;
                 const q = &pool.queries[block];
                 for (policy_tracked..pool.query_len) |untracked| {
@@ -2369,17 +2415,24 @@ pub fn Database(comptime config: Config) type {
                 policy_tracked = pool.query_len;
                 for (q.items[0..q.item_count]) |*item| {
                     if (item.query != ast.none) continue;
+                    const blocks_before = pool.query_len;
+                    const text_before = @max(length, source.len);
+                    defer if (pool.query_len > blocks_before and text_count < text_starts.len) {
+                        text_starts[text_count] = @intCast(text_before);
+                        text_count += 1;
+                    };
                     const text = if (length == 0) source else workspace.expansion[0..length];
                     const name = identName(text, item.name);
-                    const in_policy = policy_origins[block] != 0;
-                    const own = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start);
-                    // Policy texts resolve names like the statement's own.
-                    const direct = own or in_policy;
+                    const own = seed == null and (item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start));
+                    // A policy's queries are stored texts: names outside
+                    // public are qualified, and their schemas need no USAGE.
+                    const direct = own;
                     const item_role: u32 = if (own) role else block_roles[block];
                     if (item.schema == null) {
                         var cte = false;
                         for (pool.queries[0..pool.query_len]) |*other| for (other.ctes[0..other.cte_count]) |*definition| {
-                            if (types.same(identName(text, definition.name).slice(), name.slice())) cte = true;
+                            if (types.same(identName(text, definition.name).slice(), name.slice()) and
+                                sameText(workspace, text_starts[0..text_count], definition.name.span.start, item.name.span.start)) cte = true;
                         };
                         if (cte) continue;
                     }
@@ -2457,7 +2510,7 @@ pub fn Database(comptime config: Config) type {
                         // is false), then the policies.
                         const leakproof_where = q.where == ast.none or (!containsKind(pool, q.where, .column) and !whereHasSubquery(pool, q.where));
                         const merge = q.item_count == 1 and leakproof_where and item.alias == null and item.column_aliases == ast.none and
-                            item.sample_method == 0 and q.lock.strength == .none and !locked;
+                            item.sample_method == 0 and q.lock.strength == .none and !locked and !withQueries(pool);
                         var merged = false;
                         const merge_base = if (length == 0) source.len else length;
                         const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, &denied_slot, merge, &merged, snap);
@@ -2602,6 +2655,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (denied_slot) |slot| return db.relationDenied(slot);
             workspace.expansion_used = length;
+            if (seed != null) return workspace.expansion[0..length];
             // A user aggregate call (round 2) needs the general engine.
             if (length == 0 and pool.complex and bound_statement.* == .select) {
                 const top = bound_statement.select;
@@ -2617,6 +2671,26 @@ pub fn Database(comptime config: Config) type {
             }
             if (workspace.inline_count != 0) workspace.inline_source_len = length;
             return workspace.expansion[0..length];
+        }
+
+        /// Whether any query block has a WITH list. A policy merged into a
+        /// block's own WHERE would see its names; in a wrapping subquery it
+        /// sees none (a stored text's relations are never WITH queries).
+        fn withQueries(pool: *const A.Pool) bool {
+            for (pool.queries[0..pool.query_len]) |*block| if (block.cte_count != 0) return true;
+            return false;
+        }
+
+        /// The relations read by the subqueries of the row-security
+        /// expression appended at `start`, expanded in turn: they are read
+        /// with `role`'s privileges and their own row security, and one
+        /// that reaches the policy's table again is 42P17. `first`: the
+        /// first query block the expression brought in.
+        fn expandPolicy(self: *Self, original: []const u8, parsed: *A.Statement, first: usize, start: usize, oid: u32, length: *usize, snap: Snapshot) Error!void {
+            if (self.workspace.pool().query_len == first) return;
+            const role = self.session.role;
+            const grown = try expandBlocks(self, &self.workspace, original, snap, parsed, role, &self.session, .{ .first = first, .start = start, .length = length.*, .oid = oid, .role = role });
+            length.* = grown.len;
         }
 
         /// Whether a block's locking clauses reach FROM item `item`: a
@@ -4508,6 +4582,9 @@ pub fn Database(comptime config: Config) type {
         /// REFRESH MATERIALIZED VIEW's query is running as the view's
         /// owner (SECURITY_RESTRICTED_OPERATION, InSecurityRestrictedOperation).
         security_restricted: bool = false,
+        /// VACUUM or ANALYZE is running (vacuum's in_vacuum): an index
+        /// expression that itself runs one is refused.
+        in_vacuum: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
@@ -5551,6 +5628,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.schemas) |*schema| {
                 schema.pending_create = false;
                 schema.pending_drop = false;
+                schema.pending_rename = false;
             }
             self.seq_carried = source.seq_carried;
             self.objects = source.objects;
@@ -7119,6 +7197,14 @@ pub fn Database(comptime config: Config) type {
             self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
             if (self.txs[slot].read_only and (explain == null or explain.?.analyze) and !self.temporaryTarget(&bound)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
+            self.noteScans(&bound);
+            // The rewriter expands the policies (42P17 for a recursion)
+            // before the executor checks any privilege; the target's own
+            // refusal comes before one of a table its policies read.
+            const policy_denied: ?Error = if (self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0)) |_| null else |err| blk: {
+                if (err != error.InsufficientPrivilege) return err;
+                break :blk err;
+            };
             if (view_owner) |owner| {
                 // The view's owner needs the privileges on the base relation.
                 const role = self.session.role;
@@ -7126,8 +7212,7 @@ pub fn Database(comptime config: Config) type {
                 self.session.role = owner;
                 try self.checkPrivileges(&bound, snap);
             } else try self.checkPrivileges(&bound, snap);
-            self.noteScans(&bound);
-            try self.secureNewRowsWith(&bound, source, snap, cte_security.len != 0);
+            if (policy_denied) |err| return err;
             // Expanded plans read base tables, but the view definition itself
             // must also survive until this transaction ends. Otherwise a view
             // replacement can publish while an earlier reader still uses it.
@@ -10204,6 +10289,7 @@ pub fn Database(comptime config: Config) type {
             // including catalog rows newer than the user's data snapshot.
             var current = snap;
             current.csn = self.csn;
+            if (schema.pending_rename and schema.creator != slot) return self.objectPark(slot, schema.creator);
             const namespace = self.catalog.findSchema(schema.name.slice(), current) orelse return self.missingSchema(schema.name.slice());
             if (namespace.oid != drop.oid or namespace.slot != drop.slot) return error.SerializationFailure;
             if (!self.ownsNamespace(drop.oid, current)) return error.InsufficientPrivilege;
@@ -12654,6 +12740,10 @@ pub fn Database(comptime config: Config) type {
                 },
                 .alter_schema_owner => |change| blk: {
                     try self.alterSchemaOwner(slot, source, change.name, change.owner, snap);
+                    break :blk .alter_schema;
+                },
+                .alter_schema_rename => |change| blk: {
+                    try self.renameSchema(slot, objectName(source, change.name), objectName(source, change.new_name), snap);
                     break :blk .alter_schema;
                 },
                 .alter_large_object_owner => |change| blk: {
@@ -21092,7 +21182,7 @@ pub fn Database(comptime config: Config) type {
         /// grants follow (aclnewowner).
         fn schemaOwnerTo(self: *Self, slot: u16, schema_index: usize, old_owner: u32, new_owner: u32, snap: Snapshot) Error!void {
             const schema = &self.schemas[schema_index];
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var owner_entry: O.Object = .{ .kind = .schema_owner, .target = schema.oid, .owner = new_owner };
             const previous = self.catalog_objects.findKey(&owner_entry, snap);
@@ -21192,6 +21282,14 @@ pub fn Database(comptime config: Config) type {
                     _ = try self.dropTable(slot, found.slot, true, s);
                 }
             }
+            // Operators before the functions they call.
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
+                s = self.routineSnapshot(slot, true);
+                if (!O.visible(o, s) or o.xmax.epoch != 0) continue;
+                if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
+                try self.removeOperator(slot, index, &.{}, 0, s);
+            }
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 s = self.routineSnapshot(slot, true);
                 if (!routine.live or std.mem.indexOfScalar(u32, roles, routine.owner) == null or !routine.stamp.visible(s)) continue;
@@ -21255,7 +21353,7 @@ pub fn Database(comptime config: Config) type {
         /// roles own (a view reading it, a foreign key to it, a column of
         /// its type, a member of its schema, a trigger or a routine using
         /// it, a server of its wrapper) is 2BP01.
-        noinline fn ownedDependents(self: *const Self, roles: []const u32, snap: Snapshot) Error!void {
+        noinline fn ownedDependents(self: *Self, roles: []const u32, snap: Snapshot) Error!void {
             const Owned = struct {
                 fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
                     if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
@@ -21277,49 +21375,90 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     if (seq.owner == 0 and std.mem.indexOfScalar(u32, roles, self.sequenceOwner(found.slot, snap)) == null and
-                        Owned.schema(self, roles, seq.namespace, snap)) return error.DependentObjects;
+                        Owned.schema(self, roles, seq.namespace, snap)) return self.ownedRefusal();
                     continue;
                 }
                 const table = &self.tables[found.slot];
                 if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.owner(table.oid, snap)) != null) continue;
-                if (Owned.schema(self, roles, table.namespace, snap)) return error.DependentObjects;
-                for (table.depends[0..table.depend_count]) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+                if (Owned.schema(self, roles, table.namespace, snap)) return self.ownedRefusal();
+                for (table.depends[0..table.depend_count]) |oid| if (Owned.has(self, roles, oid, snap)) return self.ownedRefused(null, table, oid, snap);
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
-                    if (constraint.kind == .foreign and constraint.ref_oid != table.oid and Owned.has(self, roles, constraint.ref_oid, snap)) return error.DependentObjects;
+                    if (constraint.kind == .foreign and constraint.ref_oid != table.oid and Owned.has(self, roles, constraint.ref_oid, snap)) return self.ownedRefused(constraint.name.slice(), table, constraint.ref_oid, snap);
                 }
                 for (table.columns[0..table.column_count]) |*column| {
-                    if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                    if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return self.ownedColumnRefused(table, column, @intCast(column.typmod), snap);
                     // A column of a domain (or its array type) or of an
                     // enum the roles own (domains lane).
-                    if (column.domain != 0 and (Owned.has(self, roles, column.domain, snap) or Owned.has(self, roles, column.domain -% 1, snap))) return error.DependentObjects;
+                    if (column.domain != 0) {
+                        const domain = self.elementDomain(column.domain, snap);
+                        if (Owned.has(self, roles, domain, snap)) return self.ownedColumnRefused(table, column, domain, snap);
+                    }
                     if ((column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value) and column.typmod > 0 and
-                        Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                        Owned.has(self, roles, @intCast(column.typmod), snap)) return self.ownedColumnRefused(table, column, @intCast(column.typmod), snap);
                 }
                 for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
                     if (!trigger.live or trigger.table_oid != table.oid or !trigger.stamp.visible(snap)) continue;
                     for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                         if (routine.live and routine.oid == trigger.function_oid and routine.stamp.visible(snap) and
-                            std.mem.indexOfScalar(u32, roles, routine.owner) != null) return error.DependentObjects;
+                            std.mem.indexOfScalar(u32, roles, routine.owner) != null) return self.ownedRefusal();
                     }
                 }
             }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or !routine.stamp.visible(snap) or std.mem.indexOfScalar(u32, roles, routine.owner) != null) continue;
-                if (Owned.schema(self, roles, routine.namespace, snap) or Owned.has(self, roles, routine.return_oid, snap)) return error.DependentObjects;
-                for (routine.args()) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+                if (Owned.schema(self, roles, routine.namespace, snap) or Owned.has(self, roles, routine.return_oid, snap)) return self.ownedRefusal();
+                for (routine.args()) |oid| if (Owned.has(self, roles, oid, snap)) return self.ownedRefusal();
             }
             for (&self.catalog_objects.items) |*o| {
                 if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
-                if ((CO.userType(o.kind) or o.kind == .collation or (CO.ddlKind(o.kind) and o.kind != .language)) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                if ((CO.userType(o.kind) or o.kind == .collation or (CO.ddlKind(o.kind) and o.kind != .language)) and Owned.schema(self, roles, o.target, snap)) return self.ownedRefusal();
                 // A domain over a type the roles own (domains lane).
                 if (o.kind == .domain and o.domain.version != 1 and o.domain.base_oid >= change_log.first_oid and
-                    (Owned.has(self, roles, o.domain.base_oid, snap) or Owned.has(self, roles, o.domain.base_oid -% 1, snap))) return error.DependentObjects;
+                    Owned.has(self, roles, self.elementDomain(o.domain.base_oid, snap), snap)) return self.ownedRefusal();
                 if (o.kind == .server) {
                     if (self.catalog_objects.byOid(.fdw, o.target, snap)) |fdw| {
-                        if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return error.DependentObjects;
+                        if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return self.ownedRefusal();
                     }
                 }
             }
+        }
+
+        /// The type a stored domain reference names: the domain of an
+        /// array type (its OID follows the type's), else itself.
+        fn elementDomain(self: *const Self, oid: u32, snap: Snapshot) u32 {
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
+            for (kinds) |kind| if (self.catalog_objects.byOid(kind, oid, snap) != null) return oid;
+            for (kinds) |kind| if (self.catalog_objects.byOid(kind, oid -% 1, snap) != null) return oid -% 1;
+            return oid;
+        }
+
+        /// performMultipleDeletions' refusal of DROP OWNED (2BP01).
+        fn ownedRefusal(self: *Self) Error {
+            return self.raiseWith(error.DependentObjects).message("cannot drop desired object(s) because other objects depend on them", .{})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+        }
+
+        /// ownedRefusal naming a relation (or its foreign key) that depends
+        /// on the roles' object `oid`.
+        fn ownedRefused(self: *Self, constraint: ?[]const u8, table: *const S.Table, oid: u32, snap: Snapshot) Error {
+            const err = self.ownedRefusal();
+            if (constraint) |name| self.messages.appendPrint(.detail, "constraint {s} on ", .{name});
+            self.messages.appendPrint(.detail, "{f} depends on ", .{self.relationLabel(table)});
+            self.ownedName(oid, snap);
+            return err;
+        }
+
+        fn ownedColumnRefused(self: *Self, table: *const S.Table, column: *const V.Column, oid: u32, snap: Snapshot) Error {
+            const err = self.ownedRefusal();
+            self.messages.appendPrint(.detail, "column {s} of {f} depends on ", .{ column.name.slice(), self.relationLabel(table) });
+            self.ownedName(oid, snap);
+            return err;
+        }
+
+        fn ownedName(self: *Self, oid: u32, snap: Snapshot) void {
+            if (self.visibleTableSlot(oid, snap)) |found| return self.messages.appendPrint(.detail, "{f}", .{self.relationLabel(&self.tables[found])});
+            var buffer: [type_text_bytes]u8 = undefined;
+            self.messages.appendPrint(.detail, "type {s}", .{self.typeText(oid, "", &buffer)});
         }
 
         /// DROP of a routine the roles own: the triggers and casts using it
@@ -22182,7 +22321,7 @@ pub fn Database(comptime config: Config) type {
             const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
@@ -22556,7 +22695,7 @@ pub fn Database(comptime config: Config) type {
             const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
-            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
             if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
@@ -22594,6 +22733,329 @@ pub fn Database(comptime config: Config) type {
             try self.changeAclOwner(slot, .schema_acl, schema.oid, old_owner, new_owner, snap);
         }
 
+        // -- ALTER SCHEMA RENAME (round 20, security lane) ----------------------
+
+        const schema_renamed_before: u32 = 1 << 31;
+
+        /// ALTER SCHEMA name RENAME TO new_name (RenameSchema). The objects
+        /// of the schema name it by OID; stored texts name it, so every
+        /// stored expression (defaults, CHECK constraints, index elements,
+        /// policies, triggers, rules, SQL-standard bodies) is written with
+        /// the new name in place, and back when the rename is undone, as a
+        /// sequence's rename does; views store their query anew (ALTER).
+        /// The tables whose texts change are locked first: other sessions
+        /// wait rather than read a name they cannot see yet. A quoted
+        /// function body keeps its text, as in PostgreSQL.
+        noinline fn renameSchema(self: *Self, slot: u16, from: Name, to: Name, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            for (catalog_module.namespaces) |namespace| if (types.same(namespace.name, from.slice())) return error.UnsupportedStatement;
+            const visible = self.catalog.findSchema(from.slice(), snap) orelse {
+                // Another transaction's rename of it may be what hides it.
+                return self.missingSchema(from.slice());
+            };
+            const schema = &self.schemas[visible.slot];
+            if ((schema.pending_drop or schema.pending_rename) and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            var latest = snap;
+            latest.csn = self.csn;
+            const current = self.catalog.findSchema(from.slice(), latest) orelse return error.SerializationFailure;
+            if (current.oid != visible.oid) return error.SerializationFailure;
+            var exists = self.catalog.findSchema(to.slice(), latest) != null;
+            for (catalog_module.namespaces) |namespace| exists = exists or types.same(namespace.name, to.slice());
+            if (exists) return self.raiseWith(error.DuplicateSchema).message("schema \"{s}\" already exists", .{to.slice()}).raise();
+            if (!self.ownsNamespace(schema.oid, latest)) return self.denied("must be owner of schema {s}", .{from.slice()});
+            if (!self.privilegedRole(latest) and self.databasePrivileges(self.session.role, latest) & CO.priv_create == 0)
+                return self.denied("permission denied for database {s}", .{self.session.database});
+            if (std.mem.startsWith(u8, to.slice(), "pg_"))
+                return self.raiseWith(error.ReservedName).message("unacceptable schema name \"{s}\"", .{to.slice()}).detail("The prefix \"pg_\" is reserved for system schemas.", .{}).raise();
+            if (self.catalog.creator(to.slice(), snap)) |other| return self.objectPark(slot, other);
+
+            // Every text is checked before the first one changes.
+            var changed: std.StaticBitSet(config.tables) = .empty;
+            try self.schemaTexts(&from, &to, &changed);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(latest, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or !changed.isSet(found.slot) or self.tables[found.slot].pending_drop) continue;
+                try self.lockTable(slot, found.slot, .access_exclusive);
+            }
+            try self.reserveWrites(slot, 3);
+            const tx = &self.txs[slot];
+            const before = schema.pending_rename;
+            var changes: [K.max_changes]K.Change = undefined;
+            if (self.catalog.dropSchema(visible.slot, latest, tx.ref(slot), snap.cid, 0, &changes) != 1) return error.SerializationFailure;
+            const old_version = changes[0].version;
+            tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(changes[0].relation), .old = old_version }) catch unreachable;
+            try self.catalog.renameSchema(visible.slot, schema.oid, to.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
+            tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(changes[0].relation), .new = changes[0].version }) catch unreachable;
+            tx.push(.{ .kind = .rename_schema, .table = @intCast(visible.slot), .old = old_version, .new = changes[0].version | (if (before) schema_renamed_before else 0) }) catch unreachable;
+            schema.pending_rename = true;
+            schema.creator = slot;
+            schema.name = to;
+            try self.schemaTexts(&from, &to, null);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const view = &self.tables[found.slot];
+                if (!changed.isSet(found.slot) or view.pending_drop or view.query.len == 0) continue;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                const context = self.bindContext("", .standard, snap);
+                rewrite.* = B.identityAlter(&context, found.slot);
+                rewrite.command = .create_view;
+                const buffer = &rewrite.extras.query.bytes;
+                rewrite.extras.query.len = (try renamedSchema(view.query.slice(), &from, &to, buffer)) orelse continue;
+                try self.alterTable(slot, rewrite, snap);
+            }
+        }
+
+        /// A rolled-back ALTER SCHEMA RENAME: the old name comes back, in
+        /// the stored texts too.
+        pub fn undoSchemaRename(self: *Self, index: usize, old: u32, new: u32) void {
+            const schema = &self.schemas[index];
+            const from = schema.name;
+            const old_name = self.catalog.schemaVersionName(old);
+            var to: Name = .{ .len = @min(old_name.len, config.name_bytes) };
+            @memcpy(to.bytes[0..to.len], old_name.bytes[0..to.len]);
+            // The old texts fitted, and nothing else could name `from`.
+            self.schemaTexts(&from, &to, null) catch {};
+            schema.name = to;
+            schema.pending_rename = new & schema_renamed_before != 0;
+        }
+
+        const schema_text_bytes = @max(@max(config.text_bytes, config.routine_bytes), O.text_capacity);
+
+        /// Every stored text that names schema `from`, written with `to`.
+        /// With `changed` nothing is written: the tables whose texts (a
+        /// view's query included) would change are marked, and a text the
+        /// rename could not keep apart from other uses of either name is
+        /// 0A000.
+        noinline fn schemaTexts(self: *Self, from: *const Name, to: *const Name, changed: ?*std.StaticBitSet(config.tables)) Error!void {
+            const check = changed != null;
+            for (self.tables[0..], 0..) |*table, index| {
+                if (!table.live) continue;
+                var hit = false;
+                for (table.columns[0..table.column_count]) |*column| hit = try schemaText(&column.expression, from, to, check) or hit;
+                for (table.constraints[0..table.constraint_count]) |*constraint| hit = try schemaText(&constraint.expression, from, to, check) or hit;
+                for (table.indexes[0..table.index_count]) |*entry| {
+                    hit = try schemaText(&entry.expressions, from, to, check) or hit;
+                    hit = try schemaText(&entry.predicate, from, to, check) or hit;
+                }
+                hit = try schemaText(&table.partition.expressions, from, to, check) or hit;
+                if (changed) |marks| {
+                    if (table.query.len != 0) hit = try schemaNamed(table.query.slice(), from, to) or hit;
+                    if (hit) marks.set(index);
+                }
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live) continue;
+                if (routine.sql_form != 0) _ = try schemaText(&routine.body, from, to, check);
+                _ = try schemaPart(&routine.defaults, &routine.defaults_len, 0, from, to, check);
+            }
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                if (trigger.live) _ = try schemaText(&trigger.when, from, to, check);
+            }
+            for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
+                if (!rule.live) continue;
+                _ = try schemaText(&rule.where, from, to, check);
+                _ = try schemaText(&rule.action, from, to, check);
+            }
+            for (&self.catalog_objects.items) |*object| {
+                if (!object.used) continue;
+                switch (object.kind) {
+                    .policy => {
+                        if (check) {
+                            _ = try schemaNamed(object.textSlice(), from, to);
+                            var out: [O.text_capacity]u8 = undefined;
+                            const using = (try renamedSchema(object.usingText(), from, to, &out)) orelse object.usingText().len;
+                            const checked = (try renamedSchema(object.checkText(), from, to, &out)) orelse object.checkText().len;
+                            if (using + checked > O.text_capacity) return error.TextCapacity;
+                            continue;
+                        }
+                        var using: [O.text_capacity]u8 = undefined;
+                        var checked: [O.text_capacity]u8 = undefined;
+                        const first = try renamedSchema(object.usingText(), from, to, &using);
+                        const second = try renamedSchema(object.checkText(), from, to, &checked);
+                        if (first == null and second == null) continue;
+                        const using_len = first orelse object.usingText().len;
+                        if (first == null) @memcpy(using[0..using_len], object.usingText());
+                        const checked_len = second orelse object.checkText().len;
+                        if (second == null) @memcpy(checked[0..checked_len], object.checkText());
+                        try object.setText(using[0..using_len], checked[0..checked_len]);
+                    },
+                    .domain, .domain_constraint => {
+                        if (object.kind == .domain and object.domain.version == 1) continue;
+                        var length: usize = object.text_len;
+                        _ = try schemaPart(&object.text, &length, object.split, from, to, check);
+                        object.text_len = @intCast(length);
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        fn schemaText(text: anytype, from: *const Name, to: *const Name, check: bool) Error!bool {
+            if (text.len == 0) return false;
+            return schemaPart(&text.bytes, &text.len, 0, from, to, check);
+        }
+
+        /// One stored text (`bytes[first..length]`); true when it names the
+        /// schema.
+        noinline fn schemaPart(bytes: []u8, length: *usize, first: usize, from: *const Name, to: *const Name, check: bool) Error!bool {
+            const text = bytes[first..length.*];
+            if (text.len == 0) return false;
+            if (check) _ = try schemaNamed(text, from, to);
+            var out: [schema_text_bytes]u8 = undefined;
+            const renamed = (try renamedSchema(text, from, to, out[0..@min(out.len, bytes.len - first)])) orelse return false;
+            if (check) return true;
+            @memcpy(bytes[first..][0..renamed], out[0..renamed]);
+            length.* = first + renamed;
+            return true;
+        }
+
+        /// Whether `text` names schema `from`. A text that also uses that
+        /// word as another name, or `to` as a qualifier, is 0A000: the
+        /// rename (or undoing it) could not tell them apart.
+        fn schemaNamed(text: []const u8, from: *const Name, to: *const Name) Error!bool {
+            const old = schemaUses(text, from.slice());
+            if (old.qualifies and old.other) return error.UnsupportedStatement;
+            if (schemaUses(text, to.slice()).qualifies) return error.UnsupportedStatement;
+            return old.qualifies;
+        }
+
+        const SchemaUses = struct { qualifies: bool = false, other: bool = false };
+
+        fn schemaUses(text: []const u8, name: []const u8) SchemaUses {
+            var uses: SchemaUses = .{};
+            var parts = std.mem.splitScalar(u8, text, 0);
+            while (parts.next()) |part| {
+                var words: SchemaWords = .{ .text = part, .name = name };
+                while (words.next()) |found| {
+                    if (found.qualifies) uses.qualifies = true else uses.other = true;
+                }
+            }
+            return uses;
+        }
+
+        /// The uses of one identifier in a stored text: as the first part of
+        /// a qualified name (in a `'schema.name'::regclass` constant too),
+        /// or as any other name.
+        const SchemaWords = struct {
+            text: []const u8,
+            name: []const u8,
+            at: usize = 0,
+            dotted: bool = false,
+
+            const Found = struct { start: usize, end: usize, qualifies: bool, literal: bool = false };
+
+            fn next(self: *SchemaWords) ?Found {
+                var tokens: lexer.Tokenizer = .{ .source = self.text, .position = self.at, .text_limit = self.text.len };
+                while (true) {
+                    const token = tokens.next() catch return null;
+                    self.at = tokens.position;
+                    const after_dot = self.dotted;
+                    self.dotted = token.kind == .symbol and token.symbol == .dot;
+                    switch (token.kind) {
+                        .end => return null,
+                        .word, .quoted_word => {
+                            if (!self.names(token)) continue;
+                            var ahead = tokens;
+                            const following = ahead.next() catch return null;
+                            const start = if (token.kind == .quoted_word) token.start - 1 else token.start;
+                            const end = if (token.kind == .quoted_word) token.end + 1 else token.end;
+                            return .{ .start = start, .end = end, .qualifies = !after_dot and following.kind == .symbol and following.symbol == .dot };
+                        },
+                        .string => {
+                            if (token.form != .standard) continue;
+                            var ahead = tokens;
+                            const cast = ahead.next() catch return null;
+                            if (cast.kind != .symbol or cast.symbol != .cast) continue;
+                            const cast_type = ahead.next() catch return null;
+                            if (cast_type.kind != .word) continue;
+                            const type_name = cast_type.raw(self.text);
+                            if (type_name.len < 3 or !types.same(type_name[0..3], "reg")) continue;
+                            var inner: lexer.Tokenizer = .{ .source = self.text[token.start..token.end], .text_limit = self.text.len };
+                            const first = inner.next() catch continue;
+                            if (first.kind != .word and first.kind != .quoted_word) continue;
+                            const dot = inner.next() catch continue;
+                            if (dot.kind != .symbol or dot.symbol != .dot) continue;
+                            const nested: SchemaWords = .{ .text = inner.source, .name = self.name };
+                            if (!nested.namesInLiteral(first)) continue;
+                            const quoted: usize = @intFromBool(first.kind == .quoted_word);
+                            return .{ .start = token.start + first.start - quoted, .end = token.start + first.end + quoted, .qualifies = true, .literal = true };
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            fn names(self: *const SchemaWords, token: lexer.Token) bool {
+                if (token.len != self.name.len) return false;
+                if (token.kind == .word) {
+                    for (token.raw(self.text), self.name) |byte, wanted| if (types.lower(byte) != wanted) return false;
+                    return true;
+                }
+                var decoded: [config.name_bytes]u8 = undefined;
+                if (token.len > decoded.len) return false;
+                lexer.decodeQuotedWith(self.text, token.quoted(), '"', &decoded);
+                return types.same(decoded[0..token.len], self.name);
+            }
+
+            /// `names` of an identifier inside a string constant, whose
+            /// apostrophes are doubled there.
+            fn namesInLiteral(self: *const SchemaWords, token: lexer.Token) bool {
+                if (token.kind == .word) return self.names(token);
+                var decoded: [2 * config.name_bytes]u8 = undefined;
+                if (token.len > decoded.len) return false;
+                lexer.decodeQuotedWith(self.text, token.quoted(), '"', &decoded);
+                var at: usize = 0;
+                var length: usize = 0;
+                while (at < token.len) : (at += 1) {
+                    if (length == self.name.len or decoded[at] != self.name[length]) return false;
+                    length += 1;
+                    if (decoded[at] == '\'') at += 1;
+                }
+                return length == self.name.len;
+            }
+        };
+
+        /// `text` with schema `from` written as `to` wherever it qualifies a
+        /// name, into `out`: its length, or null when it names none.
+        fn renamedSchema(text: []const u8, from: *const Name, to: *const Name, out: []u8) Error!?usize {
+            var used: usize = 0;
+            var hit = false;
+            var parts = std.mem.splitScalar(u8, text, 0);
+            var first = true;
+            while (parts.next()) |part| {
+                if (!first) try schemaAppend(out, &used, "\x00");
+                first = false;
+                var words: SchemaWords = .{ .text = part, .name = from.slice() };
+                var copied: usize = 0;
+                while (words.next()) |found| {
+                    if (!found.qualifies) continue;
+                    hit = true;
+                    try schemaAppend(out, &used, part[copied..found.start]);
+                    var quoted: [2 * @as(usize, config.name_bytes) + 2]u8 = undefined;
+                    const name = quoted[0..quoteIdentifier(to.slice(), &quoted, false)];
+                    // Inside a string constant its quotes are doubled.
+                    for (name) |*byte| {
+                        if (found.literal and byte.* == '\'') try schemaAppend(out, &used, "'");
+                        try schemaAppend(out, &used, byte[0..1]);
+                    }
+                    copied = found.end;
+                }
+                try schemaAppend(out, &used, part[copied..]);
+            }
+            return if (hit) used else null;
+        }
+
+        fn schemaAppend(out: []u8, used: *usize, bytes: []const u8) Error!void {
+            if (bytes.len > out.len - used.*) return error.TextCapacity;
+            @memcpy(out[used.*..][0..bytes.len], bytes);
+            used.* += bytes.len;
+        }
+
         // -- row-level security ------------------------------------------------
 
         /// Canonical text of a policy expression over table `table_slot`
@@ -22603,7 +23065,7 @@ pub fn Database(comptime config: Config) type {
             const id = try B.bindPolicyText(&context, text, table_slot);
             // CreatePolicy / AlterPolicy: check_usage_on_types (round 15).
             try B.typeUsage(&context, id, false, false);
-            if (!B.hasSubquery(&context, id)) {
+            if (!B.hasSubquery(&context, id) and !self.callsOutsidePublic()) {
                 var plain: Text = .{};
                 // Past a cell's text_bytes the ruleutils form below takes
                 // it: a policy's text is a catalog object's (O.text_capacity).
@@ -22620,12 +23082,33 @@ pub fn Database(comptime config: Config) type {
             return (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) orelse return error.UnsupportedStatement;
         }
 
+        /// Whether the parsed statement calls a routine outside public: the
+        /// plain deparser writes names without their schema.
+        fn callsOutsidePublic(self: *Self) bool {
+            const pool = self.workspace.pool();
+            for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind == .function and n.func == .routine and self.objects.routines[@intCast(n.integer)].namespace != catalog_module.public_namespace) return true;
+            }
+            return false;
+        }
+
+        /// Whether a stored expression text holds a qualified name.
+        fn holdsQualifiedName(text: []const u8) bool {
+            for (text, 0..) |byte, at| {
+                if (byte != '.' or at == 0) continue;
+                const before = text[at - 1];
+                if (before == '"' or before == '_' or std.ascii.isAlphabetic(before)) return true;
+            }
+            return false;
+        }
+
         /// pg_get_expr of a stored policy expression: a text with queries
-        /// (stored with relations outside public qualified) deparsed again
-        /// against the reader's search path; others as stored.
+        /// (stored with relations outside public qualified) or a qualified
+        /// name deparsed again against the reader's search path; others as
+        /// stored.
         fn policyDisplay(self: *const Self, scope: *const CatalogScope, table_slot: ?usize, text: []const u8, buffer: *[O.text_capacity]u8) Error![]const u8 {
             const slot = table_slot orelse return text;
-            if (std.mem.indexOf(u8, text, "SELECT") == null) return text;
+            if (std.mem.indexOf(u8, text, "SELECT") == null and !holdsQualifiedName(text)) return text;
             const length = (self.deparseExpression(scope, &self.tables[slot], text, ruleutils_types.BOOL, -1, false, false, buffer) catch return text) orelse return text;
             return buffer[0..length];
         }
@@ -24943,7 +25426,9 @@ pub fn Database(comptime config: Config) type {
                 try self.catalog_objects.securityText(role, table.oid, .select, false, snap, &self.workspace.expansion, &length);
             }
             self.workspace.expansion_used = length;
+            const first = self.workspace.pool().query_len;
             const id = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, self.workspace.pool());
+            try self.expandPolicy(original, statement_copy, first, start, table.oid, &length, snap);
             goal.where.* = if (goal.where.* == ast.none) id else try self.workspace.pool().add(.{ .kind = .and_op, .a = id, .b = goal.where.* });
             return self.workspace.expansion[0..length];
         }
@@ -24953,7 +25438,7 @@ pub fn Database(comptime config: Config) type {
         /// as secureTarget, their USING expressions (and SELECT's when the
         /// entry reads its rows) become the entry's security quals, which
         /// the binder ANDs before its WHERE (B.Context.cte_security).
-        fn secureCteTargets(self: *Self, statement_copy: *const A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
+        fn secureCteTargets(self: *Self, statement_copy: *A.Statement, source: []const u8, original: []const u8, snap: Snapshot, out: *B.CteSecurity) Error![]const u8 {
             out.len = 0;
             const top = switch (statement_copy.*) {
                 .query, .select => |query| query,
@@ -25008,7 +25493,9 @@ pub fn Database(comptime config: Config) type {
                 }
                 self.workspace.expansion_used = length;
                 out.starts[out.len] = cte.dml_start;
+                const first = pool.query_len;
                 out.ids[out.len] = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, pool);
+                try self.expandPolicy(original, statement_copy, first, start, table.oid, &length, snap);
                 out.len += 1;
                 text_source = self.workspace.expansion[0..length];
             }
@@ -25177,7 +25664,7 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             const start = length.*;
             const permissive = try self.catalog_objects.permissiveText(role, oid, command, !force_using, snap, &self.workspace.expansion, length);
-            try self.addSecurityPart(table_slot, start, length.*, 0, kind, snap);
+            try self.addSecurityPart(oid, table_slot, start, length, 0, kind, snap);
             if (permissive == 0) return;
             var restrictive: [security_part_capacity]usize = undefined;
             const count = try self.catalog_objects.restrictivePolicies(role, oid, command, !force_using, snap, &restrictive);
@@ -25188,18 +25675,26 @@ pub fn Database(comptime config: Config) type {
                 try appender.add("(");
                 try appender.add(text);
                 try appender.add(")");
-                try self.addSecurityPart(table_slot, at, length.*, @intCast(index + 1), kind, snap);
+                try self.addSecurityPart(oid, table_slot, at, length, @intCast(index + 1), kind, snap);
             }
         }
 
-        fn addSecurityPart(self: *Self, table_slot: usize, start: usize, end: usize, policy: u32, kind: SecurityKind, snap: Snapshot) Error!void {
+        fn addSecurityPart(self: *Self, oid: u32, table_slot: usize, start: usize, length: *usize, policy: u32, kind: SecurityKind, snap: Snapshot) Error!void {
             if (self.workspace.security_part_count == security_part_capacity) return error.ProgramLimitExceeded;
-            const text = self.workspace.expansion[start..end];
-            const context = self.bindContext(text, .standard, snap);
+            const pool = self.workspace.pool();
+            const first = pool.query_len;
+            const parsed = try P.parseExpressionAt(self.workspace.expansion[0..length.*], start, length.*, pool);
+            // Its spans are places in the whole expansion, where the texts
+            // its subqueries' relations expand to follow.
+            var holder: A.Statement = .{ .query = @intCast(first) };
+            try self.expandPolicy(self.workspace.expansion[0..start], &holder, first, start, oid, length, snap);
+            const text = self.workspace.expansion[0..length.*];
+            var context = self.bindContext(text, .standard, snap);
+            if (pool.query_len != first) context.stored_source_start = start + 1;
             // A family member's rows meet the named root's policies.
             const named = if (self.family_root) |root| (if (root < config.tables and self.tables[root].live) root else table_slot) else table_slot;
-            const id = try B.bindPolicyTextAs(&context, text, table_slot, named);
-            self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = @intCast(start), .len = @intCast(end - start), .policy = policy, .kind = kind };
+            const id = try B.bindPolicyNode(&context, parsed, table_slot, named);
+            self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = 0, .len = @intCast(length.*), .policy = policy, .kind = kind };
             self.workspace.security_part_count += 1;
         }
 
@@ -31565,7 +32060,10 @@ pub fn Database(comptime config: Config) type {
                     for (schemas[0..schema_count]) |found| {
                         const schema = &self.schemas[found.slot];
                         const owner = self.schemaOwner(schema, snapshot);
-                        try sink.add(&.{ intCell(found.oid), nameCell(schema.name.slice()), intCell(owner),
+                        // The name this snapshot sees (ALTER SCHEMA RENAME).
+                        var seen: Name = .{};
+                        const shown = self.catalog.schemaName(found.oid, snapshot, &seen.bytes) orelse schema.name.slice();
+                        try sink.add(&.{ intCell(found.oid), nameCell(shown), intCell(owner),
                             if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot, sink.valueBytes()) else .null_value });
                     }
                     // Temporary schemas (F531), kept once claimed like
@@ -33838,7 +34336,7 @@ pub fn Database(comptime config: Config) type {
             var text: ruleutils_module.Out = .{ .buf = out };
             const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = old_new };
             RU.expression(&env, pool, source, id, owner, top, top_typmod, ruleutils_module.Flags.of(pretty), &text) catch |err| {
-                if (err == error.TextCapacity) return err;
+                std.debug.print("DBGX {s} {s}\n", .{ @errorName(err), source });if (err == error.TextCapacity) return err;
                 return null;
             };
             return text.len;
@@ -35782,6 +36280,8 @@ pub fn Database(comptime config: Config) type {
             self.session.role = saved_role;
             self.security_restricted = saved_restricted;
             const count = try filled;
+            // refresh_by_heap_swap builds the view's indexes again.
+            if (!refresh.concurrently) try self.evaluateIndexes(index, null, self.ownWritesSnapshot(slot, snap));
             if (refresh.concurrently) {
                 // refresh_by_match_merge looks for the unique index after
                 // the query ran: a function in it may have dropped it.
@@ -36472,6 +36972,8 @@ pub fn Database(comptime config: Config) type {
                 // So does a unique partial index's predicate (B11 wave 7).
                 if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
             }
+            if (alter.command == .create_index and alter.built == 0 and alter.extras.index_count != 0 and source.row_high != 0)
+                try self.evaluateIndex(index, alter.table, &copy.indexes[alter.extras.index_count - 1], .{ .created = true }, self.ownWritesSnapshot(slot, snap));
             if ((alter.command == .create_index or alter.built != 0) and copy.index_count != 0) for (copy.indexes[copy.index_count - @max(1, alter.built) .. copy.index_count]) |*created| try self.keysAdmit(source, created);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
@@ -37522,10 +38024,11 @@ pub fn Database(comptime config: Config) type {
             defer ctx.row = previous_row;
             var row_scratch: S.VersionRowScratch = undefined;
             const old = S.borrowVersionRow(table, goal, &row_scratch);
-            try self.viewConflictChecks(ctx, table_index, old);
             // Row security: the conflicting row meets the UPDATE (and
-            // SELECT) USING expressions (WCO_RLS_CONFLICT_CHECK).
+            // SELECT) USING expressions (WCO_RLS_CONFLICT_CHECK), before the
+            // quals of a view the statement writes through.
             try self.securityCheckKind(ctx, table_index, old, .conflict);
+            try self.viewConflictChecks(ctx, table_index, old);
             ctx.tuple[1] = proposed;
             if (!try X.keep(ctx, update.where, old)) {
                 try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
@@ -37647,8 +38150,8 @@ pub fn Database(comptime config: Config) type {
             }
             var row_scratch: S.VersionRowScratch = undefined;
             const old = S.borrowVersionRow(table, goal, &row_scratch);
-            try self.viewConflictChecks(ctx, table_index, old);
             try self.securityCheckKind(ctx, table_index, old, .conflict);
+            try self.viewConflictChecks(ctx, table_index, old);
             var old_root: E.Row = undefined;
             var proposed_root: E.Row = undefined;
             remapRow(table, root, old, &old_root);
@@ -42453,6 +42956,10 @@ pub fn Database(comptime config: Config) type {
                     },
                     .create_schema => try C.encodeCreateSchema(writer, &self.schemas[entry.table]),
                     .drop_schema => try C.encodeDropSchema(writer, self.schemas[entry.table].oid),
+                    .rename_schema => {
+                        const name = self.catalog.schemaVersionName(entry.new & ~schema_renamed_before);
+                        try C.encodeRenameSchema(writer, self.schemas[entry.table].oid, name.slice());
+                    },
                     .alter_table => {
                         const alter = &self.alters[entry.table];
                         if (alter.fold_created_primary) continue;
@@ -44580,6 +45087,9 @@ pub fn Database(comptime config: Config) type {
                     self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
+                    if (self.in_vacuum) return self.raiseWith(error.UnsupportedStatement).message("{s} cannot be executed from VACUUM or ANALYZE", .{if (spec.operation == .vacuum) "VACUUM" else "ANALYZE"}).raise();
+                    self.in_vacuum = true;
+                    defer self.in_vacuum = false;
                     if (spec.operation == .vacuum and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
                     if (spec.target_count == 0) {
                         // Every table of the database the role may maintain.
@@ -44693,6 +45203,16 @@ pub fn Database(comptime config: Config) type {
                                 }
                             }
                             const oid = table.oid;
+                            const only: ?[]const u8 = if (found.index != null) identName(source, item.name).slice() else null;
+                            if (table.relkind != 'p') try self.evaluateIndexes(found.table, only, snap) else if (only == null) {
+                                // ReindexPartitions.
+                                for (0..config.tables) |member| {
+                                    const candidate = &self.tables[member];
+                                    if (!candidate.live or candidate.relkind != 'r' or !self.descendsFrom(member, table.oid)) continue;
+                                    if (self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                                    try self.evaluateIndexes(member, null, snap);
+                                }
+                            }
                             if (spec.verbose and table.relkind != 'p') self.reindexVerbose(table, if (found.index != null) identName(source, item.name).slice() else null, spec.concurrently);
                             if (table.relkind == 'p') {
                                 var members: [config.tables]usize = undefined;
@@ -44748,10 +45268,94 @@ pub fn Database(comptime config: Config) type {
                         if (!namesIndex(table, index_name.slice())) return self.raiseWith(error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ index_name.slice(), table.name.slice() }).raise();
                         try self.lockTable(slot, index, .access_exclusive);
                         try self.compactTable(table);
+                        // cluster_rel: the rows sorted by the index, then
+                        // every index built again.
+                        try self.evaluateIndexes(index, index_name.slice(), snap);
+                        try self.evaluateIndexes(index, null, snap);
                     }
                 },
             }
             self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// The indexes (or the one named `only`) of table slot `index` built
+        /// again: see evaluateIndex.
+        fn evaluateIndexes(self: *Self, index: usize, only: ?[]const u8, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            if (table.row_high == 0) return;
+            var latest = snap;
+            latest.csn = self.csn;
+            for (0..table.index_count) |position| {
+                const entry = &table.indexes[position];
+                if (only) |name| if (!std.mem.eql(u8, entry.name.slice(), name)) continue;
+                try self.evaluateIndex(index, index, entry, .{}, latest);
+            }
+        }
+
+        const EvaluateIndex = struct { created: bool = false };
+
+        /// The predicate and expressions of an index evaluated for every row
+        /// of table slot `rows`, as an index build does (index_build,
+        /// ANALYZE's compute_index_stats): as the table's owner, in a
+        /// security-restricted operation, with RestrictSearchPath. The index
+        /// itself keeps no such entries, so a build again (not `created`)
+        /// matters only for what the functions it calls do; one whose text
+        /// does not name each function's schema is left alone, for the
+        /// caller's search path must not choose what the owner runs.
+        noinline fn evaluateIndex(self: *Self, bound: usize, rows: usize, index: *const S.Index, options: EvaluateIndex, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or (index.expressions.len == 0 and index.predicate.len == 0)) return;
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            var context = self.bindContext(index.expressions.slice(), .standard, snap);
+            if (!options.created) {
+                context.namespace_usage = null;
+                context.type_usage = null;
+                context.report = null;
+            }
+            const first: usize = pool.len;
+            var sources: [config.columns][]const u8 = undefined;
+            var roots: [config.columns]u16 = undefined;
+            const count = B.bindKeyExpressions(&context, bound, index, &sources, &roots) catch |err| return if (options.created) err else {};
+            const predicate: u16 = if (index.predicate.len == 0) ast.none else B.bindKeyPredicate(&context, bound, index) catch |err| return if (options.created) err else {};
+            if (!options.created) {
+                var calls = false;
+                for (pool.nodes[first..pool.len]) |*n| {
+                    if (n.kind != .function or n.func != .routine) continue;
+                    if (n.qualifier.len == 0) return;
+                    calls = true;
+                }
+                if (!calls) return;
+            }
+            const saved_role = self.session.role;
+            const saved_restricted = self.security_restricted;
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            defer {
+                state.values.search_path = saved_path;
+                self.session.role = saved_role;
+                self.security_restricted = saved_restricted;
+            }
+            self.session.role = self.catalog_objects.owner(self.tables[rows].oid, snap);
+            self.security_restricted = true;
+            try state.values.search_path.set(restricted_search_path);
+            const table = &self.tables[rows];
+            var scratch: S.VersionRowScratch = undefined;
+            for (0..table.row_high) |row| {
+                if (table.rows[row].newest == 0) continue;
+                try self.session.checkpoint();
+                const version = S.visibleAt(table, row, snap) orelse continue;
+                var ctx = self.evalContext(index.predicate.slice());
+                ctx.row = S.borrowVersionRow(table, version, &scratch);
+                if (predicate != ast.none) {
+                    const kept = try E.eval(&ctx, predicate);
+                    if (kept != .boolean or !kept.boolean) continue;
+                }
+                for (sources[0..count], roots[0..count]) |text, root| {
+                    ctx.source = text;
+                    _ = try E.eval(&ctx, root);
+                }
+            }
         }
 
         /// REINDEX (VERBOSE): reindex_index's INFO per index rebuilt (the
@@ -44936,6 +45540,8 @@ pub fn Database(comptime config: Config) type {
             const now = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
+                // VACUUM FULL rebuilds the table's indexes (cluster_rel).
+                if (spec.full) try self.evaluateIndexes(index, null, snap);
                 stats.vacuum_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now;
@@ -44943,6 +45549,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (spec.operation == .analyze or spec.analyze) {
                 if (table.summary.valid) try self.analyzeTable(table);
+                // compute_index_stats: the expressions' statistics.
+                try self.evaluateIndexes(index, null, snap);
                 stats.analyze_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_analyze_us = now;
@@ -48834,24 +49442,35 @@ pub fn Database(comptime config: Config) type {
         fn routineSettingValues(state: *Sess.State, routine: *const RC.Routine, into: *Sess.Values) Error!void {
             for (0..routine.setting_count) |index| {
                 const setting = try routineSetting(routine.setting(index));
+                if (setting.caller) continue;
                 try assignSetting(state, into, setting.which, setting.name, setting.kind, setting.value.slice());
             }
         }
 
         /// One proconfig entry: its name, the setting it names and its
         /// value (a quoted string's content).
-        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{} };
+        /// `caller`: client_min_messages, which the caller (Store) keeps;
+        /// enterScope sets it there and leaveScope puts it back.
+        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{}, caller: bool = false };
+
+        fn messageLevel(value: []const u8) Error!void {
+            for ([_][]const u8{ "debug5", "debug4", "debug3", "debug2", "debug1", "debug", "log", "info", "notice", "warning", "error" }) |level| {
+                if (std.ascii.eqlIgnoreCase(level, value)) return;
+            }
+            return error.InvalidSettingValue;
+        }
 
         fn routineSetting(entry: []const u8) Error!RoutineSetting {
             const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
             const name = entry[0..eq];
             const raw = entry[eq + 1 ..];
-            const which = settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
+            const caller = Sess.sameInsensitive(name, "client_min_messages");
+            const which = if (caller) .known else settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
             switch (which) {
                 .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
                 else => {},
             }
-            var out: RoutineSetting = .{ .name = name, .which = which };
+            var out: RoutineSetting = .{ .name = name, .which = which, .caller = caller };
             if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
                 var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
                 out.value.len = cursor.string(&out.value.bytes) catch return error.InvalidSettingValue;
@@ -48877,6 +49496,7 @@ pub fn Database(comptime config: Config) type {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return err;
                 const setting = routineSetting(entry) catch |failure| return self.settingFailure(failure, entry[0..eq], entry[eq + 1 ..]);
+                if (setting.caller) continue;
                 assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |failure|
                     return self.settingFailure(failure, setting.name, setting.value.slice());
             }
@@ -48970,6 +49590,10 @@ pub fn Database(comptime config: Config) type {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
                 const setting = routineSetting(entry) catch |err| return self.settingFailure(err, entry[0..eq], entry[eq + 1 ..]);
+                if (setting.caller) {
+                    messageLevel(setting.value.slice()) catch |err| return self.settingFailure(err, setting.name, setting.value.slice());
+                    continue;
+                }
                 assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |err| {
                     // check_default_text_search_config under PGC_S_TEST
                     // (ProcedureCreate): a missing configuration is a
@@ -48995,7 +49619,31 @@ pub fn Database(comptime config: Config) type {
             definer: ?u32 = null,
             /// routine_saved index (the routine's nesting level).
             level: usize = 0,
+            /// client_min_messages before the routine's own clause.
+            messages: [16]u8 = undefined,
+            messages_len: usize = 0,
+            /// Set for the transaction; outside a block a SET LOCAL holds
+            /// nothing, so there the session's value is set and put back.
+            messages_local: bool = true,
         };
+
+        /// `SET client_min_messages` of a routine: the caller's setting
+        /// holds the value until leaveScope.
+        fn enterMessages(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
+            const provider = self.settings_provider orelse return;
+            for (0..routine.setting_count) |index| {
+                const setting = try routineSetting(routine.setting(index));
+                if (!setting.caller) continue;
+                if (scope.messages_len == 0) scope.messages_len = provider.show(provider.context, setting.name, &scope.messages) orelse return;
+                scope.messages_local = true;
+                _ = try provider.set(provider.context, setting.name, setting.value.slice(), true, false);
+                var now: [16]u8 = undefined;
+                const length = provider.show(provider.context, setting.name, &now) orelse return;
+                if (std.ascii.eqlIgnoreCase(now[0..length], setting.value.slice()) or !std.mem.eql(u8, now[0..length], scope.messages[0..scope.messages_len])) continue;
+                scope.messages_local = false;
+                _ = try provider.set(provider.context, setting.name, setting.value.slice(), false, false);
+            }
+        }
 
         fn enterScope(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
             if (routine.setting_count == 0 and !routine.security_definer) return;
@@ -49012,6 +49660,10 @@ pub fn Database(comptime config: Config) type {
                     state.values = self.routine_saved[scope.level];
                     return self.routineSettingFailure(routine, err);
                 };
+                self.enterMessages(routine, scope) catch |err| {
+                    state.values = self.routine_saved[scope.level];
+                    return err;
+                };
                 scope.settings = true;
                 self.routine_configured += 1;
             }
@@ -49027,6 +49679,9 @@ pub fn Database(comptime config: Config) type {
                 var restored = self.routine_saved[scope.level];
                 keepPlainSets(state, &restored);
                 state.values = restored;
+                if (scope.messages_len != 0) if (self.settings_provider) |provider| {
+                    _ = provider.set(provider.context, "client_min_messages", scope.messages[0..scope.messages_len], scope.messages_local, false) catch {};
+                };
                 self.routine_configured -= 1;
             }
             self.routine_definer = scope.definer;
@@ -59706,6 +60361,19 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const schema = &self.schemas[index];
             _ = try self.catalog.createSchema(index, schema.oid, schema.name.slice(), .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+        }
+
+        /// Replay hook: a committed ALTER SCHEMA ... RENAME TO.
+        pub fn replayRenameSchema(self: *Self, index: usize, name: []const u8, csn: u64) Error!void {
+            const schema = &self.schemas[index];
+            const old = schema.name;
+            var new: Name = .{ .len = name.len };
+            @memcpy(new.bytes[0..name.len], name);
+            self.replayDropSchema(index, csn);
+            schema.name = new;
+            try self.schemaTexts(&old, &new, null);
+            var changes: [K.max_changes]K.Change = undefined;
+            try self.catalog.renameSchema(index, schema.oid, name, .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
         }
 
         /// Replay hook: a committed DROP SCHEMA.

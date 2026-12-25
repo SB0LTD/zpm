@@ -118,6 +118,11 @@
 //!                     moved to another schema with the table owning it
 //!                     (ALTER TABLE ... SET SCHEMA); its name must be free
 //!                     in that live schema. Strictly additive.
+//!    168 rename_schema (round 20, security lane): oid u32 and the new name
+//!                     (len u8 + bytes) of a live schema (ALTER SCHEMA ...
+//!                     RENAME TO); the name must be free. Stored texts that
+//!                     name the schema are rewritten as the primary did;
+//!                     views follow in op 12 records. Strictly additive.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -328,7 +333,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // Regression security lane (round 12): RENAME of a sequence (oid, name).
     rename_sequence = 166,
     // Round 16 (ddl lane): a sequence moved to another schema (oid, namespace).
-    sequence_schema = 167 };
+    sequence_schema = 167,
+    // Round 20 (security lane): ALTER SCHEMA ... RENAME TO (oid, name).
+    rename_schema = 168 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -1107,6 +1114,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(u32, schema.oid);
             try writer.name(schema.name.slice());
             if (owner_field) try writer.int(u32, schema.owner);
+        }
+
+        pub fn encodeRenameSchema(writer: *Writer, oid: u32, new_name: []const u8) Error!void {
+            try writer.op(.rename_schema);
+            try writer.int(u32, oid);
+            try writer.name(new_name);
         }
 
         pub fn encodeDropSchema(writer: *Writer, oid: u32) Error!void {
@@ -3916,6 +3929,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (RC.overlayNamespaceUsed(&scratch.objects, scratch.schemas[index].oid)) return error.ChangeRecordConflict;
                         scratch.schemas[index].live = false;
                     },
+                    @intFromEnum(Op.rename_schema) => {
+                        const index = try findVSchema(scratch, try reader.int(u32));
+                        const new_name = try reader.name();
+                        if (!validName(new_name)) return error.InvalidChangeRecord;
+                        for (&scratch.schemas) |*vs| if (vs.live and types.same(vs.name.slice(), new_name)) return error.ChangeRecordConflict;
+                        scratch.schemas[index].name.len = new_name.len;
+                        @memcpy(scratch.schemas[index].name.bytes[0..new_name.len], new_name);
+                    },
                     @intFromEnum(Op.create_routine)...@intFromEnum(Op.drop_rule), @intFromEnum(Op.create_routine_extended), @intFromEnum(Op.create_rule_action), @intFromEnum(Op.create_trigger_extended), @intFromEnum(Op.create_cast), @intFromEnum(Op.drop_cast) => {
                         const payload = try reader.take(try reader.int(u32));
                         const checks: ObjectChecks(@TypeOf(db)) = .{ .db = db, .scratch = scratch };
@@ -4452,6 +4473,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         for (&db.schemas, 0..) |*schema, index| if (schema.live and schema.oid == oid) {
                             db.replayDropSchema(index, csn);
                             schema.live = false;
+                            break;
+                        };
+                    },
+                    @intFromEnum(Op.rename_schema) => {
+                        const oid = try reader.int(u32);
+                        const new_name = try reader.name();
+                        for (&db.schemas, 0..) |*schema, index| if (schema.live and schema.dead_csn == 0 and schema.oid == oid) {
+                            try db.replayRenameSchema(index, new_name, csn);
                             break;
                         };
                     },

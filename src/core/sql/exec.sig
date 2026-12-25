@@ -1735,7 +1735,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var sink: RoutineSink = .{ .query = self, .plan = p, .columns = columns, .list = .{ .start = @intCast(self.work.ref_low) } };
                 // A composite result yields one record per row (records
                 // lane), unless an inlined body gives the field columns.
-                sink.split = p.split_record and (call.c == none or self.plans.items[@intCast(self.pool.nodes[call.c].integer)].count == 1);
+                // One column of the body is the row itself, or the only
+                // field of a one-column type.
+                sink.split = p.split_record and (call.c == none or oneRecord(p, &self.plans.items[@intCast(self.pool.nodes[call.c].integer)]));
                 if (call.c != none) {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
@@ -1757,6 +1759,14 @@ pub fn Exec(comptime config: types.Config) type {
                 const rows = hook.rows orelse return error.UnsupportedStatement;
                 try rows(hook.ptr, routine, &args, count, defaulted, &sink, &RoutineSink.emitOpaque);
                 return self.finish(p, sink.list);
+            }
+
+            /// Whether an inlined body of a composite-returning routine
+            /// gives the row as one record column, not its field columns.
+            fn oneRecord(p: *const B.Plan, body: *const B.Plan) bool {
+                if (body.count != 1 or body.tys[0] != .record) return false;
+                const fields = p.count - @intFromBool(p.ordinality);
+                return fields != 1 or p.tys[0] != .record or p.typmods[0] != body.typmods[0];
             }
 
             /// A REFERENCING transition table (B11 wave 5): the rows of the

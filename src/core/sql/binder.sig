@@ -10373,7 +10373,15 @@ pub fn Binder(comptime config: types.Config) type {
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
-            const id = try P.parseExpression(text, context.pool);
+            return bindPolicyNode(&sub, try P.parseExpression(text, context.pool), table, named);
+        }
+
+        /// bindPolicyTextAs of an expression parsed already (its spans in
+        /// context.source, its subqueries' relations expanded).
+        pub fn bindPolicyNode(context: *const Context, id: u16, table: usize, named: usize) Error!u16 {
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.policy_views = true;
             try policyCalls(&sub, id);
             var scope = tableScope(&sub, table);
             scope.rels[0].name = context.tables[named].name;
@@ -14343,6 +14351,47 @@ pub fn Binder(comptime config: types.Config) type {
             return used;
         }
 
+        /// Appends an index expression (or predicate) to a definition with
+        /// the schema of each user function it calls written out: a stored
+        /// index keeps its functions whatever the search path of the session
+        /// that evaluates it later. `span` of `source` was just bound into
+        /// the pool's nodes from `first_node`.
+        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: *V.Text) Error!void {
+            const base = out.len;
+            const text = span.slice(source);
+            const limit: usize = @as(usize, span.start) + span.len;
+            var copied: usize = span.start;
+            while (true) {
+                // The next call in text order.
+                var next: ?*const ast.Node = null;
+                for (context.pool.nodes[first_node..context.pool.len]) |*n| {
+                    if (n.kind != .function or n.func != .routine or n.qualifier.len != 0 or n.name.len == 0) continue;
+                    const start = identStart(n.name);
+                    if (start < copied or start >= limit) continue;
+                    if (next) |earlier| if (identStart(earlier.name) <= start) continue;
+                    next = n;
+                }
+                const call = next orelse break;
+                const start = identStart(call.name);
+                const routine = &context.routines.?.routines[@intCast(call.integer)];
+                var schema: V.Name = .{};
+                const name = context.catalog.schemaName(routine.namespace, context.snapshot, &schema.bytes) orelse
+                    if (routine.namespace == catalog.public_namespace) "public" else "";
+                if (name.len != 0 and types.same(toName(context, call.name).slice(), routine.name.slice())) {
+                    try appendText(out, source[copied..start]);
+                    try appendIdentifier(out, name);
+                    try appendText(out, ".");
+                    copied = start;
+                }
+                // Past this name: the next search starts after it.
+                const past = start + 1;
+                try appendText(out, source[copied..past]);
+                copied = past;
+            }
+            try appendText(out, source[copied..limit]);
+            std.debug.assert(out.len >= base + text.len);
+        }
+
         /// An index expression bound in place in the statement (its
         /// positions are the statement's).
         fn bindIndexSpan(context: *const Context, span: ast.Span, table: usize) Error!u16 {
@@ -14605,10 +14654,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // column (ComputeIndexAttrs: no position); an expression
                     // reports positions in the statement.
                     if (element.node == none) try indexColumnCollation(context, entry, text);
+                    const first_node: usize = context.pool.len;
                     const root = try (if (element.node == none) bindIndexText(context, text, index, false) else bindIndexSpan(context, element.expression, index));
                     // DefineIndex: CheckUsageOnTypesInSingleRelExpr, type
                     // names schema-qualified (round 15, security lane).
                     if (element.node != none) try typeUsage(context, root, true, true);
+                    expressions.len -= text.len;
+                    try qualifiedCalls(context, context.source, element.expression, first_node, &expressions);
                     key_type = context.node(root).ty;
                     // ConstructTupleDescriptor's CheckAttributeType: an
                     // anonymous record is no index column (42P16), named as
@@ -14640,9 +14692,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const text = create.predicate.slice(context.source);
                 if (text.len > config.text_bytes) return error.TextCapacity;
                 try indexSystemColumns(context, text, entry);
+                const first_node: usize = context.pool.len;
                 try typeUsage(context, try bindIndexText(context, text, index, true), false, true);
-                definition.predicate.len = text.len;
-                @memcpy(definition.predicate.bytes[0..text.len], text);
+                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &definition.predicate);
             }
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
@@ -18284,9 +18336,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
                 // A composite result in FROM (records lane): one record
                 // column (spread by the scan), or one column per field.
-                if (plan.count == 1 and plan.tys[0] == .record) {
-                    if (plan.typmods[0] > 0 and plan.typmods[0] != @as(i64, routine.return_oid)) return error.InvalidFunctionDefinition;
-                } else {
+                if (plan.count == 1 and plan.tys[0] == .record and (plan.typmods[0] <= 0 or plan.typmods[0] == @as(i64, routine.return_oid))) {} else {
                     var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
                     var column: usize = 0;
                     while (fields.next()) |field| : (column += 1) {
@@ -20110,7 +20160,11 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8, local: *const CteEnv) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
+            const first_block = context.pool.query_len;
             var statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            // Its query blocks were expanded (views, families, row security)
+            // where the statement's own parse put them, in the same order.
+            for (first_block..context.pool.query_len, cte.dml_block..) |block, expanded| context.pool.queries[block] = context.pool.queries[expanded];
             if (context.cte_security) |security| for (security.starts[0..security.len], security.ids[0..security.len]) |start, security_id| {
                 if (start != cte.dml_start) continue;
                 switch (statement) {
@@ -25941,17 +25995,28 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Row-security quals of an UPDATE / DELETE target: bound without
         /// recording column reads (PostgreSQL's security quals need no
-        /// SELECT), then AND-ed before the statement's WHERE.
-        fn withSecurity(context: *const Context, scope: *Scope, where: u16, security: u16) Error!u16 {
+        /// SELECT), then AND-ed before the statement's WHERE. They are
+        /// stored expressions: they name the target by its own name (not
+        /// the statement's alias) and see none of its WITH queries.
+        fn withSecurity(context: *const Context, scope: *Scope, where: u16, security: u16, target: ast.Ident) Error!u16 {
             if (security == none) return where;
             var exempt = context.*;
             exempt.column_reads = null;
             // The target's policies read the target only: an UPDATE FROM /
             // DELETE USING item sharing a column name is out of their reach.
             const saved = scope.rel_count;
+            const ctes = scope.ctes;
+            const name = scope.rels[0].name;
+            const aliased = scope.rels[0].aliased;
             scope.rel_count = 1;
+            scope.ctes = null;
+            scope.rels[0].name = toName(context, target);
+            scope.rels[0].aliased = false;
             const quals = bindWhere(&exempt, scope, security);
             scope.rel_count = saved;
+            scope.ctes = ctes;
+            scope.rels[0].name = name;
+            scope.rels[0].aliased = aliased;
             const bound = try quals;
             if (where == none) return bound;
             return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean });
@@ -26487,7 +26552,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return err;
                         };
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -26519,7 +26584,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                         try targetNameConflict(context, delete.using, &scope);
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);

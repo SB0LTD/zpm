@@ -1439,6 +1439,7 @@ pub const Statement = union(enum) {
     drop_policy: Policy,
     table_security: TableSecurity,
     alter_schema_owner: struct { name: Ident, owner: Grantee },
+    alter_schema_rename: struct { name: Ident, new_name: Ident },
     alter_large_object_owner: struct { oid: u32, owner: Grantee },
     alter_large_object_defaults: LargeObjectDefaults,
     comment: Comment,
@@ -1694,7 +1695,13 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         if (dialect == .postgres and try p.take("server")) return .{ .alter_foreign = try p.alterForeign(.server) };
         if (dialect == .postgres and try p.take("schema")) {
             const name = try p.ident();
-            if (!try p.take("owner")) return error.UnsupportedStatement;
+            if (try p.take("rename")) {
+                try p.expect("to");
+                const new_name = try p.ident();
+                if (!p.atEnd()) return error.Syntax;
+                return .{ .alter_schema_rename = .{ .name = name, .new_name = new_name } };
+            }
+            if (!try p.take("owner")) return error.Syntax;
             try p.expect("to");
             const owner = try p.grantee();
             if (owner.kind == .public or !p.atEnd()) return error.Syntax;
