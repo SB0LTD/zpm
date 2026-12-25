@@ -772,6 +772,8 @@ fn answersQueries() void {
     answersLines(d, "select t1.f1, s1.f1, t3.q2 from (values (1), (2)) t1(f1), lateral (select t1.f1 offset 0) s1 full join (values (2, 20), (3, 30)) t3(q1, q2) on s1.f1 = t3.q1 order by 1, 2 nulls last, 3", &.{ "1|1|NULL", "1|NULL|20", "1|NULL|30", "2|2|20", "2|NULL|30" });
     answersLines(d, "select a.x, s.y, b.z from (values (1), (2)) a(x) left join ((values (1), (2)) b(z) cross join lateral (select a.x * 10 + b.z) s(y)) on b.z >= a.x order by 1, 2", &.{ "1|11|1", "1|12|2", "2|22|2" });
     answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::int4 as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
+    // join.sql: the same over a domain column (int4 = cardinal_number).
+    answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::information_schema.cardinal_number as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
     refuses(d, "select * from int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss)", "table reference \"x\" is ambiguous", "");
     refuses(d, "select * from int8_tbl x cross join (int4_tbl x cross join int4_tbl y)", "table name \"x\" specified more than once", "");
     // A foreign key onto its own table's unique index.
