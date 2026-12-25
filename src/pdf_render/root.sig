@@ -13,8 +13,18 @@
 pub const parser = @import("parser.sig");
 pub const raster = @import("raster.sig");
 pub const text = @import("text.sig");
+/// Any PDF file, damaged ones too: use these two for text to be searched or cited.
+pub const document = @import("document.sig");
+pub const page_text = @import("page_text.sig");
 
 pub const PdfDoc = parser.PdfDoc;
 pub const Framebuffer = raster.Framebuffer;
 pub const RenderState = raster.RenderState;
 pub const RGBA = raster.RGBA;
+
+test {
+    _ = parser;
+    _ = text;
+    _ = document;
+    _ = page_text;
+}
