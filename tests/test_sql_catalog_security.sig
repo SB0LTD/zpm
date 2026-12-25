@@ -42,6 +42,7 @@ fn same(got: []const u8, wanted: []const u8) !void {
 
 fn queryOn(target: anytype, source: []const u8) ![]const u8 {
     var result: @TypeOf(target.*).Result = .{};
+    if (@TypeOf(target.*) == Narrow) result.bindValueMemory(&narrow_values);
     target.execute(source, &result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -2700,6 +2701,12 @@ fn blockFails(source: []const u8, message: []const u8) !void {
 /// Longer texts than DB's.
 const Wide = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 64, .result_rows = 64, .work_rows = 128, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .relations = 16, .expr_nodes = 1024 });
 var wide_db: Wide = .{};
+/// The server's inline text size, longer values in value memory.
+const Narrow = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 64, .result_rows = 64, .work_rows = 128, .name_bytes = 63, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .relations = 16, .expr_nodes = 1024 });
+var narrow_db: Narrow = .{};
+var narrow_heap: [1 << 20]u8 align(16) = undefined;
+var narrow_scratch: [1 << 20]u8 align(16) = undefined;
+var narrow_values: [1 << 18]u8 = undefined;
 
 fn objectAddressKinds() !void {
     // subscription.sql's option errors, in PostgreSQL's order.
@@ -2959,21 +2966,30 @@ const address_rows =
 ;
 
 fn objectAddressQuery() !void {
-    for (address_objects) |source| _ = try queryOn(&wide_db, source);
+    try narrow_db.bindValueMemory(&narrow_heap, &narrow_scratch, 1 << 18);
+    for (address_objects) |source| _ = try queryOn(&narrow_db, source);
     var wanted: [address_rows.len]u8 = address_rows.*;
     std.mem.replaceScalar(u8, &wanted, '\n', ';');
-    try same(try queryOn(&wide_db, address_query), &wanted);
+    try same(try queryOn(&narrow_db, address_query), &wanted);
+    // Identities, address arrays and descriptions longer than a cell.
+    const long = "a23456789_123456789_123456789_123456789_123456789_123456789";
+    _ = try queryOn(&narrow_db, "CREATE SCHEMA " ++ long);
+    _ = try queryOn(&narrow_db, "CREATE TABLE " ++ long ++ "." ++ long ++ " (" ++ long ++ " int)");
+    const of_long = " FROM pg_attribute WHERE attname = '" ++ long ++ "'";
+    try same(try queryOn(&narrow_db, "SELECT (pg_identify_object(1259, attrelid, attnum)).identity" ++ of_long), long ++ "." ++ long ++ "." ++ long);
+    try same(try queryOn(&narrow_db, "SELECT (pg_identify_object_as_address(1259, attrelid, attnum)).object_names" ++ of_long), "{" ++ long ++ "," ++ long ++ "," ++ long ++ "}");
+    try same(try queryOn(&narrow_db, "SELECT pg_describe_object(1259, attrelid, attnum)" ++ of_long), "column " ++ long ++ " of table " ++ long ++ "." ++ long);
     // A view's implicit rule by name, and what is not one.
     const address = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_get_object_address('rule', ";
-    try same(try queryOn(&wide_db, address ++ "'{addr_nsp,genview,_RETURN}', '{}')"), "rule _RETURN on view genview");
-    try same(try queryOn(&wide_db, address ++ "'{addr_nsp,genmatview,_RETURN}', '{}')"), "rule _RETURN on materialized view genmatview");
-    var result: Wide.Result = .{};
+    try same(try queryOn(&narrow_db, address ++ "'{addr_nsp,genview,_RETURN}', '{}')"), "rule _RETURN on view genview");
+    try same(try queryOn(&narrow_db, address ++ "'{addr_nsp,genmatview,_RETURN}', '{}')"), "rule _RETURN on materialized view genmatview");
+    var result: Narrow.Result = .{};
     for ([_][2][]const u8{ .{ "gentable,_RETURN", "rule \"_RETURN\" for relation \"addr_nsp.gentable\" does not exist" }, .{ "genview,nope", "rule \"nope\" for relation \"addr_nsp.genview\" does not exist" } }) |case| {
         var source: [160]u8 = undefined;
         const text = try std.fmt.bufPrint(&source, "SELECT pg_get_object_address('rule', '{{addr_nsp,{s}}}', '{{}}')", .{case[0]});
-        if (wide_db.execute(text, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        if (narrow_db.execute(text, &result)) |_| return error.InvalidStatementAccepted else |err| {
             try check(err == error.UndefinedObject);
-            try same(if (wide_db.errorReport(err)) |report| report.text(.message) else "", case[1]);
+            try same(if (narrow_db.errorReport(err)) |report| report.text(.message) else "", case[1]);
         }
     }
 }

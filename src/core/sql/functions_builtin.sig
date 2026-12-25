@@ -856,9 +856,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
             if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             const length = (try text_fn(hook.ptr, .object_description, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
-            return E.textCell(buffer[0..length]);
+            return .{ .text = try Io.textIn(buffer[0..length], ctx.session) };
         }
 
         /// pg_get_statisticsobjdef(oid): the statistics object's CREATE
@@ -870,9 +870,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
             if (cells[0].integer < 0 or cells[0].integer > 0xffffffff) return .null_value;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             const length = (try text_fn(hook.ptr, .statistics_definition, @intCast(cells[0].integer), 0, 0, &buffer)) orelse return .null_value;
-            return E.textCell(buffer[0..length]);
+            return .{ .text = try Io.textIn(buffer[0..length], ctx.session) };
         }
 
         /// pg_get_acl(classid, objid, objsubid): the object's stored ACL
@@ -913,23 +913,22 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             // An undefined object keeps its class's type (getObjectTypeDescription
             // with missing_ok); the other fields are NULL.
             const missing_type: ?[]const u8 = if (known) null else undefinedObjectType(cells[0].integer, cells[2].integer);
-            var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.record_oid);
             const fields = recordFields(if (address) .pg_identify_object_as_address else .pg_identify_object).?;
-            const text_oid = types.dataTypeOf(.text);
-            if (!address) {
-                for (0..4) |index| {
-                    const cell: V.Cell = if (!known) (if (index == 0 and missing_type != null) try E.textCell(missing_type.?) else .null_value) else if (parts[index].len == 0 and index != 0) .null_value else try E.textCell(parts[index]);
-                    try builder.append(text_oid, -1, &cell);
+            // Every field first: a long one takes value memory, which an
+            // open record builder must not share.
+            var values: [4]V.Cell = @splat(.null_value);
+            if (known) values[0] = .{ .text = try Io.textIn(parts[0], ctx.session) } else if (missing_type) |name| values[0] = try E.textCell(name);
+            if (known) {
+                if (address) {
+                    for (values[1..3], [_][]const u8{ parts[4], parts[5] }) |*value, list| value.* = try textArray(list, ctx.session);
+                } else for (values[1..4], parts[1..4]) |*value, part| {
+                    if (part.len != 0) value.* = .{ .text = try Io.textIn(part, ctx.session) };
                 }
-                return .{ .record = out };
             }
-            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else if (missing_type) |name| try E.textCell(name) else .null_value;
-            try builder.append(text_oid, -1, &type_cell);
-            for ([_][]const u8{ parts[4], parts[5] }) |list| {
-                const cell: V.Cell = if (known) try textArray(list) else .null_value;
-                try builder.append(types.dataTypeOf(fields[1].ty), -1, &cell);
-            }
+            var out: V.Text = .{};
+            var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+            for (values[0..if (address) 3 else 4], 0..) |*value, index| try builder.append(types.dataTypeOf(fields[index].ty), -1, value);
+            try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
 
@@ -984,13 +983,13 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// A text[] of the 0x1f-separated elements (empty: no elements).
-        fn textArray(list: []const u8) Error!V.Cell {
+        fn textArray(list: []const u8, session: *const value_module.Session) Error!V.Cell {
             var count: u32 = 0;
             if (list.len != 0) count = @intCast(std.mem.count(u8, list, "\x1f") + 1);
             var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
             shape.dims[0] = count;
             var out: V.Text = .{};
-            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var writer = try Io.arrayWriter(&out, &shape, session);
             if (count != 0) {
                 var split = std.mem.splitScalar(u8, list, 0x1f);
                 while (split.next()) |item| {
@@ -998,6 +997,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     try writer.append(&element);
                 }
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = out };
         }
 
