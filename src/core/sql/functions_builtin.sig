@@ -1288,13 +1288,13 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 // relation a file belongs to (never a temporary one).
                 .pg_relation_filenode, .pg_filenode_relation => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const lookup = hook.relation_size orelse return error.UnsupportedStatement;
+                    const find = hook.relation_size orelse return error.UnsupportedStatement;
                     const by_file = f == .pg_filenode_relation;
                     const wanted = cells[@intFromBool(by_file)].integer;
                     if (wanted == 0) return .null_value;
                     // Everything lives in the default tablespace.
                     if (by_file and cells[0].integer != 0 and cells[0].integer != 1663) return .null_value;
-                    const found = lookup(hook.ptr, if (by_file) .filenode_relation else .filenode, @intCast(wanted & 0xffff_ffff)) orelse return .null_value;
+                    const found = find(hook.ptr, if (by_file) .filenode_relation else .filenode, @intCast(wanted & 0xffff_ffff)) orelse return .null_value;
                     return .{ .integer = found };
                 },
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {

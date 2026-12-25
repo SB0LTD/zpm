@@ -1559,6 +1559,43 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// Whether a record has as many fields as `layout`, of its types.
+        fn sameFields(bytes: []const u8, layout: []const u8) bool {
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            var reader = V.Records.Reader.init(bytes);
+            var item: V.Records.Field = .{};
+            while (fields.next()) |field| {
+                if (!reader.next(&item)) return false;
+                if (types.baseFieldData(field.typmod) != null) continue;
+                if (types.typeOid(item.data_type) != field.oid) return false;
+            }
+            return reader.index == reader.total;
+        }
+
+        /// ConvertRowtypeExpr: a child table's row as an ancestor's, whose
+        /// columns it has by name (convert_tuples_by_name).
+        noinline fn convertRow(bytes: []const u8, target: []const u8, typmod: i32, session: *const Session) Error!V.Cell {
+            const source_type = V.Records.typeOf(bytes);
+            const source = if (source_type != 0) compositeLayout(session, source_type) orelse return error.CannotCoerce else return error.CannotCoerce;
+            var out: V.Text = .{};
+            var builder = try recordBuilder(&out, @intCast(typmod), session);
+            errdefer builder.discard();
+            var fields: catalog_objects.CompositeFields = .{ .bytes = target };
+            while (fields.next()) |field| {
+                var candidates: catalog_objects.CompositeFields = .{ .bytes = source };
+                var position: usize = 0;
+                const found = while (candidates.next()) |candidate| : (position += 1) {
+                    if (types.same(candidate.name, field.name)) break candidate;
+                } else return error.CannotCoerce;
+                if (found.oid != field.oid) return error.CannotCoerce;
+                // A column added after the row was formed reads as NULL.
+                const item: V.Records.Field = V.Records.field(bytes, position) orelse .{ .data_type = types.typeFromOid(field.oid) orelse return error.CannotCoerce, .typmod = field.typmod };
+                try builder.append(item.data_type, item.typmod, &item.cell);
+            }
+            try finishRecord(&builder, session);
+            return .{ .record = out };
+        }
+
         /// Record casts: to and from the string types by I/O conversion,
         /// between records when the target is anonymous or the same type,
         /// or when its fields have exactly the value's field types. Casts to
@@ -1570,6 +1607,7 @@ pub fn Io(comptime config: types.Config) type {
                 if (to == .record) {
                     if (typmod <= 0 or V.Records.typeOf(bytes) == @as(u32, @intCast(typmod))) return cell;
                     const layout = compositeLayout(session, @intCast(typmod)) orelse return error.CannotCoerce;
+                    if (!sameFields(bytes, layout)) return convertRow(bytes, layout, typmod, session);
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};

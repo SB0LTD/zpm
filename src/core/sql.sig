@@ -16307,7 +16307,7 @@ pub fn Database(comptime config: Config) type {
             // inside (its datums are stored), or that names it.
             for (&self.catalog_objects.items) |*object| {
                 if (object.kind != .statistics or !O.visible(object, snap)) continue;
-                const slot = self.visibleTableSlot(object.target, snap) orelse continue;
+                const slot = self.visibleTableSlot(object.grantee, snap) orelse continue;
                 var parts = object.statisticsExpressions();
                 while (parts.next()) |part| {
                     if (!self.namesType(part, name, namespace) and !self.expressionYields(part, oid, &self.tables[slot], snap)) continue;
@@ -16386,9 +16386,11 @@ pub fn Database(comptime config: Config) type {
                 .cast => {
                     if (node.name.len == 0) return false;
                     const name = identName(text, node.name);
-                    if (self.catalog_objects.byOid(.composite_type, oid, snap)) |index| return types.same(self.catalog_objects.items[index].name.slice(), name.slice());
-                    const slot = self.rowTypeTable(oid, snap) orelse return false;
-                    return types.same(self.tables[slot].name.slice(), name.slice());
+                    const wanted = if (self.catalog_objects.byOid(.composite_type, oid, snap)) |index| self.catalog_objects.items[index].name.slice() else name: {
+                        const slot = self.rowTypeTable(oid, snap) orelse return false;
+                        break :name self.tables[slot].name.slice();
+                    };
+                    return types.same(wanted, name.slice()) or self.expressionHolds(text, oid, table, snap);
                 },
                 .function => {
                     if (node.name.len == 0) return false;
@@ -16398,19 +16400,22 @@ pub fn Database(comptime config: Config) type {
                     const found = self.dependRoutine(text, node, args, 0, snap) orelse return false;
                     for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                         if (!routine.live or routine.oid != found or !routine.stamp.visible(snap)) continue;
-                        return routine.return_oid == oid or (routine.return_oid == types.record_array_oid and routine.return_typmod == @as(i64, oid));
+                        return routine.return_oid == oid or routine.return_oid == arrayTypeOid(oid);
                     }
                     return false;
                 },
-                else => {
-                    // Any other form (an array, ROW, COALESCE, ...): the type
-                    // it has, or one inside it.
-                    const scope = self.writerScope();
-                    const typed = self.deparseExpressionType(&scope, table, text) orelse return false;
-                    const nested = if ((typed.oid == types.record_array_oid or typed.oid == types.record_oid) and typed.typmod > 0) @as(u32, @intCast(typed.typmod)) else typed.oid;
-                    return self.rowTypeReaches(nested, oid, snap) catch true;
-                },
+                // Any other form (an array, ROW, COALESCE, ...).
+                else => return self.expressionHolds(text, oid, table, snap),
             }
+        }
+
+        /// Whether type `oid` is the type of expression `text`, its element
+        /// type, or a field's somewhere inside it.
+        noinline fn expressionHolds(self: *Self, text: []const u8, oid: u32, table: *const S.Table, snap: Snapshot) bool {
+            const scope = self.writerScope();
+            const typed = self.deparseExpressionType(&scope, table, text) orelse return false;
+            const nested = if ((typed.oid == types.record_array_oid or typed.oid == types.record_oid) and typed.typmod > 0) @as(u32, @intCast(typed.typmod)) else typed.oid;
+            return self.rowTypeReaches(nested, oid, snap) catch true;
         }
 
         /// FigureIndexColname of a stored index expression that is a cast
@@ -25261,7 +25266,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 try self.chooseStatisticsName(slot, &object, table.name.slice(), names[0..writer.len], snap, latest);
             }
-            if (spec.count > CO.statistics_columns) return self.raiseWith(error.ProgramLimitExceeded).message("cannot have more than {d} columns in statistics", .{CO.statistics_columns}).raise();
+            if (spec.count > CO.statistics_columns) return self.raiseWith(error.ProgramLimitExceeded).state("54011").message("cannot have more than {d} columns in statistics", .{CO.statistics_columns}).raise();
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -25270,9 +25275,11 @@ pub fn Database(comptime config: Config) type {
             var duplicate = false;
             var expressions: V.Text = .{};
             var roots: [CO.statistics_columns]u16 = undefined;
+            var texts: [CO.statistics_columns][]const u8 = undefined;
             var expression_count: usize = 0;
             for (spec.columns[0..elements], spec.expressions[0..elements]) |column, expression| {
                 const position = if (expression.len != 0) (try B.bindStatisticsExpression(&context, .{ .start = @intCast(expression.start), .len = @intCast(expression.len) }, table_slot, elements > 1, &roots[expression_count], &expressions)) orelse {
+                    texts[expression_count] = source[expression.start..][0..expression.len];
                     expression_count += 1;
                     continue;
                 } else named: {
@@ -25295,8 +25302,8 @@ pub fn Database(comptime config: Config) type {
             if (spec.flags == 0 and elements >= 2) object.flags = (1 << CO.statistics_kinds.len) - 1;
             if (elements < 2 and expression_count != 1) return self.raiseWith(error.InvalidObjectDefinition).message("extended statistics require at least 2 columns", .{}).raise();
             if (duplicate) return self.raiseWith(error.DuplicateColumn).message("duplicate column name in statistics definition", .{}).raise();
-            for (roots[0..expression_count], 0..) |root, at| for (roots[0..at]) |earlier| {
-                if (B.sameStatisticsExpression(&context, root, earlier)) return self.raiseWith(error.DuplicateColumn).message("duplicate expression in statistics definition", .{}).raise();
+            for (roots[0..expression_count], 0..) |root, at| for (roots[0..at], 0..) |earlier, before| {
+                if (B.sameStatisticsExpression(&context, root, earlier) or B.sameExpressionText(texts[at], texts[before])) return self.raiseWith(error.DuplicateColumn).message("duplicate expression in statistics definition", .{}).raise();
             };
             var columns: [CO.statistics_columns]u8 = undefined;
             var count: usize = 0;
@@ -27961,7 +27968,7 @@ pub fn Database(comptime config: Config) type {
                 const namespace = namespaceFor(&self.catalog, schema, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema}).raise();
                 if (self.regclassIn(namespace, name)) |oid| return oid;
             } else {
-                if (self.regclassIn(catalog_module.catalog_namespace, name)) |oid| return oid;
+                if (self.systemRegclass(name)) |oid| return oid;
                 var path: [relation_path_capacity]u32 = undefined;
                 const count = self.relationPath(snap, &path);
                 for (path[0..count]) |namespace| if (self.regclassIn(namespace, name)) |oid| return oid;
@@ -29934,21 +29941,25 @@ pub fn Database(comptime config: Config) type {
                 return if (self.regclassIn(namespace, name.slice())) |oid| oid else missing;
             }
             const name = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return missing;
-            if (self.regclassIn(catalog_module.catalog_namespace, name.slice())) |oid| return oid;
+            if (self.systemRegclass(name.slice())) |oid| return oid;
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.relationPath(self.seq_snap, &path);
             for (path[0..count]) |namespace| if (self.regclassIn(namespace, name.slice())) |oid| return oid;
             return missing;
         }
 
-        fn regclassIn(self: *const Self, namespace: u32, name: []const u8) ?u32 {
-            if (namespace == catalog_module.catalog_namespace) {
-                const view = self.catalog.findSystemView("pg_catalog", name) orelse return null;
-                for (catalog_module.bootstrap_relations) |relation| {
-                    if (relation.view == view) return relation.oid;
-                }
-                return catalog_module.systemViewOid(view);
+        /// The OID of system relation `name` of pg_catalog.
+        fn systemRegclass(self: *const Self, name: []const u8) ?u32 {
+            const view = self.catalog.findSystemView("pg_catalog", name) orelse return null;
+            for (catalog_module.bootstrap_relations) |relation| {
+                if (relation.view == view) return relation.oid;
             }
+            return catalog_module.systemViewOid(view);
+        }
+
+        fn regclassIn(self: *const Self, namespace: u32, name: []const u8) ?u32 {
+            // Else a user relation moved into pg_catalog.
+            if (namespace == catalog_module.catalog_namespace) if (self.systemRegclass(name)) |oid| return oid;
             if (self.catalog.findIn(namespace, name, self.seq_snap)) |found| {
                 return if (found.kind == 'S') self.seqs[found.slot].oid else self.tables[found.slot].oid;
             }
@@ -32970,7 +32981,17 @@ pub fn Database(comptime config: Config) type {
         /// column default (domains lane), NULL without one.
         fn domainDefaultCell(object: *const O.Object, pool: *A.Pool) Error!Cell {
             const text = object.domainDefault();
-            if (text.len == 0) return .null_value;
+            // DefineDomain keeps no DEFAULT NULL.
+            if (text.len == 0 or types.keyword(std.mem.trim(u8, text, " \t\r\n"), "null")) return .null_value;
+            if (types.dataTypeOf(object.domain.base) == .record) {
+                // A row's cast names its type, which the column form below
+                // does not know.
+                var whole: V.Text = .{};
+                const source = std.mem.trim(u8, text, " \t\r\n");
+                @memcpy(whole.bytes[0..source.len], source);
+                whole.len = source.len;
+                return .{ .text = whole };
+            }
             var column: V.Column = .{ .data_type = types.dataTypeOf(object.domain.base), .typmod = object.domain.typmod };
             if (text.len > column.expression.bytes.len) return error.TextCapacity;
             @memcpy(column.expression.bytes[0..text.len], text);
@@ -34185,7 +34206,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_get_statisticsobjdef_worker: `CREATE STATISTICS schema.name
-        /// [(kinds)] ON columns FROM schema.table`, the kinds shown when
+        /// [(kinds)] ON columns FROM table`, the kinds shown when
         /// some are off and the object has several columns.
         fn statisticsDefinition(self: *const Self, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             const index = self.catalog_objects.byOid(.statistics, oid, snap) orelse return null;
@@ -34213,8 +34234,11 @@ pub fn Database(comptime config: Config) type {
             text.add(" ON ");
             self.writeStatisticsElements(object, table, snap, &text);
             text.add(" FROM ");
-            text.ident(self.namespaceNameOrTemp(table.namespace));
-            text.add(".");
+            // generate_relation_name: qualified only off the search path.
+            if (!self.inRelationSearchPath(table.namespace, table.name.slice())) {
+                text.ident(self.namespaceNameOrTemp(table.namespace));
+                text.add(".");
+            }
             text.ident(table.name.slice());
             if (text.shortened) return error.TextCapacity;
             return text.len;
@@ -38874,7 +38898,7 @@ pub fn Database(comptime config: Config) type {
         /// Whether a generation expression may name tableoid (a match in a
         /// string only costs the column's evaluation again).
         fn readsTableOid(text: []const u8) bool {
-            return std.ascii.indexOfIgnoreCase(text, "tableoid") != null;
+            return std.ascii.findIgnoreCase(text, "tableoid") != null;
         }
 
         /// Computes the flagged generated columns of `leaf_index` over a
@@ -50117,7 +50141,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else if (definition.return_oid == types.record_array_oid) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;

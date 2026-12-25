@@ -830,7 +830,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     const shape = V.Arrays.shape(items.slice());
                     try writer.int(u8, 21);
                     try writer.int(u32, typeCode(shape.element));
-                    try writer.int(u8, @intCast(shape.ndim));
+                    // Bit 7: an int2vector / oidvector (added after the
+                    // counts 0 to 6, which read as before).
+                    try writer.int(u8, @as(u8, @intCast(shape.ndim)) | (if (array.isVector(items.slice())) vector_flag else 0));
                     for (0..shape.ndim) |dim| {
                         try writer.int(u32, shape.dims[dim]);
                         try writer.int(i32, shape.lbounds[dim]);
@@ -2372,6 +2374,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
+        const vector_flag: u8 = 0x80;
+
         /// Value tag 21. An array of records (records lane: element type
         /// 2249) holds NULLs and tag-57 records, and at the top of a value
         /// tag-49 ones; a record's array field (`nested`) holds flat records
@@ -2380,8 +2384,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const element_code = try reader.int(u32);
             const element = userRangeFromCode(element_code) orelse types.typeFromOid(element_code) orelse return error.InvalidChangeRecord;
             if (types.elementData(element) != null) return error.InvalidChangeRecord;
-            var shape: array.Shape = .{ .element = element, .ndim = try reader.int(u8) };
-            if (shape.ndim > array.max_dims) return error.InvalidChangeRecord;
+            const counted = try reader.int(u8);
+            const vector = counted & vector_flag != 0;
+            var shape: array.Shape = .{ .element = element, .ndim = counted & ~vector_flag };
+            if (shape.ndim > array.max_dims or (vector and shape.ndim > 1)) return error.InvalidChangeRecord;
             for (0..shape.ndim) |dim| {
                 shape.dims[dim] = try reader.int(u32);
                 shape.lbounds[dim] = try reader.int(i32);
@@ -2404,6 +2410,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 writer.append(&item) catch |err| return capacityError(err);
             }
             writer.finish(config.max_value_bytes) catch return error.ChangeRecordConflict;
+            if (vector) array.markVector(@constCast(result.slice()), true);
             return .{ .array = result };
         }
 
@@ -3252,9 +3259,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
-        /// Namespaces a replayed definition may name: public or a live schema.
+        const pg_catalog_namespace: u32 = 11;
+
+        /// Namespaces a replayed definition may name: public or a live schema,
+        /// or pg_catalog (ALTER TABLE ... SET SCHEMA pg_catalog under
+        /// allow_system_table_mods).
         fn knownNamespace(scratch: *Scratch, namespace: u32) bool {
-            if (namespace == public_namespace) return true;
+            if (namespace == public_namespace or namespace == pg_catalog_namespace) return true;
             _ = findVSchema(scratch, namespace) catch return false;
             return true;
         }

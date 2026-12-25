@@ -10161,6 +10161,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // A routine parameter is a Param, no function call
                     // (an inlined SQL body's arguments; round 16).
                     .routine_param => {},
+                    // coerce_type runs the input function of a literal at
+                    // once: 'name'::regclass is a constant.
+                    .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {
+                        const literal = if (n.b == none) return false else context.node(n.b);
+                        if (literal.kind != .text_literal and !(literal.kind == .cast and context.node(literal.a).kind == .text_literal)) return false;
+                        return true;
+                    },
                     // A user routine counts when declared IMMUTABLE
                     // (contain_mutable_functions reads provolatile).
                     else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n) and
@@ -30604,7 +30611,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether two stored CHECK / DEFAULT texts are the same expression
         /// (blanks and outer parentheses aside).
-        fn sameExpressionText(a: []const u8, b: []const u8) bool {
+        pub fn sameExpressionText(a: []const u8, b: []const u8) bool {
             const x = trimParens(a);
             const y = trimParens(b);
             var i: usize = 0;
