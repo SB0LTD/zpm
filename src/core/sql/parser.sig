@@ -4080,6 +4080,8 @@ pub fn Parser(comptime config: types.Config) type {
                 array = true;
             }
             if (array) {
+                // regtype[] has an element type of its own (`{text,date}`).
+                if (spec.typmod == ast.regtype_typmod) spec = .{ .ty = .regtype };
                 if (ast.regKind(spec.typmod) != .none) return error.UnsupportedStatement;
                 // int2vector[] / oidvector[]: arrays of the vectors' text
                 // forms, marked by the vector's typmod.
@@ -6862,6 +6864,10 @@ pub fn Parser(comptime config: types.Config) type {
                             const spec = try self.typeName();
                             self.pool.nodes[node].cast_type = spec.ty;
                             self.pool.nodes[node].typmod = spec.typmod;
+                        } else if (self.rawWord("record")) {
+                            // An anonymous row, or an array of them.
+                            try self.advance();
+                            self.pool.nodes[node].cast_type = (try self.typeArraySuffix(.{ .ty = .record })).ty;
                         } else {
                             // A user type (a composite type): `qualifier`
                             // names it, `star` marks it; the binder
@@ -9863,7 +9869,7 @@ pub fn Parser(comptime config: types.Config) type {
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
                     types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
-                    types.same(name, "pg_tablespace_databases")) return true;
+                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type")) return true;
             }
             return false;
         }

@@ -124,6 +124,9 @@ pub const Session = struct {
     /// Session functions (current_setting, set_config, advisory locks,
     /// pg_notify, pg_backend_pid); set by the Database per statement.
     engine: ?*const SessionHook = null,
+    /// The session's settings (session.sig State) for a detached read, which
+    /// has no engine hook: read only to describe an error (max_stack_depth).
+    settings: ?*const anyopaque = null,
     /// User function calls (B11 wave 3; set by the Database for each
     /// statement); null rejects them (0A000).
     routines: ?*const RoutineHook = null,
@@ -704,6 +707,10 @@ pub const RoutineHook = struct {
     /// A call with DEFAULT arguments (B11 wave 4): bit p of `defaulted`
     /// marks input p as taking its DEFAULT expression.
     call_defaults: ?*const fn (ptr: *anyopaque, routine: usize, args: *const anyopaque, count: usize, defaulted: u64, out: *anyopaque) Error!void = null,
+    /// A call whose SQL body evaluates its arguments where it reads them
+    /// (Node.insensitive, set by the binder): `call` is the caller's
+    /// expression context and the call's node (Exprs(config).LazyCall).
+    lazy: ?*const fn (ptr: *anyopaque, routine: usize, call: *const anyopaque, count: usize, defaulted: u64, out: *anyopaque) Error!void = null,
     /// Before an inlined SQL body runs: EXECUTE privilege, DEFAULTs filled
     /// into `args` in place; false when STRICT meets a NULL argument.
     prepare: ?*const fn (ptr: *anyopaque, routine: usize, args: *anyopaque, count: usize, defaulted: u64) Error!bool = null,
@@ -3068,7 +3075,15 @@ pub fn Io(comptime config: types.Config) type {
             switch (tag) {
                 .null_value => return .null_value,
                 .true_value, .false_value => if (to == .boolean) return .{ .boolean = tag == .true_value },
-                .number => if (to != .boolean) return cast(.{ .numeric = jsonb.numberAt(bytes, 0) }, .numeric, to, typmod, session),
+                .number => if (to != .boolean) {
+                    var number = jsonb.numberAt(bytes, 0);
+                    // Its limbs lie in the document: the result keeps its own.
+                    if (number.long) {
+                        const region = spillRegion(session) orelse return error.NumericCapacity;
+                        number = number.relocated(try region.copy(number.longBytes()));
+                    }
+                    return cast(.{ .numeric = number }, .numeric, to, typmod, session);
+                },
                 else => {},
             }
             const kind = switch (tag) {

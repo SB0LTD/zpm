@@ -3986,6 +3986,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
+            if (types.same(name.slice(), "ts_token_type")) return tokenTypeCall(context, scope, n);
             if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n, .pg_listening_channels, .text);
             if (types.same(name.slice(), "pg_tablespace_databases")) return listeningChannelsCall(context, scope, n, .pg_tablespace_databases, .oid);
@@ -4104,6 +4105,27 @@ pub fn Binder(comptime config: types.Config) type {
             .{ .name = "grantee", .ty = .oid },
             .{ .name = "privilege_type", .ty = .text },
             .{ .name = "is_grantable", .ty = .boolean },
+        };
+
+        /// ts_token_type(parser oid or name) in a select list: a
+        /// set-returning call returning the anonymous record (tokid int4,
+        /// alias text, description text), one per token type.
+        fn tokenTypeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.window != none) return overNotWindow(context, n);
+            const seen = try setCallSlot(context, scope, n);
+            _ = try bindTextSearchSet(context, scope, n, .token_type);
+            n.ty = .record;
+            n.typmod = -1;
+            n.func = .srf_token_type;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        const token_type_fields = [_]struct { name: []const u8, ty: ast.Type }{
+            .{ .name = "tokid", .ty = .int4 },
+            .{ .name = "alias", .ty = .text },
+            .{ .name = "description", .ty = .text },
         };
 
         const SeriesKind = struct { ty: ast.Type, series: Series };
@@ -7214,7 +7236,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -7253,6 +7275,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (err == error.UndefinedFunction and try typeNameCallCast(context, n, count)) return;
                     if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
                     if (err == error.UndefinedFunction and try textSearchIoCall(context, n, count)) return;
+                    if (err == error.UndefinedFunction and try pseudoTypeInput(context, n, count)) return;
                     // No user routine takes it: a host function may.
                     if (err != error.UndefinedFunction or !try bindHostCall(context, n)) return err;
                     if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
@@ -9532,6 +9555,49 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// The input functions of the polymorphic pseudo-types called by
+        /// name (pseudotypes.c, arrayfuncs.c): array_in(cstring, oid,
+        /// integer) reads an array of the element type a constant OID
+        /// names, anyrange_in and its siblings accept no value (0A000). In
+        /// FROM array_in's anyarray result is no column type (42804).
+        noinline fn pseudoTypeInput(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            if (count != 3 or n.distinct or n.star or n.c != none or n.window != none or n.order != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const name = toName(context, n.name);
+            const refused = [_][2][]const u8{ .{ "anyrange_in", "anyrange" }, .{ "anymultirange_in", "anymultirange" }, .{ "anycompatiblerange_in", "anycompatiblerange" }, .{ "anycompatiblemultirange_in", "anycompatiblemultirange" } };
+            const pseudo: ?[]const u8 = for (refused) |entry| {
+                if (types.same(name.slice(), entry[0])) break entry[1];
+            } else null;
+            if (pseudo == null and !types.same(name.slice(), "array_in")) return false;
+            const input = n.b;
+            const element = context.node(input).next;
+            const modifier = context.node(element).next;
+            for ([_]u16{ input, element, modifier }) |arg| if (context.node(arg).kind == .named_argument) return false;
+            const input_ty = context.node(input).ty;
+            if (input_ty != .unknown and !value.stringType(input_ty)) return false;
+            if (context.node(element).ty != .oid or context.node(modifier).ty != .int4) return false;
+            if (pseudo) |type_name| return fail(context, error.UnsupportedStatement).message("cannot accept a value of type {s}", .{type_name}).raise();
+            const node_id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            if (context.table_function == node_id) return failAt(context, error.TypeMismatch, identStart(n.name)).message("function \"array_in\" in FROM has unsupported return type anyarray", .{}).raise();
+            // 'name'::regtype is a call over its literal.
+            const type_node = context.node(element);
+            const known = isConstant(context, element) or (type_node.kind == .function and type_node.reg != .none and type_node.b != none and isConstant(context, type_node.b));
+            if (!known or !isConstant(context, modifier)) return false;
+            const eval_context = planningEvalContext(context);
+            const oid = try E.eval(&eval_context, element);
+            const typmod = try E.eval(&eval_context, modifier);
+            if (oid != .integer or typmod != .integer) return false;
+            const item_type = types.oidType(std.math.cast(u32, oid.integer) orelse return false, std.math.cast(i32, typmod.integer) orelse return false) orelse return false;
+            const target = types.arrayType(item_type.ty) orelse return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const converted = try convert(context, input, target, item_type.typmod, .explicit);
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{converted}, target, true);
+            n.typmod = item_type.typmod;
+            return true;
+        }
+
         /// The bit string and bytea overloads of the string functions
         /// (varbit.c, varlena.c): length, octet_length, bit_length,
         /// substring, position, overlay, reverse and the trims. Whether
@@ -10090,6 +10156,11 @@ pub fn Binder(comptime config: types.Config) type {
             var item = n.b;
             while (item != none) : (item = context.node(item).next) if (!immutableExpression(context, item, allow_aggregates)) return false;
             return true;
+        }
+
+        /// A websearch_to_tsquery call.
+        pub fn webSearchQuery(n: *const ast.Node) bool {
+            return n.func == .builtin_immutable and FB.of(n) == .websearch_to_tsquery;
         }
 
         /// Whether a jsonpath literal's evaluation may send a precision
@@ -14632,6 +14703,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             try indexReloptions(context, create);
             var expressions: V.Text = .{};
+            var siglens: [S.key_capacity]u16 = @splat(0);
             for (context.pool.indexElementsOf(create.elements)) |*element| {
                 var column: S.ColumnNumber = S.expression_key;
                 var key_type: ast.Type = .unknown;
@@ -14678,7 +14750,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
-                definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
+                definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type, &siglens[definition.key_count]);
                 definition.keys[definition.key_count] = column;
                 definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
                 definition.key_count += 1;
@@ -14732,6 +14804,7 @@ pub fn Binder(comptime config: types.Config) type {
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
+            try indexOpclassOptions(context, entry, definition.name.slice(), null, siglens[0..definition.key_count], out);
             if (create.unique) out.check_index = out.extras.index_count;
             out.concurrently = create.concurrently;
             out.extras.index_count += 1;
@@ -14771,7 +14844,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// class must exist for the access method and accept the key type;
         /// without one the type needs a default class (btree keeps its
         /// earlier rules).
-        fn resolveOpclass(context: *const Context, create: *const Ast.CreateIndex, element: *const Ast.IndexElement, ty: ast.Type) Error!u8 {
+        fn resolveOpclass(context: *const Context, create: *const Ast.CreateIndex, element: *const Ast.IndexElement, ty: ast.Type, siglen: *u16) Error!u8 {
             const method: IC.Method = @enumFromInt(create.method);
             const am = IC.methodName(method, create.hash);
             var type_name_buffer: [64]u8 = undefined;
@@ -14782,9 +14855,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // its siglen option (tsgistidx.c, round 16).
                 if (method == .gist and !create.hash and ty == .tsvector and types.same(name.slice(), "tsvector_ops")) {
                     if (element.opclass_options) {
-                        try opclassSiglen(context, ident, 2024);
-                        // A signature length of the index's own is not kept.
-                        return error.UnsupportedStatement;
+                        siglen.* = try opclassSiglen(context, ident, 2024);
                     }
                     return 0;
                 }
@@ -14795,8 +14866,8 @@ pub fn Binder(comptime config: types.Config) type {
                             return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name.slice(), am }).raise();
                         // gist_trgm_ops takes siglen (trgm_gist.c).
                         if (element.opclass_options and opclass == .gist_trgm) {
-                            try opclassSiglen(context, ident, 2024);
-                            return error.UnsupportedStatement;
+                            siglen.* = try opclassSiglen(context, ident, 2024);
+                            return @intFromEnum(opclass);
                         }
                         // index_opclass_options: btree and hash classes
                         // have no options support function.
@@ -14819,8 +14890,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// in the source, checked as parseLocalRelOptions checks a class
         /// whose only option is the integer siglen (1 to `max`): in order,
         /// an unknown name (22023 unrecognized parameter), a repeated
-        /// siglen, a value that is not an integer or out of bounds.
-        fn opclassSiglen(context: *const Context, ident: ast.Ident, max: i64) Error!void {
+        /// siglen, a value that is not an integer or out of bounds. Returns
+        /// the length.
+        fn opclassSiglen(context: *const Context, ident: ast.Ident, max: u16) Error!u16 {
             const source = context.source;
             var at = ident.span.start + ident.span.len;
             const skip = struct {
@@ -14834,6 +14906,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (at >= source.len or source[at] != '(') return error.Syntax;
             at += 1;
             var seen = false;
+            var siglen: u16 = 0;
             while (true) {
                 at = skip.space(source, at);
                 var name_buffer: [64]u8 = undefined;
@@ -14885,6 +14958,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidParameterValue).message("invalid value for integer option \"siglen\": {s}", .{value_text}).raise();
                 if (parsed < 1 or parsed > max)
                     return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"siglen\"", .{value_text}).detail("Valid values are between \"1\" and \"{d}\".", .{max}).raise();
+                siglen = @intCast(parsed);
                 at = skip.space(source, at);
                 if (at < source.len and source[at] == ',') {
                     at += 1;
@@ -14892,6 +14966,46 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 break;
             }
+            return siglen;
+        }
+
+        /// The operator class options of index `name` of `entry` (siglen
+        /// per key element, 0 for none), kept as the table's settings
+        /// (rel_settings.opclass_option_key). `from` is the index's name
+        /// before a rename: its options move to `name`.
+        fn indexOpclassOptions(context: *const Context, entry: *const S.Table, name: []const u8, from: ?[]const u8, siglens: []const u16, out: *AlterTable) Error!void {
+            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
+            var bytes: [2 * S.reloptions_capacity]u8 = undefined;
+            var list: RS.Builder = .{ .out = &bytes };
+            var changed = false;
+            var items: RS.Items = .{ .bytes = current };
+            while (items.next()) |item| {
+                if (RS.opclassOption(item)) |option| {
+                    // An index of that name that is gone (DROP INDEX leaves
+                    // its options, which nothing reads any more).
+                    if (types.same(option.index, name)) {
+                        changed = true;
+                        continue;
+                    }
+                    if (from) |old| if (types.same(option.index, old)) {
+                        try list.add(&.{ item[0 .. item.len - option.index.len], name });
+                        changed = true;
+                        continue;
+                    };
+                }
+                try list.add(&.{item});
+            }
+            for (siglens, 1..) |siglen, number| if (siglen != 0) {
+                var digits: [24]u8 = undefined;
+                try list.add(&.{ RS.opclass_option_key, std.fmt.bufPrint(&digits, "={d},{d},", .{ number, siglen }) catch unreachable, name });
+                changed = true;
+            };
+            if (!changed) return;
+            const final = list.slice();
+            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
+            out.extras.reloptions.len = @intCast(final.len);
+            out.settings = true;
         }
 
         /// parse_int (guc.c) without units: an integer in base 10, 16
@@ -16670,6 +16784,13 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            if (n.kind == .function and n.func == .srf_token_type) {
+                for (token_type_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
             // json[b]_each[_text]'s OUT key, OUT value in a select list.
             if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .key_value) {
                 const index: usize = if (name) |wanted| (if (types.same(wanted, "key")) 0 else if (types.same(wanted, "value")) 1 else return null) else want;
@@ -18176,6 +18297,10 @@ pub fn Binder(comptime config: types.Config) type {
             // A record result runs through the routine hook too (an inlined
             // body yields one column).
             if (record_result) return;
+            if (!from and lazyBody(context, routine, n)) {
+                n.insensitive = true;
+                n.column = volatileArguments(context, n);
+            }
             // A polymorphic body is bound per call by the routine hook.
             if (poly) return;
             for (context.inline_calls) |entry| {
@@ -18184,6 +18309,43 @@ pub fn Binder(comptime config: types.Config) type {
                     break;
                 }
             }
+        }
+
+        /// Whether inlining (inline_function) shows in what a call of this
+        /// SQL function evaluates: a body with a conditional expression and
+        /// an argument that does work. Such a call (Node.insensitive, LIKE's
+        /// flag, unused by routine calls) evaluates an argument when the
+        /// body reads it. sqlFunctionExpression decides whether the body is
+        /// one expression.
+        fn lazyBody(context: *const Context, routine: *const RC.Routine, n: *const ast.Node) bool {
+            if (routine.language != 0 or routine.retset or routine.strict or routine.security_definer or routine.setting_count != 0 or
+                routine.out_count != 0 or routine.arg_count > 16) return false;
+            const body = routine.body.slice();
+            if (std.ascii.findIgnoreCase(body, "case") == null and std.ascii.findIgnoreCase(body, "coalesce") == null) return false;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                var arg = context.node(item);
+                while (arg.kind == .cast and arg.a != none) arg = context.node(arg.a);
+                switch (arg.kind) {
+                    .column, .param, .null_literal, .default_value => {},
+                    else => if (!arg.constant and !(arg.kind == .function and arg.func == .routine_param)) return true,
+                }
+            }
+            return false;
+        }
+
+        /// The inputs whose argument is not immutable, one bit each
+        /// (Node.column of a lazy call): PostgreSQL does not inline a body
+        /// that reads a volatile argument more than once.
+        fn volatileArguments(context: *const Context, n: *const ast.Node) u16 {
+            var mask: u16 = 0;
+            var position: usize = 0;
+            var item = n.b;
+            while (item != none and position < 16) : (item = context.node(item).next) {
+                if (!immutableExpression(context, item, true)) mask |= @as(u16, 1) << @intCast(position);
+                position += 1;
+            }
+            return mask;
         }
 
         /// The type a polymorphic input's DEFAULT expression has (null:
@@ -18794,6 +18956,34 @@ pub fn Binder(comptime config: types.Config) type {
             }
             try booleanArgument(&sub, id);
             return id;
+        }
+
+        /// ATPostAlterTypeCleanup's rebuild of a bound CHECK expression whose
+        /// field `field` changes type to `ty`: the stored expression keeps
+        /// its other operands' types, so an operator between the two must
+        /// still exist (42883).
+        pub fn retypedFieldOperator(context: *const Context, id: u16, field: *const ast.Node, ty: ast.Type) Error!void {
+            const n = context.node(id);
+            if (n.kind != .binary or n.a == none or n.b == none) return;
+            const symbol = operatorSymbol(n.op) orelse return;
+            const left = throughCoercion(context, n.a) == field;
+            const right = throughCoercion(context, n.b) == field;
+            if (left == right) return;
+            var other = context.node(if (left) n.b else n.a).ty;
+            // Mixed numbers compared as the field's wider type: the
+            // constant was coerced to it.
+            if (value.integral(other) or other == .numeric) {
+                if (field.ty == .float8 or field.ty == .float4) other = .float8 else if (field.ty == .numeric) other = .numeric;
+            }
+            if (value.castable(ty, other, .implicit) or value.castable(other, ty, .implicit)) return;
+            return fail(context, error.UndefinedFunction).message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(if (left) ty else other), symbol, typeDisplayName(if (left) other else ty) })
+                .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
+        }
+
+        fn throughCoercion(context: *const Context, id: u16) *const ast.Node {
+            var n = context.node(id);
+            while (n.kind == .cast and n.implicit_coercion and n.a != none) n = context.node(n.a);
+            return n;
         }
 
         /// A domain DEFAULT expression assigned to the domain's value type
@@ -23346,6 +23536,25 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     p.count = column;
                     p.split_record = true;
+                } else if (item.column_aliases != none and context.node(item.column_aliases).boolean) {
+                    // Anonymous rows under a column definition list: its
+                    // columns, each row's shape checked as it is read
+                    // (unnestRecords).
+                    var alias = item.column_aliases;
+                    var column: usize = 0;
+                    while (alias != none) : (alias = context.node(alias).next) {
+                        const definition = context.node(alias);
+                        if (!definition.boolean) return error.Syntax;
+                        if (definition.star) return error.UnsupportedStatement;
+                        try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
+                        p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = definition.cast_type, .typmod = definition.typmod, .constant = true });
+                        p.tys[column] = definition.cast_type;
+                        p.typmods[column] = definition.typmod;
+                        p.names[column] = toName(context, definition.name);
+                        column += 1;
+                    }
+                    p.count = column;
+                    p.split_record = true;
                 }
             }
             if (series == .unnest and unnest_count > 1) {
@@ -23782,7 +23991,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (alias != none) : (alias = context.node(alias).next) {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
-                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .none and p.split_record and p.function != none and context.node(p.function).kind == .coalesce) and !(p.series == .routine and anonymousRecordCall(context, p.function))) return failAt(context, error.Syntax, identStart(context.node(alias).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .unnest and p.split_record and context.node(context.node(p.function).b).typmod <= 0) and !(p.series == .none and p.split_record and p.function != none and context.node(p.function).kind == .coalesce) and !(p.series == .routine and anonymousRecordCall(context, p.function))) return failAt(context, error.Syntax, identStart(context.node(alias).name)).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;
@@ -28303,6 +28512,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.index_rename = true;
                 if (secondary) |at| {
                     out.extras.indexes[at].name = to;
+                    try indexOpclassOptions(context, entry, to.slice(), name, &.{}, out);
                 } else if (constraint) |at| {
                     out.constraints[at].name = to;
                 } else {

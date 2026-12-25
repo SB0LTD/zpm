@@ -2987,7 +2987,10 @@ pub fn Database(comptime config: Config) type {
                 self.messageStorage();
                 const scanned = err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.nodes.syntax_kind == .unsafe_unicode) or (err == error.InvalidObjectDefinition and self.workspace.nodes.syntax_kind == .definition_message);
                 if (scanned and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
-                if (self.database) |db| Self.describeCondition(&self.messages, db, err);
+                if (self.database) |db| {
+                    const settings: ?*const Sess.State = if (self.session.settings) |state| @ptrCast(@alignCast(state)) else null;
+                    Self.describeCondition(&self.messages, db, err, settings);
+                }
                 Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
                 return err;
             }
@@ -3406,6 +3409,9 @@ pub fn Database(comptime config: Config) type {
                     // precision is above 6 sends anytime_typmod_check's
                     // WARNING through the engine hook as it converts.
                     if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
+                    // So is parse_tsquery's NOTICE for a query text without
+                    // lexemes.
+                    if (textQueryLiteralNotices(nodes, expanded, &node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -3484,6 +3490,34 @@ pub fn Database(comptime config: Config) type {
                 if (literal.kind != .text_literal or E.longLiteral(literal.text)) return false;
                 const text = E.literalText(source, literal.text);
                 return B.jsonPathTextWarns(text.slice());
+            }
+
+            /// to_tsquery / plainto_tsquery / phraseto_tsquery /
+            /// websearch_to_tsquery of literals whose query has no lexemes.
+            fn textQueryLiteralNotices(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                if (node.kind != .function or node.b == ast.none) return false;
+                const web = B.webSearchQuery(node);
+                switch (node.func) {
+                    .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {},
+                    else => if (!web) return false,
+                }
+                const TS = Io.TextSearch;
+                const first = &nodes[node.b];
+                const literal = if (first.next != ast.none) &nodes[first.next] else first;
+                if (first.kind != .text_literal or literal.kind != .text_literal or E.longLiteral(first.text) or E.longLiteral(literal.text)) return false;
+                // The one-argument form's configuration may differ here: only
+                // a text without any word is certain, and `english` drops
+                // every stop word `simple` keeps.
+                const ts_config: TS.Configuration = if (literal == first) .english else TS.configByName(E.literalText(source, first.text).slice()) catch return false;
+                const text = E.literalText(source, literal.text);
+                var out: TS.Out = .{};
+                const lexemes = switch (node.func) {
+                    .to_tsquery => TS.toQuery(text.slice(), .to, ts_config, &out),
+                    .plainto_tsquery => TS.toQuery(text.slice(), .plain, ts_config, &out),
+                    .phraseto_tsquery => TS.toQuery(text.slice(), .phrase, ts_config, &out),
+                    else => TS.webQuery(text.slice(), ts_config, &out),
+                } catch return false;
+                return lexemes != .some;
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {
@@ -14235,6 +14269,7 @@ pub fn Database(comptime config: Config) type {
                         try self.rangeSelfContainment(source[0..end], field.user_name, field.user_schema, object.oid, snap);
                         const typed = try self.compositeFieldType(source[0..end], &field, snap);
                         try self.noSelfContainment(typed, object.oid, snap);
+                        if (typed.oid != entries[position].oid) try self.domainFieldRetype(object.oid, position, typed.oid, snap);
                         entries[position].oid = typed.oid;
                         entries[position].typmod = typed.typmod;
                         reshaped = true;
@@ -14279,6 +14314,33 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return null;
+        }
+
+        /// ALTER ATTRIBUTE ... TYPE over the CHECK constraints of domains
+        /// over composite type `oid` that read field `position`: each must
+        /// still have its operators over the new type (42883, domain.sql).
+        noinline fn domainFieldRetype(self: *Self, oid: u32, position: usize, type_oid: u32, snap: Snapshot) Error!void {
+            const new_type = types.oidType(type_oid, -1) orelse return;
+            const pool = self.workspace.pool();
+            for (&self.catalog_objects.items) |*domain| {
+                if (domain.kind != .domain or !O.visible(domain, snap) or domain.domain.version != 2) continue;
+                if (domain.domain.base != .record or domain.domain.typmod != @as(i32, @intCast(oid))) continue;
+                for (&self.catalog_objects.items) |*constraint| {
+                    if (constraint.kind != .domain_constraint or constraint.target != domain.oid or !O.visible(constraint, snap)) continue;
+                    if (constraint.flags & CO.domain_constraint_not_null != 0) continue;
+                    const mark = poolMark(pool);
+                    defer poolRestore(pool, mark);
+                    const text = constraint.textSlice();
+                    _ = self.domainCheckNode(text, &domain.domain, domain.oid, snap) catch continue;
+                    const context = self.bindContext(text, .standard, snap);
+                    for (pool.nodes[mark.len..pool.len]) |*field| {
+                        if (field.kind != .field_select or field.integer != @as(i64, @intCast(position)) or field.a == ast.none) continue;
+                        const base = &pool.nodes[field.a];
+                        if (base.ty != .record or base.typmod != @as(i32, @intCast(oid))) continue;
+                        for (mark.len..pool.len) |id| try B.retypedFieldOperator(&context, @intCast(id), field, new_type.ty);
+                    }
+                }
+            }
         }
 
         /// Whether a live table is a typed table of composite type `oid`
@@ -33250,11 +33312,21 @@ pub fn Database(comptime config: Config) type {
             for (keys, 0..) |column, position| {
                 if (position != 0) text.add(", ");
                 self.writeIndexKey(scope, table, column, &expressions, pretty, true, text);
-                // A non-default operator class (B11 wave 7).
-                if (index) |secondary| if (secondary.opclasses[position] != 0) {
-                    text.add(" ");
-                    text.add(index_catalog.opclassName(@enumFromInt(secondary.opclasses[position])));
-                };
+                // A non-default operator class (B11 wave 7), or any class
+                // with options (gist's siglen).
+                if (index) |secondary| {
+                    const siglen = if (secondary.method == @intFromEnum(index_catalog.Method.gist)) rel_settings.indexSiglen(self.rel_options.find(table.oid), index_name, position + 1) else null;
+                    if (secondary.opclasses[position] != 0 or siglen != null) {
+                        text.add(" ");
+                        // The one default class with options is tsvector's.
+                        text.add(if (secondary.opclasses[position] != 0) index_catalog.opclassName(@enumFromInt(secondary.opclasses[position])) else "tsvector_ops");
+                    }
+                    if (siglen) |length| {
+                        text.add(" (siglen='");
+                        text.add(length);
+                        text.add("')");
+                    }
+                }
                 if (index) |secondary| {
                     const descending = secondary.options[position] & 1 != 0;
                     const nulls_first = secondary.options[position] & 2 != 0;
@@ -35422,7 +35494,7 @@ pub fn Database(comptime config: Config) type {
             const routine = self.objects.routineByOid(routine_oid, self.routine_snap) orelse return error.UndefinedFunction;
             const args = [2]Cell{ cell.*, .{ .integer = @bitCast(partition_key.hash_partition_seed) } };
             var out: Cell = .null_value;
-            try routineHookDefaults(self, routine, &args, args.len, 0, &out);
+            try self.fmgrCall(routine, &args, args.len, &out);
             // FunctionCall2Coll: a NULL result is an error.
             if (out == .null_value) return self.raiseWith(error.InternalError).message("function {d} returned NULL", .{routine_oid}).raise();
             return @bitCast(out.integer);
@@ -41889,7 +41961,7 @@ pub fn Database(comptime config: Config) type {
             self.session.engine = &self.session_hook;
             // random() / setseed() (B11 wave 7, functions lane).
             self.session.prng = &self.sessionState().prng;
-            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic, .aggregate = &routineHookAggregate };
+            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .lazy = &routineHookLazy, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic, .aggregate = &routineHookAggregate };
             self.session.routines = &self.routine_hook;
             self.session.host_functions = self.host_functions;
             self.session.sqlite_semantics = self.sqlite_semantics;
@@ -47654,18 +47726,25 @@ pub fn Database(comptime config: Config) type {
             var args: [3]V.Cell = .{ value, .{ .integer = typmod }, .{ .boolean = false } };
             const count: usize = @min(routine.arg_count, 3);
             var out: V.Cell = .null_value;
-            // fmgr_sql's error context: a one-statement SQL body evaluated
-            // in place (sqlFunctionExpression) has no statement frame of
-            // its own, so the call names its statement 1 (cast_invoker's
-            // `SQL function "sql_to_date" statement 1`).
+            try self.fmgrCall(routine_index, &args, count, &out);
+            return out;
+        }
+
+        /// A routine called by the engine itself (FunctionCallInvoke), not
+        /// from an expression: never inlined, so fmgr_sql's error context
+        /// applies. A one-statement SQL body evaluated in place
+        /// (sqlFunctionExpression) has no statement frame of its own, so
+        /// the call names its statement 1 (cast_invoker's
+        /// `SQL function "sql_to_date" statement 1`).
+        fn fmgrCall(self: *Self, routine_index: usize, args: [*]const V.Cell, count: usize, out: *V.Cell) Error!void {
+            const routine = &self.objects.routines[routine_index];
             const one_statement = routine.language == 0 and oneStatement(routineText(routine));
             if (one_statement) try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine_index, .number = 1, .source = cast_statement_marker });
             defer if (one_statement) self.routineContextLeave();
-            routineHookCall(self, routine_index, &args, count, &out) catch |err| {
+            routineHookDefaults(self, routine_index, args, count, 0, out) catch |err| {
                 if (one_statement) self.routineContextCapture(err);
                 return err;
             };
-            return out;
         }
 
         /// Marks the statement frame routineUserCast enters for a SQL cast
@@ -47831,6 +47910,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (ty) |out| out.* = self.workspace.pool().nodes[bound].ty;
+            if (frame.lazy) |lazy| try self.repeatedInputs(lazy, low);
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
             // PostgreSQL folds a constant expression while planning it, so
@@ -51792,6 +51872,107 @@ pub fn Database(comptime config: Config) type {
                 return;
             };
             out.* = try self.sqlFunctionBody(&frame, text_body, &result_column, routine.return_oid == tg.void_oid, index);
+        }
+
+        /// The arguments of a SQL function body PostgreSQL inlines, each
+        /// evaluated as part of the caller's statement (its snapshot and
+        /// nesting) when the body first reads it.
+        const LazyInputs = struct {
+            engine: *Self,
+            call: *const E.LazyCall,
+            frame: *R.Frame,
+            snap: Snapshot,
+            volatility: u8,
+            lazy: E.LazyArguments,
+
+            fn value(ptr: *anyopaque, input: usize) Error!void {
+                const inputs: *LazyInputs = @ptrCast(@alignCast(ptr));
+                const self = inputs.engine;
+                const ctx = inputs.call.ctx;
+                var item = inputs.call.call.b;
+                for (0..input) |_| item = ctx.pool.nodes[item].next;
+                const snap = self.routine_snap;
+                const volatility = self.routine_volatility;
+                self.routine_snap = inputs.snap;
+                self.routine_volatility = inputs.volatility;
+                self.routine_depth -= 1;
+                self.routine_nested -= 1;
+                defer {
+                    self.routine_snap = snap;
+                    self.routine_volatility = volatility;
+                    self.routine_depth += 1;
+                    self.routine_nested += 1;
+                }
+                inputs.frame.cells[input] = try E.eval(ctx, item);
+                inputs.lazy.pending &= ~(@as(u64, 1) << @intCast(input));
+            }
+
+            /// Evaluates every argument left, in order: the body is not
+            /// inlined.
+            fn all(inputs: *LazyInputs, count: usize) Error!void {
+                for (0..count) |input| if (inputs.lazy.pending >> @intCast(input) & 1 != 0) try value(inputs, input);
+            }
+        };
+
+        /// RoutineHook.lazy: a call of a non-strict SQL function without
+        /// OUT parameters, SET clauses or SECURITY DEFINER (binder
+        /// lazyBody), its arguments evaluated when the body reads them.
+        fn routineHookLazy(ptr: *anyopaque, index: usize, call_ptr: *const anyopaque, count: usize, defaulted: u64, out_ptr: *anyopaque) Error!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const call: *const E.LazyCall = @ptrCast(@alignCast(call_ptr));
+            const out: *V.Cell = @ptrCast(@alignCast(out_ptr));
+            if (index >= config.routines) return error.UndefinedFunction;
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
+            if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
+            if (count != routine.arg_count or count >= 64) return error.UndefinedFunction;
+            var frame: R.Frame = .{};
+            var inputs: LazyInputs = .{
+                .engine = self,
+                .call = call,
+                .frame = &frame,
+                .snap = self.routine_snap,
+                .volatility = self.routine_volatility,
+                .lazy = .{ .ptr = undefined, .pending = ((@as(u64, 1) << @intCast(count)) - 1) & ~defaulted, .value = &LazyInputs.value },
+            };
+            inputs.lazy.ptr = &inputs;
+            try self.enterRoutine();
+            defer self.routine_depth -= 1;
+            self.routine_nested += 1;
+            defer self.routine_nested -= 1;
+            try self.routineFrame(&frame, routine);
+            for (0..count) |position| {
+                if (defaulted & (@as(u64, 1) << @intCast(position)) != 0) frame.cells[position] = try self.routineDefault(routine, position);
+            }
+            frame.lazy = &inputs.lazy;
+            const saved_volatility = self.routine_volatility;
+            defer self.routine_volatility = saved_volatility;
+            self.routine_volatility = routine.volatility;
+            const result_column = self.columnOfOid(routine.return_oid, routine.return_typmod);
+            const text_body = routineText(routine);
+            if (routine.return_oid != tg.void_oid) if (try self.sqlFunctionExpression(&frame, text_body, &result_column, index)) |value| {
+                out.* = value;
+                return;
+            };
+            try inputs.all(count);
+            frame.lazy = null;
+            out.* = try self.sqlFunctionBody(&frame, text_body, &result_column, routine.return_oid == tg.void_oid, index);
+        }
+
+        /// A body that reads a volatile argument more than once is not
+        /// inlined (inline_function): every argument is evaluated first.
+        noinline fn repeatedInputs(self: *Self, lazy: *E.LazyArguments, low: usize) Error!void {
+            const inputs: *LazyInputs = @ptrCast(@alignCast(lazy.ptr));
+            const unstable = inputs.call.call.column;
+            if (unstable == 0) return;
+            const pool = self.workspace.pool();
+            var seen: u16 = 0;
+            for (pool.nodes[low..pool.len]) |*n| {
+                if (n.kind != .function or n.func != .routine_param or n.relation != 0 or n.integer < 0 or n.integer >= 16) continue;
+                const bit = @as(u16, 1) << @intCast(n.integer);
+                if (seen & unstable & bit != 0) return inputs.all(inputs.frame.variables.parameters);
+                seen |= bit;
+            }
         }
 
         /// A SQL body that is one SELECT of one expression without FROM is
@@ -56310,7 +56491,7 @@ pub fn Database(comptime config: Config) type {
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
             self.messageStorage();
-            describeCondition(&self.messages, self, err);
+            describeCondition(&self.messages, self, err, self.session_state orelse &self.default_session_state);
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
             const length = @min(self.context_bytes_len, self.context_bytes.len);
             if (length == 0) return;
@@ -56322,14 +56503,27 @@ pub fn Database(comptime config: Config) type {
         /// itself, for any report with storage (a read context's):
         /// check_stack_depth's message and HINT (B12 wave 7, RB-01), and
         /// the name of the schema an error recorded by OID.
-        pub fn describeCondition(out: *messages.Report, db: *const Self, err: Error) void {
+        pub fn describeCondition(out: *messages.Report, db: *const Self, err: Error, settings: ?*const Sess.State) void {
             if (err == error.StackDepthExceeded and !(out.active and out.err == err)) {
-                const depth = stack_guard.depthKib();
+                const depth = stackDepthSetting(settings) orelse stack_guard.depthKib();
                 const builder = out.begin(err).message("stack depth limit exceeded", .{});
                 _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
             }
             if (out.active and out.err == err and out.namespace != 0 and out.text(.schema).len == 0)
                 out.put(.schema, db.namespaceName(out.namespace));
+        }
+
+        /// The session's SET max_stack_depth in kB (null: not set).
+        fn stackDepthSetting(settings: ?*const Sess.State) ?usize {
+            const state = settings orelse return null;
+            const index = state.values.findCustom(&state.custom_text, "max_stack_depth") orelse return null;
+            const text = state.customValue(&state.values.custom[index]);
+            var digits: usize = 0;
+            while (digits < text.len and types.digit(text[digits])) digits += 1;
+            const amount = std.fmt.parseInt(usize, text[0..digits], 10) catch return null;
+            const unit = text[digits..];
+            const scale: usize = if (std.mem.eql(u8, unit, "MB")) 1024 else if (std.mem.eql(u8, unit, "GB")) 1024 * 1024 else if (unit.len == 0 or std.mem.eql(u8, unit, "kB")) 1 else return null;
+            return std.math.mul(usize, amount, scale) catch null;
         }
 
         /// Forget the recorded description (a new statement or protocol

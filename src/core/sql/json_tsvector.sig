@@ -90,14 +90,20 @@ pub fn Walk(comptime TS: type, comptime digits: usize, comptime depth_limit: usi
                 },
                 .string => if (state.flags & string != 0) try state.add(jsonb.stringAt(bytes, at)),
                 .number => if (state.flags & number != 0) {
-                    var buffer: [numeric.format_bytes]u8 = undefined;
                     const value = jsonb.numberAt(bytes, at);
+                    if (value.long) return longNumber(state, &value);
+                    var buffer: [numeric.format_bytes]u8 = undefined;
                     try state.add(try N.format(&value, &buffer));
                 },
                 .true_value => if (state.flags & boolean != 0) try state.add("true"),
                 .false_value => if (state.flags & boolean != 0) try state.add("false"),
                 .null_value => {},
             }
+        }
+
+        noinline fn longNumber(state: *State, value: *const numeric.Numeric) Error!void {
+            var buffer: [4096]u8 = undefined;
+            try state.add(try N.format(value, &buffer));
         }
 
         /// iterate_json_values over (valid) json text: object keys, string,

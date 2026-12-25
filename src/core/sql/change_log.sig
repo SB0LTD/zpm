@@ -2617,8 +2617,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const component = V.Ranges.decode(cell.range.slice());
                 if (previous) |before| if (!(V.Multiranges.follows(&before, &component) catch return error.InvalidChangeRecord)) return error.InvalidChangeRecord;
                 previous = component;
-                if (cell.range.slice().len > 0xffff) return error.ChangeRecordConflict;
-                size += 2 + cell.range.slice().len;
+                size += V.Multiranges.lengthBytes(cell.range.slice().len) + cell.range.slice().len;
             }
             values.used = mark;
             if (size > config.max_value_bytes) return error.ChangeRecordConflict;
@@ -2634,11 +2633,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const spill = values.used;
                 const cell = try decodeComponent(reader, range_type);
                 const raw = cell.range.slice();
-                if (raw.len > 0xffff) return error.ChangeRecordConflict;
-                out[at] = @truncate(raw.len);
-                out[at + 1] = @truncate(raw.len >> 8);
-                @memcpy(out[at + 2 ..][0..raw.len], raw);
-                at += 2 + raw.len;
+                const prefix = V.Multiranges.lengthBytes(raw.len);
+                V.Multiranges.putLength(out[at..], raw.len);
+                @memcpy(out[at + prefix ..][0..raw.len], raw);
+                at += prefix + raw.len;
                 values.used = spill;
             }
             return .{ .multirange = V.Text.fromValueBytes(out) };

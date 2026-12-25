@@ -4,7 +4,9 @@
 //!
 //! A multirange lives inline in one cell's byte budget: [0] its range
 //! type's DataType ordinal, [1..3] the u16 range count, then every range
-//! as a u16 length and its range.sig encoding. Every stored multirange is
+//! as a u16 length and its range.sig encoding (a range longer than a u16
+//! length counts has length 0, which no range has, then its u32 length).
+//! Every stored multirange is
 //! canonical: its ranges are non-empty, sorted, and neither overlap nor
 //! touch, so equality is structural and hashing follows it. Ordering is
 //! multirange_cmp: range by range (range_cmp_bounds of the lower, then
@@ -77,7 +79,11 @@ pub fn Multiranges(comptime V: type) type {
 
             pub fn nextBytes(self: *Iterator) ?[]const u8 {
                 if (self.index == count(self.bytes)) return null;
-                const len = @as(usize, self.bytes[self.at]) | @as(usize, self.bytes[self.at + 1]) << 8;
+                var len = @as(usize, self.bytes[self.at]) | @as(usize, self.bytes[self.at + 1]) << 8;
+                if (len == 0) {
+                    len = std.mem.readInt(u32, self.bytes[self.at + 2 ..][0..4], .little);
+                    self.at += 4;
+                }
                 const raw = self.bytes[self.at + 2 ..][0..len];
                 self.at += 2 + len;
                 self.index += 1;
@@ -129,6 +135,17 @@ pub fn Multiranges(comptime V: type) type {
             try V.Arrays.putBytesOut(out, &.{ @intFromEnum(range_type), 0, 0 });
         }
 
+        /// The bytes of a range's length before `len` encoded bytes.
+        pub fn lengthBytes(len: usize) usize {
+            return if (len > 0xffff) 6 else 2;
+        }
+
+        /// Writes that length into `out` (lengthBytes long).
+        pub fn putLength(out: []u8, len: usize) void {
+            std.mem.writeInt(u16, out[0..2], if (len > 0xffff) 0 else @intCast(len), .little);
+            if (len > 0xffff) std.mem.writeInt(u32, out[2..6], @intCast(len), .little);
+        }
+
         /// appendRange() into an array Out: the range encoded in place
         /// after its length (round 18, types lane: a multirange longer than
         /// a cell, in the statement value region).
@@ -138,9 +155,12 @@ pub fn Multiranges(comptime V: type) type {
             try R.encodeOut(range, out);
             const len = out.len - at - 2;
             const total = count(out.bytes[0..out.len]) + 1;
-            if (len > 0xffff or total > 0xffff) return error.TextCapacity;
-            out.bytes[at] = @truncate(len);
-            out.bytes[at + 1] = @truncate(len >> 8);
+            if (total > 0xffff) return error.TextCapacity;
+            if (len > 0xffff) {
+                try V.Arrays.putBytesOut(out, &.{ 0, 0, 0, 0 });
+                std.mem.copyBackwards(u8, out.bytes[at + 6 ..][0..len], out.bytes[at + 2 ..][0..len]);
+            }
+            putLength(out.bytes[at..], len);
             out.bytes[1] = @truncate(total);
             out.bytes[2] = @truncate(total >> 8);
         }

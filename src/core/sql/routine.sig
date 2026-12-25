@@ -2922,9 +2922,11 @@ pub fn Routines(comptime config: types.Config) type {
             /// pg_event_trigger_dropped_objects and its siblings read it.
             event: ?*const anyopaque = null,
             eframe: E.Frame = undefined,
+            /// An inlined SQL body's arguments still to be evaluated.
+            lazy: ?*E.LazyArguments = null,
 
             pub fn evalFrame(self: *Frame) *const E.Frame {
-                self.eframe = .{ .cells = &self.cells, .count = self.variables.count, .new = self.new, .old = self.old };
+                self.eframe = .{ .cells = &self.cells, .count = self.variables.count, .new = self.new, .old = self.old, .lazy = self.lazy };
                 return &self.eframe;
             }
 

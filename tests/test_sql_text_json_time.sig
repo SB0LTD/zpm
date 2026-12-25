@@ -401,6 +401,27 @@ fn lexical() !void {
     try check(notices.count == 8 and std.mem.eql(u8, notices.message[0..notices.message_len], "text-search query doesn't contain lexemes: \"\""));
 }
 
+/// ts_token_type in a select list, the pseudo-types' input functions and
+/// the JSON parsers' stack depth error (tsearch, polymorphism, json).
+fn typesRound20() !void {
+    try rows("SELECT (ts_token_type('default')).tokid LIMIT 2", "1;2");
+    try rows("SELECT alias FROM (SELECT (ts_token_type(3722)).*) t WHERE tokid IN (1, 23)", "asciiword;entity");
+    try rows("SELECT count(*) FROM (SELECT ts_token_type(prs.oid) FROM pg_ts_parser prs) t", "23");
+    try rows("SELECT array_in('{1,2,3}', 'int4'::regtype, -1)", "{1,2,3}");
+    try meta(0, "array_in", 1007, -1);
+    try fails("SELECT * FROM array_in('{1,2,3}', 'int4'::regtype, -1)", "42804");
+    try fails("SELECT anyrange_in('[10,20)', 'int4range'::regtype, -1)", "0A000");
+    try check(std.mem.eql(u8, db.errorReport(error.UnsupportedStatement).?.text(.message), "cannot accept a value of type anyrange"));
+    try rows("SET max_stack_depth = '100kB'", "");
+    for ([_][]const u8{ "SELECT repeat('[', 200)::json", "SELECT repeat('[', 200)::jsonb", "SELECT repeat('{\"a\":', 80)::jsonb" }) |source| {
+        try fails(source, "54001");
+        const report = db.errorReport(error.StackDepthExceeded).?;
+        try check(std.mem.eql(u8, report.text(.message), "stack depth limit exceeded"));
+        try check(std.mem.eql(u8, report.text(.hint), "Increase the configuration parameter \"max_stack_depth\" (currently 100kB), after ensuring the platform's stack depth limit is adequate."));
+    }
+    try rows("RESET max_stack_depth", "");
+}
+
 fn numeric() !void {
     try battery(&batteries.numeric_battery);
     try rows("SELECT width_bucket(5.5, 0, 10, 4), width_bucket(5.5::float8, 0, 10, 4), factorial(3), sinh(0), tand(45), cbrt(8)", "3|3|6|0|1|2");
@@ -518,6 +539,7 @@ fn replays() !void {
 
 pub fn main() !void {
     try lexical();
+    try typesRound20();
     try numeric();
     try small();
     try datetime();

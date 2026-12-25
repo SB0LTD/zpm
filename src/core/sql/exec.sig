@@ -1531,16 +1531,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var ts_config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
                 if (which == .debug) {
                     if (count == 2) ts_config = try TSM.configByNameImpl(args[0].text.slice());
-                } else if (args[0] == .text) {
-                    const name = args[0].text.slice();
-                    if (!TSM.defaultParserName(name)) {
-                        if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{name});
-                        return error.UndefinedObject;
-                    }
-                } else if (args[0] != .integer or args[0].integer != TSM.default_parser_oid) {
-                    if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("cache lookup failed for text search parser {d}", .{if (args[0] == .integer) args[0].integer else 0});
-                    return error.UndefinedObject;
-                }
+                } else try checkTextSearchParser(ctx, &args[0]);
                 const ordinal = p.width - 1;
                 if (which == .token_type) {
                     for (TSM.token_kinds, 1..) |kind, id| {
@@ -1906,6 +1897,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.cells[slot] = try E.eval(ctx, self.pool.nodes[p.function].b);
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
                 if (self.work.cells[slot] == .null_value) return self.finish(p, rows);
+                const anonymous = self.pool.nodes[self.pool.nodes[p.function].b].typmod <= 0;
                 var reader = V.Arrays.Reader.init(self.work.cells[slot].array.slice());
                 var element: V.Cell = undefined;
                 var index: usize = 0;
@@ -1915,6 +1907,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const target = self.work.cells[at..][0..columns];
                     @memset(target, .null_value);
                     if (element == .record) {
+                        if (anonymous) try self.definedRow(p, element.record.slice(), columns);
                         var fields = V.Records.Reader.init(element.record.slice());
                         var field: V.Records.Field = .{};
                         var column: usize = 0;
@@ -1924,6 +1917,28 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
+            }
+
+            /// tupledesc_match: an anonymous row must have the shape of the
+            /// call's column definition list (42804).
+            fn definedRow(self: *Query, p: *const B.Plan, bytes: []const u8, columns: usize) Error!void {
+                const text = "function return row and query-specified return row do not match";
+                const count = V.Records.count(bytes);
+                if (count != columns) {
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message(text, .{})
+                        .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ count, if (count == 1) "" else "s", columns });
+                    return error.TypeMismatch;
+                }
+                var fields = V.Records.Reader.init(bytes);
+                var field: V.Records.Field = .{};
+                var column: usize = 0;
+                while (fields.next(&field)) : (column += 1) {
+                    const wanted = types.dataTypeOf(p.tys[column]);
+                    if (field.data_type == wanted) continue;
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message(text, .{})
+                        .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), column + 1, types.sqlTypeName(wanted) });
+                    return error.TypeMismatch;
+                }
             }
 
             /// generate_subscripts(array, dim [, reverse]) in FROM.
@@ -1987,6 +2002,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_subscripts => subscriptSetRows(ctx, n, sink),
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
                     .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
+                    .srf_token_type => tokenTypeSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -2163,6 +2179,40 @@ pub fn Exec(comptime config: types.Config) type {
                         if (!try sink.row(sink.context, &cell)) return;
                     }
                 }
+            }
+
+            /// ts_token_type(parser) in a select list: textSearchRows'
+            /// rows, each as the record (tokid, alias, description).
+            fn tokenTypeSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const TSM = @import("text_search.sig");
+                const parser = try E.eval(ctx, call.b);
+                if (parser == .null_value) return;
+                try checkTextSearchParser(ctx, &parser);
+                for (TSM.token_kinds, 1..) |kind, id| {
+                    try ctx.session.checkpoint();
+                    var out: V.Text = .{};
+                    var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                    try builder.append(types.dataTypeOf(.int4), -1, &.{ .integer = @intCast(id) });
+                    try builder.append(.text, -1, &(try E.textCell(kind.alias)));
+                    try builder.append(.text, -1, &(try E.textCell(kind.description)));
+                    const cell: V.Cell = .{ .record = out };
+                    if (!try sink.row(sink.context, &cell)) return;
+                }
+            }
+
+            /// The parser ts_token_type / ts_parse name (by name or OID)
+            /// must be the built-in one.
+            fn checkTextSearchParser(ctx: *const E.Context, parser: *const V.Cell) Error!void {
+                const TSM = @import("text_search.sig");
+                if (parser.* == .text) {
+                    const name = parser.text.slice();
+                    if (TSM.defaultParserName(name)) return;
+                    if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{name});
+                    return error.UndefinedObject;
+                }
+                if (parser.* == .integer and parser.integer == TSM.default_parser_oid) return;
+                if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("cache lookup failed for text search parser {d}", .{if (parser.* == .integer) parser.integer else 0});
+                return error.UndefinedObject;
             }
 
             /// generate_subscripts(array, dim [, reverse]) in a select list.

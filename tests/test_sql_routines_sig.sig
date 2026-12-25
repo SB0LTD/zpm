@@ -1305,6 +1305,47 @@ pub fn main() !void {
     try run("CREATE FUNCTION infinite_recurse() RETURNS int AS 'SELECT infinite_recurse()' LANGUAGE sql");
     try failsWith("SELECT infinite_recurse()", error.StackDepthExceeded, "stack depth limit exceeded");
     try run("DROP FUNCTION infinite_recurse()");
+    // A SQL function PostgreSQL inlines evaluates only the arguments its
+    // CASE reaches (polymorphism.sql sql_if), a volatile one read twice
+    // comes first and once.
+    try run("CREATE TABLE lazylog (n INT)");
+    try run("CREATE FUNCTION lazynote(x int) RETURNS int AS $$BEGIN INSERT INTO lazylog VALUES (x); RETURN x; END$$ LANGUAGE plpgsql");
+    try run("CREATE FUNCTION sql_if(bool, anyelement, anyelement) RETURNS anyelement AS $$ SELECT CASE WHEN $1 THEN $2 ELSE $3 END $$ LANGUAGE sql");
+    try runRows("SELECT x, sql_if(x > 0, lazynote(x), lazynote(x + 1)) FROM (VALUES (0), (2147483647), (-5)) v(x)", "0|1;2147483647|2147483647;-5|-4");
+    try expect("SELECT n FROM lazylog ORDER BY n", "-4;1;2147483647");
+    try expect("SELECT sql_if(x > 0, x, x + 1) FROM (VALUES (2147483647)) v(x)", "2147483647");
+    try run("DELETE FROM lazylog");
+    try run("CREATE FUNCTION lazytwice(int, int) RETURNS int AS $$ SELECT CASE WHEN $1 > 0 THEN $1 ELSE $2 END $$ LANGUAGE sql");
+    try runRows("SELECT lazytwice(lazynote(x), lazynote(x + 10)) FROM (VALUES (1)) v(x)", "1");
+    try expect("SELECT n FROM lazylog ORDER BY n", "1;11");
+    // A strict function evaluates every argument.
+    try run("DELETE FROM lazylog");
+    try run("CREATE FUNCTION lazystrict(bool, int, int) RETURNS int AS $$ SELECT CASE WHEN $1 THEN $2 ELSE $3 END $$ LANGUAGE sql STRICT");
+    try runRows("SELECT lazystrict(true, lazynote(x), lazynote(x + 1)) FROM (VALUES (3)) v(x)", "3");
+    try expect("SELECT count(*) FROM lazylog", "2");
+    try run("DROP FUNCTION lazystrict(bool, int, int)");
+    try run("DROP FUNCTION lazytwice(int, int)");
+    try run("DROP FUNCTION sql_if(bool, anyelement, anyelement)");
+    try run("DROP FUNCTION lazynote(int)");
+    try run("DROP TABLE lazylog");
+    // proargtypes::regtype[] (create_function_sql.sql): an oidvector's
+    // elements, from 0.
+    try run("CREATE FUNCTION regargs(text, date) RETURNS int AS 'SELECT 1' LANGUAGE sql");
+    try expect("SELECT proargtypes::regtype[] FROM pg_proc WHERE proname = 'regargs'", "[0:1]={text,date}");
+    try run("DROP FUNCTION regargs(text, date)");
+    // gist tsvector_ops (siglen=...): kept with the index through replay
+    // and a rename, and gone with it (tsearch.sql).
+    try run("CREATE TABLE sigt (a tsvector)");
+    try run("CREATE INDEX sigi ON sigt USING gist (a tsvector_ops(siglen=484))");
+    const sig_probe = "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'sigt'::regclass";
+    try same(try query(&db, sig_probe), "CREATE INDEX sigi ON public.sigt USING gist (a tsvector_ops (siglen='484'))");
+    try same(try query(&replica, sig_probe), "CREATE INDEX sigi ON public.sigt USING gist (a tsvector_ops (siglen='484'))");
+    try run("ALTER INDEX sigi RENAME TO sigj");
+    try same(try query(&replica, sig_probe), "CREATE INDEX sigj ON public.sigt USING gist (a tsvector_ops (siglen='484'))");
+    try run("DROP INDEX sigj");
+    try run("CREATE INDEX sigj ON sigt USING gist (a)");
+    try same(try query(&db, sig_probe), "CREATE INDEX sigj ON public.sigt USING gist (a)");
+    try run("DROP TABLE sigt");
     // timeofday(): PostgreSQL's "%a %b %d %H:%M:%S.%06d %Y %Z" text of
     // the wall clock (a fixed clock here: 2026-12-16 11:27:00.123456 UTC).
     db.session.clock = &fixedClock;
