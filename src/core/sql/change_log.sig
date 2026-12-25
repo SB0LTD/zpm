@@ -1380,6 +1380,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             base_next_rowid: u64 = 0,
             next_rowid: u64 = 0,
             live_rows: usize = 0,
+            /// Overlay entries (rows, keys) of this slot in the current
+            /// epoch: purge and a rewrite visit only as many, and none when
+            /// the slot has none (each used to scan the whole overlay,
+            /// 2^20 entries each at tx_writes 2^18, per CREATE or DROP).
+            overlay_rows: u32 = 0,
+            overlay_keys: u32 = 0,
             relkind: u8 = 'r',
             /// Secondary index OIDs of the definition.
             index_count: usize = 0,
@@ -1532,6 +1538,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
             large_pages: PageOverlay = .{},
             /// Value-heap units the record's out-of-line values need.
             value_units: usize = 0,
+            /// Slots of `tables` past this one hold the default VTable (a
+            /// record start resets only the slots below it and the
+            /// committed ones: each VTable is kilobytes, and resetting all
+            /// of config.tables of them for every record was most of a
+            /// replay's time). All of them at first (`tables` starts
+            /// undefined); a slot taken by a CREATE raises it.
+            reset_upto: usize = config.tables,
             /// external_schema: the columns of the definitions a record
             /// creates or alters, one table's worth inline and more in a
             /// caller pool (bindColumns, sized by the columns of the largest
@@ -2007,9 +2020,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (probes == scratch.rows.len / 2) return error.ChangeRecordConflict;
             }
             scratch.rows[position] = value;
+            scratch.tables[value.table].overlay_rows += 1;
         }
 
         fn removeRowAt(scratch: *Scratch, start: usize) void {
+            scratch.tables[scratch.rows[start].table].overlay_rows -= 1;
             var hole = start;
             var probe = start;
             while (true) {
@@ -2033,9 +2048,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (probes == scratch.keys.len / 2) return error.ChangeRecordConflict;
             }
             scratch.keys[position] = .{ .epoch = scratch.epoch, .table = table, .hash = hash, .rowid = rowid };
+            scratch.tables[table].overlay_keys += 1;
         }
 
         fn removeKeyAt(scratch: *Scratch, start: usize) void {
+            scratch.tables[scratch.keys[start].table].overlay_keys -= 1;
             var hole = start;
             var probe = start;
             while (true) {
@@ -2066,8 +2083,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// shifts only move entries into the current or a later hole, so
         /// re-checking the same position visits every entry.
         fn purge(scratch: *Scratch, table: TableSlot) void {
+            const vt = &scratch.tables[table];
             var position: usize = 0;
-            while (position < scratch.rows.len) {
+            while (vt.overlay_rows > 0 and position < scratch.rows.len) {
                 const entry = &scratch.rows[position];
                 if (entry.epoch == scratch.epoch and entry.table == table) {
                     removeRowAt(scratch, position);
@@ -2076,7 +2094,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 position += 1;
             }
             position = 0;
-            while (position < scratch.keys.len) {
+            while (vt.overlay_keys > 0 and position < scratch.keys.len) {
                 const entry = &scratch.keys[position];
                 if (entry.epoch == scratch.epoch and entry.table == table) {
                     removeKeyAt(scratch, position);
@@ -3323,12 +3341,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const count = try reader.int(u32);
             if (count != vt.live_rows) return error.ChangeRecordConflict;
             const rekey = if (vt.primary) |column| rewritten[column] else false;
+            var unmarked: u32 = 0;
             for (scratch.rows[0..]) |*entry| {
-                if (entry.epoch == scratch.epoch and entry.table == index) entry.rewritten = false;
+                if (unmarked == vt.overlay_rows) break;
+                if (entry.epoch == scratch.epoch and entry.table == index) {
+                    entry.rewritten = false;
+                    unmarked += 1;
+                }
             }
             if (rekey) {
                 var position: usize = 0;
-                while (position < scratch.keys.len) {
+                while (vt.overlay_keys > 0 and position < scratch.keys.len) {
                     const entry = &scratch.keys[position];
                     if (entry.epoch == scratch.epoch and entry.table == index) {
                         removeKeyAt(scratch, position);
@@ -3434,7 +3457,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 @memset(scratch.keys[0..], .{});
                 scratch.epoch = 1;
             }
-            for (&scratch.tables, db.tables[0..]) |*vt, *table| {
+            var reset_end = scratch.reset_upto;
+            var committed_end: usize = 0;
+            for (db.tables[0..], 0..) |*table, index| if (S.committedTable(table)) {
+                committed_end = index + 1;
+            };
+            reset_end = @max(reset_end, committed_end);
+            scratch.reset_upto = committed_end;
+            for (scratch.tables[0..reset_end], db.tables[0..reset_end]) |*vt, *table| {
                 const committed = S.committedTable(table);
                 vt.* = .{ .live = committed, .base = committed };
                 if (!committed) continue;
@@ -3559,6 +3589,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try resolveDefaultOids(definition, &.{}, &.{}, &next_default_oid);
                         try validateDefaultOids(scratch, definition, null, &.{});
                         purge(scratch, @intCast(index));
+                        scratch.reset_upto = @max(scratch.reset_upto, index + 1);
                         const vt = &scratch.tables[index];
                         vt.* = .{ .live = true, .mutated = true, .keyed = definition.keyed(), .primary_index_oid = definition.primary_index_oid, .namespace = definition.namespace, .oid = definition.oid, .name = definition.name, .next_rowid = 1, .relkind = definition.extras.relkind };
                         try setVColumns(scratch, vt, definition.columns[0..definition.count]);

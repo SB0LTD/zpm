@@ -1169,8 +1169,46 @@ fn legacyDefaultIdentity() !void {
     try check(restored.next_default_oid == oid + 1);
 }
 
+/// One record that drops, recreates and truncates tables holding overlay
+/// rows and keys of its own, beside another table's: the overlay's
+/// per-table counts let purge stop early, and the record must still apply
+/// to the same database as the statements one by one, twice in a row
+/// (the second record's epoch starts with the counts at zero).
+fn purgeCounts() !void {
+    const steps = [_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT)",
+        "CREATE TABLE u (k INT PRIMARY KEY, n INT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "INSERT INTO u VALUES (1, 10), (2, 20)",
+        "UPDATE u SET k = 5 WHERE k = 2",
+        "DROP TABLE u",
+        "CREATE TABLE u (k INT PRIMARY KEY, n INT)",
+        "INSERT INTO u VALUES (1, 11)",
+        "TRUNCATE t",
+        "INSERT INTO t VALUES (2, 'again')",
+        "DELETE FROM u WHERE k = 1",
+        "DROP TABLE u",
+        "CREATE TABLE u (name TEXT)",
+        "INSERT INTO u VALUES ('last')",
+    };
+    var primary: DB = .{};
+    var replayed: DB = .{};
+    var record: [8192]u8 = undefined;
+    var used: usize = 0;
+    var result: DB.Result = .{};
+    for (steps) |source| try primary.executeChanges(source, &result, &record, &used, null, null);
+    try replayed.applyChangeRecord(record[0..used], &scratch);
+    try check(try sameDatabase(&primary, &replayed));
+    used = 0;
+    for ([_][]const u8{ "INSERT INTO t VALUES (7, 'x')", "TRUNCATE t", "INSERT INTO t VALUES (8, 'y')", "DROP TABLE u" }) |source|
+        try primary.executeChanges(source, &result, &record, &used, null, null);
+    try replayed.applyChangeRecord(record[0..used], &scratch);
+    try check(try sameDatabase(&primary, &replayed));
+}
+
 pub fn main(init: std.process.Init) !void {
     try roundTrips();
+    try purgeCounts();
     try constraintIdentityRoundTrip();
     try defaultIdentityRoundTrip();
     try legacyDefaultIdentity();
