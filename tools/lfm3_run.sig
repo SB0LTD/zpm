@@ -314,7 +314,7 @@ pub fn main(init: std.process.Init) !void {
         const prompt_count = numbers[1];
         const generate_count = numbers[2];
         if (prompt_count == 0 or prompt_count + generate_count > limits.context) return error.ContextCapacity;
-        for (tokens[0..prompt_count], 0..) |*token, position| token.* = @intCast(1000 + (position * 7919) % 100_000);
+        for (tokens[0..prompt_count], 0..) |*token, position| token.* = @intCast(1000 + (position * 7919) % @min(100_000, plan.vocabulary_size - 1000));
         // Warm the page cache and branch predictors once, as llama-bench does.
         _ = try executor.prefill(capacity, limits, source, &index, &plan, &weights, &work, &cache, tokens[0..@min(prompt_count, 16)], parallel);
         cache.reset();
@@ -336,7 +336,7 @@ pub fn main(init: std.process.Init) !void {
 
     const maximum = numbers[1];
     const prompt_text = if (std.mem.eql(u8, mode, "chat")) block: {
-        const length = try codec.renderChat(&.{.{ .role = .user, .content = input }}, .{}, &text_buffer);
+        const length = try codec.renderChat(&.{.{ .role = .user, .content = input }}, .{ .dialect = if (plan.gated_attention) .lfm3 else .lfm2 }, &text_buffer);
         break :block text_buffer[0..length];
     } else input;
     const prompt_count = try codec.encode(source, &vocabulary, &merges, &specials, prompt_text, true, &tokens);

@@ -58,6 +58,18 @@ pub const lfm3_audio_2b_limits = Limits{
     .context = 4096,
 };
 
+/// LFM2.5-350M: text only, for a PC too small for the 2B model.
+pub const lfm25_350m_limits = Limits{
+    .hidden = 1024,
+    .feed_forward = 4608,
+    .query = 1024,
+    .key_value = 512,
+    .heads = 16,
+    .vocabulary = 65_536,
+    .batch = 64,
+    .context = 4096,
+};
+
 /// One range of independent work. `execute` may run concurrently on disjoint
 /// ranges of [0, count) and must not fail: inputs are validated before dispatch.
 pub const Task = struct {
@@ -495,7 +507,7 @@ fn attentionBlock(
     try linear(source, index, weights, layer.attn_q, &work.activations, count, work.query[0 .. count * query_width], parallel);
     try linear(source, index, weights, layer.attn_k, &work.activations, count, work.key[0 .. count * key_value_width], parallel);
     try linear(source, index, weights, layer.attn_v, &work.activations, count, work.value[0 .. count * key_value_width], parallel);
-    try linear(source, index, weights, layer.attn_gate, &work.activations, count, work.gate[0 .. count * heads], parallel);
+    if (plan.gated_attention) try linear(source, index, weights, layer.attn_gate, &work.activations, count, work.gate[0 .. count * heads], parallel);
     // Every slot this batch writes is checked once, before workers index it.
     _ = try kvOffset(plan, cache.context, layer.slot, true, kv_heads - 1, cache.position + count - 1);
 
@@ -505,7 +517,7 @@ fn attentionBlock(
         .value = work.value[0 .. count * key_value_width],
         .query_norm = try vectorView(source, index, layer.attn_q_norm, head_size),
         .key_norm = try vectorView(source, index, layer.attn_k_norm, head_size),
-        .factors = if (layer.sliding_window) null else try vectorView(source, index, plan.rope_factors, head_size / 2),
+        .factors = if (layer.sliding_window or !plan.rope_factors.present()) null else try vectorView(source, index, plan.rope_factors, head_size / 2),
         .base = if (layer.sliding_window) plan.rope_frequency_base_swa else plan.rope_frequency_base,
         .epsilon = plan.rms_norm_epsilon,
         .heads = heads,
@@ -533,7 +545,7 @@ fn attentionBlock(
         .sees = sees,
         .total = cache.position + count,
         .query = work.query[0 .. count * query_width],
-        .gate = work.gate[0 .. count * heads],
+        .gate = if (plan.gated_attention) work.gate[0 .. count * heads] else null,
         .output = work.mixer[0 .. count * query_width],
     };
     forRange(parallel, count * heads, &attention);
@@ -787,7 +799,8 @@ fn AttentionTask(comptime context_capacity: usize) type {
         sees: ?*const Sees = null,
         total: usize = 0,
         query: []const f32,
-        gate: []const f32,
+        /// null: the model has no output gate (LFM2).
+        gate: ?[]const f32,
         output: []f32,
 
         /// One unit is one (token, query head): scores over the visible keys,
@@ -834,9 +847,10 @@ fn AttentionTask(comptime context_capacity: usize) type {
                     const value = values[key_position * self.head_size ..][0..self.head_size];
                     for (destination, value) |*accumulator, element| accumulator.* += weight * transformer.f16BitsToF32(element);
                 }
-                const logit = self.gate[slot * self.heads + head];
-                const gate = 1.0 / (1.0 + @exp(-logit));
-                for (destination) |*element| element.* *= gate;
+                if (self.gate) |logits| {
+                    const gate = 1.0 / (1.0 + @exp(-logits[slot * self.heads + head]));
+                    for (destination) |*element| element.* *= gate;
+                }
             }
         }
 

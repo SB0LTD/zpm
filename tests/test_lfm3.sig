@@ -43,6 +43,9 @@ const Schedule = struct {
     sliding: [LAYERS]u8 = .{ 0, 0, 0, 1 },
     omit: []const u8 = "",
     sandwich: bool = true,
+    /// The same decoder as an `lfm2` file has it: no windows, no gates, no
+    /// frequency factors, its own name for the output norm.
+    lfm2: bool = false,
 };
 
 const Fixture = struct {
@@ -57,7 +60,7 @@ const Fixture = struct {
         self.index = .{};
         self.seed = 1;
         const summary = &self.index.summary;
-        summary.architecture[0..4].* = "lfm3".*;
+        summary.architecture[0..4].* = if (schedule.lfm2) "lfm2".* else "lfm3".*;
         summary.architecture_len = 4;
         summary.embedding_length = HIDDEN;
         summary.block_count = LAYERS;
@@ -73,12 +76,17 @@ const Fixture = struct {
         summary.shortconv_l_cache = KERNEL;
         summary.head_count_kv_layers = .{ .present = true, .element_type = 5, .count = LAYERS, .data_offset = self.used };
         for (schedule.kv_heads) |count| self.put(std.mem.asBytes(&count));
-        summary.sliding_window_pattern = .{ .present = true, .element_type = 7, .count = LAYERS, .data_offset = self.used };
-        self.put(&schedule.sliding);
+        if (schedule.lfm2) {
+            summary.rope_frequency_base_swa = 0;
+            summary.sliding_window = 0;
+        } else {
+            summary.sliding_window_pattern = .{ .present = true, .element_type = 7, .count = LAYERS, .data_offset = self.used };
+            self.put(&schedule.sliding);
+        }
 
         try self.matrix("token_embd.weight", HIDDEN, VOCAB, schedule);
-        try self.vector("output_norm.weight", HIDDEN, schedule);
-        try self.vector("rope_freqs.weight", HEAD / 2, schedule);
+        try self.vector(if (schedule.lfm2) "token_embd_norm.weight" else "output_norm.weight", HIDDEN, schedule);
+        if (!schedule.lfm2) try self.vector("rope_freqs.weight", HEAD / 2, schedule);
         for (0..LAYERS) |layer| {
             const attention = schedule.kv_heads[layer] != 0;
             try self.layerVector(layer, "attn_norm.weight", HIDDEN, schedule);
@@ -94,7 +102,7 @@ const Fixture = struct {
                 try self.layerMatrix(layer, "attn_q.weight", HIDDEN, HEADS * HEAD, schedule);
                 try self.layerMatrix(layer, "attn_k.weight", HIDDEN, HEAD, schedule);
                 try self.layerMatrix(layer, "attn_v.weight", HIDDEN, HEAD, schedule);
-                try self.layerMatrix(layer, "attn_gate.weight", HIDDEN, HEADS, schedule);
+                if (!schedule.lfm2) try self.layerMatrix(layer, "attn_gate.weight", HIDDEN, HEADS, schedule);
                 try self.layerMatrix(layer, "attn_output.weight", HEADS * HEAD, HIDDEN, schedule);
                 try self.layerVector(layer, "attn_q_norm.weight", HEAD, schedule);
                 try self.layerVector(layer, "attn_k_norm.weight", HEAD, schedule);
@@ -249,8 +257,101 @@ fn scheduleRejections() !void {
     std.mem.writeInt(i32, fixture.bytes[kv_offset + 2 * 4 ..][0..4], 1, .little);
     try rejected(fixture.build(), error.UnexpectedTensor);
     try fixture.initialize(.{});
-    fixture.index.summary.architecture[0..4].* = "lfm2".*;
+    fixture.index.summary.architecture[0..4].* = "lfm9".*;
     try rejected(fixture.build(), error.UnsupportedArchitecture);
+    // An lfm3 file under lfm2's name is not one: it has windows.
+    try fixture.initialize(.{});
+    fixture.index.summary.architecture[0..4].* = "lfm2".*;
+    try rejected(fixture.build(), error.InvalidConfiguration);
+    executed_cases += 1;
+}
+
+const LFM2 = Schedule{ .lfm2 = true, .sandwich = false };
+
+fn lfm2Schedule() !void {
+    try fixture.initialize(LFM2);
+    try fixture.build();
+    const plan = &fixture.plan;
+    try check(!plan.gated_attention and !plan.sandwich_norms and !plan.rope_factors.present());
+    try check(plan.output_norm.present() and plan.output_is_tied);
+    try check(plan.conv_layer_count == 2 and plan.attention_layer_count == 2);
+    for (plan.layers[0..LAYERS]) |layer| try check(!layer.sliding_window and !layer.attn_gate.present());
+
+    // What an lfm3 file must have is not made optional by an lfm2 one.
+    try fixture.initialize(LFM2);
+    fixture.index.summary.architecture[0..4].* = "lfm3".*;
+    try rejected(fixture.build(), error.InvalidConfiguration);
+    // A gate or frequency factors in an lfm2 file: another model.
+    try fixture.initialize(LFM2);
+    try fixture.layerMatrix(1, "attn_gate.weight", HIDDEN, HEADS, LFM2);
+    try rejected(fixture.build(), error.UnexpectedTensor);
+    try fixture.initialize(LFM2);
+    try fixture.vector("rope_freqs.weight", HEAD / 2, LFM2);
+    try rejected(fixture.build(), error.UnknownTensor);
+    // A windowed lfm2 file is not bound.
+    try fixture.initialize(LFM2);
+    fixture.index.summary.sliding_window = WINDOW;
+    try rejected(fixture.build(), error.InvalidConfiguration);
+    try fixture.initialize(.{ .lfm2 = true, .sandwich = false, .omit = "token_embd_norm.weight" });
+    try rejected(fixture.build(), error.MissingTensor);
+    executed_cases += 1;
+}
+
+/// The lfm2 decoder is the lfm3 one without its gates. Its gated twin: the
+/// same weights with frequency factors of one and gates of all zero weights
+/// (sigmoid(0) halves each head), and attn_output's scales doubled. Halving
+/// and doubling are exact, so both must reach the same bits.
+fn lfm2Execution() !void {
+    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 0, 3, 3, 5, 1 };
+    try fixture.initialize(LFM2);
+    try fixture.build();
+    const source = fixture.source();
+    var cache_a = newCache(&kv_a, &conv_a);
+    const selected = try executor.prefill(CAPACITY, LIMITS, source, &fixture.index, &fixture.plan, &unpacked, &work, &cache_a, &prompt, .{});
+    logits_a = work.logits;
+    for (logits_a) |value| try check(std.math.isFinite(value));
+
+    // Token by token, reordered workers.
+    var pool = ReversedPool{};
+    var cache_b = newCache(&kv_b, &conv_b);
+    var stepped: ?u32 = null;
+    for (prompt, 0..) |token, position| {
+        stepped = try executor.forward(CAPACITY, LIMITS, source, &fixture.index, &fixture.plan, &unpacked, &work, &cache_b, &.{token}, position + 1 == prompt.len, pool.parallel());
+    }
+    try check(stepped.? == selected and std.mem.eql(f32, &logits_a, &work.logits));
+
+    // The gated twin.
+    const gates = fixture.index.tensor_count;
+    for ([_]usize{ 1, 3 }) |layer| try fixture.layerMatrix(layer, "attn_gate.weight", HIDDEN, HEADS, .{});
+    try fixture.vector("rope_freqs.weight", HEAD / 2, .{});
+    for (fixture.index.tensors[gates..][0..2]) |gate| @memset(fixture.bytes[@intCast(gate.file_offset)..][0..@intCast(gate.byte_size)], 0);
+    const factors = fixture.index.tensors[fixture.index.tensor_count - 1];
+    for (0..HEAD / 2) |i| {
+        const one: f32 = 1;
+        @memcpy(fixture.bytes[@intCast(factors.file_offset + i * 4)..][0..4], std.mem.asBytes(&one));
+    }
+    var gated = fixture.plan;
+    gated.gated_attention = true;
+    gated.rope_factors = .{ .index = @intCast(gates + 2) };
+    gated.layers[1].attn_gate = .{ .index = @intCast(gates) };
+    gated.layers[3].attn_gate = .{ .index = @intCast(gates + 1) };
+    cache_b = newCache(&kv_b, &conv_b);
+    _ = try executor.prefill(CAPACITY, LIMITS, fixture.source(), &fixture.index, &gated, &unpacked, &work, &cache_b, &prompt, .{});
+    // (halved heads change the answer: the twin's gates are read)
+    try check(!std.mem.eql(f32, &logits_a, &work.logits));
+    for ([_]usize{ 1, 3 }) |layer| {
+        const output = fixture.index.tensors[fixture.plan.layers[layer].attn_output.index];
+        var block: usize = @intCast(output.file_offset);
+        while (block < output.file_offset + output.byte_size) : (block += quantized.Q4_K_BLOCK_BYTES) {
+            for ([_]usize{ 0, 2 }) |at| {
+                const scale: f16 = @bitCast(std.mem.readInt(u16, fixture.bytes[block + at ..][0..2], .little));
+                std.mem.writeInt(u16, fixture.bytes[block + at ..][0..2], @bitCast(scale * 2), .little);
+            }
+        }
+    }
+    cache_b = newCache(&kv_b, &conv_b);
+    _ = try executor.prefill(CAPACITY, LIMITS, fixture.source(), &fixture.index, &gated, &unpacked, &work, &cache_b, &prompt, .{});
+    try check(std.mem.eql(f32, &logits_a, &work.logits));
     executed_cases += 1;
 }
 
@@ -532,9 +633,47 @@ fn chatTemplate() !void {
     executed_cases += 1;
 }
 
+/// The Jinja template in LFM2.5-350M's GGUF, by hand.
+fn lfm2Template() !void {
+    var buffer: [1024]u8 = undefined;
+    var length = try codec.renderChat(&.{
+        .{ .role = .system, .content = "Be brief." },
+        .{ .role = .user, .content = "Hi" },
+        .{ .role = .assistant, .content = "<think>plan</think>\n Hello!" },
+        .{ .role = .user, .content = "Time?" },
+        .{ .role = .assistant, .content = "<think>x</think><|tool_call_start|>[clock()]<|tool_call_end|>" },
+        .{ .role = .tool, .content = "{\"time\": \"10:00\"}" },
+    }, .{ .dialect = .lfm2, .tools = &.{ "{\"name\": \"a\"}", "{\"name\": \"b\"}" } }, &buffer);
+    try check(std.mem.eql(u8, buffer[0..length],
+        "<|startoftext|><|im_start|>system\nBe brief.\nList of tools: [{\"name\": \"a\"}, {\"name\": \"b\"}]<|im_end|>\n" ++
+        "<|im_start|>user\nHi<|im_end|>\n" ++
+        "<|im_start|>assistant\nHello!<|im_end|>\n" ++
+        "<|im_start|>user\nTime?<|im_end|>\n" ++
+        "<|im_start|>assistant\n<think>x</think><|tool_call_start|>[clock()]<|tool_call_end|><|im_end|>\n" ++
+        "<|im_start|>tool\n{\"time\": \"10:00\"}<|im_end|>\n<|im_start|>assistant\n"));
+    // Tools alone still make a system turn, with nothing before them.
+    length = try codec.renderChat(&.{.{ .role = .user, .content = "Hi" }}, .{ .dialect = .lfm2, .tools = &.{"{}"}, .add_generation_prompt = false }, &buffer);
+    try check(std.mem.eql(u8, buffer[0..length], "<|startoftext|><|im_start|>system\nList of tools: [{}]<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"));
+
+    var specials = codec.SpecialTokens{};
+    for ([_][]const u8{ codec.LFM2_CALL_START, codec.LFM2_CALL_END, "<|im_end|>" }, 0..) |text, entry| {
+        @memcpy(specials.text[entry][0..text.len], text);
+        specials.lengths[entry] = @intCast(text.len);
+        specials.control[entry] = true;
+        specials.ids[entry] = @intCast(10 + entry);
+    }
+    specials.count = 3;
+    try check(std.mem.eql(u8, codec.callMark(&specials, 10).?, codec.LFM2_CALL_START));
+    try check(std.mem.eql(u8, codec.callMark(&specials, 11).?, codec.LFM2_CALL_END));
+    try check(codec.callMark(&specials, 12) == null and codec.callMark(&specials, 13) == null);
+    executed_cases += 1;
+}
+
 fn runCases() !void {
     try layerSchedule();
     try scheduleRejections();
+    try lfm2Schedule();
+    try lfm2Execution();
     try slidingWindowBounds();
     try ropeFactors();
     try convolutionState();
@@ -544,6 +683,7 @@ fn runCases() !void {
     try preTokenizer();
     try specialTokens();
     try chatTemplate();
+    try lfm2Template();
 }
 
 // The cases again as a test, for targets with no process to run `main` on
