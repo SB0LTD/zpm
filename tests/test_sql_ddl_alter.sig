@@ -2311,6 +2311,11 @@ fn round20Families() !void {
     try run("INSERT INTO nf VALUES (1.0)");
     try run("UPDATE np SET a = 1.00");
     try expect("SELECT a::text FROM nf", "1.00");
+    // The child's own scale rounds the cascaded value: still one update.
+    try run("CREATE TABLE ns (a numeric(6,1) REFERENCES np ON UPDATE CASCADE)");
+    try run("INSERT INTO ns VALUES (1)");
+    try run("UPDATE np SET a = 1.000");
+    try expect("SELECT nf.a::text, ns.a::text FROM nf, ns", "1.000|1.0");
     // Deferred checks run before the ON COMMIT DROP tables go.
     const tx = try db.begin();
     try statement(tx, "CREATE TEMP TABLE tp (a int PRIMARY KEY) ON COMMIT DROP");

@@ -39342,6 +39342,12 @@ pub fn Database(comptime config: Config) type {
                         S.copyVersionRow(child, goal, &updated);
                         var prior_row = updated;
                         for (constraint.keyColumns(), constraint.refColumns()) |column, key| updated[column] = try D.storeValue(&child.columns[column], cells[key], &self.session);
+                        // The version this cascade wrote may still equal the
+                        // old key (1.00 and 1.0): it is done already.
+                        const carried = for (constraint.keyColumns()) |column| {
+                            if (!sameImage(&prior_row[column], &updated[column])) break false;
+                        } else true;
+                        if (carried) continue;
                         if (!try self.referentialRow(child_index, tg.tg_update, &updated, &prior_row, goal, snap)) continue;
                         if (try self.referentialMove(slot, child_index, root, goal, &updated, .none, snap)) continue;
                         try self.cascadeUpdate(slot, child_index, goal, &updated, .none, snap);
