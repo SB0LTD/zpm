@@ -6467,6 +6467,19 @@ pub fn Database(comptime config: Config) type {
             }
             var top: P.Parsed = undefined;
             try P.parseTopInto(source, self.workspace.pool(), options, &top);
+            // LOAD parses for any library, but only plpgsql is here
+            // (loadLibrary): a batch naming another one must fail before
+            // its earlier statements run.
+            if (top.command == .session and top.command.session == .load and !knownLibrary(source, top.command.session.load)) return error.UnsupportedStatement;
+        }
+
+        /// Whether LOAD can load `quoted` (loadLibrary): plpgsql only.
+        fn knownLibrary(source: []const u8, quoted: lexer.Quoted) bool {
+            var file: [32]u8 = undefined;
+            if (quoted.len > file.len) return false;
+            lexer.decodeQuoted(source, quoted, &file);
+            const name = file[0..quoted.len];
+            return std.mem.eql(u8, name, "plpgsql") or std.mem.eql(u8, name, "$libdir/plpgsql");
         }
 
         /// Runs one statement in transaction `slot` as a statement
@@ -44117,7 +44130,7 @@ pub fn Database(comptime config: Config) type {
             lexer.decodeQuoted(source, quoted, &file.bytes);
             file.len = quoted.len;
             const name = file.slice();
-            if (!std.mem.eql(u8, name, "plpgsql") and !std.mem.eql(u8, name, "$libdir/plpgsql")) return error.UnsupportedStatement;
+            if (!knownLibrary(source, quoted)) return error.UnsupportedStatement;
             var latest = snap;
             latest.csn = self.csn;
             if (!self.privilegedRole(latest)) return self.denied("access to library \"{s}\" is not allowed", .{name});

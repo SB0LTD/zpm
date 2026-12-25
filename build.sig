@@ -105,6 +105,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("db_store", "src/db/store.sig");
     // Contracts may import this public module; register it before those steps.
     _ = try ctx.addModule("math", "src/core/math.sig");
+    _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
     _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
     const test_sql = try ctx.addStep("test-sql", "Execute bounded in-memory SQL contracts", &noopStep);
     try ctx.addDependency(test_all, test_sql);
@@ -214,7 +215,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-columns", "tests/test_sql_wide_columns.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") });
     _ = try addContract(ctx, test_sql, "contract-sql-detached-row-json", "tests/test_sql_detached_row_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-detached-catalog", "tests/test_sql_detached_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -249,6 +250,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Functions the embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
     _ = try addContract(ctx, test_sql, "contract-sql-host-functions", "tests/test_sql_host_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // WITH under PostgreSQL's and SQLite's rules (docs/sql.md "SQLite
+    // semantics"), and host functions in SQLite's statement shapes.
+    _ = try addContract(ctx, test_sql, "contract-sql-cte", "tests/test_sql_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-appfunc", "tests/test_sql_appfunc.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-agg", "tests/test_sql_json_agg.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-catalog-security", "tests/test_sql_catalog_security.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-text", "tests/test_sql_text.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
@@ -281,7 +286,6 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .imports = &.{importEntry("tcp_loopback", "src/platform/tcp_loopback_linux.sig")},
         .compiler_path = "",
     });
-    _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
     // Explicit opt-in: this fixture touches about 1.2 GB and checks 100M values
     // twice. Do not silently add its resource cost to the ordinary test graph.
     const test_packed_large = try ctx.addStep("test-packed-integer-100m", "Qualify 100M real packed values, with and without NULLs", &noopStep);

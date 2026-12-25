@@ -3263,7 +3263,11 @@ pub fn Binder(comptime config: types.Config) type {
             // Integer cells need no conversion between int2/int4/int8 except
             // the range check, which assignment performs at store time.
             if (n.ty == target) return id;
-            if (!value.castable(n.ty, target, mode)) return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
+            // SQLite's affinities (sqlite_semantics): a string meeting a
+            // number (compared, unioned, stored) is read as one, and a
+            // number meeting a string is its text, in any context.
+            const affinity = sqliteNumericMix(context, n.ty, target) != null;
+            if (!value.castable(n.ty, target, mode) and !affinity) return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
             const constant = n.constant;
             const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target, .implicit_coercion = mode != .explicit });
             context.node(cast_id).constant = constant;
@@ -3374,6 +3378,19 @@ pub fn Binder(comptime config: types.Config) type {
                 if (left == .boolean and context.node(b.*).kind == .int_literal) return legacyBoolean(context, b.*);
                 if (right == .boolean and context.node(a.*).kind == .int_literal) return legacyBoolean(context, a.*);
             }
+            if (sqliteNumericMix(context, left, right)) |side| {
+                // SQLite's comparison affinity (datatype3.html 4.2): a
+                // number column reads the string beside it as a number; a
+                // text column beside a number without affinity (a literal,
+                // a parameter, an expression) reads the number as text;
+                // otherwise the string is read as a number.
+                const string_id = if (side == .left) a else b;
+                const number_id = if (side == .left) b else a;
+                if (context.node(string_id.*).kind == .column and context.node(number_id.*).kind != .column) {
+                    number_id.* = try convert(context, number_id.*, .text, -1, .explicit);
+                } else string_id.* = try convert(context, string_id.*, .numeric, -1, .explicit);
+                return comparable(context, a, b);
+            }
             const target = value.comparisonType(left, right) orelse return error.UndefinedFunction;
             // date_cmp_timestamp[tz]: an out-of-range date still orders.
             const date_typmod = if (target == .timestamp or target == .timestamptz) ast.date_compare_typmod else -1;
@@ -3386,6 +3403,17 @@ pub fn Binder(comptime config: types.Config) type {
         fn vectorLiteral(context: *const Context, literal: u16, other: u16) void {
             const typmod = outputTypmod(context, other);
             if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) context.node(literal).typmod = typmod;
+        }
+
+        const MixSide = enum { left, right };
+
+        /// Session.sqlite_semantics: which operand of a number / string pair
+        /// is the string (null: not such a pair, or PostgreSQL's rules).
+        fn sqliteNumericMix(context: *const Context, left: ast.Type, right: ast.Type) ?MixSide {
+            if (!context.session.sqlite_semantics) return null;
+            if (value.characterType(left) and value.numericCategory(right)) return .left;
+            if (value.numericCategory(left) and value.characterType(right)) return .right;
+            return null;
         }
 
         /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
@@ -19270,6 +19298,20 @@ pub fn Binder(comptime config: types.Config) type {
                     if (left == .json or right == .json) return error.UndefinedFunction;
                     if (left == .unknown) {
                         try coerce(context, n.a, right);
+                    } else if (sqliteNumericMix(context, left, right)) |side| {
+                        // SQLite's affinity: the string side read as a number.
+                        // (the subquery's column has no affinity: a text
+                        // column on the left reads the numbers as text)
+                        if (side == .left and context.node(n.a).kind == .column) {
+                            try castColumn(context, plan_id, 0, .text);
+                        } else if (side == .left) n.a = try convert(context, n.a, .numeric, -1, .explicit) else try castColumn(context, plan_id, 0, .numeric);
+                        const now_left = context.node(n.a).ty;
+                        const now_right = plan.tys[0];
+                        if (now_left != now_right and !(value.integral(now_left) and value.integral(now_right))) {
+                            const target = value.comparisonType(now_left, now_right) orelse return error.UndefinedFunction;
+                            n.a = try convert(context, n.a, target, -1, .implicit);
+                            try castColumn(context, plan_id, 0, target);
+                        }
                     } else if (left != right and !(value.integral(left) and value.integral(right))) {
                         const target = value.comparisonType(left, right) orelse return inSubqueryOperator(context, n, left, right);
                         n.a = try convert(context, n.a, target, -1, .implicit);
@@ -19695,13 +19737,19 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             const body = &context.pool.queries[cte.query];
-            if (q.recursive and body.set_op == .@"union") {
+            // SQLite's WITH (Session.sqlite_semantics): an entry whose body
+            // names itself is recursive without RECURSIVE (lang_with.html).
+            const sqlite = context.session.sqlite_semantics;
+            const recursive = q.recursive or (sqlite and namesItself(context, cte.query, cte.name));
+            if (recursive and body.set_op == .@"union") {
                 // PostgreSQL refuses ORDER BY, OFFSET, LIMIT and FOR UPDATE on a
                 // recursive body (checkWellFormedRecursion). With SQLite semantics
-                // ORDER BY and FETCH ... WITH TIES are refused and LIMIT / OFFSET
-                // bind below with SQLite's meaning (lang_with.html).
-                if (!context.session.sqlite_semantics) try recursiveClauses(context, body) else {
-                    if (body.order_count != 0) return fail(context, error.UnsupportedStatement).message("ORDER BY in a recursive query is not implemented", .{}).raise();
+                // ORDER BY is SQLite's queue order (Exec.queueCte; not beside
+                // SEARCH / CYCLE), FETCH ... WITH TIES is refused, and LIMIT /
+                // OFFSET bind below with SQLite's meaning (lang_with.html).
+                if (!sqlite) try recursiveClauses(context, body) else {
+                    if (body.order_count != 0 and (cte.search.present or cte.cycle.present))
+                        return fail(context, error.UnsupportedStatement).message("ORDER BY in a recursive query with SEARCH or CYCLE is not implemented", .{}).raise();
                     if (body.with_ties) return fail(context, error.UnsupportedStatement).message("FETCH ... WITH TIES in a recursive query is not implemented", .{}).raise();
                 }
                 // The body's own WITH list (`WITH s AS (...) a UNION ALL b`)
@@ -19815,7 +19863,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (plans.ctes[id].referenced) try recursiveColumnType(context, l, r, column, plans.ctes[id].name.slice());
                     if (plans.ctes[id].referenced and rt == lt and collation.collatable(lt)) try recursiveColumnCollation(context, l, r, column, plans.ctes[id].name.slice());
                     if (rt == lt or (value.integral(rt) and value.integral(lt))) continue;
-                    if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
+                    // (SQLite's values keep their own types: any explicit
+                    // cast to the first term's type, sqlite_semantics.)
+                    if (rt != .unknown and !value.castable(rt, lt, if (sqlite) .explicit else .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
                 }
                 // generate_recursion_path: a recursive UNION (not ALL)
@@ -19827,6 +19877,13 @@ pub fn Binder(comptime config: types.Config) type {
                 adoptOuter(p, l);
                 adoptOuter(p, r);
                 if (!plans.ctes[id].referenced) plans.ctes[id].recursive = false;
+                // ORDER BY over the body (sqlite_semantics): result columns
+                // by name or position, as over any compound; the executor
+                // takes the queue's rows in that order (Exec.queueCte).
+                for (body.order[0..body.order_count]) |*key| {
+                    const index = try compoundOrderColumn(context, p, key);
+                    appendKey(p, .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) });
+                }
                 // LIMIT / OFFSET on the compound body (SQLite's recursive-CTE
                 // LIMIT, lang_with.html): the executor stops the recursion
                 // once OFFSET + LIMIT rows were made and keeps the rows after
@@ -19850,7 +19907,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (cte.search.present or cte.cycle.present) return error.Syntax;
                 // A WITH RECURSIVE query that is not `a UNION [ALL] b` must
                 // not refer to itself (42P19, checkWellFormedRecursion).
-                const malformed = q.recursive and body.set_op != .@"union";
+                const malformed = recursive and body.set_op != .@"union";
                 var self_env = local.*;
                 if (malformed) {
                     self_env.ids[self_env.count] = id;
@@ -20521,7 +20578,10 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..l.count) |column| {
                 const lt = l.tys[column];
                 const rt = r.tys[column];
-                const target: ast.Type = if (lt == .unknown) rt else if (rt == .unknown) lt else if (lt == rt) lt else value.common(lt, rt) orelse return error.TypeMismatch;
+                // (sqlite_semantics: a number beside a string unions as text,
+                // SQLite's values keeping no common type.)
+                const target: ast.Type = if (lt == .unknown) rt else if (rt == .unknown) lt else if (lt == rt) lt else value.common(lt, rt) orelse
+                    if (sqliteNumericMix(context, lt, rt) != null) .text else return error.TypeMismatch;
                 const typmod: i32 = if (l.typmods[column] == r.typmods[column]) l.typmods[column] else -1;
                 if (target != .unknown) {
                     try castColumn(context, left, column, target);
@@ -20585,6 +20645,51 @@ pub fn Binder(comptime config: types.Config) type {
             try bindCounts(context, &count_scope, q, p);
             bindTies(q, p, p.order[0..p.order_count]);
             return id;
+        }
+
+        /// The result column an ORDER BY key of a compound names: a
+        /// position or an unqualified output column name.
+        fn compoundOrderColumn(context: *const Context, p: *const Plan, key: *const Ast.OrderKey) Error!usize {
+            const n = context.node(key.expr);
+            var column: ?usize = null;
+            if (n.kind == .int_literal) {
+                if (n.integer < 1 or n.integer > p.count) return error.InvalidColumnReference;
+                column = @intCast(n.integer - 1);
+            } else if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
+                const wanted = toName(context, n.name);
+                for (p.names[0..p.count], 0..) |*name, index| if (types.same(name.slice(), wanted.slice())) {
+                    column = index;
+                    break;
+                };
+            }
+            const index = column orelse return error.UnsupportedStatement;
+            try orderableType(p.tys[index]);
+            // A UNION ALL column whose branches' collations conflict has
+            // none: sorting it is 42P22 (B11 wave 6).
+            if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return indeterminateComparison(context);
+            return index;
+        }
+
+        /// SQLite's recursion test (sqlite_semantics): a WITH entry is
+        /// recursive when a FROM item of one of its body's top-level SELECTs
+        /// (any term of its compound, joins included) is its own name,
+        /// unqualified. A reference only inside a subquery is not one
+        /// (SQLite refuses it there too).
+        fn namesItself(context: *const Context, query_index: u16, name: ast.Ident) bool {
+            if (query_index == none) return false;
+            const q = &context.pool.queries[query_index];
+            if (q.set_op != .none) return namesItself(context, q.left, name) or namesItself(context, q.right, name);
+            const wanted = toName(context, name);
+            if (q.from) |from| if (from.schema == null) {
+                const named = toName(context, from.name);
+                if (types.same(named.slice(), wanted.slice())) return true;
+            };
+            for (q.items[0..q.item_count]) |*item| {
+                if (item.schema != null or item.query != none or item.function != none or item.name.len == 0) continue;
+                const named = toName(context, item.name);
+                if (types.same(named.slice(), wanted.slice())) return true;
+            }
+            return false;
         }
 
         const OrderRef = union(enum) { column: u16, expr: u16 };

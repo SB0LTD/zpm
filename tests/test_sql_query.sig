@@ -416,8 +416,10 @@ fn recursiveLimits() !void {
     try db.execute("PREPARE ins(int) AS WITH RECURSIVE idx(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM idx LIMIT $1), input(v) AS (SELECT i * 2 FROM idx) INSERT INTO z SELECT v FROM input", &r);
     try db.execute("EXECUTE ins(3)", &r);
     try expect(&db, &r, "SELECT k FROM z ORDER BY k", "0;2;4");
-    // Still refused (0A000), never ignored.
-    try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c ORDER BY 1 LIMIT 3) SELECT count(*) FROM c", error.UnsupportedStatement);
+    // ORDER BY there orders SQLite's queue (contract-sql-cte); beside
+    // SEARCH, and a count reading an outer column, still refused (0A000),
+    // never ignored.
+    try expect(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c ORDER BY 1 LIMIT 3) SELECT count(*) FROM c", "3");
     try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT 3) SEARCH DEPTH FIRST BY i SET o SELECT count(*) FROM c", error.UnsupportedStatement);
     try rejects(&db, &r, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT -1) SELECT count(*) FROM c", error.InvalidRowCountInLimit);
     try rejects(&db, &r, "SELECT (WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c LIMIT t.id) SELECT count(*) FROM c) FROM t", error.UnsupportedStatement);
