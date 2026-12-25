@@ -32309,7 +32309,7 @@ pub fn Database(comptime config: Config) type {
             data_type: DataType,
             collation: u32,
             inherited: bool = false,
-            /// attstattarget (-1 / NULL: the default; 0: none).
+            /// The statistics target (SET STATISTICS stores none).
             target: usize = column_statistics.default_target,
             method: column_statistics.Method,
         };
@@ -32347,11 +32347,6 @@ pub fn Database(comptime config: Config) type {
                         .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
                         .method = column_statistics.methodOf(types.typeOfData(column.data_type)),
                     };
-                    if (rel_settings.columnSetting(self.rel_options.find(table.oid), index + 1, 't')) |text| {
-                        const target = std.fmt.parseInt(i32, text, 10) catch -1;
-                        if (target >= 0) item.target = @intCast(target);
-                    }
-                    if (item.target == 0) continue;
                     if (table.relkind != 'p') try self.tableStatistics(&item, members[0..1], snapshot, view, sink);
                     // The parent's statistics over its whole family.
                     item.inherited = true;
@@ -32385,8 +32380,8 @@ pub fn Database(comptime config: Config) type {
 
         /// The sample size of one column: 300 rows per bin, within half of
         /// the workspace left.
-        fn sampleRows(total: u64, target: usize, sink: *const X.RowSink, width: usize) usize {
-            const wanted = @min(total, @as(u64, target) * column_statistics.rows_per_bin);
+        fn sampleRows(total: u64, bins: usize, sink: *const X.RowSink, width: usize) usize {
+            const wanted = @min(total, @as(u64, bins) * column_statistics.rows_per_bin);
             return @intCast(@min(wanted, @as(u64, sink.room() / (2 * width + 2))));
         }
 
@@ -32461,7 +32456,15 @@ pub fn Database(comptime config: Config) type {
                 const values = try sink.scratch(Cell, collector.count);
                 var sample: ColumnStats.Sample = .{ .values = &.{}, .rows = 0, .total_rows = @floatFromInt(total) };
                 var kept: usize = 0;
-                for (0..collector.count) |row| try sampleCell(&sample, &collector.rows[row * columns.len + index], values, &kept, sink);
+                const data_type = types.dataTypeOf(column.ty);
+                for (0..collector.count) |row| {
+                    const cell = &collector.rows[row * columns.len + index];
+                    // A view may fill a column with another cell kind that
+                    // prints alike (0 for a missing regproc).
+                    if (cell.* != .null_value and column.ty != types.catalog_anyarray and @as(V.CellTag, cell.*) != V.cellTag(data_type))
+                        try self.catalogCell(cell, column.ty, sink);
+                    try sampleCell(&sample, cell, values, &kept, sink);
+                }
                 sample.values = values[0..kept];
                 item.name = column.name;
                 item.attnum = index + 1;
@@ -32472,11 +32475,19 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// A catalog whose long texts do not fit the statement's value
+        /// A catalog an embedded store does not have (pg_database without a
+        /// directory), or whose long texts do not fit the statement's value
         /// region has no statistics rows; every other failure is raised.
         fn catalogUnsampled(_: *const Self, err: Error, values_used: usize, sink: *X.RowSink) Error!void {
-            if (err != error.WorkspaceCapacity) return err;
+            if (err != error.WorkspaceCapacity and err != error.TextCapacity and err != error.TableNotFound) return err;
             if (sink.valueBytes()) |values| values.used = values_used;
+        }
+
+        /// `cell` as a value of its column's own type, through its text.
+        noinline fn catalogCell(_: *const Self, cell: *Cell, ty: ast.Type, sink: *X.RowSink) Error!void {
+            var buffer: [Io.format_bytes]u8 = undefined;
+            const text = try Io.format(cell, false, sink.query.session, &buffer);
+            cell.* = try Io.parse(ty, -1, text, sink.query.session);
         }
 
         /// One sampled value: counted, and kept unless NULL or too wide.
@@ -32545,6 +32556,12 @@ pub fn Database(comptime config: Config) type {
             return out;
         }
 
+        /// Whether the statement reads the array at column `listed` of
+        /// pg_stats or `stored` of pg_statistic: only then is it built.
+        fn statisticsRead(sink: *const X.RowSink, view: catalog_module.View, listed: usize, stored: usize) bool {
+            return sink.referencesColumn(if (view == .pg_stats) listed else stored);
+        }
+
         const StatSlot = struct { kind: i64 = 0, op: u32 = 0, collation: u32 = 0, numbers: Cell = .null_value, values: Cell = .null_value };
 
         noinline fn statisticsRow(self: *const Self, item: *const StatColumn, sample: *ColumnStats.Sample, view: catalog_module.View, sink: *X.RowSink) Error!void {
@@ -32555,6 +32572,7 @@ pub fn Database(comptime config: Config) type {
             }
             const mark = sink.borrow();
             defer sink.giveBack(mark);
+            const values_used = if (sink.valueBytes()) |values| values.used else 0;
             const room: ColumnStats.Room = .{
                 .order = try sink.scratch(u32, sample.values.len),
                 .common = try sink.scratch(column_statistics.Common, item.target),
@@ -32567,11 +32585,11 @@ pub fn Database(comptime config: Config) type {
             if (result.common.len != 0) {
                 const positions = try sink.scratch(u32, result.common.len);
                 for (result.common, positions) |entry, *position| position.* = room.order[entry.first];
-                slots[used] = .{ .kind = 1, .op = operators[0], .collation = item.collation, .numbers = try frequencyArray(result.common, sample.rows, sink), .values = try sampledArray(item.data_type, sample.values, positions, sink) };
+                slots[used] = .{ .kind = 1, .op = operators[0], .collation = item.collation, .numbers = if (statisticsRead(sink, view, 8, 21 + used)) try frequencyArray(result.common, sample.rows, sink) else .null_value, .values = if (statisticsRead(sink, view, 7, 26 + used)) try sampledArray(item.data_type, sample.values, positions, sink) else .null_value };
                 used += 1;
             }
             if (result.histogram.len != 0) {
-                slots[used] = .{ .kind = 2, .op = operators[1], .collation = item.collation, .values = try sampledArray(item.data_type, sample.values, result.histogram, sink) };
+                slots[used] = .{ .kind = 2, .op = operators[1], .collation = item.collation, .values = if (statisticsRead(sink, view, 9, 26 + used)) try sampledArray(item.data_type, sample.values, result.histogram, sink) else .null_value };
                 used += 1;
             }
             if (result.correlation) |correlation| {
@@ -32595,8 +32613,7 @@ pub fn Database(comptime config: Config) type {
                     2 => row[9] = slot.values,
                     else => row[10] = .{ .float4 = result.correlation.? },
                 };
-                sink.giveBack(mark);
-                return sink.add(&row);
+                return sink.addBuilt(&row, values_used);
             }
             var row: [catalog_module.viewColumns(.pg_statistic).len]Cell = @splat(.null_value);
             row[0] = intCell(item.relation);
@@ -32612,8 +32629,7 @@ pub fn Database(comptime config: Config) type {
                 row[21 + index] = slot.numbers;
                 row[26 + index] = slot.values;
             }
-            sink.giveBack(mark);
-            try sink.add(&row);
+            try sink.addBuilt(&row, values_used);
         }
 
         /// stanumbers of the most common values: their share of the sample.

@@ -29,7 +29,8 @@ pub const Category = enum { boolean, number, date, timestamp, timestamptz, json,
     composite };
 
 pub fn category(ty: Type) Category {
-    if (types.isArray(ty)) return .array;
+    // An anyarray catalog column's cell is an array of its own type.
+    if (types.isArray(ty) or ty == types.catalog_anyarray) return .array;
     return switch (ty) {
         .record => .composite,
         .boolean => .boolean,
@@ -166,7 +167,7 @@ pub fn JsonBuild(comptime config: types.Config) type {
                     J.render(cell.jsonb.slice(), 0, &text) catch return out.overflow();
                     out.len += text.len;
                 },
-                .array => try appendArray(out, cell.array.slice(), types.elementType(ty) orelse .text, jsonb, session),
+                .array => try appendArray(out, cell.array.slice(), types.elementType(ty) orelse types.typeOfData(V.Arrays.elementType(cell.array.slice())), jsonb, session),
                 .composite => try appendRecord(out, cell, false, jsonb, session),
                 .other => {
                     // Text (of any length: out of line too) escapes as is.

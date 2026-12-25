@@ -13081,8 +13081,18 @@ pub fn Binder(comptime config: types.Config) type {
                         inner.constant = true;
                     } else if (n.domain_cast and n.nominal_array and inner.kind == .function and inner.func == .array_constructor and nestedDomain(context, n.nominal) != null) {
                         // ARRAY[...]::domain[]: each member takes the domain.
-                        var member = inner.b;
-                        while (member != none) : (member = context.node(member).next) try typeExpr(context, scope, member);
+                        var each = inner.b;
+                        while (each != none) : (each = context.node(each).next) {
+                            try typeExpr(context, scope, each);
+                            // A written sub-array is a dimension, whose
+                            // members would be the domain's.
+                            const written = context.node(each);
+                            if (written.kind != .function or written.func != .array_constructor or written.b == none) continue;
+                            const first = context.node(written.b);
+                            var from_buffer: [128]u8 = undefined;
+                            var to_buffer: [128]u8 = undefined;
+                            return fail(context, error.CannotCoerce).message("cannot cast type {s} to {s}", .{ nominalTypeName(context, first.nominal, first.ty, &from_buffer), nominalTypeName(context, n.nominal - 1, .text, &to_buffer) }).raise();
+                        }
                         try nestedConstructor(context, inner, nestedDomain(context, n.nominal).?);
                     } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
                         try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
@@ -17587,7 +17597,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const array = domainArrayType(context, oid);
                 if (user_types.byOid(.domain, if (array) oid - 1 else oid, context.snapshot)) |index|
                     return std.fmt.bufPrint(out, "{s}{s}", .{ user_types.items[index].name.slice(), if (array) "[]" else "" }) catch typeDisplayName(ty);
-            }
+            };
             return typeNameText(ty, out[0..64]);
         }
 

@@ -701,13 +701,14 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             /// Workspace an emitter borrows between two rows (the samples of
-            /// pg_statistic): released before the next add().
-            pub fn borrow(self: *const RowSink) Mark {
-                return self.query.mark();
+            /// pg_statistic), taken from the workspace's high end: the
+            /// rows added meanwhile stay contiguous at its low end.
+            pub fn borrow(self: *const RowSink) usize {
+                return self.query.work.cell_high;
             }
 
-            pub fn giveBack(self: *const RowSink, at: Mark) void {
-                self.query.release(at);
+            pub fn giveBack(self: *const RowSink, at: usize) void {
+                self.query.work.cell_high = at;
             }
 
             /// Cells a borrower may still take.
@@ -716,7 +717,16 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             pub fn scratch(self: *const RowSink, comptime T: type, count: usize) Error![]T {
-                return self.query.workScratch(T, count);
+                comptime {
+                    if (@alignOf(T) > @alignOf(V.Cell)) @compileError("workspace scratch must align");
+                }
+                if (count == 0) return &.{};
+                const work = self.query.work;
+                const taken = (count * @sizeOf(T) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (work.cell_high - work.cell_low < taken) return work.short(.work_cells);
+                work.cell_high -= taken;
+                const items: [*]T = @ptrCast(@alignCast(&work.cells[work.cell_high]));
+                return items[0..count];
             }
 
             /// Whether a row can still pass the WHERE when only its columns
@@ -760,6 +770,20 @@ pub fn Exec(comptime config: types.Config) type {
                     .null_literal, .bool_literal, .int_literal, .text_literal, .param, .cast => true,
                     else => false,
                 };
+            }
+
+            /// add() of a row whose long values were built in the value
+            /// region from `values_used` on: given back unless the kept row
+            /// still refers to one, so that a view of many long values
+            /// needs room for the ones the statement asked for only.
+            pub fn addBuilt(self: *RowSink, cells: []const V.Cell, values_used: usize) Error!void {
+                const work = self.query.work;
+                const low = work.cell_low;
+                try self.add(cells);
+                if (self.collector != null) return;
+                const values = self.valueBytes() orelse return;
+                for (work.cells[low..work.cell_low]) |*cell| if (V.outOfLine(cell) != null) return;
+                values.used = values_used;
             }
 
             pub fn add(self: *RowSink, cells: []const V.Cell) Error!void {
