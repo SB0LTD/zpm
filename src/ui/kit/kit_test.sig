@@ -134,6 +134,19 @@ test "a click on a caret finds it again, in every script" {
     }
 }
 
+test "a click before the first letter that reads the other way" {
+    const t = try sys(false);
+    const s = "abc שלום";
+    const line = whole(s);
+    // Past the right end: before the first Hebrew letter, not after it.
+    const w = t.measure(s, .{});
+    try testing.expectEqual(@as(usize, 4), try t.hitTest(s, line, w + 20, .{}));
+    try testing.expectEqual(@as(usize, 6), try t.hitTest(s, line, try t.caretX(s, line, 6, .{}), .{}));
+    // The same for a Latin word in a Hebrew line.
+    const r = "שלום abc";
+    try testing.expectEqual(@as(usize, 9), try t.hitTest(r, whole(r), -20, .{}));
+}
+
 test "arrow keys walk a mixed line from edge to edge" {
     const t = try sys(false);
     const s = "abc שלום def";
@@ -330,6 +343,55 @@ test "damaged and hostile strings" {
             at = x.end;
         }
     }
+}
+
+test "a chosen family is used for its own text only, and can be taken back" {
+    const t = try sys(false);
+    defer _ = t.setFamily(.interface, &.{});
+    const word = "Wide words";
+    const usual = t.measure(word, .{});
+    const title = t.measure(word, .{ .heading = true, .weight = .bold });
+    const code = t.measure(word, .{ .mono = true });
+    const mono = text.FontFile{ .bytes = @embedFile("assets/fonts/SourceCodePro-Regular.ttf") };
+    try testing.expect(t.setFamily(.interface, &.{ null, mono, null, null }));
+    try testing.expectApproxEqAbs(code, t.measure(word, .{}), 0.01);
+    try testing.expectApproxEqAbs(code, t.measure(word, .{ .heading = true, .weight = .bold }), 0.01);
+    // What the chosen face lacks still comes from the bundled ones.
+    try testing.expect(t.hasGlyph(0x5D0));
+    try testing.expect(!t.setFamily(.interface, &.{ null, null, null, null }));
+    try testing.expect(!t.setFamily(.interface, &.{ null, .{ .bytes = "not a font" }, null, null }));
+    try testing.expectApproxEqAbs(code, t.measure(word, .{}), 0.01);
+    try testing.expect(t.setFamily(.interface, &.{}));
+    try testing.expect(t.setFamily(.heading, &.{ null, mono, null, null }));
+    try testing.expectApproxEqAbs(usual, t.measure(word, .{}), 0.01);
+    try testing.expectApproxEqAbs(code, t.measure(word, .{ .heading = true, .weight = .bold }), 0.01);
+    try testing.expect(t.setFamily(.heading, &.{}));
+    try testing.expectApproxEqAbs(title, t.measure(word, .{ .heading = true, .weight = .bold }), 0.01);
+    const inter = text.FontFile{ .bytes = @embedFile("assets/fonts/Inter-Regular.ttf") };
+    try testing.expect(t.setFamily(.code, &.{ null, inter, null, inter }));
+    try testing.expectApproxEqAbs(usual, t.measure(word, .{ .mono = true }), 0.01);
+    try testing.expect(t.setFamily(.code, &.{}));
+}
+
+test "without smoothing a glyph has hard edges" {
+    const t = try sys(false);
+    defer t.setSmooth(true);
+    t.setSmooth(false);
+    var l = S.st.list();
+    t.beginFrame();
+    try l.begin(100, 40, 1);
+    _ = try t.draw(&l, 5, 30, "So", .{ .size = 24 }, white);
+    try l.end();
+    const target = try canvas_soft.Target.init(S.px[0 .. 100 * 40 * 4], 100, 40);
+    target.clear(.{ 0, 0, 0, 1 });
+    try canvas_soft.render(&l, &S.images, &t.atlas, target);
+    var lit: usize = 0;
+    var i: usize = 0;
+    while (i < 100 * 40 * 4) : (i += 4) {
+        try testing.expect(S.px[i] == 0 or S.px[i] == 255);
+        lit += @intFromBool(S.px[i] == 255);
+    }
+    try testing.expect(lit > 50);
 }
 
 test "the demo page draws; its text is all there" {

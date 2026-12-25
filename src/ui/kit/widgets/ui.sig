@@ -1033,7 +1033,14 @@ pub const Ui = struct {
         // One that is closing makes room, with all above it.
         for (ui.overlays[0..ui.n_overlays], 0..) |*o, k| {
             if (!o.closing) continue;
-            if (o.restore and ui.focus_layer > k and ui.focus_frame != ui.frame) ui.focus = o.prev_focus;
+            if (o.restore and ui.focus_layer > k and ui.focus_frame != ui.frame) {
+                ui.focus = o.prev_focus;
+                // (below what opens now, which takes the focus)
+                ui.focus_layer = @intCast(k);
+            }
+            // What the closing one drew in this frame is gone in the next:
+            // the focus must not go there.
+            for (ui.order[0..ui.n_order]) |*stop| stop.layer = @min(stop.layer, @as(u8, @intCast(k)));
             ui.n_overlays = k;
             break;
         }
@@ -1340,6 +1347,7 @@ pub const Ui = struct {
     pub const pagination = basic.pagination;
     pub const selectable = basic.selectable;
     pub const formRow = basic.formRow;
+    pub const formRowHeight = basic.formRowHeight;
 
     const sliders = @import("slider.sig");
     pub const slider = sliders.slider;

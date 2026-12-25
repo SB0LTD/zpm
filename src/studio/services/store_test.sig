@@ -301,6 +301,19 @@ test "store: search over many messages in pieces" {
     try testing.expect(saw_long);
     try testing.expectEqual(@as(usize, 6), total);
     try testing.expectEqual(@as(u32, 0), cursor.skipped);
+    // Several words: all in one message, in any order, wherever it is cut.
+    const both = try db.addMessage(b, .{ .role = .user, .content = "Blue whales sing" });
+    _ = try db.addMessage(b, .{ .role = .user, .content = "blue only" });
+    cursor = .{};
+    total = 0;
+    while (!cursor.done) for (try db.search(" SING  blue ", &cursor, &hits, null)) |*h| {
+        total += 1;
+        try testing.expectEqual(both, h.message);
+        try testing.expectEqual(store.Role.user, h.role);
+        try testing.expectEqual(@as(u32, 0), h.offset);
+    };
+    try testing.expectEqual(@as(usize, 1), total);
+    try testing.expectError(error.TooLarge, db.search("  ", &cursor, &hits, null));
 }
 
 test "store: crashes around deletion and lost headers" {

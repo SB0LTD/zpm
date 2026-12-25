@@ -116,6 +116,19 @@ pub const Ring = struct {
         self.len -= 1;
     }
 
+    /// Another name for a key; the key itself stays. Returns the record to
+    /// store.
+    pub fn rename(self: *Ring, id: u64, name: []const u8) Error!Record {
+        if (name.len == 0 or name.len > 128 or !std.unicode.utf8ValidateSlice(name)) return error.InvalidName;
+        for (name) |c| if (c < ' ') return error.InvalidName;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const r = &self.items[self.indexOf(id) orelse return error.NotFound];
+        @memcpy(r.name_buf[0..name.len], name);
+        r.name_len = @intCast(name.len);
+        return r.*;
+    }
+
     fn indexOf(self: *const Ring, id: u64) ?usize {
         for (self.items[0..self.len], 0..) |*r, i| if (r.id == id) return i;
         return null;
@@ -217,6 +230,20 @@ pub fn decode(value: []const u8) Error!Record {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 const testing = std.testing;
+
+test "a renamed key keeps working, and bad names change nothing" {
+    const S = struct {
+        var ring: Ring = .{};
+    };
+    var key: [key_len]u8 = undefined;
+    const r = try S.ring.create("first", .models, 7, &key);
+    try testing.expectEqualStrings("second", (try S.ring.rename(r.id, "second")).name());
+    try testing.expectError(error.InvalidName, S.ring.rename(r.id, ""));
+    try testing.expectError(error.InvalidName, S.ring.rename(r.id, "a\nb"));
+    try testing.expectError(error.NotFound, S.ring.rename(r.id + 2, "x"));
+    try testing.expectEqualStrings("second", S.ring.items[0].name());
+    try testing.expectEqual(r.id, S.ring.check(&key, r.created_ms).?.id);
+}
 
 test "api_keys: create, check, expire, store, revoke" {
     var ring: Ring = .{};

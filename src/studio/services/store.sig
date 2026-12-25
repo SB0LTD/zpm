@@ -106,6 +106,8 @@ pub const Hit = struct {
     message: u64,
     /// Byte offset of the match in the message's content.
     offset: u32,
+    /// Who wrote the message.
+    role: Role = .user,
     snippet_buf: [160]u8 = undefined,
     snippet_len: u8 = 0,
 
@@ -119,6 +121,9 @@ pub const Hit = struct {
 pub const SearchCursor = struct {
     chat: usize = 0,
     message: usize = 0,
+    /// Chats there were when the search began.
+    total: usize = 0,
+    begun: bool = false,
     done: bool = false,
     /// Chats that could not be read.
     skipped: u32 = 0,
@@ -151,6 +156,8 @@ pub fn Store(comptime config: Config) type {
         /// Used by search, so the current chat keeps its place.
         other: ChatLog = .{},
         order: [config.entries]Order = undefined,
+        /// Chats in the order a search goes through them.
+        search_order: [config.entries]u64 = undefined,
         scratch: [chat_value_max]u8 = undefined,
         window: [64 * 1024]u8 = undefined,
         report: Report = .{},
@@ -645,24 +652,33 @@ pub fn Store(comptime config: Config) type {
 
         // ── Search ──
 
-        /// Find `needle` in message texts, newest chats first, one hit per
-        /// message. Fills `hits` and returns; call again with the same cursor
-        /// until `cursor.done`. Case is ignored for ASCII letters only.
+        /// Find messages that have every word of `needle`, in any order,
+        /// newest chats first, one hit per message. Returns when `hits` is
+        /// full, or with fewer after a while; call again with the same cursor
+        /// until `cursor.done`. Case is ignored for ASCII letters only. One
+        /// search at a time: a second one takes over the first one's order.
         pub fn search(self: *Self, needle: []const u8, cursor: *SearchCursor, hits: []Hit, cancel: ?*const Cancel) Error![]Hit {
             if (needle.len == 0 or needle.len > 1024) return error.TooLarge;
+            if (std.mem.indexOfNone(u8, needle, " \t\r\n") == null) return error.TooLarge;
             var n: usize = 0;
-            while (n < hits.len and !cursor.done) {
+            var looked: usize = 0;
+            while (n < hits.len and !cursor.done) : (looked += 1) {
+                if (n > 0 and looked >= 64) break;
                 if (cancel) |c| if (c.requested()) return error.Cancelled;
                 // Locked per chat, so a long search never holds up a write.
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 if (!self.opened) return error.NotOpen;
-                const total = try self.arrange(.{ .archived = null, .pinned_first = false });
-                if (cursor.chat >= total) {
+                if (!cursor.begun) {
+                    cursor.begun = true;
+                    cursor.total = try self.arrange(.{ .archived = null, .pinned_first = false });
+                    for (self.search_order[0..cursor.total], self.order[0..cursor.total]) |*to, o| to.* = o.id;
+                }
+                if (cursor.chat >= cursor.total) {
                     cursor.done = true;
                     break;
                 }
-                const id = self.order[cursor.chat].id;
+                const id = self.search_order[cursor.chat];
                 n += self.searchChat(id, needle, cursor, hits[n..], cancel) catch |err| switch (err) {
                     error.Cancelled => return err,
                     else => blk: {
@@ -704,12 +720,32 @@ pub fn Store(comptime config: Config) type {
             var head: [message_head]u8 = undefined;
             if ((try log.readPart(e, 0, &head)).len < head.len) return false;
             const start = message_head + std.mem.readInt(u16, head[2..4], .little) + std.mem.readInt(u32, head[4..8], .little);
+            // The words still to be found, and the first place one was.
+            var words: [16][]const u8 = undefined;
+            var words_n: usize = 0;
+            var longest: usize = 1;
+            var it = std.mem.tokenizeAny(u8, needle, " \t\r\n");
+            while (it.next()) |word| {
+                if (words_n == words.len) break;
+                words[words_n] = word;
+                words_n += 1;
+                longest = @max(longest, word.len);
+            }
+            var first: ?u32 = null;
             var at: u32 = start;
             while (at < e.value_len) {
                 const part = try log.readPart(e, at, &self.window);
-                if (text.findFold(part, needle)) |i| {
+                var k: usize = 0;
+                while (k < words_n) if (text.findFold(part, words[k])) |i| {
+                    first = @min(first orelse std.math.maxInt(u32), at + @as(u32, @intCast(i)));
+                    words_n -= 1;
+                    words[k] = words[words_n];
+                } else {
+                    k += 1;
+                };
+                if (words_n == 0) {
                     // A few words around the match, on character boundaries.
-                    const found = at + @as(u32, @intCast(i));
+                    const found = first.?;
                     const from = @max(start, found -| 40);
                     const around = try log.readPart(e, from, &hit.snippet_buf);
                     var s: []const u8 = around;
@@ -718,10 +754,11 @@ pub fn Store(comptime config: Config) type {
                     std.mem.copyForwards(u8, hit.snippet_buf[0..s.len], s);
                     hit.snippet_len = @intCast(s.len);
                     hit.offset = found - start;
+                    hit.role = @fromBackingInt(head[1]);
                     return true;
                 }
                 if (at + part.len >= e.value_len) break;
-                at += @intCast(part.len - (needle.len - 1));
+                at += @intCast(part.len - (longest - 1));
             }
             return false;
         }

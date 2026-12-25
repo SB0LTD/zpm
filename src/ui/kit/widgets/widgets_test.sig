@@ -342,6 +342,13 @@ test "a slider: drag, keys, double click, typing its number" {
     try string("From 0.0 to 2.0", (try get("t/number/text")).note);
     try key(.tab);
     try string("1.3", (try get("t/number/text")).value);
+    // Enter takes it to the nearest end instead.
+    try click("t/number/text");
+    try typed("9");
+    try key(.enter);
+    try equal(@as(f64, 2), Numbers.v[0]);
+    try keyWith(ctrl, .a);
+    try typed("1.3");
     // Two number fields share one buffer without mixing.
     try click("port/text");
     try typed("8080");
@@ -792,6 +799,27 @@ const Over = struct {
         try start(draw);
     }
 };
+
+/// A menu item that opens a question.
+const FromMenu = struct {
+    var ask = false;
+    fn draw(ui: *Ui) void {
+        if (ui.menuButton(at(0), "file", "File", &.{ .{ .id = 1, .label = "Rename" }, .{ .id = 2, .label = "Delete" } }, .{})) |_| ask = true;
+        _ = ui.confirm("confirm", &ask, .{ .title = "Sure?", .text = "It is gone afterwards.", .danger = true, .action = "Delete" });
+    }
+};
+test "a dialog opened from a menu takes the keyboard" {
+    FromMenu.ask = false;
+    try start(FromMenu.draw);
+    try click("file/button");
+    try key(.down);
+    try key(.enter);
+    try expect(FromMenu.ask and role(.menu) == null);
+    try expect(!(try get("file/button")).focused);
+    // Enter answers the question and does not open the menu below it.
+    try key(.enter);
+    try expect(!FromMenu.ask and role(.menu) == null);
+}
 
 test "a menu by mouse, with submenus that follow the pointer" {
     try Over.reset();

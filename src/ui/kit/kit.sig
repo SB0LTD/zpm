@@ -13,6 +13,15 @@ pub const demo_page = @import("demo_page.sig");
 pub const widgets = @import("widgets/widgets.sig");
 pub const rich = @import("rich/root.sig");
 
+/// The terms of what is bundled with the kit; show them in the program.
+pub const Licence = struct { name: []const u8, what: []const u8, terms: []const u8 };
+pub const licences = [_]Licence{
+    .{ .name = "Inter", .what = "Interface font. SIL Open Font License 1.1", .terms = @embedFile("assets/fonts/OFL-Inter.txt") },
+    .{ .name = "Rubik", .what = "Hebrew font. SIL Open Font License 1.1", .terms = @embedFile("assets/fonts/OFL-Rubik.txt") },
+    .{ .name = "Source Code Pro", .what = "Code font. SIL Open Font License 1.1", .terms = @embedFile("assets/fonts/OFL-SourceCodePro.txt") },
+    .{ .name = "Noto Emoji", .what = "Colour emoji. Apache License 2.0", .terms = @embedFile("assets/emoji/LICENSE-noto-emoji.txt") },
+};
+
 test {
     _ = canvas;
     _ = canvas_soft;

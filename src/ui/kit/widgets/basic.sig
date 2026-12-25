@@ -293,11 +293,13 @@ pub const CheckOptions = struct {
     mixed: bool = false,
     /// Toggle: the switch at the far end, as in settings.
     end: bool = false,
+    /// For screen readers when the label is drawn elsewhere.
+    name: []const u8 = "",
 };
 
 /// An on/off switch with its label; true when it changed.
 pub fn toggle(ui: *Ui, rect: Rect, key: []const u8, str: []const u8, value: *bool, o: CheckOptions) bool {
-    const i = ui.interact(rect, key, .{ .role = .toggle, .label = str, .disabled = o.disabled, .tip = o.tip, .checked = value.* != false });
+    const i = ui.interact(rect, key, .{ .role = .toggle, .label = if (o.name.len != 0) o.name else str, .disabled = o.disabled, .tip = o.tip, .checked = value.* != false });
     if (i.clicked) flip(ui, value);
     if (!i.visible) return i.clicked;
     const t = ui.theme;

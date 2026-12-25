@@ -298,7 +298,7 @@ pub const Ref = struct {
     /// Wrap what changed since the last time.
     fn wrap(e: Ref, sys: *text.System, style: text.Style, width: f32) text.Error!void {
         const st = e.st;
-        const key = std.hash.Wyhash.hash(0, std.mem.asBytes(&[3]f32{ width, style.size, if (style.mono) 1 else 0 }));
+        const key = std.hash.Wyhash.hash(0, std.mem.asBytes(&[4]f32{ width, style.size, if (style.mono) 1 else 0, @floatFromInt(sys.fonts) }));
         if (st.n_lines > 0 and st.lines_version == st.version and st.lines_key == key) return;
         var n: usize = 0;
         var from: usize = 0;

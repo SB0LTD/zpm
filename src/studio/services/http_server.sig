@@ -257,6 +257,8 @@ pub fn Server(comptime config: Config) type {
             left: u64 = 0,
             finished: bool = false,
             sent: u64 = 0,
+            /// Further "Name: value\r\n" lines for the head, set before `begin`.
+            extra: []const u8 = "",
 
             /// A whole answer.
             pub fn send(self: *Response, status: u16, content_type: []const u8, body: []const u8) Error!void {
@@ -276,7 +278,7 @@ pub fn Server(comptime config: Config) type {
                 var out: [1024]u8 = undefined;
                 const anthropic = std.mem.startsWith(u8, self.slot.path, "/v1/messages");
                 const body = (if (anthropic)
-                    std.fmt.bufPrint(&out, "{{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"{s}\"}}}}", .{ code, message })
+                    std.fmt.bufPrint(&out, "{{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"{s}\"}}}}", .{ anthropicType(status), message })
                 else
                     std.fmt.bufPrint(&out, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\",\"param\":null,\"code\":\"{s}\"}}}}", .{ message, if (status >= 500) "server_error" else "invalid_request_error", code })) catch return error.BadResponse;
                 return self.json(status, body);
@@ -319,6 +321,7 @@ pub fn Server(comptime config: Config) type {
                 } else if (self.http10) {
                     self.keep_alive = false;
                 } else try b.put("Transfer-Encoding: chunked\r\n");
+                try b.put(self.extra);
                 if (self.status == 401) try b.put("WWW-Authenticate: Bearer\r\n");
                 if (self.status == 503 or self.status == 429) try b.put("Retry-After: 1\r\n");
                 try b.put(if (self.keep_alive) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n");
@@ -570,7 +573,7 @@ pub fn Server(comptime config: Config) type {
                 var length: ?u64 = null;
                 var chunked = false;
                 var connection: []const u8 = "";
-                var lines = std.mem.splitSequence(u8, head[line_end + 2 .. head.len - 4], "\r\n");
+                var lines = std.mem.splitSequence(u8, head[@min(line_end + 2, head.len - 4) .. head.len - 4], "\r\n");
                 if (head.len > line_end + 4) while (lines.next()) |line| {
                     if (count == self.headers.len) return .{ .status = 431, .code = "headers_too_large", .message = "Too many headers." };
                     const colon = std.mem.findScalar(u8, line, ':') orelse return bad("Malformed header.");
@@ -639,7 +642,7 @@ pub fn Server(comptime config: Config) type {
 
             fn dispatch(self: *Slot, req: *Request, res: *Response) anyerror!void {
                 const server = self.server;
-                if (req.method == .OPTIONS and res.origin.len > 0) return self.preflight(res);
+                if (req.method == .OPTIONS and res.origin.len > 0) return self.preflight(req, res);
                 var path_known = false;
                 const route = for (server.routes) |*r| {
                     const rest = matchPath(r.path, req.path) orelse continue;
@@ -686,9 +689,20 @@ pub fn Server(comptime config: Config) type {
                 try res.finish();
             }
 
-            fn preflight(self: *Slot, res: *Response) Error!void {
-                var buf: [768]u8 = undefined;
-                const answer = std.fmt.bufPrint(&buf, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {s}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version\r\nAccess-Control-Max-Age: 600\r\nConnection: close\r\n\r\n", .{res.origin}) catch return error.BadResponse;
+            /// Only for origins on the list, which may then send the headers
+            /// they name (client libraries add their own) from a public page
+            /// to this computer.
+            fn preflight(self: *Slot, req: *const Request, res: *Response) Error!void {
+                var buf: [2048]u8 = undefined;
+                const asked = req.header("access-control-request-headers") orelse "";
+                const listed = asked.len <= 1024 and for (asked) |c| {
+                    if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != ',' and c != ' ') break false;
+                } else true;
+                const answer = std.fmt.bufPrint(&buf, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {s}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE\r\nAccess-Control-Allow-Headers: {s}\r\n{s}Access-Control-Max-Age: 600\r\nConnection: close\r\n\r\n", .{
+                    res.origin,
+                    if (listed and asked.len != 0) asked else "Authorization, Content-Type, X-Api-Key, Anthropic-Version",
+                    if (req.header("access-control-request-private-network") != null) "Access-Control-Allow-Private-Network: true\r\n" else "",
+                }) catch return error.BadResponse;
                 res.status = 204;
                 res.mode = .exact;
                 res.finished = true;
@@ -804,7 +818,8 @@ pub fn Server(comptime config: Config) type {
             if (presented.len > 0) if (self.keys.check(presented, sys.unixMs())) |granted| return granted;
             // Keyless mode ignores whatever a client puts in the key field:
             // most insist on sending something.
-            if (self.options.keyless) |access| return .{ .id = 0, .access = access };
+            // Never for a browser: a page that may ask still shows a key.
+            if (req.header("origin") == null) if (self.options.keyless) |access| return .{ .id = 0, .access = access };
             return null;
         }
 
@@ -898,6 +913,19 @@ fn matchPath(pattern: []const u8, path: []const u8) ?[]const u8 {
     return if (std.mem.eql(u8, pattern, path)) "" else null;
 }
 
+/// The error types the Anthropic API documents, by status.
+pub fn anthropicType(status: u16) []const u8 {
+    return switch (status) {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        503, 529 => "overloaded_error",
+        else => if (status >= 500) "api_error" else "invalid_request_error",
+    };
+}
+
 fn reason(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
@@ -914,11 +942,14 @@ fn reason(status: u16) []const u8 {
         413 => "Content Too Large",
         417 => "Expectation Failed",
         421 => "Misdirected Request",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
         else => "Status",
     };

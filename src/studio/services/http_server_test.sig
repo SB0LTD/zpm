@@ -191,6 +191,8 @@ test "http_server: keys, hosts and origins" {
     try expectStatus(403, "GET /api/health HTTP/1.1\r\n@HSec-Fetch-Site: cross-site\r\n\r\n");
     try expectStatus(403, "GET /api/health HTTP/1.1\r\n@HSec-Fetch-Site: same-site\r\n\r\n");
     try expectStatus(403, "OPTIONS /echo HTTP/1.1\r\n@HOrigin: https://evil.example\r\n\r\n");
+    // A request line and nothing else.
+    try expectStatus(400, "GET /api/health HTTP/1.1\r\n\r\n");
     var origin: [256]u8 = undefined;
     try testing.expectEqualStrings("https://evil.example", server.refused.get(0, &origin));
     const allowed = try talk("GET /api/health HTTP/1.1\r\n@HOrigin: https://ok.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n");
@@ -203,6 +205,15 @@ test "http_server: keys, hosts and origins" {
     var c: http.Collector = .{ .out = &reply_buf };
     const r = try ex.run(.{ .method = .POST, .url = try std.fmt.bufPrint(&url, "http://localhost:{d}/admin", .{server.port()}), .headers = try std.fmt.bufPrint(&hdr, "X-Api-Key: {s}\r\n", .{full_key}) }, c.sink());
     try testing.expectEqual(@as(u16, 200), r.status);
+}
+
+test "http_server: keyless is for programs, not for pages" {
+    try begin(.{ .allowed_origins = &.{"https://ok.example"}, .keyless = .inference });
+    defer server.stop(500);
+    try expectStatus(200, "POST /echo HTTP/1.1\r\n@HConnection: close\r\nContent-Length: 0\r\n\r\n");
+    try expectStatus(401, "POST /echo HTTP/1.1\r\n@HOrigin: https://ok.example\r\nContent-Length: 0\r\n\r\n");
+    try expectStatus(200, "POST /echo HTTP/1.1\r\n@H@KOrigin: https://ok.example\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    try expectStatus(403, "POST /admin HTTP/1.1\r\n@HConnection: close\r\nContent-Length: 0\r\n\r\n");
 }
 
 test "http_server: what may be opened" {

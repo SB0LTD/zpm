@@ -59,6 +59,8 @@ pub const Style = struct {
     /// The code face.
     mono: bool = false,
     italic: bool = false,
+    /// Titles: the heading family, when one was chosen with `setFamily`.
+    heading: bool = false,
     /// Extra pixels after every character.
     tracking: f32 = 0,
 };
@@ -111,7 +113,10 @@ const bundled = [_][]const u8{
     @embedFile("assets/fonts/SourceCodePro-It.ttf"),
     @embedFile("assets/fonts/SourceCodePro-BoldIt.ttf"),
 };
-const SYSTEM: usize = bundled.len;
+/// Then the user's own families: interface and headings in four weights,
+/// code in two. After them the system's fallback fonts.
+const CHOSEN: usize = bundled.len;
+const SYSTEM: usize = CHOSEN + 10;
 const NO_FACE: u8 = 0xFF;
 
 /// The bundled colour emoji (Noto, Apache-2.0), for systems without an
@@ -195,6 +200,10 @@ const pictures = [_]struct { cp: u32, png: []const u8 }{
 };
 const PICTURE = emoji_png.SIDE;
 
+pub const Family = enum(u2) { interface, heading, code };
+/// A font file in memory; the bytes must stay in place while it is used.
+pub const FontFile = struct { bytes: []const u8, index: u32 = 0 };
+
 const Kind = enum(u2) { glyph, color, picture, box };
 
 /// One thing to draw, relative to its character's left edge and the
@@ -261,7 +270,13 @@ const MAX_MARKS = 32;
 const MAX_CELL = raster.MAX_W;
 
 pub const System = struct {
-    faces: [bundled.len]Face,
+    faces: [SYSTEM]Face,
+    /// Which families `setFamily` has replaced.
+    chosen: [3]bool,
+    /// Off: hard edges.
+    smooth: bool,
+    /// Counts changes of family: widths measured before are out of date.
+    fonts: u32,
     system: sysfonts.Set,
     atlas: canvas.Atlas,
     ras: raster.Raster,
@@ -307,6 +322,9 @@ pub const System = struct {
     /// Make a System ready, in place (it is far too large for a stack).
     pub fn init(t: *System) Error!void {
         t.system = .{};
+        t.chosen = @splat(false);
+        t.smooth = true;
+        t.fonts = 0;
         t.atlas.mask_pages = @splat(.{});
         t.atlas.color_pages = @splat(.{});
         t.atlas.frame = 1;
@@ -325,7 +343,7 @@ pub const System = struct {
         t.para_n = 0;
         t.para_key = .{};
         t.ras.path = .{};
-        for (&t.faces, bundled) |*f, bytes| f.* = Face.open(bytes, 0) orelse return error.FontsMissing;
+        for (t.faces[0..bundled.len], bundled) |*f, bytes| f.* = Face.open(bytes, 0) orelse return error.FontsMissing;
     }
 
     /// Call once before recording a frame, after the frame before was drawn:
@@ -340,6 +358,51 @@ pub const System = struct {
         @memset(&t.lookups, .{});
     }
 
+    /// Use other fonts for a family: light, regular, medium and bold, where a
+    /// missing one is drawn with its neighbour. An empty list goes back to
+    /// the bundled fonts. False, and nothing changed, when the regular one is
+    /// missing or a file has no outlines this kit can draw.
+    pub fn setFamily(t: *System, which: Family, files: []const ?FontFile) bool {
+        const at = CHOSEN + 4 * @as(usize, @intFromEnum(which));
+        if (files.len != 0) {
+            if (files.len != 4) return false;
+            const regular = files[1] orelse return false;
+            var opened: [4]Face = undefined;
+            for (&opened, files, 0..) |*f, maybe, i| {
+                const x = maybe orelse if (i == 2 and files[3] != null and which == .code) files[3].? else regular;
+                f.* = Face.open(x.bytes, x.index) orelse return false;
+            }
+            if (which == .code) {
+                t.faces[at] = opened[1];
+                t.faces[at + 1] = opened[3];
+            } else @memcpy(t.faces[at..][0..4], &opened);
+        }
+        t.chosen[@intFromEnum(which)] = files.len != 0;
+        t.forget();
+        return true;
+    }
+
+    /// Soft edges (the default) or hard ones.
+    pub fn setSmooth(t: *System, on: bool) void {
+        if (t.smooth == on) return;
+        t.smooth = on;
+        t.forget();
+    }
+
+    /// What was measured and drawn with other faces is of no use any more.
+    fn forget(t: *System) void {
+        t.fonts +%= 1;
+        t.shaped += 1;
+        t.n_clusters = 0;
+        t.n_items = 0;
+        t.n_vis = 0;
+        t.para_n = 0;
+        t.para_key = .{};
+        @memset(&t.lookups, .{});
+        @memset(&t.kerns, .{});
+        @memset(&t.cache, .{});
+    }
+
     // ── Faces ───────────────────────────────────────────────────────────────
 
     fn faceOf(t: *System, id: u8) *const Face {
@@ -349,9 +412,10 @@ pub const System = struct {
         return t.system.get(i, (id - SYSTEM) % 2 == 1) orelse &t.faces[1];
     }
 
-    fn primary(style: Style) u8 {
-        if (style.mono) return 7 + @as(u8, @intFromBool(style.weight == .bold)) + 2 * @as(u8, @intFromBool(style.italic));
-        return @intFromEnum(style.weight);
+    fn primary(t: *const System, style: Style) u8 {
+        if (style.mono) return if (t.chosen[2]) @intCast(CHOSEN + 8 + @as(usize, @intFromBool(style.weight == .bold))) else 7 + @as(u8, @intFromBool(style.weight == .bold)) + 2 * @as(u8, @intFromBool(style.italic));
+        const family: usize = if (style.heading and t.chosen[1]) 4 else if (t.chosen[0]) 0 else return @intFromEnum(style.weight);
+        return @intCast(CHOSEN + family + @intFromEnum(style.weight));
     }
 
     fn hebrew(style: Style) u8 {
@@ -372,10 +436,12 @@ pub const System = struct {
             while (true) {
                 const s = o.step;
                 o.step += 1;
-                if (s == 0) return primary(o.style);
+                if (s == 0) return o.t.primary(o.style);
                 if (s == 1) return if (o.style.mono) @intFromEnum(o.style.weight) else hebrew(o.style);
                 if (s == 2) {
                     if (o.style.mono) return hebrew(o.style);
+                    // The bundled face behind the user's own.
+                    if (o.t.primary(o.style) >= CHOSEN) return @intFromEnum(o.style.weight);
                     continue;
                 }
                 const heavy = o.style.weight == .bold;
@@ -393,10 +459,10 @@ pub const System = struct {
 
     /// The face and glyph for `cp`; glyph 0 when no font has it.
     fn pick(t: *System, style: Style, cp: u32) Pick {
-        const key = (cp << 5) | (@as(u32, @intFromEnum(style.weight)) << 3) | (@as(u32, @intFromBool(style.mono)) << 2) | (@as(u32, @intFromBool(style.italic)) << 1) | 1;
+        const key = (@as(u32, @intFromBool(style.heading)) << 26) | (cp << 5) | (@as(u32, @intFromEnum(style.weight)) << 3) | (@as(u32, @intFromBool(style.mono)) << 2) | (@as(u32, @intFromBool(style.italic)) << 1) | 1;
         const e = &t.lookups[(key *% 0x9E37_79B1) >> 19];
         if (e.key == key) return .{ .face = e.face, .glyph = e.glyph };
-        var found = Pick{ .face = primary(style), .glyph = 0 };
+        var found = Pick{ .face = t.primary(style), .glyph = 0 };
         var o = FaceOrder{ .t = t, .style = style };
         while (o.next()) |id| {
             const g = t.faceOf(id).font.glyphIndex(cp);
@@ -422,7 +488,7 @@ pub const System = struct {
     }
 
     pub fn metrics(t: *System, style: Style) Metrics {
-        const f = &t.faces[primary(style)];
+        const f = &t.faces[t.primary(style)];
         const k = style.size / f.em();
         const asc = @as(f32, @floatFromInt(f.font.ascender)) * k;
         const desc = -@as(f32, @floatFromInt(f.font.descender)) * k;
@@ -1269,6 +1335,9 @@ pub const System = struct {
         if (b.w > raster.MAX_W or b.h > raster.MAX_H) return error.GlyphTooLarge;
         shift(path, b);
         t.ras.mask(t.cell[0 .. b.w * b.h], b.w, b.h) catch return error.GlyphTooLarge;
+        if (!t.smooth) for (t.cell[0 .. b.w * b.h]) |*c| {
+            c.* = if (c.* >= 112) 255 else 0;
+        };
         const slot = try t.atlas.alloc(false, b.w, b.h);
         t.atlas.write(false, slot, b.w, b.h, t.cell[0 .. b.w * b.h]);
         return cachedAt(slot, b, false);
@@ -1442,6 +1511,19 @@ pub const System = struct {
             const d = @abs((if (v.rtl) v.x else v.x + v.w) - x);
             if (d < best_d or (d == best_d and c.end < best)) {
                 best = c.end;
+                best_d = d;
+            }
+        }
+        // Where the direction turns, the place before the turn has a second
+        // edge: at the first letter of the part that turns.
+        for (t.vis[0..t.n_vis], 0..) |v, i| {
+            const c = &t.clusters[v.c];
+            if (c.class == .hidden or v.c == 0) continue;
+            const before = if (!v.rtl) (if (i > 0) i - 1 else null) else if (i + 1 < t.n_vis) i + 1 else null;
+            if (before) |k| if (t.vis[k].c + 1 == v.c and t.vis[k].rtl == v.rtl) continue;
+            const d = @abs((if (v.rtl) v.x + v.w else v.x) - x);
+            if (d < best_d - 0.01) {
+                best = c.at;
                 best_d = d;
             }
         }

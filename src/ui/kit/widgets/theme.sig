@@ -32,6 +32,51 @@ pub const Options = struct {
     reduced_motion: bool = false,
     /// 0 (solid) to 1: how much shows through panels and the window.
     translucency: f32 = 0.35,
+    /// The user's own colours instead of the mode's. A background is kept
+    /// dark in dark modes and light in the light one, and text is moved until
+    /// it can be read.
+    own_accent: ?Color = null,
+    own_background: ?Color = null,
+    own_text: ?Color = null,
+    /// 0 to 1, 0.5 as designed: how far text and edges stand out.
+    contrast: f32 = 0.5,
+    /// 0 to 1, 0.5 as designed: strength of edges.
+    outline: f32 = 0.5,
+    /// Size of code; null follows `font_size`.
+    code_size: ?f32 = null,
+    /// Menus and dialogs let a little through.
+    glass_popups: bool = true,
+};
+
+/// A picture behind the page.
+pub const Wallpaper = struct {
+    image: canvas.ImageId,
+    w: f32,
+    h: f32,
+    fit: enum { fill, fit, stretch, original, width, height } = .fill,
+    /// 1: as `fit` gives it.
+    zoom: f32 = 1,
+    /// 0 to 1.
+    visibility: f32 = 1,
+    /// 0 to 1: how far it goes over into the page colour towards the bottom.
+    fade: f32 = 0,
+
+    /// Where it goes on a page of this size; it may reach beyond it.
+    pub fn place(p: Wallpaper, r: Rect) Rect {
+        const x = r.w / p.w;
+        const y = r.h / p.h;
+        const k: [2]f32 = switch (p.fit) {
+            .fill => @splat(@max(x, y)),
+            .fit => @splat(@min(x, y)),
+            .stretch => .{ x, y },
+            .original => .{ 1, 1 },
+            .width => @splat(x),
+            .height => @splat(y),
+        };
+        const w = p.w * k[0] * p.zoom;
+        const h = p.h * k[1] * p.zoom;
+        return Rect.init(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h);
+    }
 };
 
 /// The meaning of a colour. `neutral` is grey.
@@ -104,6 +149,8 @@ pub const Theme = struct {
     motion: bool,
     /// For the window: how solid it is, of 255.
     window_opacity: u8,
+    /// Drawn by `backdrop`; `make` leaves it empty.
+    wallpaper: ?Wallpaper = null,
 
     pub fn tone(t: *const Theme, which: Tone) ToneColors {
         return t.tones[@intFromEnum(which)];
@@ -116,10 +163,10 @@ pub const Theme = struct {
             .strong => .{ .size = s, .weight = .medium },
             .small => .{ .size = s * 0.88 },
             .tiny => .{ .size = s * 0.79, .weight = .medium },
-            .title => .{ .size = s * 1.18, .weight = .bold },
-            .heading => .{ .size = s * 1.55, .weight = .bold },
-            .display => .{ .size = s * 2.1, .weight = .light },
-            .code => .{ .size = s * 0.93, .mono = true },
+            .title => .{ .size = s * 1.18, .weight = .bold, .heading = true },
+            .heading => .{ .size = s * 1.55, .weight = .bold, .heading = true },
+            .display => .{ .size = s * 2.1, .weight = .light, .heading = true },
+            .code => .{ .size = t.options.code_size orelse s * 0.93, .mono = true },
         };
     }
 
@@ -135,6 +182,14 @@ pub const Theme = struct {
 
     pub fn backdrop(t: *const Theme, l: *List, r: Rect) canvas.Error!void {
         try l.gradient(r, 0, t.page_top, t.page_bottom, .down);
+        if (t.wallpaper) |p| if (p.visibility > 0 and t.options.mode != .contrast) {
+            try l.pushClip(r);
+            // Held back, so that text on the page itself stays readable.
+            const dim: f32 = if (t.options.mode == .light) 1 else 0.5;
+            try l.image(p.image, p.place(r), .{ .tint = .{ dim, dim, dim, p.visibility * @as(f32, if (t.options.mode == .light) 0.5 else 0.8) } });
+            if (p.fade > 0) try l.gradient(r, 0, alpha(t.page_bottom, p.fade * 0.4), alpha(t.page_bottom, p.fade), .down);
+            try l.popClip();
+        };
         if (t.glow == 0) return;
         const m = @max(r.w, r.h);
         const k: f32 = if (t.options.mode == .light) 1.3 else 1;
@@ -265,12 +320,16 @@ pub fn make(o_: Options) Theme {
     var o = o_;
     o.font_size = std.math.clamp(o.font_size, 10, 28);
     o.translucency = std.math.clamp(o.translucency, 0, 1);
-    const acc = accentOf(o.accent);
+    o.contrast = std.math.clamp(o.contrast, 0, 1);
+    o.outline = std.math.clamp(o.outline, 0, 1);
+    var acc = accentOf(o.accent);
+    if (o.own_accent) |c| acc[0] = alpha(c, 1);
     const light = o.mode == .light;
     const high = o.mode == .contrast;
     const see = if (high) 0 else o.translucency;
     var t: Theme = undefined;
     t.options = o;
+    t.wallpaper = null;
     t.accent = acc[0];
     t.accent2 = acc[1];
     t.motion = !o.reduced_motion;
@@ -336,11 +395,30 @@ pub fn make(o_: Options) Theme {
         },
     }
     const to = if (light) BLACK else WHITE;
+    if (!high) {
+        if (o.own_background) |c| {
+            const far = legible(c, if (light) WHITE else BLACK, &.{to}, 13);
+            t.page_top = far;
+            t.page_bottom = mix(far, BLACK, if (light) 0.05 else 0.25);
+            t.surface = alpha(mix(far, WHITE, if (light) 0.6 else 0.05), t.surface[3]);
+            t.raised = alpha(mix(far, WHITE, if (light) 0.25 else 0.09), t.raised[3]);
+            t.popup = alpha(mix(far, WHITE, if (light) 0.6 else 0.07), t.popup[3]);
+            t.well = alpha(mix(far, if (light) WHITE else BLACK, if (light) 0.8 else 0.25), t.well[3]);
+        }
+        if (o.own_text) |c| {
+            t.text = alpha(c, 1);
+            t.muted = mix(t.text, t.page_top, 0.3);
+        }
+        t.stroke[3] = @min(1, t.stroke[3] * (0.5 + o.contrast) * o.outline * 2);
+        if (!o.glass_popups) t.popup[3] = 1;
+    }
+    // More contrast asks for more than what is needed to read.
+    const aim = AIM + @max(0, o.contrast - 0.5) * 2 * (if (light) @as(f32, 4.5) else 6);
     // The lightest (dark modes) and darkest (light mode) grounds text meets.
     var grounds: [GROUNDS]Color = undefined;
     groundsOf(&t, &grounds);
-    t.text = legible(t.text, to, &grounds, AIM);
-    t.muted = legible(t.muted, to, &grounds, AIM);
+    t.text = legible(t.text, to, &grounds, aim);
+    t.muted = legible(if (o.contrast < 0.5) mix(t.muted, t.faint, 0.5 - o.contrast) else t.muted, to, &grounds, aim);
     t.on_fill = WHITE;
     t.fill = legibleFill(if (light) acc[0] else if (high) mix(acc[0], BLACK, 0.45) else mix(acc[0], Base.surface_high, 0.45), t.on_fill);
     t.danger_fill = legibleFill(if (light) Base.danger else mix(Base.danger, Base.surface_high, 0.35), t.on_fill);
@@ -428,6 +506,32 @@ test "text stands at least 4.5 to 1 on every surface, in every theme" {
         try std.testing.expect(canvas.contrast(t.focus, over(t.surface, t.page_top)) >= 3);
     };
     try std.testing.expect(worst >= 4.5);
+}
+
+test "the user's own colours and every contrast stay readable" {
+    const colors = [_]Color{ WHITE, BLACK, .{ 1, 0, 0, 1 }, .{ 0, 0.4, 1, 1 }, .{ 1, 0.95, 0.2, 1 }, .{ 0.5, 0.5, 0.5, 1 } };
+    for ([_]Mode{ .dark, .light }) |mode| for (colors) |back| for (colors) |ink| for ([_]f32{ 0, 0.5, 1 }) |k| {
+        const t = make(.{ .mode = mode, .own_background = back, .own_text = ink, .own_accent = ink, .contrast = k });
+        var grounds: [GROUNDS]Color = undefined;
+        groundsOf(&t, &grounds);
+        for (grounds) |g| for ([_]Color{ t.text, t.muted }) |c| try std.testing.expect(canvas.contrast(c, g) >= 4.5);
+        for ([_]Theme.Look{ .idle, .hover, .pressed }) |look| try std.testing.expect(canvas.contrast(t.on_fill, mix(buttonBody(t.fill, look, &t), WHITE, GLINT)) >= 4.5);
+    };
+    const usual = make(.{});
+    try std.testing.expect(make(.{ .outline = 0 }).stroke[3] == 0 and make(.{ .outline = 1 }).stroke[3] > usual.stroke[3]);
+    try std.testing.expect(canvas.contrast(make(.{ .contrast = 1 }).muted, usual.page_top) > canvas.contrast(usual.muted, usual.page_top) + 1);
+    try std.testing.expectEqual(@as(f32, 20), make(.{ .code_size = 20 }).style(.code).size);
+}
+
+test "a wallpaper covers the page, or keeps its shape" {
+    const page = Rect.init(0, 0, 1000, 500);
+    var p = Wallpaper{ .image = .none, .w = 400, .h = 400 };
+    try std.testing.expectEqual(Rect.init(0, -250, 1000, 1000), p.place(page));
+    p.fit = .fit;
+    try std.testing.expectEqual(Rect.init(250, 0, 500, 500), p.place(page));
+    p.fit = .original;
+    p.zoom = 0.5;
+    try std.testing.expectEqual(Rect.init(400, 150, 200, 200), p.place(page));
 }
 
 test "sizes follow the text size and the density; the default is the glass look" {

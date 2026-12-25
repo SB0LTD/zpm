@@ -159,6 +159,10 @@ pub fn numberField(ui: *Ui, rect: Rect, key: []const u8, name: []const u8, value
         }
     }
     const r = edits.textField(ui, rect, key, buf.ref(), .{ .name = name, .disabled = o.disabled, .tip = o.tip, .select_all = true, .wrong = wrong });
+    // Enter takes a number out of the range to the nearest end of it.
+    if (r.submitted) if (read(buf.text())) |v| {
+        value.* = settle(v, o);
+    };
     if (stepped or r.submitted) {
         _ = ui.number.set(format(ui, value.*, o));
         ui.number.st.anchor = 0;

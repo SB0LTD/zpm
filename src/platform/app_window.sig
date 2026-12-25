@@ -405,6 +405,14 @@ pub const Window = struct {
         _ = x.FlashWindow(w.hwnd, 1);
     }
 
+    /// How solid the whole window is, of 255, and whether its frame is dark.
+    pub fn setLook(w: *Window, opacity: u8, dark: bool) void {
+        const on: i32 = @intFromBool(dark);
+        _ = w32.SetLayeredWindowAttributes(w.hwnd, 0, opacity, w32.LWA_ALPHA);
+        _ = x.DwmSetWindowAttribute(w.hwnd, 20, &on, 4);
+        w.options.opacity = opacity;
+    }
+
     pub fn setTitle(w: *Window, title: []const u8) Error!void {
         var buf: [512]u16 = undefined;
         _ = x.SetWindowTextW(w.hwnd, try wide(title, &buf));
@@ -1110,7 +1118,8 @@ pub const Window = struct {
                 w.put(.{ .drop = .{ .handle = h, .px = @as(f32, @floatFromInt(p.x)) / w.scale, .py = @as(f32, @floatFromInt(p.y)) / w.scale } });
             },
             WM_TRAY => switch (@as(u32, @truncate(@as(usize, @bitCast(lp))))) {
-                w32.WM_LBUTTONUP => w.push(.tray),
+                // (0x405: the notification was clicked)
+                w32.WM_LBUTTONUP, 0x0405 => w.push(.tray),
                 w32.WM_RBUTTONUP => if (w.tray) |menu| {
                     if (w.popup(menu) catch null) |id| w.push(.{ .menu = id });
                 },
