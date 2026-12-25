@@ -405,6 +405,28 @@ fn setOperationDomains() !void {
     try both("SELECT * FROM v3 ORDER BY n", "1|1;1|2");
 }
 
+/// A statement answers with its own outcome, never with the rows or the
+/// command of the one before it (which may be another session's).
+fn ownOutcome() !void {
+    reset();
+    try run("CREATE TABLE o (a int4)");
+    var result: DB.Result = .{};
+    try db.execute("INSERT INTO o VALUES (1), (2) RETURNING a", &result);
+    try check(result.row_count == 2 and result.column_count == 1);
+    var other: DB.Result = .{};
+    try db.execute("DROP DATABASE IF EXISTS nope", &other);
+    try check(other.row_count == 0 and other.column_count == 0 and other.affected_rows == 0 and other.command == .drop_database);
+    // The same between two open transactions.
+    const first = try db.begin();
+    const second = try db.begin();
+    try db.statement(first, "UPDATE o SET a = a + 1 RETURNING a", &result, .{ .hold_result = true });
+    try db.statement(second, "DROP DATABASE IF EXISTS nope (FORCE)", &other, .{ .hold_result = true });
+    db.lastOutcomeInto(&other);
+    try check(other.row_count == 0 and other.column_count == 0 and other.command == .drop_database);
+    db.abort(first);
+    db.abort(second);
+}
+
 pub fn main() !void {
     try statisticsExpressions();
     try statisticsErrors();
@@ -419,5 +441,6 @@ pub fn main() !void {
     try alterForms();
     try inheritedRows();
     try setOperationDomains();
+    try ownOutcome();
     std.debug.print("contract-sql-ddl-expressions: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

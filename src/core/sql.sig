@@ -1571,6 +1571,21 @@ pub fn Database(comptime config: Config) type {
             noop: bool = false,
             /// `returning` holds a SELECT rule action's rows (Result.rule_rows).
             rule_rows: bool = false,
+
+            /// A client statement starts with no outcome: one that records
+            /// none must not answer with an earlier one's, perhaps another
+            /// session's rows. The columns stay (`returning.count` is 0).
+            fn forget(self: *Outcome) void {
+                self.affected = 0;
+                self.command = .none;
+                self.mysql_insert_id = 0;
+                self.mysql_generated_id = 0;
+                self.create_query_data = false;
+                self.returning.count = 0;
+                self.returning.rows = 0;
+                self.noop = false;
+                self.rule_rows = false;
+            }
         };
 
         /// A user schema slot: like a sequence slot, `creator` owns a pending
@@ -6833,6 +6848,7 @@ pub fn Database(comptime config: Config) type {
                     self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
                     result.clear(0);
                     result.command = .drop_database;
+                    self.outcome = .{ .command = .drop_database, .noop = true };
                 },
                 .alter_owner => return error.UnsupportedStatement,
             }
@@ -6897,6 +6913,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (!options.@"resume") self.clearMessages();
+            if (self.nested_depth == 0) self.outcome.forget();
             self.activity_query = source;
             defer self.activity_query = "";
             if (comptime config.external_results) if (result.cells.len == 0) return error.InvalidParameterValue;
