@@ -389,6 +389,22 @@ fn inheritedRows() !void {
     try same(db.notice_record.text(.detail), "drop cascades to table inht2\ndrop cascades to table inhts\ndrop cascades to table inht3\ndrop cascades to table inht4");
 }
 
+/// A set operation's column is of a domain only when both branches are
+/// (select_common_type); it has no expression of its own to read one from.
+fn setOperationDomains() !void {
+    reset();
+    try run("CREATE DOMAIN small AS int4 CHECK (VALUE < 100)");
+    try run("CREATE DOMAIN other AS int4");
+    try run("CREATE TABLE d1 (a small, b int4, c other)");
+    try run("CREATE VIEW v1 AS SELECT a, a AS b, a AS c, b AS d FROM d1 UNION SELECT a, b, c, b FROM d1");
+    try run("CREATE VIEW v2 AS SELECT a FROM d1 UNION ALL (SELECT a FROM d1 EXCEPT SELECT a FROM d1)");
+    try run("CREATE VIEW v3 AS WITH RECURSIVE r(a, n) AS (SELECT a, 1 FROM d1 UNION ALL SELECT a, n + 1 FROM r WHERE n < 2) SELECT * FROM r");
+    try both("SELECT c.relname, a.attname, a.atttypid::regtype::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN ('v1', 'v2') AND a.attnum > 0 ORDER BY 1, a.attnum", "v1|a|small;v1|b|integer;v1|c|integer;v1|d|integer;v2|a|small");
+    try run("CREATE TABLE t1 AS SELECT b FROM d1 UNION SELECT b FROM d1");
+    try run("INSERT INTO d1 VALUES (1, 2, 3)");
+    try both("SELECT * FROM v3 ORDER BY n", "1|1;1|2");
+}
+
 pub fn main() !void {
     try statisticsExpressions();
     try statisticsErrors();
@@ -402,5 +418,6 @@ pub fn main() !void {
     try errorPositions();
     try alterForms();
     try inheritedRows();
+    try setOperationDomains();
     std.debug.print("contract-sql-ddl-expressions: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

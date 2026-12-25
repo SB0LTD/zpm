@@ -2606,6 +2606,9 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 const fresh = base + have;
                 const added = room - have;
+                // A set operation's plan has no expressions of its own:
+                // its readers see none.
+                @memset(self.width_targets[fresh..][0..added], none);
                 @memset(self.width_planned[fresh..][0..added], null);
                 @memset(self.width_prunable[fresh..][0..added], false);
                 @memset(self.width_required[fresh..][0..added], true);
@@ -22966,6 +22969,20 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// The domain (or domain array) of output column `column` of plan
+        /// `p`, 0 for none. A set operation's column has one only when both
+        /// branches have the same (select_common_type: equal types stay,
+        /// others reduce to their base types).
+        fn outputDomain(context: *const Context, p: *const Plan, column: usize) u32 {
+            if (p.set_op != .none) {
+                const plans = plansOf(context);
+                const left = outputDomain(context, &plans.items[p.left], column);
+                return if (left != 0 and left == outputDomain(context, &plans.items[p.right], column)) left else 0;
+            }
+            if (column >= p.count or column >= p.targets.len or p.targets[column] == none) return 0;
+            return context.node(p.targets[column]).nominal;
+        }
+
         /// The collation of output column `column` of plan `p` (as a
         /// column reference reads it, implicitly).
         fn planColumnCollation(context: *const Context, p: *const Plan, column: usize, ty: ast.Type) u32 {
@@ -34050,7 +34067,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 // A domain-typed output column is of the domain (or its
                 // array type), as DefineView's atttypid.
-                if (index < plan.targets.len and plan.targets[index] != none) column.domain = context.node(plan.targets[index]).nominal;
+                column.domain = outputDomain(context, plan, index);
                 if (index < create.columns.len) column.name = toName(context, context.pool.namesOf(create.columns)[index]);
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).
@@ -34247,9 +34264,9 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 // A domain-typed output column needs USAGE on its domain
                 // (BuildDescForRelation; test11a, round 15).
-                if (index < plan.targets.len and plan.targets[index] != none and context.node(plan.targets[index]).nominal != 0)
-                    if (context.type_usage) |usage| if (context.dialect == .postgres)
-                        try usage.check(usage.ptr, context.node(plan.targets[index]).nominal, plan.tys[index], typmod, false, context.snapshot);
+                const domain = outputDomain(context, plan, index);
+                if (domain != 0) if (context.type_usage) |usage| if (context.dialect == .postgres)
+                    try usage.check(usage.ptr, domain, plan.tys[index], typmod, false, context.snapshot);
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
                 column.collation = outputColumnCollation(context, plan, index) catch |err| {
