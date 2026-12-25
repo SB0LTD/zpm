@@ -4571,8 +4571,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
-            const at = self.tokenStart();
+        /// `at`: the clause's ON, where key_update points its error.
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool, at: usize) Error!Ast.ForeignAction {
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -4623,10 +4623,11 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("full")) out.match_full = true else if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
             }
             while (self.isWord("ON")) {
+                const at = self.tokenStart();
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true, at) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction(out, false);
+                    out.on_update = try self.foreignAction(out, false, at);
                 }
             }
             try self.deferrability(out);
@@ -4969,6 +4970,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var generated = all;
                         var comments = all;
                         var storage = all;
+                        var statistics = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
@@ -4977,7 +4979,8 @@ pub fn Parser(comptime config: types.Config) type {
                             else if (try self.takeWord("GENERATED")) generated = true
                             else if (try self.takeRaw("comments")) comments = true
                             else if (try self.takeRaw("storage")) storage = true
-                            else if (!try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("statistics")) statistics = true
+                            else if (!try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
@@ -4986,6 +4989,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
                         if (storage) like.storage = including;
+                        if (statistics) like.statistics = including;
                     }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;

@@ -1597,6 +1597,8 @@ pub fn Ast(comptime config: types.Config) type {
             comments: bool = false,
             /// INCLUDING STORAGE: the source columns' attstorage.
             storage: bool = false,
+            /// INCLUDING STATISTICS: the source's extended statistics.
+            statistics: bool = false,
         };
 
         pub const PartitionStrategy = enum { none, range, list, hash };
