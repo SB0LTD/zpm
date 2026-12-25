@@ -3461,6 +3461,9 @@ pub fn Database(comptime config: Config) type {
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
+                        // Only a built-in first schema is known here; pg_temp
+                        // first creates the session's temporary schema.
+                        .current_schema=>if (self.session.path_first == .none) return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_trigger_depth,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
@@ -6092,7 +6095,7 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared or tx.copy_table != null or tx.pin != null or tx.running_snap != null) return error.ObjectNotInPrerequisiteState;
             // "cannot PREPARE a transaction that has operated on temporary
             // objects" (0A000, F531).
-            if (self.touchedTemporary(slot)) return error.UnsupportedStatement;
+            if (self.touchedTemporaryObjects(slot)) return error.UnsupportedStatement;
             if (tx.ssi != null or tx.seq_dirty.any() or tx.deferred_checks or state.listen_action_count != 0) return error.UnsupportedStatement;
             for (self.notify.pending[0..self.notify.pending_end]) |*entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return error.UnsupportedStatement;
             for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return error.UnsupportedStatement;
@@ -8280,10 +8283,17 @@ pub fn Database(comptime config: Config) type {
                 // The destination's own generation expressions
                 // (ExecComputeStoredGenerated on the destination).
                 if (self.ownGenerationFlags(update.table, destination)) |flags| try self.leafGenerated(ctx, destination, &flags, cells, snap);
-                // The destination's NOT NULL and CHECK constraints.
-                for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
-                    if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+                // The destination's NOT NULL and CHECK constraints, their
+                // messages naming it and the columns the UPDATE writes.
+                var written: [config.columns]u16 = @splat(ast.none);
+                for (update.values[0..self.tables[update.table].column_count], 0..) |id, column| {
+                    if (id == ast.none) continue;
+                    if (columnIn(&self.tables[update.table], column, target_table)) |at| written[at] = id;
                 }
+                const modified = ctx.modified_columns;
+                ctx.modified_columns = &written;
+                defer ctx.modified_columns = modified;
+                try D.requireNotNull(ctx, target_table, cells);
                 var flags: [config.table_constraints]bool = @splat(true);
                 var checks: [config.table_constraints]u16 = @splat(ast.none);
                 const context = self.bindContext(ctx.source, .standard, snap);
@@ -13506,6 +13516,22 @@ pub fn Database(comptime config: Config) type {
                     try self.createAccessMethod(slot, source, spec, snap);
                     break :blk .create_access_method;
                 },
+                .create_subscription => |*spec| blk: {
+                    try self.createSubscription(slot, source, spec, snap);
+                    break :blk .create_subscription;
+                },
+                .drop_subscription => |*spec| blk: {
+                    try self.dropSubscription(slot, source, spec, snap);
+                    break :blk .drop_subscription;
+                },
+                .create_transform => |*spec| blk: {
+                    try self.createTransform(slot, source, spec, snap);
+                    break :blk .create_transform;
+                },
+                .drop_transform => |*spec| blk: {
+                    try self.dropTransform(slot, source, spec, snap);
+                    break :blk .drop_transform;
+                },
                 .drop_access_method => |*spec| blk: {
                     try self.dropAccessMethods(slot, source, spec, snap);
                     break :blk .drop_access_method;
@@ -13733,22 +13759,43 @@ pub fn Database(comptime config: Config) type {
             if (!name.has_schema) {
                 // The search path's first schema holding a user type of that
                 // name, else its first schema (CREATE; 3F000 with none).
-                var path: [routine_path_capacity]u32 = undefined;
-                const count = self.routinePath(snap, &path);
+                // The session's temporary schema is searched too
+                // (TypenameGetTypid).
+                var path: [relation_path_capacity]u32 = undefined;
+                const count = self.relationPath(snap, &path);
                 const wanted = objectName(source, name.name);
                 for (path[0..count]) |namespace| {
                     if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) != null or
-                        self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap) != null) return namespace;
+                        self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap) != null or
+                        self.catalog_objects.byName(.base_type, namespace, wanted.slice(), snap) != null) return namespace;
                 }
-                if (count == 0) return error.UndefinedSchema;
-                try self.checkNamespaceUsage(self.session.role, path[0], snap);
-                return path[0];
+                var creation: [routine_path_capacity]u32 = undefined;
+                if (self.routinePath(snap, &creation) == 0) return if (count == 0) error.UndefinedSchema else path[0];
+                try self.checkNamespaceUsage(self.session.role, creation[0], snap);
+                return creation[0];
             }
             const schema = objectName(source, name.schema);
             return (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse error.UndefinedSchema;
+        }
+
+        /// QualifiedNameGetCreationNamespace for a new type: the named
+        /// schema, else the search path's first one; pg_temp (named, or
+        /// leading the path) is the session's temporary schema, made on
+        /// first use.
+        fn typeCreationNamespace(self: *Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                if (types.same(schema.slice(), "pg_temp")) return self.claimTempNamespace(snap, true);
+                return (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse error.UndefinedSchema;
+            }
+            if (self.tempLeadsPath(snap)) return self.claimTempNamespace(snap, true);
+            var path: [routine_path_capacity]u32 = undefined;
+            if (self.routinePath(snap, &path) == 0) return error.UndefinedSchema;
+            try self.checkNamespaceUsage(self.session.role, path[0], snap);
+            return path[0];
         }
 
         fn typeNameOccupied(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) bool {
@@ -13789,11 +13836,9 @@ pub fn Database(comptime config: Config) type {
         fn createUserType(self: *Self, slot: u16, source: []const u8, qualified: CO.Qualified, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
             try self.restrictedTempType(source, qualified);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
-            // Domains and types in pg_temp (PostgreSQL makes them) are
-            // 0A000 here: never a durable type in a temporary schema (F531).
-            if (qualified.has_schema and types.same(objectName(source, qualified.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
-            const namespace = try self.typeNamespace(source, qualified, snap);
-            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
+            // A type of pg_temp goes when the session ends and is never
+            // durable (temporaryObject; round 21, security lane).
+            const namespace = try self.typeCreationNamespace(source, qualified, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             // CREATE on the schema (privileges lane); the creator owns it.
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
@@ -13802,7 +13847,7 @@ pub fn Database(comptime config: Config) type {
             }
             var latest = snap;
             latest.csn = self.csn;
-            if (try self.typeNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
+            if (try self.typeCreationNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
             return self.createUserTypeIn(slot, namespace, objectName(source, qualified.name), source, object, payload, snap);
         }
 
@@ -14179,8 +14224,7 @@ pub fn Database(comptime config: Config) type {
                 var object: O.Object = .{ .kind = .base_type };
                 return self.createUserType(slot, source, create.name, &object, .none, snap);
             }
-            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
-            const namespace = try self.typeNamespace(source, create.name, snap);
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
             const name = objectName(source, create.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
@@ -14362,7 +14406,6 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.Syntax).message("type attribute \"{s}\" not recognized", .{attribute[0..raw.len]}).raise();
             }
             const subtype_span = create.subtype orelse return self.raiseWith(error.InvalidObjectDefinition).message("type attribute \"subtype\" is required", .{}).raise();
-            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -14405,8 +14448,7 @@ pub fn Database(comptime config: Config) type {
             } else info.collation = collation.typeCollation(subtype);
             if (create.diff) |name| info.diff = try self.rangeSubtypeDiff(source, name, subtype, field.user_name.len != 0, subtype_name.slice());
             // The range type's schema and name, then its multirange type's.
-            const namespace = try self.typeNamespace(source, create.name, snap);
-            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
             const name = objectName(source, create.name.name);
@@ -14426,10 +14468,11 @@ pub fn Database(comptime config: Config) type {
                     const schema = objectName(source, given.schema);
                     // LookupCreationNamespace: CREATE on the schema is the
                     // check (bindNamespaceCreate below), not USAGE.
-                    const temporary: ?u32 = self.tempQualifier(schema.slice()) catch |err| if (err == error.UndefinedSchema) null else return err;
+                    const temporary: ?u32 = if (types.same(schema.slice(), "pg_temp")) try self.claimTempNamespace(snap, true) else self.tempQualifier(schema.slice()) catch |err| if (err == error.UndefinedSchema) null else return err;
                     multirange_namespace = temporary orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse
                         return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
-                    if (self.temporaryNamespace(multirange_namespace)) return error.UnsupportedStatement;
+                    // The two types live and die together.
+                    if (self.temporaryNamespace(multirange_namespace) != self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
                     try bindNamespaceCreate(self, self.session.role, multirange_namespace, snap, true);
                 }
                 multirange_name = given_name;
@@ -17576,6 +17619,13 @@ pub fn Database(comptime config: Config) type {
             const typed_tables = self.typedTablesOf(&doomed, snap);
             if (typed_tables != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             if (drop.cascade) self.noteTypeCascade(&named, snap);
+            iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| {
+                const object = &self.catalog_objects.items[index];
+                var text: [type_text_bytes]u8 = undefined;
+                var label: [type_text_bytes + 8]u8 = undefined;
+                try self.dropTransformsOf(slot, object.oid, std.fmt.bufPrint(&label, "type {s}", .{self.typeText(object.oid, object.name.slice(), &text)}) catch "type", drop.cascade, snap);
+            }
             if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
             if (base_casts != 0) try self.dropBaseTypeCasts(slot, &doomed, snap);
             if (typed_tables != 0) try self.dropTypedTables(slot, &doomed);
@@ -18103,8 +18153,8 @@ pub fn Database(comptime config: Config) type {
                 const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.userTypeIn(namespace, name.slice(), snap);
             }
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             for (path[0..count]) |namespace| if (self.userTypeIn(namespace, name.slice(), snap)) |index| return index;
             return null;
         }
@@ -18463,9 +18513,8 @@ pub fn Database(comptime config: Config) type {
                 // over a composite type (typmod: the row type's OID).
                 const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
-                // A domain stays permanent: one over a temporary table's
-                // row type is refused, as a permanent column or composite
-                // field of that type is (0A000).
+                // One over a temporary table's row type is refused, as a
+                // permanent column or composite field of that type is (0A000).
                 if (self.temporaryNamespace(self.tables[table_slot].namespace)) return error.UnsupportedStatement;
                 const relation = self.tables[table_slot].oid;
                 object.domain.base = .record;
@@ -18558,7 +18607,7 @@ pub fn Database(comptime config: Config) type {
             // Constraint names in declaration order: a given name taken by
             // an earlier one is 42710; generated ones avoid every
             // constraint name of the schema.
-            const namespace = try self.typeNamespace(source, create.name, snap);
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             const domain_name = objectName(source, create.name.name);
             var names: [ast.domain_constraints]Name = undefined;
             var count: usize = 0;
@@ -20807,6 +20856,11 @@ pub fn Database(comptime config: Config) type {
                     self.noteCascade("{s}", .{self.ddlDescription(o, &buffer)});
                 }
             }
+            if (drop.kind == .language) for (found[0..count]) |index| {
+                const object = &self.catalog_objects.items[index];
+                var label: [3 * config.name_bytes + 64]u8 = undefined;
+                try self.dropTransformsOf(slot, object.oid, self.ddlDescription(object, &label), drop.cascade, snap);
+            };
             try self.reserveWrites(slot, count + dependents);
             for (found[0..count]) |index| {
                 const oid = self.catalog_objects.items[index].oid;
@@ -21908,7 +21962,7 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (!O.visible(o, s) or o.owner != old) continue;
                 switch (o.kind) {
-                    .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .fdw, .server, .publication, .subscription, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
                     .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
                     else => continue,
@@ -24533,8 +24587,8 @@ pub fn Database(comptime config: Config) type {
                 const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.userTypeIn(namespace, type_name.slice(), snap);
             }
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             for (path[0..count]) |namespace| if (self.userTypeIn(namespace, type_name.slice(), snap)) |index| return index;
             return null;
         }
@@ -25052,6 +25106,495 @@ pub fn Database(comptime config: Config) type {
             self.objectDelete(slot, index, snap);
         }
 
+        // ---- subscriptions and transforms (round 21, security lane) -----
+
+        /// parse_subscription_options for CREATE SUBSCRIPTION, in list
+        /// order, then the checks between options (42601).
+        const SubscriptionChoices = struct {
+            connect: bool = true,
+            enabled: bool = true,
+            create_slot: bool = true,
+            copy_data: bool = true,
+            flags: u32 = CO.subscription_stream_parallel | CO.subscription_password_required,
+            slot: Name = .{},
+            has_slot: bool = false,
+            commit: Name = .{},
+        };
+
+        fn subscriptionBoolean(self: *Self, source: []const u8, name: []const u8, value: *const CO.CollationOptionValue) Error!bool {
+            var buffer: [64]u8 = undefined;
+            const word: ?[]const u8 = switch (value.kind) {
+                .absent, .bare => return true,
+                .number => source[value.span.start..][0..value.span.len],
+                else => self.subscriptionText(source, value, &buffer),
+            };
+            if (word) |text| {
+                if (value.kind == .number) {
+                    if (types.same(text, "1")) return true;
+                    if (types.same(text, "0")) return false;
+                } else if (collation.optionBoolean(text)) |on| return on;
+            }
+            return self.raiseWith(error.Syntax).message("{s} requires a Boolean value", .{name}).raise();
+        }
+
+        /// An option's value as defGetString returns it; null when it is
+        /// longer than `out`.
+        fn subscriptionText(self: *const Self, source: []const u8, value: *const CO.CollationOptionValue, out: []u8) ?[]const u8 {
+            _ = self;
+            switch (value.kind) {
+                .name => {
+                    const name = objectName(source, value.name);
+                    if (name.len > out.len) return null;
+                    @memcpy(out[0..name.len], name.slice());
+                    return out[0..name.len];
+                },
+                .string => {
+                    if (value.string.len > out.len) return null;
+                    lexer.decodeQuoted(source, value.string, out[0..value.string.len]);
+                    return out[0..value.string.len];
+                },
+                .number => return source[value.span.start..][0..value.span.len],
+                else => return "",
+            }
+        }
+
+        fn subscriptionString(self: *Self, source: []const u8, name: []const u8, value: *const CO.CollationOptionValue) Error!Name {
+            if (value.kind == .bare) return self.raiseWith(error.Syntax).message("{s} requires a parameter", .{name}).raise();
+            var out: Name = .{};
+            const text = self.subscriptionText(source, value, &out.bytes) orelse return error.NameCapacity;
+            if (text.ptr != &out.bytes) @memcpy(out.bytes[0..text.len], text);
+            out.len = @intCast(text.len);
+            return out;
+        }
+
+        noinline fn subscriptionChoices(self: *Self, source: []const u8, spec: *const CO.Subscription) Error!SubscriptionChoices {
+            var out: SubscriptionChoices = .{};
+            const known = [_][]const u8{ "connect", "enabled", "create_slot", "slot_name", "copy_data", "synchronous_commit", "binary", "streaming", "two_phase", "disable_on_error", "password_required", "run_as_owner", "failover", "origin" };
+            const flags = [_]u32{ 0, 0, 0, 0, 0, 0, CO.subscription_binary, 0, CO.subscription_two_phase, CO.subscription_disable_on_error, CO.subscription_password_required, CO.subscription_run_as_owner, CO.subscription_failover, 0 };
+            var given: std.StaticBitSet(known.len) = .empty;
+            for (spec.option_names[0..spec.option_count], spec.option_values[0..spec.option_count]) |ident, *value| {
+                const name = objectName(source, ident);
+                const which = for (known, 0..) |entry, index| {
+                    if (types.same(entry, name.slice())) break index;
+                } else return self.raiseWith(error.Syntax).message("unrecognized subscription parameter: \"{s}\"", .{name.slice()}).raise();
+                if (given.isSet(which)) return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).raise();
+                given.set(which);
+                switch (which) {
+                    0 => out.connect = try self.subscriptionBoolean(source, known[0], value),
+                    1 => out.enabled = try self.subscriptionBoolean(source, known[1], value),
+                    2 => out.create_slot = try self.subscriptionBoolean(source, known[2], value),
+                    3 => {
+                        out.slot = try self.subscriptionString(source, known[3], value);
+                        out.has_slot = !types.same(out.slot.slice(), "none");
+                        if (!out.has_slot) out.slot = .{} else try self.slotNameCheck(out.slot.slice());
+                    },
+                    4 => out.copy_data = try self.subscriptionBoolean(source, known[4], value),
+                    5 => {
+                        out.commit = try self.subscriptionString(source, known[5], value);
+                        const values = [_][]const u8{ "local", "remote_write", "remote_apply", "on", "off", "true", "false", "yes", "no", "1", "0" };
+                        for (values) |entry| {
+                            if (types.keyword(out.commit.slice(), entry)) break;
+                        } else return self.settingFailure(error.InvalidSettingValue, "synchronous_commit", out.commit.slice());
+                    },
+                    7 => {
+                        // defGetStreamingMode.
+                        var buffer: [64]u8 = undefined;
+                        const text = self.subscriptionText(source, value, &buffer) orelse "?";
+                        out.flags &= ~(CO.subscription_stream_on | CO.subscription_stream_parallel);
+                        if (value.kind == .bare or types.same(text, "1")) {
+                            out.flags |= CO.subscription_stream_on;
+                        } else if (types.keyword(text, "parallel")) {
+                            out.flags |= CO.subscription_stream_parallel;
+                        } else if (!types.same(text, "0")) {
+                            const on = collation.optionBoolean(text) orelse
+                                return self.raiseWith(error.Syntax).message("streaming requires a Boolean value or \"parallel\"", .{}).raise();
+                            if (on) out.flags |= CO.subscription_stream_on;
+                        }
+                    },
+                    13 => {
+                        const origin = try self.subscriptionString(source, known[13], value);
+                        if (types.keyword(origin.slice(), "none")) {
+                            out.flags |= CO.subscription_origin_none;
+                        } else if (!types.keyword(origin.slice(), "any"))
+                            return self.raiseWith(error.InvalidParameterValue).message("unrecognized origin value: \"{s}\"", .{origin.slice()}).raise();
+                    },
+                    else => if (try self.subscriptionBoolean(source, known[which], value)) {
+                        out.flags |= flags[which];
+                    } else {
+                        out.flags &= ~flags[which];
+                    },
+                }
+            }
+            if (!out.connect) {
+                // enabled, create_slot and copy_data cannot be asked for.
+                if (out.enabled and given.isSet(1)) return self.subscriptionExclusive("connect = false", "enabled = true");
+                if (out.create_slot and given.isSet(2)) return self.subscriptionExclusive("connect = false", "create_slot = true");
+                if (out.copy_data and given.isSet(4)) return self.subscriptionExclusive("connect = false", "copy_data = true");
+                out.enabled = false;
+                out.create_slot = false;
+                out.copy_data = false;
+            }
+            if (given.isSet(3) and !out.has_slot) {
+                if (out.enabled) {
+                    if (given.isSet(1)) return self.subscriptionExclusive("slot_name = NONE", "enabled = true");
+                    return self.raiseWith(error.Syntax).message("subscription with slot_name = NONE must also set enabled = false", .{}).raise();
+                }
+                if (out.create_slot) {
+                    if (given.isSet(2)) return self.subscriptionExclusive("slot_name = NONE", "create_slot = true");
+                    return self.raiseWith(error.Syntax).message("subscription with slot_name = NONE must also set create_slot = false", .{}).raise();
+                }
+            }
+            if (!given.isSet(3)) {
+                out.slot = objectName(source, spec.name);
+                out.has_slot = true;
+            }
+            if (!given.isSet(5)) {
+                out.commit.len = 3;
+                @memcpy(out.commit.bytes[0..3], "off");
+            }
+            if (out.enabled) out.flags |= CO.subscription_enabled;
+            if (out.has_slot) out.flags |= CO.subscription_slot;
+            return out;
+        }
+
+        fn subscriptionExclusive(self: *Self, first: []const u8, second: []const u8) Error {
+            return self.raiseWith(error.Syntax).message("{s} and {s} are mutually exclusive options", .{ first, second }).raise();
+        }
+
+        /// ReplicationSlotValidateName.
+        fn slotNameCheck(self: *Self, name: []const u8) Error!void {
+            if (name.len == 0) return self.raiseWith(error.InvalidName).message("replication slot name \"{s}\" is too short", .{name}).raise();
+            for (name) |byte| {
+                if ((byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '_') continue;
+                return self.raiseWith(error.InvalidName).message("replication slot name \"{s}\" contains invalid character", .{name})
+                    .hint("Replication slot names may only contain lower case letters, numbers, and the underscore character.", .{}).raise();
+            }
+        }
+
+        /// CREATE SUBSCRIPTION (CreateSubscription, its order of checks).
+        /// Nothing here connects to a publisher: only `connect = false`
+        /// makes a subscription, every other form is 0A000.
+        noinline fn createSubscription(self: *Self, slot: u16, source: []const u8, spec: *const CO.Subscription, snap: Snapshot) Error!void {
+            const options = try self.subscriptionChoices(source, spec);
+            if (options.create_slot and !self.statement_outside_block)
+                return self.raiseWith(error.ActiveSqlTransaction).message("CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block", .{}).raise();
+            var latest = snap;
+            latest.csn = self.csn;
+            if (!self.privilegedRole(snap)) {
+                const creator = self.catalog_objects.roleByName("pg_create_subscription", latest) orelse 0;
+                if (creator == 0 or !self.catalog_objects.memberOf(self.session.role, creator, true, snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create subscription", .{})
+                        .detail("Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions.", .{}).raise();
+                if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return self.denied("permission denied for database {s}", .{self.session.database});
+                if (options.flags & CO.subscription_password_required == 0) return self.raiseWith(error.InsufficientPrivilege).message("password_required=false is superuser-only", .{})
+                    .hint("Subscriptions with the password_required option set to false may only be created or modified by the superuser.", .{}).raise();
+            }
+            var object: O.Object = .{ .kind = .subscription, .owner = self.session.role, .flags = options.flags };
+            try object.setName(objectName(source, spec.name).slice());
+            if (self.catalog_objects.byName(.subscription, 0, object.name.slice(), latest) != null)
+                return self.raiseWith(error.DuplicateObject).message("subscription \"{s}\" already exists", .{object.name.slice()}).raise();
+            if (spec.connection.len > O.text_capacity) return error.TextCapacity;
+            var bytes: [O.text_capacity]u8 = undefined;
+            const connection = bytes[0..spec.connection.len];
+            lexer.decodeQuoted(source, spec.connection, connection);
+            // PQconninfoParse of a string that is no URI: `name = value`.
+            const first = std.mem.trimStart(u8, connection, " \t\r\n");
+            if (first.len != 0 and !std.mem.startsWith(u8, first, "postgres://") and !std.mem.startsWith(u8, first, "postgresql://")) {
+                const end = std.mem.indexOfAny(u8, first, "= \t\r\n") orelse first.len;
+                const after = std.mem.trimStart(u8, first[end..], " \t\r\n");
+                if (after.len == 0 or after[0] != '=')
+                    return self.raiseWith(error.Syntax).message("invalid connection string syntax: missing \"=\" after \"{s}\" in connection info string", .{first[0..end]}).raise();
+            }
+            // check_duplicates_in_publist.
+            for (spec.publications[0..spec.publication_count], 0..) |ident, index| {
+                const name = objectName(source, ident);
+                for (spec.publications[0..index]) |other| {
+                    if (types.same(objectName(source, other).slice(), name.slice())) return self.raiseWith(error.DuplicateObject).message("publication name \"{s}\" used more than once", .{name.slice()}).raise();
+                }
+            }
+            if (options.connect) return error.UnsupportedStatement;
+            var rest: CatalogTextWriter = .{ .out = bytes[connection.len..] };
+            rest.add(options.slot.slice());
+            rest.add("\x00");
+            rest.add(options.commit.slice());
+            rest.add("\x00");
+            for (spec.publications[0..spec.publication_count]) |ident| {
+                rest.add(objectName(source, ident).slice());
+                rest.add("\x00");
+            }
+            if (rest.shortened) return error.TextCapacity;
+            try object.setText(connection, rest.slice());
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+            self.notice(.warning).message("subscription was created, but is not connected", .{})
+                .hint("To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.", .{}).send();
+        }
+
+        /// DROP SUBSCRIPTION (DropSubscription): with a slot name the slot
+        /// lives at the publisher, which nothing here can reach (0A000).
+        noinline fn dropSubscription(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
+            if (self.catalog_objects.byName(.subscription, 0, objectName(source, drop.names[0]).slice(), snap)) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (!self.ownsObject(o, snap)) return self.denied("must be owner of subscription {s}", .{o.name.slice()});
+                if (o.flags & CO.subscription_slot != 0) {
+                    if (!self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("DROP SUBSCRIPTION cannot run inside a transaction block", .{}).raise();
+                    return error.UnsupportedStatement;
+                }
+            }
+            return self.dropNamed(slot, source, .subscription, drop, snap);
+        }
+
+        /// pg_subscription's rows.
+        noinline fn subscriptionRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .subscription or !O.visible(o, snapshot)) continue;
+                var names: [CO.list_capacity]Cell = undefined;
+                var count: usize = 0;
+                while (count < names.len) : (count += 1) names[count] = nameCell(o.subscriptionPart(2 + count) orelse break);
+                var array: V.Text = .{};
+                try sink.add(&.{
+                    intCell(o.oid), intCell(self.currentDatabaseOid()), .{ .pg_lsn = 0 }, nameCell(o.name.slice()), intCell(o.owner),
+                    boolCell(o.flags & CO.subscription_enabled != 0), boolCell(o.flags & CO.subscription_binary != 0),
+                    .{ .pg_internal_char = if (o.flags & CO.subscription_stream_parallel != 0) 'p' else if (o.flags & CO.subscription_stream_on != 0) 't' else 'f' },
+                    .{ .pg_internal_char = if (o.flags & CO.subscription_two_phase != 0) 'p' else 'd' },
+                    boolCell(o.flags & CO.subscription_disable_on_error != 0), boolCell(o.flags & CO.subscription_password_required != 0),
+                    boolCell(o.flags & CO.subscription_run_as_owner != 0), boolCell(o.flags & CO.subscription_failover != 0),
+                    try objectTextCell(o.usingText()), if (o.flags & CO.subscription_slot != 0) nameCell(o.subscriptionPart(0) orelse "") else .null_value,
+                    nameCell(o.subscriptionPart(1) orelse ""), try arrayCell(.text, names[0..count], &array),
+                    nameCell(if (o.flags & CO.subscription_origin_none != 0) "none" else "any"),
+                });
+            }
+        }
+
+        /// A language by name (get_language_oid): built-in or user.
+        fn languageNamed(self: *const Self, name: []const u8, snap: Snapshot) ?u32 {
+            if (types.same(name, "c")) return c_language_oid;
+            return languageOid(name, false) catch self.namedObject(.language, name, snap);
+        }
+
+        fn languageLabel(self: *const Self, oid: u32, snap: Snapshot) []const u8 {
+            if (oid == c_language_oid) return "c";
+            if (self.catalog_objects.byOid(.language, oid, snap)) |index| return self.catalog_objects.items[index].name.slice();
+            return languageName(oid);
+        }
+
+        const TransformFunction = struct { oid: u32, result: u32, volatility: u8 = 'i', kind: u8 = 'f', retset: bool = false, args: usize = 1, first: u32 = catalog_module.internal_type_oid };
+
+        /// CreateTransform's function: found by signature, owned and
+        /// executable; check_transform_function's checks after the result's.
+        fn transformFunction(self: *Self, raw: []const u8, from: bool, type_oid: u32, snap: Snapshot) Error!u32 {
+            const text = std.mem.trim(u8, raw, " \t\r\n");
+            const facts: TransformFunction = blk: {
+                const found = self.signatureFunction(text, snap, false) catch |err| {
+                    if (err != error.UndefinedFunction and err != error.UndefinedObject) return err;
+                    // A built-in type's receive function (`int4recv(internal)`).
+                    const open = std.mem.indexOfScalar(u8, text, '(') orelse return err;
+                    var buffer: [64]u8 = undefined;
+                    var name = std.mem.trim(u8, text[0..open], " \t\r\n");
+                    if (std.mem.startsWith(u8, name, "pg_catalog.")) name = name["pg_catalog.".len..];
+                    name = identifierText(name, &buffer) catch return err;
+                    const argument = std.mem.trim(u8, text[open + 1 .. text.len - 1], " \t\r\n");
+                    if (types.keyword(argument, "internal")) if (catalog_module.receiveFunction(name)) |io| break :blk .{ .oid = io.receive, .result = io.oid };
+                    return self.raiseWith(error.UndefinedFunction).message("function {s} does not exist", .{text}).raise();
+                };
+                switch (found) {
+                    .routine => |index| {
+                        const routine = &self.objects.routines[index];
+                        if (!self.ownsRoutine(routine, snap)) return self.routineOwnerDenied(routine);
+                        if (!self.canExecuteRoutine(routine, snap)) return self.denied("permission denied for function {s}", .{routine.name.slice()});
+                        break :blk .{ .oid = routine.oid, .result = routine.return_oid, .volatility = routine.volatility, .kind = routine.kind, .retset = routine.retset, .args = routine.arg_count, .first = if (routine.arg_count != 0) routine.arg_oids[0] else 0 };
+                    },
+                    .builtin => |oid| {
+                        for (catalog_module.builtin_callbacks) |callback| {
+                            if (callback.oid == oid) break :blk .{ .oid = oid, .result = callback.result, .volatility = callback.volatility, .kind = callback.kind, .retset = callback.retset, .args = callback.args.len, .first = if (callback.args.len != 0) callback.args[0] else 0 };
+                        }
+                        for (operator_catalog.functions) |op| {
+                            if (op.function_oid == oid) break :blk .{ .oid = oid, .result = op.result, .volatility = op.volatility, .args = if (op.left == 0) 1 else 2, .first = if (op.left == 0) op.right else op.left };
+                        }
+                        for (catalog_module.access_methods) |am| if (am.handler == oid) break :blk .{ .oid = oid, .result = am.result, .volatility = 'v' };
+                        return error.UndefinedFunction;
+                    },
+                }
+            };
+            if (!self.privilegedRole(snap) and facts.oid < change_log.first_oid) return self.denied("must be owner of function {s}", .{std.mem.trim(u8, text[0 .. std.mem.indexOfScalar(u8, text, '(') orelse text.len], " ")});
+            const invalid: []const u8 = if (from and facts.result != catalog_module.internal_type_oid)
+                "return data type of FROM SQL function must be internal"
+            else if (!from and facts.result != type_oid)
+                "return data type of TO SQL function must be the transform data type"
+            else if (facts.volatility == 'v')
+                "transform function must not be volatile"
+            else if (facts.kind != 'f')
+                "transform function must be a normal function"
+            else if (facts.retset)
+                "transform function must not return a set"
+            else if (facts.args != 1)
+                "transform function must take one argument"
+            else if (facts.first != catalog_module.internal_type_oid)
+                "first argument of transform function must be type internal"
+            else
+                return facts.oid;
+            return self.raiseWith(error.InvalidObjectDefinition).message("{s}", .{invalid}).raise();
+        }
+
+        fn transformType(self: *Self, raw: []const u8) Error!u32 {
+            const text = std.mem.trim(u8, raw, " \t\r\n");
+            return (try self.signatureTypeOid(text)) orelse self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{text}).raise();
+        }
+
+        /// The transform of (type, language), null when there is none.
+        fn transformOf(self: *const Self, type_oid: u32, language: u32, snap: Snapshot) ?usize {
+            const key: O.Object = .{ .kind = .transform, .target = type_oid, .grantee = language };
+            return self.catalog_objects.findKey(&key, snap);
+        }
+
+        /// CREATE [OR REPLACE] TRANSFORM (CreateTransform).
+        noinline fn createTransform(self: *Self, slot: u16, source: []const u8, spec: *const CO.Transform, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const spelled = std.mem.trim(u8, source[spec.for_type.start..][0..spec.for_type.len], " \t\r\n");
+            const type_oid = try self.transformType(spelled);
+            const pseudo = types.typeFromOid(type_oid) == null and for (catalog_module.builtin_pseudo_types) |info| {
+                if (info.oid == type_oid) break true;
+            } else false;
+            if (pseudo or type_oid == types.record_oid) return self.raiseWith(error.WrongObjectType).message("data type {s} is a pseudo-type", .{spelled}).raise();
+            if (self.catalog_objects.byOid(.domain, type_oid, latest) != null) return self.raiseWith(error.WrongObjectType).message("data type {s} is a domain", .{spelled}).raise();
+            var type_buffer: [type_text_bytes]u8 = undefined;
+            const type_name = type_buffer[0..self.castTypeText(type_oid, &type_buffer)];
+            if (!self.privilegedRole(snap) and !self.ownsType(type_oid, snap)) return self.denied("must be owner of type {s}", .{type_name});
+            const language_name = objectName(source, spec.language);
+            const language = self.languageNamed(language_name.slice(), latest) orelse
+                return self.raiseWith(error.UndefinedObject).message("language \"{s}\" does not exist", .{language_name.slice()}).raise();
+            if (language < change_log.first_oid and language != c_language_oid and !self.languageUsage(self.session.role, language, latest))
+                return self.denied("permission denied for language {s}", .{language_name.slice()});
+            var object: O.Object = .{ .kind = .transform, .target = type_oid, .grantee = language };
+            if (spec.from_sql) |span| object.sub = @bitCast(try self.transformFunction(source[span.start..][0..span.len], true, type_oid, latest));
+            if (spec.to_sql) |span| object.flags = try self.transformFunction(source[span.start..][0..span.len], false, type_oid, latest);
+            for ([_]u32{ type_oid, language, @bitCast(object.sub), object.flags }) |oid| {
+                if (oid >= change_log.first_oid) if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
+            }
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            const existing = self.transformOf(type_oid, language, latest);
+            if (existing) |index| {
+                if (!spec.or_replace) return self.raiseWith(error.DuplicateObject).message("transform for type {s} language \"{s}\" already exists", .{ type_name, language_name.slice() }).raise();
+                if (!O.visible(&self.catalog_objects.items[index], snap)) return error.SerializationFailure;
+                object.oid = self.catalog_objects.items[index].oid;
+            }
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &object, existing == null, snap);
+        }
+
+        /// DROP TRANSFORM: the type's owner; functions declared TRANSFORM
+        /// FOR it depend on it.
+        noinline fn dropTransform(self: *Self, slot: u16, source: []const u8, spec: *const CO.Transform, snap: Snapshot) Error!void {
+            const type_oid = try self.transformType(source[spec.for_type.start..][0..spec.for_type.len]);
+            var type_buffer: [type_text_bytes]u8 = undefined;
+            const type_name = type_buffer[0..self.castTypeText(type_oid, &type_buffer)];
+            const language_name = objectName(source, spec.language);
+            // get_object_address: a missing language is an error of its own
+            // (does_not_exist_skipping words the transform under IF EXISTS).
+            const language = self.languageNamed(language_name.slice(), snap);
+            if (language == null and !spec.if_exists) return self.raiseWith(error.UndefinedObject).message("language \"{s}\" does not exist", .{language_name.slice()}).raise();
+            const index = (if (language) |oid| self.transformOf(type_oid, oid, snap) else null) orelse {
+                if (!spec.if_exists) return self.raiseWith(error.UndefinedObject).message("transform for type {s} language \"{s}\" does not exist", .{ type_name, language_name.slice() }).raise();
+                self.notice(.notice).message("transform for type {s} language \"{s}\" does not exist, skipping", .{ type_name, language_name.slice() }).send();
+                return;
+            };
+            if (!self.privilegedRole(snap) and !self.ownsType(type_oid, snap)) return self.denied("must be owner of type {s}", .{type_name});
+            if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+            return self.dropTransformAt(slot, index, spec.cascade, snap);
+        }
+
+        /// "for integer language sql" (getObjectIdentity).
+        fn transformText(self: *Self, o: *const O.Object, snap: Snapshot, out: []u8) []const u8 {
+            var w: ContextWriter = .{ .out = out };
+            var name: [type_text_bytes]u8 = undefined;
+            w.add("for ");
+            w.add(name[0..self.castTypeText(o.target, &name)]);
+            w.add(" language ");
+            w.add(self.languageLabel(o.grantee, snap));
+            return out[0..w.len];
+        }
+
+        /// The types of a routine's TRANSFORM clause (protrftypes), 4 bytes
+        /// each; empty without one.
+        fn routineTransforms(self: *const Self, oid: u32, snap: Snapshot) []const u8 {
+            const key: O.Object = .{ .kind = .routine_transform, .target = oid };
+            const index = self.catalog_objects.findKey(&key, snap) orelse return "";
+            return self.catalog_objects.items[index].textSlice();
+        }
+
+        fn routineUsesTransform(self: *const Self, routine: *const RC.Routine, transform: *const O.Object, snap: Snapshot) bool {
+            if ((if (routine.language == 0) CO.language_sql else CO.language_plpgsql) != transform.grantee) return false;
+            const list = self.routineTransforms(routine.oid, snap);
+            var at: usize = 0;
+            while (at + 4 <= list.len) : (at += 4) if (std.mem.readInt(u32, list[at..][0..4], .little) == transform.target) return true;
+            return false;
+        }
+
+        fn dropTransformAt(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const transform = self.catalog_objects.items[index];
+            var buffer: [type_text_bytes + config.name_bytes + 16]u8 = undefined;
+            const label = self.transformText(&transform, snap, &buffer);
+            var lines: usize = 0;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, position| {
+                if (!routine.live or !routine.stamp.visible(snap) or ownDropped(&routine.stamp, snap) or !self.routineUsesTransform(routine, &transform, snap)) continue;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, position);
+                if (cascade) {
+                    self.noteCascade("function {s}", .{signature[0..writer.len]});
+                    try self.dropRoutineAt(slot, position, snap);
+                    continue;
+                }
+                if (lines == 0) _ = self.raiseWith(error.DependentObjects).message("cannot drop transform {s} because other objects depend on it", .{label})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                self.dependentLine(&lines, "function {s} depends on transform {s}", .{ signature[0..writer.len], label });
+            }
+            if (lines != 0) return error.DependentObjects;
+            try self.reserveWrites(slot, 1);
+            self.objectDelete(slot, index, snap);
+        }
+
+        /// The transforms of a type, language or function about to be
+        /// dropped (`label`: its description): 2BP01, or each goes with a
+        /// `drop cascades to` line.
+        noinline fn dropTransformsOf(self: *Self, slot: u16, oid: u32, label: []const u8, cascade: bool, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .transform or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                if (o.target != oid and o.grantee != oid and o.flags != oid and @as(u32, @bitCast(o.sub)) != oid) continue;
+                var buffer: [type_text_bytes + config.name_bytes + 16]u8 = undefined;
+                const described = self.transformText(o, snap, &buffer);
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop {s} because other objects depend on it", .{label})
+                    .detail("transform {s} depends on {s}", .{ described, label }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("transform {s}", .{described});
+                try self.dropTransformAt(slot, index, true, snap);
+            }
+        }
+
+        /// CREATE FUNCTION ... TRANSFORM FOR TYPE: each type's element type
+        /// needs a transform for the routine's language (42704).
+        noinline fn storeTransforms(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, language: u32, oid: u32, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .routine_transform, .target = oid };
+            for (definition.transforms[0..definition.transform_count]) |span| {
+                const named = try self.transformType(source[span.start..span.end]);
+                const type_oid = if (types.typeFromOid(named)) |data_type| (if (types.elementData(data_type)) |element| types.typeOid(element) else named) else self.elementDomain(named, snap);
+                if (self.transformOf(type_oid, language, snap) == null) {
+                    var buffer: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.UndefinedObject).message("transform for type {s} language \"{s}\" does not exist", .{ buffer[0..self.castTypeText(type_oid, &buffer)], self.languageLabel(language, snap) }).raise();
+                }
+                if (object.text_len + 4 > O.text_capacity) return error.TextCapacity;
+                std.mem.writeInt(u32, object.text[object.text_len..][0..4], type_oid, .little);
+                object.text_len += 4;
+            }
+            if (oid == 0) return;
+            const existing = self.catalog_objects.findKey(&object, snap);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| if (self.catalog_objects.items[index].xmax.epoch == 0) self.objectDelete(slot, index, snap);
+            if (object.text_len != 0) _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
         // ---- CREATE / DROP ACCESS METHOD (round 14, near lane) ---------
 
         /// CREATE ACCESS METHOD (CreateAccessMethod, its order of checks):
@@ -25286,13 +25829,12 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// The catalog kind (subscriptions have no rows yet: null).
-        fn foreignKind(kind: CO.AlterForeignKind) ?CO.Kind {
+        fn foreignKind(kind: CO.AlterForeignKind) CO.Kind {
             return switch (kind) {
                 .fdw => .fdw,
                 .server => .server,
                 .publication => .publication,
-                .subscription => null,
+                .subscription => .subscription,
             };
         }
 
@@ -25307,7 +25849,7 @@ pub fn Database(comptime config: Config) type {
         /// Alter*Owner_internal checks) and the wrapper's and server's own
         /// changes (AlterForeignDataWrapper, AlterForeignServer).
         noinline fn alterForeign(self: *Self, slot: u16, source: []const u8, spec: *const CO.AlterForeign, snap: Snapshot) Error!void {
-            const kind = foreignKind(spec.kind) orelse return error.UnsupportedStatement;
+            const kind = foreignKind(spec.kind);
             const noun = foreignNoun(spec.kind);
             const name = objectName(source, spec.name);
             var latest = snap;
@@ -25887,6 +26429,7 @@ pub fn Database(comptime config: Config) type {
                         .fdw => "foreign-data wrapper",
                         .server => "server",
                         .publication => "publication",
+                        .subscription => "subscription",
                         else => "object",
                     };
                     if (drop.if_exists) {
@@ -27795,10 +28338,583 @@ pub fn Database(comptime config: Config) type {
             return 4;
         }
 
+        /// An operator family or class, built-in or user: its access
+        /// method, schema and name.
+        const IndexObject = struct { method: u32, namespace: []const u8 = "pg_catalog", name: []const u8, index: ?usize = null };
+
+        fn opFamilyFacts(self: *const Self, oid: u32, snap: Snapshot) ?IndexObject {
+            for (index_operator_catalog.btree_families) |family| if (family.oid == oid) return .{ .method = catalog_module.btree_access_method, .name = family.name };
+            for (index_operator_data.families) |family| if (family.oid == oid) return .{ .method = family.method, .name = family.name };
+            return self.userIndexObject(.opfamily, oid, snap);
+        }
+
+        fn opClassFacts(self: *const Self, oid: u32, snap: Snapshot) ?IndexObject {
+            for (index_operator_catalog.btree_families) |family| {
+                for (family.classes) |class| if (class.oid == oid) return .{ .method = catalog_module.btree_access_method, .name = class.name };
+            }
+            for (index_operator_data.classes) |class| if (class.oid == oid) return .{ .method = class.method, .name = class.name };
+            return self.userIndexObject(.opclass, oid, snap);
+        }
+
+        fn userIndexObject(self: *const Self, kind: CO.Kind, oid: u32, snap: Snapshot) ?IndexObject {
+            const index = self.catalog_objects.byOid(kind, oid, snap) orelse return null;
+            const o = &self.catalog_objects.items[index];
+            return .{ .method = o.grantee, .namespace = self.namespaceNameOrTemp(o.target), .name = o.name.slice(), .index = index };
+        }
+
+        /// A pg_amop or pg_amproc row.
+        const MemberFacts = struct { family: u32, left: u32, right: u32, number: u32, target: u32 };
+
+        fn familyMember(self: *const Self, operator: bool, oid: u32, snap: Snapshot) ?MemberFacts {
+            if (operator) for (index_operator_catalog.btree_strategies) |e| {
+                if (e.oid == oid) return .{ .family = e.family, .left = e.left, .right = e.right, .number = e.number, .target = e.operator };
+            };
+            const built_in: []const index_operator_data.Member = if (operator) &index_operator_data.operators else &index_operator_data.procedures;
+            for (built_in) |*e| if (e.oid == oid) return .{ .family = e.family, .left = e.left, .right = e.right, .number = e.number, .target = e.target };
+            const index = self.catalog_objects.byOid(if (operator) .amop else .amproc, oid, snap) orelse return null;
+            const o = &self.catalog_objects.items[index];
+            return .{ .family = o.target, .left = o.grantee, .right = @bitCast(o.sub), .number = o.flags, .target = CO.memberWord(o.textSlice(), 0) };
+        }
+
+        const OperatorFacts = struct { namespace: u32 = catalog_module.catalog_namespace, name: []const u8, left: u32, right: u32 };
+
+        fn operatorFacts(self: *const Self, oid: u32, snap: Snapshot) ?OperatorFacts {
+            for (&operator_catalog.operators) |*op| if (op.oid == oid) return .{ .name = op.name, .left = op.left, .right = op.right };
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
+            const o = &self.catalog_objects.items[index];
+            return .{ .namespace = o.target, .name = o.name.slice(), .left = o.grantee, .right = @bitCast(o.sub) };
+        }
+
+        /// (source, target) of a cast, built-in or user.
+        fn castEnds(self: *const Self, oid: u32, snap: Snapshot) ?[2]u32 {
+            for (&catalog_module.builtin_casts) |*cast| if (cast[0] == oid) return .{ cast[1], cast[2] };
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (cast.live and cast.oid == oid and cast.stamp.visible(snap)) return .{ cast.source, cast.target };
+            }
+            return null;
+        }
+
+        /// The built-in object of a schema-qualified class: conversions,
+        /// text search objects and collations.
+        fn builtinSchemaObject(classoid: u32, oid: u32) ?[]const u8 {
+            switch (classoid) {
+                2607 => for (&catalog_module.builtin_conversions) |*entry| if (entry.oid == oid) return entry.name,
+                3601 => if (oid == catalog_module.text_parser.oid) return catalog_module.text_parser.name,
+                3764 => if (oid == catalog_module.simple_template.oid) return catalog_module.simple_template.name,
+                3600 => if (oid == catalog_module.simple_dictionary.oid) return catalog_module.simple_dictionary.name,
+                3602 => if (oid == catalog_module.simple_configuration.oid) return catalog_module.simple_configuration.name,
+                CO.class_collation => for (collation.oids, collation.names) |entry, name| if (entry == oid) return name,
+                else => {},
+            }
+            return null;
+        }
+
+        fn builtinSchemaObjectOid(classoid: u32, name: []const u8) ?u32 {
+            switch (classoid) {
+                2607 => for (&catalog_module.builtin_conversions) |*entry| if (std.mem.eql(u8, entry.name, name)) return entry.oid,
+                3601 => if (std.mem.eql(u8, name, catalog_module.text_parser.name)) return catalog_module.text_parser.oid,
+                3764 => if (std.mem.eql(u8, name, catalog_module.simple_template.name)) return catalog_module.simple_template.oid,
+                3600 => if (std.mem.eql(u8, name, catalog_module.simple_dictionary.name)) return catalog_module.simple_dictionary.oid,
+                3602 => if (std.mem.eql(u8, name, catalog_module.simple_configuration.name)) return catalog_module.simple_configuration.oid,
+                else => {},
+            }
+            return null;
+        }
+
+        /// The noun and catalog kind of the schema-qualified classes whose
+        /// identity is just `schema.name`.
+        const SchemaClass = struct { name: []const u8, kind: CO.Kind, class: u32 };
+        const schema_classes = [_]SchemaClass{
+            .{ .name = "text search parser", .kind = .ts_parser, .class = 3601 },
+            .{ .name = "text search dictionary", .kind = .ts_dict, .class = 3600 },
+            .{ .name = "text search template", .kind = .ts_template, .class = 3764 },
+            .{ .name = "text search configuration", .kind = .ts_config, .class = 3602 },
+            .{ .name = "conversion", .kind = .conversion, .class = 2607 },
+            .{ .name = "statistics object", .kind = .statistics, .class = CO.class_statistics },
+        };
+
+        /// The database-wide classes named by one name: the name of `oid`.
+        const NameClass = struct { name: []const u8, class: u32 };
+        const name_classes = [_]NameClass{
+            .{ .name = "language", .class = 2612 },
+            .{ .name = "database", .class = 1262 },
+            .{ .name = "tablespace", .class = 1213 },
+            .{ .name = "access method", .class = 2601 },
+            .{ .name = "subscription", .class = CO.class_subscription },
+        };
+
+        fn singleNamed(self: *const Self, class: u32, oid: u32, snap: Snapshot) ?[]const u8 {
+            switch (class) {
+                2612 => return if (oid == CO.language_internal or oid == c_language_oid or oid == CO.language_sql or oid == CO.language_plpgsql or self.catalog_objects.byOid(.language, oid, snap) != null) self.languageLabel(oid, snap) else null,
+                1262 => return if (oid == self.currentDatabaseOid()) self.session.database else null,
+                1213 => return if (oid == catalog_module.default_tablespace) "pg_default" else if (oid == catalog_module.global_tablespace) "pg_global" else null,
+                2601 => for (catalog_module.access_methods) |am| if (am.oid == oid) return am.name,
+                else => {},
+            }
+            const index = self.catalog_objects.byOid(if (class == 2601) .access_method else .subscription, oid, snap) orelse return null;
+            return self.catalog_objects.items[index].name.slice();
+        }
+
+        fn singleOid(self: *const Self, class: u32, name: []const u8, snap: Snapshot) ?u32 {
+            return switch (class) {
+                2612 => self.languageNamed(name, snap),
+                1262 => if (std.mem.eql(u8, name, self.session.database)) self.currentDatabaseOid() else null,
+                1213 => if (std.mem.eql(u8, name, "pg_default")) @intCast(catalog_module.default_tablespace) else if (std.mem.eql(u8, name, "pg_global")) @intCast(catalog_module.global_tablespace) else null,
+                2601 => if (self.accessMethodNamed(name, snap)) |found| found.oid else null,
+                else => self.namedObject(.subscription, name, snap),
+            };
+        }
+
+        /// A pg_default_acl row: its role, schema (0: none) and object type.
+        const DefaultAclFacts = struct { oid: u32, role: u32, namespace: u32, objtype: u8 };
+
+        fn defaultAclFacts(o: *const O.Object) ?DefaultAclFacts {
+            if (o.kind == .default_acl and o.oid >= change_log.first_oid and o.text_len != 0) return .{ .oid = o.oid, .role = o.owner, .namespace = @bitCast(o.sub), .objtype = o.text[0] };
+            if (!CO.defaultAcl(o.kind) or o.oid == 0) return null;
+            const routine = o.kind == .routine_default_acl;
+            return .{ .oid = o.oid, .role = o.owner, .namespace = if (routine) @bitCast(o.sub) else 0, .objtype = if (routine) 'f' else 'L' };
+        }
+
+        fn defaultAclNoun(objtype: u8) []const u8 {
+            return switch (objtype) {
+                'r' => "tables",
+                'S' => "sequences",
+                'f' => "functions",
+                'T' => "types",
+                'n' => "schemas",
+                else => "large objects",
+            };
+        }
+
+        fn catalogRow(self: *const Self, kind: CO.Kind, oid: u32, snap: Snapshot) ?*const O.Object {
+            const index = self.catalog_objects.byOid(kind, oid, snap) orelse return null;
+            return &self.catalog_objects.items[index];
+        }
+
+        fn number32(w: *CatalogTextWriter, value: u32) void {
+            var digits: [20]u8 = undefined;
+            w.add(formatUnsigned(value, &digits));
+        }
+
+        /// format_operator: `+(integer,integer)`, the schema shown when the
+        /// path does not find it.
+        fn describeOperator(self: *Self, facts: *const OperatorFacts, w: *CatalogTextWriter) void {
+            if (facts.namespace != catalog_module.catalog_namespace and !self.namespaceOnPath(facts.namespace)) {
+                w.ident(self.namespaceName(facts.namespace));
+                w.add(".");
+            }
+            w.add(facts.name);
+            w.add("(");
+            for ([_]u32{ facts.left, facts.right }, 0..) |oid, position| {
+                if (position != 0) w.add(",");
+                var name: [type_text_bytes]u8 = undefined;
+                w.add(if (oid == 0) "NONE" else name[0..self.castTypeText(oid, &name)]);
+            }
+            w.add(")");
+        }
+
+        /// getObjectDescription of the kinds describeObject has no words
+        /// for (round 21); null when `oid` is not one of them.
+        noinline fn describeMore(self: *Self, classoid: u32, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
+            if (oid == 0) return null;
+            var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            var type_name: [type_text_bytes]u8 = undefined;
+            switch (classoid) {
+                catalog_module.attrdef_catalog => {
+                    const part = self.tablePart(classoid, oid, snap) orelse return null;
+                    const table = &self.tables[part.slot];
+                    var column: i32 = 0;
+                    for (table.columns[0..table.column_count], 1..) |*entry, number| if (entry.default_oid == oid) {
+                        column = @intCast(number);
+                    };
+                    const lead = "default value for ";
+                    if (out.len < lead.len) return error.TextCapacity;
+                    @memcpy(out[0..lead.len], lead);
+                    return lead.len + ((try self.describeObject(CO.class_relation, table.oid, column, snap, out[lead.len..])) orelse return null);
+                },
+                2605 => {
+                    const ends = self.castEnds(oid, snap) orelse return null;
+                    w.add("cast from ");
+                    w.add(type_name[0..self.castTypeText(ends[0], &type_name)]);
+                    w.add(" to ");
+                    w.add(type_name[0..self.castTypeText(ends[1], &type_name)]);
+                },
+                2612, 1262, 1213, 2601, CO.class_subscription => {
+                    const name = self.singleNamed(classoid, oid, snap) orelse return null;
+                    for (name_classes) |entry| if (entry.class == classoid) w.add(entry.name);
+                    w.add(" ");
+                    w.add(name);
+                },
+                2607, 3601, 3764, 3600, 3602, CO.class_collation, CO.class_statistics => {
+                    // The user's text search objects and conversions are
+                    // described from their rows.
+                    if (classoid == CO.class_statistics) {
+                        const o = self.catalogRow(.statistics, oid, snap) orelse return null;
+                        w.add("statistics object ");
+                        if (!self.namespaceOnPath(o.target)) {
+                            w.ident(self.namespaceNameOrTemp(o.target));
+                            w.add(".");
+                        }
+                        w.ident(o.name.slice());
+                    } else {
+                        const name = builtinSchemaObject(classoid, oid) orelse return null;
+                        w.add(if (classoid == CO.class_collation) "collation" else "");
+                        for (schema_classes) |entry| if (entry.class == classoid) w.add(entry.name);
+                        w.add(" ");
+                        w.ident(name);
+                    }
+                },
+                CO.class_operator => {
+                    const facts = self.operatorFacts(oid, snap) orelse return null;
+                    w.add("operator ");
+                    self.describeOperator(&facts, &w);
+                },
+                class_opclass, class_opfamily => {
+                    const facts = (if (classoid == class_opclass) self.opClassFacts(oid, snap) else self.opFamilyFacts(oid, snap)) orelse return null;
+                    if (facts.index != null) return null;
+                    w.add(if (classoid == class_opclass) "operator class " else "operator family ");
+                    w.ident(facts.name);
+                    w.add(" for access method ");
+                    w.add(accessMethodName(facts.method));
+                },
+                2602, 2603 => {
+                    const member = self.familyMember(classoid == 2602, oid, snap) orelse return null;
+                    w.add(if (classoid == 2602) "operator " else "function ");
+                    number32(&w, member.number);
+                    w.add(" (");
+                    w.add(type_name[0..self.castTypeText(member.left, &type_name)]);
+                    w.add(", ");
+                    w.add(type_name[0..self.castTypeText(member.right, &type_name)]);
+                    w.add(") of ");
+                    var described: [3 * config.name_bytes + 64]u8 = undefined;
+                    const length = (try self.describeObject(class_opfamily, member.family, 0, snap, &described)) orelse return null;
+                    w.add(described[0..length]);
+                    w.add(": ");
+                    if (classoid == 2602) {
+                        const facts = self.operatorFacts(member.target, snap) orelse return null;
+                        self.describeOperator(&facts, &w);
+                    } else {
+                        var signature: [2 * type_text_bytes]u8 = undefined;
+                        const used = (try postgresProcedureName(self, member.target, &signature)) orelse return null;
+                        w.add(signature[0..used]);
+                    }
+                },
+                1261 => {
+                    const o = self.catalogRow(.member, oid, snap) orelse return null;
+                    const facts = [2]u32{ o.grantee, o.target };
+                    w.add("membership of role ");
+                    w.add(self.catalog_objects.roleName(facts[0], snap) orelse return null);
+                    w.add(" in role ");
+                    w.add(self.catalog_objects.roleName(facts[1], snap) orelse return null);
+                },
+                1418 => {
+                    const o = self.catalogRow(.user_mapping, oid, snap) orelse return null;
+                    return self.mappingDescription(o, snap, out).len;
+                },
+                826 => {
+                    const facts = for (&self.catalog_objects.items) |*o| {
+                        if (!O.visible(o, snap)) continue;
+                        if (defaultAclFacts(o)) |found| if (found.oid == oid) break found;
+                    } else return null;
+                    w.add("default privileges on new ");
+                    w.add(if (facts.objtype == 'r') "relations" else defaultAclNoun(facts.objtype));
+                    w.add(" belonging to role ");
+                    w.add(self.catalog_objects.roleName(facts.role, snap) orelse return null);
+                    if (facts.namespace != 0) {
+                        w.add(" in schema ");
+                        w.add(self.namespaceNameOrTemp(facts.namespace));
+                    }
+                },
+                6237, 6106 => {
+                    const o = self.catalogRow(if (classoid == 6237) .publication_schema else .publication_table, oid, snap) orelse return null;
+                    const publication = self.catalogRow(.publication, o.target, snap) orelse return null;
+                    if (classoid == 6237) {
+                        w.add("publication of schema ");
+                        w.add(self.namespaceNameOrTemp(o.grantee));
+                    } else {
+                        w.add("publication of ");
+                        const length = (try self.describeObject(CO.class_relation, o.grantee, 0, snap, out[w.len..])) orelse return null;
+                        w.len += length;
+                    }
+                    w.add(" in publication ");
+                    w.add(publication.name.slice());
+                },
+                CO.class_transform => {
+                    const o = self.catalogRow(.transform, oid, snap) orelse return null;
+                    w.add("transform ");
+                    var text: [type_text_bytes + config.name_bytes + 16]u8 = undefined;
+                    w.add(self.transformText(o, snap, &text));
+                },
+                else => return null,
+            }
+            if (w.shortened) return error.TextCapacity;
+            return w.len;
+        }
+
+        /// The first three fields of an identity.
+        fn identityHead(w: *CatalogTextWriter, noun: []const u8, schema: []const u8, name: []const u8, raw_name: bool) void {
+            w.add(noun);
+            identityEnd(w);
+            w.add(schema);
+            identityEnd(w);
+            if (raw_name or name.len == 0) w.add(name) else w.ident(name);
+            identityEnd(w);
+        }
+
+        /// getObjectIdentityParts of the kinds identifyObjectAs has no
+        /// words for (round 21); null when `oid` is not one of them.
+        noinline fn identifyMore(self: *Self, classoid: u32, oid: u32, snap: Snapshot, out: []u8, raw_name: bool) Error!?usize {
+            if (oid == 0) return null;
+            var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            switch (classoid) {
+                2605 => {
+                    const ends = self.castEnds(oid, snap) orelse return null;
+                    identityHead(&w, "cast", "", "", raw_name);
+                    w.add("(");
+                    if (!try self.qualifiedTypeName(ends[0], &w)) return null;
+                    w.add(" AS ");
+                    if (!try self.qualifiedTypeName(ends[1], &w)) return null;
+                    w.add(")");
+                    identityEnd(&w);
+                    if (!try self.qualifiedTypeName(ends[0], &w)) return null;
+                    identityEnd(&w);
+                    if (!try self.qualifiedTypeName(ends[1], &w)) return null;
+                    identityEnd(&w);
+                },
+                CO.class_constraint => {
+                    const o = self.catalogRow(.domain_constraint, oid, snap) orelse return null;
+                    const domain = self.catalogRow(.domain, o.target, snap) orelse return null;
+                    identityHead(&w, "domain constraint", self.namespaceNameOrTemp(domain.target), "", raw_name);
+                    w.ident(o.name.slice());
+                    w.add(" on ");
+                    if (!try self.qualifiedTypeName(o.target, &w)) return null;
+                    identityEnd(&w);
+                    if (!try self.qualifiedTypeName(o.target, &w)) return null;
+                    identityEnd(&w);
+                    w.add(o.name.slice());
+                    identityEnd(&w);
+                },
+                2612, 1262, 1213, 2601, CO.class_subscription => {
+                    const name = self.singleNamed(classoid, oid, snap) orelse return null;
+                    const noun = for (name_classes) |entry| {
+                        if (entry.class == classoid) break entry.name;
+                    } else unreachable;
+                    identityHead(&w, noun, "", name, raw_name);
+                    w.ident(name);
+                    identityEnd(&w);
+                    w.add(name);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                2607, 3601, 3764, 3600, 3602, CO.class_collation, CO.class_statistics => {
+                    var schema: []const u8 = "pg_catalog";
+                    var noun: []const u8 = "collation";
+                    var name: []const u8 = undefined;
+                    if (builtinSchemaObject(classoid, oid)) |found| {
+                        name = found;
+                        for (schema_classes) |entry| if (entry.class == classoid) {
+                            noun = entry.name;
+                        };
+                    } else {
+                        const entry = for (schema_classes) |entry| {
+                            if (entry.class == classoid) break entry;
+                        } else return null;
+                        const o = self.catalogRow(entry.kind, oid, snap) orelse return null;
+                        noun = entry.name;
+                        schema = self.namespaceNameOrTemp(o.target);
+                        name = o.name.slice();
+                    }
+                    identityHead(&w, noun, schema, name, raw_name);
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(name);
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(name);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                CO.class_operator => {
+                    const facts = self.operatorFacts(oid, snap) orelse return null;
+                    const schema = self.namespaceNameOrTemp(facts.namespace);
+                    identityHead(&w, "operator", schema, "", raw_name);
+                    w.ident(schema);
+                    w.add(".");
+                    w.add(facts.name);
+                    w.add("(");
+                    if (facts.left == 0) w.add("NONE") else if (!try self.qualifiedTypeName(facts.left, &w)) return null;
+                    w.add(",");
+                    if (!try self.qualifiedTypeName(facts.right, &w)) return null;
+                    w.add(")");
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(facts.name);
+                    identityEnd(&w);
+                    if (facts.left != 0) {
+                        if (!try self.qualifiedTypeName(facts.left, &w)) return null;
+                        w.add("\x1f");
+                    }
+                    if (!try self.qualifiedTypeName(facts.right, &w)) return null;
+                    identityEnd(&w);
+                },
+                class_opclass, class_opfamily => {
+                    const facts = (if (classoid == class_opclass) self.opClassFacts(oid, snap) else self.opFamilyFacts(oid, snap)) orelse return null;
+                    const method = accessMethodName(facts.method);
+                    identityHead(&w, if (classoid == class_opclass) "operator class" else "operator family", facts.namespace, facts.name, raw_name);
+                    w.ident(facts.namespace);
+                    w.add(".");
+                    w.ident(facts.name);
+                    w.add(" USING ");
+                    w.ident(method);
+                    identityEnd(&w);
+                    w.add(method);
+                    w.add("\x1f");
+                    w.add(facts.namespace);
+                    w.add("\x1f");
+                    w.add(facts.name);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                2602, 2603 => {
+                    const member = self.familyMember(classoid == 2602, oid, snap) orelse return null;
+                    const family = self.opFamilyFacts(member.family, snap) orelse return null;
+                    const method = accessMethodName(family.method);
+                    identityHead(&w, if (classoid == 2602) "operator of access method" else "function of access method", "", "", raw_name);
+                    w.add(if (classoid == 2602) "operator " else "function ");
+                    number32(&w, member.number);
+                    w.add(" (");
+                    if (!try self.qualifiedTypeName(member.left, &w)) return null;
+                    w.add(", ");
+                    if (!try self.qualifiedTypeName(member.right, &w)) return null;
+                    w.add(") of ");
+                    w.ident(family.namespace);
+                    w.add(".");
+                    w.ident(family.name);
+                    w.add(" USING ");
+                    w.add(method);
+                    identityEnd(&w);
+                    w.add(method);
+                    w.add("\x1f");
+                    w.add(family.namespace);
+                    w.add("\x1f");
+                    w.add(family.name);
+                    w.add("\x1f");
+                    number32(&w, member.number);
+                    identityEnd(&w);
+                    if (!try self.qualifiedTypeName(member.left, &w)) return null;
+                    w.add("\x1f");
+                    if (!try self.qualifiedTypeName(member.right, &w)) return null;
+                    identityEnd(&w);
+                },
+                1261 => {
+                    const o = self.catalogRow(.member, oid, snap) orelse return null;
+                    const facts = [2]u32{ o.grantee, o.target };
+                    identityHead(&w, "role membership", "", "", raw_name);
+                    w.add("membership of role ");
+                    w.add(self.catalog_objects.roleName(facts[0], snap) orelse return null);
+                    w.add(" in role ");
+                    w.add(self.catalog_objects.roleName(facts[1], snap) orelse return null);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                1418 => {
+                    const o = self.catalogRow(.user_mapping, oid, snap) orelse return null;
+                    const server = self.catalogRow(.server, o.target, snap) orelse return null;
+                    const user = self.mappingUserName(o.grantee, snap);
+                    identityHead(&w, "user mapping", "", "", raw_name);
+                    w.ident(user);
+                    w.add(" on server ");
+                    w.add(server.name.slice());
+                    identityEnd(&w);
+                    w.add(user);
+                    identityEnd(&w);
+                    w.add(server.name.slice());
+                    identityEnd(&w);
+                },
+                826 => {
+                    const facts = for (&self.catalog_objects.items) |*o| {
+                        if (!O.visible(o, snap)) continue;
+                        if (defaultAclFacts(o)) |found| if (found.oid == oid) break found;
+                    } else return null;
+                    const role = self.catalog_objects.roleName(facts.role, snap) orelse return null;
+                    const schema = if (facts.namespace != 0) self.namespaceNameOrTemp(facts.namespace) else "";
+                    identityHead(&w, "default acl", "", "", raw_name);
+                    w.add("for role ");
+                    w.ident(role);
+                    if (schema.len != 0) {
+                        w.add(" in schema ");
+                        w.ident(schema);
+                    }
+                    w.add(" on ");
+                    w.add(defaultAclNoun(facts.objtype));
+                    identityEnd(&w);
+                    w.add(role);
+                    if (schema.len != 0) {
+                        w.add("\x1f");
+                        w.add(schema);
+                    }
+                    identityEnd(&w);
+                    w.add(&.{facts.objtype});
+                    identityEnd(&w);
+                },
+                6237, 6106 => {
+                    const o = self.catalogRow(if (classoid == 6237) .publication_schema else .publication_table, oid, snap) orelse return null;
+                    const publication = self.catalogRow(.publication, o.target, snap) orelse return null;
+                    var schema: []const u8 = undefined;
+                    var relation: Name = .{};
+                    if (classoid == 6237) {
+                        schema = self.namespaceNameOrTemp(o.grantee);
+                    } else {
+                        const table = &self.tables[self.visibleTableSlot(o.grantee, snap) orelse return null];
+                        schema = self.namespaceNameOrTemp(table.namespace);
+                        relation = table.name;
+                    }
+                    identityHead(&w, if (classoid == 6237) "publication namespace" else "publication relation", "", "", raw_name);
+                    if (classoid == 6237) w.add(schema) else {
+                        w.ident(schema);
+                        w.add(".");
+                        w.ident(relation.slice());
+                    }
+                    w.add(" in publication ");
+                    w.add(publication.name.slice());
+                    identityEnd(&w);
+                    w.add(schema);
+                    if (relation.len != 0) {
+                        w.add("\x1f");
+                        w.add(relation.slice());
+                    }
+                    identityEnd(&w);
+                    w.add(publication.name.slice());
+                    identityEnd(&w);
+                },
+                CO.class_transform => {
+                    const o = self.catalogRow(.transform, oid, snap) orelse return null;
+                    const language = self.languageLabel(o.grantee, snap);
+                    identityHead(&w, "transform", "", "", raw_name);
+                    w.add("for ");
+                    if (!try self.qualifiedTypeName(o.target, &w)) return null;
+                    w.add(" language ");
+                    w.add(language);
+                    identityEnd(&w);
+                    if (!try self.qualifiedTypeName(o.target, &w)) return null;
+                    identityEnd(&w);
+                    w.add(language);
+                    identityEnd(&w);
+                },
+                else => return null,
+            }
+            if (w.shortened) return error.TextCapacity;
+            return w.len;
+        }
+
         /// getObjectDescription: `table t`, `column a of table s.t`,
         /// `function f(integer)`, ... (names qualified when not visible);
         /// null for an object or class this catalog does not know.
         noinline fn describeObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            if (try self.describeMore(classoid, oid, snap, out)) |length| return length;
             var writer: ContextWriter = .{ .out = out };
             var name_buffer: [2 * config.name_bytes + 256]u8 = undefined;
             switch (classoid) {
@@ -28044,16 +29160,16 @@ pub fn Database(comptime config: Config) type {
         /// policy has its table's schema.
         noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool, event: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
-            // A column default (pg_attrdef) or a table constraint, as
-            // sql_drop reports them (round 14; pg_identify_object still
-            // answers NULL for them, and a domain's constraint is below).
-            if (event and (classoid == catalog_module.attrdef_catalog or classoid == CO.class_constraint)) if (self.tablePart(classoid, oid, snap)) |part| {
+            if (try self.identifyMore(classoid, oid, snap, out, raw_name)) |length| return length;
+            // A column default (pg_attrdef) or a table constraint (a
+            // default has a schema only in an event trigger's row).
+            if (classoid == catalog_module.attrdef_catalog or classoid == CO.class_constraint) if (self.tablePart(classoid, oid, snap)) |part| {
                 const table = &self.tables[part.slot];
                 const schema = self.namespaceNameOrTemp(table.namespace);
                 const default_value = classoid == catalog_module.attrdef_catalog;
                 w.add(if (default_value) "default value" else "table constraint");
                 identityEnd(&w);
-                w.add(schema);
+                if (event or !default_value) w.add(schema);
                 identityEnd(&w);
                 identityEnd(&w);
                 if (default_value) {
@@ -28352,37 +29468,8 @@ pub fn Database(comptime config: Config) type {
                             .publication => if (classoid == CO.class_publication) "publication" else continue,
                             .extension => if (classoid == 3079) "extension" else continue,
                             .collation => if (classoid == CO.class_collation) "collation" else continue,
-                            // An event trigger's operator class or family
-                            // (getObjectIdentityParts: "schema.name USING
-                            // am", address {am, schema, name}).
-                            .opclass => if (event and classoid == class_opclass) "operator class" else continue,
-                            .opfamily => if (event and classoid == class_opfamily) "operator family" else continue,
                             else => continue,
                         };
-                        if (o.kind == .opclass or o.kind == .opfamily) {
-                            const schema = self.namespaceNameOrTemp(o.target);
-                            const method = accessMethodName(o.grantee);
-                            w.add(noun);
-                            identityEnd(&w);
-                            w.add(schema);
-                            identityEnd(&w);
-                            if (raw_name) w.add(o.name.slice()) else w.ident(o.name.slice());
-                            identityEnd(&w);
-                            w.ident(schema);
-                            w.add(".");
-                            w.ident(o.name.slice());
-                            w.add(" USING ");
-                            w.ident(method);
-                            identityEnd(&w);
-                            w.add(method);
-                            w.add("\x1f");
-                            w.add(schema);
-                            w.add("\x1f");
-                            w.add(o.name.slice());
-                            identityEnd(&w);
-                            identityEnd(&w);
-                            break;
-                        }
                         const qualified = o.kind == .collation;
                         const schema = if (qualified) self.namespaceName(o.target) else "";
                         w.add(noun);
@@ -28560,6 +29647,9 @@ pub fn Database(comptime config: Config) type {
             if (catalog_schema and method == catalog_module.btree_access_method) {
                 for (index_operator_catalog.btree_families) |family| if (types.same(family.name, name)) return .{ .oid = family.oid, .name = family.name };
             }
+            if (catalog_schema) for (&index_operator_data.families) |*family| {
+                if (family.method == method and types.same(family.name, name)) return .{ .oid = family.oid, .name = family.name };
+            };
             if (names.len == 2) {
                 const namespace = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
                 const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse return null;
@@ -28570,6 +29660,27 @@ pub fn Database(comptime config: Config) type {
             for (path[0..count]) |namespace| {
                 const index = self.ddlObjectIn(.opfamily, namespace, name, method, snap) orelse continue;
                 return .{ .oid = self.catalog_objects.items[index].oid, .name = self.catalog_objects.items[index].name.slice() };
+            }
+            return null;
+        }
+
+        /// get_opclass_oid of an address's class names, as addressOpFamily.
+        fn addressOpClass(self: *Self, names: []const []const u8, method: u32, snap: Snapshot) Error!?u32 {
+            if (names.len == 0 or names.len > 2) return null;
+            const name = names[names.len - 1];
+            if (names.len == 1 or types.same(names[0], "pg_catalog")) {
+                if (method == catalog_module.btree_access_method) for (index_operator_catalog.btree_families) |family| {
+                    for (family.classes) |class| if (types.same(class.name, name)) return class.oid;
+                };
+                for (&index_operator_data.classes) |*class| if (class.method == method and types.same(class.name, name)) return class.oid;
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 1;
+            if (names.len == 2) {
+                path[0] = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
+            } else count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.ddlObjectIn(.opclass, namespace, name, method, snap)) |index| return self.catalog_objects.items[index].oid;
             }
             return null;
         }
@@ -28605,14 +29716,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }.f;
             var text: [3 * config.name_bytes + 8]u8 = undefined;
-            const schema_kinds = [_]struct { name: []const u8, kind: CO.Kind, class: u32 }{
-                .{ .name = "text search parser", .kind = .ts_parser, .class = 3601 },
-                .{ .name = "text search dictionary", .kind = .ts_dict, .class = 3600 },
-                .{ .name = "text search template", .kind = .ts_template, .class = 3764 },
-                .{ .name = "text search configuration", .kind = .ts_config, .class = 3602 },
-                .{ .name = "conversion", .kind = .conversion, .class = 2607 },
-            };
-            for (schema_kinds) |entry| {
+            for (schema_classes) |entry| {
                 if (!eq(entry.name, t)) continue;
                 const joined = joinedNames(names, &text);
                 if (names.len > 3 or (names.len == 3 and !eq(names[0], self.session.database)))
@@ -28632,6 +29736,11 @@ pub fn Database(comptime config: Config) type {
                     count = 1 + more;
                 }
                 for (path[0..count]) |namespace| {
+                    if (namespace == catalog_module.catalog_namespace) if (builtinSchemaObjectOid(entry.class, name)) |oid| {
+                        classid.* = entry.class;
+                        objid.* = oid;
+                        return true;
+                    };
                     for (&self.catalog_objects.items) |*o| {
                         if (o.kind != entry.kind or o.target != namespace or !O.visible(o, snap) or !eq(o.name.slice(), name)) continue;
                         classid.* = entry.class;
@@ -28652,18 +29761,80 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" for domain {s} does not exist", .{ args[0], names[0] }).raise();
             }
             if (eq(t, "cast")) {
-                _ = try self.addressType(names[0]);
-                _ = try self.addressType(args[0]);
-                return false;
+                const source = try self.addressType(names[0]);
+                const result = try self.addressType(args[0]);
+                classid.* = 2605;
+                for (&catalog_module.builtin_casts) |*cast| if (cast[1] == source and cast[2] == result) {
+                    objid.* = cast[0];
+                    return true;
+                };
+                for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                    if (!cast.live or cast.source != source or cast.target != result or !cast.stamp.visible(snap)) continue;
+                    objid.* = cast.oid;
+                    return true;
+                }
+                var from: [type_text_bytes]u8 = undefined;
+                var to: [type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.UndefinedObject).message("cast from type {s} to type {s} does not exist", .{ from[0..self.castTypeText(source, &from)], to[0..self.castTypeText(result, &to)] }).raise();
             }
             if (eq(t, "transform")) {
-                _ = try self.addressType(names[0]);
-                return false;
+                const type_oid = try self.addressType(names[0]);
+                const language = self.languageNamed(args[0], snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("language \"{s}\" does not exist", .{args[0]}).raise();
+                const index = self.transformOf(type_oid, language, snap) orelse {
+                    var name: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.UndefinedObject).message("transform for type {s} language \"{s}\" does not exist", .{ name[0..self.castTypeText(type_oid, &name)], args[0] }).raise();
+                };
+                classid.* = CO.class_transform;
+                objid.* = self.catalog_objects.items[index].oid;
+                return true;
+            }
+            if (eq(t, "operator")) {
+                const left = try self.addressType(args[0]);
+                const right = try self.addressType(args[1]);
+                const joined = joinedNames(names, &text);
+                if (names.len > 3 or (names.len == 3 and !eq(names[0], self.session.database)))
+                    return self.raiseWith(error.UnsupportedStatement).message("cross-database references are not implemented: {s}", .{joined}).raise();
+                const name = names[names.len - 1];
+                classid.* = CO.class_operator;
+                const schema: ?u32 = if (names.len == 1) null else namespaceFor(&self.catalog, names[names.len - 2], snap) orelse
+                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[names.len - 2]}).raise();
+                if (schema == null or schema.? == catalog_module.catalog_namespace) for (&operator_catalog.operators) |*op| {
+                    if (op.left != left or op.right != right or !eq(op.name, name)) continue;
+                    objid.* = op.oid;
+                    return true;
+                };
+                var path: [routine_path_capacity]u32 = undefined;
+                var count: usize = 1;
+                if (schema) |namespace| path[0] = namespace else count = self.routinePath(snap, &path);
+                for (path[0..count]) |namespace| for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .operator or o.target != namespace or !O.visible(o, snap) or o.grantee != left or @as(u32, @bitCast(o.sub)) != right or !eq(o.name.slice(), name)) continue;
+                    objid.* = o.oid;
+                    return true;
+                };
+                var from: [type_text_bytes]u8 = undefined;
+                var to: [type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s} {s} {s}", .{ from[0..self.castTypeText(left, &from)], joined, to[0..self.castTypeText(right, &to)] }).raise();
             }
             if (eq(t, "table constraint")) {
                 if (names.len < 2) return self.raiseWith(error.Syntax).message("must specify relation and object name", .{}).raise();
-                _ = try self.addressRelation(names[0 .. names.len - 1], snap);
-                return false;
+                const table_oid = try self.addressRelation(names[0 .. names.len - 1], snap);
+                const name = names[names.len - 1];
+                classid.* = CO.class_constraint;
+                if (self.visibleTableSlot(table_oid, snap)) |slot| {
+                    const table = &self.tables[slot];
+                    if (S.keyed(table)) if (indexName(table)) |key| {
+                        if (eq(key.slice(), name)) objid.* = table.primary_constraint_oid;
+                    } else |_| {};
+                    for (table.constraints[0..table.constraint_count]) |*constraint| {
+                        if (constraint.kind != .primary and eq(constraint.name.slice(), name)) objid.* = constraint.oid;
+                    }
+                    for (table.columns[0..table.column_count], 1..) |*column, attnum| {
+                        if (column.not_null and eq(B.notNullName(table.name, column).slice(), name)) objid.* = notNullOid(table, attnum);
+                    }
+                    if (objid.* != 0) return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" for table \"{s}\" does not exist", .{ name, names[names.len - 2] }).raise();
             }
             if (eq(t, "default value")) {
                 if (names.len < 2) return self.raiseWith(error.Syntax).message("column name must be qualified", .{}).raise();
@@ -28673,10 +29844,15 @@ pub fn Database(comptime config: Config) type {
                 var found = false;
                 if (self.visibleTableSlot(table_oid, snap)) |slot| {
                     const table = &self.tables[slot];
-                    for (table.columns[0..table.column_count]) |*entry| found = found or eq(entry.name.slice(), column);
+                    for (table.columns[0..table.column_count]) |*entry| if (eq(entry.name.slice(), column)) {
+                        found = true;
+                        objid.* = entry.default_oid;
+                    };
                 }
                 if (!found) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
-                return false;
+                if (objid.* == 0) return self.raiseWith(error.UndefinedObject).message("default value for column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
+                classid.* = catalog_module.attrdef_catalog;
+                return true;
             }
             if (eq(t, "operator of access method") or eq(t, "function of access method")) {
                 // get_object_address_opf_member: the family (get_index_am_oid,
@@ -28698,6 +29874,13 @@ pub fn Database(comptime config: Config) type {
                     objid.* = entry.oid;
                     return true;
                 };
+                const built_in: []const index_operator_data.Member = if (operator) &index_operator_data.operators else &index_operator_data.procedures;
+                for (built_in) |*entry| {
+                    if (entry.family != family.oid or entry.left != left or entry.right != right or entry.number != number) continue;
+                    classid.* = if (operator) 2602 else 2603;
+                    objid.* = entry.oid;
+                    return true;
+                }
                 const member_kind: CO.Kind = if (operator) .amop else .amproc;
                 for (&self.catalog_objects.items) |*o| {
                     if (o.kind != member_kind or !O.visible(o, snap) or o.target != family.oid or o.grantee != left or @as(u32, @bitCast(o.sub)) != right or o.flags != @as(u32, @bitCast(number))) continue;
@@ -28708,33 +29891,75 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.UndefinedObject).message("{s} {d} ({s}, {s}) of operator family {s} for access method {s} does not exist", .{ if (operator) "operator" else "function", number, args[0], args[1], family.name, names[0] }).raise();
             }
             if (eq(t, "operator class") or eq(t, "operator family")) {
-                const methods = [_][]const u8{ "btree", "hash", "gist", "gin", "spgist", "brin" };
-                for (methods) |method| {
-                    if (eq(method, names[0])) break;
+                const method: u32 = for (catalog_module.access_methods) |am| {
+                    if (am.kind == 'i' and eq(am.name, names[0])) break am.oid;
                 } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{names[0]}).raise();
-                return false;
+                const class = eq(t, "operator class");
+                classid.* = if (class) class_opclass else class_opfamily;
+                const rest = names[1..];
+                objid.* = if (!class) (if (try self.addressOpFamily(rest, method, snap)) |family| family.oid else 0) else (try self.addressOpClass(rest, method, snap)) orelse 0;
+                if (objid.* == 0) return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist for access method \"{s}\"", .{ t, joinedNames(rest, &text), names[0] }).raise();
+                return true;
             }
             if (eq(t, "user mapping")) {
-                if (!eq(names[0], "public") and self.catalog_objects.roleByName(names[0], snap) == null)
-                    return self.raiseWith(error.UndefinedObject).message("user mapping for user \"{s}\" on server \"{s}\" does not exist", .{ names[0], args[0] }).raise();
-                if (self.namedObject(.server, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("server \"{s}\" does not exist", .{args[0]}).raise();
-                return false;
+                const user: ?u32 = if (eq(names[0], "public")) CO.public_role else self.catalog_objects.roleByName(names[0], snap);
+                if (user) |role| {
+                    const server = self.namedObject(.server, args[0], snap) orelse return self.raiseWith(error.UndefinedObject).message("server \"{s}\" does not exist", .{args[0]}).raise();
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.kind != .user_mapping or o.target != server or o.grantee != role or !O.visible(o, snap)) continue;
+                        classid.* = 1418;
+                        objid.* = o.oid;
+                        return true;
+                    }
+                }
+                return self.raiseWith(error.UndefinedObject).message("user mapping for user \"{s}\" on server \"{s}\" does not exist", .{ names[0], args[0] }).raise();
             }
             if (eq(t, "default acl")) {
                 const kind: u8 = if (args[0].len == 0) 0 else args[0][0];
                 if (std.mem.indexOfScalar(u8, "rSfTnL", kind) == null or kind == 0)
-                    return self.raiseWith(error.InvalidParameterValue).message("unrecognized default ACL object type \"{c}\"", .{kind}).raise();
-                return false;
+                    return self.raiseWith(error.InvalidParameterValue).message("unrecognized default ACL object type \"{c}\"", .{kind})
+                        .hint("Valid object types are \"r\", \"S\", \"f\", \"T\", \"n\", \"L\".", .{}).raise();
+                const role = self.catalog_objects.roleByName(names[0], snap);
+                const namespace: ?u32 = if (names.len >= 2) namespaceFor(&self.catalog, names[1], snap) else 0;
+                if (role != null and namespace != null) for (&self.catalog_objects.items) |*o| {
+                    if (!O.visible(o, snap)) continue;
+                    const facts = defaultAclFacts(o) orelse continue;
+                    if (facts.role != role.? or facts.namespace != namespace.? or facts.objtype != kind) continue;
+                    classid.* = 826;
+                    objid.* = facts.oid;
+                    return true;
+                };
+                if (names.len >= 2) return self.raiseWith(error.UndefinedObject).message("default ACL for user \"{s}\" in schema \"{s}\" on {s} does not exist", .{ names[0], names[1], defaultAclNoun(kind) }).raise();
+                return self.raiseWith(error.UndefinedObject).message("default ACL for user \"{s}\" on {s} does not exist", .{ names[0], defaultAclNoun(kind) }).raise();
             }
             if (eq(t, "publication namespace")) {
-                _ = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
-                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
-                return false;
+                const namespace = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
+                const publication = self.namedObject(.publication, args[0], snap) orelse return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .publication_schema or o.target != publication or o.grantee != namespace or !O.visible(o, snap)) continue;
+                    classid.* = 6237;
+                    objid.* = o.oid;
+                    return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("publication schema \"{s}\" in publication \"{s}\" does not exist", .{ names[0], args[0] }).raise();
             }
             if (eq(t, "publication relation")) {
-                _ = try self.addressRelation(names, snap);
-                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
-                return false;
+                const relation = try self.addressRelation(names, snap);
+                const publication = self.namedObject(.publication, args[0], snap) orelse return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .publication_table or o.target != publication or o.grantee != relation or !O.visible(o, snap)) continue;
+                    classid.* = 6106;
+                    objid.* = o.oid;
+                    return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("publication relation \"{s}\" in publication \"{s}\" does not exist", .{ names[names.len - 1], args[0] }).raise();
+            }
+            for (name_classes) |entry| {
+                if (!eq(entry.name, t)) continue;
+                const name = try self.exactlyOneName(input);
+                objid.* = self.singleOid(entry.class, name, snap) orelse return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry.name, name }).raise();
+                classid.* = entry.class;
+                return true;
             }
             return false;
         }
@@ -28895,13 +30120,13 @@ pub fn Database(comptime config: Config) type {
             } else if (is(object_type, "collation")) {
                 const joined = joinedNames(names, &text);
                 if (names.len > 2) return self.raiseWith(error.Syntax).message("improper qualified name (too many dotted names): {s}", .{joined}).raise();
-                var found: ?u32 = null;
-                for (&self.catalog_objects.items) |*o| {
+                var found: ?u32 = if (names.len == 1 or is(names[0], "pg_catalog")) collation.builtinByName(names[names.len - 1]) else null;
+                if (found == null) for (&self.catalog_objects.items) |*o| {
                     if (o.kind != .collation or !O.visible(o, snap) or !is(o.name.slice(), names[names.len - 1])) continue;
                     if (names.len == 2 and !is(self.namespaceName(o.target), names[0])) continue;
                     found = o.oid;
                     break;
-                }
+                };
                 objid = found orelse return self.raiseWith(error.UndefinedObject).message("collation \"{s}\" for encoding \"UTF8\" does not exist", .{joined}).raise();
                 classid = CO.class_collation;
             } else {
@@ -28920,14 +30145,6 @@ pub fn Database(comptime config: Config) type {
                     break;
                 } else {
                     if (!try self.addressMore(&input, snap, &classid, &objid)) {
-                        // Single-name kinds this catalog keeps no rows of.
-                        const missing_singles = [_][]const u8{ "language", "database", "tablespace", "access method", "subscription" };
-                        for (missing_singles) |entry| {
-                            if (!is(entry, object_type)) continue;
-                            const name = try self.exactlyOneName(&input);
-                            if (is(entry, "database") and is(name, self.session.database)) break;
-                            return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry, name }).raise();
-                        }
                         return self.raiseWith(error.UnsupportedStatement).message("unsupported object type \"{s}\"", .{object_type}).raise();
                     }
                 }
@@ -29111,6 +30328,15 @@ pub fn Database(comptime config: Config) type {
                         try self.routineResult(routine, &writer);
                         writer.add("\n");
                     }
+                    // print_function_trftypes.
+                    const transforms = self.routineTransforms(routine.oid, self.seq_snap);
+                    var transform_at: usize = 0;
+                    while (transform_at + 4 <= transforms.len) : (transform_at += 4) {
+                        var type_buffer: [type_text_bytes]u8 = undefined;
+                        writer.add(if (transform_at == 0) " TRANSFORM FOR TYPE " else ", FOR TYPE ");
+                        writer.add(try self.signatureTypeName(std.mem.readInt(u32, transforms[transform_at..][0..4], .little), &type_buffer));
+                    }
+                    if (transform_at != 0) writer.add("\n");
                     writer.add(" LANGUAGE ");
                     writer.add(if (routine.language == 0) "sql" else "plpgsql");
                     writer.add("\n");
@@ -31666,8 +32892,8 @@ pub fn Database(comptime config: Config) type {
             } else return null;
             const object = &self.catalog_objects.items[found];
             const name = if (array) object.arrayName() else object.name.slice();
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(self.seq_snap, &path);
             for (path[0..count]) |namespace| {
                 if (namespace == object.target) return true;
                 if (!array and self.catalog_objects.userTypeNameTaken(namespace, name, self.seq_snap)) return false;
@@ -33380,8 +34606,10 @@ pub fn Database(comptime config: Config) type {
                 try self.eventTriggerRows(snapshot, sink);
                 return true;
             }
-            // Publication metadata does not create logical replication subscriptions.
-            if (view == .pg_subscription) return true;
+            if (view == .pg_subscription) {
+                try self.subscriptionRows(snapshot, sink);
+                return true;
+            }
             // There are no security label providers.
             if (view == .pg_seclabel or view == .pg_shseclabel or view == .pg_seclabels) return true;
             // Index comparisons use the store's typed comparator, with no
@@ -33483,9 +34711,13 @@ pub fn Database(comptime config: Config) type {
                 }
                 return true;
             }
-            // SQL and PL/pgSQL use the ordinary SQL representation directly.
-            // The runtime supports no language-specific transform registration.
-            if (view == .pg_transform) return true;
+            if (view == .pg_transform) {
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .transform or !O.visible(o, snapshot)) continue;
+                    try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .{ .regproc = @bitCast(o.sub) }, .{ .regproc = o.flags } });
+                }
+                return true;
+            }
             if (view == .pg_operator) {
                 for (operator_catalog.operators) |op| {
                     // Commutators and negators link to supported signatures.
@@ -44530,7 +45762,10 @@ pub fn Database(comptime config: Config) type {
             // moved row meets its destination's CHECKs, not these (ddl-dml).
             const movable = if (self.family_root) |root| self.tables[root].relkind == 'p' else false;
             var unchecked = derived;
-            if (movable) unchecked.checks = null;
+            if (movable) {
+                unchecked.checks = null;
+                unchecked.defer_not_null = true;
+            }
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
@@ -44564,6 +45799,7 @@ pub fn Database(comptime config: Config) type {
                     if (err != error.CheckViolation) return err;
                     return self.moveRow(slot, ctx, update, old, old_cells, &cells, snap);
                 };
+                try D.requireNotNull(ctx, table, &cells);
                 try D.checkRow(ctx, table, &update.checks, &cells);
             }
             // A key change is FOR UPDATE strength: FOR KEY SHARE holders
@@ -46393,8 +47629,12 @@ pub fn Database(comptime config: Config) type {
                 .acl, .relation, .policy, .column_acl, .sequence_acl => self.temporaryOid(object.target),
                 .statistics, .publication_table => self.temporaryOid(object.target) or self.temporaryOid(object.grantee) or self.temporaryNamespace(object.target),
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
-                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0,
+                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0 or self.temporaryType(object.target) != 0,
                 .collation => self.temporaryNamespace(object.target),
+                // Types of a temporary schema, with their constraints and
+                // grants (pg_temp.t; round 21).
+                .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => self.temporaryNamespace(object.target),
+                .domain_constraint, .type_acl => self.temporaryType(object.target) != 0,
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
@@ -46424,6 +47664,24 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
+        /// The temporary schema holding user type `oid` (or the type whose
+        /// array type it is, or a composite type's relation), or a
+        /// constraint of one of its domains; 0: none.
+        fn temporaryType(self: *const Self, oid: u32) u32 {
+            if (oid < change_log.first_oid or self.temp_space_end == 0) return 0;
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used) continue;
+                if (item.kind == .domain_constraint) {
+                    if (item.oid == oid and item.target != oid) return self.temporaryType(item.target);
+                    continue;
+                }
+                if (!CO.userType(item.kind) or !self.temporaryNamespace(item.target)) continue;
+                if (item.oid == oid or item.oid +% 1 == oid) return item.target;
+                if (item.kind == .composite_type and item.compositeRelationOid() == oid) return item.target;
+            }
+            return 0;
+        }
+
         /// Row type `oid` (records lane: relation OID + table_type_base),
         /// or its array type, of a relation in temporary schema `namespace`.
         fn temporaryRowType(self: *const Self, oid: i64, namespace: u32) bool {
@@ -46438,9 +47696,9 @@ pub fn Database(comptime config: Config) type {
         fn temporaryRoutineSignature(self: *const Self, routine: *const RC.Routine) bool {
             // A routine of a temporary schema (pg_temp.f; round 16).
             if (self.temporaryNamespace(routine.namespace)) return true;
-            if (self.temporaryRowTypeAny(routine.return_oid)) return true;
-            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg)) return true;
-            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out)) return true;
+            if (self.temporaryRowTypeAny(routine.return_oid) or self.temporaryType(routine.return_oid) != 0) return true;
+            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg) or self.temporaryType(arg) != 0) return true;
+            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out) or self.temporaryType(out) != 0) return true;
             return false;
         }
 
@@ -46462,6 +47720,7 @@ pub fn Database(comptime config: Config) type {
             if (namespace == 0) return false;
             const tx = &self.txs[slot];
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
+            if (self.temporaryTypeUse(namespace, snap)) return true;
             // A routine naming a temporary row type is itself temporary
             // (temporaryRoutineObject): dropped with the schema, never durable.
             for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
@@ -46481,6 +47740,40 @@ pub fn Database(comptime config: Config) type {
                 while (fields.next()) |field| {
                     if (self.temporaryRowType(field.oid, namespace)) return true;
                     if (field.oid == types.record_array_oid and self.temporaryRowType(field.typmod, namespace)) return true;
+                }
+            }
+            return false;
+        }
+
+        /// A permanent table column, type, cast or operator uses a type of
+        /// temporary schema `namespace` (temporaryCollationUse's rule).
+        fn temporaryTypeUse(self: *const Self, namespace: u32, snap: Snapshot) bool {
+            const holds = for (&self.catalog_objects.items) |*item| {
+                if (item.used and CO.userType(item.kind) and item.target == namespace and O.visible(item, snap)) break true;
+            } else false;
+            if (!holds) return false;
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.pending_drop or table.dead_csn != 0 or self.temporaryNamespace(table.namespace)) continue;
+                for (table.columns[0..table.column_count]) |*column| if (self.temporaryType(columnTypeOid(column)) == namespace) return true;
+            }
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (!cast.live or cast.stamp.deleted(snap)) continue;
+                if (self.temporaryType(cast.source) == namespace or self.temporaryType(cast.target) == namespace) return true;
+            }
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used or item.xmax.epoch != 0 or self.temporaryNamespace(item.target)) continue;
+                switch (item.kind) {
+                    .domain => if (self.temporaryType(item.domain.base_oid) == namespace) return true,
+                    .range_type => if (self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
+                    .operator => for ([_]u32{ item.grantee, @bitCast(item.sub), item.flags }) |oid| if (self.temporaryType(oid) == namespace) return true,
+                    .composite_type => {
+                        var fields = item.compositeFields();
+                        while (fields.next()) |field| {
+                            if (self.temporaryType(field.oid) == namespace or self.temporaryType(field.domain) == namespace) return true;
+                            if (field.oid == types.record_array_oid and field.typmod > 0 and self.temporaryType(@intCast(field.typmod)) == namespace) return true;
+                        }
+                    },
+                    else => {},
                 }
             }
             return false;
@@ -46781,6 +48074,7 @@ pub fn Database(comptime config: Config) type {
                 try self.reserveWrites(slot, 1);
                 self.objectDelete(slot, index, snap);
             }
+            try self.dropTemporaryTypes(slot, namespace, snap);
             // Its collations go with it, their comments with them (the
             // relations that used them went first).
             var collations: usize = 0;
@@ -46795,6 +48089,23 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .collation and o.target == namespace and o.xmax.epoch != 0 and o.xmax_csn == 0 and snap.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, snap);
             }
+        }
+
+        /// Session end: the types of the schema, the routines naming them,
+        /// their constraints, grants and comments (its relations went
+        /// first; no permanent object uses one, temporaryTypeUse).
+        fn dropTemporaryTypes(self: *Self, slot: u16, namespace: u32, snap: Snapshot) Error!void {
+            var doomed: std.StaticBitSet(O.capacity) = .empty;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (CO.userType(o.kind) and o.target == namespace and O.visible(o, snap) and o.xmax.epoch == 0) doomed.set(index);
+            }
+            if (doomed.count() == 0) return;
+            try self.dropTypedRoutines(slot, &doomed, snap);
+            try self.reserveWrites(slot, doomed.count());
+            var iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| self.objectDelete(slot, index, snap);
+            iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
         }
 
         /// The name of temporary schema `oid` (pg_temp_N), null for others.
@@ -51210,6 +52521,7 @@ pub fn Database(comptime config: Config) type {
             language_view.csn = self.csn;
             const language_oid = if (definition.language == 1) CO.language_plpgsql else CO.language_sql;
             if (!self.languageUsage(self.session.role, language_oid, language_view)) return self.denied("permission denied for language {s}", .{languageName(language_oid)});
+            if (definition.transform_count != 0) try self.storeTransforms(slot, source, definition, language_oid, 0, language_view);
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
@@ -51285,6 +52597,7 @@ pub fn Database(comptime config: Config) type {
             item.owner = owner;
             item.acl = acl;
             self.createdObject(slot, .routine, index, snap);
+            if (definition.transform_count != 0 or (existing != null and self.routineTransforms(oid, snap).len != 0)) try self.storeTransforms(slot, source, definition, language_oid, oid, snap);
             // ProcedureCreate validates after the row is in (CCI): a body
             // may call the routine itself (round 2, routines lane). A
             // failure undoes the statement.
@@ -52618,6 +53931,11 @@ pub fn Database(comptime config: Config) type {
             };
             if (!drop.cascade) try self.expressionCallers(routine, snap);
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
+            {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                var label: [2 * type_text_bytes + 16]u8 = undefined;
+                try self.dropTransformsOf(slot, routine.oid, std.fmt.bufPrint(&label, "function {s}", .{self.procedureText(routine, &text)}) catch "function", drop.cascade, snap);
+            }
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
@@ -54370,6 +55688,7 @@ pub fn Database(comptime config: Config) type {
                 .collation => CO.class_collation,
                 .opclass => class_opclass,
                 .opfamily => class_opfamily,
+                .transform => CO.class_transform,
                 .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => 1247,
                 else => null,
             };
@@ -57707,6 +59026,18 @@ pub fn Database(comptime config: Config) type {
                     self.objectDelete(slot, found, snap);
                 }
             }
+            // Its TRANSFORM types, and the transforms it implements
+            // (dropRoutine reported them).
+            if (class == .routine) {
+                const oid = self.objects.oidOf(class, index);
+                for (&self.catalog_objects.items, 0..) |*o, position| {
+                    if (o.kind != .routine_transform and o.kind != .transform) continue;
+                    if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                    if (if (o.kind == .routine_transform) o.target != oid else o.flags != oid and @as(u32, @bitCast(o.sub)) != oid) continue;
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, position, snap);
+                }
+            }
             return self.dropObject(slot, class, index, snap);
         }
 
@@ -58961,7 +60292,7 @@ pub fn Database(comptime config: Config) type {
                         .policy => if (std.mem.indexOfScalar(u32, o.roleList(), oid) != null) o.oid else null,
                         .member => if (o.owner == oid and o.grantee != oid and o.target != oid) 0 else null,
                         .default_acl => if (o.oid >= change_log.first_oid and o.grantee == oid and o.target == oid) o.oid else null,
-                        .domain, .enum_type, .composite_type, .range_type, .base_type, .fdw, .server, .publication, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
+                        .domain, .enum_type, .composite_type, .range_type, .base_type, .fdw, .server, .publication, .subscription, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
                         .large_object => if (o.owner == oid) o.oid else null,
                         .user_mapping => if (o.grantee == oid) o.oid else null,
                         else => null,
@@ -59035,6 +60366,7 @@ pub fn Database(comptime config: Config) type {
                         .fdw => self.dependentLine(lines, "owner of foreign-data wrapper {s}", .{o.name.slice()}),
                         .server => self.dependentLine(lines, "owner of server {s}", .{o.name.slice()}),
                         .publication => self.dependentLine(lines, "owner of publication {s}", .{o.name.slice()}),
+                        .subscription => self.dependentLine(lines, "owner of subscription {s}", .{o.name.slice()}),
                         .statistics => self.dependentLine(lines, "owner of statistics object {s}", .{o.name.slice()}),
                         .collation => self.dependentLine(lines, "owner of collation {s}", .{o.name.slice()}),
                         .large_object => self.dependentLine(lines, "owner of large object {d}", .{o.oid}),
@@ -62389,7 +63721,7 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_proc, pg_trigger, pg_rewrite and pg_rules rows.
         fn procRow(sink: *X.RowSink, base: *const [13]Cell) Error!void {
-            return procRowWith(sink, base, false, false, .null_value, null);
+            return procRowWith(sink, base, false, false, .null_value, null, "");
         }
 
         /// An array cell of `element` values.
@@ -62404,7 +63736,7 @@ pub fn Database(comptime config: Config) type {
         /// proallargtypes / proargmodes / proargnames / provariadic of a
         /// user routine, in declaration order (NULL when every parameter
         /// is an unnamed or plain IN one, as in PostgreSQL).
-        const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0 };
+        const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0, transforms: Cell = .null_value };
 
         noinline fn procParameters(routine: *const RC.Routine, types_text: *V.Text, modes_text: *V.Text, names_text: *V.Text) Error!ProcParameters {
             var out: ProcParameters = .{ .defaults = @intCast(routine.default_count) };
@@ -62439,11 +63771,18 @@ pub fn Database(comptime config: Config) type {
         /// A user routine's row also reports RETURNS SETOF (proretset,
         /// prorows 1000), SECURITY DEFINER (B11 wave 4) and its SET clauses
         /// (proconfig, wave 5).
-        noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine) Error!void {
+        noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine, transforms: []const u8) Error!void {
             var all_types: V.Text = .{};
             var modes: V.Text = .{};
             var names: V.Text = .{};
-            const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            var parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            var transform_text: V.Text = .{};
+            if (transforms.len != 0) {
+                var cells: [R.transform_capacity]Cell = undefined;
+                const count = @min(cells.len, transforms.len / 4);
+                for (cells[0..count], 0..) |*cell, index| cell.* = intCell(std.mem.readInt(u32, transforms[4 * index ..][0..4], .little));
+                parameters.transforms = try arrayCell(.oid, cells[0..count], &transform_text);
+            }
             return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0, if (routine) |item| item.leakproof else false);
         }
 
@@ -62467,11 +63806,11 @@ pub fn Database(comptime config: Config) type {
             cells[23..30].* = .{ intCell(parameters.variadic), intCell(parameters.defaults), parameters.all_types, parameters.modes, parameters.names,
                 if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", defaults_oid)) else .null_value, .null_value };
             // Built-in routines return one value, run as invoker, have no
-            // per-routine settings, transforms or planner support callback;
+            // per-routine settings or planner support callback;
             // proleakproof is pg_proc.dat's.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
-                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
+                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), parameters.transforms, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
         }
 
@@ -62507,7 +63846,7 @@ pub fn Database(comptime config: Config) type {
                 };
                 if (callback.outs.len != 0 or callback.names.len != 0) {
                     try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names, callback.retset);
-                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null);
+                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null, "");
             }
         }
 
@@ -62629,7 +63968,7 @@ pub fn Database(comptime config: Config) type {
                 const aggregate = routine.kind == 'a';
                 const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else if (regressNative(routine.language)) c_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine, if (sink.referencesColumn(20)) self.routineTransforms(routine.oid, snapshot) else "");
             }
         }
 

@@ -4671,6 +4671,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_subscription => "CREATE SUBSCRIPTION",
                 .alter_subscription => "ALTER SUBSCRIPTION",
                 .drop_subscription => "DROP SUBSCRIPTION",
+                .create_transform => "CREATE TRANSFORM",
+                .drop_transform => "DROP TRANSFORM",
                 .drop_foreign_table => "DROP FOREIGN TABLE",
                 .create_foreign_table => "CREATE FOREIGN TABLE",
                 .load => "LOAD",

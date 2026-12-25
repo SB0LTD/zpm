@@ -313,6 +313,18 @@ pub fn builtinRoutineName(oid: u32) ?[]const u8 {
     return null;
 }
 
+/// The built-in type a one-argument receive function (`int4recv(internal)`)
+/// reads; null for any other function (arrays and types with a modifier
+/// take the type and the modifier too).
+pub fn receiveFunction(name: []const u8) ?TypeIo {
+    for (io_function_names) |entry| {
+        if (!types.same(entry.name, name)) continue;
+        for (builtin_type_io) |io| if (io.receive == entry.oid and io.modin == 0 and entry.oid != array_io.receive and entry.oid != record_io.receive) return io;
+        return null;
+    }
+    return null;
+}
+
 /// The names of the built-in types' I/O and support functions pg_type
 /// names (typreceive ... typsubscript; PostgreSQL 18.7's pg_proc.dat).
 const io_function_names = [_]struct { oid: u32, name: []const u8 }{
@@ -1114,6 +1126,7 @@ pub const plpgsql_call_handler = "plpgsql_call_handler";
 pub const builtin_callbacks = [_]BuiltinCallback{
     // array_recv: Npgsql tells array types by their typreceive (U-06).
     .{ .oid = 2400, .name = "array_recv", .args = &.{ 2281, 26, 23 }, .result = 2277, .volatility = 's' },
+    .{ .oid = 3839, .name = "pg_identify_object", .args = &.{ 26, 26, 23 }, .result = 2249, .volatility = 's' },
     text_parser.start, text_parser.next, text_parser.end, text_parser.lex_type,
     simple_template.init, simple_template.lexize,
     int4range_canonical, int8range_canonical, daterange_canonical,
@@ -1553,7 +1566,7 @@ const pg_partitioned_table_columns = [_]ViewColumn{
     col("partcollation", types.arrayType(.oid).?), col("partexprs", .text),
 };
 const pg_cast_columns = [_]ViewColumn{ col("oid", .oid), col("castsource", .oid), col("casttarget", .oid), col("castfunc", .oid), col("castcontext", .pg_internal_char), col("castmethod", .pg_internal_char) };
-const pg_transform_columns = [_]ViewColumn{ col("oid", .oid), col("trftype", .oid), col("trflang", .oid), col("trffromsql", .oid), col("trftosql", .oid) };
+const pg_transform_columns = [_]ViewColumn{ col("oid", .oid), col("trftype", .oid), col("trflang", .oid), col("trffromsql", .regproc), col("trftosql", .regproc) };
 const pg_language_columns = [_]ViewColumn{ col("oid", .oid), col("lanname", .name), col("lanowner", .oid), col("lanispl", .boolean), col("lanpltrusted", .boolean), col("lanplcallfoid", .oid), col("laninline", .oid), col("lanvalidator", .oid), col("lanacl", types.arrayType(.aclitem).?) };
 const pg_operator_columns = [_]ViewColumn{
     col("oid", .oid), col("oprname", .name), col("oprnamespace", .oid), col("oprowner", .oid),
@@ -1587,6 +1600,128 @@ const pg_ts_config_map_columns = [_]ViewColumn{
 const pg_ts_config_columns = [_]ViewColumn{
     col("oid", .oid), col("cfgname", .name), col("cfgnamespace", .oid),
     col("cfgowner", .oid), col("cfgparser", .oid),
+};
+
+/// The built-in casts of pg_cast.dat (OID, source, target), for object
+/// addresses, identities and descriptions; the pg_cast view lists the
+/// implemented ones.
+pub const builtin_casts = [_][3]u16{
+    .{ 10000, 20, 21 }, .{ 10001, 20, 23 }, .{ 10002, 20, 700 }, .{ 10003, 20, 701 }, .{ 10004, 20, 1700 },
+    .{ 10005, 21, 20 }, .{ 10006, 21, 23 }, .{ 10007, 21, 700 }, .{ 10008, 21, 701 }, .{ 10009, 21, 1700 },
+    .{ 10010, 23, 20 }, .{ 10011, 23, 21 }, .{ 10012, 23, 700 }, .{ 10013, 23, 701 }, .{ 10014, 23, 1700 },
+    .{ 10015, 700, 20 }, .{ 10016, 700, 21 }, .{ 10017, 700, 23 }, .{ 10018, 700, 701 }, .{ 10019, 700, 1700 },
+    .{ 10020, 701, 20 }, .{ 10021, 701, 21 }, .{ 10022, 701, 23 }, .{ 10023, 701, 700 }, .{ 10024, 701, 1700 },
+    .{ 10025, 1700, 20 }, .{ 10026, 1700, 21 }, .{ 10027, 1700, 23 }, .{ 10028, 1700, 700 }, .{ 10029, 1700, 701 },
+    .{ 10030, 790, 1700 }, .{ 10031, 1700, 790 }, .{ 10032, 23, 790 }, .{ 10033, 20, 790 }, .{ 10034, 23, 16 },
+    .{ 10035, 16, 23 }, .{ 10036, 5069, 28 }, .{ 10037, 20, 26 }, .{ 10038, 21, 26 }, .{ 10039, 23, 26 },
+    .{ 10040, 26, 20 }, .{ 10041, 26, 23 }, .{ 10042, 26, 24 }, .{ 10043, 24, 26 }, .{ 10044, 20, 24 },
+    .{ 10045, 21, 24 }, .{ 10046, 23, 24 }, .{ 10047, 24, 20 }, .{ 10048, 24, 23 }, .{ 10049, 24, 2202 },
+    .{ 10050, 2202, 24 }, .{ 10051, 26, 2202 }, .{ 10052, 2202, 26 }, .{ 10053, 20, 2202 }, .{ 10054, 21, 2202 },
+    .{ 10055, 23, 2202 }, .{ 10056, 2202, 20 }, .{ 10057, 2202, 23 }, .{ 10058, 26, 2203 }, .{ 10059, 2203, 26 },
+    .{ 10060, 20, 2203 }, .{ 10061, 21, 2203 }, .{ 10062, 23, 2203 }, .{ 10063, 2203, 20 }, .{ 10064, 2203, 23 },
+    .{ 10065, 2203, 2204 }, .{ 10066, 2204, 2203 }, .{ 10067, 26, 2204 }, .{ 10068, 2204, 26 }, .{ 10069, 20, 2204 },
+    .{ 10070, 21, 2204 }, .{ 10071, 23, 2204 }, .{ 10072, 2204, 20 }, .{ 10073, 2204, 23 }, .{ 10074, 26, 2205 },
+    .{ 10075, 2205, 26 }, .{ 10076, 20, 2205 }, .{ 10077, 21, 2205 }, .{ 10078, 23, 2205 }, .{ 10079, 2205, 20 },
+    .{ 10080, 2205, 23 }, .{ 10081, 26, 4191 }, .{ 10082, 4191, 26 }, .{ 10083, 20, 4191 }, .{ 10084, 21, 4191 },
+    .{ 10085, 23, 4191 }, .{ 10086, 4191, 20 }, .{ 10087, 4191, 23 }, .{ 10088, 26, 2206 }, .{ 10089, 2206, 26 },
+    .{ 10090, 20, 2206 }, .{ 10091, 21, 2206 }, .{ 10092, 23, 2206 }, .{ 10093, 2206, 20 }, .{ 10094, 2206, 23 },
+    .{ 10095, 26, 3734 }, .{ 10096, 3734, 26 }, .{ 10097, 20, 3734 }, .{ 10098, 21, 3734 }, .{ 10099, 23, 3734 },
+    .{ 10100, 3734, 20 }, .{ 10101, 3734, 23 }, .{ 10102, 26, 3769 }, .{ 10103, 3769, 26 }, .{ 10104, 20, 3769 },
+    .{ 10105, 21, 3769 }, .{ 10106, 23, 3769 }, .{ 10107, 3769, 20 }, .{ 10108, 3769, 23 }, .{ 10109, 25, 2205 },
+    .{ 10110, 1043, 2205 }, .{ 10111, 26, 4096 }, .{ 10112, 4096, 26 }, .{ 10113, 20, 4096 }, .{ 10114, 21, 4096 },
+    .{ 10115, 23, 4096 }, .{ 10116, 4096, 20 }, .{ 10117, 4096, 23 }, .{ 10118, 26, 4089 }, .{ 10119, 4089, 26 },
+    .{ 10120, 20, 4089 }, .{ 10121, 21, 4089 }, .{ 10122, 23, 4089 }, .{ 10123, 4089, 20 }, .{ 10124, 4089, 23 },
+    .{ 10125, 25, 1042 }, .{ 10126, 25, 1043 }, .{ 10127, 1042, 25 }, .{ 10128, 1042, 1043 }, .{ 10129, 1043, 25 },
+    .{ 10130, 1043, 1042 }, .{ 10131, 18, 25 }, .{ 10132, 18, 1042 }, .{ 10133, 18, 1043 }, .{ 10134, 19, 25 },
+    .{ 10135, 19, 1042 }, .{ 10136, 19, 1043 }, .{ 10137, 25, 18 }, .{ 10138, 1042, 18 }, .{ 10139, 1043, 18 },
+    .{ 10140, 25, 19 }, .{ 10141, 1042, 19 }, .{ 10142, 1043, 19 }, .{ 10143, 21, 17 }, .{ 10144, 23, 17 },
+    .{ 10145, 20, 17 }, .{ 10146, 17, 21 }, .{ 10147, 17, 23 }, .{ 10148, 17, 20 }, .{ 10149, 18, 23 },
+    .{ 10150, 23, 18 }, .{ 10151, 194, 25 }, .{ 10152, 3361, 17 }, .{ 10153, 3361, 25 }, .{ 10154, 3402, 17 },
+    .{ 10155, 3402, 25 }, .{ 10156, 5017, 17 }, .{ 10157, 5017, 25 }, .{ 10158, 1082, 1114 }, .{ 10159, 1082, 1184 },
+    .{ 10160, 1083, 1186 }, .{ 10161, 1083, 1266 }, .{ 10162, 1114, 1082 }, .{ 10163, 1114, 1083 }, .{ 10164, 1114, 1184 },
+    .{ 10165, 1184, 1082 }, .{ 10166, 1184, 1083 }, .{ 10167, 1184, 1114 }, .{ 10168, 1184, 1266 }, .{ 10169, 1186, 1083 },
+    .{ 10170, 1266, 1083 }, .{ 10171, 600, 603 }, .{ 10172, 601, 600 }, .{ 10173, 602, 604 }, .{ 10174, 603, 600 },
+    .{ 10175, 603, 601 }, .{ 10176, 603, 604 }, .{ 10177, 603, 718 }, .{ 10178, 604, 600 }, .{ 10179, 604, 602 },
+    .{ 10180, 604, 603 }, .{ 10181, 604, 718 }, .{ 10182, 718, 600 }, .{ 10183, 718, 603 }, .{ 10184, 718, 604 },
+    .{ 10185, 829, 774 }, .{ 10186, 774, 829 }, .{ 10187, 650, 869 }, .{ 10188, 869, 650 }, .{ 10189, 1560, 1562 },
+    .{ 10190, 1562, 1560 }, .{ 10191, 20, 1560 }, .{ 10192, 23, 1560 }, .{ 10193, 1560, 20 }, .{ 10194, 1560, 23 },
+    .{ 10195, 650, 25 }, .{ 10196, 869, 25 }, .{ 10197, 16, 25 }, .{ 10198, 142, 25 }, .{ 10199, 25, 142 },
+    .{ 10200, 650, 1043 }, .{ 10201, 869, 1043 }, .{ 10202, 16, 1043 }, .{ 10203, 142, 1043 }, .{ 10204, 1043, 142 },
+    .{ 10205, 650, 1042 }, .{ 10206, 869, 1042 }, .{ 10207, 16, 1042 }, .{ 10208, 142, 1042 }, .{ 10209, 1042, 142 },
+    .{ 10210, 1042, 1042 }, .{ 10211, 1043, 1043 }, .{ 10212, 1083, 1083 }, .{ 10213, 1114, 1114 }, .{ 10214, 1184, 1184 },
+    .{ 10215, 1186, 1186 }, .{ 10216, 1266, 1266 }, .{ 10217, 1560, 1560 }, .{ 10218, 1562, 1562 }, .{ 10219, 1700, 1700 },
+    .{ 10220, 114, 3802 }, .{ 10221, 3802, 114 }, .{ 10222, 3802, 16 }, .{ 10223, 3802, 1700 }, .{ 10224, 3802, 21 },
+    .{ 10225, 3802, 23 }, .{ 10226, 3802, 20 }, .{ 10227, 3802, 700 }, .{ 10228, 3802, 701 }, .{ 10229, 3904, 4451 },
+    .{ 10230, 3926, 4536 }, .{ 10231, 3906, 4532 }, .{ 10232, 3912, 4535 }, .{ 10233, 3908, 4533 }, .{ 10234, 3910, 4534 },
+};
+
+/// The built-in conversions of pg_conversion.dat (all in pg_catalog), for
+/// object addresses, identities and descriptions.
+pub const builtin_conversions = [_]struct { oid: u32, name: []const u8 }{
+    .{ .oid = 4402, .name = "koi8_r_to_mic" }, .{ .oid = 4403, .name = "mic_to_koi8_r" },
+    .{ .oid = 4404, .name = "iso_8859_5_to_mic" }, .{ .oid = 4405, .name = "mic_to_iso_8859_5" },
+    .{ .oid = 4406, .name = "windows_1251_to_mic" }, .{ .oid = 4407, .name = "mic_to_windows_1251" },
+    .{ .oid = 4408, .name = "windows_866_to_mic" }, .{ .oid = 4409, .name = "mic_to_windows_866" },
+    .{ .oid = 4410, .name = "koi8_r_to_windows_1251" }, .{ .oid = 4411, .name = "windows_1251_to_koi8_r" },
+    .{ .oid = 4412, .name = "koi8_r_to_windows_866" }, .{ .oid = 4413, .name = "windows_866_to_koi8_r" },
+    .{ .oid = 4414, .name = "windows_866_to_windows_1251" }, .{ .oid = 4415, .name = "windows_1251_to_windows_866" },
+    .{ .oid = 4416, .name = "iso_8859_5_to_koi8_r" }, .{ .oid = 4417, .name = "koi8_r_to_iso_8859_5" },
+    .{ .oid = 4418, .name = "iso_8859_5_to_windows_1251" }, .{ .oid = 4419, .name = "windows_1251_to_iso_8859_5" },
+    .{ .oid = 4420, .name = "iso_8859_5_to_windows_866" }, .{ .oid = 4421, .name = "windows_866_to_iso_8859_5" },
+    .{ .oid = 4422, .name = "euc_cn_to_mic" }, .{ .oid = 4423, .name = "mic_to_euc_cn" },
+    .{ .oid = 4424, .name = "euc_jp_to_sjis" }, .{ .oid = 4425, .name = "sjis_to_euc_jp" },
+    .{ .oid = 4426, .name = "euc_jp_to_mic" }, .{ .oid = 4427, .name = "sjis_to_mic" },
+    .{ .oid = 4428, .name = "mic_to_euc_jp" }, .{ .oid = 4429, .name = "mic_to_sjis" },
+    .{ .oid = 4430, .name = "euc_kr_to_mic" }, .{ .oid = 4431, .name = "mic_to_euc_kr" },
+    .{ .oid = 4432, .name = "euc_tw_to_big5" }, .{ .oid = 4433, .name = "big5_to_euc_tw" },
+    .{ .oid = 4434, .name = "euc_tw_to_mic" }, .{ .oid = 4435, .name = "big5_to_mic" },
+    .{ .oid = 4436, .name = "mic_to_euc_tw" }, .{ .oid = 4437, .name = "mic_to_big5" },
+    .{ .oid = 4438, .name = "iso_8859_2_to_mic" }, .{ .oid = 4439, .name = "mic_to_iso_8859_2" },
+    .{ .oid = 4440, .name = "windows_1250_to_mic" }, .{ .oid = 4441, .name = "mic_to_windows_1250" },
+    .{ .oid = 4442, .name = "iso_8859_2_to_windows_1250" }, .{ .oid = 4443, .name = "windows_1250_to_iso_8859_2" },
+    .{ .oid = 4444, .name = "iso_8859_1_to_mic" }, .{ .oid = 4445, .name = "mic_to_iso_8859_1" },
+    .{ .oid = 4446, .name = "iso_8859_3_to_mic" }, .{ .oid = 4447, .name = "mic_to_iso_8859_3" },
+    .{ .oid = 4448, .name = "iso_8859_4_to_mic" }, .{ .oid = 4449, .name = "mic_to_iso_8859_4" },
+    .{ .oid = 4452, .name = "big5_to_utf8" }, .{ .oid = 4453, .name = "utf8_to_big5" },
+    .{ .oid = 4454, .name = "utf8_to_koi8_r" }, .{ .oid = 4455, .name = "koi8_r_to_utf8" },
+    .{ .oid = 4456, .name = "utf8_to_koi8_u" }, .{ .oid = 4457, .name = "koi8_u_to_utf8" },
+    .{ .oid = 4458, .name = "utf8_to_windows_866" }, .{ .oid = 4459, .name = "windows_866_to_utf8" },
+    .{ .oid = 4460, .name = "utf8_to_windows_874" }, .{ .oid = 4461, .name = "windows_874_to_utf8" },
+    .{ .oid = 4462, .name = "utf8_to_windows_1250" }, .{ .oid = 4463, .name = "windows_1250_to_utf8" },
+    .{ .oid = 4464, .name = "utf8_to_windows_1251" }, .{ .oid = 4465, .name = "windows_1251_to_utf8" },
+    .{ .oid = 4466, .name = "utf8_to_windows_1252" }, .{ .oid = 4467, .name = "windows_1252_to_utf8" },
+    .{ .oid = 4468, .name = "utf8_to_windows_1253" }, .{ .oid = 4469, .name = "windows_1253_to_utf8" },
+    .{ .oid = 4470, .name = "utf8_to_windows_1254" }, .{ .oid = 4471, .name = "windows_1254_to_utf8" },
+    .{ .oid = 4472, .name = "utf8_to_windows_1255" }, .{ .oid = 4473, .name = "windows_1255_to_utf8" },
+    .{ .oid = 4474, .name = "utf8_to_windows_1256" }, .{ .oid = 4475, .name = "windows_1256_to_utf8" },
+    .{ .oid = 4476, .name = "utf8_to_windows_1257" }, .{ .oid = 4477, .name = "windows_1257_to_utf8" },
+    .{ .oid = 4478, .name = "utf8_to_windows_1258" }, .{ .oid = 4479, .name = "windows_1258_to_utf8" },
+    .{ .oid = 4480, .name = "euc_cn_to_utf8" }, .{ .oid = 4481, .name = "utf8_to_euc_cn" },
+    .{ .oid = 4482, .name = "euc_jp_to_utf8" }, .{ .oid = 4483, .name = "utf8_to_euc_jp" },
+    .{ .oid = 4484, .name = "euc_kr_to_utf8" }, .{ .oid = 4485, .name = "utf8_to_euc_kr" },
+    .{ .oid = 4486, .name = "euc_tw_to_utf8" }, .{ .oid = 4487, .name = "utf8_to_euc_tw" },
+    .{ .oid = 4488, .name = "gb18030_to_utf8" }, .{ .oid = 4489, .name = "utf8_to_gb18030" },
+    .{ .oid = 4490, .name = "gbk_to_utf8" }, .{ .oid = 4491, .name = "utf8_to_gbk" },
+    .{ .oid = 4492, .name = "utf8_to_iso_8859_2" }, .{ .oid = 4493, .name = "iso_8859_2_to_utf8" },
+    .{ .oid = 4494, .name = "utf8_to_iso_8859_3" }, .{ .oid = 4495, .name = "iso_8859_3_to_utf8" },
+    .{ .oid = 4496, .name = "utf8_to_iso_8859_4" }, .{ .oid = 4497, .name = "iso_8859_4_to_utf8" },
+    .{ .oid = 4498, .name = "utf8_to_iso_8859_9" }, .{ .oid = 4499, .name = "iso_8859_9_to_utf8" },
+    .{ .oid = 4500, .name = "utf8_to_iso_8859_10" }, .{ .oid = 4501, .name = "iso_8859_10_to_utf8" },
+    .{ .oid = 4502, .name = "utf8_to_iso_8859_13" }, .{ .oid = 4503, .name = "iso_8859_13_to_utf8" },
+    .{ .oid = 4504, .name = "utf8_to_iso_8859_14" }, .{ .oid = 4505, .name = "iso_8859_14_to_utf8" },
+    .{ .oid = 4506, .name = "utf8_to_iso_8859_15" }, .{ .oid = 4507, .name = "iso_8859_15_to_utf8" },
+    .{ .oid = 4508, .name = "utf8_to_iso_8859_16" }, .{ .oid = 4509, .name = "iso_8859_16_to_utf8" },
+    .{ .oid = 4510, .name = "utf8_to_iso_8859_5" }, .{ .oid = 4511, .name = "iso_8859_5_to_utf8" },
+    .{ .oid = 4512, .name = "utf8_to_iso_8859_6" }, .{ .oid = 4513, .name = "iso_8859_6_to_utf8" },
+    .{ .oid = 4514, .name = "utf8_to_iso_8859_7" }, .{ .oid = 4515, .name = "iso_8859_7_to_utf8" },
+    .{ .oid = 4516, .name = "utf8_to_iso_8859_8" }, .{ .oid = 4517, .name = "iso_8859_8_to_utf8" },
+    .{ .oid = 4518, .name = "iso_8859_1_to_utf8" }, .{ .oid = 4519, .name = "utf8_to_iso_8859_1" },
+    .{ .oid = 4520, .name = "johab_to_utf8" }, .{ .oid = 4521, .name = "utf8_to_johab" },
+    .{ .oid = 4522, .name = "sjis_to_utf8" }, .{ .oid = 4523, .name = "utf8_to_sjis" },
+    .{ .oid = 4524, .name = "uhc_to_utf8" }, .{ .oid = 4525, .name = "utf8_to_uhc" },
+    .{ .oid = 4526, .name = "euc_jis_2004_to_utf8" }, .{ .oid = 4527, .name = "utf8_to_euc_jis_2004" },
+    .{ .oid = 4528, .name = "shift_jis_2004_to_utf8" }, .{ .oid = 4529, .name = "utf8_to_shift_jis_2004" },
+    .{ .oid = 4530, .name = "euc_jis_2004_to_shift_jis_2004" }, .{ .oid = 4531, .name = "shift_jis_2004_to_euc_jis_2004" },
 };
 
 /// Implemented cataloged casts that have no separately callable function.

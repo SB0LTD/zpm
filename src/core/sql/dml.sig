@@ -100,6 +100,9 @@ pub fn Dml(comptime config: types.Config) type {
             defaults: *const [config.columns]u16,
             generated: *const [config.columns]u16,
             checks: ?*const [config.table_constraints]u16 = null,
+            /// The NOT NULL pass waits (an UPDATE through a partitioned
+            /// table: the row's partition is decided first, ExecUpdateAct).
+            defer_not_null: bool = false,
         };
 
         /// The bound CHECK constraints over an existing row (ALTER TABLE).
@@ -405,7 +408,7 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         /// ExecConstraints' NOT NULL pass over a built row (23502).
-        fn requireNotNull(ctx: *const E.Context, table: *const S.Table, cells: *const E.Row) Error!void {
+        pub fn requireNotNull(ctx: *const E.Context, table: *const S.Table, cells: *const E.Row) Error!void {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
@@ -452,7 +455,7 @@ pub fn Dml(comptime config: types.Config) type {
                 cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
             try computeGenerated(ctx, table, derived, cells);
-            try requireNotNull(ctx, table, cells);
+            if (!derived.defer_not_null) try requireNotNull(ctx, table, cells);
             try checkConstraints(ctx, table, derived, cells);
             ctx.row = old;
         }
@@ -506,9 +509,9 @@ pub fn Dml(comptime config: types.Config) type {
         }
 
         pub fn constrainRow(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
-            for (table.columns[0..table.column_count], 0..) |*column, index| {
+            if (!derived.defer_not_null) for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
-            }
+            };
             try checkConstraints(ctx, table, derived, cells);
         }
 
@@ -516,12 +519,12 @@ pub fn Dml(comptime config: types.Config) type {
         /// columns, then CHECK constraints (PostgreSQL's order).
         pub fn finishRow(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *E.Row) Error!void {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (column.default_kind == .generated) continue;
+                if (column.default_kind == .generated or derived.defer_not_null) continue;
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
             try computeGenerated(ctx, table, derived, cells);
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (column.default_kind != .generated) continue;
+                if (column.default_kind != .generated or derived.defer_not_null) continue;
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
             }
             try checkConstraints(ctx, table, derived, cells);

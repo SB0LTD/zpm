@@ -1223,8 +1223,7 @@ const collation_scenario = [_]Step{
         .{ 0, "\\unchanged", "" },
         // Deviations from PostgreSQL 18.7 (docs/SQL_TEMP.md): a permanent
         // column or view of a temporary collation (natively dropped at the
-        // session end) fails at COMMIT, and domains and types in pg_temp
-        // are 0A000.
+        // session end) fails at COMMIT.
         .{ 0, "CREATE TABLE pcoll (k int, s text COLLATE pg_temp.tcoll_r)", "E:0A000" },
         .{ 0, "CREATE VIEW pcoll_v AS SELECT 'x' COLLATE pg_temp.tcoll_r AS c", "E:0A000" },
         .{ 0, "BEGIN", "C:BEGIN" },
@@ -1235,12 +1234,24 @@ const collation_scenario = [_]Step{
         .{ 0, "CREATE TABLE pcoll (k int, s text COLLATE pg_temp.tcoll_r)", "C:CREATE TABLE" },
         .{ 0, "COMMIT", "E:0A000" },
         .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'pcoll'", "T:count;0 C:SELECT 1" },
-        .{ 0, "CREATE DOMAIN pg_temp.tdom AS int", "E:0A000" },
+        // Domains and types in pg_temp (temp.sql, round 21): a type name
+        // called as a function is a cast, and pg_temp is searched for
+        // neither functions nor casts to a bare name.
+        .{ 0, "CREATE DOMAIN pg_temp.nonempty AS text CHECK (value <> '')", "C:CREATE DOMAIN" },
+        .{ 0, "SELECT nonempty('')", "E:42883" },
+        .{ 0, "SELECT pg_temp.nonempty('')", "E:23514" },
+        .{ 0, "SELECT ''::nonempty", "E:23514" },
+        .{ 0, "SELECT pg_temp.nonempty('a')", "T:nonempty;a C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_type WHERE typname = 'nonempty' AND typnamespace = pg_my_temp_schema()", "T:count;0 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TYPE pg_temp.twophase_type AS (a int)", "C:CREATE TYPE" },
+        .{ 0, "PREPARE TRANSACTION 'twophase_type'", "E:0A000" },
         .{ 0, "\\unchanged", "" },
         // The session end drops its collations and publishes nothing
         .{ 0, "\\disconnect", "" },
         .{ 1, "SELECT count(*) FROM pg_collation WHERE collname LIKE 'tcoll%'", "T:count;0 C:SELECT 1" },
         .{ 1, "SELECT count(*) FROM pg_description WHERE description = 'temp comment'", "T:count;0 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_type WHERE typname IN ('nonempty', 'twophase_type')", "T:count;0 C:SELECT 1" },
         .{ 0, "\\unchanged", "" },
         .{ 1, "DROP COLLATION ucoll", "C:DROP COLLATION" },
         // temp.sql: pg_temp first in the path makes current_schema()
