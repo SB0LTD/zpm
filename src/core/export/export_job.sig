@@ -1,0 +1,1128 @@
+//! One export from start to finish: reads a model (and an adapter), plans the
+//! output files, writes, checks and names them. Memory is one buffer the
+//! caller gives; the model itself is streamed.
+const std = @import("std");
+const catalog = @import("catalog.sig");
+const convert = @import("convert.sig");
+const disk = @import("disk.sig");
+const gguf = @import("gguf_header.sig");
+const imatrix = @import("imatrix.sig");
+const json = @import("json_view.sig");
+const keys = @import("model_keys.sig");
+const lora = @import("lora.sig");
+const map = @import("model_map.sig");
+const mix = @import("mix.sig");
+const partial = @import("partial_file.sig");
+const quantize = @import("quantize.sig");
+const storage = @import("storage.sig");
+const db = @import("db_file");
+const pull = @import("json_pull");
+const Sha256 = @import("sha256").Sha256;
+const Out = convert.Out;
+const Type = quantize.Type;
+pub const Quality = mix.Quality;
+
+/// Raise when the bytes of an output change, so that half-written files from
+/// an older version are not continued.
+const version = "sbai export 1";
+
+pub const Method = enum {
+    /// The whole model as GGUF, an adapter merged in.
+    gguf,
+    /// The whole model as safetensors in 16 or 32 bits, an adapter merged in.
+    merged,
+    /// Only the adapter, as GGUF.
+    adapter_gguf,
+    /// Only the adapter: its files copied.
+    adapter,
+};
+
+pub const Options = struct {
+    /// Folder with config.json and safetensors, or a GGUF file.
+    source: []const u8,
+    adapter: ?[]const u8 = null,
+    /// Folder to write into; made when its parent exists.
+    output: []const u8,
+    /// Start of the file names and the model's name in the file.
+    name: []const u8,
+    method: Method = .gguf,
+    qualities: []const Quality = &.{.q4_k_m},
+    /// For `merged`: the number type, or null to keep each tensor's own.
+    weights: ?Type = null,
+    importance: ?[]const u8 = null,
+    /// Largest size of one file; 0 for a single file (safetensors: 5 GB).
+    split_bytes: u64 = 0,
+    replace: bool = false,
+    @"resume": bool = true,
+    verify: bool = true,
+    /// Allows making new types from weights that are already rounded.
+    requantize: bool = false,
+    /// Leaves out the extra prediction layers.
+    drop_extra: bool = false,
+    /// Only plan: sizes and types are reported, nothing is written.
+    plan_only: bool = false,
+    threads: u32 = 8,
+};
+
+pub const Phase = enum { loading, exporting, verifying, complete, failed, cancelled };
+pub const Event = struct {
+    phase: Phase,
+    stage: []const u8 = "",
+    /// Output "file" of "files"; a split set counts as one.
+    file: u32 = 0,
+    files: u32 = 0,
+    done: u64 = 0,
+    total: u64 = 0,
+};
+pub const Watcher = struct {
+    context: *anyopaque,
+    report: *const fn (*anyopaque, *const Event) void,
+    /// Something the user should know that does not stop the export.
+    note: *const fn (*anyopaque, []const u8) void,
+    /// A finished file and its size; `planned` when nothing was written.
+    output: *const fn (*anyopaque, path: []const u8, bytes: u64, planned: bool) void,
+    stop: *const fn (*anyopaque) bool,
+};
+
+pub const Error = error{
+    AlreadyQuantized,
+    AdapterIntoGguf,
+    AdapterNeeded,
+    SourceNotModel,
+    TypeNotForThis,
+    OutputIsSource,
+    OutputFolder,
+    VerifyFailed,
+    EmptyTensor,
+    BadName,
+    NothingChosen,
+} || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
+
+pub const Job = struct {
+    options: Options,
+    space: *storage.Storage,
+    watcher: Watcher,
+    base: catalog.Catalog = .{},
+    adapter: ?lora.Adapter = null,
+    matrix: ?imatrix.Matrix = null,
+    tables: *quantize.Tables = undefined,
+    config: ?map.Config = null,
+    map_result: ?map.Map = null,
+    /// Metadata shared by all files of the job.
+    prelude: []const u8 = "",
+    prelude_keys: u64 = 0,
+    /// What an error is about: a tensor, setting or path.
+    trouble: []const u8 = "",
+    event: Event = .{ .phase = .loading },
+    stopped: bool = false,
+
+    pub fn init(options: Options, space: *storage.Storage, watcher: Watcher) Job {
+        return .{ .options = options, .space = space, .watcher = watcher };
+    }
+
+    /// Does the whole export. On an error `describe` tells what went wrong;
+    /// unfinished files are gone, files finished before stay.
+    pub fn run(j: *Job) Error!void {
+        defer j.close();
+        j.all() catch |err| {
+            j.event.phase = if (err == error.Cancelled) .cancelled else .failed;
+            j.findTrouble();
+            return err;
+        };
+    }
+    fn all(j: *Job) Error!void {
+        const o = &j.options;
+        for ([_]?[]const u8{ o.source, o.adapter, o.output, o.importance }) |p| if (p) |path| {
+            j.trouble = path;
+            try disk.checkPath(path);
+        };
+        if (o.name.len == 0 or o.name.len > 200 or std.mem.indexOfAny(u8, o.name, "/\\:*?\"<>|") != null) {
+            j.trouble = o.name;
+            return error.BadName;
+        }
+        for (o.name) |ch| if (ch < 32) return error.BadName;
+        j.trouble = "";
+        j.stage("Reading the model");
+        switch (o.method) {
+            .gguf => try j.runGguf(),
+            .merged => try j.runMerged(),
+            .adapter_gguf => try j.runAdapterGguf(),
+            .adapter => try j.runAdapterCopy(),
+        }
+        j.event.phase = .complete;
+        j.event.stage = "Done";
+        j.watcher.report(j.watcher.context, &j.event);
+    }
+
+    fn close(j: *Job) void {
+        j.base.close();
+        if (j.adapter) |*a| a.close();
+        if (j.matrix) |*m| m.close();
+    }
+    /// The part that failed knows the name.
+    fn findTrouble(j: *Job) void {
+        if (j.trouble.len != 0) return;
+        if (j.adapter) |*a| if (a.trouble.len != 0) {
+            j.trouble = a.trouble;
+            return;
+        };
+        if (j.matrix) |*m| if (m.trouble.len != 0) {
+            j.trouble = m.trouble;
+            return;
+        };
+        if (j.base.trouble.len != 0) {
+            j.trouble = j.base.trouble;
+        } else if (j.config) |*c| j.trouble = c.trouble;
+    }
+    fn stage(j: *Job, text: []const u8) void {
+        j.event.stage = text;
+        j.watcher.report(j.watcher.context, &j.event);
+    }
+    fn note(j: *Job, comptime format: []const u8, args: anytype) Error!void {
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        j.watcher.note(j.watcher.context, try j.space.print(format, args));
+    }
+    fn checkStop(j: *Job) Error!void {
+        if (j.watcher.stop(j.watcher.context)) return error.Cancelled;
+    }
+    fn step(raw: *anyopaque, bytes: u64) bool {
+        const j: *Job = @ptrCast(@alignCast(raw));
+        j.event.done += bytes;
+        j.watcher.report(j.watcher.context, &j.event);
+        return j.watcher.stop(j.watcher.context);
+    }
+
+    // ---- reading ----
+
+    fn isGguf(path: []const u8) bool {
+        return path.len > 5 and std.ascii.eqlIgnoreCase(path[path.len - 5 ..], ".gguf");
+    }
+    fn openCheckpoint(j: *Job) Error!void {
+        const o = &j.options;
+        if (isGguf(o.source)) return error.SourceNotModel;
+        try j.base.openFolder(o.source, j.space);
+        if (o.adapter) |folder| {
+            j.adapter = .{};
+            try j.adapter.?.open(folder, &j.base, j.space);
+            const a = &j.adapter.?;
+            const mine = lastPart(a.base_name);
+            const theirs = lastPart(o.source);
+            if (mine.len != 0 and !std.ascii.eqlIgnoreCase(mine, theirs)) try j.note("The adapter was trained on \"{s}\"; it is being applied to \"{s}\". All shapes fit.", .{ mine, theirs });
+        }
+        try j.checkStop();
+    }
+    fn readConfig(j: *Job) Error!void {
+        const path = try j.space.print("{s}/config.json", .{j.options.source});
+        j.trouble = path;
+        const text = try catalog.readText(path, j.space);
+        j.config = try map.Config.read(text, &j.trouble);
+        j.trouble = "";
+        j.map_result = try map.build(&j.base, &j.config.?, j.options.drop_extra, &j.trouble, j.space);
+    }
+    fn lastPart(path: []const u8) []const u8 {
+        const p = std.mem.trimEnd(u8, path, "/\\");
+        return p[if (std.mem.lastIndexOfAny(u8, p, "/\\")) |i| i + 1 else 0..];
+    }
+
+    fn startPrelude(j: *Job) Error!gguf.Builder {
+        // Twice what the largest vocabularies need.
+        const room = try j.space.take(u8, @min(64 << 20, (j.space.bytes.len - j.space.used) / 4));
+        return gguf.Builder.init(room);
+    }
+    fn endPrelude(j: *Job, b: *gguf.Builder) Error!void {
+        if (b.failed) |err| return err;
+        j.prelude = b.buf[24..b.len];
+        j.prelude_keys = b.keys;
+    }
+
+    // ---- GGUF of a model ----
+
+    fn runGguf(j: *Job) Error!void {
+        const o = &j.options;
+        if (o.qualities.len == 0) return error.NothingChosen;
+        var outs: []const Out = &.{};
+        var model = mix.Model{ .blocks = 0 };
+        var b: gguf.Builder = undefined;
+        if (isGguf(o.source)) {
+            if (o.adapter != null) return error.AdapterIntoGguf;
+            try j.base.openGguf(o.source, 256 << 20, j.space);
+            outs = try j.outsOfGguf(&model);
+            b = try j.startPrelude();
+            for (j.base.gguf.?.keys) |*k| {
+                if (std.mem.eql(u8, k.name, "general.file_type") or std.mem.eql(u8, k.name, "general.quantization_version") or std.mem.eql(u8, k.name, "general.alignment") or std.mem.startsWith(u8, k.name, "split.")) continue;
+                if (o.importance != null and std.mem.startsWith(u8, k.name, "quantize.imatrix.")) continue;
+                b.copyKey(k);
+            }
+        } else {
+            try j.openCheckpoint();
+            try j.readConfig();
+            const c = &j.config.?;
+            const m = &j.map_result.?;
+            outs = m.tensors;
+            const kv: u32 = @intCast(try c.size("num_key_value_heads"));
+            model = .{
+                .blocks = m.blocks,
+                .heads = @intCast(try c.size("num_attention_heads")),
+                // The mixing rule looks at the first layer only.
+                .kv_heads = if (c.arch == .lfm3 and std.mem.eql(u8, c.layerType(0) orelse "", "conv")) 0 else kv,
+                .experts = if (c.any(&.{ "num_local_experts", "num_experts" })) |v| std.math.cast(u32, v.int() orelse 0) orelse 0 else 0,
+            };
+            const sampling: ?json.Value = if (catalog.readText(try j.space.print("{s}/generation_config.json", .{o.source}), j.space)) |text| json.Value.parse(text) else |_| null;
+            b = try j.startPrelude();
+            try keys.writeModel(&b, c, m, &j.base, o.name, sampling, j.space);
+            j.trouble = "";
+            try keys.writeTokenizer(&b, c, o.adapter, o.source, &j.trouble, j.space);
+            j.trouble = "";
+            if (m.skipped > 0) try j.note("{d} tensors for pictures, sound or left-out layers are not part of a text model file.", .{m.skipped});
+            if (c.arch == .lfm3) for (o.qualities) |q| switch (q) {
+                .q4_k_m, .q4_k_s, .q6_k => {},
+                else => try j.note("The built-in LFM3 engine runs Q4_K and Q6_K files; {s} files are for other programs.", .{q.label()}),
+            } else for (o.qualities) |q| switch (q.base()) {
+                .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs => try j.note("The built-in engines cannot read {s} files; they are for other programs.", .{q.label()}),
+                else => {},
+            };
+        }
+        if (o.importance) |path| {
+            j.matrix = .{};
+            try j.matrix.?.open(path, j.space);
+            const m = &j.matrix.?;
+            b.string("quantize.imatrix.file", lastPart(path));
+            if (m.dataset.len != 0) b.string("quantize.imatrix.dataset", lastPart(m.dataset));
+            b.number("quantize.imatrix.entries_count", u32, m.count);
+            if (m.chunks) |n| b.number("quantize.imatrix.chunks_count", u32, n);
+        }
+        try j.endPrelude(&b);
+        for (outs) |*t| {
+            if (std.mem.eql(u8, t.name, "output.weight")) model.tied = false;
+            if (mix.isValue(t.name)) model.value_tensors += 1;
+        }
+
+        // Plan every file before the first byte is written.
+        const types = try j.space.take([]Type, o.qualities.len);
+        for (types, o.qualities) |*list, q| list.* = try j.chooseTypes(outs, q, model);
+        try j.writeSet(outs, types, false);
+    }
+
+    fn outsOfGguf(j: *Job, model: *mix.Model) Error![]const Out {
+        const h = &j.base.gguf.?;
+        const arch = if (h.find("general.architecture")) |k| k.str() orelse "" else "";
+        const names = [_][]const u8{ "block_count", "attention.head_count", "attention.head_count_kv", "expert_count" };
+        const into = [_]*u32{ &model.blocks, &model.heads, &model.kv_heads, &model.experts };
+        for (names, into) |name, place| {
+            const k = h.find(try j.space.print("{s}.{s}", .{ arch, name })) orelse continue;
+            var v = k.unsigned();
+            if (k.items()) |list| {
+                var it = list;
+                v = it.nextUnsigned();
+            }
+            place.* = std.math.cast(u32, v orelse 0) orelse 0;
+        }
+        const outs = try j.space.take(Out, j.base.tensors.len);
+        for (outs, j.base.tensors, 0..) |*out, *t, i| {
+            const piece = try j.space.take(convert.Piece, 1);
+            piece[0] = .{ .tensor = @intCast(i), .rows = t.rows() };
+            out.* = .{ .name = t.name, .n_dims = t.n_dims, .pieces = piece };
+            for (0..t.n_dims) |d| out.dims[d] = t.shape[t.n_dims - 1 - d];
+        }
+        std.mem.sortUnstable(Out, outs, {}, struct {
+            fn less(_: void, a: Out, b: Out) bool {
+                return mix.before(a.name, b.name);
+            }
+        }.less);
+        return outs;
+    }
+
+    fn sourceType(j: *Job, t: *const Out) ?Type {
+        if (t.pieces.len == 0) return null;
+        return j.base.tensors[t.pieces[0].tensor].type;
+    }
+
+    fn chooseTypes(j: *Job, outs: []const Out, q: Quality, model: mix.Model) Error![]Type {
+        const from_gguf = j.base.gguf != null;
+        const list = try j.space.take(Type, outs.len);
+        var mixer = mix.Mixer{ .quality = q, .model = model, .importance = j.matrix != null };
+        for (outs, list) |*t, *kind| {
+            const source = j.sourceType(t);
+            const now: Type = if (from_gguf) source.? else if (mix.staysFull(t.name, t.n_dims)) .f32 else if (!q.base().quantized()) q.base() else if (source == .bf16) .bf16 else .f16;
+            kind.* = if (now == .f32 and !from_gguf) .f32 else mixer.pick(t.name, t.cols(), if (t.dims[3] > 1) 4 else if (t.dims[2] > 1) 3 else if (t.dims[1] > 1) 2 else 1, now);
+            if (from_gguf and kind.* != source.? and source.?.quantized() and !j.options.requantize) {
+                j.trouble = t.name;
+                return error.AlreadyQuantized;
+            }
+            if (mix.needsImportance(q, t.name, kind.*) and j.matrix == null) {
+                j.trouble = q.label();
+                return error.ImportanceNeeded;
+            }
+        }
+        return list;
+    }
+
+    // ---- GGUF of an adapter ----
+
+    fn runAdapterGguf(j: *Job) Error!void {
+        const o = &j.options;
+        if (o.adapter == null) return error.AdapterNeeded;
+        if (o.qualities.len == 0) return error.NothingChosen;
+        for (o.qualities) |q| switch (q) {
+            .q8_0, .f16, .bf16, .f32 => {},
+            else => {
+                j.trouble = q.label();
+                return error.TypeNotForThis;
+            },
+        };
+        try j.openCheckpoint();
+        try j.readConfig();
+        const a = &j.adapter.?;
+        if (a.dora) {
+            a.trouble = "DoRA magnitudes";
+            return error.AdapterNotForGguf;
+        }
+        if (a.replacements > 0) {
+            a.trouble = "fully trained modules (modules_to_save)";
+            return error.AdapterNotForGguf;
+        }
+        const outs = try j.space.take(Out, a.targets.len * 2 + 2);
+        var n: usize = 0;
+        var covered: usize = 0;
+        var low: u32 = std.math.maxInt(u32);
+        var high: u32 = 0;
+        for (j.map_result.?.tensors) |*t| {
+            const rank = try a.rankOf(t) orelse continue;
+            if (n + 2 > outs.len) return error.AdapterNotForGguf;
+            for (t.pieces) |p| if (a.target(p.tensor) != null) {
+                covered += 1;
+            };
+            const turned = if (a.target(t.pieces[0].tensor)) |x| x.embedding else false;
+            outs[n] = .{ .name = try j.space.print("{s}.lora_a", .{t.name}), .n_dims = 2, .pieces = t.pieces, .columns = t.columns, .half = .a, .dims = if (turned) .{ rank, t.rows(), 1, 1 } else .{ t.cols(), rank, 1, 1 } };
+            outs[n + 1] = .{ .name = try j.space.print("{s}.lora_b", .{t.name}), .n_dims = 2, .pieces = t.pieces, .half = .b, .dims = .{ rank, if (turned) t.cols() else t.rows(), 1, 1 } };
+            a.largest = @max(a.largest, std.math.cast(usize, @max(outs[n].count(), outs[n + 1].count())) orelse return error.WorkspaceFull);
+            n += 2;
+            low = @min(low, rank);
+            high = @max(high, rank);
+        }
+        a.largest *= 2;
+        a.trouble = "";
+        if (n == 0 or covered != a.targets.len) {
+            a.trouble = "layers outside the text model";
+            return error.AdapterNotForGguf;
+        }
+        if (low != high) try j.note("Ranks run from {d} to {d}. Programs that expect one rank for all layers may refuse the file.", .{ low, high });
+        var b = try j.startPrelude();
+        b.string("general.architecture", j.config.?.arch.name());
+        b.string("general.type", "adapter");
+        b.string("adapter.type", "lora");
+        b.string("general.name", o.name);
+        b.number("adapter.lora.alpha", f32, a.alpha);
+        try j.endPrelude(&b);
+        const types = try j.space.take([]Type, o.qualities.len);
+        for (types, o.qualities) |*list, q| {
+            list.* = try j.space.take(Type, n);
+            for (list.*, outs[0..n]) |*kind, *t| kind.* = if (t.cols() % q.base().blockLen() == 0) q.base() else .f16;
+        }
+        try j.writeSet(outs[0..n], types, true);
+    }
+
+    // ---- writing GGUF ----
+
+    const Part = struct { first: usize, end: usize, header: []const u8, infos: []gguf.TensorInfo, sizes: []u64, bytes: u64, path: []const u8 };
+
+    fn planParts(j: *Job, outs: []const Out, types: []const Type, stem: []const u8, q: Quality) Error![]Part {
+        const limit = if (j.options.split_bytes == 0) std.math.maxInt(u64) else j.options.split_bytes;
+        // Where each file ends.
+        var count: usize = 0;
+        var ends: [catalog.max_files]usize = undefined;
+        var held: u64 = j.prelude.len;
+        var first: usize = 0;
+        for (outs, types, 0..) |*t, kind, i| {
+            const size = std.mem.alignForward(u64, try kind.rowBytes(t.cols()) * t.rows(), gguf.default_alignment) + t.name.len + 60;
+            if (held + size > limit and i > first) {
+                if (count + 1 == ends.len) return error.TooManyFiles;
+                ends[count] = i;
+                count += 1;
+                first = i;
+                held = 0;
+            }
+            held += size;
+        }
+        ends[count] = outs.len;
+        count += 1;
+        const parts = try j.space.take(Part, count);
+        first = 0;
+        for (parts, ends[0..count], 0..) |*part, end, no| {
+            const infos = try j.space.take(gguf.TensorInfo, end - first);
+            const sizes = try j.space.take(u64, end - first + 1);
+            var at: u64 = 0;
+            for (infos, sizes[1..], outs[first..end], types[first..end]) |*info, *size, *t, kind| {
+                info.* = .{ .name = t.name, .dims = t.dims, .n_dims = t.n_dims, .type = kind, .offset = at };
+                size.* = std.mem.alignForward(u64, try info.byteSize(), gguf.default_alignment);
+                at += size.*;
+            }
+            var b = gguf.Builder.init(try j.space.take(u8, j.prelude.len + 1024 + 160 * infos.len));
+            if (no == 0) {
+                b.raw(j.prelude);
+                b.keys += j.prelude_keys;
+                b.number("general.quantization_version", u32, 2);
+                b.number("general.file_type", u32, q.fileType());
+            }
+            if (count > 1) {
+                b.number("split.no", u16, @intCast(no));
+                b.number("split.count", u16, @intCast(count));
+                b.number("split.tensors.count", i32, @intCast(outs.len));
+            }
+            for (infos) |*info| {
+                j.trouble = info.name;
+                b.tensor(info);
+                if (b.failed) |err| return err;
+            }
+            j.trouble = "";
+            const header = try b.finish();
+            sizes[0] = header.len;
+            const path = if (count == 1) try j.space.print("{s}/{s}.gguf", .{ j.options.output, stem }) else try j.space.print("{s}/{s}-{d:0>5}-of-{d:0>5}.gguf", .{ j.options.output, stem, no + 1, count });
+            part.* = .{ .first = first, .end = end, .header = header, .infos = infos, .sizes = sizes, .bytes = header.len + at, .path = path };
+            first = end;
+        }
+        return parts;
+    }
+
+    fn stemOf(j: *Job, q: Quality, is_adapter: bool) Error![]const u8 {
+        return j.space.print("{s}{s}-{s}", .{ j.options.name, if (is_adapter) "-lora" else "", q.label() });
+    }
+
+    fn writeSet(j: *Job, outs: []const Out, types: []const []Type, is_adapter: bool) Error!void {
+        const o = &j.options;
+        if (outs.len == 0) return error.SourceNotModel;
+        const sets = try j.space.take([]Part, types.len);
+        var total: u64 = 0;
+        for (sets, types, o.qualities) |*parts, list, q| {
+            parts.* = try j.planParts(outs, list, try j.stemOf(q, is_adapter), q);
+            for (parts.*) |*p| total += p.bytes;
+        }
+        j.event = .{ .phase = .exporting, .files = @intCast(sets.len), .total = total };
+        if (o.plan_only) {
+            for (sets) |parts| for (parts) |*p| j.watcher.output(j.watcher.context, p.path, p.bytes, true);
+            return;
+        }
+        try j.prepareFolder();
+        var have: u64 = 0;
+        for (sets) |parts| for (parts) |*p| {
+            try j.checkTarget(p.path);
+            have += leftBehind(p.path, j.space);
+        };
+        try j.checkSpace(total -| have);
+        var importance_size: u64 = 0;
+        var widest: u64 = 0;
+        for (outs) |*t| {
+            widest = @max(widest, t.cols());
+            for (t.pieces) |p| widest = @max(widest, j.base.tensors[p.tensor].cols());
+            if (t.dims[1] > 1) importance_size = @max(importance_size, t.dims[0] * t.dims[2] * t.dims[3]);
+        }
+        j.tables = &(try j.space.take(quantize.Tables, 1))[0];
+        j.tables.ready = false;
+        for (types) |list| for (list) |kind| if (kind.needsTables() and !j.tables.ready) {
+            j.stage("Building search tables");
+            j.tables.build();
+        };
+        var converter = try convert.Converter.init(&j.base, if (j.adapter) |*a| a else null, j.tables, o.threads, widest, j.space);
+        const importance = try j.space.take(f32, if (j.matrix == null) 0 else std.math.cast(usize, importance_size) orelse return error.WorkspaceFull);
+        for (sets, types, o.qualities, 1..) |parts, list, q, no| {
+            j.event.file = @intCast(no);
+            j.event.phase = .exporting;
+            const mark = j.space.mark();
+            defer j.space.release(mark);
+            const files = try j.space.take(partial.Partial, parts.len);
+            for (files) |*f| f.* = .{};
+            errdefer for (files) |*f| f.discard();
+            for (files, parts) |*f, *part| {
+                const key = try j.jobKey(part.header, outs[part.first..part.end]);
+                var sections = try j.open(f, part.path, &key, part.sizes);
+                if (sections == 0) {
+                    try f.write(part.header);
+                    j.event.done += part.header.len;
+                    sections = 1;
+                }
+                for (outs[part.first..part.end], list[part.first..part.end], part.infos, part.sizes[1..], 1..) |*t, kind, *info, size, section| {
+                    if (section < sections) continue;
+                    j.stage(t.name);
+                    j.trouble = t.name;
+                    var weights: ?[]const f32 = null;
+                    if (j.matrix) |*m| if (kind.quantized() and t.n_dims >= 2) {
+                        const room = importance[0..@intCast(t.dims[0] * t.dims[2] * t.dims[3])];
+                        weights = m.get(t.name, room) catch |err| if (err == error.ImportanceSize and std.mem.eql(u8, t.name, "token_embd.weight")) null else return err;
+                        if (weights == null and mix.needsImportance(q, t.name, kind)) return error.ImportanceNeeded;
+                    };
+                    const bytes = try info.byteSize();
+                    try converter.write(t, kind, weights, f, @intCast(size - bytes), .{ .context = j, .step = &step });
+                    j.trouble = "";
+                }
+                if (o.verify) try j.verifyGguf(f, part);
+                try f.seal();
+            }
+            for (files, parts) |*f, *part| {
+                try f.publish();
+                f.name_len = .{ 0, 0 };
+                j.watcher.output(j.watcher.context, part.path, part.bytes, false);
+            }
+        }
+    }
+
+    fn open(j: *Job, f: *partial.Partial, path: []const u8, key: *const [32]u8, sizes: []const u64) Error!usize {
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        const scratch = try j.space.take(u8, 1 << 20);
+        j.trouble = path;
+        const sections = try f.open(path, key, sizes, .{ .replace = j.options.replace, .@"resume" = j.options.@"resume" }, scratch);
+        j.trouble = "";
+        if (sections > 0) try j.note("Going on with {s}: {d} of {d} parts were already written.", .{ lastPart(path), sections, sizes.len });
+        for (sizes[0..sections]) |s| j.event.done += s;
+        return sections;
+    }
+
+    fn verifyGguf(j: *Job, f: *partial.Partial, part: *const Part) Error!void {
+        const phase = j.event.phase;
+        j.event.phase = .verifying;
+        defer j.event.phase = phase;
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        j.trouble = part.path;
+        const back = try j.space.take(u8, part.header.len);
+        try f.readBack(0, back);
+        const h = try gguf.read(back, part.bytes, j.space);
+        if (h.data != part.header.len or h.tensors.len != part.infos.len) return error.VerifyFailed;
+        for (h.tensors, part.infos) |*a, *b| {
+            if (!std.mem.eql(u8, a.name, b.name) or a.type != b.type or a.offset != b.offset or !std.mem.eql(u64, &a.dims, &b.dims)) return error.VerifyFailed;
+        }
+        const room = try j.space.take(u8, 8 << 20);
+        var at: u64 = part.header.len;
+        for (part.infos, part.sizes[1..], 1..) |*info, size, section| {
+            j.stage(info.name);
+            j.trouble = info.name;
+            const whole = info.type.blockBytes();
+            try j.verifySection(f, section, at, size, try info.byteSize(), room[0 .. room.len / whole * whole], info.type);
+            at += size;
+        }
+        j.trouble = "";
+    }
+    /// Reads one section back: its checksum, and that no block holds broken
+    /// numbers.
+    fn verifySection(j: *Job, f: *partial.Partial, section: usize, start: u64, size: u64, data: u64, room: []u8, kind: ?Type) Error!void {
+        var hash = std.hash.Wyhash.init(0);
+        var at: u64 = 0;
+        while (at < size) {
+            const n: usize = @intCast(@min(room.len, size - at));
+            try f.readBack(start + at, room[0..n]);
+            hash.update(room[0..n]);
+            if (kind) |k| if (at < data) quantize.checkBytes(k, room[0..@intCast(@min(n, data - at))]) catch return error.VerifyFailed;
+            at += n;
+            try j.checkStop();
+        }
+        if (hash.final() != try f.sectionHash(section)) return error.VerifyFailed;
+    }
+
+    /// A fingerprint of everything that decides the bytes of a file: its
+    /// header, and samples of every source tensor, adapter and matrix.
+    fn jobKey(j: *Job, header: []const u8, outs: []const Out) Error![32]u8 {
+        var h = Sha256.init();
+        h.update(version);
+        h.update(header);
+        for (outs) |*t| {
+            for (t.pieces) |*p| try sample(&h, &j.base, p.tensor, p.first);
+            if (t.beside) |b| try sample(&h, &j.base, b, 0);
+        }
+        if (j.adapter) |*a| {
+            for (a.files.tensors, 0..) |_, i| try sample(&h, &a.files, @intCast(i), 0);
+            for (a.targets) |*t| h.update(std.mem.asBytes(&t.scale));
+        }
+        if (j.options.importance) |path| {
+            h.update(path);
+            var f = db.File.openReadShared(path) catch return error.MissingFile;
+            defer f.close();
+            const size = f.length() catch return error.FileReadFailed;
+            h.update(std.mem.asBytes(&size));
+            var bytes: [65536]u8 = undefined;
+            for ([_]u64{ 0, size / 2, size -| bytes.len }) |at| h.update(bytes[0 .. partial.readAll(&f, at, &bytes) catch return error.FileReadFailed]);
+        }
+        return h.final();
+    }
+    fn sample(h: *Sha256, files: *catalog.Catalog, index: u32, row: u64) Error!void {
+        const t = &files.tensors[index];
+        h.update(std.mem.asBytes(&t.bytes));
+        var bytes: [2048]u8 = undefined;
+        const n: usize = @intCast(@min(t.bytes, bytes.len));
+        const start = if (t.rows() == 0) 0 else t.bytes / t.rows() * row;
+        for ([_]u64{ start, t.bytes / 2 }) |at| {
+            try files.read(index, @min(at, t.bytes - n), bytes[0..n]);
+            h.update(bytes[0..n]);
+        }
+    }
+
+    // ---- places ----
+
+    fn prepareFolder(j: *Job) Error!void {
+        if (disk.makeFolder(j.options.output)) return;
+        j.trouble = j.options.output;
+        return error.OutputFolder;
+    }
+    fn samePath(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            const p = if (x == '\\') '/' else std.ascii.toLower(x);
+            const q = if (y == '\\') '/' else std.ascii.toLower(y);
+            if (p != q) return false;
+        }
+        return true;
+    }
+    fn checkTarget(j: *Job, path: []const u8) Error!void {
+        j.trouble = path;
+        for (j.base.file_names) |n| if (samePath(n, path)) return error.OutputIsSource;
+        if (j.adapter) |*a| for (a.files.file_names) |n| if (samePath(n, path)) return error.OutputIsSource;
+        if (!j.options.replace and partial.exists(path)) return error.OutputExists;
+        j.trouble = "";
+    }
+    fn leftBehind(path: []const u8, space: *storage.Storage) u64 {
+        const mark = space.mark();
+        defer space.release(mark);
+        var f = db.File.openReadShared(space.print("{s}.partial", .{path}) catch return 0) catch return 0;
+        defer f.close();
+        return f.length() catch 0;
+    }
+    fn checkSpace(j: *Job, need: u64) Error!void {
+        const free = disk.freeSpace(j.options.output) orelse return j.note("The free space on this disk could not be read.", .{});
+        if (free >= need + partial.spare) return;
+        j.trouble = try j.space.print("{d} MB needed, {d} MB free", .{ (need + partial.spare) >> 20, free >> 20 });
+        return error.NotEnoughSpace;
+    }
+
+    // ---- safetensors ----
+
+    fn runMerged(j: *Job) Error!void {
+        const o = &j.options;
+        if (o.weights) |w| switch (w) {
+            .f16, .bf16, .f32 => {},
+            else => {
+                j.trouble = w.label();
+                return error.TypeNotForThis;
+            },
+        };
+        try j.openCheckpoint();
+        const config_path = try j.space.print("{s}/config.json", .{o.source});
+        const config_text = try catalog.readText(config_path, j.space);
+        const config = json.Value.parse(config_text) orelse {
+            j.trouble = config_path;
+            return error.ModelConfigBad;
+        };
+        if (config.has("quantization_config") or config.get("text_config") != null and config.get("text_config").?.has("quantization_config")) {
+            j.trouble = "quantization_config";
+            return error.ModelQuantized;
+        }
+        const n = j.base.tensors.len;
+        const order = try j.space.take(u32, n);
+        for (order, 0..) |*x, i| x.* = @intCast(i);
+        std.mem.sortUnstable(u32, order, j.base.tensors, struct {
+            fn less(list: []catalog.Tensor, a: u32, b: u32) bool {
+                return if (list[a].file != list[b].file) list[a].file < list[b].file else list[a].offset < list[b].offset;
+            }
+        }.less);
+        const outs = try j.space.take(Out, n);
+        const kinds = try j.space.take(Type, n);
+        const bytes = try j.space.take(u64, n);
+        var total: u64 = 0;
+        var widest: u64 = 1;
+        for (order, outs, kinds, bytes) |index, *out, *kind, *size| {
+            const t = &j.base.tensors[index];
+            const piece = try j.space.take(convert.Piece, 1);
+            piece[0] = .{ .tensor = index, .rows = t.rows() };
+            const number: ?Type = if (t.type) |k| switch (k) {
+                .f32, .f16, .bf16, .f64 => k,
+                else => null,
+            } else null;
+            out.* = .{ .name = t.name, .n_dims = 2, .dims = .{ t.cols(), t.rows(), 1, 1 }, .pieces = piece, .raw = number == null };
+            kind.* = if (number) |k| o.weights orelse k else .i8;
+            size.* = if (number == null) t.bytes else try kind.rowBytes(t.count());
+            if (size.* == 0) {
+                j.trouble = t.name;
+                return error.EmptyTensor;
+            }
+            widest = @max(widest, t.cols());
+            total += size.*;
+        }
+        const limit = if (o.split_bytes == 0) 5_000_000_000 else o.split_bytes;
+        var ends: [catalog.max_files]usize = undefined;
+        var count: usize = 0;
+        var held: u64 = 0;
+        for (bytes, 0..) |size, i| {
+            if (held > 0 and held + size > limit) {
+                if (count + 1 == ends.len) return error.TooManyFiles;
+                ends[count] = i;
+                count += 1;
+                held = 0;
+            }
+            held += size;
+        }
+        ends[count] = n;
+        count += 1;
+
+        const files = try j.space.take(partial.Partial, count);
+        const paths = try j.space.take([]const u8, count);
+        const headers = try j.space.take([]const u8, count);
+        const sections = try j.space.take([]u64, count);
+        var first: usize = 0;
+        var sum_all: u64 = 0;
+        var names: usize = 0;
+        for (outs) |*t| names += t.name.len * 6 + 200;
+        for (files, paths, headers, sections, ends[0..count], 1..) |*f, *path, *header, *sizes, end, no| {
+            f.* = .{};
+            path.* = if (count == 1) try j.space.print("{s}/model.safetensors", .{o.output}) else try j.space.print("{s}/model-{d:0>5}-of-{d:0>5}.safetensors", .{ o.output, no, count });
+            header.* = try j.tensorHeader(order[first..end], outs[first..end], kinds[first..end], bytes[first..end]);
+            sizes.* = try j.space.take(u64, end - first + 1);
+            sizes.*[0] = header.len;
+            @memcpy(sizes.*[1..], bytes[first..end]);
+            for (sizes.*) |s| sum_all += s;
+            first = end;
+        }
+        j.event = .{ .phase = .exporting, .files = @intCast(count), .total = sum_all };
+        if (o.plan_only) {
+            for (paths, sections) |path, sizes| {
+                var sum: u64 = 0;
+                for (sizes) |s| sum += s;
+                j.watcher.output(j.watcher.context, path, sum, true);
+            }
+            return;
+        }
+        try j.prepareFolder();
+        if (samePath(std.mem.trimEnd(u8, o.output, "/\\"), std.mem.trimEnd(u8, o.source, "/\\"))) {
+            j.trouble = o.output;
+            return error.OutputIsSource;
+        }
+        var have: u64 = 0;
+        for (paths) |p| {
+            try j.checkTarget(p);
+            have += leftBehind(p, j.space);
+        }
+        try j.checkSpace(sum_all -| have);
+        j.tables = &(try j.space.take(quantize.Tables, 1))[0];
+        j.tables.ready = false;
+        var converter = try convert.Converter.init(&j.base, if (j.adapter) |*a| a else null, j.tables, o.threads, widest, j.space);
+        errdefer for (files) |*f| f.discard();
+        first = 0;
+        for (files, paths, headers, sections, ends[0..count], 1..) |*f, path, header, sizes, end, no| {
+            j.event.file = @intCast(no);
+            const key = try j.jobKey(header, outs[first..end]);
+            var section = try j.open(f, path, &key, sizes);
+            if (section == 0) {
+                try f.write(header);
+                j.event.done += header.len;
+                section = 1;
+            }
+            for (outs[first..end], kinds[first..end], 1..) |*t, kind, i| {
+                if (i < section) continue;
+                j.stage(t.name);
+                j.trouble = t.name;
+                try converter.write(t, kind, null, f, 0, .{ .context = j, .step = &step });
+                j.trouble = "";
+            }
+            if (o.verify) {
+                j.event.phase = .verifying;
+                const mark = j.space.mark();
+                defer j.space.release(mark);
+                const room = try j.space.take(u8, 8 << 20);
+                var at: u64 = 0;
+                for (sizes, 0..) |size, i| {
+                    j.trouble = if (i == 0) path else outs[first + i - 1].name;
+                    j.stage(j.trouble);
+                    const kind: ?Type = if (i == 0 or outs[first + i - 1].raw) null else kinds[first + i - 1];
+                    try j.verifySection(f, i, at, size, size, room, kind);
+                    at += size;
+                }
+                try f.seal();
+                var check: catalog.Catalog = .{};
+                defer check.close();
+                check.openList(&.{try j.space.print("{s}.partial", .{path})}, j.space) catch return error.VerifyFailed;
+                if (check.tensors.len != end - first) return error.VerifyFailed;
+                for (order[first..end], kinds[first..end], bytes[first..end]) |index, kind, size| {
+                    const t = &j.base.tensors[index];
+                    const c = &check.tensors[check.find(t.name) orelse return error.VerifyFailed];
+                    if (c.bytes != size or !std.mem.eql(u64, c.dims(), t.dims()) or (c.type != kind and t.type == c.type and t.type != null and t.type.? != .i8 and kind != .i8)) return error.VerifyFailed;
+                }
+                j.trouble = "";
+                j.event.phase = .exporting;
+            } else try f.seal();
+            first = end;
+        }
+        for (files, paths, sections) |*f, path, sizes| {
+            try f.publish();
+            f.name_len = .{ 0, 0 };
+            var sum: u64 = 0;
+            for (sizes) |s| sum += s;
+            j.watcher.output(j.watcher.context, path, sum, false);
+        }
+        if (count > 1) {
+            const room = try j.space.take(u8, names + 1024);
+            var w = pull.Writer.init(room);
+            w.beginObject();
+            w.key("metadata");
+            w.beginObject();
+            w.key("total_size");
+            w.int(std.math.cast(i64, total) orelse return error.BadIndexFile);
+            w.endObject();
+            w.key("weight_map");
+            w.beginObject();
+            first = 0;
+            for (paths, ends[0..count]) |path, end| {
+                for (outs[first..end]) |*t| w.field(t.name, lastPart(path));
+                first = end;
+            }
+            w.endObject();
+            w.endObject();
+            if (w.overflow) return error.WorkspaceFull;
+            try j.small("model.safetensors.index.json", w.bytes());
+        }
+        try j.small("config.json", try j.withType(config_text));
+        for (side_files) |name| try j.copySide(name);
+    }
+
+    const side_files = [_][]const u8{ "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt", "tokenizer.model", "chat_template.jinja", "chat_template.json", "preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json" };
+
+    fn dtypeName(kind: Type) []const u8 {
+        return switch (kind) {
+            .f16 => "F16",
+            .bf16 => "BF16",
+            .f64 => "F64",
+            else => "F32",
+        };
+    }
+    /// The size field and JSON list at the start of a safetensors file.
+    fn tensorHeader(j: *Job, order: []const u32, outs: []const Out, kinds: []const Type, bytes: []const u64) Error![]const u8 {
+        var need: usize = 256;
+        for (outs) |*t| need += t.name.len * 6 + 220;
+        const room = try j.space.take(u8, need);
+        var w = pull.Writer.init(room[8..]);
+        w.beginObject();
+        w.key("__metadata__");
+        w.beginObject();
+        w.field("format", "pt");
+        w.endObject();
+        var at: u64 = 0;
+        for (order, outs, kinds, bytes) |index, *t, kind, size| {
+            const source = &j.base.tensors[index];
+            w.key(t.name);
+            w.beginObject();
+            w.field("dtype", if (t.raw) source.kind else dtypeName(kind));
+            w.key("shape");
+            w.beginArray();
+            for (source.dims()) |d| w.int(@intCast(d));
+            w.endArray();
+            w.key("data_offsets");
+            w.beginArray();
+            w.int(@intCast(at));
+            at += size;
+            w.int(@intCast(at));
+            w.endArray();
+            w.endObject();
+        }
+        w.endObject();
+        if (w.overflow) return error.WorkspaceFull;
+        const len = std.mem.alignForward(usize, w.bytes().len, 8);
+        if (len + 8 > room.len) return error.WorkspaceFull;
+        @memset(room[8 + w.bytes().len ..][0 .. len - w.bytes().len], ' ');
+        std.mem.writeInt(u64, room[0..8], len, .little);
+        return room[0 .. len + 8];
+    }
+
+    /// config.json with the number type the files now have.
+    fn withType(j: *Job, text: []const u8) Error![]const u8 {
+        const kind = j.options.weights orelse return text;
+        const word = switch (kind) {
+            .f16 => "float16",
+            .bf16 => "bfloat16",
+            else => "float32",
+        };
+        const out = try j.space.take(u8, text.len * 2 + 16);
+        var len: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const key: usize = if (std.mem.startsWith(u8, text[i..], "\"torch_dtype\"")) 13 else if (std.mem.startsWith(u8, text[i..], "\"dtype\"")) 7 else 0;
+            if (key != 0) {
+                var k = i + key;
+                while (k < text.len and (std.ascii.isWhitespace(text[k]) or text[k] == ':')) k += 1;
+                const old = for ([_][]const u8{ "\"float16\"", "\"bfloat16\"", "\"float32\"" }) |v| {
+                    if (std.mem.startsWith(u8, text[k..], v)) break v;
+                } else "";
+                if (old.len != 0) {
+                    const piece = std.fmt.bufPrint(out[len..], "{s}\"{s}\"", .{ text[i..k], word }) catch return error.WorkspaceFull;
+                    len += piece.len;
+                    i = k + old.len;
+                    continue;
+                }
+            }
+            if (len == out.len) return error.WorkspaceFull;
+            out[len] = text[i];
+            len += 1;
+            i += 1;
+        }
+        return out[0..len];
+    }
+
+    /// Writes a small file under a temporary name and then puts it in place.
+    fn small(j: *Job, name: []const u8, bytes: []const u8) Error!void {
+        const path = try j.space.print("{s}/{s}", .{ j.options.output, name });
+        try j.checkTarget(path);
+        const temp = try j.space.print("{s}.partial", .{path});
+        if (partial.exists(temp)) try db.remove(temp);
+        var f = try db.File.createExclusive(temp);
+        errdefer db.remove(temp) catch {};
+        {
+            defer f.close();
+            try f.appendAll(bytes);
+            try f.sync();
+        }
+        try db.replaceAtomic(temp, path);
+        j.watcher.output(j.watcher.context, path, bytes.len, false);
+    }
+    /// The adapter's own tokenizer files win: training may have added tokens.
+    fn copySide(j: *Job, name: []const u8) Error!void {
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        for ([_]?[]const u8{ j.options.adapter, j.options.source }) |folder| {
+            const text = catalog.readText(try j.space.print("{s}/{s}", .{ folder orelse continue, name }), j.space) catch |err| switch (err) {
+                error.MissingFile => continue,
+                else => return err,
+            };
+            return j.small(name, text);
+        }
+    }
+
+    fn runAdapterCopy(j: *Job) Error!void {
+        const folder = j.options.adapter orelse return error.AdapterNeeded;
+        j.trouble = folder;
+        // Opened first so that a broken adapter is not passed on.
+        var files: catalog.Catalog = .{};
+        defer files.close();
+        const weights = try j.space.print("{s}/adapter_model.safetensors", .{folder});
+        try files.openList(&.{weights}, j.space);
+        const config = try catalog.readText(try j.space.print("{s}/adapter_config.json", .{folder}), j.space);
+        if (json.Value.parse(config) == null) return error.AdapterConfigBad;
+        const size = files.file_sizes[0];
+        const path = try j.space.print("{s}/adapter_model.safetensors", .{j.options.output});
+        j.event = .{ .phase = .exporting, .file = 1, .files = 1, .total = size };
+        if (j.options.plan_only) return j.watcher.output(j.watcher.context, path, size, true);
+        try j.prepareFolder();
+        j.trouble = path;
+        if (samePath(path, weights)) return error.OutputIsSource;
+        try j.checkTarget(path);
+        try j.checkSpace(size -| leftBehind(path, j.space));
+        var h = Sha256.init();
+        h.update(version);
+        for (0..files.tensors.len) |i| try sample(&h, &files, @intCast(i), 0);
+        const key = h.final();
+        const sizes = [_]u64{size};
+        var f = partial.Partial{};
+        errdefer f.discard();
+        if (try j.open(&f, path, &key, &sizes) == 0) {
+            const room = try j.space.take(u8, 8 << 20);
+            var at: u64 = 0;
+            while (at < size) {
+                const n: usize = @intCast(@min(room.len, size - at));
+                if ((partial.readAll(&files.files[0], at, room[0..n]) catch return error.FileReadFailed) != n) return error.FileReadFailed;
+                try f.write(room[0..n]);
+                if (step(j, n)) return error.Cancelled;
+                at += n;
+            }
+        }
+        if (j.options.verify) {
+            const room = try j.space.take(u8, 8 << 20);
+            try j.verifySection(&f, 0, 0, size, size, room, null);
+        }
+        try f.seal();
+        try f.publish();
+        f.name_len = .{ 0, 0 };
+        j.watcher.output(j.watcher.context, path, size, false);
+        try j.small("adapter_config.json", config);
+        for ([_][]const u8{ "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "chat_template.jinja" }) |name| {
+            const mark = j.space.mark();
+            defer j.space.release(mark);
+            const text = catalog.readText(try j.space.print("{s}/{s}", .{ folder, name }), j.space) catch |err| if (err == error.MissingFile) continue else return err;
+            try j.small(name, text);
+        }
+    }
+};
+
+/// Size before an export starts: 16 bit size times bits per weight over 16.
+pub fn estimate(parameters: u64, q: Quality) u64 {
+    return @intFromFloat(@as(f64, @floatFromInt(parameters)) * q.bits() / 8);
+}
+
+/// One plain sentence for an error.
+pub fn describe(err: Error) []const u8 {
+    return switch (err) {
+        error.Cancelled => "Cancelled. Unfinished files were removed.",
+        error.AlreadyQuantized => "This GGUF is already quantized. Making another type from it rounds rounded numbers again; start from the 16 bit model, or allow requantizing.",
+        error.AdapterIntoGguf => "An adapter cannot be merged into a GGUF file here. Quantized weights are already rounded, often more coarsely than the adapter's changes, and would be rounded a second time. Use the 16 bit safetensors model as the base, or export the adapter as its own GGUF.",
+        error.ModelQuantized => "The base model is stored quantized. Merging or converting would build on rounded weights; use the 16 bit version of the model.",
+        error.AdapterNeeded => "This method needs an adapter.",
+        error.AdapterNotForGguf => "This adapter cannot be written as a GGUF adapter; merge it into the model instead.",
+        error.AdapterConfigBad => "adapter_config.json is missing a setting or holds a wrong one.",
+        error.AdapterKindUnsupported => "Only LoRA adapters can be exported.",
+        error.AdapterFeatureUnsupported => "The adapter uses a feature that cannot be merged.",
+        error.AdapterTensorUnknown => "The adapter changes a layer this base model does not have. Is it the right base model?",
+        error.AdapterHalfMissing => "The adapter file is incomplete: a layer's partner tensor is missing.",
+        error.AdapterShapeWrong => "The adapter does not fit this base model: sizes differ.",
+        error.AdapterRankWrong => "The adapter's tensors do not have the rank its settings state.",
+        error.AdapterTypeUnreadable => "The adapter holds numbers that cannot be used.",
+        error.ImportanceNeeded => "This type needs an importance matrix, and there is none for this tensor.",
+        error.ImportanceBad => "This is not a readable importance matrix.",
+        error.ImportanceSize => "The importance matrix was made for a different model: sizes differ.",
+        error.ImportanceNotFinite => "The importance matrix holds broken numbers.",
+        error.ModelConfigBad => "A setting is missing or wrong in config.json.",
+        error.ModelUnsupported => "Models of this kind cannot be converted yet.",
+        error.ModelTensorMissing, error.MissingTensor => "The model files are incomplete: a tensor is missing.",
+        error.ModelTensorUnknown => "The model has a tensor this converter does not know, so the result could be wrong.",
+        error.ModelShapeWrong => "A tensor does not have the size the settings state.",
+        error.TokenizerMissing => "tokenizer.json is missing.",
+        error.TokenizerBad => "The tokenizer files cannot be read.",
+        error.TokenizerUnsupported => "Only BPE tokenizers can be converted.",
+        error.SourceNotModel, error.NoModelFiles => "No model was found there.",
+        error.NothingChosen => "No type was chosen.",
+        error.TypeNotForThis => "This type cannot be used with this export method.",
+        error.OutputIsSource => "The output would replace its own source.",
+        error.OutputExists => "The output file exists already.",
+        error.OutputBusy => "Another program, or another export, has the output file open.",
+        error.OutputFolder => "The output folder could not be made.",
+        error.NotEnoughSpace => "There is not enough free space.",
+        error.VerifyFailed => "The written file did not pass the check and was removed.",
+        error.EmptyTensor => "The model has a tensor without numbers.",
+        error.NonFiniteWeight => "The weights hold broken numbers (not a number, or endless).",
+        error.PathEmpty, error.PathTooLong, error.PathPartTooLong, error.PathHasControl, error.PathGoesUp, error.BadName => "This path or name cannot be used.",
+        error.MissingFile => "A file is missing.",
+        error.FileReadFailed => "A file could not be read.",
+        error.WorkspaceFull, error.HeaderTooLarge, error.RowTooLong => "The model needs more working memory than was given.",
+        error.ThreadsFailed => "Worker threads could not be started.",
+        error.BadSafetensors, error.BadIndexFile, error.DuplicateTensor => "The safetensors files are damaged.",
+        error.NotGguf, error.BadGguf, error.HeaderCut, error.BadSplitSet => "The GGUF file is damaged.",
+        error.UnsupportedGgufVersion, error.UnknownTensorType, error.SourceTypeUnreadable => "The file uses a format this version cannot read.",
+        else => "The export failed.",
+    };
+}
+
+test "export_job: estimate and paths" {
+    try std.testing.expectEqual(@as(u64, 8_500_000_000), estimate(8_000_000_000, .q8_0));
+    try std.testing.expect(Job.samePath("C:\\A\\b.gguf", "c:/a/B.gguf"));
+    try std.testing.expectEqualStrings("Qwen", Job.lastPart("C:/m/Qwen/"));
+}
+
+test "export_job: a full disk is found before anything is written" {
+    const Quiet = struct {
+        fn report(_: *anyopaque, _: *const Event) void {}
+        fn note(_: *anyopaque, _: []const u8) void {}
+        fn output(_: *anyopaque, _: []const u8, _: u64, _: bool) void {}
+        fn stop(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var bytes: [8192]u8 = undefined;
+    var space = storage.Storage.init(&bytes);
+    var nothing: u8 = 0;
+    var j = Job.init(.{ .source = "model", .output = ".", .name = "m" }, &space, .{ .context = &nothing, .report = &Quiet.report, .note = &Quiet.note, .output = &Quiet.output, .stop = &Quiet.stop });
+    try std.testing.expectError(error.NotEnoughSpace, j.checkSpace(1 << 60));
+    try std.testing.expect(std.mem.indexOf(u8, j.trouble, "MB needed") != null);
+}
