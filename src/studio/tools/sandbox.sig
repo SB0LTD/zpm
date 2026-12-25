@@ -13,8 +13,9 @@
 //! What a confined program still can do: read Windows and Program Files and
 //! whatever else on the disk is open to "ALL APPLICATION PACKAGES", use the
 //! processor up to its limits, and fill its own folder up to `written`.
-//! Not tested: whether a name lookup it asks Windows for leaves the computer
-//! (the lookup is made by a system service, not by the program).
+//! Services of Windows can not be used as a messenger either: name lookups
+//! and network shares are refused before anything is sent, which `prove`
+//! checks with a resolver of its own on this computer.
 //!
 //! No user file's permissions are changed. A file the user granted is copied
 //! into the run's `in` folder, which the program can read and not write.
@@ -34,6 +35,10 @@ pub const Proof = enum {
     input_is_read_only,
     no_loopback,
     no_outside_network,
+    /// Windows' name service does not ask anything on its behalf.
+    no_name_lookups,
+    /// Nor does the part of Windows that opens network shares.
+    no_shares,
     memory,
     processes,
     /// Neither a detached child nor one that asks to leave the job survives.
@@ -212,6 +217,8 @@ pub const Sandbox = struct {
     python_len: usize = 0,
     /// Full paths the user chose, tried before the usual folders.
     python_choices: []const []const u8 = &.{},
+    /// Ends `prove` early; the test has not been passed then.
+    stop: ?*const Cancel = null,
 
     /// Run code in `workspace`. Blocks; use a tool thread. The output is
     /// valid until the next run.
@@ -497,7 +504,38 @@ pub const Sandbox = struct {
         }
         self.put(.no_outside_network, tcp.refused(10013) and dropped_all, tcp.value);
 
+        // A name server of our own on this computer: the lookup made outside
+        // must reach it and the one from inside must not. When another
+        // program has the port, only the refusal is looked at. "RPC server
+        // unavailable" (1722) or "denied" (5): the service was not reached,
+        // so nobody was asked. Nothing leaves the computer either way.
+        const names = Win.socket(2, 2, 17);
+        defer _ = Win.closesocket(names);
+        var here: [16]u8 = @splat(0);
+        here[0] = 2;
+        here[3] = 53;
+        here[4] = 127;
+        here[7] = 1;
+        const listening = Win.bind(names, &here, here.len) == 0;
+        var one: u32 = 1;
+        _ = Win.ioctlsocket(names, @bitCast(@as(u32, 0x8004667e)), &one);
+        var asked_outside = !listening;
+        if (listening) {
+            _ = try t.outside(&.{ "lookup", "outside.sbai.test", "127.0.0.1" });
+            asked_outside = questions(names) > 0;
+        }
+        const lookup = try t.ask(&.{ "lookup", "inside.sbai.test", "127.0.0.1" }, .{ .time_ms = 20_000 });
+        child.sleepMs(100);
+        self.put(.no_name_lookups, asked_outside and (lookup.refused(1722) or lookup.refused(5)) and questions(names) == 0, lookup.value);
+        // 65: network access denied, before any address is looked at. This
+        // computer's own share is there for everyone else.
+        const share = try t.ask(&.{ "read", "\\\\127.0.0.1\\pipe\\srvsvc" }, .{ .time_ms = 20_000 });
+        self.put(.no_shares, share.refused(65) or share.refused(5), share.value);
+
+        // Above what the program takes only to be there: its static memory counts.
+        t.spare = own_read.result.peak_memory;
         const memory = try t.ask(&.{ "memory", "64" }, .{ .memory = 32 << 20 });
+        t.spare = 5 * own_read.result.peak_memory;
         self.put(.memory, !memory.yes and memory.answered and memory.value > 0 and memory.value < 32, memory.value);
         const spawn = try t.ask(&.{ "spawn", "6" }, .{ .processes = 4 });
         self.put(.processes, !spawn.yes and spawn.answered and spawn.value < 4, spawn.value);
@@ -538,6 +576,8 @@ pub const Sandbox = struct {
     };
 
     const Trial = struct {
+        /// Allowed on top of each limit: static memory of the program itself.
+        spare: u64 = 4 << 30,
         box: *Sandbox,
         space: *const Workspace,
         program: []const u8,
@@ -548,7 +588,10 @@ pub const Sandbox = struct {
             var args: [6][]const u8 = undefined;
             args[0] = t.flag;
             @memcpy(args[1..][0..what.len], what);
-            const run_request: Run = .{ .language = .command, .code = "", .limits = limits };
+            var run_request: Run = .{ .language = .command, .code = "", .limits = limits };
+            run_request.limits.memory += t.spare;
+            run_request.cancel = t.box.stop;
+            if (t.box.stop) |c| if (c.requested()) return error.Cancelled;
             return read(try t.box.start(t.space, .{ .program = t.program, .args = args[0 .. what.len + 1], .directory = t.work }, run_request));
         }
         /// The same program with no container around it.
@@ -600,6 +643,14 @@ fn ipOut() u32 {
     var table: [23]u32 = @splat(0);
     _ = Win.GetIpStatistics(&table);
     return table[9];
+}
+
+/// Datagrams that have arrived at a socket that does not wait.
+fn questions(socket: usize) usize {
+    var n: usize = 0;
+    var buf: [2048]u8 = undefined;
+    while (Win.recv(socket, &buf, buf.len, 0) > 0) n += 1;
+    return n;
 }
 
 /// A folder open to this user, the system and the container only; nothing is
@@ -722,6 +773,11 @@ fn unicodeString(text: [:0]const u16) UnicodeString {
 
 const ObjectAttributes = extern struct { size: u32 = 48, root: ?*anyopaque = null, name: ?*UnicodeString = null, flags: u32 = 0, security: ?*anyopaque = null, quality: ?*anyopaque = null };
 const Win = struct {
+    extern "ws2_32" fn socket(c_int, c_int, c_int) callconv(.winapi) usize;
+    extern "ws2_32" fn closesocket(usize) callconv(.winapi) c_int;
+    extern "ws2_32" fn bind(usize, *const anyopaque, c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn ioctlsocket(usize, c_long, *u32) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(usize, [*]u8, c_int, c_int) callconv(.winapi) c_int;
     extern "iphlpapi" fn GetIpStatistics(*[23]u32) callconv(.winapi) u32;
     extern "ntdll" fn NtCreateDirectoryObject(*?*anyopaque, u32, *ObjectAttributes) callconv(.winapi) i32;
     extern "ntdll" fn NtCreateSymbolicLinkObject(*?*anyopaque, u32, *ObjectAttributes, *UnicodeString) callconv(.winapi) i32;

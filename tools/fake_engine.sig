@@ -12,6 +12,9 @@
 //!   /long N         N tokens of text
 //!   /say TEXT       TEXT as the model's raw output, markers included
 //!   /tool           a call of the first tool offered
+//!   /steps A        A, B and so on, divided by lines of three hyphens, as
+//!   ---             the raw output of the answers that follow: one for each
+//!   B               turn of a reply with tools, then as usual
 //!   /error          the engine fails while it answers, and goes on
 //!   /crash          the engine faults while it answers
 //!   /exit N         the engine ends with that code while it answers
@@ -174,6 +177,7 @@ pub const Backend = struct {
         const message = seen[from..to];
         const argument = if (std.mem.indexOfScalar(u8, message, ' ')) |at| message[at + 1 ..] else "";
         const count = std.fmt.parseInt(usize, argument[0 .. std.mem.indexOfScalar(u8, argument, ' ') orelse argument.len], 10) catch 0;
+        if (toolStep(seen)) |text| return self.say(text);
         if (std.mem.startsWith(u8, message, "/long")) {
             self.long = self.script_len + count;
         } else if (std.mem.startsWith(u8, message, "/say ")) {
@@ -195,6 +199,19 @@ pub const Backend = struct {
                 self.exit_code = @truncate(count);
             }
         }
+    }
+
+    /// The piece of the newest /steps whose turn it is.
+    fn toolStep(seen: []const u8) ?[]const u8 {
+        const open = "\xf8user\n/steps ";
+        const from = (std.mem.lastIndexOf(u8, seen, open) orelse return null) + open.len;
+        const to = std.mem.indexOfScalarPos(u8, seen, from, 0xf9) orelse seen.len;
+        // The answer that begins now has its opening already.
+        const turn = std.mem.count(u8, seen[to..], "\xf8assistant\n");
+        if (turn == 0) return null;
+        var it = std.mem.splitSequence(u8, seen[from..to], "\n---\n");
+        for (1..turn) |_| _ = it.next() orelse return null;
+        return it.next();
     }
 
     fn say(self: *Backend, text: []const u8) void {

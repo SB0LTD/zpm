@@ -53,6 +53,31 @@ pub fn run(args: []const []const u8) u8 {
         if (Win.connect(s, &address, 16) != 0) return no(@intCast(Win.WSAGetLastError()));
         return ok(0);
     }
+    if (is(op, "lookup")) {
+        // Args: name, address of the name server, "-" for the system's own.
+        // Asked through Windows, whose service may answer for the program.
+        var request: Lookup = .{ .name = wide(arg, &path), .options = 0x8 | 0x80 | 0x800 | 0x1000 };
+        var servers: Servers = .{};
+        if (args.len > 2 and !is(args[2], "-")) {
+            var parts = std.mem.splitScalar(u8, args[2], '.');
+            for (servers.address[4..8]) |*b| b.* = @intCast(number(parts.next() orelse "0"));
+            request.servers = &servers;
+            request.options |= 0x40;
+        } else request.options = 0;
+        var answer: Answer = .{};
+        const code = Win.DnsQueryEx(&request, &answer, null);
+        if (code != 0) return no(code);
+        if (answer.status != 0) return no(answer.status);
+        return ok(0);
+    }
+    if (is(op, "name")) {
+        // The way most programs look a name up.
+        var data: [512]u8 align(8) = undefined;
+        if (Win.WSAStartup(0x0202, &data) != 0) return no(1);
+        var list: ?*anyopaque = null;
+        const code = Win.GetAddrInfoW(wide(arg, &path), null, null, &list);
+        return if (code == 0) ok(0) else no(@bitCast(code));
+    }
     if (is(op, "memory")) {
         // One MiB at a time, touched, until refused.
         var got: u32 = 0;
@@ -175,6 +200,20 @@ fn commandLine(_: std.process.Init.Minimal, out: *[8][]const u8) []const []const
     return out[0..n];
 }
 
+/// DNS_QUERY_REQUEST, DNS_ADDR_ARRAY with one address, DNS_QUERY_RESULT.
+const Lookup = extern struct { version: u32 = 1, name: [*:0]const u16, kind: u16 = 1, options: u64, servers: ?*Servers = null, interface: u32 = 0, done: ?*anyopaque = null, context: ?*anyopaque = null };
+const Servers = extern struct {
+    max: u32 = 1,
+    count: u32 = 1,
+    tag: u32 = 0,
+    family: u16 = 2,
+    word: u16 = 0,
+    rest: [4]u32 = @splat(0),
+    address: [32]u8 = .{2} ++ @as([31]u8, @splat(0)),
+    user: [8]u32 = @splat(0),
+};
+const Answer = extern struct { version: u32 = 1, status: u32 = 0, options: u64 = 0, records: ?*anyopaque = null, reserved: ?*anyopaque = null };
+
 const invalid: *anyopaque = @ptrFromInt(std.math.maxInt(usize));
 const Win = struct {
     extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]const u16;
@@ -188,6 +227,8 @@ const Win = struct {
     extern "kernel32" fn OpenProcess(u32, c_int, u32) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
     extern "kernel32" fn CreateProcessW(?[*:0]const u16, [*:0]u16, ?*anyopaque, ?*anyopaque, c_int, u32, ?*anyopaque, ?[*:0]const u16, *anyopaque, *anyopaque) callconv(.winapi) c_int;
+    extern "dnsapi" fn DnsQueryEx(*Lookup, *Answer, ?*anyopaque) callconv(.winapi) u32;
+    extern "ws2_32" fn GetAddrInfoW([*:0]const u16, ?[*:0]const u16, ?*anyopaque, *?*anyopaque) callconv(.winapi) c_int;
     extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) c_int;
     extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
     extern "ws2_32" fn socket(c_int, c_int, c_int) callconv(.winapi) usize;

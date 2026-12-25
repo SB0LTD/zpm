@@ -140,6 +140,9 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         parser: repair.Parser = .{},
         scratch: [text_bytes]u8 = undefined,
         located: Located = .{},
+        /// The user's own words about the call they refuse next; set before
+        /// `poll`, used once.
+        denial: []const u8 = "",
 
         pub fn init(self: *Self, rules: *PolicyType, tools: []const Tool, locator: Locator, options: Options) void {
             self.rules = rules;
@@ -268,7 +271,12 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
                             self.question = 0;
                             self.waited_ms += now - self.asked_ms;
                             self.rules.audit.note(self.callOf(tool, row, now), .{ .answer = .deny, .why = row.decision.?.why, .risk = row.decision.?.risk }, .answered, row.repaired);
-                            if (!self.settle(row, .denied, "The user did not allow this call. It did not run. Go on without it.", now)) return self.finish(.out_of_room);
+                            var words: [1200]u8 = undefined;
+                            const plain = "The user did not allow this call. It did not run. Go on without it.";
+                            const said = services.text.utf8Prefix(self.denial, 1000);
+                            const sentence = if (said.len == 0) plain else std.fmt.bufPrint(&words, "The user did not allow this call. It did not run. The user says: {s}", .{said}) catch plain;
+                            self.denial = "";
+                            if (!self.settle(row, .denied, sentence, now)) return self.finish(.out_of_room);
                             return self.next(now);
                         },
                         .allowed => |request| {

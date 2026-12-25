@@ -328,7 +328,7 @@ fn flip(ui: *Ui, value: *bool) void {
 }
 
 pub fn checkbox(ui: *Ui, rect: Rect, key: []const u8, str: []const u8, value: *bool, o: CheckOptions) bool {
-    const i = ui.interact(rect, key, .{ .role = .checkbox, .label = str, .value = if (o.mixed) "mixed" else "", .disabled = o.disabled, .tip = o.tip, .checked = value.* });
+    const i = ui.interact(rect, key, .{ .role = .checkbox, .label = if (o.name.len > 0) o.name else str, .value = if (o.mixed) "mixed" else "", .disabled = o.disabled, .tip = o.tip, .checked = value.* });
     if (i.clicked) flip(ui, value);
     if (!i.visible) return i.clicked;
     const t = ui.theme;

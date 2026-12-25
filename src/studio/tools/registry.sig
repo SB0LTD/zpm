@@ -312,6 +312,13 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "remember", .title = "Remember a fact", .description = "Save one fact the user stated, as a short key and a value. Never save guesses.", .effects = .{ .writes = true }, .parameters =
     \\{"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":80},"value":{"type":"string","minLength":1,"maxLength":1000}},"required":["key","value"],"additionalProperties":false}
     },
+    // These two only show something: no permission is needed.
+    .{ .name = "update_plan", .title = "Plan", .description = "Show the user your plan for a task of several steps, and how far it is. Send all steps each time.", .parameters =
+    \\{"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":200},"state":{"enum":["open","doing","done"]}},"required":["text","state"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false}
+    },
+    .{ .name = "ask_user", .title = "Question", .description = "Ask the user one question when you cannot go on without the answer. It gives no permission for anything.", .parameters =
+    \\{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":400},"options":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":200}}},"required":["question"],"additionalProperties":false}
+    },
 };
 
 // ── Tests ───────────────────────────────────────────────────────────────────

@@ -47,6 +47,10 @@ pub const Engine = struct {
     remote: ?Remote = null,
     remember: ?Remember = null,
 
+    /// What the approval card compared with. A file that is another one by
+    /// now is left alone. Used once.
+    expected: ?struct { before: ?files.Digest, after: files.Digest } = null,
+
     /// The last change to a file, for the row's "Undo".
     undo_id: u64 = 0,
     scratch: [2 << 20]u8 = undefined,
@@ -143,6 +147,10 @@ pub const Engine = struct {
             var path: [sys.path_max]u8 = undefined;
             const p = copy(&path, try self.get(a, "path")) orelse return error.PathTooLong;
             const change = if (is(tool, "write_file")) try f.prepareWrite(chat, p, try self.get(a, "text")) else try f.prepareEdit(chat, p, json.get(a, "edits") orelse return error.BadArguments);
+            if (self.expected) |e| {
+                self.expected = null;
+                if (!std.meta.eql(e.before, change.before) or !std.mem.eql(u8, &e.after, &change.after)) return error.Changed;
+            }
             self.undo_id = try f.commit(change, now_ms);
             return good(try std.fmt.bufPrint(&self.out, "{s} {s}: {d} lines added, {d} removed.", .{ if (change.before == null) "Created" else "Changed", change.path, change.added, change.removed }));
         }
@@ -164,6 +172,9 @@ pub const Engine = struct {
             const r = self.remember.?;
             return if (r.save(r.ctx, chat, k, try self.get(a, "value"))) |why| .{ .ok = false, .text = why } else good("Saved.");
         }
+        if (is(tool, "update_plan")) return good("The user sees the plan.");
+        // The app takes this call itself when somebody is there.
+        if (is(tool, "ask_user")) return .{ .ok = false, .text = "Nobody can answer now. Go on with a careful assumption and say so." };
         if (std.mem.startsWith(u8, tool.name, "git_")) return self.repository(tool, a, left_ms, cancel);
         return .{ .ok = false, .text = "This tool is not available." };
     }
