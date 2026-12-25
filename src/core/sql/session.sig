@@ -722,6 +722,27 @@ pub fn Sessions(comptime config: types.Config) type {
                 return if (cursor.carried == 0) cursor.count else (cursor.count + 1) * cursor.carried;
             }
 
+            /// Takes `count` rows from row `first` (0-based) out of a
+            /// cursor that names one base row per row, and out of the pool.
+            pub fn removeRows(self: *Cursors, index: usize, first: usize, count: usize) void {
+                const cursor = &self.slots[index];
+                if (count == 0 or cursor.carried != 0) return;
+                const base = cursor.base;
+                const cell_base = cursor.cell_base;
+                const id_at = base + first;
+                const cell_at = cell_base + first * cursor.column_count;
+                const cells = count * cursor.column_count;
+                std.mem.copyForwards(u64, self.rowids[id_at .. self.used_rows - count], self.rowids[id_at + count .. self.used_rows]);
+                std.mem.copyForwards(V.Cell, self.cells[cell_at .. self.used_cells - cells], self.cells[cell_at + cells .. self.used_cells]);
+                self.used_rows -= count;
+                self.used_cells -= cells;
+                cursor.count -= count;
+                for (self.slots[0..self.slot_end], 0..) |*other, position| if (other.used and position != index) {
+                    if (other.base > base) other.base -= count;
+                    if (cells != 0 and other.cell_base > cell_base) other.cell_base -= cells;
+                };
+            }
+
             /// Releases a cursor and compacts the shared row pool.
             pub fn close(self: *Cursors, index: usize) void {
                 const cursor = &self.slots[index];

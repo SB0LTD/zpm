@@ -521,14 +521,19 @@ pub fn Binder(comptime config: types.Config) type {
             /// candidates are visited in heap order, as a scan visits them.
             index: IndexPath = .{},
             /// SQLite's UPDATE OR action (Session.sqlite_semantics).
-            or_action: ast.OrAction = .none };
+            or_action: ast.OrAction = .none,
+            /// A WITH entry's UPDATE bound for one more member of its
+            /// target's family (bindModifyingCte).
+            member: bool = false };
 
         /// DELETE ... USING: like Update.from.
         pub const Delete = struct { table: usize, where: u16, key: u16, returning: Returning = .{}, using: u16 = none, offsets: [config.relations]u16 = @splat(0),
             /// WHERE CURRENT OF cursor (B11 wave 5), resolved when it runs.
             current_of: ?ast.Ident = null,
             /// Index walk over the target's rows (wave 6 planner).
-            index: IndexPath = .{} };
+            index: IndexPath = .{},
+            /// As Update.member.
+            member: bool = false };
 
         /// Binds an UPDATE FROM / DELETE USING list as `SELECT * FROM items`
         /// and adds every item to the statement scope after the target
@@ -1150,6 +1155,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// CREATE INDEX / REINDEX CONCURRENTLY: a failed build leaves
             /// the index behind, invalid.
             concurrently: bool = false,
+            /// DROP TABLE ... CASCADE taking this table's foreign keys to
+            /// it along: the relation that goes (0 for a statement's own
+            /// ALTER). Its keys' queued checks go with them.
+            cascaded_from: u32 = 0,
             /// ATTACH / DETACH PARTITION (ddl-dml, wave 4): the partitioned
             /// table, locked as PostgreSQL does (SHARE UPDATE EXCLUSIVE for
             /// ATTACH, ACCESS EXCLUSIVE for DETACH); ATTACH checks every row
@@ -20906,7 +20915,8 @@ pub fn Binder(comptime config: types.Config) type {
             nested.dml_ctes = local;
             // The member a family UPDATE / DELETE / MERGE is bound for is
             // the statement's target, not the entry's.
-            nested.family_target = null;
+            nested.family_target = try entryFamily(context, &statement);
+            if (nested.family_target != null) nested.family_shape = null;
             nested.merge_inserts = true;
             var bound: Bound = undefined;
             try bindStatement(&nested, &statement, &bound);
@@ -20942,6 +20952,80 @@ pub fn Binder(comptime config: types.Config) type {
             plans.ctes[id].plan = plan_id;
             plans.ctes[id].dml = @intCast(k);
             plans.ctes[id].returning = returning.count != 0;
+            if (nested.family_target) |root| try bindEntryMembers(&nested, cte, root);
+        }
+
+        /// The root a WITH entry's UPDATE / DELETE reaches a family
+        /// through: a partitioned table or an inheritance parent named
+        /// without ONLY.
+        fn entryFamily(context: *const Context, statement: *const Ast.Statement) Error!?usize {
+            if (context.dialect != .postgres) return null;
+            const schema, const table, const only = switch (statement.*) {
+                .update => |*update| .{ update.schema, update.table, update.only },
+                .delete => |*delete| .{ delete.schema, delete.table, delete.only },
+                else => return null,
+            };
+            if (only) return null;
+            const found = lookupRelation(context, schema, table) catch return null;
+            if (found.kind == 'S') return null;
+            const entry = &context.tables[found.slot];
+            if (entry.relkind != 'p' and (entry.relkind != 'r' or !hasChildren(context, entry.oid))) return null;
+            return found.slot;
+        }
+
+        /// A WITH entry's UPDATE / DELETE through a family: after the entry
+        /// bound on the root (its RETURNING list, privileges and statement
+        /// triggers), the statement once more for every other member that
+        /// holds rows (find_all_inheritors order), each in its own column
+        /// numbering, as Database.familyMutation binds the statement's own.
+        fn bindEntryMembers(nested: *Context, cte: *const Ast.Cte, root: usize) Error!void {
+            const plans = plansOf(nested);
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(nested, &slots);
+            var queue: [config.tables]usize = undefined;
+            queue[0] = root;
+            var queued: usize = 1;
+            var next: usize = 0;
+            while (next < queued) : (next += 1) {
+                const oid = nested.tables[queue[next]].oid;
+                const first = queued;
+                for (slots[0..count]) |slot| {
+                    if (!S.inheritsFrom(&nested.tables[slot], oid) or queued == queue.len) continue;
+                    if (std.mem.indexOfScalar(usize, queue[0..queued], slot) != null) continue;
+                    var at = queued;
+                    while (at > first and nested.tables[queue[at - 1]].oid > nested.tables[slot].oid) : (at -= 1) queue[at] = queue[at - 1];
+                    queue[at] = slot;
+                    queued += 1;
+                }
+            }
+            for (queue[1..queued]) |heir| {
+                if (nested.tables[heir].relkind == 'p') continue;
+                if (plans.dml_len == config.ctes) return fail(nested, error.StatementTooComplex).message("the data-modifying WITH queries write more than {d} tables (the ctes limit)", .{config.ctes}).raise();
+                const first_block = nested.pool.query_len;
+                var statement = try P.parseNestedWithDialect(nested.source, cte.dml_start, nested.pool, nested.dialect);
+                for (first_block..nested.pool.query_len, cte.dml_block..) |block, expanded| nested.pool.queries[block] = nested.pool.queries[expanded];
+                // The rows are returned through the root's list.
+                switch (statement) {
+                    .update => |*update| update.returning = .{},
+                    .delete => |*delete| delete.returning = .{},
+                    else => return error.UnsupportedStatement,
+                }
+                nested.family_target = heir;
+                var bound: Bound = undefined;
+                try bindStatement(nested, &statement, &bound);
+                switch (bound) {
+                    .update => |*update| {
+                        update.member = true;
+                        plans.dml[plans.dml_len] = .{ .update = update.* };
+                    },
+                    .delete => |*delete| {
+                        delete.member = true;
+                        plans.dml[plans.dml_len] = .{ .delete = delete.* };
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+                plans.dml_len += 1;
+            }
         }
 
         /// Where the first aggregate call of a grouped plan's expression
