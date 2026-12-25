@@ -9206,6 +9206,7 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             for (0..plans.dml_len) |k| {
                 var events: [3]u8 = undefined;
+                if (memberEntry(&plans.dml[k])) continue;
                 const table, const count = cteEvents(&plans.dml[k], &events);
                 if (self.replacedCte(&plans.dml[k], snap)) continue;
                 if (read) |wanted| {
@@ -9226,12 +9227,23 @@ pub fn Database(comptime config: Config) type {
         fn cteEventFired(self: *Self, k: usize, table: usize, event: u8, main_table: usize, main_events: []const u8, snap: Snapshot) bool {
             if (table == main_table and std.mem.indexOfScalar(u8, main_events, event) != null) return true;
             for (self.workspace.plans.dml[0..k]) |*earlier| {
-                if (self.replacedCte(earlier, snap)) continue;
+                if (memberEntry(earlier) or self.replacedCte(earlier, snap)) continue;
                 var events: [3]u8 = undefined;
                 const earlier_table, const count = cteEvents(earlier, &events);
                 if (earlier_table == table and std.mem.indexOfScalar(u8, events[0..count], event) != null) return true;
             }
             return false;
+        }
+
+        /// An entry bound for one more member of the family the entry
+        /// before it names (B.bindEntryMembers): that entry runs it, and
+        /// its triggers, rules and privileges are the named table's.
+        fn memberEntry(dml: *const B.DmlBound) bool {
+            return switch (dml.*) {
+                .update => |*update| update.member,
+                .delete => |*delete| delete.member,
+                else => false,
+            };
         }
 
         /// A WITH entry's table and its AFTER STATEMENT events, in order.
@@ -9284,7 +9296,7 @@ pub fn Database(comptime config: Config) type {
             try self.modifyingCtesFiring(slot, source, snap, 0, &.{});
             try self.afterTriggers(slot, self.statement_start, null, snap);
             const plans = &self.workspace.plans;
-            for (plans.dml[0..plans.dml_len]) |*dml| if (!self.replacedCte(dml, snap)) switch (dml.*) {
+            for (plans.dml[0..plans.dml_len]) |*dml| if (!memberEntry(dml) and !self.replacedCte(dml, snap)) switch (dml.*) {
                 .insert => |*insert| {
                     const upsert = insert.conflict.action == .update;
                     const events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else &.{routine_catalog.tg_insert};
@@ -9310,11 +9322,15 @@ pub fn Database(comptime config: Config) type {
             // RewriteQuery checks every entry's rules before anything runs.
             for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
                 .insert => |*insert| try self.modifyingCteRules(insert.table, '3', snap),
-                .update => |*update| try self.modifyingCteRules(update.table, '2', snap),
-                .delete => |*delete| try self.modifyingCteRules(delete.table, '4', snap),
+                // Only the named table's rules apply (familyMutation).
+                .update => |*update| if (!update.member) try self.modifyingCteRules(update.table, '2', snap) else if (self.anyRule(update.table, snap)) return error.UnsupportedStatement,
+                .delete => |*delete| if (!delete.member) try self.modifyingCteRules(delete.table, '4', snap) else if (self.anyRule(delete.table, snap)) return error.UnsupportedStatement,
                 .merge => |*merge| if (self.anyRule(merge.table, snap)) return self.mergeRules(merge.table),
             };
             for (plans.dml[0..plans.dml_len], 0..) |*dml, k| {
+                if (memberEntry(dml)) continue;
+                var after = k + 1;
+                while (after < plans.dml_len and memberEntry(&plans.dml[after])) after += 1;
                 if (self.replacedCte(dml, snap)) {
                     // A statement resumed after a wait cannot run the
                     // action a second time.
@@ -9367,7 +9383,8 @@ pub fn Database(comptime config: Config) type {
                 const enclosing = self.merge_returned;
                 self.merge_returned = &merged;
                 defer self.merge_returned = enclosing;
-                self.runModifying(slot, source, dml, snap) catch |err| {
+                const family = after != k + 1 or self.tables[table_index].relkind == 'p' and dml.* != .insert and dml.* != .merge;
+                (if (family) self.runFamilyEntry(slot, source, k, after, table_index, snap) else self.runModifying(slot, source, dml, snap)) catch |err| {
                     state.progress[k] = tx.progress;
                     state.affected[k] = tx.progress_affected;
                     return err;
@@ -9378,11 +9395,40 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                const last = if (k + 1 < plans.dml_len and state.started[k + 1]) state.start[k + 1] else tx.write_len;
+                const last = if (after < plans.dml_len and state.started[after]) state.start[after] else tx.write_len;
+                // Through a family an UPDATE returns the rows it moved as
+                // their inserts (returnedWrite).
+                const outer_returning = self.family_returning;
+                defer self.family_returning = outer_returning;
+                if (family) self.family_returning = if (dml.* == .update) .update else .delete;
                 work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap.cid);
             }
             tx.progress = 0;
             tx.progress_affected = 0;
+        }
+
+        /// A WITH entry's UPDATE / DELETE through a partitioned table or
+        /// an inheritance parent: the entry `k` on the named table's own
+        /// rows, then the entries up to `end`, one per other member
+        /// (familyMutation's loop).
+        noinline fn runFamilyEntry(self: *Self, slot: u16, source: []const u8, k: usize, end: usize, root: usize, snap: Snapshot) Error!void {
+            // The members' rows are not held against the root's policies.
+            if (!self.privilegedRole(snap) and try self.checkRowSecurity(self.session.role, self.tables[root].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+            const outer = self.family_root;
+            self.family_root = root;
+            defer self.family_root = outer;
+            try self.lockTable(slot, root, .row_exclusive);
+            const plans = &self.workspace.plans;
+            for (plans.dml[k..end]) |*dml| {
+                const table = switch (dml.*) {
+                    .update => |*update| update.table,
+                    .delete => |*delete| delete.table,
+                    else => return error.UnsupportedStatement,
+                };
+                if (self.tables[table].relkind == 'p') continue;
+                try self.ssiRead(slot, table);
+                try self.runModifying(slot, source, dml, snap);
+            }
         }
 
         fn runModifying(self: *Self, slot: u16, source: []const u8, dml: *const B.DmlBound, snap: Snapshot) Error!void {
@@ -9439,8 +9485,9 @@ pub fn Database(comptime config: Config) type {
             const writes = tx.writes[first..last];
             var count: usize = 0;
             // Through a partitioned table the rows land in its partitions.
-            const routed = self.tables[table_index].relkind == 'p';
-            for (writes) |entry| if (rowWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
+            // So does an UPDATE / DELETE of an inheritance parent's family.
+            const routed = self.tables[table_index].relkind == 'p' or self.family_returning != .none;
+            for (writes) |entry| if (self.returnedWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             const work = &self.workspace.query;
@@ -9455,15 +9502,21 @@ pub fn Database(comptime config: Config) type {
             var mapped: [3]E.Row = undefined;
             var system_rows: [3]E.Row = undefined;
             var row: usize = 0;
-            for (writes) |entry| {
-                if (!rowWrite(entry.kind) or self.writeCid(entry) != cid) continue;
+            for (writes, 0..) |entry, write_index| {
+                if (!self.returnedWrite(entry.kind) or self.writeCid(entry) != cid) continue;
                 if (entry.table != table_index and !(routed and self.descends(entry.table, table_index))) continue;
                 try self.session.checkpoint();
                 const table = &self.tables[entry.table];
                 returningImages(&ctx, table, entry, &row_scratch);
                 if (entry.table != table_index and !sameLayout(table, bound_table)) remapImages(&ctx, table, bound_table, &mapped);
                 ctx.row_tableoid = table.oid;
+                ctx.old_tableoid = 0;
                 if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
+                if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
+                    const moved = writes[write_index - 1];
+                    if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                        self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
+                };
                 const at = work.cell_high + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
@@ -9573,29 +9626,10 @@ pub fn Database(comptime config: Config) type {
                             if (comptime config.relations >= 3) system_rows[2][at + 3] = system_rows[2][at + 1];
                         }
                     }
-                    // A row an UPDATE moved to another partition (moveRow:
-                    // the delete right before its insert) keeps its OLD,
-                    // with the old partition's tableoid and ctid.
                     if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                         const moved = writes[write_index - 1];
-                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
-                            const from = &self.tables[moved.table];
-                            const image = S.borrowVersionRow(from, moved.old, &row_scratch[1]);
-                            if (sameLayout(from, bound_table)) {
-                                ctx.tuple[1] = image;
-                            } else {
-                                remapRow(from, bound_table, @ptrCast(image), &mapped[1]);
-                                ctx.tuple[1] = &mapped[1];
-                            }
-                            ctx.old_tableoid = from.oid;
-                            if (list.system_columns) {
-                                const columns = bound_table.column_count;
-                                const old_image = ctx.tuple[1].?;
-                                @memcpy(system_rows[1][0..columns], old_image[0..columns]);
-                                S.systemValues(from, moved.old, system_rows[1][columns..][0..B.system_column_count]);
-                                ctx.tuple[1] = &system_rows[1];
-                            }
-                        }
+                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
+                            self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
                     };
                     if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
@@ -9663,6 +9697,27 @@ pub fn Database(comptime config: Config) type {
             if (comptime config.relations < 3) return;
             ctx.tuple[1] = if (entry.kind == .insert) null else S.borrowVersionRow(table, entry.old, &scratch[1]);
             ctx.tuple[2] = if (entry.kind == .delete) null else S.borrowVersionRow(table, entry.new, &scratch[2]);
+        }
+
+        /// The OLD image of a row an UPDATE moved to another partition
+        /// (moveRow: the delete `moved` right before its insert), with the
+        /// old partition's tableoid and ctid.
+        fn movedImage(self: *Self, ctx: *E.Context, moved: anytype, bound: *const S.Table, system_columns: bool, scratch: *S.VersionRowScratch, mapped: *E.Row, system_row: *E.Row) void {
+            const from = &self.tables[moved.table];
+            const image = S.borrowVersionRow(from, moved.old, scratch);
+            if (sameLayout(from, bound)) {
+                ctx.tuple[1] = image;
+            } else {
+                remapRow(from, bound, @ptrCast(image), mapped);
+                ctx.tuple[1] = mapped;
+            }
+            ctx.old_tableoid = from.oid;
+            if (!system_columns) return;
+            const columns = bound.column_count;
+            const old_image = ctx.tuple[1].?;
+            @memcpy(system_row[0..columns], old_image[0..columns]);
+            S.systemValues(from, moved.old, system_row[columns..][0..B.system_column_count]);
+            ctx.tuple[1] = system_row;
         }
 
         /// RETURNING that names a system column (Returning.system_columns):
@@ -25418,8 +25473,9 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
                 .insert => |*insert| try self.insertPrivileges(insert, snap),
-                .update => |*update| try self.updatePrivileges(update, snap),
-                .delete => |*delete| try self.deletePrivileges(delete, snap),
+                // A family's members ask none of their own.
+                .update => |*update| if (!update.member) try self.updatePrivileges(update, snap),
+                .delete => |*delete| if (!delete.member) try self.deletePrivileges(delete, snap),
                 .merge => |*merge| try self.mergePrivileges(merge, snap),
             };
         }
@@ -25717,6 +25773,7 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| {
+                if (memberEntry(dml)) continue;
                 const table_slot = switch (dml.*) {
                     .insert => |*insert| insert.table,
                     .update => |*update| update.table,
@@ -25775,6 +25832,17 @@ pub fn Database(comptime config: Config) type {
             self.workspace.security_part_count = 0;
             const role = self.session.role;
             if (self.privilegedRole(snap)) return;
+            // The WITH entries of an INSERT / UPDATE / DELETE / MERGE carry
+            // no policies (secureCteTargets reads a query's only).
+            if (bound.* != .query and bound.* != .merge) {
+                const plans = &self.workspace.plans;
+                for (plans.dml[0..plans.dml_len]) |*dml| {
+                    if (memberEntry(dml)) continue;
+                    var events: [3]u8 = undefined;
+                    const written, _ = cteEvents(dml, &events);
+                    if (try self.checkRowSecurity(role, self.tables[written].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+                }
+            }
             // A new row the statement also reads (RETURNING; an UPDATE
             // reading the target's columns: its perminfo asks ACL_SELECT)
             // must pass the SELECT policies too (ddl-dml, wave 4). The
