@@ -34518,7 +34518,7 @@ pub fn Database(comptime config: Config) type {
             var text: ruleutils_module.Out = .{ .buf = out };
             const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = old_new };
             RU.expression(&env, pool, source, id, owner, top, top_typmod, ruleutils_module.Flags.of(pretty), &text) catch |err| {
-                std.debug.print("DBGX {s} {s}\n", .{ @errorName(err), source });if (err == error.TextCapacity) return err;
+                if (err == error.TextCapacity) return err;
                 return null;
             };
             return text.len;
