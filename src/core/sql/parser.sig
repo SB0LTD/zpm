@@ -5348,8 +5348,26 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn insert(self: *Self) Error!Ast.Insert {
+            const action = try self.orAction();
             try self.expectWord("INTO");
-            return self.insertTarget();
+            var out = try self.insertTarget();
+            out.or_action = action;
+            return out;
+        }
+
+        /// SQLite's conflict clause after INSERT / UPDATE: `OR ROLLBACK |
+        /// ABORT | FAIL | IGNORE | REPLACE` (OR is reserved in PostgreSQL,
+        /// so nothing valid there reads this way; the binder admits it
+        /// under Session.sqlite_semantics only).
+        fn orAction(self: *Self) Error!ast.OrAction {
+            if (self.mode != .standard or !try self.takeWord("OR")) return .none;
+            if (try self.takeWord("ROLLBACK")) return .rollback;
+            if (try self.takeWord("ABORT")) return .abort;
+            // (FAIL, IGNORE and REPLACE are no keywords of the tokenizer)
+            if (try self.takeRaw("fail")) return .fail;
+            if (try self.takeRaw("ignore")) return .ignore;
+            if (try self.takeRaw("replace")) return .replace;
+            return error.Syntax;
         }
 
         fn insertTarget(self: *Self) Error!Ast.Insert {
@@ -7274,8 +7292,9 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn update(self: *Self) Error!Ast.Update {
+            const action = try self.orAction();
             const only = self.mode == .standard and try self.takeWord("ONLY");
-            var out: Ast.Update = .{ .table = try self.identifier(), .only = only };
+            var out: Ast.Update = .{ .table = try self.identifier(), .only = only, .or_action = action };
             if (self.mode == .standard and try self.takeSymbol(.dot)) {
                 out.schema = out.table;
                 out.table = try self.identifier();

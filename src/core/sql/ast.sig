@@ -1956,6 +1956,8 @@ pub fn Ast(comptime config: types.Config) type {
             query: u16 = none,
             overriding: Overriding = .none,
             replace: bool = false,
+            /// SQLite's INSERT OR action (sqlite_semantics).
+            or_action: OrAction = .none,
             conflict: ?OnConflict = null,
             returning: Returning = .{},
             /// `WITH ... INSERT` (B12 wave 7): the query block holding the
@@ -2203,6 +2205,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// `WITH ... UPDATE` (B12 wave 7): the query block holding the
             /// WITH list (CTEs visible to FROM and subqueries), or none.
             with: u16 = none,
+            /// SQLite's UPDATE OR action (sqlite_semantics).
+            or_action: OrAction = .none,
         };
 
         pub const Delete = struct {
@@ -2542,6 +2546,10 @@ pub const CopyOptions = struct {
 pub const Overriding = enum { none, system, user };
 
 pub const ConflictAction = enum { none, nothing, update };
+
+/// SQLite's conflict clause, `INSERT OR action` / `UPDATE OR action`
+/// (lang_conflict.html; bound under Session.sqlite_semantics only).
+pub const OrAction = enum(u8) { none, rollback, abort, fail, ignore, replace };
 
 pub const JoinKind = enum { first, cross, inner, left, right, full };
 pub const SetOp = enum { none, @"union", intersect, except };

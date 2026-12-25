@@ -16,9 +16,9 @@
 //!   sig build-exe -target x86_64-linux -OReleaseSafe
 //!     --dep dxg --dep gpu --dep nvidia -Mroot=tools/dxgtest.sig
 //!     --dep nvidia -Mdxg=src/dxg/dxg.sig
-//!     --dep nvidia --dep adreno --dep amdgpu -Mgpu=src/gpu/gpu.sig
+//!     --dep nvidia --dep adreno --dep amdgpu --dep intel -Mgpu=src/gpu/gpu.sig
 //!     -Mnvidia=src/nvidia/nvidia.sig -Madreno=src/adreno/adreno.sig
-//!     -Mamdgpu=src/amdgpu/amdgpu.sig --name dxgtest
+//!     -Mamdgpu=src/amdgpu/amdgpu.sig -Mintel=src/intel/intel.sig --name dxgtest
 //!   ./dxgtest [selftest | draw [edges] | bisect3d]
 
 const std = @import("std");

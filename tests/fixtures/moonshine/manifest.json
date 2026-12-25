@@ -1,0 +1,15 @@
+{
+  "oracle": "transformers MoonshineStreamingForConditionalGeneration, eager attention, f32; tests/generate_moonshine_fixtures.py",
+  "model": "huggingface.co/moonshine-ai/moonshine-streaming-tiny f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a, MIT; not in the repository",
+  "mini": "random weights and a synthetic sound, made by the script",
+  "clip": "LibriSpeech dev-clean 1272-135031-0009, V. Panayotov, G. Chen, D. Povey, S. Khudanpur, https://www.openslr.org/12, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); decoded from FLAC to 16 bit samples, otherwise unchanged",
+  "sha256": {
+    "clip.pcm": "56d270f956dc7377c47e94881cbdcf052feafaa09714b9657da8ec986335f2a2",
+    "clip.ref": "6102c4f36a765f5698d67c493d50f7bcd63182f025e970758bfe3e4aefe93828",
+    "clip.tokens": "426a923c56c3f944dca1f30c96cb562bc0ea7071ae3cf4b90e846945a9ad42dc",
+    "mini.pcm": "9f9234b96c942b44577255e4b9a4588b5cb9b930bbeda97f4a68dc2f7b216d84",
+    "mini.ref": "814a01ef58dcf2700901811fb124761e658e5b5eb20ea83f45db31866a88ef4c",
+    "mini.safetensors": "0a7654c8f6b559fa71f8b0b9e621807dfbc24f1a0892fed2c138d8dd943b08a7",
+    "mini.tokens": "686b0aa6d0ae1061ff1f9ec8a856cab51045f964a8198d1e5d185bb1ed882c21"
+  }
+}

@@ -108,6 +108,21 @@ pub const VALUE_CHUNK = 256;
 /// VALUE_CHUNK): valueUnroll's for a tile of `rows`.
 pub const VALUE_UNROLL = 32;
 
+/// Intel's integrated GPUs: 128 registers of 32 bytes a thread of 16 lanes,
+/// so 60 values or so live at once.
+pub fn isIntel(caps: Caps) bool {
+    return switch (caps.target) {
+        .eu_gen8, .eu_gen9, .eu_gen11, .eu_gen12 => true,
+        else => false,
+    };
+}
+
+/// Tokens a Q4_K or Q6_K matrix pass takes at most: past 5 an Intel thread's
+/// registers do not hold their sums.
+pub fn maxTokens(caps: Caps) u32 {
+    return if (isIntel(caps)) 4 else MAX_TOKENS;
+}
+
 /// Positions an attnValues iteration loads for a tile of `rows` rows: as
 /// many as the target's budget of registers for loaded values and weights
 /// holds (each iteration waits out about one memory round trip). The RTX
@@ -115,7 +130,7 @@ pub const VALUE_UNROLL = 32;
 /// two heads. The Adreno (its registers shared by 64 threads a wave, the
 /// kernel refused past them): about 24.
 pub fn valueUnroll(caps: Caps, rows: usize) u32 {
-    const budget: u32 = if (caps.target == .ir3_a7xx) 24 else 96;
+    const budget: u32 = if (caps.target == .ir3_a7xx or isIntel(caps)) 24 else 96;
     var u: u32 = VALUE_UNROLL;
     while (u > 2 and u * (1 + @as(u32, @intCast(rows))) > budget) u /= 2;
     return u;
@@ -151,7 +166,7 @@ pub const Layout = struct {
     slots: u32 = 1,
 
     pub fn of(caps: Caps) Layout {
-        if (caps.target == .ir3_a7xx) return .{ .lanes = 1 };
+        if (caps.target == .ir3_a7xx or isIntel(caps)) return .{ .lanes = 1 };
         return .{ .lanes = 4 };
     }
 
@@ -163,6 +178,9 @@ pub const Layout = struct {
     /// target's layout (8 slots 3.0, 16 slots 4.9; unrolled slower); the
     /// target's layout where a subgroup is too narrow for it.
     pub fn wide(caps: Caps) Layout {
+        // (Intel: its registers take one lane a thread, its 16 threads two
+        // slots)
+        if (isIntel(caps)) return .{ .lanes = 1, .slots = 2 };
         const lay = Layout{ .lanes = 4, .slots = 4 };
         if (caps.target == .ir3_a7xx or caps.subgroup < lay.threadsPerRow()) return of(caps);
         return lay;

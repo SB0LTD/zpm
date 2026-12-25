@@ -87,6 +87,10 @@ pub const selftest = @import("selftest.sig");
 // AMD GCN 4 (gfx803, Polaris): KIR to gcn3 words, and the emulated GPU as a Device.
 pub const kir_gcn4 = @import("kir_gcn4.sig");
 pub const amd_device = @import("amd_device.sig");
+// Intel Gen8 to Gen12 (Broadwell to Tiger Lake): KIR to EU instructions, and
+// the GPU (or its emulator) as a Device.
+pub const kir_eu = @import("kir_eu.sig");
+pub const intel_device = @import("intel_device.sig");
 
 test {
     _ = kir;
@@ -97,6 +101,8 @@ test {
     _ = adreno_device;
     _ = kir_gcn4;
     _ = amd_device;
+    _ = kir_eu;
+    _ = intel_device;
     _ = draw;
     _ = adreno_draw;
     _ = nvidia_draw;

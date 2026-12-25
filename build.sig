@@ -105,6 +105,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("db_store", "src/db/store.sig");
     // Contracts may import this public module; register it before those steps.
     _ = try ctx.addModule("math", "src/core/math.sig");
+    _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
     _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
     const test_sql = try ctx.addStep("test-sql", "Execute bounded in-memory SQL contracts", &noopStep);
     try ctx.addDependency(test_all, test_sql);
@@ -214,7 +215,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-columns", "tests/test_sql_wide_columns.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") });
     _ = try addContract(ctx, test_sql, "contract-sql-detached-row-json", "tests/test_sql_detached_row_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-detached-catalog", "tests/test_sql_detached_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -249,6 +250,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Functions the embedding program defines (docs/SQL_HOST_FUNCTIONS.md).
     _ = try addContract(ctx, test_sql, "contract-sql-host-functions", "tests/test_sql_host_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // WITH under PostgreSQL's and SQLite's rules (docs/sql.md "SQLite
+    // semantics"), and host functions in SQLite's statement shapes.
+    _ = try addContract(ctx, test_sql, "contract-sql-cte", "tests/test_sql_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-appfunc", "tests/test_sql_appfunc.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-conflict", "tests/test_sql_conflict.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-agg", "tests/test_sql_json_agg.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-catalog-security", "tests/test_sql_catalog_security.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-row-security", "tests/test_sql_row_security.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -282,7 +288,6 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .imports = &.{importEntry("tcp_loopback", "src/platform/tcp_loopback_linux.sig")},
         .compiler_path = "",
     });
-    _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
     // Explicit opt-in: this fixture touches about 1.2 GB and checks 100M values
     // twice. Do not silently add its resource cost to the ordinary test graph.
     const test_packed_large = try ctx.addStep("test-packed-integer-100m", "Qualify 100M real packed values, with and without NULLs", &noopStep);
@@ -650,6 +655,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_asr, "contract-safetensors", "tests/test_safetensors.sig", &.{importEntry("safetensors", "src/core/safetensors.sig")});
     _ = try addContract(ctx, test_asr, "contract-asr-mel", "tests/test_asr_mel.sig", &.{importEntry("asr_mel", "src/asr/mel.sig")});
     _ = try addContract(ctx, test_asr, "contract-asr-consumers", "tests/test_asr_frontend_consumers.sig", &.{importEntry("asr", "src/asr/root.sig")});
+    // Moonshine Tiny Streaming on the CPU. The model contract needs the
+    // published file (MOONSHINE_DIR) and says when it was skipped.
+    const moonshine = try ctx.addModule("moonshine", "src/asr/moonshine/root.sig");
+    try wire(ctx, moonshine, "safetensors", "src/core/safetensors.sig");
+    _ = try addTest(ctx, test_asr, "test-moonshine", "src/asr/moonshine/root.sig", &.{importEntry("safetensors", "src/core/safetensors.sig")});
+    _ = try addContract(ctx, test_asr, "contract-moonshine", "tests/test_moonshine.sig", &.{importEntry("moonshine", "src/asr/moonshine/root.sig")});
+    _ = try addContract(ctx, test_asr, "contract-moonshine-model", "tests/test_moonshine_model.sig", &.{importEntry("moonshine", "src/asr/moonshine/root.sig")});
 
     inline for (.{ "ephemeral_scene", "now_voice_output", "device_control", "english_phonemes" }) |name| {
         const module = try ctx.addModule(name, "src/core/" ++ name ++ ".sig");
@@ -701,6 +713,19 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .target = null,
         .compiler_path = "",
         .imports = &.{ importEntry("safetensors", "src/core/safetensors.sig"), importEntry("sha256", "src/core/sha256.sig"), importEntry("sig_process", process_source) },
+    });
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/moonshine_run.sig",
+        .output_name = "moonshine-run",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("moonshine", "src/asr/moonshine/root.sig"),
+            importEntry("worker_thread", "src/platform/worker_thread.sig"),
+            importEntry("sig_process", process_source),
+        },
     });
 
     const inflate = try ctx.addModule("inflate", "src/core/inflate.sig");
@@ -1498,6 +1523,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_nvidia = try ctx.addStep("test-nvidia", "Encode ptxas's sm_120 vectors and assemble its kernels from their listings", &noopStep);
     try ctx.addDependency(test_all, test_nvidia);
     _ = try addTest(ctx, test_nvidia, "test-nvidia-module", "src/nvidia/nvidia.sig", &.{});
+    // ── Intel's integrated GPUs, Gen8 to Gen12: engines, contexts, copies ──
+    _ = try ctx.addModule("intel", "src/intel/intel.sig");
+    const test_intel = try ctx.addStep("test-intel", "Run the Intel GPU driver on its simulated GPU", &noopStep);
+    try ctx.addDependency(test_all, test_intel);
+    _ = try addTest(ctx, test_intel, "test-intel-module", "src/intel/intel.sig", &.{});
     // ── NVIDIA GPUs through WSL's /dev/dxg (dxgkrnl): the calls, NVIDIA's
     //    private data, a Gpu and an nvidia Device over it ──
     const dxg_module = try ctx.addModule("dxg", "src/dxg/dxg.sig");
@@ -1535,12 +1565,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, gpu_module, "adreno", "src/adreno/adreno.sig");
     // (kir_gcn4 and amd_device: the AMD backend, with amdgpu)
     try wire(ctx, gpu_module, "amdgpu", "src/amdgpu/amdgpu.sig");
+    // (kir_eu and intel_device: Intel's integrated GPUs, with intel)
+    try wire(ctx, gpu_module, "intel", "src/intel/intel.sig");
     const test_gpu = try ctx.addStep("test-gpu", "Execute KIR's verifier, interpreter, exact fdiv/fsqrt expansions and EmuDevice", &noopStep);
     try ctx.addDependency(test_all, test_gpu);
     _ = try addTest(ctx, test_gpu, "test-gpu-module", "src/gpu/gpu.sig", &.{
         importEntry("nvidia", "src/nvidia/nvidia.sig"),
         importEntry("adreno", "src/adreno/adreno.sig"),
         importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("intel", "src/intel/intel.sig"),
     });
     _ = try addTest(ctx, test_gpu, "test-gpu-ops", "tests/test_gpu_ops.sig", &.{
         importEntry("gpu", "src/gpu/gpu.sig"),
@@ -1924,6 +1957,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sig_math", "src/core/sig_math.sig"),
         importEntry("quantized_linear", "src/core/quantized_linear.sig"),
     });
+    // (a GPU's row dot products against the CPU's, before it is trusted)
+    const lfm3_rows = try ctx.addModule("lfm3_rows", "src/core/lfm3_rows.sig");
+    try wire(ctx, lfm3_rows, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_rows, "lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, lfm3_rows, "quantized_linear", "src/core/quantized_linear.sig");
+    _ = try addTest(ctx, test_lfm3_any, "test-lfm3-rows", "src/core/lfm3_rows.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("lfm3_kir", "src/core/lfm3_kir.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
     _ = try addTest(ctx, test_lfm3_any, "test-lfm3-any-forward", "tests/test_lfm3_any.sig", &.{
         importEntry("sig_math", "src/core/sig_math.sig"),
         importEntry("sig_mem", "src/core/sig_mem.sig"),
@@ -2128,6 +2171,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("tokenizer_index", "src/core/tokenizer_index.sig"),
         },
     });
+    // The Intel backend: every KIR op on the emulated GPUs, Gen8 to Gen12,
+    // against the interpreter, and the GPU self-test on each.
+    const test_gpu_eu = try ctx.addStep("test-gpu-eu", "Compile KIR for Intel's Gen8 to Gen12 and run it on their emulators against kir_interp", &noopStep);
+    try ctx.addDependency(test_all, test_gpu_eu);
+    _ = try addTest(ctx, test_gpu_eu, "test-gpu-eu-kernels", "tests/test_kir_eu.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("intel", "src/intel/intel.sig"),
+    });
     // The AMD backend: every KIR op through gcn3_emu against the interpreter.
     const test_gpu_gcn4 = try ctx.addStep("test-gpu-gcn4", "Compile KIR for GCN 4 (gfx803) and run it in gcn3_emu against kir_interp", &noopStep);
     try ctx.addDependency(test_all, test_gpu_gcn4);
@@ -2184,6 +2235,33 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, tts_codec_transformer, "tts_model_container", "src/tts/model_container.sig");
     try wire(ctx, tts_codec_transformer, "tts_codec_plan", "src/tts/codec_plan.sig");
     try wire(ctx, tts_codec_transformer, "tts_codec_backend", "src/tts/codec_backend.sig");
+
+    // Kokoro-82M speech on the CPU. The model contract needs the published
+    // files (KOKORO_DIR) and says when it was skipped.
+    const tts_kokoro = try ctx.addModule("tts_kokoro", "src/tts/kokoro/root.sig");
+    try wire(ctx, tts_kokoro, "safetensors", "src/core/safetensors.sig");
+    _ = try addTest(ctx, test_all, "test-kokoro", "src/tts/kokoro/root.sig", &.{importEntry("safetensors", "src/core/safetensors.sig")});
+    _ = try addContract(ctx, test_all, "contract-kokoro", "tests/test_kokoro.sig", &.{importEntry("tts_kokoro", "src/tts/kokoro/root.sig")});
+    _ = try addContract(ctx, test_all, "contract-kokoro-model", "tests/test_kokoro_model.sig", &.{ importEntry("tts_kokoro", "src/tts/kokoro/root.sig"), importEntry("safetensors", "src/core/safetensors.sig") });
+    const kokoro_imports = [_]sig_build.Import_Entry{
+        importEntry("tts_kokoro", "src/tts/kokoro/root.sig"),
+        importEntry("safetensors", "src/core/safetensors.sig"),
+        importEntry("worker_thread", "src/platform/worker_thread.sig"),
+        importEntry("wav", "src/core/wav.sig"),
+        importEntry("inflate", "src/core/inflate.sig"),
+        importEntry("sig_process", process_source),
+    };
+    inline for (.{ .{ "kokoro-run", "tools/kokoro_run.sig" }, .{ "kokoro-lang", "tools/kokoro_lang.sig" } }) |tool| {
+        _ = try ctx.addCompileStep(.{
+            .source_path = tool[1],
+            .output_name = tool[0],
+            .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+            .optimize = ctx.optimize,
+            .target = null,
+            .compiler_path = "",
+            .imports = &kokoro_imports,
+        });
+    }
 
     const tts_vocoder = try ctx.addModule("tts_vocoder", "src/tts/vocoder.sig");
     try wire(ctx, tts_vocoder, "tts_model_container", "src/tts/model_container.sig");

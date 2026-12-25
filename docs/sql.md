@@ -412,10 +412,11 @@ else is bound into statement-scoped plans (`Config.subqueries` query blocks,
   (lang_with.html): the counts (constants, expressions or parameters) are
   evaluated once per execution, the recursion stops once m + n rows were
   made, and the first m rows feed the recursion but are not output (LIMIT 0:
-  no rows). ORDER BY on the recursive body (SQLite's queue order), FETCH ...
-  WITH TIES there, a count reading an outer query's column, and LIMIT /
-  OFFSET together with SEARCH / CYCLE are `UnsupportedStatement` (0A000). A
-  LIMIT is never ignored. UNION,
+  no rows). ORDER BY on the recursive body is `UnsupportedStatement` (0A000)
+  except under SQLite semantics, where it orders SQLite's queue (below);
+  FETCH ... WITH TIES there, a count reading an outer query's column, and
+  LIMIT / OFFSET together with SEARCH / CYCLE are `UnsupportedStatement`
+  (0A000). A LIMIT is never ignored. UNION,
   INTERSECT and EXCEPT [ALL] use stable sorting and run multiplicities; their
   ORDER BY names result columns only (expressions are `UnsupportedStatement`).
 - Workspace: `Config.work_rows` (0 = rows_per_table) x 2 x columns cells and
@@ -508,6 +509,32 @@ remain unimplemented. Every bound above is a comptime `Config` capacity: a
 statement or transaction that exceeds one fails with the listed capacity error
 where PostgreSQL would succeed. The reusable shared transaction adapter and
 wire sessions are documented in [database-server.md](database-server.md).
+### SQLite semantics
+
+`Database.setSqliteSemantics(true)` (off by default; `Session.sqlite_semantics`
+for every statement) turns on SQLite's rules where they extend PostgreSQL's,
+for an embedding SQLite C interface (Galaxy's libsqlite3). PostgreSQL clients
+never see them:
+
+- A WITH entry whose body (a FROM item of any top-level SELECT of its
+  compound, joins included) names the entry itself is recursive without the
+  RECURSIVE keyword, at any depth (a WITH inside a WITH entry, a subquery's
+  WITH); outside `a UNION [ALL] b` that is SQLite's circular reference
+  (`InvalidRecursion`, 42P19). An entry that does not name itself keeps its
+  plain meaning (a relation of that name, earlier entries).
+- ORDER BY on a recursive body orders SQLite's queue (lang_with.html 3.4):
+  the first queued row is taken, returned and alone fed to the recursive
+  term; equal rows leave in the order they came; UNION queues a row only
+  once; LIMIT / OFFSET count taken rows. Result columns by name or position.
+  The queue lives at the workspace's persistent top and grows by doubling; a
+  recursion that never ends is `WorkspaceCapacity` (54000).
+- Affinity (datatype3.html 4.2): a string operand compared with a number
+  (`=`, `<`, IN lists and subqueries) is read as `numeric`; a string branch
+  of a set operation beside a number unions as text; a string stored into a
+  numeric column is read by the column type's input function. Strings that
+  do not read as numbers there are 22P02 (SQLite would compare them as text
+  instead).
+
 ## Validation
 
 Run `sig build test-sql --summary all` with Sig 0.6.3. The target compiles and

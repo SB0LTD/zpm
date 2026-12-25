@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Added
+- **`tts_kokoro`: English speech on small CPUs** (`src/tts/kokoro/`): Kokoro-82M
+  natively in Sig, text to 24 kHz samples sentence by sentence: numbers, dates,
+  times and units as words, misaki's US English lexicon and rules, a tagger for
+  words with two pronunciations and a small network for unknown words; the
+  published bf16 weights in place, AVX2, baseline x86-64 and NEON kernels,
+  caller memory, no allocator. `tools/kokoro_lang.sig` makes the language pack,
+  `tools/kokoro_run.sig` writes WAV files.
+- **`moonshine`: English speech recognition on small CPUs** (`src/asr/moonshine/`):
+  Moonshine Tiny Streaming natively in Sig, whole recordings or live audio with
+  partial text, f32 in place or packed to int8 (51 MB); AVX2, baseline x86-64
+  and NEON kernels, caller memory, no allocator. `tools/moonshine_run.sig`
+  packs the model and reads WAV files.
 - **`@zpm/compress`: Apple's LZFSE and LZVN codecs** (`src/compress/`), for
   reading Apple asset catalogs (`Assets.car`) and libcompression payloads:
   - decoders for the whole LZFSE container (`bvx$`, `bvx-`, `bvxn`, `bvx1`,

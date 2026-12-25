@@ -2,13 +2,19 @@
 //! no allocation: UTF-8 decoding, character (extended grapheme cluster),
 //! word and sentence boundaries per UAX #29, NFC, NFD, NFKC and NFKD per
 //! UAX #15 and canonical comparison, full case mapping, General_Category and
-//! White_Space, the binary properties in `Binary`, and numeric types and
-//! values (UnicodeData's: Han ideographs' Unihan values are not included).
+//! White_Space, the binary properties in `Binary` (every binary property of
+//! the UCD and emoji data that is not deprecated-only or contributory, and
+//! Basic_Emoji's single code points), the enumerated properties in
+//! `Enumerated` (Bidi_Class, Block, Script, Line_Break, East_Asian_Width,
+//! Joining_Type and the rest, by their long value names), the lead and
+//! trail canonical combining classes, and numeric types and values
+//! (UnicodeData's: Han ideographs' Unihan values are not included).
 //!
 //! The tables are generated: normalization_tables.sig by
-//! tools/gen_unicode_normalization.py (shared with sql/functions_unicode.sig)
-//! and text_tables.sig by tools/gen_unicode_text.py. Hangul syllables are
-//! composed and decomposed algorithmically.
+//! tools/gen_unicode_normalization.py (shared with sql/functions_unicode.sig),
+//! text_tables.sig by tools/gen_unicode_text.py and property_tables.sig by
+//! tools/gen_unicode_properties.py. Hangul syllables are composed and
+//! decomposed algorithmically.
 //!
 //! Word and sentence boundaries are UAX #29's default rules (no
 //! dictionary: a run of Han or Thai letters is one word, as the default
@@ -23,6 +29,7 @@
 const std = @import("std");
 const nt = @import("normalization_tables.sig");
 const tt = @import("text_tables.sig");
+const pt = @import("property_tables.sig");
 
 /// The generated normalization data, for other modules (sql's normalize())
 /// that need the raw tables: a program that links both sql and unicode then
@@ -32,7 +39,7 @@ pub const normalization_tables = nt;
 pub const version = "16.0.0";
 
 comptime {
-    if (!std.mem.eql(u8, nt.version, version) or !std.mem.eql(u8, tt.version, version))
+    if (!std.mem.eql(u8, nt.version, version) or !std.mem.eql(u8, tt.version, version) or !std.mem.eql(u8, pt.version, version))
         @compileError("the Unicode tables are of different versions");
 }
 
@@ -144,27 +151,103 @@ pub fn generalCategory(cp: u21) GeneralCategory {
     return properties(cp).general;
 }
 
-/// The binary properties `hasProperty` answers (text_tables.binary's bits,
-/// in tools/gen_unicode_text.py's BINARY order).
-pub const Binary = enum(u5) {
+/// The binary properties `hasProperty` answers: the first 24 are
+/// text_tables.binary's bits (tools/gen_unicode_text.py's BINARY order),
+/// the rest property_tables.binary's (tools/gen_unicode_properties.py's).
+pub const Binary = enum(u7) {
     alphabetic, lowercase, uppercase, cased, case_ignorable,
     default_ignorable_code_point, id_start, id_continue, xid_start,
     xid_continue, math, bidi_control, variation_selector, ascii_hex_digit,
     hex_digit, dash, quotation_mark, white_space, emoji, emoji_presentation,
     emoji_modifier, emoji_modifier_base, emoji_component,
     extended_pictographic,
+    // property_tables.binary
+    join_control, hyphen, terminal_punctuation, ideographic, diacritic,
+    extender, noncharacter_code_point, ids_binary_operator,
+    ids_trinary_operator, ids_unary_operator, radical, unified_ideograph,
+    deprecated, soft_dotted, logical_order_exception, id_compat_math_start,
+    id_compat_math_continue, sentence_terminal, pattern_white_space,
+    pattern_syntax, prepended_concatenation_mark, regional_indicator,
+    modifier_combining_mark, grapheme_base, grapheme_extend, grapheme_link,
+    changes_when_lowercased, changes_when_uppercased,
+    changes_when_titlecased, changes_when_casefolded,
+    changes_when_casemapped, full_composition_exclusion,
+    changes_when_nfkc_casefolded, bidi_mirrored, basic_emoji,
+    case_sensitive, nfd_inert, nfkd_inert, nfc_inert, nfkc_inert,
+    segment_starter,
 };
+const text_binaries = 24;
+
+comptime {
+    const tags = std.meta.fieldNames(Binary);
+    if (tags.len != text_binaries + pt.binary_names.len) @compileError("Binary and property_tables.binary_names differ");
+    for (pt.binary_names, 0..) |n, i| {
+        if (!std.mem.eql(u8, n, tags[text_binaries + i])) @compileError("Binary and property_tables.binary_names differ at " ++ n);
+    }
+}
+
+/// The index of the run holding `cp` in runs sorted by `value >> shift`.
+fn runAt(comptime T: type, runs: []const T, comptime shift: comptime_int, cp: u21) usize {
+    var low: usize = 0;
+    var high: usize = runs.len;
+    while (high - low > 1) {
+        const middle = low + (high - low) / 2;
+        if (runs[middle] >> shift <= cp) low = middle else high = middle;
+    }
+    return low;
+}
 
 /// Whether a scalar has binary property `p` (past U+10FFFF: no).
 pub fn hasProperty(cp: u21, p: Binary) bool {
     if (cp > 0x10FFFF) return false;
-    var low: usize = 0;
-    var high: usize = tt.binary.len;
-    while (high - low > 1) {
-        const middle = low + (high - low) / 2;
-        if (tt.binary[middle] >> 32 <= cp) low = middle else high = middle;
-    }
-    return (tt.binary[low] >> @intFromEnum(p)) & 1 != 0;
+    const i: u7 = @intFromEnum(p);
+    if (i < text_binaries) return (tt.binary[runAt(u64, &tt.binary, 32, cp)] >> @intCast(i)) & 1 != 0;
+    return (pt.binary[runAt(u64, &pt.binary, 43, cp)] >> @intCast(i - text_binaries)) & 1 != 0;
+}
+
+/// The enumerated properties `enumerated` answers, by their UCD names.
+pub const Enumerated = enum {
+    bidi_class, block, decomposition_type, east_asian_width, joining_group,
+    joining_type, line_break, script, hangul_syllable_type, nfd_quick_check,
+    nfkd_quick_check, nfc_quick_check, nfkc_quick_check,
+    bidi_paired_bracket_type, indic_positional_category,
+    indic_syllabic_category, vertical_orientation, identifier_status,
+};
+
+/// Property `p`'s values: an enum of their long names in
+/// PropertyValueAliases.txt (UTS #39's for Identifier_Status), in its order.
+pub fn Value(comptime p: Enumerated) type {
+    return @field(pt, @tagName(p)).Value;
+}
+
+pub const BidiClass = Value(.bidi_class);
+pub const Block = Value(.block);
+pub const Script = Value(.script);
+pub const LineBreak = Value(.line_break);
+pub const EastAsianWidth = Value(.east_asian_width);
+
+/// A scalar's value of enumerated property `p` (past U+10FFFF: its
+/// default, the @missing value).
+pub fn enumerated(cp: u21, comptime p: Enumerated) Value(p) {
+    const t = @field(pt, @tagName(p));
+    if (cp > 0x10FFFF) return t.default;
+    return @enumFromInt(@as(u11, @truncate(t.runs[runAt(u32, &t.runs, 11, cp)])));
+}
+
+/// The canonical combining class of the first scalar of `cp`'s full
+/// canonical decomposition (its own when it has none).
+pub fn leadCombiningClass(cp: u21) u8 {
+    if (cp > 0x10FFFF) return 0;
+    const r = &pt.lead_canonical_combining_class.runs;
+    return @truncate(r[runAt(u32, r, 11, cp)]);
+}
+
+/// The canonical combining class of the last scalar of `cp`'s full
+/// canonical decomposition (its own when it has none).
+pub fn trailCombiningClass(cp: u21) u8 {
+    if (cp > 0x10FFFF) return 0;
+    const r = &pt.trail_canonical_combining_class.runs;
+    return @truncate(r[runAt(u32, r, 11, cp)]);
 }
 
 pub const NumericType = enum(u2) { decimal = 1, digit = 2, numeric = 3 };
@@ -966,4 +1049,59 @@ test "properties" {
     try std.testing.expectEqual(@as(f64, 0.5), numeric(0x00BD).?.value);
     try std.testing.expectEqual(@as(f64, 1e12), numeric(0x16B61).?.value);
     try std.testing.expect(numeric('x') == null);
+}
+
+test "every binary and enumerated property" {
+    const t = std.testing;
+    // grapheme extenders: a combining mark, ZWNJ (not ZWJ: GCB=ZWJ), a variation selector; a skin tone is GCB=Extend but not Grapheme_Extend
+    try t.expect(hasProperty(0x0301, .grapheme_extend) and hasProperty(0x200C, .grapheme_extend) and !hasProperty(0x200D, .grapheme_extend));
+    try t.expect(hasProperty(0xFE0F, .grapheme_extend) and !hasProperty(0x1F3FB, .grapheme_extend) and hasProperty(0x1F3FB, .emoji_modifier));
+    try t.expect(!hasProperty('a', .grapheme_extend) and hasProperty('a', .grapheme_base));
+    try t.expect(hasProperty(0x094D, .grapheme_link) and hasProperty(0x200D, .join_control));
+    try t.expect(hasProperty(0x1F1E6, .regional_indicator) and !hasProperty(0x1F1E5, .regional_indicator));
+    try t.expect(hasProperty(0x1F600, .basic_emoji) and !hasProperty('#', .basic_emoji) and !hasProperty(0x263A, .basic_emoji));
+    try t.expect(hasProperty(0x4E00, .ideographic) and hasProperty(0x4E00, .unified_ideograph));
+    try t.expect(hasProperty('(', .bidi_mirrored) and hasProperty('-', .hyphen) and hasProperty('.', .sentence_terminal));
+    try t.expect(hasProperty(0xFDD0, .noncharacter_code_point) and hasProperty(0x0600, .prepended_concatenation_mark));
+    try t.expect(hasProperty('A', .changes_when_lowercased) and hasProperty('A', .case_sensitive) and !hasProperty('1', .case_sensitive));
+    try t.expect(hasProperty(0x0958, .full_composition_exclusion) and hasProperty('A', .changes_when_nfkc_casefolded));
+    try t.expect(hasProperty('a', .nfd_inert) and !hasProperty(0xE9, .nfd_inert) and !hasProperty(0x0301, .nfc_inert));
+    try t.expect(!hasProperty('e', .nfc_inert) and hasProperty('1', .nfc_inert) and !hasProperty(0xFB01, .nfkd_inert));
+    try t.expect(hasProperty('a', .segment_starter) and !hasProperty(0x0301, .segment_starter));
+    try t.expect(hasProperty(0x0654, .modifier_combining_mark) and hasProperty(0x2E80, .radical));
+
+    try t.expectEqual(BidiClass.Arabic_Letter, enumerated(0x0627, .bidi_class));
+    try t.expectEqual(BidiClass.Right_To_Left, enumerated(0x05D0, .bidi_class));
+    try t.expectEqual(BidiClass.Right_To_Left, enumerated(0x05FF, .bidi_class)); // @missing default
+    try t.expectEqual(BidiClass.Nonspacing_Mark, enumerated(0x0301, .bidi_class));
+    try t.expectEqual(Block.Basic_Latin, enumerated('a', .block));
+    try t.expectEqual(Block.No_Block, enumerated(0x2FE0, .block));
+    try t.expectEqual(Script.Han, enumerated(0x4E00, .script));
+    try t.expectEqual(Script.Inherited, enumerated(0x0301, .script));
+    try t.expectEqual(Script.Common, enumerated('1', .script));
+    try t.expectEqual(Script.Unknown, enumerated(0x0378, .script));
+    try t.expectEqual(LineBreak.Ideographic, enumerated(0x4E00, .line_break));
+    try t.expectEqual(LineBreak.ZWJ, enumerated(0x200D, .line_break));
+    try t.expectEqual(LineBreak.Regional_Indicator, enumerated(0x1F1E6, .line_break));
+    try t.expectEqual(LineBreak.E_Modifier, enumerated(0x1F3FB, .line_break));
+    try t.expectEqual(EastAsianWidth.Wide, enumerated(0x4E00, .east_asian_width));
+    try t.expectEqual(EastAsianWidth.Wide, enumerated(0x3400, .east_asian_width));
+    try t.expectEqual(EastAsianWidth.Narrow, enumerated('a', .east_asian_width));
+    try t.expectEqual(Value(.hangul_syllable_type).LV_Syllable, enumerated(0xAC00, .hangul_syllable_type));
+    try t.expectEqual(Value(.hangul_syllable_type).LVT_Syllable, enumerated(0xAC01, .hangul_syllable_type));
+    try t.expectEqual(Value(.joining_type).Dual_Joining, enumerated(0x0628, .joining_type));
+    try t.expectEqual(Value(.joining_type).Transparent, enumerated(0x064B, .joining_type));
+    try t.expectEqual(Value(.joining_group).Beh, enumerated(0x0628, .joining_group));
+    try t.expectEqual(Value(.decomposition_type).Canonical, enumerated(0xE9, .decomposition_type));
+    try t.expectEqual(Value(.decomposition_type).Font, enumerated(0x2102, .decomposition_type));
+    try t.expectEqual(Value(.nfc_quick_check).Maybe, enumerated(0x0301, .nfc_quick_check));
+    try t.expectEqual(Value(.nfd_quick_check).No, enumerated(0xE9, .nfd_quick_check));
+    try t.expectEqual(Value(.bidi_paired_bracket_type).Open, enumerated('(', .bidi_paired_bracket_type));
+    try t.expectEqual(Value(.indic_syllabic_category).Virama, enumerated(0x094D, .indic_syllabic_category));
+    try t.expectEqual(Value(.vertical_orientation).Upright, enumerated(0x4E00, .vertical_orientation));
+    try t.expectEqual(Value(.identifier_status).Allowed, enumerated('a', .identifier_status));
+    try t.expectEqual(Value(.identifier_status).Restricted, enumerated(0x2460, .identifier_status));
+    try t.expectEqual(@as(u8, 0), leadCombiningClass(0xE9));
+    try t.expectEqual(@as(u8, 230), trailCombiningClass(0xE9));
+    try t.expectEqual(@as(u8, 230), leadCombiningClass(0x0344));
 }

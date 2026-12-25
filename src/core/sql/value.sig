@@ -115,8 +115,12 @@ pub const Session = struct {
     /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
     max_value_bytes: usize = 0,
     /// SQLite's meaning where it differs from PostgreSQL (an embedder's
-    /// libsqlite3, e.g. Galaxy's): LIMIT / OFFSET on a recursive WITH
-    /// body stop the recursion. Off: PostgreSQL's refusals.
+    /// libsqlite3, e.g. Galaxy's; docs/sql.md "SQLite semantics"): LIMIT /
+    /// OFFSET on a recursive WITH body stop the recursion, a WITH entry
+    /// naming itself is recursive without RECURSIVE, a recursive body may
+    /// have ORDER BY (its queue order), and a string meeting a number is
+    /// read as one (a number meeting a string is its text). Off:
+    /// PostgreSQL's rules.
     sqlite_semantics: bool = false,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).

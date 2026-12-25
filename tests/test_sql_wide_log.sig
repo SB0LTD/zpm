@@ -11,6 +11,7 @@
 //! statement and as one combined record; rows and catalog must agree.
 const std = @import("std");
 const sql = @import("sql");
+const pages = @import("page_region");
 
 const Narrow = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 8, .work_rows = 64, .name_bytes = 16, .text_bytes = 64,
     .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 1024, .routines = 4, .triggers = 4 });
@@ -103,16 +104,38 @@ const Wide = sql.Database(.{ .tables = wide_tables, .columns = wide_columns, .ro
     .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 4096, .routines = 4, .triggers = 4, .table_indexes = 4, .table_constraints = 8,
     .expansion_bytes = 16384, .tx_writes = 2048 });
 
-var wide_primary: Wide = .{};
+// The wide databases and results live in pages mapped at start (made
+// ready by initFresh): as `.{}` globals their default images put over
+// 2 GiB in .data, past the reach of the program's RIP-relative references
+// (it faulted in _init), and in .bss they would end past it as well.
+var wide_region: pages.Region = .{};
+var wide_primary: *Wide = undefined;
 const WideTable = @TypeOf(wide_primary.tables[0]);
 const WideColumn = @TypeOf(wide_primary.tables[0].constraints[0].columns[0]);
 /// Applies each statement's record as it commits.
-var wide_replica: Wide = .{};
+var wide_replica: *Wide = undefined;
 /// Replays the whole log afterwards.
-var wide_fresh: Wide = .{};
+var wide_fresh: *Wide = undefined;
 var wide_scratch: Wide.ReplayScratch = .{};
-var wide_result: Wide.Result = .{};
-var probe_result: Wide.Result = .{};
+var wide_result: *Wide.Result = undefined;
+var probe_result: *Wide.Result = undefined;
+
+fn mapWide() !void {
+    const db_bytes = std.mem.alignForward(usize, @sizeOf(Wide), 1 << 12);
+    const result_bytes = std.mem.alignForward(usize, @sizeOf(Wide.Result), 1 << 12);
+    wide_region = try pages.reserve(3 * db_bytes + 2 * result_bytes);
+    const base = wide_region.bytes.ptr;
+    wide_primary = @ptrCast(@alignCast(base));
+    wide_replica = @ptrCast(@alignCast(base + db_bytes));
+    wide_fresh = @ptrCast(@alignCast(base + 2 * db_bytes));
+    wide_result = @ptrCast(@alignCast(base + 3 * db_bytes));
+    probe_result = @ptrCast(@alignCast(base + 3 * db_bytes + result_bytes));
+    wide_primary.initFresh();
+    wide_replica.initFresh();
+    wide_fresh.initFresh();
+    wide_result.initFresh();
+    probe_result.initFresh();
+}
 var wide_record: [1 << 16]u8 = undefined;
 /// Every statement's record: length u32 then the bytes.
 var wide_log: [4 << 20]u8 = undefined;
@@ -124,7 +147,7 @@ var sql_text: [16384]u8 = undefined;
 /// replica. Returns the record.
 fn wide(source: []const u8) ![]const u8 {
     var used: usize = 0;
-    wide_primary.executeChanges(source, &wide_result, &wide_record, &used, null, null) catch |err| {
+    wide_primary.executeChanges(source, wide_result, &wide_record, &used, null, null) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source[0..@min(source.len, 200)], @errorName(err) });
         return err;
     };
@@ -143,7 +166,7 @@ fn wide(source: []const u8) ![]const u8 {
 /// A statement the engine refuses with `expected`, changing nothing.
 fn wideFails(source: []const u8, expected: anyerror) !void {
     var used: usize = 0;
-    if (wide_primary.executeChanges(source, &wide_result, &wide_record, &used, null, null)) |_| {
+    if (wide_primary.executeChanges(source, wide_result, &wide_record, &used, null, null)) |_| {
         std.debug.print("{s}: accepted\n", .{source});
         try check(false);
     } else |err| {
@@ -287,11 +310,11 @@ fn render(result: *const Wide.Result) ![]const u8 {
 }
 
 fn rowsOf(db: *Wide, source: []const u8) ![]const u8 {
-    db.execute(source, &probe_result) catch |err| {
+    db.execute(source, probe_result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
     };
-    return render(&probe_result);
+    return render(probe_result);
 }
 
 /// The same answer on both databases.
@@ -428,8 +451,8 @@ fn replayLog(target: *Wide) !void {
 fn widePrepared() !void {
     _ = try wide("INSERT INTO w (c0, c260, c270, c271, c290) VALUES (4, 4, 6, 6, 1)");
     const slot = try wide_primary.begin();
-    try wide_primary.statement(slot, "UPDATE w SET c299 = 61 WHERE c0 = 1", &wide_result, .{});
-    try wide_primary.statement(slot, "DELETE FROM w WHERE c0 = 4", &wide_result, .{});
+    try wide_primary.statement(slot, "UPDATE w SET c299 = 61 WHERE c0 = 1", wide_result, .{});
+    try wide_primary.statement(slot, "DELETE FROM w WHERE c0 = 4", wide_result, .{});
     const payload = try wide_primary.prepareTransactionPayload(slot, try Wide.PreparedWal.Gid.init("wide"), 1, 0, &wide_record);
     const decoded = try Wide.PreparedWal.decode(payload);
     const changes = decoded.prepare.changes;
@@ -441,16 +464,16 @@ fn widePrepared() !void {
 
 fn wideSchemas() !void {
     try wideWorkload();
-    try sameCatalog(&wide_primary, &wide_replica, false);
-    try sameRows(&wide_primary, &wide_replica);
-    try expectQuery(&wide_replica, "SELECT c0, c257, c260, c296, z298, c299, extra, c280, c285, c286, c287 FROM w ORDER BY c0", "1|1|2|9000000000|NULL|60|8|d|1|1|42;3|NULL|3|NULL|NULL|10|7|d|3|3|42");
-    try expectQuery(&wide_replica, "SELECT event_object_column FROM information_schema.triggered_update_columns WHERE trigger_name = 'wt' ORDER BY 1", "c257;c299");
-    try expectQuery(&wide_replica, "SELECT pg_get_partkeydef('pw'::regclass)", "RANGE (c280)");
+    try sameCatalog(wide_primary, wide_replica, false);
+    try sameRows(wide_primary, wide_replica);
+    try expectQuery(wide_replica, "SELECT c0, c257, c260, c296, z298, c299, extra, c280, c285, c286, c287 FROM w ORDER BY c0", "1|1|2|9000000000|NULL|60|8|d|1|1|42;3|NULL|3|NULL|NULL|10|7|d|3|3|42");
+    try expectQuery(wide_replica, "SELECT event_object_column FROM information_schema.triggered_update_columns WHERE trigger_name = 'wt' ORDER BY 1", "c257;c299");
+    try expectQuery(wide_replica, "SELECT pg_get_partkeydef('pw'::regclass)", "RANGE (c280)");
     // The whole log replays into a fresh database.
-    try replayLog(&wide_fresh);
-    try sameCatalog(&wide_primary, &wide_fresh, false);
-    try sameCatalog(&wide_replica, &wide_fresh, true);
-    try sameRows(&wide_primary, &wide_fresh);
+    try replayLog(wide_fresh);
+    try sameCatalog(wide_primary, wide_fresh, false);
+    try sameCatalog(wide_replica, wide_fresh, true);
+    try sameRows(wide_primary, wide_fresh);
     // Fail closed: an unknown definition version, a prepared-only op in a
     // change record, and a 300-column definition in an 8-column database.
     const create_at = blk: {
@@ -466,7 +489,7 @@ fn wideSchemas() !void {
     if (narrow_replica.applyChangeRecord(copy[0..create_len], &narrow_scratch)) |_| try check(false) else |err| try check(err == error.ChangeRecordConflict);
     const version_at = sql.change_records.header_size + 6 + copy[sql.change_records.header_size + 5];
     copy[version_at] = 12; // one past inheritance_format_version (11)
-    var scratch_db: *Wide = &wide_fresh;
+    var scratch_db: *Wide = wide_fresh;
     const tables_before = scratch_db.tableCount();
     if (scratch_db.applyChangeRecord(copy[0..create_len], &wide_scratch)) |_| try check(false) else |err| try check(err == error.UnsupportedLogVersion);
     try check(scratch_db.tableCount() == tables_before);
@@ -487,6 +510,10 @@ fn run() !void {
 }
 
 fn runOn(outcome: *anyerror!void) void {
+    mapWide() catch |err| {
+        outcome.* = err;
+        return;
+    };
     outcome.* = run();
 }
 
