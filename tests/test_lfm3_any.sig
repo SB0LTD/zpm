@@ -211,12 +211,34 @@ fn cpuCache(context: usize) executor.Cache {
     return .{ .kv = kv_cpu[0..kv_n], .conv = &conv_cpu, .context = context };
 }
 
-const Device = enum { ideal, unfused, discrete, noncoherent, narrow, wide, adreno, adreno_hw };
+const Device = enum { ideal, unfused, discrete, noncoherent, narrow, wide, adreno, adreno_hw, eu_gen8, eu_gen9, eu_gen11, eu_gen12 };
+
+var intel_emu: gpu.intel_device.Emu = .{};
+var intel_work: gpu.intel_device.EmuWork = undefined;
+
+fn intelGen(which: Device) ?gpu.intel_device.Gen {
+    return switch (which) {
+        .eu_gen8 => .gen8,
+        .eu_gen9 => .gen9,
+        .eu_gen11 => .gen11,
+        .eu_gen12 => .gen12,
+        else => null,
+    };
+}
+
+/// Runs on the reference EmuDevice (`emu`), whose statistics are read.
+fn onInterpreter(which: Device) bool {
+    return which != .adreno and which != .adreno_hw and intelGen(which) == null;
+}
 
 fn makeDevice(which: Device) gpu.Device {
     if (which == .adreno or which == .adreno_hw) {
         adreno_emu.initWith(&mem, &.{}, which == .adreno_hw);
         return adreno_emu.device();
+    }
+    if (intelGen(which)) |g| {
+        intel_emu.init(g, &mem, &intel_work) catch unreachable;
+        return intel_emu.device();
     }
     var caps = gpu.interp_caps;
     switch (which) {
@@ -241,7 +263,7 @@ fn makeDevice(which: Device) gpu.Device {
             caps.subgroup = 128;
             caps.fused_fma = false;
         },
-        .adreno, .adreno_hw => unreachable,
+        .adreno, .adreno_hw, .eu_gen8, .eu_gen9, .eu_gen11, .eu_gen12 => unreachable,
     }
     emu = gpu.EmuDevice.init(caps, &mem, &interp_work);
     if (which == .discrete) emu.vram = &vram;
@@ -250,6 +272,10 @@ fn makeDevice(which: Device) gpu.Device {
 }
 
 fn failure(b: *const Backend, e: anyerror) anyerror {
+    if (intel_emu.hw.lost) {
+        var text: [2048]u8 = undefined;
+        std.debug.print("emulated Intel GPU: {s}\n", .{intel_emu.explain(&text)});
+    }
     std.debug.print("GPU forward: {s} (device: {s}, trap {s} at {d}, group {any}, thread {d}, binding {d}, offset {d}; compile: {s})\n", .{
         @errorName(e),
         if (emu.last_error) |x| @errorName(x) else "-",
@@ -297,7 +323,7 @@ fn followTheCpu(which: Device, tolerance: f64, tiled_attention: bool) !f64 {
     const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
     var token = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &prompt }, .logits, .{})).?;
     const gtok = (backend.forward(&gc, .{ .tokens = &prompt }, .logits) catch |e| return failure(&backend, e)).?;
-    const prefill_ops = if (which == .adreno or which == .adreno_hw) 0 else emu.stats.lane_ops;
+    const prefill_ops = if (!onInterpreter(which)) 0 else emu.stats.lane_ops;
     const prefill_dispatches = backend.dispatches;
     var worst = try compare(0, cpu_work.logits[0..VOCAB], backend.logits(), tolerance);
     try std.testing.expectEqual(token, gtok);
@@ -305,7 +331,7 @@ fn followTheCpu(which: Device, tolerance: f64, tiled_attention: bool) !f64 {
     for (1..8) |step| {
         const next = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{token} }, .logits, .{})).?;
         const gnext = (backend.forward(&gc, .{ .tokens = &.{token} }, .logits) catch |e| return failure(&backend, e)).?;
-        decode_ops += if (which == .adreno or which == .adreno_hw) 0 else emu.stats.lane_ops;
+        decode_ops += if (!onInterpreter(which)) 0 else emu.stats.lane_ops;
         worst = @max(worst, try compare(step, cpu_work.logits[0..VOCAB], backend.logits(), tolerance));
         try std.testing.expectEqual(next, gnext);
         // the hidden row too
@@ -345,8 +371,16 @@ fn followTheCpu(which: Device, tolerance: f64, tiled_attention: bool) !f64 {
     // the model uses
     try std.testing.expect(backend.k.read != null);
     const read_gbps = backend.readSpeed(64 << 20);
-    // (a device that keeps no dispatch times: no profile, the cache as it was)
-    {
+    // (a device that keeps no dispatch times: no profile, the cache as it
+    // was; the Intel one keeps them: the step is done, its logits the CPU's)
+    if (intelGen(which) != null) {
+        const at = gc.cpu.position;
+        const prof = backend.profileStep(&gc, t2) orelse return failure(&backend, error.NoProfile);
+        try std.testing.expect(prof.runs != 0);
+        try std.testing.expectEqual(at + 1, gc.cpu.position);
+        _ = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{t2} }, .logits, .{})).?;
+        worst = @max(worst, try compare(104, cpu_work.logits[0..VOCAB], backend.logits(), tolerance));
+    } else {
         const at = gc.cpu.position;
         try std.testing.expect(backend.profileStep(&gc, t2) == null);
         try std.testing.expectEqual(at, gc.cpu.position);
@@ -442,6 +476,25 @@ test "...on the emulated Adreno as the Surface runs it: its Caps, f32 subnormals
     _ = try followTheCpu(.adreno_hw, 1e-4, false);
 }
 
+// (kir_eu's code in batches that gpgpu_emu reads back: minutes in a debug
+// build. The two attentions between the older ones, both on Gen12)
+test "...on the emulated Intel Broadwell" {
+    _ = try followTheCpu(.eu_gen8, 1e-4, true);
+}
+
+test "...on the emulated Intel Kaby Lake" {
+    _ = try followTheCpu(.eu_gen9, 1e-4, false);
+}
+
+test "...on the emulated Intel Ice Lake" {
+    _ = try followTheCpu(.eu_gen11, 1e-4, true);
+}
+
+test "...on the emulated Intel Tiger Lake" {
+    _ = try followTheCpu(.eu_gen12, 1e-4, true);
+    _ = try followTheCpu(.eu_gen12, 1e-4, false);
+}
+
 // ── A pass with a visibility rule (d1's sets) ───────────────────────────────
 
 const SEEN_TOKENS = 80;
@@ -532,10 +585,27 @@ test "...and as ir3 code on the emulated Adreno (the layouts the Surface's tuner
     try everyLayout(.adreno_hw);
 }
 
+// (one lane a thread: its registers hold no more)
+test "...and as Intel's instructions" {
+    try layoutsOn(.eu_gen9, &.{.{ 1, 2, 1 }});
+    try layoutsOn(.eu_gen12, &.{.{ 1, 1, 2 }});
+}
+
+test "a layout Intel's registers cannot hold is refused, and the default runs" {
+    try fixture.initialize();
+    var backend = try Backend.init(makeDevice(.eu_gen12), &fixture.plan, &fixture.index, fixture.source(), .{ .max_batch = 16, .attention_tokens = 8, .matrix_lanes = 4 }, &work);
+    defer backend.deinit();
+    for (backend.tunings()) |t| try std.testing.expectEqual(@as(u32, 1), t.lanes);
+}
+
 fn everyLayout(which: Device) !void {
     // (lanes a thread, blocks an iteration, slots side by side: a shape
     // with fewer blocks than their product keeps one block and one slot)
-    for ([_][3]u32{ .{ 1, 1, 1 }, .{ 2, 1, 1 }, .{ 1, 2, 1 }, .{ 4, 2, 1 }, .{ 2, 4, 1 }, .{ 1, 1, 4 }, .{ 2, 2, 2 }, .{ 4, 1, 8 } }) |lus| {
+    return layoutsOn(which, &.{ .{ 1, 1, 1 }, .{ 2, 1, 1 }, .{ 1, 2, 1 }, .{ 4, 2, 1 }, .{ 2, 4, 1 }, .{ 1, 1, 4 }, .{ 2, 2, 2 }, .{ 4, 1, 8 } });
+}
+
+fn layoutsOn(which: Device, layouts: []const [3]u32) !void {
+    for (layouts) |lus| {
         const lanes = lus[0];
         const unroll = lus[1];
         const slots = lus[2];

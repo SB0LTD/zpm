@@ -22,8 +22,9 @@ const kir = @import("kir.sig");
 pub const Vendor = enum { nvidia, qualcomm, amd, intel, apple, emulated };
 /// grows: sm_80..sm_90, ir3_a6xx, rdna3, xe, agx ...
 /// (sm_75: NVIDIA's Turing, the RTX 20 series; kir_sm120 compiles for it
-/// as for sm_120, with Turing's forms.)
-pub const Target = enum { interp, ir3_a7xx, sm_120, gcn4_gfx803, sm_75 };
+/// as for sm_120, with Turing's forms. eu_*: Intel's execution units,
+/// Broadwell to Tiger Lake, all kir_eu's.)
+pub const Target = enum { interp, ir3_a7xx, sm_120, gcn4_gfx803, sm_75, eu_gen8, eu_gen9, eu_gen11, eu_gen12 };
 pub const MemoryModel = enum { unified, discrete };
 
 pub const Caps = struct {
@@ -634,6 +635,8 @@ const backend_sm_120 = @import("kir_sm120.sig"); // N
 
 const backend_gcn4_gfx803 = @import("kir_gcn4.sig"); // the AMD GCN 4 backend
 
+const backend_eu = @import("kir_eu.sig"); // the Intel backend, four generations
+
 const none = struct {
     pub fn compile(k: *const kir.Kernel, caps: Caps, work: *Work, out: []u8) Error!Binary {
         _ = k;
@@ -678,6 +681,7 @@ fn compileOne(comptime t: Target, k: *const kir.Kernel, caps: Caps, work: *Work,
         .ir3_a7xx => backend_ir3_a7xx.compile(k, caps, work, out),
         .sm_120, .sm_75 => backend_sm_120.compile(k, caps, work, out),
         .gcn4_gfx803 => backend_gcn4_gfx803.compile(k, caps, work, out),
+        .eu_gen8, .eu_gen9, .eu_gen11, .eu_gen12 => backend_eu.compile(k, caps, work, out),
     };
 }
 
