@@ -271,14 +271,35 @@ pub const Message = struct {
     content: []const u8,
 };
 
+/// Which model's template: LFM3's, or LFM2's (LFM2.5's GGUF): tools on one
+/// line after the system text, tool answers without a wrapper, and thinking
+/// kept in the last assistant message only.
+pub const Dialect = enum { lfm3, lfm2 };
+
+/// The words around a call in LFM2's answers (control tokens there, so
+/// `decode` gives no bytes for them: see `callMark`).
+pub const LFM2_CALL_START = "<|tool_call_start|>";
+pub const LFM2_CALL_END = "<|tool_call_end|>";
+
+/// The text of `token` when it opens or closes a call in an LFM2 answer.
+pub fn callMark(specials: *const SpecialTokens, token: u32) ?[]const u8 {
+    for (specials.ids[0..specials.count], specials.lengths[0..specials.count], specials.text[0..specials.count]) |id, length, *text| {
+        if (id != token) continue;
+        inline for (.{ LFM2_CALL_START, LFM2_CALL_END }) |mark| if (mem.eql(u8, text[0..length], mark)) return mark;
+        return null;
+    }
+    return null;
+}
+
 pub const ChatOptions = struct {
+    dialect: Dialect = .lfm3,
     /// Tool definitions, each already rendered as the template's JSON object
     /// line, e.g. {"name": "get_time", "description": "...", "parameters": {...}}.
     tools: []const []const u8 = &.{},
     add_generation_prompt: bool = true,
 };
 
-/// Render the string-content subset of LFM3's chat template into `output`
+/// Render the string-content subset of the model's chat template into `output`
 /// and return its length. Encode the result with `parse_control = true`.
 pub fn renderChat(messages: []const Message, options: ChatOptions, output: []u8) Error!usize {
     var writer = Writer{ .buffer = output };
@@ -293,19 +314,22 @@ pub fn renderChat(messages: []const Message, options: ChatOptions, output: []u8)
         try writer.put("<|im_start|>system\n");
         try writer.put(system);
         if (options.tools.len != 0) {
-            if (system.len != 0) try writer.put("\n\n");
-            try writer.put("<tools>\n");
+            const lfm2 = options.dialect == .lfm2;
+            if (system.len != 0) try writer.put(if (lfm2) "\n" else "\n\n");
+            try writer.put(if (lfm2) "List of tools: [" else "<tools>\n");
             for (options.tools, 0..) |tool, tool_index| {
-                if (tool_index != 0) try writer.put("\n");
+                if (tool_index != 0) try writer.put(if (lfm2) ", " else "\n");
                 try writer.put(tool);
             }
-            try writer.put("\n</tools>");
+            try writer.put(if (lfm2) "]" else "\n</tools>");
         }
         try writer.put("<|im_end|>\n");
     }
     var last_user: ?usize = null;
+    var last_assistant: usize = 0;
     for (rest, 0..) |message, message_index| {
         if (message.role == .user) last_user = message_index;
+        if (message.role == .assistant) last_assistant = message_index;
     }
     for (rest, 0..) |message, message_index| {
         try writer.put("<|im_start|>");
@@ -313,7 +337,10 @@ pub fn renderChat(messages: []const Message, options: ChatOptions, output: []u8)
         try writer.put("\n");
         switch (message.role) {
             .assistant => {
-                const keep_thinking = if (last_user) |user| message_index > user else true;
+                const keep_thinking = switch (options.dialect) {
+                    .lfm3 => if (last_user) |user| message_index > user else true,
+                    .lfm2 => message_index == last_assistant,
+                };
                 var content = message.content;
                 if (!keep_thinking) {
                     if (lastIndexOf(content, "</think>")) |at| content = trim(content[at + "</think>".len ..]);
@@ -321,7 +348,7 @@ pub fn renderChat(messages: []const Message, options: ChatOptions, output: []u8)
                 try writer.put(content);
             },
             .tool => if (message.content.len != 0) {
-                if (indexOf(message.content, "<tool_response>") != null) {
+                if (options.dialect == .lfm2 or indexOf(message.content, "<tool_response>") != null) {
                     try writer.put(message.content);
                 } else {
                     try writer.put("<tool_response>\n");

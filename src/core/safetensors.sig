@@ -85,7 +85,8 @@ pub const Index = struct {
             if (eql(name, "__metadata__")) {
                 if (metadata_seen) return error.DuplicateKey;
                 metadata_seen = true;
-                try parser.metadata();
+                // Some writers put null where they have nothing to say.
+                if (!parser.takeNull()) try parser.metadata();
             } else {
                 if (findTensor(storage[0..count], name) != null) return error.DuplicateKey;
                 if (count == storage.len) return error.CapacityExceeded;
@@ -178,6 +179,12 @@ const Parser = struct {
         self.space();
         if (self.pos == self.input.len or self.input[self.pos] != byte) return false;
         self.pos += 1;
+        return true;
+    }
+    fn takeNull(self: *Parser) bool {
+        self.space();
+        if (self.input.len - self.pos < 4 or !eql(self.input[self.pos..][0..4], "null")) return false;
+        self.pos += 4;
         return true;
     }
     fn expect(self: *Parser, byte: u8) Error!void {

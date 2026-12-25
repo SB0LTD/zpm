@@ -630,7 +630,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const caps = self.caps;
             const s = kir.Storage{ .insts = &self.work.insts, .tys = &self.work.tys };
             const used = formatsUsed(plan, self.index);
-            for (0..@min(self.options.max_batch, MATRIX_VARIANTS)) |t| {
+            for (0..@min(self.options.max_batch, kernels.maxTokens(caps))) |t| {
                 const tokens: u32 = @intCast(t + 1);
                 if (used.q4) try self.build(&self.k.q4k[t], kernels.matrix(s, caps, .q4_k, tokens));
                 if (used.q6) try self.build(&self.k.q6k[t], kernels.matrix(s, caps, .q6_k, tokens));
@@ -2169,14 +2169,15 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             try l.add(&self.k.residual.?, .{ 1, n, 1 }, &.{ s.hidden, s.projected, self.weights }, &.{ h, @as(u32, @bitCast(self.plan.rms_norm_epsilon)), w });
         }
 
-        /// out[t][row] = W[row] . activations[t]: passes of up to 8 tokens,
+        /// out[t][row] = W[row] . activations[t]: passes of up to 8 tokens
+        /// (kernels.maxTokens: fewer where registers are),
         /// each by the variant for its tokens.
         fn linear(self: *Self, l: *List, m: MatrixInfo, n: u32, out: Buffer, out_stride: u32) Error!void {
             const s = &self.s;
             const k: u32 = m.blocks * @as(u32, quantized.QK_K);
             var first: u32 = 0;
             while (first < n) {
-                const tokens = @min(n - first, MATRIX_VARIANTS);
+                const tokens = @min(n - first, kernels.maxTokens(self.caps));
                 const prog = if (m.q4) &self.k.q4k[tokens - 1] else &self.k.q6k[tokens - 1];
                 const p = kernels.MatrixParams{
                     .row_bytes = m.row_bytes,
@@ -2363,6 +2364,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// What the kernels and the device can run.
         fn supported(plan: *const lfm3.Plan, index: *const gguf.Index(tensor_capacity), options: Options, caps: Caps) Error!void {
             const h = plan.hidden_size;
+            if (!plan.gated_attention) return error.Unsupported; // (LFM2: the CPU's)
             if (caps.subgroup < 8 or !std.math.isPowerOfTwo(caps.subgroup) or caps.max_group < 64) return error.Unsupported;
             const row_threads = kernels.rowThreads(caps);
             if (!std.math.isPowerOfTwo(row_threads)) return error.Unsupported;
@@ -2400,8 +2402,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             // (a call of up to WHOLE_TOKENS tokens is one list; a longer
             // pass a list a layer)
             const whole = @min(options.max_batch, WHOLE_TOKENS);
-            if (launchesFor(plan, whole, @min(options.attention_tokens, whole)) > MAX_DISPATCHES) return error.Unsupported;
-            if (options.max_batch > WHOLE_TOKENS and layerLaunchesFor(options.max_batch, options.attention_tokens) > MAX_DISPATCHES) return error.Unsupported;
+            if (launchesFor(plan, whole, @min(options.attention_tokens, whole), kernels.maxTokens(caps)) > MAX_DISPATCHES) return error.Unsupported;
+            if (options.max_batch > WHOLE_TOKENS and layerLaunchesFor(options.max_batch, options.attention_tokens, kernels.maxTokens(caps)) > MAX_DISPATCHES) return error.Unsupported;
         }
     };
 }
@@ -2456,8 +2458,8 @@ const Matrices = struct {
 };
 
 /// Dispatches one call of `tokens` tokens sends at most.
-pub fn launchesFor(plan: *const lfm3.Plan, tokens: u32, attention_tokens: u32) u32 {
-    const passes = (tokens + MATRIX_VARIANTS - 1) / MATRIX_VARIANTS;
+pub fn launchesFor(plan: *const lfm3.Plan, tokens: u32, attention_tokens: u32, matrix_tokens: u32) u32 {
+    const passes = (tokens + matrix_tokens - 1) / matrix_tokens;
     const attn = (tokens + attention_tokens - 1) / attention_tokens;
     var n: u32 = 4; // the inputs' and the KV rows' copies, the output norm, the logits
     for (plan.layers[0..plan.layer_count]) |*l| {
@@ -2474,8 +2476,8 @@ pub fn launchesFor(plan: *const lfm3.Plan, tokens: u32, attention_tokens: u32) u
 /// Dispatches one layer of a seen pass of `tokens` tokens sends at most (an
 /// attention layer's: more than a conv layer's), the inputs' and the KV
 /// rows' copies with the first.
-pub fn layerLaunchesFor(tokens: u32, attention_tokens: u32) u32 {
-    const passes = (tokens + MATRIX_VARIANTS - 1) / MATRIX_VARIANTS;
+pub fn layerLaunchesFor(tokens: u32, attention_tokens: u32, matrix_tokens: u32) u32 {
+    const passes = (tokens + matrix_tokens - 1) / matrix_tokens;
     // (each run's last launch may be a short one)
     const attn = (tokens + attention_tokens - 1) / attention_tokens + MAX_SEEN_GROUPS + 1;
     return 2 + 5 + 3 * passes + 2 + 4 * attn + 5 * passes;

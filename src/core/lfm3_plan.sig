@@ -13,6 +13,11 @@
 //! windowed attention layers. Optional post-mixer/post-FFN "sandwich" norms are
 //! bound when present (both or neither).
 //!
+//! LFM2 (`lfm2`, LFM2.5-350M) is the same decoder with less in it: no output
+//! gate on the attention, no frequency factors, no sliding window. Its schedule
+//! is the KV head counts alone, and its file calls the output norm
+//! `token_embd_norm`. A plan for it has `gated_attention` false.
+//!
 //! Tensor names and shapes follow llama.cpp's lfm3 loader, read directly from
 //! LiquidAI's LFM3-Audio-2B GGUF. Product names never reach generic storage.
 
@@ -99,6 +104,9 @@ pub const Plan = struct {
     sliding_window: u32 = 0,
     conv_kernel: u16 = 0,
     sandwich_norms: bool = false,
+    /// Each attention head's output goes through its sigmoid gate (LFM3).
+    /// False for LFM2: no layer has an attn_gate.
+    gated_attention: bool = true,
 
     pub fn queryWidth(self: *const Plan) usize {
         return @as(usize, self.head_count) * self.head_size;
@@ -121,7 +129,8 @@ pub fn firstVisiblePosition(sliding_window: bool, window: u32, query_position: u
 
 pub fn build(comptime tensor_capacity: usize, source: gguf.Source, index: *const gguf.Index(tensor_capacity), out: *Plan) Error!void {
     out.* = .{};
-    if (!mem.eql(u8, index.summary.architectureSlice(), "lfm3")) return error.UnsupportedArchitecture;
+    const lfm2 = mem.eql(u8, index.summary.architectureSlice(), "lfm2");
+    if (!lfm2 and !mem.eql(u8, index.summary.architectureSlice(), "lfm3")) return error.UnsupportedArchitecture;
     if (tensor_capacity > INVALID_TENSOR or index.tensor_count > INVALID_TENSOR) return error.TensorCapacity;
 
     const s = &index.summary;
@@ -130,10 +139,14 @@ pub fn build(comptime tensor_capacity: usize, source: gguf.Source, index: *const
         s.head_count == 0 or s.head_count > math.maxInt(u16) or
         s.feed_forward_length == 0 or s.feed_forward_length > math.maxInt(u32) or
         s.shortconv_l_cache < 2 or s.shortconv_l_cache > MAX_CONV_KERNEL or
-        s.sliding_window == 0 or s.sliding_window > math.maxInt(u32) or
         !math.isFinite(s.rope_frequency_base) or s.rope_frequency_base <= 0 or
-        !math.isFinite(s.rope_frequency_base_swa) or s.rope_frequency_base_swa <= 0 or
         !math.isFinite(s.rms_norm_epsilon) or s.rms_norm_epsilon <= 0)
+        return error.InvalidConfiguration;
+    if (lfm2) {
+        // (a windowed LFM2 file runs another graph, not bound here)
+        if (s.sliding_window != 0 or s.sliding_window_pattern.present) return error.InvalidConfiguration;
+    } else if (s.sliding_window == 0 or s.sliding_window > math.maxInt(u32) or
+        !math.isFinite(s.rope_frequency_base_swa) or s.rope_frequency_base_swa <= 0)
         return error.InvalidConfiguration;
 
     const head_size = if (s.attention_key_length != 0) s.attention_key_length else s.embedding_length / s.head_count;
@@ -153,6 +166,7 @@ pub fn build(comptime tensor_capacity: usize, source: gguf.Source, index: *const
     out.rms_norm_epsilon = s.rms_norm_epsilon;
     out.sliding_window = @intCast(s.sliding_window);
     out.conv_kernel = @intCast(s.shortconv_l_cache);
+    out.gated_attention = !lfm2;
 
     const vocab = if (s.vocab_size != 0) s.vocab_size else s.tokenizer_tokens.count;
     if (vocab == 0 or vocab > math.maxInt(u32)) return error.InvalidConfiguration;
@@ -164,11 +178,11 @@ pub fn build(comptime tensor_capacity: usize, source: gguf.Source, index: *const
         const name = tensor.nameSlice();
         if (mem.eql(u8, name, "token_embd.weight")) {
             try bind(&out.token_embedding, tensor_index);
-        } else if (mem.eql(u8, name, "output_norm.weight")) {
+        } else if (mem.eql(u8, name, if (lfm2) "token_embd_norm.weight" else "output_norm.weight")) {
             try bind(&out.output_norm, tensor_index);
         } else if (mem.eql(u8, name, "output.weight")) {
             try bind(&out.output, tensor_index);
-        } else if (mem.eql(u8, name, "rope_freqs.weight")) {
+        } else if (!lfm2 and mem.eql(u8, name, "rope_freqs.weight")) {
             try bind(&out.rope_factors, tensor_index);
         } else if (parseLayerName(name)) |parsed| {
             if (parsed.layer >= out.layer_count) return error.UnknownTensor;
@@ -186,7 +200,7 @@ fn readSchedule(source: gguf.Source, s: *const gguf.Summary, out: *Plan) Error!v
     const counts = s.head_count_kv_layers;
     const pattern = s.sliding_window_pattern;
     if (!counts.present or counts.count != s.block_count or (counts.element_type != 4 and counts.element_type != 5) or
-        !pattern.present or pattern.count != s.block_count or pattern.element_type != 7) return error.InvalidLayerSchedule;
+        (out.gated_attention and (!pattern.present or pattern.count != s.block_count or pattern.element_type != 7))) return error.InvalidLayerSchedule;
     var any_window = false;
     for (out.layers[0..out.layer_count], 0..) |*layer, layer_index| {
         var raw: [4]u8 = undefined;
@@ -194,8 +208,8 @@ fn readSchedule(source: gguf.Source, s: *const gguf.Summary, out: *Plan) Error!v
         const signed: i64 = if (counts.element_type == 5) mem.readInt(i32, &raw, .little) else mem.readInt(u32, &raw, .little);
         if (signed < 0 or signed > out.head_count or (signed != 0 and out.head_count % @as(u32, @intCast(signed)) != 0))
             return error.InvalidLayerSchedule;
-        var flag: [1]u8 = undefined;
-        if (!source.read(pattern.data_offset + layer_index, &flag)) return error.StorageFailure;
+        var flag: [1]u8 = .{0};
+        if (out.gated_attention and !source.read(pattern.data_offset + layer_index, &flag)) return error.StorageFailure;
         if (flag[0] > 1) return error.InvalidLayerSchedule;
 
         layer.kv_head_count = @intCast(signed);
@@ -216,7 +230,7 @@ fn readSchedule(source: gguf.Source, s: *const gguf.Summary, out: *Plan) Error!v
         }
     }
     // llama.cpp refuses an lfm3 file without sliding layers; so do we.
-    if (out.attention_layer_count == 0 or !any_window) return error.InvalidLayerSchedule;
+    if (out.attention_layer_count == 0 or (out.gated_attention and !any_window)) return error.InvalidLayerSchedule;
 }
 
 fn validate(comptime tensor_capacity: usize, index: *const gguf.Index(tensor_capacity), plan: *Plan) Error!void {
@@ -260,7 +274,9 @@ fn validate(comptime tensor_capacity: usize, index: *const gguf.Index(tensor_cap
                 try expectMatrix(index, layer.attn_v, hidden, key_value);
                 try expectVector(index, layer.attn_q_norm, head);
                 try expectVector(index, layer.attn_k_norm, head);
-                try expectMatrix(index, layer.attn_gate, hidden, plan.head_count);
+                if (plan.gated_attention) {
+                    try expectMatrix(index, layer.attn_gate, hidden, plan.head_count);
+                } else if (layer.attn_gate.present()) return error.UnexpectedTensor;
                 try expectMatrix(index, layer.attn_output, query, hidden);
                 has_full = has_full or !layer.sliding_window;
             },
@@ -270,7 +286,7 @@ fn validate(comptime tensor_capacity: usize, index: *const gguf.Index(tensor_cap
     // llama.cpp requires the frequency factors once any full layer exists.
     if (plan.rope_factors.present()) {
         try expectVector(index, plan.rope_factors, head / 2);
-    } else if (has_full) return error.MissingTensor;
+    } else if (has_full and plan.gated_attention) return error.MissingTensor;
 }
 
 fn expectVector(index: anytype, reference: TensorRef, length: u64) Error!void {

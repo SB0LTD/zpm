@@ -82,9 +82,9 @@
 //!     --name galaxy_drv_video
 //!     --dep gpu --dep gfxapi -Mroot=src/va/libgalaxy_va.sig
 //!     --dep gpu --dep adreno --dep nvidia -Mgfxapi=src/gfxapi/gfxapi.sig
-//!     --dep nvidia --dep adreno --dep amdgpu -Mgpu=src/gpu/gpu.sig
+//!     --dep nvidia --dep adreno --dep amdgpu --dep intel -Mgpu=src/gpu/gpu.sig
 //!     -Madreno=src/adreno/adreno.sig -Mnvidia=src/nvidia/nvidia.sig
-//!     -Mamdgpu=src/amdgpu/amdgpu.sig
+//!     -Mamdgpu=src/amdgpu/amdgpu.sig -Mintel=src/intel/intel.sig
 //!   (gpu and gfxapi: gpu_convert.sig, the RTX converting a picture for a
 //!   CPU reader; the tests run without them, converting on the CPU)
 

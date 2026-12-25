@@ -33,6 +33,9 @@ pub fn main(init: std.process.Init) !void {
     try check(scalars.find("empty").?.size == 0);
     try check(scalars.find("scalar").?.n_dims == 0);
     try check(try scalars.view("scalar").?.floatAt(0) == 3.5);
+    const unsaid = try safe.Index.parse(fixture("{\"__metadata__\": null,\"x\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", "x"), &infos);
+    try check(unsaid.tensors.len == 1 and unsaid.view("x").?.data[0] == 'x');
+    try reject("{\"__metadata__\":nul}", "", error.InvalidJson);
     const integers = try safe.Index.parse(@embedFile("fixtures/safetensors/integers.bin"), &infos);
     try check(integers.tensors.len == 9);
     for (integers.tensors) |info| try check(info.size == 2 and info.byte_size == 2 * info.dtype.bytes());

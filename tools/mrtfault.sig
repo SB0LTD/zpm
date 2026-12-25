@@ -34,10 +34,10 @@
 //!     --dep gpu --dep dxg --dep gfxapi --dep nvidia -Mroot=tools/mrtfault.sig
 //!     --dep gpu --dep adreno --dep nvidia --dep gfxapi -Mgfxapi=src/gfxapi/gfxapi.sig
 //!     --dep nvidia -Mdxg=src/dxg/dxg.sig
-//!     --dep nvidia --dep adreno --dep amdgpu --dep lfm3_nv_matrix -Mgpu=src/gpu/gpu.sig
+//!     --dep nvidia --dep adreno --dep amdgpu --dep intel --dep lfm3_nv_matrix -Mgpu=src/gpu/gpu.sig
 //!     --dep nvidia --dep quantized_linear -Mlfm3_nv_matrix=src/core/lfm3_nv_matrix.sig
 //!     -Mquantized_linear=src/core/quantized_linear.sig -Mnvidia=src/nvidia/nvidia.sig
-//!     -Madreno=src/adreno/adreno.sig -Mamdgpu=src/amdgpu/amdgpu.sig --name mrtfault
+//!     -Madreno=src/adreno/adreno.sig -Mamdgpu=src/amdgpu/amdgpu.sig -Mintel=src/intel/intel.sig --name mrtfault
 
 const std = @import("std");
 const linux = std.os.linux;

@@ -215,6 +215,29 @@ test "self-test on the emulated Adreno (kir_ir3, ir3_emu, the strict device)" {
     try expectAllPass(res);
 }
 
+// ── The emulated Intel GPUs ─────────────────────────────────────────────────
+
+const Intel = struct {
+    var arena: [96 << 20]u8 align(4096) = undefined;
+    var emu_work: gpu.intel_device.EmuWork = undefined;
+    var dev: gpu.intel_device.Emu = .{};
+
+    fn failure(name: []const u8, _: *const gpu.kir.Kernel, _: gpu.Caps) void {
+        var buf: [2048]u8 = undefined;
+        std.debug.print("{s}: {s}\n", .{ name, dev.explain(&buf) });
+        dev.hw.recover();
+    }
+};
+
+test "self-test on the emulated Intel GPUs (kir_eu, the batches read back by gpgpu_emu), Gen8 to Gen12" {
+    for ([_]gpu.intel_device.Gen{ .gen8, .gen9, .gen11, .gen12 }) |g| {
+        try Intel.dev.init(g, &Intel.arena, &Intel.emu_work);
+        Log.reset();
+        const res = selftest.runWith(gpu.all_targets, Intel.dev.device(), &work, Log.line, .{ .timeout_us = TIMEOUT_US, .stop_when_lost = false, .on_failure = Intel.failure });
+        try expectAllPass(res);
+    }
+}
+
 // ── A broken device ─────────────────────────────────────────────────────────
 
 /// An EmuDevice that lies: from run `bad_from` on, one output word in
