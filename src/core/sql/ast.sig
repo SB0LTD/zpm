@@ -789,6 +789,11 @@ pub const NodeKind = enum {
 /// like `a` LIKE `b` [ESCAPE `c`]; case_expr operand `a` (or none), arms `b` -> next,
 /// ELSE `c`; when_arm condition `a`, result `b`; coalesce/function args `b`
 /// -> next. row_constructor/row_compare/row_in own a `b` -> next list.
+/// A node of Select.grouping_tree (an int_literal whose `integer` is this
+/// kind): PostgreSQL's GroupingSet kinds, `b` linking the content, and
+/// `key`, whose `column` is the expression's position in Select.group.
+pub const GroupingNode = enum(u8) { empty, simple, rollup, cube, sets, key };
+
 pub const Node = struct {
     /// OVER specification in the statement's caller-owned window pool.
     window: u16 = none,
@@ -2144,6 +2149,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// GROUPING SETS / CUBE / composite ROLLUP: int_literal nodes
             /// linked by `next`, each a bit mask over `group` positions.
             grouping_sets: u16 = none,
+            /// The clause as written, for the deparser (none: a plain
+            /// list): its elements linked by `next` (GroupingNode).
+            grouping_tree: u16 = none,
             /// GROUP BY DISTINCT: duplicate grouping sets are removed.
             group_distinct: bool = false,
             /// LIMIT / OFFSET / FETCH count expressions (none: the constant

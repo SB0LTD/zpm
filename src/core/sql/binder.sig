@@ -19243,7 +19243,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeSubquery(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
             if (n.kind == .in_subquery and context.node(n.a).kind == .row_constructor) return typeRowInSubquery(context, scope, n);
-            if (n.kind == .in_subquery) try typeExpr(context, scope, n.a);
+            if (n.kind == .in_subquery) {
+                // One record value (a whole row typed as a row constructor),
+                // not typeRowInSubquery's list of `column` fields.
+                n.column = 0;
+                try typeExpr(context, scope, n.a);
+            }
             plans.sublink_depth += 1;
             // A scalar, EXISTS or IN / ANY / ALL sublink over one output
             // column may bind decorrelated (planner lane).

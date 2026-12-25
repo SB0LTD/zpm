@@ -18446,7 +18446,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .exists_subquery => return .{ .boolean = list.count != 0 },
                     .in_subquery => {
-                        if (self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
+                        if (n.column != 0 and self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
                         const value = try E.eval(ctx, n.a);
                         if (list.count == 0) return .{ .boolean = n.negated };
                         // All currently admitted comparison operators are
@@ -18468,6 +18468,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const candidate = &self.work.cells[offset];
                             // Conflicting implicit collations (B11 wave 6).
                             if (n.input_ctype == .indeterminate and candidate.* != .null_value) return error.IndeterminateCollation;
+                            if (value == .record and candidate.* == .record) try E.recordsComparable(ctx, n.op, &value, candidate);
                             if (E.compareOp(n.op, &value, candidate)) |matched| {
                                 if (matched) return .{ .boolean = !n.negated };
                             } else {
