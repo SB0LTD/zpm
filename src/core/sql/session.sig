@@ -88,9 +88,8 @@ pub fn Sessions(comptime config: types.Config) type {
         /// A search_path's shape: whether it lists only "$user", public,
         /// pg_catalog and pg_temp (the resolution detached reads
         /// implement, ddl-dml wave 4), whether public is on it, and its
-        /// first schema after "$user" and pg_temp (current_schema of a
-        /// detached read; the session's temporary schema and a "$user"
-        /// schema keep the serialized path).
+        /// first schema after "$user" (current_schema of a detached read;
+        /// none when pg_temp or a user schema comes first).
         pub const PathClass = packed struct(u8) {
             simple: bool = true,
             public_on_path: bool = true,
@@ -112,7 +111,9 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (!first_seen and (public or catalog_schema)) {
                         first_seen = true;
                         out.first = if (public) .public else .pg_catalog;
-                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user") and !types.same(item, "pg_temp")) {
+                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user")) {
+                        // pg_temp first: current_schema() makes the session's
+                        // temporary schema, which a detached read cannot.
                         first_seen = true;
                     }
                     rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];

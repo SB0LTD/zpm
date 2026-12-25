@@ -3443,6 +3443,9 @@ pub fn Database(comptime config: Config) type {
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
+                        // Only a built-in first schema is known here; pg_temp
+                        // first creates the session's temporary schema.
+                        .current_schema=>if (self.session.path_first == .none) return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_trigger_depth,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
@@ -6060,7 +6063,7 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared or tx.copy_table != null or tx.pin != null or tx.running_snap != null) return error.ObjectNotInPrerequisiteState;
             // "cannot PREPARE a transaction that has operated on temporary
             // objects" (0A000, F531).
-            if (self.touchedTemporary(slot)) return error.UnsupportedStatement;
+            if (self.touchedTemporaryObjects(slot)) return error.UnsupportedStatement;
             if (tx.ssi != null or tx.seq_dirty.any() or tx.deferred_checks or state.listen_action_count != 0) return error.UnsupportedStatement;
             for (self.notify.pending[0..self.notify.pending_end]) |*entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return error.UnsupportedStatement;
             for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return error.UnsupportedStatement;
@@ -8227,10 +8230,17 @@ pub fn Database(comptime config: Config) type {
                 // The destination's own generation expressions
                 // (ExecComputeStoredGenerated on the destination).
                 if (self.ownGenerationFlags(update.table, destination)) |flags| try self.leafGenerated(ctx, destination, &flags, cells, snap);
-                // The destination's NOT NULL and CHECK constraints.
-                for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
-                    if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+                // The destination's NOT NULL and CHECK constraints, their
+                // messages naming it and the columns the UPDATE writes.
+                var written: [config.columns]u16 = @splat(ast.none);
+                for (update.values[0..self.tables[update.table].column_count], 0..) |id, column| {
+                    if (id == ast.none) continue;
+                    if (columnIn(&self.tables[update.table], column, target_table)) |at| written[at] = id;
                 }
+                const modified = ctx.modified_columns;
+                ctx.modified_columns = &written;
+                defer ctx.modified_columns = modified;
+                try D.requireNotNull(ctx, target_table, cells);
                 var flags: [config.table_constraints]bool = @splat(true);
                 var checks: [config.table_constraints]u16 = @splat(ast.none);
                 const context = self.bindContext(ctx.source, .standard, snap);
@@ -13150,22 +13160,43 @@ pub fn Database(comptime config: Config) type {
             if (!name.has_schema) {
                 // The search path's first schema holding a user type of that
                 // name, else its first schema (CREATE; 3F000 with none).
-                var path: [routine_path_capacity]u32 = undefined;
-                const count = self.routinePath(snap, &path);
+                // The session's temporary schema is searched too
+                // (TypenameGetTypid).
+                var path: [relation_path_capacity]u32 = undefined;
+                const count = self.relationPath(snap, &path);
                 const wanted = objectName(source, name.name);
                 for (path[0..count]) |namespace| {
                     if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) != null or
-                        self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap) != null) return namespace;
+                        self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap) != null or
+                        self.catalog_objects.byName(.base_type, namespace, wanted.slice(), snap) != null) return namespace;
                 }
-                if (count == 0) return error.UndefinedSchema;
-                try self.checkNamespaceUsage(self.session.role, path[0], snap);
-                return path[0];
+                var creation: [routine_path_capacity]u32 = undefined;
+                if (self.routinePath(snap, &creation) == 0) return if (count == 0) error.UndefinedSchema else path[0];
+                try self.checkNamespaceUsage(self.session.role, creation[0], snap);
+                return creation[0];
             }
             const schema = objectName(source, name.schema);
             return (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse error.UndefinedSchema;
+        }
+
+        /// QualifiedNameGetCreationNamespace for a new type: the named
+        /// schema, else the search path's first one; pg_temp (named, or
+        /// leading the path) is the session's temporary schema, made on
+        /// first use.
+        fn typeCreationNamespace(self: *Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                if (types.same(schema.slice(), "pg_temp")) return self.claimTempNamespace(snap, true);
+                return (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse error.UndefinedSchema;
+            }
+            if (self.tempLeadsPath(snap)) return self.claimTempNamespace(snap, true);
+            var path: [routine_path_capacity]u32 = undefined;
+            if (self.routinePath(snap, &path) == 0) return error.UndefinedSchema;
+            try self.checkNamespaceUsage(self.session.role, path[0], snap);
+            return path[0];
         }
 
         fn typeNameOccupied(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) bool {
@@ -13206,11 +13237,9 @@ pub fn Database(comptime config: Config) type {
         fn createUserType(self: *Self, slot: u16, source: []const u8, qualified: CO.Qualified, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
             try self.restrictedTempType(source, qualified);
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
-            // Domains and types in pg_temp (PostgreSQL makes them) are
-            // 0A000 here: never a durable type in a temporary schema (F531).
-            if (qualified.has_schema and types.same(objectName(source, qualified.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
-            const namespace = try self.typeNamespace(source, qualified, snap);
-            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
+            // A type of pg_temp goes when the session ends and is never
+            // durable (temporaryObject; round 21, security lane).
+            const namespace = try self.typeCreationNamespace(source, qualified, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             // CREATE on the schema (privileges lane); the creator owns it.
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
@@ -13219,7 +13248,7 @@ pub fn Database(comptime config: Config) type {
             }
             var latest = snap;
             latest.csn = self.csn;
-            if (try self.typeNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
+            if (try self.typeCreationNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
             return self.createUserTypeIn(slot, namespace, objectName(source, qualified.name), source, object, payload, snap);
         }
 
@@ -13596,8 +13625,7 @@ pub fn Database(comptime config: Config) type {
                 var object: O.Object = .{ .kind = .base_type };
                 return self.createUserType(slot, source, create.name, &object, .none, snap);
             }
-            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
-            const namespace = try self.typeNamespace(source, create.name, snap);
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
             const name = objectName(source, create.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
@@ -13779,7 +13807,6 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.Syntax).message("type attribute \"{s}\" not recognized", .{attribute[0..raw.len]}).raise();
             }
             const subtype_span = create.subtype orelse return self.raiseWith(error.InvalidObjectDefinition).message("type attribute \"subtype\" is required", .{}).raise();
-            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -13822,8 +13849,7 @@ pub fn Database(comptime config: Config) type {
             } else info.collation = collation.typeCollation(subtype);
             if (create.diff) |name| info.diff = try self.rangeSubtypeDiff(source, name, subtype, field.user_name.len != 0, subtype_name.slice());
             // The range type's schema and name, then its multirange type's.
-            const namespace = try self.typeNamespace(source, create.name, snap);
-            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
             const name = objectName(source, create.name.name);
@@ -13843,10 +13869,11 @@ pub fn Database(comptime config: Config) type {
                     const schema = objectName(source, given.schema);
                     // LookupCreationNamespace: CREATE on the schema is the
                     // check (bindNamespaceCreate below), not USAGE.
-                    const temporary: ?u32 = self.tempQualifier(schema.slice()) catch |err| if (err == error.UndefinedSchema) null else return err;
+                    const temporary: ?u32 = if (types.same(schema.slice(), "pg_temp")) try self.claimTempNamespace(snap, true) else self.tempQualifier(schema.slice()) catch |err| if (err == error.UndefinedSchema) null else return err;
                     multirange_namespace = temporary orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse
                         return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
-                    if (self.temporaryNamespace(multirange_namespace)) return error.UnsupportedStatement;
+                    // The two types live and die together.
+                    if (self.temporaryNamespace(multirange_namespace) != self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
                     try bindNamespaceCreate(self, self.session.role, multirange_namespace, snap, true);
                 }
                 multirange_name = given_name;
@@ -17520,8 +17547,8 @@ pub fn Database(comptime config: Config) type {
                 const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.userTypeIn(namespace, name.slice(), snap);
             }
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             for (path[0..count]) |namespace| if (self.userTypeIn(namespace, name.slice(), snap)) |index| return index;
             return null;
         }
@@ -17862,9 +17889,8 @@ pub fn Database(comptime config: Config) type {
                 // over a composite type (typmod: the row type's OID).
                 const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
-                // A domain stays permanent: one over a temporary table's
-                // row type is refused, as a permanent column or composite
-                // field of that type is (0A000).
+                // One over a temporary table's row type is refused, as a
+                // permanent column or composite field of that type is (0A000).
                 if (self.temporaryNamespace(self.tables[table_slot].namespace)) return error.UnsupportedStatement;
                 const relation = self.tables[table_slot].oid;
                 object.domain.base = .record;
@@ -17957,7 +17983,7 @@ pub fn Database(comptime config: Config) type {
             // Constraint names in declaration order: a given name taken by
             // an earlier one is 42710; generated ones avoid every
             // constraint name of the schema.
-            const namespace = try self.typeNamespace(source, create.name, snap);
+            const namespace = try self.typeCreationNamespace(source, create.name, snap);
             const domain_name = objectName(source, create.name.name);
             var names: [ast.domain_constraints]Name = undefined;
             var count: usize = 0;
@@ -23930,8 +23956,8 @@ pub fn Database(comptime config: Config) type {
                 const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.userTypeIn(namespace, type_name.slice(), snap);
             }
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             for (path[0..count]) |namespace| if (self.userTypeIn(namespace, type_name.slice(), snap)) |index| return index;
             return null;
         }
@@ -30962,8 +30988,8 @@ pub fn Database(comptime config: Config) type {
             } else return null;
             const object = &self.catalog_objects.items[found];
             const name = if (array) object.arrayName() else object.name.slice();
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(self.seq_snap, &path);
             for (path[0..count]) |namespace| {
                 if (namespace == object.target) return true;
                 if (!array and self.catalog_objects.userTypeNameTaken(namespace, name, self.seq_snap)) return false;
@@ -43082,7 +43108,10 @@ pub fn Database(comptime config: Config) type {
             // moved row meets its destination's CHECKs, not these (ddl-dml).
             const movable = if (self.family_root) |root| self.tables[root].relkind == 'p' else false;
             var unchecked = derived;
-            if (movable) unchecked.checks = null;
+            if (movable) {
+                unchecked.checks = null;
+                unchecked.defer_not_null = true;
+            }
             // Row security checks the new row before NOT NULL and CHECK
             // constraints (ddl-dml, wave 4).
             const secured_row = self.securedTarget(update.table);
@@ -43116,6 +43145,7 @@ pub fn Database(comptime config: Config) type {
                     if (err != error.CheckViolation) return err;
                     return self.moveRow(slot, ctx, update, old, old_cells, &cells, snap);
                 };
+                try D.requireNotNull(ctx, table, &cells);
                 try D.checkRow(ctx, table, &update.checks, &cells);
             }
             // A key change is FOR UPDATE strength: FOR KEY SHARE holders
@@ -44944,8 +44974,12 @@ pub fn Database(comptime config: Config) type {
                 .acl, .relation, .policy, .column_acl, .sequence_acl => self.temporaryOid(object.target),
                 .statistics, .publication_table => self.temporaryOid(object.target) or self.temporaryOid(object.grantee) or self.temporaryNamespace(object.target),
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
-                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0,
+                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0 or self.temporaryType(object.target) != 0,
                 .collation => self.temporaryNamespace(object.target),
+                // Types of a temporary schema, with their constraints and
+                // grants (pg_temp.t; round 21).
+                .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => self.temporaryNamespace(object.target),
+                .domain_constraint, .type_acl => self.temporaryType(object.target) != 0,
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
@@ -44974,6 +45008,24 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
+        /// The temporary schema holding user type `oid` (or the type whose
+        /// array type it is, or a composite type's relation), or a
+        /// constraint of one of its domains; 0: none.
+        fn temporaryType(self: *const Self, oid: u32) u32 {
+            if (oid < change_log.first_oid or self.temp_space_end == 0) return 0;
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used) continue;
+                if (item.kind == .domain_constraint) {
+                    if (item.oid == oid and item.target != oid) return self.temporaryType(item.target);
+                    continue;
+                }
+                if (!CO.userType(item.kind) or !self.temporaryNamespace(item.target)) continue;
+                if (item.oid == oid or item.oid +% 1 == oid) return item.target;
+                if (item.kind == .composite_type and item.compositeRelationOid() == oid) return item.target;
+            }
+            return 0;
+        }
+
         /// Row type `oid` (records lane: relation OID + table_type_base),
         /// or its array type, of a relation in temporary schema `namespace`.
         fn temporaryRowType(self: *const Self, oid: i64, namespace: u32) bool {
@@ -44988,9 +45040,9 @@ pub fn Database(comptime config: Config) type {
         fn temporaryRoutineSignature(self: *const Self, routine: *const RC.Routine) bool {
             // A routine of a temporary schema (pg_temp.f; round 16).
             if (self.temporaryNamespace(routine.namespace)) return true;
-            if (self.temporaryRowTypeAny(routine.return_oid)) return true;
-            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg)) return true;
-            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out)) return true;
+            if (self.temporaryRowTypeAny(routine.return_oid) or self.temporaryType(routine.return_oid) != 0) return true;
+            for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowTypeAny(arg) or self.temporaryType(arg) != 0) return true;
+            for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowTypeAny(out) or self.temporaryType(out) != 0) return true;
             return false;
         }
 
@@ -45012,6 +45064,7 @@ pub fn Database(comptime config: Config) type {
             if (namespace == 0) return false;
             const tx = &self.txs[slot];
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
+            if (self.temporaryTypeUse(namespace, snap)) return true;
             // A routine naming a temporary row type is itself temporary
             // (temporaryRoutineObject): dropped with the schema, never durable.
             for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
@@ -45031,6 +45084,40 @@ pub fn Database(comptime config: Config) type {
                 while (fields.next()) |field| {
                     if (self.temporaryRowType(field.oid, namespace)) return true;
                     if (field.oid == types.record_array_oid and self.temporaryRowType(field.typmod, namespace)) return true;
+                }
+            }
+            return false;
+        }
+
+        /// A permanent table column, type, cast or operator uses a type of
+        /// temporary schema `namespace` (temporaryCollationUse's rule).
+        fn temporaryTypeUse(self: *const Self, namespace: u32, snap: Snapshot) bool {
+            const holds = for (&self.catalog_objects.items) |*item| {
+                if (item.used and CO.userType(item.kind) and item.target == namespace and O.visible(item, snap)) break true;
+            } else false;
+            if (!holds) return false;
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.pending_drop or table.dead_csn != 0 or self.temporaryNamespace(table.namespace)) continue;
+                for (table.columns[0..table.column_count]) |*column| if (self.temporaryType(columnTypeOid(column)) == namespace) return true;
+            }
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (!cast.live or cast.stamp.deleted(snap)) continue;
+                if (self.temporaryType(cast.source) == namespace or self.temporaryType(cast.target) == namespace) return true;
+            }
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used or item.xmax.epoch != 0 or self.temporaryNamespace(item.target)) continue;
+                switch (item.kind) {
+                    .domain => if (self.temporaryType(item.domain.base_oid) == namespace) return true,
+                    .range_type => if (self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
+                    .operator => for ([_]u32{ item.grantee, @bitCast(item.sub), item.flags }) |oid| if (self.temporaryType(oid) == namespace) return true,
+                    .composite_type => {
+                        var fields = item.compositeFields();
+                        while (fields.next()) |field| {
+                            if (self.temporaryType(field.oid) == namespace or self.temporaryType(field.domain) == namespace) return true;
+                            if (field.oid == types.record_array_oid and field.typmod > 0 and self.temporaryType(@intCast(field.typmod)) == namespace) return true;
+                        }
+                    },
+                    else => {},
                 }
             }
             return false;
@@ -45331,6 +45418,7 @@ pub fn Database(comptime config: Config) type {
                 try self.reserveWrites(slot, 1);
                 self.objectDelete(slot, index, snap);
             }
+            try self.dropTemporaryTypes(slot, namespace, snap);
             // Its collations go with it, their comments with them (the
             // relations that used them went first).
             var collations: usize = 0;
@@ -45345,6 +45433,23 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .collation and o.target == namespace and o.xmax.epoch != 0 and o.xmax_csn == 0 and snap.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, snap);
             }
+        }
+
+        /// Session end: the types of the schema, the routines naming them,
+        /// their constraints, grants and comments (its relations went
+        /// first; no permanent object uses one, temporaryTypeUse).
+        fn dropTemporaryTypes(self: *Self, slot: u16, namespace: u32, snap: Snapshot) Error!void {
+            var doomed: std.StaticBitSet(O.capacity) = .empty;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (CO.userType(o.kind) and o.target == namespace and O.visible(o, snap) and o.xmax.epoch == 0) doomed.set(index);
+            }
+            if (doomed.count() == 0) return;
+            try self.dropTypedRoutines(slot, &doomed, snap);
+            try self.reserveWrites(slot, doomed.count());
+            var iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| self.objectDelete(slot, index, snap);
+            iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
         }
 
         /// The name of temporary schema `oid` (pg_temp_N), null for others.

@@ -11613,6 +11613,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (try literalTypeNameCast(context, scope, id)) return true;
             if (try dateTimeCall(context, scope, id)) return true;
             if (try numericIncCall(context, scope, id)) return true;
+            if (try userTypeCall(context, scope, id)) return true;
             const n = context.node(id);
             // A range type's name binds its constructors (two or three
             // arguments); with one argument it is the cast, as
@@ -11631,6 +11632,42 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .record and value.stringType(target)) return false;
             if (from != .unknown and from != target and !value.castable(from, target, .explicit)) return false;
             n.* = .{ .kind = .cast, .cast_type = target, .typmod = -1, .a = arg, .next = n.next };
+            try typeExprKind(context, scope, id);
+            return true;
+        }
+
+        /// func_get_detail's FUNCDETAIL_COERCION for a user type:
+        /// `domain(x)` with no function of that name is the cast when x is
+        /// an untyped literal, has the type itself (binary coercible) or
+        /// converts through text. FuncNameAsType looks an unqualified name
+        /// up outside the temporary schema, and never takes a row type.
+        noinline fn userTypeCall(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (context.dialect != .postgres or n.kind != .function or n.func != .none or n.b == none or n.name.len == 0) return false;
+            if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
+            if (context.report) |report| if (report.active) return false;
+            const arg = n.b;
+            const argument = context.node(arg);
+            if (argument.next != none or argument.kind == .named_argument) return false;
+            const user_types = compositeCatalog(context) orelse return false;
+            const name = toName(context, n.name);
+            const namespace = if (n.qualifier.len != 0) try qualifierNamespace(context, n.qualifier) else blk: {
+                if (!context.routine_path_known) break :blk catalog.public_namespace;
+                for (context.routine_path) |candidate| {
+                    if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot) or tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
+                }
+                return false;
+            };
+            const from = argument.ty;
+            if (user_types.byName(.domain, namespace, name.slice(), context.snapshot)) |index| {
+                const base = user_types.items[index].domain.base;
+                if (base == .record) return false;
+                const through_text = value.stringType(from) != value.stringType(base) and from != .record;
+                if (from != .unknown and from != base and !through_text) return false;
+            } else if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot) != null) {
+                if (from != .unknown and !value.stringType(from)) return false;
+            } else return false;
+            n.* = .{ .kind = .cast, .cast_type = .unknown, .typmod = -1, .a = arg, .name = n.name, .qualifier = n.qualifier, .next = n.next };
             try typeExprKind(context, scope, id);
             return true;
         }
@@ -17081,7 +17118,7 @@ pub fn Binder(comptime config: types.Config) type {
             const name = toName(context, name_ident);
             const namespace = if (qualifier.len == 0) blk: {
                 if (!context.routine_path_known) break :blk catalog.public_namespace;
-                for (context.routine_path) |candidate| {
+                for (context.relation_path orelse context.routine_path) |candidate| {
                     if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot)) break :blk candidate;
                 }
                 return null;
@@ -17112,7 +17149,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
                 return missingColumnType(context, definition);
             }
-            for (context.routine_path) |namespace| {
+            for (context.relation_path orelse context.routine_path) |namespace| {
                 if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
             }
             if (user_types.userTypeNameTaken(catalog.public_namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
@@ -17355,7 +17392,7 @@ pub fn Binder(comptime config: types.Config) type {
             const user_types = compositeCatalog(context) orelse return false;
             const name = toName(context, n.name);
             const namespace = if (n.qualifier.len == 0 and context.routine_path_known) blk: {
-                for (context.routine_path) |candidate| {
+                for (context.relation_path orelse context.routine_path) |candidate| {
                     if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot)) break :blk candidate;
                 }
                 break :blk catalog.public_namespace;
