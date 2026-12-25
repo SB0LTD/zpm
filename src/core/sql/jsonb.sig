@@ -480,7 +480,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                     '{', '[' => {
                         const object = self.peek() == '{';
                         self.depth += 1;
-                        if (self.depth > depth_limit) return error.StackDepthExceeded;
+                        if (self.depth > depth_limit) return error.StatementTooComplex;
                         self.at += 1;
                         var header: usize = 0;
                         if (self.out) |out| {

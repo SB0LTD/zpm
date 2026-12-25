@@ -2873,7 +2873,9 @@ pub fn Io(comptime config: types.Config) type {
         /// else the engine's own limit.
         noinline fn jsonTooDeep(session: *const Session, err: Error, input: []const u8) Error {
             const report = session.report orelse return err;
-            const hook = session.engine orelse return err;
+            // A detached read has no engine hook: past the setting's default
+            // and minimum (100kB), described with its value by the reader.
+            const hook = session.engine orelse return if (json_errors.deepest(input) * 64 > 100 * 1024) error.StackDepthExceeded else err;
             var out: [config.text_bytes]u8 = undefined;
             const reply = hook.call(hook.ptr, .current_setting, "max_stack_depth", "", 0, 0, 1, &out) catch return err;
             if (reply.null_value) return err;
