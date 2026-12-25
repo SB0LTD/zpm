@@ -58,6 +58,12 @@ pub fn oidOfName(name: []const u8) ?u32 {
     return null;
 }
 
+/// The pseudo-type an unquoted word names (`ANYARRAY`: case folded).
+pub fn oidOfWord(word: []const u8) ?u32 {
+    for (names) |entry| if (types.keyword(word, entry.name)) return entry.oid;
+    return null;
+}
+
 pub fn nameOf(oid: u32) []const u8 {
     for (names) |entry| if (entry.oid == oid) return entry.name;
     return "";

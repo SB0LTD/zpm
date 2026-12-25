@@ -11,7 +11,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 48, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .sequences = 8, .schemas = 8, .expr_nodes = 1024, .row_locks = 64, .share_holders = 4 });
+const DB = sql.Database(.{ .tables = 48, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .sequences = 8, .schemas = 8, .expr_nodes = 1024, .row_locks = 64, .share_holders = 4, .work_rows = 8192 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -481,6 +481,68 @@ fn monitoring() !void {
 
 // ---- U-15: partitioned and inheritance families -------------------------
 
+/// pg_stats and pg_statistic (round 21, types lane): the statistics
+/// analyze.c computes for a table small enough to be sampled whole.
+var stat_heap: [1 << 16]u8 align(16) = undefined;
+var stat_region: [4 << 20]u8 align(16) = undefined;
+fn columnStatistics() !void {
+    // The arrays of a statistics row outgrow a cell.
+    try db.bindValueMemory(&stat_heap, &stat_region, 1 << 20);
+    try exec("CREATE TABLE cs (x int, y text, z int, j json)");
+    try exec("INSERT INTO cs SELECT g, 'txt' || g, CASE WHEN g = 3 THEN NULL ELSE 7 END, '{}' FROM generate_series(1, 3) g");
+    // Nothing before ANALYZE.
+    try expect("SELECT count(*) FROM pg_stats WHERE tablename = 'cs'", "0");
+    try exec("ANALYZE cs");
+    // json.sql's and jsonb.sql's queries.
+    try expect("SELECT attname, to_json(histogram_bounds) histogram_bounds FROM pg_stats WHERE tablename = 'cs' AND schemaname = 'public' AND attname IN ('x', 'y') ORDER BY 1", "x|[1,2,3];y|[\"txt1\",\"txt2\",\"txt3\"]");
+    try expect("SELECT attname, to_jsonb(histogram_bounds) histogram_bounds FROM pg_stats WHERE tablename = 'cs' AND attname IN ('x', 'y') ORDER BY 1", "x|[1, 2, 3];y|[\"txt1\", \"txt2\", \"txt3\"]");
+    // compute_scalar_stats: unique columns are -1 distinct in order; one
+    // repeated value is the most common one. json has no operators: only
+    // its width and NULLs.
+    try expect("SELECT attname, inherited, round(null_frac::numeric, 3), avg_width, n_distinct, most_common_vals, histogram_bounds, correlation FROM pg_stats WHERE tablename = 'cs' ORDER BY attname",
+        "j|f|0.000|3|0|NULL|NULL|NULL;x|f|0.000|4|-1|NULL|{1,2,3}|1;y|f|0.000|5|-1|NULL|{txt1,txt2,txt3}|1;z|f|0.333|4|-0.33333334|{7}|NULL|1");
+    // Four of five rows share a value: Haas-Stokes 2 distinct, over a
+    // tenth of the rows, so -0.4; the other value is no histogram.
+    try exec("CREATE TABLE mc (v text)");
+    try exec("INSERT INTO mc VALUES ('x'), ('x'), ('x'), ('x'), ('y')");
+    try exec("ANALYZE mc");
+    try expect("SELECT n_distinct, most_common_vals, most_common_freqs, histogram_bounds FROM pg_stats WHERE tablename = 'mc'", "-0.4|{x}|{0.8}|NULL");
+    // pg_statistic: slots of kind 1 (MCV, `=`), 2 (histogram, `<`), 3.
+    // (An OID constant: the filter runs before a relation's rows are made.)
+    var oid: DB.Result = .{};
+    try db.execute("SELECT 'cs'::regclass::oid", &oid);
+    var slots: [256]u8 = undefined;
+    try expect(try std.fmt.bufPrint(&slots, "SELECT staattnum, stakind1, staop1, stakind2, staop2, stakind3, stavalues1 FROM pg_statistic WHERE starelid = {d} AND staattnum < 4 ORDER BY 1", .{oid.row(0)[0].integer}), "1|2|97|3|97|0|{1,2,3};2|2|664|3|664|0|{txt1,txt2,txt3};3|1|96|3|97|0|{7}");
+    // polymorphism.sql: anyarray columns under array functions; the
+    // catalogs are analyzed from the start (initdb).
+    try expect("SELECT DISTINCT array_ndims(histogram_bounds) FROM pg_stats WHERE histogram_bounds IS NOT NULL", "1");
+    try fails("SELECT max(histogram_bounds) FROM pg_stats WHERE tablename = 'pg_am'", error.TypeMismatch, "cannot compare arrays of different element types");
+    // Every row of the view prints.
+    try expect("SELECT count(*) > 100, count(*) FILTER (WHERE length(s::text) = 0) FROM pg_stats s", "t|0");
+    // The view hides a table whose policies filter the reader, and
+    // columns without SELECT (rowsecurity.sql).
+    try exec("CREATE ROLE cs_reader");
+    try exec("GRANT SELECT (x) ON cs TO cs_reader");
+    try exec("SET ROLE cs_reader");
+    try expect("SELECT attname FROM pg_stats WHERE tablename = 'cs'", "x");
+    try exec("RESET ROLE");
+    try exec("ALTER TABLE cs ENABLE ROW LEVEL SECURITY");
+    try expect("SELECT count(*) FROM pg_stats WHERE tablename = 'cs'", "4");
+    try exec("SET ROLE cs_reader");
+    try expect("SELECT count(*) FROM pg_stats WHERE tablename = 'cs'", "0");
+    try exec("RESET ROLE");
+    // A partitioned table: its partition's rows and its own inherited ones.
+    try exec("CREATE TABLE cp (a int) PARTITION BY RANGE (a)");
+    try exec("CREATE TABLE cp1 PARTITION OF cp FOR VALUES FROM (0) TO (10)");
+    try exec("CREATE TABLE cp2 PARTITION OF cp FOR VALUES FROM (10) TO (20)");
+    try exec("INSERT INTO cp VALUES (1), (2), (11), (12)");
+    try exec("ANALYZE cp");
+    try expect("SELECT tablename, inherited, histogram_bounds FROM pg_stats WHERE tablename IN ('cp', 'cp1', 'cp2') ORDER BY 1", "cp|t|{1,2,11,12};cp1|f|{1,2};cp2|f|{11,12}");
+    try exec("DROP TABLE cp, cs, mc");
+    try exec("DROP ROLE cs_reader");
+    try db.bindValueMemory(&.{}, &.{}, 0);
+}
+
 fn familyColumns() !void {
     try exec("CREATE TABLE ev (id INT, region TEXT, ts INT) PARTITION BY RANGE (ts)");
     try exec("CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM (0) TO (100)");
@@ -685,6 +747,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "maintenance", .run = &maintenanceCommands },
         .{ .name = "monitoring", .run = &monitoring },
         .{ .name = "server statistics", .run = &serverStatistics },
+        .{ .name = "column statistics", .run = &columnStatistics },
         .{ .name = "family columns", .run = &familyColumns },
         .{ .name = "small forms", .run = &smallForms },
         .{ .name = "alter function", .run = &alterFunctions },

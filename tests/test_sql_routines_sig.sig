@@ -832,6 +832,25 @@ fn operators() !void {
     try run("CREATE OPERATOR <+> (leftarg = int, rightarg = int, function = opadd)");
     try expect("SELECT 4 <+> 2, '7' <+> 1, x <+> x FROM (VALUES (3)) v(x)", "42|71|33");
     try failsWith("SELECT 1.5 <+> 2", error.UndefinedFunction, "operator does not exist: numeric <+> integer");
+    // Operators can return sets too, and take ANYARRAY (tsrf.sql).
+    try run("CREATE OPERATOR |@| (PROCEDURE = unnest, RIGHTARG = ANYARRAY)");
+    try expect("SELECT |@|ARRAY[1,2,3]", "1;2;3");
+    try expect("SELECT |@|ARRAY['a','b'], pg_typeof(|@|ARRAY['a'])", "a|text;b|text");
+    try failsWith("SELECT |@| 1", error.UndefinedFunction, "operator does not exist: |@| integer");
+    try run("DROP OPERATOR |@| (NONE, anyarray)");
+    // A polymorphic user function and one returning a set.
+    try run("CREATE FUNCTION opfirst(anyarray, anyelement) RETURNS anyelement AS 'SELECT coalesce($1[1], $2)' LANGUAGE sql");
+    try run("CREATE OPERATOR |?| (leftarg = anyarray, rightarg = anyelement, function = opfirst)");
+    try expect("SELECT ARRAY[4,5] |?| 9, ARRAY[NULL]::text[] |?| 'z'::text, pg_typeof(ARRAY[1.5] |?| 2.5)", "4|z|numeric");
+    try failsWith("SELECT ARRAY[4,5] |?| 'z'::text", error.UndefinedFunction, "operator does not exist: integer[] |?| text");
+    try run("CREATE FUNCTION opcount(int, int) RETURNS SETOF int AS 'SELECT generate_series($1, $2)' LANGUAGE sql");
+    try run("CREATE OPERATOR |~| (leftarg = int, rightarg = int, function = opcount)");
+    try expect("SELECT 2 |~| 4", "2;3;4");
+    for ([_][]const u8{ "DROP OPERATOR |?| (anyarray, anyelement)", "DROP OPERATOR |~| (int, int)", "DROP FUNCTION opfirst(anyarray, anyelement)", "DROP FUNCTION opcount(int, int)" }) |text| try run(text);
+    // create_function_sql.sql: no argument types print as {}.
+    try run("CREATE FUNCTION noargs() RETURNS int AS 'SELECT 1' LANGUAGE sql");
+    try expect("SELECT proargtypes::regtype[] FROM pg_proc WHERE proname = 'noargs'", "{}");
+    try run("DROP FUNCTION noargs()");
     try failsWith("SELECT ###### 1", error.UndefinedFunction, "operator does not exist: ###### integer");
     // DefineOperator's checks, in its order.
     try failsWith("CREATE OPERATOR #%# (leftarg = int8, procedure = factorial)", error.InvalidFunctionDefinition, "operator right argument type must be specified");

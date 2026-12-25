@@ -625,7 +625,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 }
             } else {
                 if (layout.count != shape.ndim) {
-                    if (!slice or layout.count > shape.ndim) return error.ArraySubscriptError;
+                    if (!slice or layout.count > shape.ndim) return say(ctx, error.ArraySubscriptError, "wrong number of array subscripts", null);
                 }
                 for (0..shape.ndim) |dim| {
                     var from: i64 = shape.lbounds[dim];
