@@ -34414,7 +34414,7 @@ pub fn Database(comptime config: Config) type {
         /// that name in the named schema (else the first schema of the
         /// search path holding one) whose inputs are the argument types
         /// (0: any); null when there is none or two.
-        fn deparseFunction(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, args: []const u32, out: *RU.FromFunction) bool {
+        fn deparseFunction(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, args: []const u32, names: []const RU.Name, out: *RU.FromFunction) bool {
             const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
             const self = scope.db;
             const snap = scope.snap;
@@ -34430,10 +34430,7 @@ pub fn Database(comptime config: Config) type {
             var path_rank: usize = std.math.maxInt(usize);
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
-                if (routine.arg_count != args.len) continue;
-                var matches = true;
-                for (args, routine.args()) |given, declared| matches = matches and (given == 0 or given == declared);
-                if (!matches) continue;
+                if (!deparseArguments(routine, args, names, null)) continue;
                 const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
                 if (rank) |at| path_rank = @min(path_rank, at);
                 const order: usize = if (schema != null) (if (routine.namespace == explicit) 0 else continue) else rank orelse continue;
@@ -34448,8 +34445,9 @@ pub fn Database(comptime config: Config) type {
             if (ambiguous or routine.arg_count > RU.max_function_arguments) return false;
             const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
             const visible = if (scope.stored_form) routine.namespace == catalog_module.public_namespace else rank != null and rank.? == path_rank;
-            out.* = .{ .handle = @intFromPtr(routine), .schema = self.namespaceName(routine.namespace), .visible = visible, .arg_count = routine.arg_count };
-            for (routine.args(), 0..) |oid, index| out.args[index] = if (RC.userTypeOid(oid)) 0 else oid;
+            out.* = .{ .handle = @intFromPtr(routine), .schema = self.namespaceName(routine.namespace), .visible = visible, .arg_count = args.len };
+            var element: u32 = 0;
+            _ = deparseArguments(routine, args, names, .{ .args = &out.args, .element = &element });
             if (row_types.relationOfRowType(routine.return_oid)) |relation| {
                 const slot = self.visibleTableSlot(relation, snap) orelse return false;
                 out.kind = .rowtype;
@@ -34471,9 +34469,50 @@ pub fn Database(comptime config: Config) type {
                 out.kind = .record;
                 return true;
             }
+            switch (routine.return_oid) {
+                polymorphic.anyelement, polymorphic.anynonarray => {
+                    if (element == 0) return false;
+                    out.oid = element;
+                    return true;
+                },
+                else => {},
+            }
             if (routine.return_oid == routine_catalog.void_oid or RC.userTypeOid(routine.return_oid)) return false;
             out.oid = routine.return_oid;
             out.typmod = routine.return_typmod;
+            return true;
+        }
+
+        const DeparsedArguments = struct { args: []u32, element: *u32 };
+
+        /// Whether a call with argument types `args` (0: any) and the
+        /// last ones named `names` can be `routine`'s: positional ones in
+        /// order, named ones by parameter, the rest with defaults; an
+        /// anyelement parameter takes one type throughout. `out`: the
+        /// declared type of each argument (0: a user type, as written)
+        /// and the anyelement type.
+        fn deparseArguments(routine: *const RC.Routine, args: []const u32, names: []const RU.Name, out: ?DeparsedArguments) bool {
+            if (args.len > routine.arg_count) return false;
+            var filled: [config.routine_args]bool = @splat(false);
+            var element: u32 = 0;
+            const positional = args.len - names.len;
+            for (args, 0..) |given, index| {
+                const position = if (index < positional) index else for (routine.arg_names[0..routine.arg_count], 0..) |*parameter, at| {
+                    if (types.same(parameter.slice(), names[index - positional].slice())) break at;
+                } else return false;
+                if (filled[position]) return false;
+                filled[position] = true;
+                var declared = routine.arg_oids[position];
+                if (declared == polymorphic.anyelement or declared == polymorphic.anynonarray) {
+                    if (element == 0) element = given else if (given != 0 and given != element) return false;
+                    declared = 0;
+                } else if (given != 0 and given != declared) return false;
+                if (out) |result| result.args[index] = if (declared == 0 or RC.userTypeOid(declared)) 0 else declared;
+            }
+            for (filled[0..routine.arg_count], 0..) |taken, position| {
+                if (!taken and position + routine.default_count < routine.arg_count) return false;
+            }
+            if (out) |result| result.element.* = element;
             return true;
         }
 
@@ -34595,8 +34634,8 @@ pub fn Database(comptime config: Config) type {
             return text.len;
         }
 
-        /// A rule's single action, deparsed (an INSERT ... VALUES); null
-        /// for anything else.
+        /// One rule action, deparsed; null when it is outside the
+        /// deparser's subset.
         noinline fn deparseRuleAction(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, pretty: bool, out: []u8) Error!?usize {
             const pool = scope.pool;
             const mark = markPool(pool);
@@ -34608,14 +34647,26 @@ pub fn Database(comptime config: Config) type {
             @memcpy(closed[0..source.len], source);
             closed[source.len] = ')';
             const text_source = closed[0 .. source.len + 1];
-            const parsed = P.parseNested(text_source, 0, pool) catch return null;
             const env = deparseEnv(scope);
+            const word = R.firstWordOf(source);
+            const reads = types.keyword(word, "select") or types.keyword(word, "values") or types.keyword(word, "table") or
+                (types.keyword(word, "with") and (types.keyword(R.commandWordOf(source), "select") or types.keyword(R.commandWordOf(source), "values")));
             var text: ruleutils_module.Out = .{ .buf = out };
             const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = true };
             const flags = ruleutils_module.Flags.of(pretty);
+            if (reads) {
+                const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
+                RU.ruleQuery(&env, pool, source, root, owner, flags, &text) catch |err| {
+                    if (err == error.TextCapacity) return err;
+                    return null;
+                };
+                return text.len;
+            }
+            const parsed = P.parseNested(text_source, 0, pool) catch return null;
             const result = switch (parsed) {
                 .insert => |*insert| RU.ruleInsert(&env, pool, text_source, insert, owner, flags, &text),
                 .update => |*update| RU.ruleUpdate(&env, pool, text_source, update, owner, flags, &text),
+                .delete => |*delete| RU.ruleDelete(&env, pool, text_source, delete, owner, flags, &text),
                 else => return null,
             };
             result catch |err| {
@@ -34844,11 +34895,22 @@ pub fn Database(comptime config: Config) type {
                     return text.len;
                 };
                 if (rule.multiple) {
-                    text.add("( ");
+                    // make_ruledef: each query on its own, `;` and a new
+                    // line after it.
+                    text.add("(");
                     var statements: R.Statements = .{ .source = rule.action.slice() };
                     while (try statements.next()) |span| {
-                        text.add(rule.action.slice()[span.start..span.end]);
-                        text.add(";\n ");
+                        const action = rule.action.slice()[span.start..span.end];
+                        if (types.keyword(R.firstWordOf(action), "notify")) {
+                            text.add("\n ");
+                            if (!notifyActionText(&text, action)) text.add(action);
+                        } else if (try self.deparseRuleAction(scope, table, action, pretty, text.out[text.len..])) |length| {
+                            text.len += length;
+                        } else {
+                            text.add(" ");
+                            text.add(action);
+                        }
+                        text.add(";\n");
                     }
                     text.add(");");
                 } else {
