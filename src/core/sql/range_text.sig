@@ -9,6 +9,7 @@
 //! input function, then make_range validates and canonicalizes.
 //! range_out quotes a bound that is empty or contains `"`, `\`, `(`, `)`,
 //! `[`, `]`, `,` or whitespace, doubling `"` and `\` inside the quotes.
+const std = @import("std");
 const types = @import("types.sig");
 const range = @import("range.sig");
 const messages = @import("messages.sig");
@@ -32,6 +33,12 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             if (at.* == input.len) return error.InvalidTextRepresentation;
             const first = input[at.*];
             if (first == ',' or first == ')' or first == ']') return null;
+            // A bound longer than a cell and without quotes is read where it is.
+            const end = std.mem.indexOfAnyPos(u8, input, at.*, ",)]\\\"") orelse input.len;
+            if (end - at.* > config.text_bytes and end < input.len and input[end] != '\\' and input[end] != '"') {
+                defer at.* = end;
+                return input[at.*..end];
+            }
             out.len = 0;
             var quoted = false;
             while (true) {
@@ -183,6 +190,27 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             if (quote) try out.byte('"');
         }
 
+        /// One bound's text. A long value (out of line) formats into the
+        /// free end of the output and is quoted below it.
+        fn boundOut(out: *Out, cell: *const V.Cell, session: *const Io.SessionValues) Error!void {
+            if (V.outOfLine(cell) != null) {
+                const text = try Io.format(cell, false, session, out.buffer[out.len..]);
+                if (cell.* == .numeric) {
+                    // Digits never need quotes: they are in place.
+                    out.len += text.len;
+                    return;
+                }
+                const whole = out.buffer;
+                const tail = whole[whole.len - text.len ..];
+                std.mem.copyBackwards(u8, tail, text);
+                out.buffer = whole[0 .. whole.len - text.len];
+                defer out.buffer = whole;
+                return escaped(out, tail);
+            }
+            var element: [Io.format_bytes]u8 = undefined;
+            try escaped(out, try Io.format(cell, false, session, &element));
+        }
+
         /// range_out into `buffer`.
         pub fn format(bytes: []const u8, session: *const Io.SessionValues, buffer: []u8) Error![]const u8 {
             const value = R.decode(bytes);
@@ -191,11 +219,10 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
                 for ("empty") |c| try out.byte(c);
                 return buffer[0..out.len];
             }
-            var element: [Io.format_bytes]u8 = undefined;
             try out.byte(if (value.lower.inclusive) '[' else '(');
-            if (!value.lower.infinite) try escaped(&out, try Io.format(&value.lower.value, false, session, &element));
+            if (!value.lower.infinite) try boundOut(&out, &value.lower.value, session);
             try out.byte(',');
-            if (!value.upper.infinite) try escaped(&out, try Io.format(&value.upper.value, false, session, &element));
+            if (!value.upper.infinite) try boundOut(&out, &value.upper.value, session);
             try out.byte(if (value.upper.inclusive) ']' else ')');
             return buffer[0..out.len];
         }

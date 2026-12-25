@@ -48,6 +48,9 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         const Scratch = struct {
             region: *types.ValueBytes,
+            /// Taken from the statement's value region for one document too
+            /// large for the shared region (documentScratch).
+            own: bool = false,
 
             fn mark(self: Scratch) usize {
                 return self.region.used;
@@ -84,6 +87,50 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             return .{ .region = ctx.session.xml_scratch orelse return error.UnsupportedStatement };
         }
 
+        /// The scratch a document's tree and evaluation use: the shared
+        /// region, or, for a document that may need more than it (the
+        /// xmlagg of a whole table, xml.sql), a piece of the statement's
+        /// value region sized for the document. `own` holds that piece and
+        /// must outlive the scratch; close() ends both.
+        fn documentScratch(ctx: *const E.Context, text: []const u8, own: *types.ValueBytes) Error!Scratch {
+            const shared = try scratch(ctx);
+            const nodes = tree.nodeBound(text);
+            const tree_bytes = nodes *| @sizeOf(tree.Node) +| text.len +| 128;
+            // A quarter of the shared region stays for the evaluation.
+            if (nodes <= config.xml_nodes and tree_bytes <= shared.rest().len - shared.rest().len / 4) return shared;
+            const region = Io.spillRegion(ctx.session) orelse return shared;
+            // Node sets (two of every node), string values and expressions.
+            const size = tree_bytes +| nodes *| 8 +| text.len +| scratchBytes(config);
+            const free = region.available();
+            if (size > free.len) return shared;
+            own.* = .{ .bytes = free[0..size] };
+            region.used += size;
+            return .{ .region = own, .own = true };
+        }
+
+        /// Gives a document's scratch back. A piece of the value region
+        /// followed by later values stays until the statement ends.
+        fn close(ctx: *const E.Context, s: Scratch, mark: usize) void {
+            if (!s.own) return s.release(mark);
+            const region = Io.spillRegion(ctx.session) orelse return;
+            const start = @intFromPtr(s.region.bytes.ptr) - @intFromPtr(region.bytes.ptr);
+            if (region.used == start + s.region.bytes.len) region.used = start;
+        }
+
+        /// A result built in the scratch `s`, as wideCell; one built in a
+        /// piece of the value region moves to the piece's start, so a
+        /// statement over many large documents keeps only its results.
+        fn scratchCell(ctx: *const E.Context, s: Scratch, comptime tag: std.meta.Tag(V.Cell), bytes: []const u8) Error!V.Cell {
+            if (!s.own or bytes.len <= config.text_bytes) return wideCell(ctx, tag, bytes);
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const start = @intFromPtr(s.region.bytes.ptr) - @intFromPtr(region.bytes.ptr);
+            if (region.used != start + s.region.bytes.len) return wideCell(ctx, tag, bytes);
+            const out = region.bytes[start..][0..bytes.len];
+            std.mem.copyForwards(u8, out, bytes);
+            region.used = start + bytes.len;
+            return @unionInit(V.Cell, @tagName(tag), V.Text.fromValueBytes(out));
+        }
+
         // ---- cells -------------------------------------------------------------
 
         /// A text-like cell of `tag` over `bytes`: inline when it fits,
@@ -114,7 +161,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         /// Its failure is xml_ereport's "could not parse XML document".
         fn document(ctx: *const E.Context, s: Scratch, text: []const u8) Error!tree.Tree {
             if (!xml.validDocument(text)) return documentFailure(ctx, text);
-            var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
+            var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(s, text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{});
             if (parsed.namespace_error) return documentFailure(ctx, text);
             relativeNamespaceWarnings(ctx, text);
@@ -135,8 +182,9 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         /// Node storage for a document: what it can need, at most
         /// Config.xml_nodes (nested uses then share the region).
-        fn nodeCapacity(text: []const u8) usize {
-            return @min(config.xml_nodes, tree.nodeBound(text));
+        fn nodeCapacity(s: Scratch, text: []const u8) usize {
+            const bound = tree.nodeBound(text);
+            return if (s.own) bound else @min(config.xml_nodes, bound);
         }
 
         /// xmlXPathCtxtCompile into scratch (the unused node slots are
@@ -242,9 +290,10 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             if (count == 3) try checkNamespaces(&args[2]);
             const path_text = textArgument(&args[0]);
             if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "empty XPath expression", .{});
-            const s = try scratch(ctx);
+            var own: types.ValueBytes = .{};
+            const s = try documentScratch(ctx, args[1].xml.slice(), &own);
             const mark = s.mark();
-            defer s.release(mark);
+            defer close(ctx, s, mark);
             var parsed = try document(ctx, s, args[1].xml.slice());
             const bindings = if (count == 3) try namespaces(s, &args[2]) else &[_]xpath.Binding{};
             const compiled = try compile(s, path_text, bindings);
@@ -273,7 +322,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 out.bytes[length_at] = @truncate(length);
                 out.bytes[length_at + 1] = @truncate(length >> 8);
             }
-            return wideCell(ctx, .array, out.slice());
+            return scratchCell(ctx, s, .array, out.slice());
         }
 
         // ---- xml_call ------------------------------------------------------------
@@ -304,10 +353,11 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 as_document = doctype(text[decl.len..]);
             }
             if (as_document and !xml.validDocument(text)) return error.NotAnXmlDocument;
-            const s = try scratch(ctx);
+            var own: types.ValueBytes = .{};
+            const s = try documentScratch(ctx, text, &own);
             const mark = s.mark();
-            defer s.release(mark);
-            var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
+            defer close(ctx, s, mark);
+            var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(s, text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{ .mode = if (as_document) .document else .content, .keep_blanks = false, .replace_entities = true });
             var out: tree.Out = .{ .bytes = s.rest() };
             const version = if (decl.version_len == 0) "1.0" else text[decl.version_start..][0..decl.version_len];
@@ -315,7 +365,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             // xmlSaveDoc ends a document with a newline; only DOCUMENT
             // strips it.
             if (as_document and !document_option) try out.byte(10);
-            return wideCell(ctx, .text, out.slice());
+            return scratchCell(ctx, s, .text, out.slice());
         }
 
         /// xml_doctype_in_content: a DOCTYPE after leading comments, PIs
@@ -374,9 +424,10 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             const table = node(ctx, id);
             const doc = try E.eval(ctx, table.a);
             if (doc == .null_value) return;
-            const s = try scratch(ctx);
+            var own: types.ValueBytes = .{};
+            const s = try documentScratch(ctx, doc.xml.slice(), &own);
             const mark = s.mark();
-            defer s.release(mark);
+            defer close(ctx, s, mark);
             var parsed = try document(ctx, s, doc.xml.slice());
             // Namespaces.
             var namespace_count: usize = 0;

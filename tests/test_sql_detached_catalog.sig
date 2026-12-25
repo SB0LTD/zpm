@@ -192,5 +192,13 @@ pub fn main(init: std.process.Init) !void {
     try check(inner.failed == null);
     db.abort(older);
 
+    // A tsquery literal without lexemes sends a NOTICE, which a detached
+    // read has no session to send through: refused while it is prepared
+    // (tsearch.sql ts_headline).
+    for ([_][]const u8{ "SELECT ts_headline('english', '', to_tsquery('english', ''))", "SELECT websearch_to_tsquery('english', 'the')" }) |source| {
+        if (reader.prepare(&db, source, .{ .csn = db.csn })) |_| try check(false) else |err| try check(err == error.UnsupportedStatement);
+    }
+    try answered("SELECT ts_headline('english', 'fat cats', to_tsquery('english', 'cat'))");
+
     std.debug.print("{{\"suite\":\"sql-detached-catalog\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

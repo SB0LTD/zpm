@@ -93,6 +93,8 @@ pub const class_proc: u32 = 1255;
 pub const class_trigger: u32 = 2620;
 /// pg_operator (round 2, routines lane: user operators).
 pub const class_operator: u32 = 2617;
+/// pg_statistic_ext (COMMENT ON STATISTICS).
+pub const class_statistics: u32 = 3381;
 /// pg_constraint and pg_type (COMMENT ON CONSTRAINT / TYPE, round 3 ddl).
 pub const class_constraint: u32 = 2606;
 pub const class_type: u32 = 1247;
@@ -1112,6 +1114,8 @@ pub const CommentTarget = enum { table, view, materialized_view, sequence, index
     /// COMMENT ON RULE name ON table (rules lane).
     rule,
     event_trigger,
+    /// COMMENT ON STATISTICS name.
+    statistics,
     /// COMMENT ON FUNCTION / PROCEDURE / ROUTINE name[(args)] and ON
     /// TRIGGER name ON table (round 2, routines lane).
     function, procedure, routine, trigger,
@@ -1435,6 +1439,7 @@ pub const Statement = union(enum) {
     drop_policy: Policy,
     table_security: TableSecurity,
     alter_schema_owner: struct { name: Ident, owner: Grantee },
+    alter_schema_rename: struct { name: Ident, new_name: Ident },
     alter_large_object_owner: struct { oid: u32, owner: Grantee },
     alter_large_object_defaults: LargeObjectDefaults,
     comment: Comment,
@@ -1690,7 +1695,13 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         if (dialect == .postgres and try p.take("server")) return .{ .alter_foreign = try p.alterForeign(.server) };
         if (dialect == .postgres and try p.take("schema")) {
             const name = try p.ident();
-            if (!try p.take("owner")) return error.UnsupportedStatement;
+            if (try p.take("rename")) {
+                try p.expect("to");
+                const new_name = try p.ident();
+                if (!p.atEnd()) return error.Syntax;
+                return .{ .alter_schema_rename = .{ .name = name, .new_name = new_name } };
+            }
+            if (!try p.take("owner")) return error.Syntax;
             try p.expect("to");
             const owner = try p.grantee();
             if (owner.kind == .public or !p.atEnd()) return error.Syntax;
@@ -3560,6 +3571,9 @@ const Parser = struct {
         } else if (try self.take("collation")) {
             out.target = .collation;
             out.object = try self.qualified();
+        } else if (postgres and try self.take("statistics")) {
+            out.target = .statistics;
+            out.object = try self.qualified();
         } else if (postgres and try self.take("event")) {
             try self.expect("trigger");
             out.target = .event_trigger;
@@ -4782,7 +4796,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role_settings => o.oid == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_event_trigger, class_proc, class_trigger, class_operator, class_constraint, class_type => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_event_trigger, class_proc, class_trigger, class_operator, class_constraint, class_type, class_statistics => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -5564,6 +5578,7 @@ pub fn Objects(comptime config: types.Config) type {
                             class_proc => ctx.objectClassLive(.routine, target),
                             class_trigger => ctx.objectClassLive(.trigger, target),
                             class_operator => self.liveOid(.operator, target),
+                            class_statistics => self.liveOid(.statistics, target),
                             class_constraint => self.liveOid(.domain_constraint, target) or ctx.objectConstraintLive(target),
                             class_type => self.typeLive(target) or ctx.compositeLive(target),
                             class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),

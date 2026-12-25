@@ -131,6 +131,11 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                     try out.bytes("NULL");
                     continue;
                 }
+                if (cell == .numeric and cell.numeric.long) {
+                    // Longer than `element`, and digits never need quotes.
+                    out.len += (try Io.format(&cell, false, session, buffer[out.len..])).len;
+                    continue;
+                }
                 const text = if (cell == .text) cell.text.slice() else try Io.format(&cell, false, session, &element);
                 if (!needsQuote(text)) {
                     try out.bytes(text);

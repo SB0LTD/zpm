@@ -1145,6 +1145,17 @@ fn nonstandardStrings() !void {
     try check(equal(second.message, "nonstandard use of \\' in a string literal") and second.position == 16);
     try check(connection.takeNotice() == null);
     if (connection.execute("SELECT U&'d\\0061t'", &out)) |_| return error.UnsafeUnicodeAccepted else |err| try check(err == error.UnsupportedStatement);
+    // A PL/pgSQL expression's literal: the warning is about the internal
+    // query (plpgsql.sql's strtest).
+    try connection.execute("CREATE FUNCTION strtest() RETURNS text AS $$ begin return 'foo\\\\bar'; end $$ LANGUAGE plpgsql", &out);
+    while (connection.takeNotice() != null) {}
+    try connection.execute("SELECT strtest()", &out);
+    try check(equal(out.row(0)[0].text.slice(), "foo\\bar"));
+    const inner = connection.takeNotice() orelse return error.MissingEscapeWarning;
+    try check(inner.level == .warning and equal(inner.state, "22P06") and inner.position == 0);
+    try check(equal(inner.message, "nonstandard use of \\\\ in a string literal"));
+    try check(equal(inner.internal_query, "'foo\\\\bar'") and inner.internal_position == 1);
+    try check(connection.takeNotice() == null);
     try connection.execute("SET escape_string_warning = off", &out);
     try connection.execute("SELECT 'x\\ty'", &out);
     try check(equal(out.row(0)[0].text.slice(), "x\ty"));

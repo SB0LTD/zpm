@@ -88,12 +88,18 @@ pub fn Mvcc(comptime config: types.Config) type {
         /// `alter_sequence`: ALTER SEQUENCE copied sequence slot `old` into
         /// slot `table` (same OID, new options/state).
         /// `create_schema` / `drop_schema`: schema slot `table`.
+        /// `rename_schema`: schema slot `table` took a new name; `old` and
+        /// `new` are the versions of its catalog row (the top bit of `new`:
+        /// the transaction had renamed it before).
         /// `create_object` / `drop_object` (B11 wave 3): routine, trigger or
         /// rule slot `table` of class `new` (routine_catalog.Class).
         /// `object_insert` / `object_delete`: catalog object entry `new` /
         /// `old` (catalog_objects.sig, B11 wave 3); an insert's `table` is 1
         /// when the version took a fresh OID.
-        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page };
+        /// `event_role`: the deferred trigger events of the row writes from
+        /// index `new` up to this entry were queued by role `old`
+        /// (ats_rolid); no data, never logged.
+        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role };
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices. It is 16 bits once tables or
@@ -248,7 +254,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                 if (self.fk_replica) self.writes[self.write_len].fk_replica = true;
                 self.write_len += 1;
                 switch (entry.kind) {
-                    .insert, .update, .delete => {},
+                    .insert, .update, .delete, .event_role => {},
                     else => self.structural = true,
                 }
             }
@@ -361,6 +367,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         if (db.oid_counter + types_first_oid == schema.oid + 1) db.oid_counter -= 1;
                     },
                     .drop_schema => db.schemas[entry.table].pending_drop = false,
+                    .rename_schema => if (comptime @hasDecl(@TypeOf(db.*), "undoSchemaRename")) db.undoSchemaRename(entry.table, entry.old, entry.new),
                     .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, @intCast(entry.table)),
                     .object_insert => {
                         const object = &db.catalog_objects.items[entry.new];
@@ -369,6 +376,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         db.catalog_objects.undoInsert(entry.new);
                     },
                     .object_delete => db.catalog_objects.undoDelete(entry.old),
+                    .event_role => {},
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.rollback(&.{pages.changeFromVersions(entry.old, entry.new)});
@@ -502,9 +510,11 @@ pub fn Mvcc(comptime config: types.Config) type {
                         schema.pending_drop = false;
                         schema.dead_csn = csn;
                     },
+                    .rename_schema => db.schemas[entry.table].pending_rename = false,
                     .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
+                    .event_role => {},
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.publish(&.{pages.changeFromVersions(entry.old, entry.new)}, csn);

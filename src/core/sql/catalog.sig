@@ -79,6 +79,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     user_mappings, view_column_usage, view_routine_usage, view_table_usage, views,
     _pg_foreign_data_wrappers, _pg_foreign_servers, _pg_foreign_table_columns, _pg_foreign_tables, _pg_user_mappings,
     // Monitoring (B12 wave 7, ddl-compat; activity.sig).
+    pg_stat_progress_copy,
     pg_stat_activity, pg_locks, pg_stat_all_tables, pg_stat_user_tables, pg_statio_all_tables, pg_statio_user_tables,
     pg_stat_database, pg_stat_all_indexes, pg_stat_user_indexes, pg_statio_all_indexes, pg_statio_user_indexes,
     // B11 wave 7 (functions lane): the extensions CREATE EXTENSION offers.
@@ -1701,6 +1702,10 @@ const pg_statio_tables_columns = [_]ViewColumn{
     col("idx_blks_read", .int8), col("idx_blks_hit", .int8), col("toast_blks_read", .int8), col("toast_blks_hit", .int8),
     col("tidx_blks_read", .int8), col("tidx_blks_hit", .int8),
 };
+const pg_stat_progress_copy_columns = [_]ViewColumn{
+    col("pid", .int4), col("datid", .oid), col("datname", .name), col("relid", .oid), col("command", .text), col("type", .text),
+    col("bytes_processed", .int8), col("bytes_total", .int8), col("tuples_processed", .int8), col("tuples_excluded", .int8), col("tuples_skipped", .int8),
+};
 const pg_stat_database_columns = [_]ViewColumn{
     col("datid", .oid), col("datname", .name), col("numbackends", .int4), col("xact_commit", .int8), col("xact_rollback", .int8),
     col("blks_read", .int8), col("blks_hit", .int8), col("tup_returned", .int8), col("tup_fetched", .int8), col("tup_inserted", .int8),
@@ -1841,6 +1846,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_all_tables, .pg_stat_user_tables => &pg_stat_tables_columns,
         .pg_statio_all_tables, .pg_statio_user_tables => &pg_statio_tables_columns,
         .pg_stat_database => &pg_stat_database_columns,
+        .pg_stat_progress_copy => &pg_stat_progress_copy_columns,
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
@@ -1862,6 +1868,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
         .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences, .pg_shdepend,
+        .pg_stat_progress_copy,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions, .pg_statistic, .pg_stats,
@@ -2061,6 +2068,33 @@ pub fn Catalog(comptime config: types.Config) type {
             mark(relations, version, xmax, cid, csn);
             out[0] = .{ .relation = .relations, .version = version };
             return 1;
+        }
+
+        /// ALTER SCHEMA RENAME after dropSchema marked the old version: the
+        /// schema keeps its row, a new version of it holds the new name.
+        pub fn renameSchema(self: *Self, slot: usize, oid: u32, name: []const u8, xmin: storage.TxRef, cid: u32, csn: u64, horizon: u64, out: *[max_changes]Change) Error!void {
+            const relations = self.relation(.relations);
+            SC.ensureVersions(relations, 1, horizon) catch return error.CatalogCapacity;
+            const row = SC.findRow(relations, schemaRow(slot)) orelse return self.addRenamed(slot, oid, name, xmin, cid, csn, horizon, out);
+            const cells = [_]CV.Cell{ int(oid), text(name), text("n"), int(0), int(@intCast(slot)) };
+            out[0] = .{ .relation = .relations, .version = SC.createVersion(relations, .{ .row = row, .xmin = xmin, .cid = cid, .csn = csn, .older = relations.rows[row].newest }, &cells) };
+        }
+
+        /// The old version was reclaimed already (replay, no reader left).
+        fn addRenamed(self: *Self, slot: usize, oid: u32, name: []const u8, xmin: storage.TxRef, cid: u32, csn: u64, horizon: u64, out: *[max_changes]Change) Error!void {
+            _ = try self.createSchema(slot, oid, name, xmin, cid, csn, horizon, out);
+        }
+
+        /// The name a schema's row version holds (ALTER SCHEMA RENAME puts
+        /// the old one back when it is undone).
+        pub fn schemaVersionName(self: *const Self, version: u32) CV.Name {
+            var row_scratch: SC.VersionRowScratch = undefined;
+            const cells = SC.borrowVersionRow(self.relationConst(.relations), version, &row_scratch);
+            const value = cells[1].text.slice();
+            var out: CV.Name = .{};
+            out.len = @min(value.len, out.bytes.len);
+            @memcpy(out.bytes[0..out.len], value[0..out.len]);
+            return out;
         }
 
         pub const SchemaFound = struct { oid: u32, slot: usize };

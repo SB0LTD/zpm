@@ -1736,6 +1736,28 @@ fn userHashOpclassPartition() !void {
     try rejectsSaying("INSERT INTO hp0 VALUES (11)", error.CheckViolation, "new row for relation \"hp0\" violates partition constraint", null, "SELECT COUNT(*) FROM hp", "10");
     try run("INSERT INTO hp3 VALUES (11)");
     try expect("SELECT COUNT(*) FROM hp WHERE a = 11", "1");
+    // create_function_sql.sql: the hash function is called by the engine,
+    // so its error names it and its statement.
+    try run("CREATE FUNCTION part_hashint4_error(value int4, seed int8) RETURNS int8 LANGUAGE sql STRICT IMMUTABLE AS $$ SELECT value + seed + random()::int/0 $$");
+    try run("CREATE OPERATOR CLASS part_bad_ops FOR TYPE int4 USING hash AS FUNCTION 2 part_hashint4_error(int4, int8)");
+    try run("CREATE TABLE hpbad (i int) PARTITION BY HASH (i part_bad_ops)");
+    try run("CREATE TABLE hpbad1 PARTITION OF hpbad FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
+    for (0..2) |_| {
+        // The protocol adds the message; the report holds the context until
+        // the next statement.
+        var result: DB.Result = .{};
+        var used: usize = 0;
+        if (db.executeChanges("INSERT INTO hpbad VALUES (1)", &result, &record, &used, null, null)) |_| return error.InvalidStatementAccepted else |err| {
+            try check(err == error.DivisionByZero);
+            const report = db.errorReport(err) orelse return error.DdlDmlContractFailed;
+            try same(report.text(.message), "");
+            try same(report.text(.context), "SQL function \"part_hashint4_error\" statement 1");
+        }
+        try expect("SELECT COUNT(*) FROM hpbad", "0");
+    }
+    try run("DROP TABLE hpbad");
+    try run("DROP OPERATOR CLASS part_bad_ops USING hash");
+    try run("DROP FUNCTION part_hashint4_error(int4, int8)");
     // DefineOpClass: the items are the family's pg_amop / pg_amproc rows;
     // DROP OPERATOR CLASS takes them and leaves the family.
     try expect("SELECT p.amprocnum, p.amproc::regproc::text FROM pg_amproc p JOIN pg_opclass c ON c.opcfamily = p.amprocfamily WHERE c.opcname = 'part_test_int4_ops'", "2|part_hashint4_noop");

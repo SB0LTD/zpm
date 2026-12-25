@@ -436,5 +436,16 @@ pub fn main() !void {
     _ = try db.statement(tx, "FETCH ALL FROM two", &result, .{});
     try check(result.row_count == 1 and result.column_count == 2 and result.row(0)[0] == .integer and result.row(0)[0].integer == 7);
     db.abort(tx);
+
+    // ---- A row error of a table cursor belongs to its FETCH ---------
+    // transactions.sql: DECLARE c CURSOR FOR SELECT unique2/0 FROM tenk1
+    // ORDER BY unique2 succeeds, FETCH fails, the portal is dead then.
+    tx = try db.begin();
+    _ = try db.statement(tx, "DECLARE late CURSOR FOR SELECT id / 0 FROM q ORDER BY id", &result, .{});
+    try db.savepoint(tx, "s");
+    try fails("FETCH 10 FROM late", error.DivisionByZero);
+    _ = try db.rollbackTo(tx, "s");
+    try fails("FETCH 10 FROM late", error.ObjectNotInPrerequisiteState);
+    db.abort(tx);
     std.debug.print("{{\"suite\":\"sql-cursor-stream\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

@@ -307,6 +307,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // aclexplode(aclitem[]) in a select list -> setof (grantor,
     // grantee, privilege_type, is_grantable).
     srf_aclexplode,
+    // ts_token_type(parser) in a select list -> setof (tokid, alias,
+    // description).
+    srf_token_type,
     // Backend signals (B12 wave 7, ddl-compat; activity.sig).
     pg_cancel_backend, pg_terminate_backend,
     // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
@@ -539,7 +542,7 @@ pub fn setFunction(func: Func) bool {
 /// and user set-returning routines (`boolean`).
 pub fn selectSetCall(n: *const Node) bool {
     if (n.kind != .function) return false;
-    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or (n.func == .routine and n.boolean);
+    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or n.func == .srf_token_type or (n.func == .routine and n.boolean);
 }
 
 /// A built-in set-returning function by name, for unbound definitions
@@ -789,6 +792,11 @@ pub const NodeKind = enum {
 /// like `a` LIKE `b` [ESCAPE `c`]; case_expr operand `a` (or none), arms `b` -> next,
 /// ELSE `c`; when_arm condition `a`, result `b`; coalesce/function args `b`
 /// -> next. row_constructor/row_compare/row_in own a `b` -> next list.
+/// A node of Select.grouping_tree (an int_literal whose `integer` is this
+/// kind): PostgreSQL's GroupingSet kinds, `b` linking the content, and
+/// `key`, whose `column` is the expression's position in Select.group.
+pub const GroupingNode = enum(u8) { empty, simple, rollup, cube, sets, key };
+
 pub const Node = struct {
     /// OVER specification in the statement's caller-owned window pool.
     window: u16 = none,
@@ -898,12 +906,14 @@ pub const collation_name_capacity: usize = 16;
 /// argument count in bits 0..4 (a hypothetical-set aggregate has as many
 /// direct arguments as keys, up to 24; B12 wave 7, RB-31), sort key count
 /// in bits 5..12, then per key two bits at 13 + 2 * index: DESC and NULLS
-/// FIRST.
+/// FIRST. Bits 61..63 hold 1 + the index of the key that orders records by
+/// their binary images (USING *< or *>; 0: none).
 pub const AggregateInput = struct {
     values: usize = 1,
     keys: usize = 0,
     descending: u64 = 0,
     nulls_first: u64 = 0,
+    image_key: usize = 0,
 
     pub fn encode(self: *const AggregateInput) i64 {
         var word: u64 = @as(u64, @intCast(self.values & 31)) | (@as(u64, @intCast(self.keys & 0xff)) << 5);
@@ -911,12 +921,13 @@ pub const AggregateInput = struct {
             word |= ((self.descending >> @intCast(index)) & 1) << @intCast(13 + 2 * index);
             word |= ((self.nulls_first >> @intCast(index)) & 1) << @intCast(14 + 2 * index);
         }
+        word |= @as(u64, @intCast(self.image_key & 7)) << 61;
         return @bitCast(word);
     }
 
     pub fn decode(raw: i64) AggregateInput {
         const word: u64 = @bitCast(raw);
-        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff) };
+        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff), .image_key = @intCast(word >> 61) };
         if (out.keys > 24) out.keys = 24;
         for (0..out.keys) |index| {
             out.descending |= ((word >> @intCast(13 + 2 * index)) & 1) << @intCast(index);
@@ -1571,8 +1582,14 @@ pub fn Ast(comptime config: types.Config) type {
             /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
             /// (PostgreSQL 18 temporal keys; tableddl lane).
             without_overlaps: bool = false,
-            /// UNIQUE / PRIMARY KEY (...) INCLUDE (columns) (Pool.namesOf).
+            /// UNIQUE / PRIMARY KEY / EXCLUDE (...) INCLUDE (columns)
+            /// (Pool.namesOf).
             includes: Run = .{},
+            /// EXCLUDE's access method: index_catalog.Method + 1, 0x80 for
+            /// hash (0: none written). `expression` and `node` are its WHERE
+            /// predicate; a key whose name tag has bit 7 is an expression
+            /// (its Ident spans the text).
+            method: u8 = 0,
             period: bool = false,
             ref_period: bool = false,
 
@@ -1597,6 +1614,8 @@ pub fn Ast(comptime config: types.Config) type {
             comments: bool = false,
             /// INCLUDING STORAGE: the source columns' attstorage.
             storage: bool = false,
+            /// INCLUDING STATISTICS: the source's extended statistics.
+            statistics: bool = false,
         };
 
         pub const PartitionStrategy = enum { none, range, list, hash };
@@ -2057,6 +2076,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The data-modifying body sits below the statement's top
             /// level: the binder reports PostgreSQL's 0A000 at the name.
             dml_nested: bool = false,
+            /// Its first query block: the binder's second parse takes the
+            /// blocks of the first, which expandRelations expanded.
+            dml_block: u16 = 0,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.
@@ -2138,6 +2160,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// GROUPING SETS / CUBE / composite ROLLUP: int_literal nodes
             /// linked by `next`, each a bit mask over `group` positions.
             grouping_sets: u16 = none,
+            /// The clause as written, for the deparser (none: a plain
+            /// list): its elements linked by `next` (GroupingNode).
+            grouping_tree: u16 = none,
             /// GROUP BY DISTINCT: duplicate grouping sets are removed.
             group_distinct: bool = false,
             /// LIMIT / OFFSET / FETCH count expressions (none: the constant
@@ -2319,6 +2344,8 @@ pub fn Ast(comptime config: types.Config) type {
             not_of: void,
             table_options: struct { reset: bool, first: u8, count: u8 },
             cluster_on: Ident,
+            /// SET ACCESS METHOD name (null: DEFAULT).
+            set_access_method: ?Ident,
             without_cluster,
             replica_identity: struct { kind: u8, index: Ident = .{} },
             without_oids,

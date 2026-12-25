@@ -128,6 +128,9 @@ pub const Session = struct {
     /// Session functions (current_setting, set_config, advisory locks,
     /// pg_notify, pg_backend_pid); set by the Database per statement.
     engine: ?*const SessionHook = null,
+    /// The session's settings (session.sig State) for a detached read, which
+    /// has no engine hook: read only to describe an error (max_stack_depth).
+    settings: ?*const anyopaque = null,
     /// User function calls (B11 wave 3; set by the Database for each
     /// statement); null rejects them (0A000).
     routines: ?*const RoutineHook = null,
@@ -708,6 +711,10 @@ pub const RoutineHook = struct {
     /// A call with DEFAULT arguments (B11 wave 4): bit p of `defaulted`
     /// marks input p as taking its DEFAULT expression.
     call_defaults: ?*const fn (ptr: *anyopaque, routine: usize, args: *const anyopaque, count: usize, defaulted: u64, out: *anyopaque) Error!void = null,
+    /// A call whose SQL body evaluates its arguments where it reads them
+    /// (Node.insensitive, set by the binder): `call` is the caller's
+    /// expression context and the call's node (Exprs(config).LazyCall).
+    lazy: ?*const fn (ptr: *anyopaque, routine: usize, call: *const anyopaque, count: usize, defaulted: u64, out: *anyopaque) Error!void = null,
     /// Before an inlined SQL body runs: EXECUTE privilege, DEFAULTs filled
     /// into `args` in place; false when STRICT meets a NULL argument.
     prepare: ?*const fn (ptr: *anyopaque, routine: usize, args: *anyopaque, count: usize, defaulted: u64) Error!bool = null,
@@ -2864,9 +2871,34 @@ pub fn Io(comptime config: types.Config) type {
             return jsonInputFailure(session, err, input, true);
         }
 
+        /// A document past Config.json_depth: check_stack_depth's error when
+        /// PostgreSQL's parser cannot nest that deep under max_stack_depth
+        /// either (a level takes two frames there, 64 bytes at the least),
+        /// else the engine's own limit.
+        noinline fn jsonTooDeep(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            // A detached read has no engine hook: past the setting's default
+            // and minimum (100kB), described with its value by the reader.
+            const hook = session.engine orelse return if (json_errors.deepest(input) * 64 > 100 * 1024) error.StackDepthExceeded else err;
+            var out: [config.text_bytes]u8 = undefined;
+            const reply = hook.call(hook.ptr, .current_setting, "max_stack_depth", "", 0, 0, 1, &out) catch return err;
+            if (reply.null_value) return err;
+            var digits: usize = 0;
+            while (digits < reply.len and types.digit(out[digits])) digits += 1;
+            const amount = std.fmt.parseInt(usize, out[0..digits], 10) catch return err;
+            const unit = std.mem.trim(u8, out[digits..reply.len], " ");
+            const scale: usize = if (std.mem.eql(u8, unit, "GB")) 1024 * 1024 else if (std.mem.eql(u8, unit, "MB")) 1024 else 1;
+            const kib = amount *| scale;
+            if (json_errors.deepest(input) * 64 <= kib *| 1024) return err;
+            _ = report.begin(error.StackDepthExceeded).message("stack depth limit exceeded", .{})
+                .hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{kib});
+            return error.StackDepthExceeded;
+        }
+
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
         noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
+            if (err == error.StatementTooComplex) return jsonTooDeep(session, err, input);
             if (err != error.InvalidTextRepresentation and err != error.UntranslatableCharacter) return err;
             const report = session.report orelse return err;
             // PostgreSQL's lexer and parser decisions: DETAIL and CONTEXT.
@@ -3049,7 +3081,15 @@ pub fn Io(comptime config: types.Config) type {
             switch (tag) {
                 .null_value => return .null_value,
                 .true_value, .false_value => if (to == .boolean) return .{ .boolean = tag == .true_value },
-                .number => if (to != .boolean) return cast(.{ .numeric = jsonb.numberAt(bytes, 0) }, .numeric, to, typmod, session),
+                .number => if (to != .boolean) {
+                    var number = jsonb.numberAt(bytes, 0);
+                    // Its limbs lie in the document: the result keeps its own.
+                    if (number.long) {
+                        const region = spillRegion(session) orelse return error.NumericCapacity;
+                        number = number.relocated(try region.copy(number.longBytes()));
+                    }
+                    return cast(.{ .numeric = number }, .numeric, to, typmod, session);
+                },
                 else => {},
             }
             const kind = switch (tag) {
@@ -3257,7 +3297,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .jsonb => switch (cell) {
-                    .text => |*value| try jsonbCellIn(value.slice(), session),
+                    .text => |*value| jsonbCellIn(value.slice(), session) catch |err| return jsonInputFailure(session, err, value.slice(), true),
                     .jsonb => cell,
                     else => return error.CannotCoerce,
                 },

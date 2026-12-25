@@ -184,6 +184,57 @@ fn txFails(source: []const u8, message: []const u8, hint: ?[]const u8) !void {
     }
 }
 
+/// WHERE CURRENT OF through an inheritance family, a self join and a
+/// locking join (execCurrentOf; portals.sql, PostgreSQL 18.7).
+fn familyCursors() !void {
+    try run("CREATE TABLE ucp (f1 int, f2 text)");
+    try run("CREATE TABLE ucc () INHERITS (ucp)");
+    try run("INSERT INTO ucp VALUES (1, 'one')");
+    try run("INSERT INTO ucc VALUES (8, 'eight'), (9, 'nine')");
+    for ([_][]const u8{ "DECLARE cf CURSOR FOR SELECT * FROM ucp", "DECLARE cf CURSOR FOR SELECT * FROM ucp FOR UPDATE" }) |declare| {
+        tx = try db.begin();
+        try txRun(declare);
+        try txFails("DELETE FROM ucp WHERE CURRENT OF cf", "cursor \"cf\" is not positioned on a row", null);
+        db.abort(tx);
+        tx = try db.begin();
+        try txRun(declare);
+        try txExpect("FETCH 1 FROM cf", "1|one");
+        try txRun("UPDATE ucp SET f1 = f1 + 10 WHERE CURRENT OF cf");
+        try txExpect("FETCH 1 FROM cf", "8|eight");
+        try txRun("UPDATE ucp SET f1 = f1 + 10 WHERE CURRENT OF cf");
+        try txExpect("FETCH 1 FROM cf", "9|nine");
+        try txRun("DELETE FROM ucp WHERE CURRENT OF cf");
+        try txExpect("SELECT f1, f2 FROM ucp ORDER BY f1", "11|one;18|eight");
+        try txExpect("SELECT f1 FROM ONLY ucp", "11");
+        db.abort(tx);
+    }
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 ORDER BY a.f1");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txFails("DELETE FROM uc WHERE CURRENT OF cj", "cursor \"cj\" is not a simply updatable scan of table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 AND b.f1 = 1 FOR UPDATE");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txFails("DELETE FROM uc WHERE CURRENT OF cj", "cursor \"cj\" has multiple FOR UPDATE/SHARE references to table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE cj CURSOR FOR SELECT a.f1, b.f1 FROM uc a, uc b WHERE a.f1 = b.f1 + 1 AND b.f1 = 1 FOR SHARE OF a");
+    try txExpect("FETCH 1 FROM cj", "2|1");
+    try txRun("DELETE FROM uc WHERE CURRENT OF cj");
+    try txExpect("SELECT f1 FROM uc ORDER BY f1", "1;3");
+    db.abort(tx);
+    // LIMIT with a SQL function that inlines to a LIMIT query of its own.
+    try run("CREATE FUNCTION uc_nochange(int) RETURNS int AS 'select $1 limit 1' LANGUAGE sql STABLE");
+    tx = try db.begin();
+    try txRun("DECLARE cl CURSOR FOR SELECT f1 FROM uc ORDER BY f1 LIMIT uc_nochange(2)");
+    try txExpect("FETCH ALL FROM cl", "1;2");
+    db.abort(tx);
+    try run("DROP FUNCTION uc_nochange(int)");
+    try run("DROP TABLE ucc");
+    try run("DROP TABLE ucp");
+}
+
 fn cursors() !void {
     try run("CREATE TABLE uc (f1 int, f2 text)");
     try run("INSERT INTO uc VALUES (1, 'one'), (2, 'two'), (3, 'three')");
@@ -227,6 +278,7 @@ fn cursors() !void {
     try txFails("DELETE FROM uc_ruled WHERE CURRENT OF c5r", "WHERE CURRENT OF on a view is not implemented", null);
     db.abort(tx);
     try run("DROP VIEW uc_ruled");
+    try familyCursors();
     tx = try db.begin();
     try txRun("DECLARE c6 BINARY CURSOR FOR SELECT * FROM uc");
     try txRun("DECLARE c7 CURSOR FOR SELECT 1");
@@ -1183,7 +1235,146 @@ fn round19RuleReturning() !void {
     try run("DROP TABLE r19_mb CASCADE");
 }
 
+/// Round 20: grouping sets, subscripted and multiple-column targets in the
+/// deparser; MERGE's INSERT over a view; once-per-statement rule actions;
+/// SQL-syntax functions in FROM.
+fn round20Views() !void {
+    // groupingsets.sql gstest_view, and get_rule_groupingset's other forms.
+    try run("create table r20_g (a int, b int, c int, d int)");
+    try run("insert into r20_g values (1, 1, 1, 1), (1, 2, 2, 2)");
+    try run("create view r20_gv as select a, b, grouping(a, b), sum(c), count(*), max(c) from r20_g group by rollup ((a,b,c),(c,d))");
+    try expect("select pg_get_viewdef('r20_gv'::regclass, true)",
+        " SELECT a,\n    b,\n    GROUPING(a, b) AS \"grouping\",\n    sum(c) AS sum,\n    count(*) AS count,\n    max(c) AS max\n   FROM r20_g\n  GROUP BY ROLLUP((a, b, c), (c, d));");
+    try expect("select a, b, sum, count from r20_gv order by a nulls first, b nulls first, count desc", "NULL|NULL|3|2;1|1|1|1;1|1|1|1;1|2|2|1;1|2|2|1");
+    try run("drop view r20_gv");
+    try run("create view r20_gv as select a, b, count(*) from r20_g group by a, cube (b), grouping sets ((a, c), (), d, rollup (a, b), grouping sets (c, (c, d)))");
+    try expect("select pg_get_viewdef('r20_gv'::regclass, true)",
+        " SELECT a,\n    b,\n    count(*) AS count\n   FROM r20_g\n  GROUP BY a, CUBE(b), GROUPING SETS ((a, c), (), (d), ROLLUP(a, b), (c), (c, d));");
+    try run("drop view r20_gv");
+    try run("create view r20_gv as select a, count(*) from r20_g group by distinct rollup (a), rollup (a)");
+    try expect("select pg_get_viewdef('r20_gv'::regclass, true)", " SELECT a,\n    count(*) AS count\n   FROM r20_g\n  GROUP BY DISTINCT ROLLUP(a), ROLLUP(a);");
+    try run("drop table r20_g cascade");
+
+    // insert.sql irule1-3.
+    try run("create type r20_type as (if1 int, if2 text[])");
+    try run("create table r20_i (f1 int, f2 int[], f3 r20_type, f4 r20_type[])");
+    try run("create table r20_i2 (f1 bigint, f2 text)");
+    try run("create rule irule1 as on insert to r20_i2 do also insert into r20_i (f3.if2[1], f3.if2[2]) values (new.f1,new.f2)");
+    try run("create rule irule2 as on insert to r20_i2 do also insert into r20_i (f4[1].if1, f4[1].if2[2]) values (1,'fool'),(new.f1,new.f2)");
+    try run("create rule irule3 as on insert to r20_i2 do also insert into r20_i (f4[1].if1, f4[1].if2[2]) select new.f1, new.f2");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename like 'irule%' order by rulename",
+        "CREATE RULE irule1 AS\n    ON INSERT TO r20_i2 DO  INSERT INTO r20_i (f3.if2[1], f3.if2[2])\n  VALUES (new.f1, new.f2);" ++
+        ";CREATE RULE irule2 AS\n    ON INSERT TO r20_i2 DO  INSERT INTO r20_i (f4[1].if1, f4[1].if2[2]) VALUES (1,'fool'::text), (new.f1,new.f2);" ++
+        ";CREATE RULE irule3 AS\n    ON INSERT TO r20_i2 DO  INSERT INTO r20_i (f4[1].if1, f4[1].if2[2])  SELECT new.f1,\n            new.f2;");
+    try run("drop table r20_i2");
+    try run("drop table r20_i");
+    // The same over domains (insert.sql inserttestb).
+    try run("create domain r20_pos as int check (value > 0)");
+    try run("create domain r20_dom as r20_type check ((value).if2[1] is not null)");
+    try run("create table r20_i (f1 int, f2 int[], f3 r20_dom, f4 r20_dom[])");
+    try run("create table r20_i2 (f1 bigint, f2 text)");
+    try run("create rule irule1 as on insert to r20_i2 do also insert into r20_i (f3.if2[1], f3.if2[2]) values (new.f1,new.f2)");
+    try run("create rule irule2 as on insert to r20_i2 do also insert into r20_i (f4[1].if1, f4[1].if2[2]) values (1,'fool'),(new.f1,new.f2)");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename like 'irule%' order by rulename",
+        "CREATE RULE irule1 AS\n    ON INSERT TO r20_i2 DO  INSERT INTO r20_i (f3.if2[1], f3.if2[2])\n  VALUES (new.f1, new.f2);" ++
+        ";CREATE RULE irule2 AS\n    ON INSERT TO r20_i2 DO  INSERT INTO r20_i (f4[1].if1, f4[1].if2[2]) VALUES (1,'fool'::text), (new.f1,new.f2);");
+    try run("drop table r20_i2");
+    try run("drop table r20_i");
+    try run("drop domain r20_dom");
+    try run("drop domain r20_pos");
+    try run("drop type r20_type");
+
+    // rules.sql rr: a multiple-column assignment.
+    try run("create table r20_t1 (f1 int, f2 int)");
+    try run("create table r20_dest (f1 int, f2 int[], tag text)");
+    try run("create rule rr as on update to r20_t1 do instead update r20_dest trgt set (f2[1], f1, tag) = (select new.f2, new.f1, 'updated'::varchar) where trgt.f1 = new.f1 returning new.*");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename = 'rr'",
+        "CREATE RULE rr AS\n    ON UPDATE TO r20_t1 DO INSTEAD  UPDATE r20_dest AS trgt SET (f2[1], f1, tag) = ( SELECT new.f2,\n            new.f1,\n            'updated'::character varying AS \"varchar\")\n  WHERE trgt.f1 = new.f1\n  RETURNING new.f1,\n    new.f2;");
+    try run("drop table r20_t1");
+    try run("drop table r20_dest");
+
+    // MERGE through a view (updatable_views.sql rw_view1): a NOT MATCHED
+    // action's bare names are the source's.
+    try run("CREATE TABLE r20_mb (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("INSERT INTO r20_mb SELECT i, 'Row ' || i FROM generate_series(-2, 1) i");
+    try run("INSERT INTO r20_mb VALUES (3, 'Row 3'), (5, DEFAULT)");
+    try run("CREATE VIEW r20_mv AS SELECT *, 'Const' AS c, (SELECT concat('b: ', b)) AS d FROM r20_mb WHERE a > 0");
+    try expect("MERGE INTO r20_mv t USING (VALUES (0, 'ROW 0'), (1, 'ROW 1'), (2, 'ROW 2'), (3, 'ROW 3')) AS v(a,b) ON t.a = v.a WHEN MATCHED AND t.a <= 1 THEN UPDATE SET b = v.b WHEN MATCHED THEN DELETE WHEN NOT MATCHED AND a > 0 THEN INSERT (a) VALUES (v.a) RETURNING merge_action(), v.a, v.b, old::text, new::text, t.d", "UPDATE|1|ROW 1|(1,\"Row 1\",Const,\"b: Row 1\")|(1,\"ROW 1\",Const,\"b: ROW 1\")|b: ROW 1;" ++
+        "INSERT|2|ROW 2|NULL|(2,Unspecified,Const,\"b: Unspecified\")|b: Unspecified;DELETE|3|ROW 3|(3,\"Row 3\",Const,\"b: Row 3\")|NULL|b: Row 3");
+    try expect("SELECT * FROM r20_mb ORDER BY a", "-2|Row -2;-1|Row -1;0|Row 0;1|ROW 1;2|Unspecified;5|Unspecified");
+    try run("MERGE INTO r20_mv t USING (VALUES (0, 'R0'), (1, 'R1'), (2, 'R2'), (3, 'R3')) AS v(a,b) ON t.a = v.a WHEN MATCHED AND t.a <= 1 THEN UPDATE SET b = v.b WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DELETE WHEN NOT MATCHED AND a > 0 THEN INSERT (a) VALUES (v.a)");
+    try expect("SELECT * FROM r20_mb ORDER BY a", "-2|Row -2;-1|Row -1;0|Row 0;1|R1;3|Unspecified");
+    try run("DROP TABLE r20_mb CASCADE");
+
+    // updatable_views.sql wcowrtest_v2: the check option over a routed row.
+    try run("create table r20_w (a int) partition by list (a)");
+    try run("create table r20_w1 partition of r20_w for values in (1)");
+    try run("alter table r20_w add b text");
+    try run("create table r20_w2 (b text, c int, a int)");
+    try run("alter table r20_w2 drop c");
+    try run("alter table r20_w attach partition r20_w2 for values in (2)");
+    try run("create table r20_s (a int, b text)");
+    try run("insert into r20_s values (1, 'a'), (2, 'b')");
+    try run("create view r20_wv as select * from r20_w r where r in (select s from r20_s s where r.a = s.a) with check option");
+    try fails("insert into r20_wv values (2, 'no such row in sometable')", "new row violates check option for view \"r20_wv\"", "Failing row contains (2, no such row in sometable).", null);
+    try run("insert into r20_wv values (2, 'b')");
+    try expect("select * from r20_wv", "2|b");
+    // A whole row against a sub-select's whole rows (record_eq).
+    try expect("select r in (select s from r20_s s), r in (select s from r20_s s where s.a = r.a), row(2, 'zz') in (select a, b from r20_s), r not in (select s from r20_s s where s.a = 1) from r20_w r", "t|t|f|t");
+    try expect("select a from r20_s where r20_s in (select r from r20_w r)", "2");
+    try run("drop view r20_wv");
+    try run("drop table r20_w");
+    try run("drop table r20_s");
+
+    // rewriteRuleAction: an action reading neither OLD nor NEW runs once
+    // for a statement with no WHERE, per row when WHERE reads the target.
+    try run("create table r20_r (a int, b int)");
+    try run("create table r20_log (n text)");
+    try run("insert into r20_r values (1, 1), (2, 2), (3, 3)");
+    try run("create rule u as on update to r20_r do also insert into r20_log values ('once')");
+    try run("create rule v as on update to r20_r do also insert into r20_log values ('row ' || old.a)");
+    try run("create rule d as on delete to r20_r do instead insert into r20_log values ('gone')");
+    try run("update r20_r set b = b + 1");
+    try expect("select n from r20_log order by n", "once;row 1;row 2;row 3");
+    try run("delete from r20_log");
+    try run("update r20_r set b = b + 1 where a < 3");
+    try expect("select n from r20_log order by n", "once;once;row 1;row 2");
+    try run("delete from r20_log");
+    try run("delete from r20_r");
+    try expect("select n from r20_log", "gone");
+    try expect("select * from r20_r order by a", "1|3;2|4;3|4");
+    // The same through a view.
+    try run("delete from r20_log");
+    try run("create view r20_rv as select * from r20_r");
+    try run("create rule vu as on update to r20_rv do instead insert into r20_log values ('view')");
+    try run("update r20_rv set b = 0");
+    try expect("select n from r20_log", "view");
+    try run("drop view r20_rv");
+    try run("drop table r20_r");
+    try run("drop table r20_log");
+
+    // OLD and NEW alone are the rule relation's rows (create_view.sql
+    // updlog).
+    try run("create table r20_o (a int, b text)");
+    try run("create table r20_ol (o r20_o, n r20_o, same bool)");
+    try run("create rule updlog as on update to r20_o do also insert into r20_ol values (old, new, row(old) = row(new))");
+    try fails("create rule inslog as on insert to r20_o do also insert into r20_ol values (old, new, true)", "ON INSERT rule cannot use OLD", null, null);
+    try run("insert into r20_o values (1, 'x')");
+    try run("update r20_o set b = 'y' where a = 1");
+    try expect("select o::text, n::text, same from r20_ol", "(1,x)|(1,y)|f");
+    try run("drop table r20_ol");
+    try run("drop table r20_o");
+
+    db.session.transaction_us = 1_700_000_000_123_456;
+    defer db.session.transaction_us = null;
+    // func_expr_common_subexpr in FROM (create_view.sql tt20v, tt201v).
+    try expect("select c, col, d = current_date, i4, i8, tr from coalesce(1,2) as c, collation for ('x'::text) col, current_date as d, cast(1+2 as int4) as i4, cast(1+2 as int8) as i8, trim('x' from 'xaxx') tr", "1|\"default\"|t|3|3|a");
+    try expect("select \"current_date\" = current_date, \"current_user\" = current_user from CURRENT_DATE, CURRENT_USER", "t|t");
+    try expect("select (select * from localtimestamp(3)) = localtimestamp(3), (select * from CURRENT_CATALOG) = current_database()", "t|t");
+}
+
 pub fn main() !void {
+    try round20Views();
     try round19RuleReturning();
     try round18InsteadReturning();
     try viewBelowInstead();

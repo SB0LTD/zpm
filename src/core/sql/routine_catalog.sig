@@ -343,8 +343,38 @@ const internal_routines = [_]Internal{
     .{ .symbol = "array_smaller", .body = "SELECT least($1, $2)" },
 };
 
+/// The window functions' symbols (windowfuncs.c) and the built-in function
+/// each is: a routine naming one is a window function (prokind 'w'), called
+/// only with OVER, which the binder turns into that function. `body` gives
+/// the result a type; it never runs.
+pub const WindowSymbol = struct { symbol: []const u8, name: []const u8, body: []const u8 };
+pub const window_symbols = [_]WindowSymbol{
+    .{ .symbol = "window_row_number", .name = "row_number", .body = "SELECT NULL::int8" },
+    .{ .symbol = "window_rank", .name = "rank", .body = "SELECT NULL::int8" },
+    .{ .symbol = "window_dense_rank", .name = "dense_rank", .body = "SELECT NULL::int8" },
+    .{ .symbol = "window_percent_rank", .name = "percent_rank", .body = "SELECT NULL::float8" },
+    .{ .symbol = "window_cume_dist", .name = "cume_dist", .body = "SELECT NULL::float8" },
+    .{ .symbol = "window_ntile", .name = "ntile", .body = "SELECT $1" },
+    .{ .symbol = "window_lag", .name = "lag", .body = "SELECT $1" },
+    .{ .symbol = "window_lag_with_offset", .name = "lag", .body = "SELECT $1" },
+    .{ .symbol = "window_lag_with_offset_and_default", .name = "lag", .body = "SELECT $1" },
+    .{ .symbol = "window_lead", .name = "lead", .body = "SELECT $1" },
+    .{ .symbol = "window_lead_with_offset", .name = "lead", .body = "SELECT $1" },
+    .{ .symbol = "window_lead_with_offset_and_default", .name = "lead", .body = "SELECT $1" },
+    .{ .symbol = "window_first_value", .name = "first_value", .body = "SELECT $1" },
+    .{ .symbol = "window_last_value", .name = "last_value", .body = "SELECT $1" },
+    .{ .symbol = "window_nth_value", .name = "nth_value", .body = "SELECT $1" },
+};
+
+/// The position in window_symbols of a LANGUAGE internal symbol.
+pub fn windowSymbol(symbol: []const u8) ?usize {
+    for (window_symbols, 0..) |entry, index| if (std.mem.eql(u8, entry.symbol, symbol)) return index;
+    return null;
+}
+
 /// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
 pub fn internalBody(symbol: []const u8) ?[]const u8 {
+    if (windowSymbol(symbol)) |index| return window_symbols[index].body;
     for (internal_routines) |entry| if (std.mem.eql(u8, entry.symbol, symbol)) return entry.body;
     inline for (.{ "int2", "int4", "int8", "float4", "float8" }) |prefix| {
         if (symbol.len > prefix.len and std.mem.eql(u8, symbol[0..prefix.len], prefix)) {
@@ -549,6 +579,12 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Whether the routine needs the extended record (op 80).
             pub fn extended(self: *const Routine) bool {
                 return self.param_count != 0 or self.default_count != 0 or self.retset or self.security_definer or self.setting_count != 0 or self.return_oid == record_oid;
+            }
+
+            /// A window function (LANGUAGE internal naming one of
+            /// windowfuncs.c's): its position in window_symbols.
+            pub fn windowFunction(self: *const Routine) ?usize {
+                return if (self.language == internal_language) windowSymbol(self.body.slice()) else null;
             }
 
             /// The last input is VARIADIC (an array of its element type).

@@ -605,6 +605,11 @@ fn limits() !void {
 /// array_out, columns, subscripts, unnest (one column per field in FROM),
 /// array_agg, comparisons, ANY, array functions, pg_typeof and information_schema.
 fn compositeArrays() !void {
+    // Anonymous rows under a column definition list (rowtypes.sql).
+    try expect("SELECT q.a, q.b = ROW(2), q.c = ARRAY[ROW(3)], q.d = ROW(ROW(4)) FROM unnest(ARRAY[ROW(1, ROW(2), ARRAY[ROW(3)], ROW(ROW(4))), ROW(2, ROW(3), ARRAY[ROW(4)], ROW(ROW(5)))]) AS q(a int, b record, c record[], d record)", "1|t|t|t;2|f|f|f");
+    try fails("SELECT * FROM unnest(ARRAY[ROW(1, 2)]) AS q(a int)", error.TypeMismatch);
+    try fails("SELECT * FROM unnest(ARRAY[ROW(1, 2)]) AS q(a int, b text)", error.TypeMismatch);
+    try fails("SELECT * FROM unnest(ARRAY[1, 2]) AS q(a int)", error.Syntax);
     try run("CREATE TYPE arr_pt AS (x INT, y TEXT)");
     try expect("SELECT ARRAY[ROW(1,'a')::arr_pt, ROW(2,'b c')::arr_pt]", "{\"(1,a)\",\"(2,\\\"b c\\\")\"}");
     try expect("SELECT pg_typeof(ARRAY[ROW(1,'a')::arr_pt])", "arr_pt[]");
@@ -748,6 +753,12 @@ fn alterTypes() !void {
     try run("CREATE TYPE atdom AS (r FLOAT8, i FLOAT8)");
     try run("CREATE DOMAIN datdom AS atdom");
     try run("ALTER DOMAIN datdom ADD CONSTRAINT c1 CHECK ((VALUE).r > 0)");
+    // Its operators must exist over the attribute's new type (42883).
+    try fails("ALTER TYPE atdom ALTER ATTRIBUTE r TYPE VARCHAR", error.UndefinedFunction);
+    var refused: DB.Result = .{};
+    if (db.execute("ALTER TYPE atdom ALTER ATTRIBUTE r TYPE VARCHAR", &refused)) |_| return error.RecordContractFailed else |err|
+        try same(db.errorReport(err).?.text(.message), "operator does not exist: character varying > double precision");
+    try run("ALTER TYPE atdom ALTER ATTRIBUTE r TYPE BIGINT");
     try fails("ALTER TYPE atdom DROP ATTRIBUTE r", error.DependentObjects);
     try run("ALTER TYPE atdom DROP ATTRIBUTE i");
     try expect("SELECT ROW(2)::datdom", "(2)");

@@ -272,6 +272,9 @@ pub const ClientNotice = struct {
     parse_time: bool = false,
     /// Statement position + 1 (0: none), as an error's.
     position: u32 = 0,
+    /// A character position (1-based; 0: none) in an internal query.
+    internal_position: u32 = 0,
+    internal_query: []const u8 = "",
 };
 
 /// The notices one session queues while a statement runs (messages lane,
@@ -288,10 +291,11 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         const Entry = struct {
             level: ClientMessageLevel = .notice,
             state: [5]u8 = "00000".*,
-            /// message, detail, hint, context
-            spans: [4]Span = @splat(.{}),
+            /// message, detail, hint, context, internal query
+            spans: [5]Span = @splat(.{}),
             parse_time: bool = false,
             position: u32 = 0,
+            internal_position: u32 = 0,
             after_rows: bool = false,
         };
         items: [entries]Entry = undefined,
@@ -339,6 +343,17 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             if (self.len != 0) self.items[self.head + self.len - 1].position = position;
         }
 
+        /// The internal query the notice queued last points into; one
+        /// that does not fit whole is left out.
+        pub fn internalLast(self: *Self, query: []const u8, position: u32) void {
+            if (self.len == 0 or query.len > capacity - self.used) return;
+            @memcpy(self.bytes[self.used..][0..query.len], query);
+            const entry = &self.items[self.head + self.len - 1];
+            entry.spans[4] = .{ .start = @intCast(self.used), .len = @intCast(query.len) };
+            entry.internal_position = position;
+            self.used += query.len;
+        }
+
         /// The notice queued last was raised after the statement's rows.
         pub fn afterRowsLast(self: *Self) void {
             if (self.len != 0) self.items[self.head + self.len - 1].after_rows = true;
@@ -376,6 +391,8 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
                 .context = self.slice(entry.spans[3]),
                 .parse_time = entry.parse_time,
                 .position = entry.position,
+                .internal_position = entry.internal_position,
+                .internal_query = self.slice(entry.spans[4]),
             };
         }
 
@@ -1400,6 +1417,9 @@ pub fn Store(comptime Raw: type) type {
             /// The open COPY FROM runs in an implicit transaction.
             copy_implicit: bool = false,
             copy_rows: usize = 0,
+            /// pg_stat_progress_copy: the bytes and excluded rows of the
+            /// open COPY FROM, and its file's size.
+            copy_progress: struct { file: bool = false, bytes: u64 = 0, total: u64 = 0, excluded: u64 = 0 } = .{},
             /// The COPY FROM row being inserted (kept while it is parked).
             copy_row: Raw.Row = .{},
             /// Engine session state: transaction-mode defaults, engine
@@ -1472,6 +1492,15 @@ pub fn Store(comptime Raw: type) type {
                 out.state_change_us = self.state_change_us;
                 out.query = self.activity_query[0..self.activity_query_len];
                 out.slot = self.tx;
+                if (comptime @hasDecl(Raw, "copyProgress") and @hasField(@TypeOf(out.*), "copy")) {
+                    if (self.tx) |slot| out.copy = self.store.database.copyProgress(slot);
+                    if (out.copy) |*copy| {
+                        copy.file = self.copy_progress.file;
+                        copy.bytes_processed = self.copy_progress.bytes;
+                        copy.bytes_total = self.copy_progress.total;
+                        copy.tuples_excluded = self.copy_progress.excluded;
+                    }
+                }
             }
 
             /// Keeps the statement's text for pg_stat_activity (clipped on a
@@ -1805,6 +1834,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "text_search_config")) {
                     session.text_search_config = Raw.textSearchSetting(self.engine_session.values.text_search_config.slice());
                 }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "settings")) session.settings = &self.engine_session;
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "bytea_escape")) session.bytea_escape = self.byteaEscape();
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "restricted_relation_kinds")) {
                     session.restricted_relation_kinds = self.engine_session.values.restricted_relation_kinds;
@@ -2403,6 +2433,7 @@ pub fn Store(comptime Raw: type) type {
                 self.queueNoticeAt(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context }, notice.parse_time);
                 if (comptime @hasField(MessageNotice, "position")) if (notice.position != 0 and self.notices.len > queued) self.notices.positionLast(notice.position);
                 if (comptime @hasField(MessageNotice, "after_rows")) if (notice.after_rows and self.notices.len > queued) self.notices.afterRowsLast();
+                if (comptime @hasField(MessageNotice, "internal_position")) if (notice.internal_position != 0 and self.notices.len > queued) self.notices.internalLast(notice.internal_query, notice.internal_position);
 
             }
 
@@ -3679,6 +3710,7 @@ pub fn Store(comptime Raw: type) type {
                     self.cancel_requested = false;
                     self.copy_implicit = implicit;
                     self.copy_rows = 0;
+                    self.copy_progress = .{};
                     return info;
                 }
                 if (self.failed) return error.TransactionFailed;
@@ -3705,7 +3737,13 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.copy_implicit = implicit;
                 self.copy_rows = 0;
+                self.copy_progress = .{};
                 return info;
+            }
+
+            /// Bytes of the client's copy stream (pg_stat_progress_copy).
+            pub fn copyReceived(self: *Connection, count: usize) void {
+                self.copy_progress.bytes += count;
             }
 
             /// One data row (fields in COPY column order, null = NULL).
@@ -3735,6 +3773,9 @@ pub fn Store(comptime Raw: type) type {
                     self.terminal(self.copy_implicit);
                     return err;
                 };
+                if (comptime @hasField(Raw, "copy_excluded")) {
+                    if (self.db().copy_excluded) self.copy_progress.excluded += 1;
+                }
                 return self.insertCopyRowAt(slot, at);
             }
 
@@ -3817,11 +3858,21 @@ pub fn Store(comptime Raw: type) type {
             /// COPY FROM / TO 'file': the engine's file streams (the
             /// server's, setLargeObjectFiles), worded as PostgreSQL's.
             pub fn copyFileOpen(self: *Connection, path: []const u8, writing: bool) !usize {
-                return self.db().copyFileOpen(path, writing);
+                const handle = try self.db().copyFileOpen(path, writing);
+                if (comptime @hasDecl(Raw, "copyFileSize")) if (!writing) {
+                    self.copy_progress.file = true;
+                    self.copy_progress.total = self.db().copyFileSize(handle) catch |err| {
+                        self.db().copyFileClose(handle, true) catch {};
+                        return err;
+                    };
+                };
+                return handle;
             }
 
             pub fn copyFileRead(self: *Connection, handle: usize, output: []u8) !usize {
-                return self.db().copyFileRead(handle, output);
+                const count = try self.db().copyFileRead(handle, output);
+                self.copy_progress.bytes += count;
+                return count;
             }
 
             pub fn copyFileWrite(self: *Connection, handle: usize, bytes: []const u8) !void {

@@ -1348,6 +1348,16 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
             try self.printItem(out, self.root, false, true, digits, 0);
         }
 
+        /// The canonical text of a numeric constant kept out of line.
+        noinline fn longNumber(text: []const u8, out: *Out, comptime digits: usize) Error!void {
+            const N = numeric.Ops(digits);
+            var limbs: [2048]u8 = undefined;
+            var region: types.ValueBytes = .{ .bytes = &limbs };
+            const value = try N.parseIn(text, &region);
+            var buffer: [4096]u8 = undefined;
+            try out.append(try N.format(&value, &buffer));
+        }
+
         fn printItem(self: *const Self, out: *Out, start: u16, in_key_first: bool, brackets_first: bool, comptime digits: usize, depth: usize) Error!void {
             if (depth > max_depth + 2) return error.StatementTooComplex;
             var id = start;
@@ -1423,11 +1433,15 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                     .false_value => try out.append("false"),
                     .string => try out.escaped(self.bytes(v)),
                     .number => {
-                        const N = numeric.Ops(digits);
-                        const value = try N.parse(self.bytes(v));
-                        var buffer: [numeric.format_bytes]u8 = undefined;
                         if (v.next != none) try out.byte('(');
-                        try out.append(try N.format(&value, &buffer));
+                        const N = numeric.Ops(digits);
+                        if (N.parse(self.bytes(v))) |value| {
+                            var buffer: [numeric.format_bytes]u8 = undefined;
+                            try out.append(try N.format(&value, &buffer));
+                        } else |err| {
+                            if (err != error.NumericCapacity) return err;
+                            try longNumber(self.bytes(v), out, digits);
+                        }
                         if (v.next != none) try out.byte(')');
                     },
                     .key => {
@@ -1703,10 +1717,29 @@ pub fn Engine(comptime config: types.Config) type {
         }
 
         /// numeric_out of a number item (its text in an error message).
-        fn numberText(item: Item, buffer: *[numeric.format_bytes]u8) []const u8 {
+        /// An out-of-line number's text is in the free end of `kept`, valid
+        /// until the next item is kept.
+        fn numberText(ctx: *Context, item: Item, buffer: *[numeric.format_bytes]u8) Error![]const u8 {
             const value = numberOf(item);
-            return N.format(&value, buffer) catch "";
+            if (value.long) return N.format(&value, ctx.kept.data()[ctx.kept.len..]);
+            return N.format(&value, buffer);
         }
+
+        /// Out-of-line numbers a computation builds in the statement value
+        /// region: give() returns their bytes once the result is an item.
+        const Numbers = struct {
+            region: numeric.Region,
+            used: usize,
+
+            fn hold(ctx: *const Context) Numbers {
+                const region = Io.spillRegion(ctx.session);
+                return .{ .region = region, .used = if (region) |bytes| bytes.used else 0 };
+            }
+
+            fn give(self: *const Numbers) void {
+                if (self.region) |bytes| bytes.used = self.used;
+            }
+        };
 
         const Mark = struct { items: usize, scratch: usize, kept: usize };
 
@@ -1864,7 +1897,9 @@ pub fn Engine(comptime config: types.Config) type {
                 .false_value => tagItem(ctx, .false_value),
                 .string => stringItem(ctx, ctx.path.bytes(node)),
                 .number => blk: {
-                    const value = try N.parse(ctx.path.bytes(node));
+                    const numbers: Numbers = .hold(ctx);
+                    defer numbers.give();
+                    const value = try N.parseIn(ctx.path.bytes(node), numbers.region);
                     break :blk numberItem(ctx, &value);
                 },
                 else => blk: {
@@ -1932,7 +1967,9 @@ pub fn Engine(comptime config: types.Config) type {
             const range = try collect(ctx, id, item, false);
             if (range.end - range.start != 1 or tagOf(ctx.items[range.start]) != .number) return fail(ctx, error.InvalidSqlJsonSubscript, "jsonpath array subscript is not a single numeric value", .{});
             const value = numberOf(ctx.items[range.start]);
-            const whole = try N.trunc(&value, 0);
+            const numbers: Numbers = .hold(ctx);
+            defer numbers.give();
+            const whole = try N.truncIn(&value, 0, numbers.region);
             return N.toInt(&whole, -2147483648, 2147483647) catch fail(ctx, error.InvalidSqlJsonSubscript, "jsonpath array subscript is out of integer range", .{});
         }
 
@@ -2074,17 +2111,21 @@ pub fn Engine(comptime config: types.Config) type {
                 return fail(ctx, error.SingletonSqlJsonItemRequired, "right operand of jsonpath operator {s} is not a single numeric value", .{operatorName(node.kind)});
             const a = numberOf(ctx.items[left.start]);
             const b = numberOf(ctx.items[right.start]);
+            const numbers: Numbers = .hold(ctx);
+            errdefer numbers.give();
             const value = switch (node.kind) {
-                .add => try N.add(&a, &b),
-                .sub => try N.sub(&a, &b),
-                .mul => try N.mul(&a, &b),
-                .div => try N.div(&a, &b),
-                else => try N.mod(&a, &b),
+                .add => try N.addIn(&a, &b, numbers.region),
+                .sub => try N.subIn(&a, &b, numbers.region),
+                .mul => try N.mulIn(&a, &b, numbers.region),
+                .div => try N.divIn(&a, &b, numbers.region),
+                else => try N.modIn(&a, &b, numbers.region),
             };
             release(ctx, at);
             const top = ctx.scratch.len;
             defer ctx.scratch.len = top;
-            return next(ctx, node, try numberItem(ctx, &value), sink);
+            const result = try numberItem(ctx, &value);
+            numbers.give();
+            return next(ctx, node, result, sink);
         }
 
         const Unary = struct { ctx: *Context, node: *const Node, sink: *const Sink, found: bool = false };
@@ -2180,17 +2221,19 @@ pub fn Engine(comptime config: types.Config) type {
                 .abs, .floor, .ceiling => {
                     if (tag != .number) return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a numeric value");
                     const value = numberOf(item);
+                    const numbers: Numbers = .hold(ctx);
+                    defer numbers.give();
                     const computed = switch (node.method) {
                         .abs => N.absolute(&value),
-                        .floor => try N.directedInteger(&value, false),
-                        else => try N.directedInteger(&value, true),
+                        .floor => try N.directedIntegerIn(&value, false, numbers.region),
+                        else => try N.directedIntegerIn(&value, true, numbers.region),
                     };
                     result = try numberItem(ctx, &computed);
                 },
                 .double => {
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     const text = switch (tag) {
-                        .number => numberText(item, &buffer),
+                        .number => try numberText(ctx, item, &buffer),
                         .string => stringOf(item),
                         else => return methodFail(ctx, error.NonNumericSqlJsonItem, .double, "a string or numeric value"),
                     };
@@ -2202,17 +2245,19 @@ pub fn Engine(comptime config: types.Config) type {
                     }
                 },
                 .number, .decimal => {
+                    const numbers: Numbers = .hold(ctx);
+                    defer numbers.give();
                     var value: numeric.Numeric = undefined;
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     var text: []const u8 = "";
                     switch (tag) {
                         .number => {
                             value = numberOf(item);
-                            text = numberText(item, &buffer);
+                            text = try numberText(ctx, item, &buffer);
                         },
                         .string => {
                             text = stringOf(item);
-                            value = N.parse(text) catch return argumentFail(ctx, node.method, text, "numeric");
+                            value = N.parseIn(text, numbers.region) catch |err| return if (err == error.NumericCapacity) err else argumentFail(ctx, node.method, text, "numeric");
                             if (value.special != .finite) return nanFail(ctx, node.method);
                         },
                         else => return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a string or numeric value"),
@@ -2234,7 +2279,7 @@ pub fn Engine(comptime config: types.Config) type {
                         if (p < 1 or p > 1000) return typmodFail(ctx, "NUMERIC precision {d} must be between 1 and 1000", p);
                         if (s < -1000 or s > 1000) return typmodFail(ctx, "NUMERIC scale {d} must be between -1000 and 1000", s);
                         const typmod = N.encodeTypmod(@intCast(p), @intCast(s)) catch return error.InvalidParameterValue;
-                        value = N.applyTypmod(&value, typmod) catch return argumentFail(ctx, node.method, text, "numeric");
+                        value = N.applyTypmodIn(&value, typmod, numbers.region) catch |err| return if (err == error.NumericCapacity) err else argumentFail(ctx, node.method, text, "numeric");
                     }
                     result = try numberItem(ctx, &value);
                 },
@@ -2246,7 +2291,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const whole: i64 = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.toInt(&value, low, high) catch return argumentFail(ctx, node.method, numberText(item, &buffer), type_name);
+                            break :blk N.toInt(&value, low, high) catch return argumentFail(ctx, node.method, try numberText(ctx, item, &buffer), type_name);
                         },
                         .string => expr_module.parseInteger(stringOf(item), if (node.method == .integer) .int4 else .int8) catch return argumentFail(ctx, node.method, stringOf(item), type_name),
                         else => return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a string or numeric value"),
@@ -2257,10 +2302,7 @@ pub fn Engine(comptime config: types.Config) type {
                 .string => {
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     const text: []const u8 = switch (tag) {
-                        .number => blk: {
-                            const value = numberOf(item);
-                            break :blk try N.format(&value, &buffer);
-                        },
+                        .number => try numberText(ctx, item, &buffer),
                         .string => stringOf(item),
                         .true_value => "true",
                         .false_value => "false",
@@ -2275,7 +2317,7 @@ pub fn Engine(comptime config: types.Config) type {
                         .false_value => false,
                         .number => blk: {
                             // int4in of numeric_out's text.
-                            const text = numberText(item, &buffer);
+                            const text = try numberText(ctx, item, &buffer);
                             const whole = expr_module.parseInteger(text, .int4) catch return argumentFail(ctx, .boolean, text, "boolean");
                             break :blk whole != 0;
                         },

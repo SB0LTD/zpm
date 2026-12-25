@@ -10,6 +10,8 @@
 //!   "\x01i=<oid>"       the REPLICA IDENTITY USING INDEX index
 //!   "\x01c=<oid>"       the CLUSTER ON index (indisclustered)
 //!   "\x01a=<oid>"       the table access method (pg_class.relam)
+//!   "\x01s=<n>,<l>,<i>"  siglen <l> of key element n of the index named <i>
+//!                       (its operator class's option)
 //!   "\x02<n>:<option>"  attoptions item "<option>" of column number n
 //!   "\x03<n>:s=<c>"     attstorage of column n (p, e, m, x)
 //!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4)
@@ -33,6 +35,34 @@ pub const access_method_key = "\x01a";
 /// "\x01A=<name>": the USING name from the binder, until the Database
 /// resolves it into access_method_key (never stored).
 pub const access_method_name_key = "\x01A";
+
+/// "\x01s=<n>,<siglen>,<index>": key element n of index <index> has its
+/// operator class's siglen option (tsvector_ops, gist_trgm_ops).
+pub const opclass_option_key = "\x01s";
+
+pub const OpclassOption = struct { element: usize, siglen: []const u8, index: []const u8 };
+
+pub fn opclassOption(item: []const u8) ?OpclassOption {
+    if (!keyIs(opclass_option_key, item)) return null;
+    const rest = item[opclass_option_key.len + 1 ..];
+    const first = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+    const second = std.mem.indexOfScalarPos(u8, rest, first + 1, ',') orelse return null;
+    return .{
+        .element = std.fmt.parseInt(usize, rest[0..first], 10) catch return null,
+        .siglen = rest[first + 1 .. second],
+        .index = rest[second + 1 ..],
+    };
+}
+
+/// The siglen of key element `element` (from 1) of index `index`.
+pub fn indexSiglen(bytes: []const u8, index: []const u8, element: usize) ?[]const u8 {
+    var items: Items = .{ .bytes = bytes };
+    while (items.next()) |item| {
+        const option = opclassOption(item) orelse continue;
+        if (option.element == element and types.same(option.index, index)) return option.siglen;
+    }
+    return null;
+}
 
 /// An internal item (not part of reloptions).
 pub fn internal(item: []const u8) bool {

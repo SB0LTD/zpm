@@ -33,6 +33,23 @@ pub fn isDomain(domain: Domain) bool {
     };
 }
 
+/// The domain named `name`, or null.
+pub fn domainNamed(name: []const u8) ?Domain {
+    for ([_]Domain{ .id, .number, .chars, .yes_no, .stamp }) |domain| if (types.same(domainName(domain), name)) return domain;
+    return null;
+}
+
+/// The two domains with a CHECK, and character_data (COLLATE "C"), are
+/// CoerceToDomain; the others only relabel their base type's value.
+pub fn domainChecks(domain: Domain) bool {
+    return domain == .number or domain == .chars or domain == .yes_no;
+}
+
+/// The name of the domain's CHECK constraint.
+pub fn domainConstraint(domain: Domain) []const u8 {
+    return if (domain == .number) "cardinal_number_domain_check" else "yes_or_no_check";
+}
+
 pub fn domainType(domain: Domain) types.Type {
     return switch (domain) {
         .id, .name => .name,

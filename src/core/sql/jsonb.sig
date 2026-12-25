@@ -21,6 +21,12 @@
 //! size u16, elements}, 6 object {count u16, size u16, (key string body,
 //! value)*}. `size` counts the bytes after the header.
 //!
+//! A number NUMERIC keeps out of line (more digits or a larger scale than
+//! its inline coefficient) has n 0xff followed by its u32 byte length and
+//! the coefficient's base-10^9 u32 limbs, least significant first. An inline
+//! coefficient has at most 32 bytes, so older documents never contain that
+//! marker and every value keeps one encoding.
+//!
 //! Wide forms (B12 wave 7, value-heap lane: documents over 64 KiB live out
 //! of line): a string of 0xffff or more bytes has len 0xffff followed by its
 //! u32 length; a container whose body exceeds 0xfffe bytes has count and
@@ -56,6 +62,11 @@ fn put32(bytes: []u8, value: usize) void {
 
 /// The 16-bit length marking a wide string or container.
 const wide_mark: usize = 0xffff;
+
+/// The coefficient byte count marking a number with out-of-line limbs.
+const long_mark: u8 = 0xff;
+/// Its header: the 6 bytes of any number, then the u32 limb length.
+const long_header: usize = 10;
 
 /// Largest narrow container body; longer ones use the wide header.
 const narrow_size: usize = 0xfffe;
@@ -114,7 +125,7 @@ fn closeContainer(data: []u8, len: *usize, header: usize, count: usize) error{Te
 pub fn sizeAt(bytes: []const u8, at: usize) usize {
     return switch (@as(Tag, @enumFromInt(bytes[at]))) {
         .null_value, .false_value, .true_value => 1,
-        .number => 6 + bytes[at + 5],
+        .number => if (bytes[at + 5] == long_mark) long_header + get32(bytes[at + 6 ..]) else 6 + @as(usize, bytes[at + 5]),
         .string => blk: {
             const header = stringHeader(bytes, at);
             break :blk header.body - at + header.len;
@@ -144,7 +155,9 @@ fn validAt(bytes: []const u8, at: usize, limit: usize, depth: usize, digits: usi
     switch (@as(Tag, @enumFromInt(bytes[at]))) {
         .null_value, .false_value, .true_value => return at + 1,
         .number => {
-            if (limit - at < 6 or bytes[at + 1] > 3 or bytes[at + 2] > 1 or bytes[at + 5] > 32) return null;
+            if (limit - at < 6 or bytes[at + 1] > 3 or bytes[at + 2] > 1) return null;
+            if (bytes[at + 5] == long_mark) return validLongAt(bytes, at, limit, digits);
+            if (bytes[at + 5] > 32) return null;
             const end = at + 6 + bytes[at + 5];
             if (end > limit or get16(bytes[at + 3 ..]) > numeric.max_scale) return null;
             const value = numberAt(bytes, at);
@@ -191,7 +204,25 @@ fn validAt(bytes: []const u8, at: usize, limit: usize, depth: usize, digits: usi
     }
 }
 
+/// validAt's out-of-line number: finite, its limbs well formed, and only a
+/// value that does not fit inline (one encoding per value).
+fn validLongAt(bytes: []const u8, at: usize, limit: usize, digits: usize) ?usize {
+    if (bytes[at + 1] != @intFromEnum(numeric.Special.finite) or limit - at < long_header) return null;
+    const length = get32(bytes[at + 6 ..]);
+    if (length > limit - at - long_header) return null;
+    const dscale = get16(bytes[at + 3 ..]);
+    if (!numeric.validLong(bytes[at + long_header ..][0..length], dscale)) return null;
+    if (length == 0 and bytes[at + 2] != 0) return null;
+    const value = numberAt(bytes, at);
+    if (dscale <= numeric.max_scale and numeric.coefficientDigits(&value) <= digits) return null;
+    return at + long_header + length;
+}
+
+/// The number at `at`. An out-of-line one keeps its limbs in `bytes`, and is
+/// valid only while they are.
 pub fn numberAt(bytes: []const u8, at: usize) numeric.Numeric {
+    if (bytes[at + 5] == long_mark)
+        return numeric.fromLong(bytes[at + long_header ..][0..get32(bytes[at + 6 ..])], @intCast(get16(bytes[at + 3 ..])), bytes[at + 2] != 0);
     var out: numeric.Numeric = .{ .special = @enumFromInt(bytes[at + 1]), .negative = bytes[at + 2] != 0, .dscale = @intCast(get16(bytes[at + 3 ..])) };
     var raw: u256 = 0;
     const count = bytes[at + 5];
@@ -421,10 +452,24 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 const out = self.out orelse return;
                 const value = N.parse(self.text[start..self.at]) catch |err| switch (err) {
                     error.NumericValueOutOfRange => return error.NumericValueOutOfRange,
-                    error.NumericCapacity => return error.NumericCapacity,
+                    error.NumericCapacity => return self.longNumber(self.text[start..self.at], out),
                     else => return error.InvalidTextRepresentation,
                 };
                 try writeNumber(out, &value);
+            }
+
+            /// A number NUMERIC keeps out of line, its limbs built where
+            /// the document holds them. TextCapacity: `out` has no room (the
+            /// caller parses again into the statement value region).
+            noinline fn longNumber(_: *Parser, text: []const u8, out: *Buffer) Error!void {
+                const free = out.data()[out.len..];
+                if (free.len < long_header) return error.TextCapacity;
+                var region: types.ValueBytes = .{ .bytes = free[long_header..] };
+                const value = N.parseIn(text, &region) catch |err|
+                    return if (err == error.NumericCapacity) error.TextCapacity else err;
+                if (!value.long) return writeNumber(out, &value);
+                longHeader(free, &value);
+                out.len += long_header + value.longBytes().len;
             }
 
             fn parseValue(self: *Parser, jsonb: bool) Error!void {
@@ -498,8 +543,10 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         };
 
         pub fn writeNumber(out: *Buffer, value: *const numeric.Numeric) Error!void {
-            // jsonb numbers keep the inline coefficient.
-            if (value.long) return error.NumericCapacity;
+            if (value.long) {
+                longHeader(try out.reserve(long_header), value);
+                return out.append(value.longBytes());
+            }
             var raw = value.coef();
             var coefficient: [32]u8 = undefined;
             var count: usize = 0;
@@ -514,6 +561,15 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             put16(header[3..], value.dscale);
             header[5] = @intCast(count);
             try out.append(coefficient[0..count]);
+        }
+
+        fn longHeader(header: []u8, value: *const numeric.Numeric) void {
+            header[0] = @intFromEnum(Tag.number);
+            header[1] = @intFromEnum(value.special);
+            header[2] = @intFromBool(value.negative);
+            put16(header[3..], value.dscale);
+            header[5] = long_mark;
+            put32(header[6..], value.longBytes().len);
         }
 
         /// Validates JSON text (the JSON type keeps it verbatim).
@@ -755,8 +811,12 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 .false_value => try out.append("false"),
                 .true_value => try out.append("true"),
                 .number => {
-                    var buffer: [numeric.format_bytes]u8 = undefined;
                     const value = numberAt(bytes, at);
+                    if (value.long) {
+                        out.len += (try N.format(&value, out.bytes[out.len..])).len;
+                        return;
+                    }
+                    var buffer: [numeric.format_bytes]u8 = undefined;
                     try out.append(try N.format(&value, &buffer));
                 },
                 .string => try escaped(out, stringAt(bytes, at)),

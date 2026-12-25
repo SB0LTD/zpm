@@ -118,6 +118,11 @@
 //!                     moved to another schema with the table owning it
 //!                     (ALTER TABLE ... SET SCHEMA); its name must be free
 //!                     in that live schema. Strictly additive.
+//!    168 rename_schema (round 20, security lane): oid u32 and the new name
+//!                     (len u8 + bytes) of a live schema (ALTER SCHEMA ...
+//!                     RENAME TO); the name must be free. Stored texts that
+//!                     name the schema are rewritten as the primary did;
+//!                     views follow in op 12 records. Strictly additive.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -127,7 +132,9 @@
 //!   need it (older definitions stay byte-identical): column flags bit 5
 //!   VIRTUAL; constraint kinds 4 FOREIGN KEY (then ref_oid u32, one
 //!   referenced column u8 per key column, on_delete u8, on_update u8) and 5
-//!   EXCLUDE (one operator u8 per key column: 1 =, 2 &&), constraint flags
+//!   EXCLUDE (one operator u8 per key column: 1 =, 2 &&, 3 -|-; a key
+//!   column 0xff / 0xffff is an expression, and a non-empty text is the
+//!   index definition, S.Constraint.ExclusionParts), constraint flags
 //!   bit 1 DEFERRABLE, bit 2 INITIALLY DEFERRED; then relkind u8 ('r', 'v',
 //!   'm', 'p'), index_count u8 and per secondary index: oid u32, name, flags
 //!   u8 (1 unique, 2 nulls not distinct, 4 USING hash; an index without
@@ -326,7 +333,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // Regression security lane (round 12): RENAME of a sequence (oid, name).
     rename_sequence = 166,
     // Round 16 (ddl lane): a sequence moved to another schema (oid, namespace).
-    sequence_schema = 167 };
+    sequence_schema = 167,
+    // Round 20 (security lane): ALTER SCHEMA ... RENAME TO (oid, name).
+    rename_schema = 168 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -957,7 +966,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.name(constraint.name.slice());
                 try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4) | (@as(u8, @intFromBool(constraint.match_full)) << 5));
                 try writer.number(wide, constraint.column_count);
-                for (constraint.keyColumns()) |column| try writer.number(wide, column);
+                // An EXCLUDE expression element (round 20) as an index's.
+                for (constraint.keyColumns()) |column| try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
                 const text = constraint.expression.slice();
                 try writer.int(u16, try shortLength(text.len));
                 try writer.bytes(text);
@@ -989,7 +999,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // Flag 8 (B11 wave 7, functions lane): an operator class
                 // byte per key element follows the options; bits 4-6 hold
                 // the access method (index_catalog.Method). Definitions
-                // without either keep their earlier bytes.
+                // without either keep their earlier bytes. Bit 7 marks an
+                // invalid index (S.Index.invalid_bit; round 20).
                 var classes = false;
                 for (index.opclasses[0..index.key_count]) |code| classes = classes or code != 0;
                 try writer.int(u8, @as(u8, @intFromBool(index.unique)) | (@as(u8, @intFromBool(index.nulls_not_distinct)) << 1) | (@as(u8, @intFromBool(index.hash)) << 2) |
@@ -1103,6 +1114,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.int(u32, schema.oid);
             try writer.name(schema.name.slice());
             if (owner_field) try writer.int(u32, schema.owner);
+        }
+
+        pub fn encodeRenameSchema(writer: *Writer, oid: u32, new_name: []const u8) Error!void {
+            try writer.op(.rename_schema);
+            try writer.int(u32, oid);
+            try writer.name(new_name);
         }
 
         pub fn encodeDropSchema(writer: *Writer, oid: u32) Error!void {
@@ -2600,8 +2617,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const component = V.Ranges.decode(cell.range.slice());
                 if (previous) |before| if (!(V.Multiranges.follows(&before, &component) catch return error.InvalidChangeRecord)) return error.InvalidChangeRecord;
                 previous = component;
-                if (cell.range.slice().len > 0xffff) return error.ChangeRecordConflict;
-                size += 2 + cell.range.slice().len;
+                size += V.Multiranges.lengthBytes(cell.range.slice().len) + cell.range.slice().len;
             }
             values.used = mark;
             if (size > config.max_value_bytes) return error.ChangeRecordConflict;
@@ -2617,11 +2633,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const spill = values.used;
                 const cell = try decodeComponent(reader, range_type);
                 const raw = cell.range.slice();
-                if (raw.len > 0xffff) return error.ChangeRecordConflict;
-                out[at] = @truncate(raw.len);
-                out[at + 1] = @truncate(raw.len >> 8);
-                @memcpy(out[at + 2 ..][0..raw.len], raw);
-                at += 2 + raw.len;
+                const prefix = V.Multiranges.lengthBytes(raw.len);
+                V.Multiranges.putLength(out[at..], raw.len);
+                @memcpy(out[at + prefix ..][0..raw.len], raw);
+                at += prefix + raw.len;
                 values.used = spill;
             }
             return .{ .multirange = V.Text.fromValueBytes(out) };
@@ -2712,11 +2727,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if ((constraint.not_valid or constraint.not_enforced) and constraint.kind != .check and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if (constraint.initially_deferred and !constraint.deferrable) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
-                if (key_count > out.count) return error.InvalidChangeRecord;
+                if (key_count > out.count and constraint.kind != .exclusion) return error.InvalidChangeRecord;
                 if (key_count > S.key_capacity) return error.ChangeRecordConflict;
                 constraint.column_count = @intCast(key_count);
                 for (0..key_count) |position| {
                     const column = try reader.number(wide);
+                    if (constraint.kind == .exclusion and column == @as(usize, if (wide) 0xffff else 0xff)) {
+                        constraint.columns[position] = S.expression_key;
+                        continue;
+                    }
                     if (column >= out.count) return error.InvalidChangeRecord;
                     for (constraint.columns[0..position]) |previous| if (previous == column) return error.InvalidChangeRecord;
                     constraint.columns[position] = @intCast(column);
@@ -2761,7 +2780,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         constraint.on_update = @enumFromInt(on_update);
                     },
                     .exclusion => {
-                        if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
+                        if (constraint.column_count == 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
                         for (constraint.operators[0..constraint.column_count], 0..) |*operator, position| {
                             var code = try reader.int(u8);
                             // WITHOUT OVERLAPS keys (tableddl lane).
@@ -2773,6 +2792,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (code < 1 or code > 3) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }
+                        // The index definition (round 20; older logs: none).
+                        if (!constraint.validExclusion(out.count)) return error.InvalidChangeRecord;
                     },
                     .primary => {
                         primary_entries += 1;
@@ -2839,12 +2860,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (previous.oid == index.oid or types.same(previous.name.slice(), index.name.slice())) return error.InvalidChangeRecord;
                 }
                 const flags = try reader.int(u8);
-                if (flags > 127) return error.InvalidChangeRecord;
                 index.unique = flags & 1 != 0;
                 index.nulls_not_distinct = flags & 2 != 0;
                 index.hash = flags & 4 != 0;
                 index.method = flags >> 4;
-                if (index.method >= index_catalog.method_count or (index.hash and index.method != 0)) return error.InvalidChangeRecord;
+                const method = index.accessMethod();
+                if (method >= index_catalog.method_count or (index.hash and method != 0)) return error.InvalidChangeRecord;
                 const key_count = try reader.number(wide);
                 if (key_count == 0 or key_count > config.columns) return error.InvalidChangeRecord;
                 if (key_count > S.key_capacity) return error.ChangeRecordConflict;
@@ -2861,14 +2882,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var named = false;
                     for (index.opclasses[0..index.key_count]) |code| {
                         if (code >= index_catalog.opclass_count) return error.InvalidChangeRecord;
-                        if (!index_catalog.opclassMethod(@enumFromInt(code), @enumFromInt(index.method), index.hash)) return error.InvalidChangeRecord;
+                        if (!index_catalog.opclassMethod(@enumFromInt(code), @enumFromInt(method), index.hash)) return error.InvalidChangeRecord;
                         named = named or code != 0;
                     }
                     if (!named) return error.InvalidChangeRecord;
                 }
                 // A catalog-only method: never unique, no ordering options,
                 // no INCLUDE columns (checked below with the columns).
-                if (index.method != 0) {
+                if (method != 0) {
                     if (index.unique) return error.InvalidChangeRecord;
                     for (index.options[0..index.key_count]) |option| if (option != 0) return error.InvalidChangeRecord;
                 }
@@ -2881,7 +2902,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;
                 index.include_count = @intCast(include_count);
-                if (index.method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
+                if (method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
                 for (index.includes[0..include_count]) |*include| {
                     const column = try reader.number(wide);
                     if (column >= out.count) return error.InvalidChangeRecord;
@@ -3906,6 +3927,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (RC.overlayNamespaceUsed(&scratch.objects, scratch.schemas[index].oid)) return error.ChangeRecordConflict;
                         scratch.schemas[index].live = false;
                     },
+                    @intFromEnum(Op.rename_schema) => {
+                        const index = try findVSchema(scratch, try reader.int(u32));
+                        const new_name = try reader.name();
+                        if (!validName(new_name)) return error.InvalidChangeRecord;
+                        for (&scratch.schemas) |*vs| if (vs.live and types.same(vs.name.slice(), new_name)) return error.ChangeRecordConflict;
+                        scratch.schemas[index].name.len = new_name.len;
+                        @memcpy(scratch.schemas[index].name.bytes[0..new_name.len], new_name);
+                    },
                     @intFromEnum(Op.create_routine)...@intFromEnum(Op.drop_rule), @intFromEnum(Op.create_routine_extended), @intFromEnum(Op.create_rule_action), @intFromEnum(Op.create_trigger_extended), @intFromEnum(Op.create_cast), @intFromEnum(Op.drop_cast) => {
                         const payload = try reader.take(try reader.int(u32));
                         const checks: ObjectChecks(@TypeOf(db)) = .{ .db = db, .scratch = scratch };
@@ -4442,6 +4471,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         for (&db.schemas, 0..) |*schema, index| if (schema.live and schema.oid == oid) {
                             db.replayDropSchema(index, csn);
                             schema.live = false;
+                            break;
+                        };
+                    },
+                    @intFromEnum(Op.rename_schema) => {
+                        const oid = try reader.int(u32);
+                        const new_name = try reader.name();
+                        for (&db.schemas, 0..) |*schema, index| if (schema.live and schema.dead_csn == 0 and schema.oid == oid) {
+                            try db.replayRenameSchema(index, new_name, csn);
                             break;
                         };
                     },

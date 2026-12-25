@@ -424,7 +424,74 @@ fn storedRanges() !void {
     try logged("UPDATE ranges SET m = '{[" ++ a ++ "," ++ b ++ "), [" ++ b ++ "," ++ c ++ "], (" ++ c ++ "," ++ d ++ "]}'");
     try run(&replica, "SELECT m FROM ranges");
     try check(std.mem.eql(u8, try text(&result.row(0)[0]), "{[" ++ a ++ "," ++ d ++ "]}"), @src());
+    // multirangetypes.sql: one range of more than 65535 encoded bytes.
+    try logged("DELETE FROM ranges");
+    try logged("INSERT INTO ranges VALUES (2, NULL, '{[1e1000, 2e1000], [-9e131071, 9e131071]}'::nummultirange)");
+    for ([_]*DB{ &db, &replica }) |target| {
+        try run(target, "SELECT upper(m) = 9e131071 AND lower(m) = -9e131071 AND m @> 1e1000 AND m = nummultirange('[-9e131071, 9e131071]'), length(m::text) FROM ranges");
+        try check(result.row(0)[0].boolean, @src());
+        try check(result.row(0)[1].integer == 2 * 131072 + 6, @src());
+        // Text output reads back.
+        try run(target, "SELECT m::text::nummultirange = m, numrange(lower(m), 1)::text::numrange = numrange(lower(m), 1) FROM ranges");
+        try check(result.row(0)[0].boolean and result.row(0)[1].boolean, @src());
+        // array_out of numbers longer than one element's buffer.
+        try run(target, "SELECT length(ARRAY[upper(m), lower(m), 1]::text), length(numrange(lower(m), 1)::text) FROM ranges");
+        try check(result.row(0)[0].integer == 2 * 131072 + 6, @src());
+        try check(result.row(0)[1].integer == 131072 + 5, @src());
+    }
     try logged("DROP TABLE ranges");
+}
+
+/// numeric_out of 1e1000.
+const ten_to_1000 = "1" ++ "0" ** 1000;
+
+fn expectText(target: *DB, source: []const u8, expected: []const u8, src: std.builtin.SourceLocation) !void {
+    try run(target, source);
+    const actual = if (result.row_count == 1) try text(&result.row(0)[0]) else "(no single row)";
+    if (!std.mem.eql(u8, actual, expected)) std.debug.print("{s}\n  expected {s}\n  got {s}\n", .{ source, expected, actual });
+    try check(std.mem.eql(u8, actual, expected), src);
+}
+
+/// jsonb and jsonpath numbers beyond NUMERIC's inline coefficient
+/// (round 20, types lane; jsonb.sql, jsonb_jsonpath.sql): stored, logged,
+/// replayed, compared and computed with as PostgreSQL's numeric does.
+fn longNumbers() !void {
+    try expectText(&db, "SELECT '1e100'::jsonb", "1" ++ "0" ** 100, @src());
+    try expectText(&db, "SELECT '1.3e100'::jsonb", "13" ++ "0" ** 99, @src());
+    try expectText(&db, "SELECT '[1, -1e1000, 1e-200, \"a\"]'::jsonb", "[1, -" ++ ten_to_1000 ++ ", 0." ++ "0" ** 199 ++ "1, \"a\"]", @src());
+    try expectText(&db, "SELECT ('{\"a\": 1e1000}'::jsonb)->>'a'", ten_to_1000, @src());
+    try expectText(&db, "SELECT ('1e1000'::jsonb)::numeric = 1e1000", "t", @src());
+    try expectText(&db, "SELECT to_jsonb(1e1000::numeric) = '10e999'::jsonb", "t", @src());
+    try expectText(&db, "SELECT jsonb_build_array(1e1000::numeric, 2)", "[" ++ ten_to_1000 ++ ", 2]", @src());
+    try expectText(&db, "SELECT '1e1000'::jsonb > '9e999'::jsonb AND '1e1000'::jsonb > '5'::jsonb AND '-1e1000'::jsonb < '5'::jsonb", "t", @src());
+    try expectText(&db, "SELECT '{\"a\": [1e1000, 2]}'::jsonb @> '{\"a\": [1e1000]}'", "t", @src());
+    try expectText(&db, "SELECT length('1e131071'::jsonb::text)", "131072", @src());
+    try expectError(error.NumericValueOutOfRange, db.execute("SELECT '1e1000000'::jsonb", &result), @src());
+    // jsonb_jsonpath.sql.
+    try expectText(&db, "SELECT jsonb_path_query('1e1000', '$.decimal()')", ten_to_1000, @src());
+    try expectText(&db, "SELECT jsonb_path_query('1e1000', '$.number()')", ten_to_1000, @src());
+    try expectText(&db, "SELECT jsonb_path_query('\"1e1000\"', '$.number()')", ten_to_1000, @src());
+    try expectText(&db, "SELECT jsonb_path_query('1e1000', '$.string()')", "\"" ++ ten_to_1000 ++ "\"", @src());
+    for ([_][2][]const u8{ .{ "double", "double precision" }, .{ "bigint", "bigint" }, .{ "integer", "integer" }, .{ "boolean", "boolean" } }) |case| {
+        const source = try std.fmt.bufPrint(&statement, "SELECT jsonb_path_query('1e1000', '$.{s}()')", .{case[0]});
+        try expectError(error.NonNumericSqlJsonItem, db.execute(source, &result), @src());
+        const wanted = try std.fmt.bufPrint(&document, "argument \"{s}\" of jsonpath item method .{s}() is invalid for type {s}", .{ ten_to_1000, case[0], case[1] });
+        try check(std.mem.eql(u8, db.messages.text(.message), wanted), @src());
+    }
+    try expectText(&db, "SELECT jsonb_path_query('1e1000', '$ - 1e1000 + 7')", "7", @src());
+    try expectText(&db, "SELECT jsonb_path_query('1e1000', '-$.abs()')", "-" ++ ten_to_1000, @src());
+    try expectText(&db, "SELECT jsonb_path_query('[1, 1e1000]', '$[*] ? (@ > 9e999)')", ten_to_1000, @src());
+    try expectText(&db, "SELECT '$.a == 1e100'::jsonpath", "($.\"a\" == 1" ++ "0" ** 100 ++ ")", @src());
+    // Stored, replayed, grouped and joined by value.
+    try logged("CREATE TABLE numbers (id INT PRIMARY KEY, j jsonb)");
+    try logged("INSERT INTO numbers VALUES (1, '{\"n\": 1e1000}'), (2, '1e70'), (3, '{\"n\": 10e999}'), (4, '12')");
+    for ([_]*DB{ &db, &replica }) |target| {
+        try expectText(target, "SELECT j->>'n' FROM numbers WHERE id = 1", ten_to_1000, @src());
+        try expectText(target, "SELECT j FROM numbers WHERE id = 2", "1" ++ "0" ** 70, @src());
+        try expectText(target, "SELECT count(*) FROM (SELECT j FROM numbers GROUP BY j) g", "3", @src());
+        try expectText(target, "SELECT count(*) FROM numbers a JOIN numbers b ON a.j = b.j", "6", @src());
+    }
+    try logged("DROP TABLE numbers");
 }
 
 var copy_result: DB.Result = .{};
@@ -539,5 +606,6 @@ pub fn main() !void {
     try checkpointImage();
     try detachedReads();
     try storedRanges();
+    try longNumbers();
     std.debug.print("value-heap contract: {d} assertions passed\n", .{assertions});
 }

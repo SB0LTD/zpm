@@ -1394,8 +1394,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
                     try self.advance();
                     try self.advance();
-                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
-                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    // Its other forms (SET TABLESPACE, ALL IN TABLESPACE,
+                    // ...) stay outside the subset.
                     var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
                     out.view = false;
                     out.materialized = true;
@@ -1665,11 +1665,15 @@ pub fn Parser(comptime config: types.Config) type {
                         _ = try self.collationName();
                         element.expression = try self.storedSpan(open_at);
                     }
-                } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
-                    // index_elem's func_expr_windowless: `lower(t)` needs
-                    // no extra parentheses (B11 wave 5).
+                } else if ((self.current.kind == .word or self.current.kind == .quoted_word) and (try self.peek()).kind == .symbol and
+                    ((try self.peek()).symbol == .lparen or (try self.peek()).symbol == .dot))
+                {
+                    // index_elem's func_expr_windowless: `lower(t)` and
+                    // `s.f(t)` need no extra parentheses (B11 wave 5).
                     const start = self.tokenStart();
+                    const qualified = (try self.peek()).symbol == .dot;
                     element.node = try self.expression();
+                    if (qualified and self.pool.nodes[element.node].kind != .function) return error.Syntax;
                     element.expression = try self.storedSpan(start);
                 } else {
                     element.column = try self.identifier();
@@ -2044,12 +2048,28 @@ pub fn Parser(comptime config: types.Config) type {
             } else if (try self.takeWord("SET")) {
                 if (try self.takeRaw("schema")) {
                     try self.pushAction(&out, .{ .set_schema = try self.identifier() });
+                } else if (self.tokens.dialect == .postgres and self.rawWord("access")) {
+                    // alter_table_cmds: a list of its own actions.
+                    while (true) {
+                        try self.pushAction(&out, .{ .set_access_method = try self.setAccessMethod() });
+                        if (!try self.takeSymbol(.comma)) break;
+                        try self.expectWord("SET");
+                    }
                 } else try self.pushAction(&out, .{ .view_options = try self.viewOptions(false) });
             } else if (try self.takeRaw("reset")) {
                 try self.pushAction(&out, .{ .view_options = try self.viewOptions(true) });
             } else return error.Syntax;
             try self.finish();
             return out;
+        }
+
+        /// ACCESS METHOD { name | DEFAULT } after SET (AT_SetAccessMethod;
+        /// null: DEFAULT).
+        fn setAccessMethod(self: *Self) Error!?ast.Ident {
+            try self.advance();
+            if (!try self.takeRaw("method")) return error.Syntax;
+            if (try self.takeWord("DEFAULT")) return null;
+            return try self.identifier();
         }
 
         /// `( name [= value] [, ...] )` of a view's options: check_option
@@ -2277,6 +2297,8 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.pushAction(&out, .{ .set_persistence = false });
                     } else if (try self.takeRaw("unlogged")) {
                         try self.pushAction(&out, .{ .set_persistence = true });
+                    } else if (self.tokens.dialect == .postgres and self.rawWord("access")) {
+                        try self.pushAction(&out, .{ .set_access_method = try self.setAccessMethod() });
                     } else if (self.isSymbol(.lparen)) {
                         const first = out.option_count;
                         try self.relOptionList(&out.options, &out.option_count, true);
@@ -4058,6 +4080,8 @@ pub fn Parser(comptime config: types.Config) type {
                 array = true;
             }
             if (array) {
+                // regtype[] has an element type of its own (`{text,date}`).
+                if (spec.typmod == ast.regtype_typmod) spec = .{ .ty = .regtype };
                 if (ast.regKind(spec.typmod) != .none) return error.UnsupportedStatement;
                 // int2vector[] / oidvector[]: arrays of the vectors' text
                 // forms, marked by the vector's typmod.
@@ -4524,19 +4548,71 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("EXCLUDE")) {
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .exclusion };
                 if (try self.takeWord("USING")) {
-                    _ = try self.accessMethod(true);
+                    const ident = try self.identifier();
+                    var buffer: [64]u8 = undefined;
+                    const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
+                    if (types.same(method, "hash")) out.method = 0x81 else {
+                        const known = index_catalog.methodByName(method) orelse return error.UndefinedObject;
+                        // amgettuple: gin and brin have none (DefineIndex).
+                        if (known == .gin or known == .brin) return error.UnsupportedStatement;
+                        out.method = @intFromEnum(known) + 1;
+                    }
                 }
                 try self.expectSymbol(.lparen);
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    const column = try self.identifier();
+                    // ExclusionConstraintElem: an index_elem WITH operator.
+                    const open_at = self.tokenStart();
+                    var tag: u8 = 0;
+                    const column: ast.Ident = element: {
+                        const next = try self.peek();
+                        if (try self.takeSymbol(.lparen)) {
+                            const start = self.tokenStart();
+                            _ = try self.expression();
+                            var span = try self.storedSpan(start);
+                            try self.expectSymbol(.rparen);
+                            if (self.rawWord("collate")) {
+                                try self.advance();
+                                _ = try self.collationName();
+                                span = try self.storedSpan(open_at);
+                            }
+                            tag = 0x80;
+                            break :element .{ .span = span, .len = span.len };
+                        }
+                        if (self.current.kind == .word and next.kind == .symbol and next.symbol == .lparen) {
+                            _ = try self.expression();
+                            const span = try self.storedSpan(open_at);
+                            tag = 0x80;
+                            break :element .{ .span = span, .len = span.len };
+                        }
+                        const ident = try self.identifier();
+                        if (self.rawWord("collate")) {
+                            try self.advance();
+                            const value = try self.collationName();
+                            if (value.state != .explicit or value.value != collation_module.default_oid) {
+                                const span = try self.storedSpan(open_at);
+                                tag = 0x80;
+                                break :element .{ .span = span, .len = span.len };
+                            }
+                        }
+                        break :element ident;
+                    };
+                    // An operator class: none is stored for a constraint.
+                    if (!self.isWord("WITH") and (self.current.kind == .word or self.current.kind == .quoted_word)) return error.UnsupportedStatement;
                     try self.expectWord("WITH");
                     const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else if (try self.takeSymbol(.adjacent)) 3 else return error.UnsupportedStatement;
-                    try self.pool.pushName(&out.columns, column, operator);
+                    try self.pool.pushName(&out.columns, column, operator | tag);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
-                if (self.isWord("WHERE") or self.rawWord("include")) return error.UnsupportedStatement;
+                try self.includeColumns(&out);
+                if (try self.takeWord("WHERE")) {
+                    try self.expectSymbol(.lparen);
+                    const start = self.tokenStart();
+                    out.node = try self.expression();
+                    out.expression = try self.storedSpan(start);
+                    try self.expectSymbol(.rparen);
+                }
                 try self.deferrability(&out);
                 return out;
             }
@@ -4571,8 +4647,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
-            const at = self.tokenStart();
+        /// `at`: the clause's ON, where key_update points its error.
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool, at: usize) Error!Ast.ForeignAction {
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -4623,10 +4699,11 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("full")) out.match_full = true else if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
             }
             while (self.isWord("ON")) {
+                const at = self.tokenStart();
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true, at) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction(out, false);
+                    out.on_update = try self.foreignAction(out, false, at);
                 }
             }
             try self.deferrability(out);
@@ -4969,6 +5046,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var generated = all;
                         var comments = all;
                         var storage = all;
+                        var statistics = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
@@ -4977,7 +5055,8 @@ pub fn Parser(comptime config: types.Config) type {
                             else if (try self.takeWord("GENERATED")) generated = true
                             else if (try self.takeRaw("comments")) comments = true
                             else if (try self.takeRaw("storage")) storage = true
-                            else if (!try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("statistics")) statistics = true
+                            else if (!try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
@@ -4986,6 +5065,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
                         if (storage) like.storage = including;
+                        if (statistics) like.statistics = including;
                     }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
@@ -5655,6 +5735,7 @@ pub fn Parser(comptime config: types.Config) type {
                         // level of the statement (0A000).
                         cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
+                        cte.dml_block = @intCast(self.pool.query_len);
                         cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else if (self.isWord("DELETE")) .delete else .merge;
                         try self.advance();
                         self.nested += 1;
@@ -6088,11 +6169,20 @@ pub fn Parser(comptime config: types.Config) type {
             var plain = true;
             var lone: GroupingKind = .expression;
             var lone_simple = true;
+            // The elements as written, once one is not a plain key.
+            var tree: u16 = none;
+            var tree_last: u16 = none;
             while (true) {
                 const kind = try self.groupingKind();
                 var simple = true;
-                const element = try self.groupingElement(out, kind, true, &simple);
-                if (kind != .expression) plain = false;
+                const first = out.group_count;
+                var written: u16 = none;
+                const element = try self.groupingElement(out, kind, true, &simple, if (kind == .expression) null else &written);
+                if (kind != .expression) {
+                    if (plain) try self.groupingKeys(&tree, &tree_last, 0, first);
+                    plain = false;
+                    self.linkNode(&tree, &tree_last, written);
+                } else if (!plain) try self.groupingKeys(&tree, &tree_last, first, out.group_count);
                 lone = kind;
                 lone_simple = simple;
                 sets = try self.productSets(sets, element);
@@ -6101,6 +6191,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (plain) return;
             if (out.group_count > 64) return self.over(.group_keys, error.StatementTooComplex);
+            out.grouping_tree = tree;
             if (elements == 1 and (lone == .empty or (lone == .rollup and lone_simple))) {
                 out.rollup = true;
                 return;
@@ -6141,6 +6232,34 @@ pub fn Parser(comptime config: types.Config) type {
             return @as(u64, 1) << @intCast(out.group_count - 1);
         }
 
+        /// Links one element of Select.grouping_tree per key of
+        /// `first..end` (flatten_grouping_sets: a top-level `(a, b)` is
+        /// `a, b`).
+        fn groupingKeys(self: *Self, head: *u16, last: *u16, first: usize, end: usize) Error!void {
+            for (first..end) |position| self.linkNode(head, last, try self.groupingSimple(position, position + 1));
+        }
+
+        /// The `.simple` node of the grouping keys `first..end`.
+        fn groupingSimple(self: *Self, first: usize, end: usize) Error!u16 {
+            var keys: u16 = none;
+            var last: u16 = none;
+            for (first..end) |position| {
+                const key = try self.groupingNode(.key, none);
+                self.pool.nodes[key].column = @intCast(position);
+                self.linkNode(&keys, &last, key);
+            }
+            return self.groupingNode(.simple, keys);
+        }
+
+        fn groupingNode(self: *Self, kind: ast.GroupingNode, content: u16) Error!u16 {
+            return self.pool.add(.{ .kind = .int_literal, .integer = @intFromEnum(kind), .b = content });
+        }
+
+        fn linkNode(self: *Self, head: *u16, last: *u16, id: u16) void {
+            if (head.* == none) head.* = id else self.pool.nodes[last.*].next = id;
+            last.* = id;
+        }
+
         /// One expression or, written as `(a, b, ...)`, a composite set.
         /// `simple` turns false for a composite.
         fn groupingItem(self: *Self, out: *Ast.Select, simple: *bool) Error!u64 {
@@ -6159,28 +6278,39 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// The grouping sets of one element as a mask list.
-        fn groupingElement(self: *Self, out: *Ast.Select, kind: GroupingKind, top: bool, simple: *bool) Error!u16 {
+        fn groupingElement(self: *Self, out: *Ast.Select, kind: GroupingKind, top: bool, simple: *bool, written: ?*u16) Error!u16 {
             try self.enter();
             defer self.leave();
             switch (kind) {
                 .empty => {
                     try self.advance();
                     try self.advance();
+                    if (written) |to| to.* = try self.groupingNode(.empty, none);
                     return self.maskNode(0);
                 },
-                .expression => return self.maskNode(try self.groupingItem(out, simple)),
+                .expression => {
+                    const first = out.group_count;
+                    const mask = try self.groupingItem(out, simple);
+                    if (written) |to| to.* = try self.groupingSimple(first, out.group_count);
+                    return self.maskNode(mask);
+                },
                 .rollup, .cube => {
                     try self.advance();
                     try self.expectSymbol(.lparen);
                     var items: [config.list_keys]u64 = undefined;
                     var count: usize = 0;
+                    var content: u16 = none;
+                    var content_last: u16 = none;
                     while (true) {
                         if (count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
+                        const first = out.group_count;
                         items[count] = try self.groupingItem(out, simple);
+                        self.linkNode(&content, &content_last, try self.groupingSimple(first, out.group_count));
                         count += 1;
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
+                    if (written) |to| to.* = try self.groupingNode(if (kind == .rollup) .rollup else .cube, content);
                     var head: u16 = none;
                     var last: u16 = none;
                     if (kind == .rollup) {
@@ -6213,9 +6343,20 @@ pub fn Parser(comptime config: types.Config) type {
                     var head: u16 = none;
                     var last: u16 = none;
                     var total: usize = 0;
+                    var content: u16 = none;
+                    var content_last: u16 = none;
                     while (true) {
                         const inner = try self.groupingKind();
-                        var nested = try self.groupingElement(out, inner, false, simple);
+                        var item: u16 = none;
+                        var nested = try self.groupingElement(out, inner, false, simple, &item);
+                        // GROUPING SETS inside GROUPING SETS is flattened.
+                        if (inner == .sets) item = self.pool.nodes[item].b;
+                        while (item != none) {
+                            const next = self.pool.nodes[item].next;
+                            self.pool.nodes[item].next = none;
+                            self.linkNode(&content, &content_last, item);
+                            item = next;
+                        }
                         while (nested != none) : (nested = self.pool.nodes[nested].next) {
                             total += 1;
                             if (total > max_grouping_sets) return self.over(.grouping_sets, error.StatementTooComplex);
@@ -6224,6 +6365,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
+                    if (written) |to| to.* = try self.groupingNode(.sets, content);
                     _ = top;
                     return head;
                 },
@@ -6432,17 +6574,13 @@ pub fn Parser(comptime config: types.Config) type {
                     while (try self.joinClause(out)) joined = true;
                     if (joined) {
                         var nullable = false;
-                        var lateral = false;
                         for (out.items[start + 1 .. out.item_count]) |*item| {
                             if (item.join == .right or item.join == .full) nullable = true;
                         }
-                        for (out.items[start..out.item_count]) |*item| {
-                            if (item.lateral or item.function != none) lateral = true;
-                        }
                         if (nullable) {
-                            // The engine runs a parenthesized operand on its own:
-                            // a LATERAL item there cannot see the items before it.
-                            if (lateral or out.items[start].group_end != none) return error.UnsupportedStatement;
+                            // A parenthesized first operand already ends the
+                            // same item's group.
+                            if (out.items[start].group_end != none) return error.UnsupportedStatement;
                             out.items[start].group_end = @intCast(out.item_count - 1);
                             self.pool.complex = true;
                         }
@@ -6603,6 +6741,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn fromItem(self: *Self, out: *Ast.Select, kind: ast.JoinKind) Error!void {
             if (out.item_count == config.relations) return self.over(.relations, error.StatementTooComplex);
             var item: Ast.FromItem = .{ .join = kind };
+            var unnamed = false;
             // LATERAL (B11): the item sees the FROM items before it.
             if (self.mode == .standard and try self.takeWord("LATERAL")) {
                 item.lateral = true;
@@ -6675,8 +6814,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.mode == .standard and try self.takeWord("ONLY")) item.only = true;
                 // ONLY (name): the parenthesized form (S111, ddl-dml).
                 const wrapped = item.only and try self.takeSymbol(.lparen);
-                item.name = try self.identifier();
-                if (self.mode == .standard and try self.takeSymbol(.dot)) {
+                // func_expr_common_subexpr: the SQL-syntax functions are
+                // FROM items as written (CURRENT_DATE, CAST(... AS ...)).
+                const sql_syntax = !item.only and try self.fromSyntaxFunction();
+                item.name = if (sql_syntax) .{ .span = .{ .start = self.current.start, .len = self.current.len }, .len = self.current.len } else try self.identifier();
+                // FigureColname gives these another name than the word.
+                unnamed = sql_syntax and (wordIs(self.source, self.current, "cast") or wordIs(self.source, self.current, "trim") or wordIs(self.source, self.current, "collation"));
+                if (sql_syntax) {
+                    item.function = try self.primary();
+                } else if (self.mode == .standard and try self.takeSymbol(.dot)) {
                     item.schema = item.name;
                     item.name = try self.identifier();
                     try self.catalogTail(&item.schema, &item.name);
@@ -6684,8 +6830,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (wrapped) try self.expectSymbol(.rparen);
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
-                if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                if (sql_syntax or (self.mode == .standard and !item.only and self.isSymbol(.lparen))) {
+                    if (!sql_syntax) item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
                         self.from_call = true;
                         const call = try self.functionCall(item.name);
                         // `schema.f(...)`: the call names its schema, as
@@ -6718,6 +6864,7 @@ pub fn Parser(comptime config: types.Config) type {
                 coldefs_only = true;
             }
             item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
+            if (unnamed and item.alias == null) return error.UnsupportedStatement;
             // `alias (column, ...)`: column aliases (B11).
             if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
                 // ROWS FROM's own definition list and outer aliases.
@@ -6735,6 +6882,10 @@ pub fn Parser(comptime config: types.Config) type {
                             const spec = try self.typeName();
                             self.pool.nodes[node].cast_type = spec.ty;
                             self.pool.nodes[node].typmod = spec.typmod;
+                        } else if (self.rawWord("record")) {
+                            // An anonymous row, or an array of them.
+                            try self.advance();
+                            self.pool.nodes[node].cast_type = (try self.typeArraySuffix(.{ .ty = .record })).ty;
                         } else {
                             // A user type (a composite type): `qualifier`
                             // names it, `star` marks it; the binder
@@ -7881,19 +8032,6 @@ pub fn Parser(comptime config: types.Config) type {
             return out[0..ident.len];
         }
 
-        /// An index access method name; true for hash.
-        fn accessMethod(self: *Self, allow_gist: bool) Error!bool {
-            const ident = try self.identifier();
-            var buffer: [64]u8 = undefined;
-            const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
-            if (types.same(method, "btree") or (allow_gist and types.same(method, "gist"))) return false;
-            if (types.same(method, "hash")) return true;
-            for ([_][]const u8{ "gist", "gin", "brin", "spgist" }) |known| {
-                if (types.same(method, known)) return error.UnsupportedStatement;
-            }
-            return error.UndefinedObject;
-        }
-
         fn requireCatalogQualifier(self: *const Self, name: ast.Ident) Error!void {
             var schema: [64]u8 = undefined;
             const spelling = identText(self.source, name, &schema) orelse return error.UndefinedSchema;
@@ -8599,7 +8737,13 @@ pub fn Parser(comptime config: types.Config) type {
                     // `qualifier` names it, `star` marks it; the binder
                     // resolves it.
                     const named = try self.qualifiedName();
-                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    if (named.schema != null or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    // `symmetric`: the type's array type (`type[]`).
+                    if (try self.takeSymbol(.lbracket)) {
+                        try self.expectSymbol(.rbracket);
+                        if (self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                        column.symmetric = true;
+                    }
                     column.qualifier = named.name;
                     column.star = true;
                     column.cast_type = .unknown;
@@ -9143,6 +9287,20 @@ pub fn Parser(comptime config: types.Config) type {
             node.text = .{ .start = start, .end = end, .len = end - start };
             node.integer = @intFromBool(months);
             return id;
+        }
+
+        /// Whether a FROM item starts with a function of gram.y's
+        /// func_expr_common_subexpr that is not written `name(args)`.
+        fn fromSyntaxFunction(self: *Self) Error!bool {
+            if (self.mode != .standard or self.tokens.dialect != .postgres or self.current.kind != .word) return false;
+            const token = self.current;
+            inline for (.{ "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp" }) |word| if (wordIs(self.source, token, word)) return true;
+            const lparen = lparenNext(try self.peek());
+            inline for (.{ "current_user", "current_role", "session_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
+            if (wordIs(self.source, token, "collation")) return wordIs(self.source, try self.peek(), "for");
+            if (!lparen) return false;
+            inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize", "coalesce", "nullif", "greatest", "least" }) |word| if (wordIs(self.source, token, word)) return true;
+            return false;
         }
 
         /// SQL-syntax functions of gram.y func_expr_common_subexpr: TRIM,
@@ -9730,7 +9888,7 @@ pub fn Parser(comptime config: types.Config) type {
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
                     types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
-                    types.same(name, "pg_tablespace_databases")) return true;
+                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type")) return true;
             }
             return false;
         }

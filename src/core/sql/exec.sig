@@ -460,6 +460,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Row locks of locking plans (B12 wave 7, ddl-compat); set by
             /// the Database with `views`.
             row_locker: ?RowLockHook = null,
+            /// Set while a DECLARE CURSOR's query runs: its rows' base rows
+            /// (runQuery, WHERE CURRENT OF).
+            cursor_carry: ?*CursorCarry = null,
             /// Helper lanes for large fact scans; kept across resets. Null
             /// runs every scan on the statement's thread.
             lanes: ?LaneHook = null,
@@ -771,6 +774,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// aggregated omits: an ordered-set aggregate's direct argument
             /// naming one is NULL there, as in the set's output row.
             grouping_omitted: u64 = 0,
+            /// The slots (workspace refs) of the left tuple a parenthesized
+            /// join operand with LATERAL items runs for (joinStep).
+            operand_left: ?List = null,
 
             const Windowing = struct { plan: *const B.Plan, window: *Window };
 
@@ -1085,8 +1091,20 @@ pub fn Exec(comptime config: types.Config) type {
                 var node = p.function;
                 while (node != none) : (node = self.pool.nodes[node].next) {
                     if (count == lists.len) return error.StatementTooComplex;
-                    const child = &self.plans.items[@intCast(self.pool.nodes[node].integer)];
-                    lists[count] = try self.tableFunction(child, outer);
+                    const child_id: u16 = @intCast(self.pool.nodes[node].integer);
+                    const child = &self.plans.items[child_id];
+                    // ExecReScanFunctionScan: a LATERAL ROWS FROM runs again
+                    // for each outer row only the functions whose arguments
+                    // changed; the others' rows are kept.
+                    const kept = p.correlated and !child.correlated and (outer == null or outer.?.frame == null);
+                    if (kept) {
+                        const cache = &self.work.cache[child_id];
+                        if (!cache.valid) {
+                            cache.rows = try self.persist(try self.tableFunction(child, outer), child.count);
+                            cache.valid = true;
+                        }
+                        lists[count] = cache.rows;
+                    } else lists[count] = try self.tableFunction(child, outer);
                     widths[count] = child.count;
                     longest = @max(longest, lists[count].count);
                     count += 1;
@@ -1259,10 +1277,27 @@ pub fn Exec(comptime config: types.Config) type {
                 const value = try E.eval(ctx, p.function);
                 if (value == .null_value) return;
                 if (value != .record) return error.TypeMismatch;
-                var reader = V.Records.Reader.init(value.record.slice());
+                const bytes = value.record.slice();
+                var reader = V.Records.Reader.init(bytes);
                 var field: V.Records.Field = .{};
+                // An anonymous record under a column definition list
+                // (tupledesc_match, execSRF.c).
+                const listed = self.pool.nodes[p.function].kind == .coalesce;
+                if (listed and V.Records.count(bytes) != columns) {
+                    const given = V.Records.count(bytes);
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                        .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ given, if (given == 1) "" else "s", columns });
+                    return error.TypeMismatch;
+                }
                 var column: usize = 0;
-                while (column < columns and reader.next(&field)) : (column += 1) target[column] = field.cell;
+                while (column < columns and reader.next(&field)) : (column += 1) {
+                    if (listed and types.typeOfData(field.data_type) != p.tys[column]) {
+                        if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                            .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), column + 1, types.sqlTypeName(types.dataTypeOf(p.tys[column])) });
+                        return error.TypeMismatch;
+                    }
+                    target[column] = field.cell;
+                }
             }
 
             fn partitionAncestorRows(self: *Query, p: *const B.Plan, ctx: *E.Context) Error!List {
@@ -1496,16 +1531,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var ts_config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
                 if (which == .debug) {
                     if (count == 2) ts_config = try TSM.configByNameImpl(args[0].text.slice());
-                } else if (args[0] == .text) {
-                    const name = args[0].text.slice();
-                    if (!TSM.defaultParserName(name)) {
-                        if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{name});
-                        return error.UndefinedObject;
-                    }
-                } else if (args[0] != .integer or args[0].integer != TSM.default_parser_oid) {
-                    if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("cache lookup failed for text search parser {d}", .{if (args[0] == .integer) args[0].integer else 0});
-                    return error.UndefinedObject;
-                }
+                } else try checkTextSearchParser(ctx, &args[0]);
                 const ordinal = p.width - 1;
                 if (which == .token_type) {
                     for (TSM.token_kinds, 1..) |kind, id| {
@@ -1732,7 +1758,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var sink: RoutineSink = .{ .query = self, .plan = p, .columns = columns, .list = .{ .start = @intCast(self.work.ref_low) } };
                 // A composite result yields one record per row (records
                 // lane), unless an inlined body gives the field columns.
-                sink.split = p.split_record and (call.c == none or self.plans.items[@intCast(self.pool.nodes[call.c].integer)].count == 1);
+                // One column of the body is the row itself, or the only
+                // field of a one-column type.
+                sink.split = p.split_record and (call.c == none or oneRecord(p, &self.plans.items[@intCast(self.pool.nodes[call.c].integer)]));
                 if (call.c != none) {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
@@ -1754,6 +1782,14 @@ pub fn Exec(comptime config: types.Config) type {
                 const rows = hook.rows orelse return error.UnsupportedStatement;
                 try rows(hook.ptr, routine, &args, count, defaulted, &sink, &RoutineSink.emitOpaque);
                 return self.finish(p, sink.list);
+            }
+
+            /// Whether an inlined body of a composite-returning routine
+            /// gives the row as one record column, not its field columns.
+            fn oneRecord(p: *const B.Plan, body: *const B.Plan) bool {
+                if (body.count != 1 or body.tys[0] != .record) return false;
+                const fields = p.count - @intFromBool(p.ordinality);
+                return fields != 1 or p.tys[0] != .record or p.typmods[0] != body.typmods[0];
             }
 
             /// A REFERENCING transition table (B11 wave 5): the rows of the
@@ -1861,6 +1897,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.cells[slot] = try E.eval(ctx, self.pool.nodes[p.function].b);
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
                 if (self.work.cells[slot] == .null_value) return self.finish(p, rows);
+                const anonymous = self.pool.nodes[self.pool.nodes[p.function].b].typmod <= 0;
                 var reader = V.Arrays.Reader.init(self.work.cells[slot].array.slice());
                 var element: V.Cell = undefined;
                 var index: usize = 0;
@@ -1870,6 +1907,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const target = self.work.cells[at..][0..columns];
                     @memset(target, .null_value);
                     if (element == .record) {
+                        if (anonymous) try self.definedRow(p, element.record.slice(), columns);
                         var fields = V.Records.Reader.init(element.record.slice());
                         var field: V.Records.Field = .{};
                         var column: usize = 0;
@@ -1879,6 +1917,28 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
+            }
+
+            /// tupledesc_match: an anonymous row must have the shape of the
+            /// call's column definition list (42804).
+            fn definedRow(self: *Query, p: *const B.Plan, bytes: []const u8, columns: usize) Error!void {
+                const text = "function return row and query-specified return row do not match";
+                const count = V.Records.count(bytes);
+                if (count != columns) {
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message(text, .{})
+                        .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ count, if (count == 1) "" else "s", columns });
+                    return error.TypeMismatch;
+                }
+                var fields = V.Records.Reader.init(bytes);
+                var field: V.Records.Field = .{};
+                var column: usize = 0;
+                while (fields.next(&field)) : (column += 1) {
+                    const wanted = types.dataTypeOf(p.tys[column]);
+                    if (field.data_type == wanted) continue;
+                    if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message(text, .{})
+                        .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), column + 1, types.sqlTypeName(wanted) });
+                    return error.TypeMismatch;
+                }
             }
 
             /// generate_subscripts(array, dim [, reverse]) in FROM.
@@ -1942,6 +2002,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_subscripts => subscriptSetRows(ctx, n, sink),
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
                     .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
+                    .srf_token_type => tokenTypeSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -2118,6 +2179,40 @@ pub fn Exec(comptime config: types.Config) type {
                         if (!try sink.row(sink.context, &cell)) return;
                     }
                 }
+            }
+
+            /// ts_token_type(parser) in a select list: textSearchRows'
+            /// rows, each as the record (tokid, alias, description).
+            fn tokenTypeSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const TSM = @import("text_search.sig");
+                const parser = try E.eval(ctx, call.b);
+                if (parser == .null_value) return;
+                try checkTextSearchParser(ctx, &parser);
+                for (TSM.token_kinds, 1..) |kind, id| {
+                    try ctx.session.checkpoint();
+                    var out: V.Text = .{};
+                    var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                    try builder.append(types.dataTypeOf(.int4), -1, &.{ .integer = @intCast(id) });
+                    try builder.append(.text, -1, &(try E.textCell(kind.alias)));
+                    try builder.append(.text, -1, &(try E.textCell(kind.description)));
+                    const cell: V.Cell = .{ .record = out };
+                    if (!try sink.row(sink.context, &cell)) return;
+                }
+            }
+
+            /// The parser ts_token_type / ts_parse name (by name or OID)
+            /// must be the built-in one.
+            fn checkTextSearchParser(ctx: *const E.Context, parser: *const V.Cell) Error!void {
+                const TSM = @import("text_search.sig");
+                if (parser.* == .text) {
+                    const name = parser.text.slice();
+                    if (TSM.defaultParserName(name)) return;
+                    if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{name});
+                    return error.UndefinedObject;
+                }
+                if (parser.* == .integer and parser.integer == TSM.default_parser_oid) return;
+                if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("cache lookup failed for text search parser {d}", .{if (parser.* == .integer) parser.integer else 0});
+                return error.UndefinedObject;
             }
 
             /// generate_subscripts(array, dim [, reverse]) in a select list.
@@ -5081,6 +5176,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const enclosing_stages = self.where_stages;
                 self.where_stages = if (where_stages.build(self, p.where, p.source_count)) &where_stages else null;
                 defer self.where_stages = enclosing_stages;
+                const enclosing_left = self.operand_left;
+                self.operand_left = null;
+                defer self.operand_left = enclosing_left;
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
@@ -5165,6 +5263,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = try self.refs(width);
                     if (out.count == 0) out.start = at;
                     @memset(self.work.refs[at..][0..width], absent);
+                    if (self.operand_left) |left| @memcpy(self.work.refs[at..][0..left.count], self.work.refs[left.start..][0..left.count]);
                     self.work.refs[at + slot] = handle;
                     out.count += 1;
                 }
@@ -5183,7 +5282,22 @@ pub fn Exec(comptime config: types.Config) type {
                     const index = if (slot < split) li else ri;
                     self.work.refs[at + slot] = if (index) |i| self.work.refs[side.start + i * side.width + slot] else absent;
                 }
+                // The left tuple a LATERAL operand runs for is no part of
+                // the side a join inside it null-extends.
+                if (li == null) if (self.operand_left) |before| @memcpy(self.work.refs[at..][0..before.count], self.work.refs[before.start..][0..before.count]);
                 out.count += 1;
+            }
+
+            /// Whether an item of the parenthesized operand j..end reads
+            /// FROM items before the operand: it then runs per left tuple.
+            fn operandLateral(self: *const Query, p: *const B.Plan, j: usize, end: usize) bool {
+                for (p.sources[j .. end + 1]) |*source| {
+                    if (!source.lateral or source.plan == none) continue;
+                    const child = &self.plans.items[source.plan];
+                    if (child.param_count == B.param_overflow) return true;
+                    for (child.params[0..child.param_count]) |param| if (param.level == 1 and param.relation < j) return true;
+                }
+                return false;
             }
 
             fn setSlots(self: *const Query, p: *const B.Plan, ctx: *E.Context, rows: *TupleRows, tuples: Tuples, index: usize, first: usize, last: usize) void {
@@ -5200,7 +5314,12 @@ pub fn Exec(comptime config: types.Config) type {
                 const judged_before = judged.*;
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
-                const lateral = source.lateral and end == j;
+                const tracks = source.join == .right or source.join == .full;
+                // The nullable side of a RIGHT or FULL join reads no item
+                // before it (check_lateral_ref_ok, bound so), only blocks
+                // further out: it runs once, under this block's context.
+                const lateral = source.lateral and end == j and !tracks;
+                const operand_lateral = end != j and !tracks and self.operandLateral(p, j, end);
                 // WHERE conjuncts over the items before a LATERAL item are
                 // judged before it runs for a left tuple: a tuple they
                 // reject yields no row of the result, whatever the item
@@ -5240,14 +5359,27 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[lists + index * 2] = rows.start;
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
+                } else if (operand_lateral) {
+                    // The operand's tuples for each left tuple, whose slots
+                    // they repeat so that the items inside can read them.
+                    lists = try self.refs(@as(usize, left.count) * 2);
+                    const enclosing = self.operand_left;
+                    defer self.operand_left = enclosing;
+                    for (0..left.count) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, ctx, tuple_rows, left, index);
+                        self.operand_left = .{ .start = @intCast(left.start + index * left.width), .count = @intCast(j) };
+                        var group_judged: ?usize = null;
+                        const rows = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
+                        self.work.refs[lists + index * 2] = rows.start;
+                        self.work.refs[lists + index * 2 + 1] = rows.count;
+                    }
                 } else if (end == j) {
-                    right = try self.leafTuples(p, j, try self.sourceRows(source, outer, false, j, none));
+                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, none));
                 } else {
                     var group_judged: ?usize = null;
                     right = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
                 }
-                const tracks = source.join == .right or source.join == .full;
-                if (lateral and tracks) return error.InvalidColumnReference;
                 const outer_join = source.join == .left or source.join == .full;
                 // PostgreSQL's nested loop of a two-item cross join runs the
                 // item with the larger estimate outermost (crossOuterSecond).
@@ -5265,6 +5397,10 @@ pub fn Exec(comptime config: types.Config) type {
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = width };
                 for (0..left.count) |li| {
                     var any = false;
+                    if (operand_lateral) {
+                        right.start = self.work.refs[lists + li * 2];
+                        right.count = self.work.refs[lists + li * 2 + 1];
+                    }
                     if (lateral) {
                         const rows: List = .{ .start = self.work.refs[lists + li * 2], .count = self.work.refs[lists + li * 2 + 1] };
                         for (self.handles(rows)) |handle| {
@@ -15430,7 +15566,10 @@ pub fn Exec(comptime config: types.Config) type {
                 if (rows.count > 1 and sort_count != 0) {
                     const scratch = try self.refs(rows.count);
                     const sorter: RowSorter = .{ .query = self, .keys = &sort_keys, .key_count = sort_count };
-                    _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
+                    if (layout.image_key != 0) {
+                        const images: ImageSorter = .{ .rows = sorter, .image = layout.image_key - 1 };
+                        _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &images);
+                    } else _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
                 }
                 if (agg.distinct and rows.count > 1) {
                     const items = self.handles(rows);
@@ -15446,6 +15585,12 @@ pub fn Exec(comptime config: types.Config) type {
                                 same = false;
                                 break;
                             }
+                        }
+                        // An image key is a DISTINCT column too: values that
+                        // are equal but not identical both stay.
+                        if (same and layout.image_key != 0) {
+                            const column = key_base + layout.image_key - 1;
+                            same = try imageOrder(&self.work.cells[items[index] + column], &self.work.cells[items[kept - 1] + column]) == 0;
                         }
                         if (same) continue;
                         items[kept] = items[index];
@@ -15605,6 +15750,38 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             const whole_row = [1]B.SortKey{.{ .column = 0, .descending = false, .nulls_first = false }};
+
+            /// record_image_cmp over two sort-key cells (NULLs equal here).
+            fn imageOrder(x: *const V.Cell, y: *const V.Cell) Error!i8 {
+                if (x.* != .record or y.* != .record) return 0;
+                return V.Records.imageCompare(x.record.slice(), y.record.slice());
+            }
+
+            /// RowSorter with key `image` ordering records by their binary
+            /// images (an aggregate's ORDER BY ... USING *<).
+            const ImageSorter = struct {
+                rows: RowSorter,
+                image: usize,
+
+                pub fn order(self: *const ImageSorter, a: u32, b: u32) Error!i8 {
+                    try self.rows.query.session.checkpoint();
+                    const before: RowSorter = .{ .query = self.rows.query, .keys = self.rows.keys, .key_count = self.image };
+                    const first = try before.compareFrom(a, b, 0);
+                    if (first != 0) return first;
+                    const key = self.rows.keys[self.image];
+                    const work = self.rows.query.work;
+                    const x = &work.cells[a + key.column];
+                    const y = &work.cells[b + key.column];
+                    if ((x.* == .null_value) != (y.* == .null_value)) return if ((x.* == .null_value) == key.nulls_first) -1 else 1;
+                    const result = try imageOrder(x, y);
+                    if (result != 0) return if (key.descending) -result else result;
+                    return self.rows.compareFrom(a, b, self.image + 1);
+                }
+
+                pub fn checkpoint(self: *const ImageSorter) Error!void {
+                    try self.rows.query.session.checkpoint();
+                }
+            };
 
             /// Orders materialized rows (cell offsets) by sort keys.
             const RowSorter = struct {
@@ -15919,6 +16096,14 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
+            /// Whether a sort key of `p` holds one of its set-returning calls.
+            fn setSortKey(self: *const Query, p: *const B.Plan) bool {
+                for (p.order[0..p.order_count]) |key| {
+                    for (p.set_calls[0..p.set_call_count]) |call| if (setCallWithin(self.pool, p.targets[key.column], call, false)) return true;
+                }
+                return false;
+            }
+
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
@@ -15926,8 +16111,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted)))) {
                     // PostgreSQL sorts before a select list's set-returning
                     // calls run (make_sort_input_target): their rows keep
-                    // the order they were produced in for equal keys.
-                    if (p.set_call_count != 0) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
+                    // the order they were produced in for equal keys. A key
+                    // that is a set-returning call itself sorts after them.
+                    if (p.set_call_count != 0 and !self.setSortKey(p)) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
                 }
                 if (p.distinct != .none and list.count > 1) {
                     const items = self.handles(list);
@@ -18553,7 +18739,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .exists_subquery => return .{ .boolean = list.count != 0 },
                     .in_subquery => {
-                        if (self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
+                        if (n.column != 0 and self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
                         const value = try E.eval(ctx, n.a);
                         if (list.count == 0) return .{ .boolean = n.negated };
                         // All currently admitted comparison operators are
@@ -18575,6 +18761,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const candidate = &self.work.cells[offset];
                             // Conflicting implicit collations (B11 wave 6).
                             if (n.input_ctype == .indeterminate and candidate.* != .null_value) return error.IndeterminateCollation;
+                            if (value == .record and candidate.* == .record) try E.recordsComparable(ctx, n.op, &value, candidate);
                             if (E.compareOp(n.op, &value, candidate)) |matched| {
                                 if (matched) return .{ .boolean = !n.negated };
                             } else {
@@ -18660,6 +18847,30 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// Runs the plan `root` and writes its rows into `result`.
+        /// The base rows a cursor's rows carry: `width` codes per row
+        /// (table index << 32 | version + 1; 0: none), written past the
+        /// first `width` entries. `width` 0: the query carries none (or
+        /// they do not fit).
+        pub const CursorCarry = struct {
+            codes: []u64,
+            width: usize = 0,
+            rows: usize = 0,
+            /// The plan the rows are of.
+            root: u16 = none,
+
+            fn take(self: *CursorCarry, p: *const B.Plan, root: u16, work: *const Work, list: List) void {
+                const width: usize = p.carry_count;
+                if (width == 0 or (@as(usize, list.count) + 1) * width > self.codes.len) return;
+                for (work.refs[list.start..][0..list.count], 1..) |offset, row| {
+                    for (work.cells[offset + p.width ..][0..width], self.codes[row * width ..][0..width]) |*cell, *code|
+                        code.* = if (cell.* == .integer) @as(u64, @bitCast(cell.integer)) + 1 else 0;
+                }
+                self.width = width;
+                self.rows = list.count;
+                self.root = root;
+            }
+        };
+
         pub fn runQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
             var settled: Settled = .{};
             defer settled.restore(pool);
@@ -18678,6 +18889,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.holding = .none;
                 return error.RowCapacity;
             }
+            if (p.carry) if (work.cursor_carry) |carry| carry.take(p, root, work, list);
             result.clear(0);
             result.command = .select;
             result.setColumns(p.count);

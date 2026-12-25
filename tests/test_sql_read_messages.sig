@@ -235,7 +235,7 @@ fn runTime() !void {
     // Date input describes its own failures (zpm#435), on every path alike.
     try fails("SELECT s::date FROM t", error.InvalidDatetimeFormat, "invalid input syntax for type date: \"abc\"");
     try fails("SELECT s::numeric FROM t", error.InvalidTextRepresentation, "");
-    try fails("SELECT s::jsonb FROM t", error.InvalidTextRepresentation, "");
+    try fails("SELECT s::jsonb FROM t", error.InvalidTextRepresentation, "invalid input syntax for type json");
     try fails("SELECT (SELECT id FROM u) FROM t", error.CardinalityViolation, "");
     try fails("SELECT substring(s FROM 1 FOR b - 5) FROM t", error.SubstringError, "");
     // A capacity refusal among them: the same mechanism, the same words.
