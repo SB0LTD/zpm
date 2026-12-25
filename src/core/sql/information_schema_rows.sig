@@ -1298,7 +1298,9 @@ pub fn Rows(comptime config: types.Config) type {
                         const schema = self.namespaceName(table.namespace);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .check) continue;
-                            var clause: [config.text_bytes + 2]u8 = undefined;
+                            // Longer than the stored text: implicit casts and
+                            // default clauses are spelled out.
+                            var clause: [4 * config.text_bytes + 2048]u8 = undefined;
                             const length = try self.db.checkConstraintText(&self.scope, table, constraint, false, &clause);
                             try self.checkRow(schema, constraint.name.slice(), clause[0..length]);
                         }

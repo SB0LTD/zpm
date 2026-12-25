@@ -73,6 +73,7 @@ const Lexer = struct {
     /// jsonb_in de-escapes strings (surrogate pairs, \u0000); json_in
     /// only checks the escape syntax.
     escapes: bool,
+    deepest: usize = 0,
     tok: Tok = .invalid,
     token_start: usize = 0,
     token_end: usize = 0,
@@ -271,6 +272,14 @@ fn expected(lexer: *const Lexer, kind: Kind) Kind {
     return if (lexer.tok == .end) .expected_more else kind;
 }
 
+/// The containers open where PostgreSQL's recursive parser is deepest in
+/// `text`, up to its first error or `max_depth`.
+pub fn deepest(text: []const u8) usize {
+    var lexer: Lexer = .{ .text = text, .escapes = false };
+    _ = run(&lexer);
+    return lexer.deepest;
+}
+
 fn run(lexer: *Lexer) Kind {
     // One bit per open container: 1 object, 0 array.
     var objects: [max_depth / 8]u8 = @splat(0);
@@ -287,6 +296,7 @@ fn run(lexer: *Lexer) Kind {
                     const object = lexer.tok == .object_start;
                     if (object) objects[depth / 8] |= @as(u8, 1) << @intCast(depth % 8) else objects[depth / 8] &= ~(@as(u8, 1) << @intCast(depth % 8));
                     depth += 1;
+                    lexer.deepest = @max(lexer.deepest, depth);
                     kind = lexer.next();
                     if (kind != .none) return kind;
                     if (object) {

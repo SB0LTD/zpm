@@ -2860,9 +2860,32 @@ pub fn Io(comptime config: types.Config) type {
             return jsonInputFailure(session, err, input, true);
         }
 
+        /// A document past Config.json_depth: check_stack_depth's error when
+        /// PostgreSQL's parser cannot nest that deep under max_stack_depth
+        /// either (a level takes two frames there, 64 bytes at the least),
+        /// else the engine's own limit.
+        noinline fn jsonTooDeep(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            const hook = session.engine orelse return err;
+            var out: [config.text_bytes]u8 = undefined;
+            const reply = hook.call(hook.ptr, .current_setting, "max_stack_depth", "", 0, 0, 1, &out) catch return err;
+            if (reply.null_value) return err;
+            var digits: usize = 0;
+            while (digits < reply.len and types.digit(out[digits])) digits += 1;
+            const amount = std.fmt.parseInt(usize, out[0..digits], 10) catch return err;
+            const unit = std.mem.trim(u8, out[digits..reply.len], " ");
+            const scale: usize = if (std.mem.eql(u8, unit, "GB")) 1024 * 1024 else if (std.mem.eql(u8, unit, "MB")) 1024 else 1;
+            const kib = amount *| scale;
+            if (json_errors.deepest(input) * 64 <= kib *| 1024) return err;
+            _ = report.begin(error.StackDepthExceeded).message("stack depth limit exceeded", .{})
+                .hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{kib});
+            return error.StackDepthExceeded;
+        }
+
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
         noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
+            if (err == error.StatementTooComplex) return jsonTooDeep(session, err, input);
             if (err != error.InvalidTextRepresentation and err != error.UntranslatableCharacter) return err;
             const report = session.report orelse return err;
             // PostgreSQL's lexer and parser decisions: DETAIL and CONTEXT.
@@ -3253,7 +3276,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .jsonb => switch (cell) {
-                    .text => |*value| try jsonbCellIn(value.slice(), session),
+                    .text => |*value| jsonbCellIn(value.slice(), session) catch |err| return jsonInputFailure(session, err, value.slice(), true),
                     .jsonb => cell,
                     else => return error.CannotCoerce,
                 },
