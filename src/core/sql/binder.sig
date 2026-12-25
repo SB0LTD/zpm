@@ -769,15 +769,20 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The unique index whose key columns are exactly `used` (42P10 when
         /// none); deferrable constraints are not arbiters (42809).
-        fn inferArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, where: u16) Error!Arbiter {
+        fn inferArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, where: u16, limits: []const u16) Error!Arbiter {
             if (entry.primary_column) |primary| {
-                var exact = true;
+                var exact = try limitsMatch(context, entry, limits, &.{plainElement(@intCast(primary))}, "", null);
                 for (used, 0..) |flag, column| exact = exact and flag == (column == primary);
                 if (exact and !(entry.relkind == 'p' and contextKeyIncomplete(context, entry, (try primaryKeyName(entry)).slice()))) return .primary;
             }
             for (entry.constraints[0..entry.constraint_count], 0..) |*constraint, index| {
                 if (!S.scannedUnique(entry, constraint)) continue;
                 if (!sameColumnSet(constraint.keyColumns(), used)) continue;
+                if (limits.len != 0) {
+                    var elements: [config.columns]KeyElement = undefined;
+                    for (constraint.keyColumns(), 0..) |column, position| elements[position] = plainElement(column);
+                    if (!try limitsMatch(context, entry, limits, elements[0..constraint.keyColumns().len], "", null)) continue;
+                }
                 if (entry.relkind == 'p' and contextKeyIncomplete(context, entry, constraint.name.slice())) continue;
                 if (constraint.deferrable) return error.WrongObjectType;
                 return .{ .constraint = index };
@@ -789,9 +794,75 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!sameColumnSet(index.keyColumns(), used) and !collatedColumnSet(context, table, index, used)) continue;
                 // A partial index arbitrates when the WHERE implies it.
                 if (index.predicate.len != 0 and !try conflictPredicateImplied(context, table, index, where)) continue;
+                if (limits.len != 0) {
+                    var elements: [config.columns]KeyElement = undefined;
+                    keyElements(context, table, index, &elements);
+                    if (!try limitsMatch(context, entry, limits, elements[0..index.key_count], index.expressions.slice(), &index.opclasses)) continue;
+                }
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
+        }
+
+        /// infer_collation_opclass_match over every inference element
+        /// written with COLLATE or an operator class: some key element of
+        /// the index is that column or expression with the same collation
+        /// and operator family and input type.
+        fn limitsMatch(context: *const Context, entry: *const S.Table, limits: []const u16, elements: []const KeyElement, expressions: []const u8, opclasses: ?[]const u8) Error!bool {
+            for (limits) |id| {
+                const limit = context.node(id);
+                const written = if (limit.a == none) limit else context.node(limit.a);
+                const column: ?usize = if (limit.a == none) try columnIndex(context, entry, limit.name) else if (written.kind == .column) written.column else null;
+                const key_type = if (column) |position| types.typeOfData(entry.columns[position].data_type) else written.ty;
+                const wanted_class: ?u8 = if (limit.qualifier.len != 0) try inferenceOpclass(context, limit.qualifier, key_type) else null;
+                const wanted_collation: ?u32 = if (written.collate_clause) try inferenceCollation(context, written) else null;
+                var parts = std_split(expressions);
+                const found = for (elements, 0..) |element, position| {
+                    const text = if (element.column == S.expression_key) parts.next() orelse "" else "";
+                    var at: ?usize = element.column;
+                    var key_collation: u32 = 0;
+                    if (element.column == S.expression_key) {
+                        if (element.expr == none) continue;
+                        const key = context.node(element.expr);
+                        // `column COLLATE name` is kept as an expression.
+                        at = if (key.kind == .column and key.collate_clause) key.column else null;
+                        key_collation = if (key.collate_clause) try inferenceCollation(context, key) else collation.typeCollation(key.ty);
+                    } else {
+                        const definition = &entry.columns[element.column];
+                        key_collation = if (definition.collation != 0) definition.collation else collation.typeCollation(types.typeOfData(definition.data_type));
+                    }
+                    if (wanted_class) |class| if (class != opclassFamily(if (opclasses) |classes| classes[position] else 0)) continue;
+                    if (wanted_collation) |oid| if (oid != key_collation) continue;
+                    if (column) |wanted| {
+                        if (at != null and at.? == wanted) break true;
+                    } else if (at == null and element.expr != none and (samePredicate(context, context.source, limit.a, text, element.expr, 0) or sameIndexExpr(context, limit.a, element.expr, 0))) break true;
+                } else false;
+                if (!found) return false;
+            }
+            return true;
+        }
+
+        /// varchar_pattern_ops is text_pattern_ops under another name (the
+        /// same family and input type).
+        fn opclassFamily(code: u8) u8 {
+            return if (code == @intFromEnum(IC.Opclass.varchar_pattern)) @intFromEnum(IC.Opclass.text_pattern) else code;
+        }
+
+        /// The btree operator class an inference element names
+        /// (transformOnConflictArbiter's get_opclass_oid: it exists; one of
+        /// another type matches no index).
+        fn inferenceOpclass(context: *const Context, ident: ast.Ident, ty: ast.Type) Error!u8 {
+            const name = toName(context, ident);
+            if ((ty == .text or ty == .varchar) and types.same(name.slice(), "varchar_ops")) return 0;
+            return switch (IC.namedClass(.btree, false, name.slice(), ty)) {
+                .class => |class| opclassFamily(@intFromEnum(class)),
+                .mismatch => 0xff,
+                .unknown => fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"btree\"", .{name.slice()}).raise(),
+            };
+        }
+
+        fn inferenceCollation(context: *const Context, n: *const ast.Node) Error!u32 {
+            return clauseCollation(context, .{ .state = if (n.collation_state == .implicit) .explicit else n.collation_state, .value = n.collation });
         }
 
         /// indisvalid of a partitioned table's index: an index made ON ONLY
@@ -905,7 +976,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A unique index whose plain columns are exactly `used` and whose
         /// expression elements are exactly `expressions` (PostgreSQL's
         /// infer_arbiter_indexes over index expressions; 42P10 otherwise).
-        fn inferExpressionArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, expressions: []const u16) Error!Arbiter {
+        fn inferExpressionArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, expressions: []const u16, limits: []const u16) Error!Arbiter {
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
                 if (!index.enforced() or !index.ordersExpressions()) continue;
                 // A partial expression index is not inferred without its
@@ -954,6 +1025,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var used_count: usize = 0;
                 for (used) |flag| used_count += @intFromBool(flag);
                 if (!exact or plain != used_count) continue;
+                if (!try limitsMatch(context, entry, limits, elements[0..index.key_count], index.expressions.slice(), &index.opclasses)) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
@@ -10815,7 +10887,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try typeExpr(context, &where_scope, conflict.index_where);
                         try booleanArgument(context, conflict.index_where);
                     }
-                    out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions)) catch |err|
+                    out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions), context.pool.nodeListOf(conflict.limits)) catch |err|
                         blk: {
                             if (err != error.InvalidColumnReference) return err;
                             unmatched.* = true;
@@ -10833,7 +10905,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try typeExpr(context, &scope, conflict.index_where);
                         try booleanArgument(context, conflict.index_where);
                     }
-                    out.arbiter = inferArbiter(context, index, entry, &used, conflict.index_where) catch |err|
+                    out.arbiter = inferArbiter(context, index, entry, &used, conflict.index_where, context.pool.nodeListOf(conflict.limits)) catch |err|
                         blk: {
                             if (err != error.InvalidColumnReference) return err;
                             unmatched.* = true;
@@ -15433,6 +15505,10 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             if (list.output and (context.dialect != .tds or context.nested_dml or entry.relkind != 'r')) return error.UnsupportedStatement;
             if (!list.output) try returningImages(context, list, &scope, index);
+            // A sub-SELECT of RETURNING sees the statement's WITH names.
+            if (sources) |statement| if (statement.ctes != null) {
+                scope.ctes = statement.ctes;
+            };
             if (sources) |statement| if (!list.output and statement.rel_count > 1) {
                 if (comptime config.relations < returning_sources) return error.UnsupportedStatement;
                 const items = statement.rel_count - 1;
@@ -26047,18 +26123,70 @@ pub fn Binder(comptime config: types.Config) type {
             return bound;
         }
 
+        /// How much of a block's rows its readers ask for: nothing known
+        /// (a sublink's, a recursive term's), a prefix, or every row.
+        const Demand = enum(u8) { unknown, some, all };
+
+        /// The demand on every block of the statement, from its root (a
+        /// query, or the query an INSERT / CREATE TABLE AS stores whole)
+        /// down through FROM items, set operation arms and WITH entries;
+        /// only a LIMIT stops a block before its inputs end.
+        fn blockDemand(plans: *const Plans, bound: *const Bound, out: *[config.subqueries]Demand) void {
+            @memset(out, .unknown);
+            const root = switch (bound.*) {
+                .query => |id| id,
+                .insert => |*insert| insert.plan,
+                .create_table => |create| create.plan,
+                else => none,
+            };
+            if (root == none or root >= plans.len) return;
+            out[root] = .all;
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (plans.items[0..plans.len], 0..) |*plan, index| {
+                    if (out[index] == .unknown or plan.limit == 0) continue;
+                    const limited = plan.limit != 0xffffffffffffffff or plan.limit_expr != none or plan.with_ties;
+                    const passed: Demand = if (limited) .some else out[index];
+                    if (plan.set_op != .none) for ([2]u16{ plan.left, plan.right }) |child| raiseDemand(plans, out, child, passed, &changed);
+                    for (plan.sources[0..plan.source_count]) |*source| {
+                        raiseDemand(plans, out, source.plan, passed, &changed);
+                        if (source.cte == no_cte) continue;
+                        const cte = &plans.ctes[source.cte];
+                        if (!cte.recursive) raiseDemand(plans, out, cte.plan, passed, &changed);
+                    }
+                }
+            }
+        }
+
+        fn raiseDemand(plans: *const Plans, out: *[config.subqueries]Demand, id: u16, demand: Demand, changed: *bool) void {
+            if (id == none or id >= plans.len or @intFromEnum(out[id]) >= @intFromEnum(demand)) return;
+            out[id] = demand;
+            changed.* = true;
+        }
+
         /// Bind into caller-owned storage. The result is usable after success.
         pub fn bindInto(context: *const Context, statement: *const Ast.Statement, bound: *Bound) Error!void {
             try bindStatement(context, statement, bound);
             // Parent LIMIT/filter/joins can stop demand for a nested WindowAgg.
             // Until execution propagates that demand, nonrepeatable offset
-            // windows are only safe in the root query plan.
+            // windows are only safe in a block whose every row is read.
             const query_root: ?u16 = switch (bound.*) { .query => |root| root, else => null };
-            if(context.plans) |plans| for(plans.items[0..plans.len],0..) |*plan,index| {
-                for(plan.windows[0..plan.window_count]) |win| if(plan.limit!=0 and (win.mutable_keys or !win.offset_repeatable or !win.offset_total)) {
-                    if (query_root == null or query_root.? != index) return error.UnsupportedStatement;
-                };
-            };
+            if(context.plans) |plans| {
+                var demand: [config.subqueries]Demand = undefined;
+                var known = false;
+                for(plans.items[0..plans.len],0..) |*plan,index| {
+                    for(plan.windows[0..plan.window_count]) |win| if(plan.limit!=0 and (win.mutable_keys or !win.offset_repeatable or !win.offset_total)) {
+                        if (query_root != null and query_root.? == index) continue;
+                        if (!known) blockDemand(plans, bound, &demand);
+                        known = true;
+                        // Mutable keys alone: the window's sort reads its
+                        // whole input before the first row, limited or not.
+                        const enough: Demand = if (win.offset_repeatable and win.offset_total) .some else .all;
+                        if (@intFromEnum(demand[index]) < @intFromEnum(enough)) return error.UnsupportedStatement;
+                    };
+                }
+            }
             if(context.describe_only) return;
             try planOutputDemand(context,bound);
             try validatePlannedExpressions(context,bound);

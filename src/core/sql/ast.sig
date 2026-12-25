@@ -1935,6 +1935,12 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (lower(email))` infers a unique expression index).
             /// Pool.nodeListOf.
             expressions: Run = .{},
+            /// Elements written with COLLATE or an operator class
+            /// (InferenceElem.infercollid / inferopclass), Pool.nodeListOf:
+            /// a node that is never typed, its `a` the expression element
+            /// (none: the column `name`), its COLLATE clause a column
+            /// element's, `qualifier` the operator class.
+            limits: Run = .{},
             /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
             /// functions lane): infers a partial unique index it implies.
             index_where: u16 = none,

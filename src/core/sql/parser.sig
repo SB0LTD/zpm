@@ -361,6 +361,9 @@ pub fn Parser(comptime config: types.Config) type {
             verbose: bool = false,
             /// SUMMARY: Planning / Execution Time lines (default: ANALYZE).
             summary: ?bool = null,
+            /// FORMAT JSON of more than one plan node (a join, a WITH, a set
+            /// operation, a write, ...): the plan tree.
+            tree: bool = false,
         };
         pub const Parsed = struct { command: Ast.Statement, explain: ?Explain = null };
 
@@ -391,7 +394,7 @@ pub fn Parser(comptime config: types.Config) type {
             const pool = self.pool;
             dest.explain = null;
             if (options.mode != .standard or !try self.takeRaw("explain")) return self.statementInto(&dest.command);
-            const explain = try self.explainOptions();
+            var explain = try self.explainOptions();
             // EXPLAIN DECLARE name ... CURSOR FOR query (ExplainOneUtility):
             // the cursor's query; no cursor is declared.
             if (self.rawWord("declare")) {
@@ -416,7 +419,6 @@ pub fn Parser(comptime config: types.Config) type {
             // EXPLAIN EXECUTE name [(args)] (ExplainExecuteQuery): the
             // prepared query's plan, its parameters the arguments' values.
             if (self.rawWord("execute")) {
-                if (explain.json) return error.UnsupportedStatement;
                 try self.statementInto(&dest.command);
                 if (!(dest.command == .session and dest.command.session == .execute)) return error.UnsupportedStatement;
                 dest.explain = explain;
@@ -425,7 +427,7 @@ pub fn Parser(comptime config: types.Config) type {
             // EXPLAIN CREATE TABLE ... AS / CREATE MATERIALIZED VIEW / SELECT
             // ... INTO (ExplainOneUtility's CreateTableAsStmt): the query's
             // plan; with ANALYZE the relation is created and filled.
-            // EXPLAIN INSERT / UPDATE / DELETE / MERGE (text format): the
+            // EXPLAIN INSERT / UPDATE / DELETE / MERGE: the
             // statement's ModifyTable node; ANALYZE runs it.
             const creates = self.rawWord("create");
             const modifies = self.rawWord("insert") or self.rawWord("update") or self.rawWord("delete") or self.rawWord("merge");
@@ -434,28 +436,30 @@ pub fn Parser(comptime config: types.Config) type {
             const root = switch (dest.command) {
                 .select, .query => |index| index,
                 .insert, .update, .delete, .merge => {
-                    if (explain.json) return error.UnsupportedStatement;
+                    explain.tree = true;
                     dest.explain = explain;
                     return;
                 },
                 .create_table => |*table| {
-                    if (explain.json or (table.as_query == none and table.as_execute == null)) return error.UnsupportedStatement;
+                    if (table.as_query == none and table.as_execute == null) return error.UnsupportedStatement;
+                    explain.tree = true;
                     dest.explain = explain;
                     return;
                 },
                 .create_view => |*view| {
-                    if (explain.json or !view.materialized) return error.UnsupportedStatement;
+                    if (!view.materialized) return error.UnsupportedStatement;
+                    explain.tree = true;
                     dest.explain = explain;
                     return;
                 },
                 else => return error.UnsupportedStatement,
             };
-            // FORMAT JSON describes one simple plan node.
+            // FORMAT JSON of a single block over at most one FROM item is
+            // one plan node.
             const selected = &pool.queries[root];
-            if (explain.json and (pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
+            explain.tree = pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
                 selected.distinct or selected.distinct_on_count != 0 or selected.group_count != 0 or
-                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none))
-                return error.UnsupportedStatement;
+                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none;
             dest.explain = explain;
         }
 
@@ -5452,25 +5456,38 @@ pub fn Parser(comptime config: types.Config) type {
                     while (true) {
                         if (conflict.columns.len + conflict.expressions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                         // index_elem: a column, `(expression)` or a call.
+                        // Its collation and operator class only narrow the
+                        // matching unique indexes (OnConflict.limits).
+                        var limit: ast.Node = .{ .kind = .null_literal };
+                        var limited = false;
                         if (try self.takeSymbol(.lparen)) {
-                            try self.pool.pushNodeList(&conflict.expressions, try self.expression());
+                            limit.a = try self.expression();
                             try self.expectSymbol(.rparen);
+                            // `(expression) COLLATE name`.
+                            if (self.rawWord("collate")) limit.a = try self.collateTail(limit.a);
                         } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
-                            try self.pool.pushNodeList(&conflict.expressions, try self.expression());
+                            limit.a = try self.expression();
                         } else {
-                            try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
-                            // `column COLLATE name`: the element's collation.
+                            limit.name = try self.identifier();
+                            try self.pool.pushName(&conflict.columns, limit.name, 0);
                             if (self.rawWord("collate")) {
                                 try self.advance();
-                                _ = try self.collationName();
+                                const value = try self.collationName();
+                                limit.collation = value.value;
+                                limit.collation_state = value.state;
+                                limit.collate_clause = true;
+                                limited = true;
                             }
                         }
-                        // An operator class (`fruit text_pattern_ops`).
-                        // PostgreSQL's inference only narrows the matching
-                        // unique indexes by collation and operator class;
-                        // both are read and every index keyed on the
-                        // elements stays a candidate.
-                        if (self.current.kind == .word and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) _ = try self.qualifiedName();
+                        if (limit.a != none) {
+                            try self.pool.pushNodeList(&conflict.expressions, limit.a);
+                            limited = self.pool.nodes[limit.a].collate_clause;
+                        }
+                        if (self.current.kind == .word and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                            limit.qualifier = (try self.qualifiedName()).name;
+                            limited = true;
+                        }
+                        if (limited) try self.pool.pushNodeList(&conflict.limits, try self.pool.add(limit));
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
@@ -6578,9 +6595,8 @@ pub fn Parser(comptime config: types.Config) type {
                             if (item.join == .right or item.join == .full) nullable = true;
                         }
                         if (nullable) {
-                            // A parenthesized first operand already ends the
-                            // same item's group.
-                            if (out.items[start].group_end != none) return error.UnsupportedStatement;
+                            // A parenthesized first operand starts at the
+                            // same item: left-deep, so the wider group holds it.
                             out.items[start].group_end = @intCast(out.item_count - 1);
                             self.pool.complex = true;
                         }
@@ -6695,7 +6711,8 @@ pub fn Parser(comptime config: types.Config) type {
                 var nested = false;
                 while (try self.joinClause(out)) nested = true;
                 if (nested) {
-                    if (out.items[start].group_end != none) return error.UnsupportedStatement;
+                    // `x JOIN (a JOIN b ...) JOIN c ON ... ON ...`: the group
+                    // starting here is the wider one's left-deep head.
                     out.items[start].group_end = @intCast(out.item_count - 1);
                     self.pool.complex = true;
                 }
