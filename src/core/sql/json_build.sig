@@ -132,6 +132,14 @@ pub fn JsonBuild(comptime config: types.Config) type {
                     if (key) try out.byte('"');
                 },
                 .number => {
+                    if (cell.* == .numeric and cell.numeric.long) {
+                        // Longer than `buffer`; digits need no escapes.
+                        if (key) try out.byte('"');
+                        const digits = Io.format(cell, false, session, out.bytes[out.len..]) catch return out.overflow();
+                        out.len += digits.len;
+                        if (key) try out.byte('"');
+                        return;
+                    }
                     var buffer: [Io.format_bytes]u8 = undefined;
                     const text = try Io.format(cell, false, session, &buffer);
                     if (!key and validNumber(text)) return out.append(text);

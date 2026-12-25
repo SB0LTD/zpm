@@ -431,6 +431,13 @@ fn storedRanges() !void {
         try run(target, "SELECT upper(m) = 9e131071 AND lower(m) = -9e131071 AND m @> 1e1000 AND m = nummultirange('[-9e131071, 9e131071]'), length(m::text) FROM ranges");
         try check(result.row(0)[0].boolean, @src());
         try check(result.row(0)[1].integer == 2 * 131072 + 6, @src());
+        // Text output reads back.
+        try run(target, "SELECT m::text::nummultirange = m, numrange(lower(m), 1)::text::numrange = numrange(lower(m), 1) FROM ranges");
+        try check(result.row(0)[0].boolean and result.row(0)[1].boolean, @src());
+        // array_out of numbers longer than one element's buffer.
+        try run(target, "SELECT length(ARRAY[upper(m), lower(m), 1]::text), length(numrange(lower(m), 1)::text) FROM ranges");
+        try check(result.row(0)[0].integer == 2 * 131072 + 6, @src());
+        try check(result.row(0)[1].integer == 131072 + 5, @src());
     }
     try logged("DROP TABLE ranges");
 }
