@@ -1,0 +1,402 @@
+//! Putting rows into the form training wants: a conversation, an
+//! instruction with its answer, a better and a worse answer, or plain text.
+//! Which column plays which part is found from names and first rows; the
+//! user's own choice always wins.
+const std = @import("std");
+const json = @import("json_pull");
+const rows = @import("rows.sig");
+const Value = rows.Value;
+
+pub const Form = enum {
+    chat,
+    instruction,
+    preference,
+    text,
+
+    pub fn label(f: Form) []const u8 {
+        return switch (f) {
+            .chat => "Conversation",
+            .instruction => "Instruction and answer",
+            .preference => "Better and worse answer",
+            .text => "Plain text",
+        };
+    }
+    /// The parts a column can play in this form.
+    pub fn parts(f: Form) []const Part {
+        return switch (f) {
+            .chat => &.{ .messages, .system, .user, .assistant },
+            .instruction => &.{ .instruction, .input, .output },
+            .preference => &.{ .prompt, .chosen, .rejected },
+            .text => &.{.text},
+        };
+    }
+};
+
+pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text };
+const n_parts = std.enums.values(Part).len;
+
+/// Names seen for each part, best first.
+const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
+    .messages = &.{ "messages", "conversations", "conversation", "dialog", "dialogue", "chat", "turns" },
+    .system = &.{ "system", "system_prompt", "system_message", "persona" },
+    .user = &.{ "user", "human", "question", "query", "prompt", "instruction", "problem", "input" },
+    .assistant = &.{ "assistant", "gpt", "answer", "response", "completion", "output", "reply", "solution", "model" },
+    .instruction = &.{ "instruction", "instructions", "question", "query", "prompt", "problem", "task" },
+    .input = &.{ "input", "context", "passage" },
+    .output = &.{ "output", "response", "answer", "completion", "solution", "target", "reply" },
+    .prompt = &.{ "prompt", "question", "instruction", "query", "input" },
+    .chosen = &.{ "chosen", "preferred", "better", "accepted", "chosen_response" },
+    .rejected = &.{ "rejected", "dispreferred", "worse", "rejected_response" },
+    .text = &.{ "text", "content", "document", "body", "article", "passage" },
+});
+
+/// Which column plays each part. Names point into the caller's columns.
+pub const Mapping = struct {
+    form: Form,
+    columns: [n_parts]?[]const u8 = @splat(null),
+
+    pub fn get(m: *const Mapping, p: Part) ?[]const u8 {
+        return m.columns[@backingInt(p)];
+    }
+    /// Give a part to a column. The column loses any other part.
+    pub fn set(m: *Mapping, p: Part, column: ?[]const u8) void {
+        if (column) |c| for (&m.columns) |*x| {
+            if (x.* != null and std.mem.eql(u8, x.*.?, c)) x.* = null;
+        };
+        m.columns[@backingInt(p)] = column;
+    }
+    pub fn partOf(m: *const Mapping, column: []const u8) ?Part {
+        for (m.form.parts()) |p| if (m.get(p)) |c| if (std.mem.eql(u8, c, column)) return p;
+        return null;
+    }
+    /// Null when rows can be made; else what is missing.
+    pub fn missing(m: *const Mapping) ?[]const u8 {
+        return switch (m.form) {
+            .chat => if (m.get(.messages) != null or (m.get(.user) != null and m.get(.assistant) != null)) null else "Choose the column with the messages, or one for the user and one for the assistant.",
+            .instruction => if (m.get(.instruction) == null) "Choose the column with the instruction." else if (m.get(.output) == null) "Choose the column with the answer." else null,
+            .preference => if (m.get(.chosen) == null) "Choose the column with the better answer." else if (m.get(.rejected) == null) "Choose the column with the worse answer." else null,
+            .text => if (m.get(.text) == null) "Choose the column with the text." else null,
+        };
+    }
+    /// The same columns in the matching parts of another form.
+    pub fn as(m: *const Mapping, form: Form) Mapping {
+        var out: Mapping = .{ .form = form };
+        for ([_][]const Part{ &.{ .user, .instruction, .prompt }, &.{ .assistant, .output, .chosen, .text }, &.{ .system, .input } }) |same| {
+            const from = for (same) |p| {
+                if (m.get(p)) |c| break c;
+            } else continue;
+            for (same) |p| for (form.parts()) |q| {
+                if (p == q) out.columns[@backingInt(p)] = from;
+            };
+        }
+        if (form == .chat) out.columns[@backingInt(Part.messages)] = m.get(.messages);
+        return out;
+    }
+};
+
+fn columnNamed(columns: []const []const u8, names: []const []const u8, taken: *const Mapping) ?[]const u8 {
+    for (names) |n| for (columns) |c| if (std.ascii.eqlIgnoreCase(c, n) and taken.partOf(c) == null) return c;
+    return null;
+}
+
+/// The likely parts for one form.
+pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapping {
+    var m: Mapping = .{ .form = form };
+    for (form.parts()) |p| {
+        if (form == .chat and p != .messages and m.get(.messages) != null) break;
+        const c = columnNamed(columns, usual[@backingInt(p)], &m) orelse continue;
+        if (p == .messages and !isMessages(rows.get(sample, c))) continue;
+        m.set(p, c);
+    }
+    if (form == .chat and m.get(.messages) == null) for (columns) |c| if (isMessages(rows.get(sample, c))) {
+        m = .{ .form = .chat };
+        m.set(.messages, c);
+        break;
+    };
+    return m;
+}
+
+/// The form a table most likely has. Look at `missing` to know if it is
+/// ready or the user has to choose.
+pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
+    for ([_]Form{ .preference, .chat, .instruction, .text }) |f| {
+        const m = suggest(f, columns, sample);
+        if (m.missing() != null) continue;
+        // {user, assistant} as names mean a conversation; question and
+        // answer are an instruction.
+        if (f == .chat and m.get(.messages) == null and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "assistant") and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "gpt")) continue;
+        return m;
+    }
+    if (columns.len == 1 and rows.get(sample, columns[0]).kind() == .string) {
+        var m: Mapping = .{ .form = .text };
+        m.set(.text, columns[0]);
+        return m;
+    }
+    return suggest(.instruction, columns, sample);
+}
+
+fn isMessages(v: Value) bool {
+    if (v.kind() != .list) return false;
+    var it = v.items();
+    const first = it.next() orelse return false;
+    return first.kind() == .object and roleValue(first).kind() == .string and contentValue(first).kind() != .missing;
+}
+fn roleValue(v: Value) Value {
+    const r = v.get("role");
+    return if (r.kind() != .missing) r else v.get("from");
+}
+fn contentValue(v: Value) Value {
+    const c = v.get("content");
+    return if (c.kind() != .missing) c else v.get("value");
+}
+
+const Role = enum { system, user, assistant, tool };
+fn roleOf(v: Value) ?Role {
+    const s = v.escaped() orelse return null;
+    const map = .{ .{ "system", Role.system }, .{ "developer", Role.system }, .{ "user", Role.user }, .{ "human", Role.user }, .{ "assistant", Role.assistant }, .{ "gpt", Role.assistant }, .{ "model", Role.assistant }, .{ "bot", Role.assistant }, .{ "chatgpt", Role.assistant }, .{ "tool", Role.tool }, .{ "function", Role.tool }, .{ "observation", Role.tool }, .{ "ipython", Role.tool } };
+    inline for (map) |m| if (std.ascii.eqlIgnoreCase(s, m[0])) return m[1];
+    return null;
+}
+
+/// What can be wrong with a row. Rows with a fatal one teach nothing or the
+/// wrong thing and are left out; the others are worth a look.
+pub const Fault = enum {
+    no_messages,
+    unknown_role,
+    empty_question,
+    empty_answer,
+    no_answer,
+    ends_with_user,
+    system_not_first,
+    repeated_role,
+    same_answers,
+    empty_text,
+    too_long,
+
+    pub fn fatal(f: Fault) bool {
+        return switch (f) {
+            .no_messages, .unknown_role, .empty_answer, .no_answer, .same_answers, .empty_text, .too_long => true,
+            else => false,
+        };
+    }
+    pub fn text(f: Fault) []const u8 {
+        return switch (f) {
+            .no_messages => "There are no messages.",
+            .unknown_role => "A message has a role that is not known.",
+            .empty_question => "The question is empty.",
+            .empty_answer => "The answer is empty.",
+            .no_answer => "The assistant never answers.",
+            .ends_with_user => "The conversation ends with the user. The last message is not learned from.",
+            .system_not_first => "A system message is not at the start.",
+            .repeated_role => "The same side speaks twice in a row.",
+            .same_answers => "The better and the worse answer are the same.",
+            .empty_text => "The text is empty.",
+            .too_long => "The row is too long.",
+        };
+    }
+};
+pub const Faults = std.enums.EnumSet(Fault);
+
+pub fn anyFatal(f: Faults) bool {
+    var it = f.iterator();
+    while (it.next()) |x| if (x.fatal()) return true;
+    return false;
+}
+
+pub const Made = struct { row: []const u8, faults: Faults };
+
+/// One row in the form's own shape:
+/// {"messages":[{"role","content"}]}, {"instruction","input","output"},
+/// {"prompt","chosen","rejected"} or {"text"}.
+pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
+    var w = json.Writer.init(out);
+    var f: Faults = .empty;
+    w.beginObject();
+    switch (m.form) {
+        .chat => {
+            w.key("messages");
+            if (m.get(.messages)) |c| messages(&w, rows.get(row, c), &f, true) else {
+                w.beginArray();
+                for ([_]Part{ .system, .user, .assistant }, [_][]const u8{ "system", "user", "assistant" }) |p, role| {
+                    const v = if (m.get(p)) |c| rows.get(row, c) else Value{};
+                    if (blank(v)) {
+                        if (p == .user) f.insert(.empty_question);
+                        if (p == .assistant) f.insert(.empty_answer);
+                        if (p == .system) continue;
+                    }
+                    w.beginObject();
+                    w.field("role", role);
+                    w.key("content");
+                    string(&w, v);
+                    w.endObject();
+                }
+                w.endArray();
+            }
+        },
+        .instruction => {
+            const q = cellOf(m, .instruction, row);
+            const a = cellOf(m, .output, row);
+            if (blank(q)) f.insert(.empty_question);
+            if (blank(a)) f.insert(.empty_answer);
+            for ([_][]const u8{ "instruction", "input", "output" }, [_]Value{ q, cellOf(m, .input, row), a }) |k, v| {
+                w.key(k);
+                string(&w, v);
+            }
+        },
+        .preference => {
+            const p = cellOf(m, .prompt, row);
+            const a = cellOf(m, .chosen, row);
+            const b = cellOf(m, .rejected, row);
+            if (blank(a) or blank(b)) f.insert(.empty_answer);
+            if (std.mem.eql(u8, a.raw, b.raw)) f.insert(.same_answers);
+            // Whole conversations hold the question themselves.
+            const whole = isMessages(a) and isMessages(b);
+            if (blank(p) and !whole) f.insert(.empty_question);
+            if (!blank(p)) {
+                w.key("prompt");
+                if (isMessages(p)) {
+                    var none: Faults = .empty;
+                    messages(&w, p, &none, false);
+                } else string(&w, p);
+            }
+            for ([_][]const u8{ "chosen", "rejected" }, [_]Value{ a, b }) |k, v| {
+                w.key(k);
+                if (whole) messages(&w, v, &f, true) else string(&w, v);
+            }
+        },
+        .text => {
+            const v = cellOf(m, .text, row);
+            if (blank(v)) f.insert(.empty_text);
+            w.key("text");
+            string(&w, v);
+        },
+    }
+    w.endObject();
+    if (w.overflow) {
+        f.insert(.too_long);
+        return .{ .row = "", .faults = f };
+    }
+    return .{ .row = w.bytes(), .faults = f };
+}
+
+fn cellOf(m: *const Mapping, p: Part, row: []const u8) Value {
+    return rows.get(row, m.get(p) orelse return .{});
+}
+fn blank(v: Value) bool {
+    return switch (v.kind()) {
+        .missing, .null_ => true,
+        .string => std.mem.trim(u8, v.escaped().?, " ").len == 0,
+        else => false,
+    };
+}
+/// The value as a JSON string.
+fn string(w: *json.Writer, v: Value) void {
+    switch (v.kind()) {
+        .string => w.raw(v.raw),
+        .missing, .null_ => w.string(""),
+        else => w.string(v.raw),
+    }
+}
+
+fn messages(w: *json.Writer, list: Value, f: *Faults, whole: bool) void {
+    w.beginArray();
+    defer w.endArray();
+    var it = list.items();
+    var n: usize = 0;
+    var last: ?Role = null;
+    var answered = false;
+    while (it.next()) |x| : (n += 1) {
+        const role = roleOf(roleValue(x)) orelse {
+            f.insert(.unknown_role);
+            continue;
+        };
+        const c = contentValue(x);
+        if (role == .system and n > 0) f.insert(.system_not_first);
+        if (last == role and role != .tool) f.insert(.repeated_role);
+        if (blank(c)) {
+            // (a call of a tool has no text of its own)
+            if (role == .assistant and x.get("tool_calls").kind() != .list) f.insert(.empty_answer);
+            if (role == .user) f.insert(.empty_question);
+        }
+        if (role == .assistant) answered = true;
+        last = role;
+        w.beginObject();
+        w.field("role", @tagName(role));
+        w.key("content");
+        // Text with pictures stays a list of parts.
+        if (c.kind() == .list) w.raw(c.raw) else string(w, c);
+        for ([_][]const u8{ "tool_calls", "tool_call_id", "name" }) |k| if (x.get(k).kind() != .missing and x.get(k).kind() != .null_) {
+            w.key(k);
+            w.raw(x.get(k).raw);
+        };
+        w.endObject();
+    }
+    if (!whole) return;
+    if (n == 0) return f.insert(.no_messages);
+    if (!answered) f.insert(.no_answer);
+    if (last == .user) f.insert(.ends_with_user);
+}
+
+/// Counts of what was found over many rows.
+pub const Report = struct {
+    rows: u64 = 0,
+    left_out: u64 = 0,
+    counts: [std.enums.values(Fault).len]u64 = @splat(0),
+    /// The first row with each.
+    first: [std.enums.values(Fault).len]u64 = @splat(0),
+
+    pub fn add(r: *Report, row: u64, f: Faults) void {
+        r.rows += 1;
+        r.left_out += @intFromBool(anyFatal(f));
+        var it = f.iterator();
+        while (it.next()) |x| {
+            const i = @backingInt(x);
+            if (r.counts[i] == 0) r.first[i] = row;
+            r.counts[i] += 1;
+        }
+    }
+};
+
+const testing = std.testing;
+fn expectMade(m: *const Mapping, row: []const u8, want: []const u8, faults: []const Fault) !void {
+    var b: [1024]u8 = undefined;
+    const got = make(m, row, &b);
+    try testing.expectEqualStrings(want, got.row);
+    try testing.expectEqual(faults.len, got.faults.count());
+    for (faults) |f| try testing.expect(got.faults.contains(f));
+    try testing.expect(rows.valid(got.row));
+}
+
+test "training: forms are found and rows made" {
+    const gpt = "{\"id\":4,\"conversations\":[{\"from\":\"system\",\"value\":\"S\"},{\"from\":\"human\",\"value\":\"Q\\n\"},{\"from\":\"gpt\",\"value\":\"A\"}]}";
+    var m = detect(&.{ "id", "conversations" }, gpt);
+    try testing.expect(m.form == .chat and m.missing() == null);
+    try expectMade(&m, gpt, "{\"messages\":[{\"role\":\"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":\"Q\\n\"},{\"role\":\"assistant\",\"content\":\"A\"}]}", &.{});
+    try expectMade(&m, "{\"conversations\":[{\"from\":\"human\",\"value\":\"\"},{\"from\":\"alien\",\"value\":\"x\"}]}", "{\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}", &.{ .empty_question, .unknown_role, .no_answer, .ends_with_user });
+
+    m = detect(&.{ "Question", "Answer", "source" }, "{\"Question\":\"q\",\"Answer\":\"a\",\"source\":\"s\"}");
+    try testing.expect(m.form == .instruction);
+    try expectMade(&m, "{\"Question\":\"q\",\"Answer\":42}", "{\"instruction\":\"q\",\"input\":\"\",\"output\":\"42\"}", &.{});
+    const c = m.as(.chat);
+    try expectMade(&c, "{\"Question\":\"q\",\"Answer\":\"a\"}", "{\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}]}", &.{});
+
+    m = detect(&.{ "prompt", "chosen", "rejected" }, "{}");
+    try testing.expect(m.form == .preference);
+    try expectMade(&m, "{\"prompt\":\"p\",\"chosen\":\"x\",\"rejected\":\"x\"}", "{\"prompt\":\"p\",\"chosen\":\"x\",\"rejected\":\"x\"}", &.{.same_answers});
+    const talk = "[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"x\"}]";
+    try expectMade(&m, "{\"chosen\":" ++ talk ++ ",\"rejected\":[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"y\"}]}", "{\"chosen\":" ++ talk ++ ",\"rejected\":[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"y\"}]}", &.{});
+
+    m = detect(&.{"line"}, "{\"line\":\"x\"}");
+    try testing.expect(m.form == .text and m.missing() == null);
+    m = detect(&.{ "a", "b" }, "{\"a\":\"x\"}");
+    try testing.expect(m.missing() != null);
+    m.set(.instruction, "a");
+    m.set(.output, "a");
+    try testing.expect(m.get(.instruction) == null and m.partOf("a") == .output);
+    var small: [12]u8 = undefined;
+    try testing.expect(make(&m, "{\"a\":\"x\"}", &small).faults.contains(.too_long));
+    var r: Report = .{};
+    r.add(5, .initMany(&.{ .empty_answer, .empty_question }));
+    r.add(6, .initMany(&.{.empty_question}));
+    try testing.expectEqual([_]u64{ 2, 1, 2, 5 }, [_]u64{ r.rows, r.left_out, r.counts[@backingInt(Fault.empty_question)], r.first[@backingInt(Fault.empty_question)] });
+}

@@ -59,8 +59,13 @@ pub const Column = table.Column;
 pub const Node = table.Node;
 pub const Move = drag.Move;
 pub const Series = chart.Series;
+pub const EditOptions = edit.EditOptions;
+pub const EditResult = edit.EditResult;
+pub const NumberOptions = @import("slider.sig").NumberOptions;
+pub const graph = @import("graph.sig");
 
 test {
+    _ = graph;
     _ = ui;
     _ = theme;
     _ = layout;
