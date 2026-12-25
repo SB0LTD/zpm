@@ -45086,11 +45086,35 @@ pub fn Database(comptime config: Config) type {
             const deferred_checks = self.txs[slot].deferred_checks;
             self.txs[slot].deferred_checks = false;
             defer self.txs[slot].deferred_checks = deferred_checks;
+            // Referencing tables first, as DROP SCHEMA does: a referenced
+            // table dropped first copies the referencing one to another slot
+            // without its foreign key, and that copy would outlive the commit.
+            var progress = true;
+            while (progress) {
+                progress = false;
+                for (relations[0..count]) |found| {
+                    if (found.kind == 'S') continue;
+                    const table = &self.tables[found.slot];
+                    if (table.namespace != namespace or table.on_commit != 2 or table.pending_drop) continue;
+                    if (self.referencedInNamespace(table.oid, namespace, relations[0..count])) continue;
+                    _ = try self.dropTable(slot, found.slot, true, snap);
+                    progress = true;
+                }
+            }
+            // Those a table that stays references.
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (table.namespace != namespace or table.on_commit != 2 or table.pending_drop) continue;
                 _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+            // Tables referencing each other left a copy: refuse the commit
+            // rather than keep one.
+            const remaining = self.catalog.visibleRelations(self.ownWritesSnapshot(slot, snap), &relations);
+            for (relations[0..remaining]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.namespace == namespace and table.on_commit == 2) return error.UnsupportedStatement;
             }
         }
 
@@ -45161,6 +45185,11 @@ pub fn Database(comptime config: Config) type {
                     const table = &self.tables[found.slot];
                     if (table.namespace != namespace or table.pending_drop) continue;
                     if (row_types.hasRowType(table.relkind) and self.rowTypeColumnUsed(slot, row_types.rowTypeOf(table.oid), found.slot)) {
+                        waiting = true;
+                        continue;
+                    }
+                    // Referencing tables first (commitActions).
+                    if (passes < count and self.referencedInNamespace(table.oid, namespace, relations[0..count])) {
                         waiting = true;
                         continue;
                     }

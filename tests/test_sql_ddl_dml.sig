@@ -1743,8 +1743,17 @@ fn userHashOpclassPartition() !void {
     try run("CREATE TABLE hpbad (i int) PARTITION BY HASH (i part_bad_ops)");
     try run("CREATE TABLE hpbad1 PARTITION OF hpbad FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
     for (0..2) |_| {
-        try rejectsSaying("INSERT INTO hpbad VALUES (1)", error.DivisionByZero, "", null, "SELECT COUNT(*) FROM hpbad", "0");
-        try same(db.errorReport(error.DivisionByZero).?.text(.context), "SQL function \"part_hashint4_error\" statement 1");
+        // The protocol adds the message; the report holds the context until
+        // the next statement.
+        var result: DB.Result = .{};
+        var used: usize = 0;
+        if (db.executeChanges("INSERT INTO hpbad VALUES (1)", &result, &record, &used, null, null)) |_| return error.InvalidStatementAccepted else |err| {
+            try check(err == error.DivisionByZero);
+            const report = db.errorReport(err) orelse return error.DdlDmlContractFailed;
+            try same(report.text(.message), "");
+            try same(report.text(.context), "SQL function \"part_hashint4_error\" statement 1");
+        }
+        try expect("SELECT COUNT(*) FROM hpbad", "0");
     }
     try run("DROP TABLE hpbad");
     try run("DROP OPERATOR CLASS part_bad_ops USING hash");
