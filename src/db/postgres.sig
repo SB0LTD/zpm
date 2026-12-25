@@ -3060,6 +3060,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const query = select[0..info.select_len];
                 try self.resolveCopyQuoteColumns(db, query, &info);
                 const copied = try self.copyOutFile(db, &info, query, w);
+                try self.writeNotice(db, w);
                 try copyCommand(w, copied);
                 if (portal_index) |index| self.completeCopyPortal(index, copied);
                 return;
@@ -3880,6 +3881,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             self.dropCopyFile();
             self.endCopy();
+            // Trigger and ON_ERROR messages precede COPY n (as copyFinish).
+            try self.writeNotice(db, w);
             try copyCommand(w, copied);
             if (self.copy.portal) |index| self.completeCopyPortal(index, copied);
         }
