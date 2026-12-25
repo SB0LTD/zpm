@@ -277,6 +277,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// (the column reads as it; near lane r13).
         pub const Domain = struct { oid: u32 = 0, typmod: i32 = -1 };
 
+        /// A composite type a cast names (format_type: schema-qualified
+        /// when the search path does not find it).
+        pub const Composite = struct { oid: u32 = 0, name: Name = .{}, schema: Name = .{}, visible: bool = true };
+
         /// One step of an assignment target (`f4[1].if2`): an array's
         /// element, a slice of it, or a composite's field.
         pub const TargetStep = union(enum) { element, slice, field: Name };
@@ -299,6 +303,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The type an assignment target's subscripts and fields reach
             /// from column `index` (none: such targets stay outside).
             target: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize, steps: []const TargetStep, out: *Column) bool = null,
+            /// A composite type (or a relation's row type) by name, and its
+            /// fields' types (none: casts to one stay outside).
+            composite: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *Composite) bool = null,
+            composite_field: ?*const fn (ptr: *const anyopaque, oid: u32, index: usize, out: *Column) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// The text is a stored definition (not shown): an alias
@@ -616,7 +624,6 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// list or aliased join group).
         fn itemRte(self: *const Self, block: *const Ast.Select, scope: *Scope, index: usize) Error!u8 {
             const item = &block.items[index];
-            if (item.function == none and item.lateral and !item.join_alias) return error.UnsupportedStatement;
             // TABLESAMPLE: BERNOULLI or SYSTEM over a relation.
             if (item.sample_method != 0 and (item.sample_method > 2 or item.query != none)) return error.UnsupportedStatement;
             var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
@@ -642,13 +649,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     scope.rtable += 1;
                     return at;
                 }
-                if (call.kind != .function or call.func != .none) return error.UnsupportedStatement;
+                const syntax = self.syntaxCall(item.function);
+                if (!syntax and (call.kind != .function or call.func != .none)) return error.UnsupportedStatement;
                 rte.kind = .function;
                 rte.call = item.function;
                 rte.ordinality = item.ordinality;
                 rte.coldefs = item.column_aliases != none and self.node(item.column_aliases).boolean;
                 rte.aliased = item.alias != null;
-                rte.refname = self.ident(call.name);
+                if (syntax) {
+                    var scratch: Name = .{};
+                    const label = self.figureColname(item.function, &scratch);
+                    rte.refname.len = @min(label.len, rte.refname.bytes.len);
+                    @memcpy(rte.refname.bytes[0..rte.refname.len], label[0..rte.refname.len]);
+                } else rte.refname = self.ident(call.name);
             } else if (item.query != none) {
                 const sub = &self.pool.queries[item.query];
                 // A VALUES block (the parser sets `count` to its width but
@@ -1176,7 +1189,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     continue;
                 }
                 if (count == out.len) return error.StatementTooComplex;
-                const own = self.node(call).a;
+                const own = if (self.syntaxCall(call)) none else self.node(call).a;
                 out[count] = .{ .call = call, .unnest = unnest, .coldefs = if (own != none) own else if (rte.coldefs and call == rte.call) rte.aliases else none };
                 count += 1;
             }
@@ -1218,6 +1231,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const arg = if (f.arg != none) f.arg else self.node(f.call).b;
                 if (arg == none) return error.UnsupportedStatement;
                 out.* = .{ .oid = R.arrayElement(typeOf(self.node(arg))) orelse R.UNKNOWN };
+                return;
+            }
+            if (self.syntaxCall(f.call)) {
+                out.* = .{ .oid = typeOf(self.node(f.call)), .typmod = typmodOf(self.node(f.call)) };
                 return;
             }
             if (self.builtinCall(f.call, "generate_series")) {
@@ -1344,8 +1361,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             out.name = result.out_name;
                         } else {
                             const item_alias = rte.refname;
-                            const call_name = self.ident(self.node(f.call).name);
-                            name.* = if (count == 1 and rte.aliased) item_alias else call_name;
+                            if (count == 1 and rte.aliased) name.* = item_alias else if (self.syntaxCall(f.call)) {
+                                var scratch: Name = .{};
+                                const label = self.figureColname(f.call, &scratch);
+                                name.* = .{ .len = @min(label.len, scratch.bytes.len) };
+                                @memcpy(name.bytes[0..name.len], label[0..name.len]);
+                            } else name.* = self.ident(self.node(f.call).name);
                             out.name = name.slice();
                         }
                     },
@@ -1428,6 +1449,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .at_zone => "timezone",
                 .case_expr => "case",
                 .coalesce => "coalesce",
+                .row_constructor => "row",
                 .nullif => "nullif",
                 .exists_subquery => "exists",
                 // A_Indirection: the last field name.
@@ -1711,6 +1733,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try self.binaryOperator(scope, id, "=");
                         return setType(n, R.BOOL, -1);
                     }
+                    if (self.node(n.a).kind == .row_constructor and self.node(n.b).kind == .row_constructor) return self.rowComparison(scope, n);
                     // Two whole rows compare with the record operators.
                     if (self.rule_rows and self.node(n.a).kind == .column and self.node(n.a).star and self.node(n.b).kind == .column and self.node(n.b).star) switch (n.op) {
                         .eq, .ne, .lt, .le, .gt, .ge => {
@@ -1776,6 +1799,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .case_expr => try self.caseExpr(scope, id),
                 .coalesce => try self.commonArgs(scope, id, n.b),
+                .row_constructor => {
+                    var item = n.b;
+                    while (item != none) : (item = self.node(item).next) try self.expr(scope, item);
+                    try setType(n, R.RECORD, -1);
+                },
                 .nullif => {
                     try self.binaryOperator(scope, id, "=");
                     try setType(n, typeOf(self.node(n.a)), typmodOf(self.node(n.a)));
@@ -1977,11 +2005,28 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const output = self.outputColumnExpr(block, column);
             if (output == none) return error.UnsupportedStatement;
             const inner = self.node(output);
-            if (inner.kind != .column or !inner.star or inner.level != 0) return error.UnsupportedStatement;
+            if (inner.kind == .row_constructor) {
+                // An anonymous record's fields are f1, f2, ...
+                if (name.len < 2 or types.lower(name[0]) != 'f') return error.UnsupportedStatement;
+                const position = std.fmt.parseInt(usize, name[1..], 10) catch return error.UnsupportedStatement;
+                if (position == 0) return error.UnsupportedStatement;
+                var member = inner.b;
+                for (1..position) |_| {
+                    if (member == none) return error.UnsupportedStatement;
+                    member = self.node(member).next;
+                }
+                if (member == none) return error.UnsupportedStatement;
+                return .{ .name = name, .oid = typeOf(self.node(member)), .typmod = typmodOf(self.node(member)) };
+            }
+            if (inner.kind != .column) return error.UnsupportedStatement;
             var inner_scope: Scope = .{};
-            try self.blockScope(block, null, true, &inner_scope);
-            if (inner.relation >= inner_scope.count) return error.UnsupportedStatement;
-            return self.entryField(&inner_scope, inner.relation, name, scratch);
+            try self.blockScope(block, level_scope, rte.kind == .cte or !reachesLevel(&level_scope.block.?.items[rte.item]), &inner_scope);
+            if (inner.star and inner.level == 0) {
+                if (inner.relation >= inner_scope.count) return error.UnsupportedStatement;
+                return self.entryField(&inner_scope, inner.relation, name, scratch);
+            }
+            // The column itself comes from another subquery or CTE.
+            return self.recordField(&inner_scope, output, name, scratch);
         }
 
         fn entryField(self: *const Self, scope: *const Scope, at: u8, name: []const u8, scratch: *Name) Error!Column {
@@ -2075,6 +2120,43 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(self.node(id), common, -1);
         }
 
+        fn castComposite(self: *const Self, n: *const ast.Node, out: *Composite) Error!void {
+            const find = self.env.composite orelse return error.UnsupportedStatement;
+            if (n.name.len == 0) return error.UnsupportedStatement;
+            const name = self.ident(n.name);
+            const schema = self.ident(n.qualifier);
+            if (!find(self.env.ptr, if (n.qualifier.len != 0) schema.slice() else null, name.slice(), out)) return error.UnsupportedStatement;
+        }
+
+        /// ROW(a, ...) op ROW(b, ...) (make_row_comparison_op's
+        /// RowCompareExpr: `=` and `<>` become AND / OR lists instead).
+        fn rowComparison(self: *Self, scope: *const Scope, n: *ast.Node) Error!void {
+            switch (n.op) {
+                .lt, .le, .gt, .ge => {},
+                else => return error.UnsupportedStatement,
+            }
+            const name = try opName(n);
+            var left: *u16 = &self.node(n.a).b;
+            var right: *u16 = &self.node(n.b).b;
+            while (left.* != none and right.* != none) {
+                try self.expr(scope, left.*);
+                try self.expr(scope, right.*);
+                const a = typeOf(self.node(left.*));
+                const b = typeOf(self.node(right.*));
+                if (a != R.RECORD or b != R.RECORD) {
+                    const signature = R.operator(name, a, b) orelse return error.UnsupportedStatement;
+                    try self.coerce(left, signature.args[0], -1);
+                    try self.coerce(right, signature.args[1], -1);
+                }
+                left = &self.node(left.*).next;
+                right = &self.node(right.*).next;
+            }
+            if (left.* != none or right.* != none) return error.UnsupportedStatement;
+            try setType(self.node(n.a), R.RECORD, -1);
+            try setType(self.node(n.b), R.RECORD, -1);
+            return setType(n, R.BOOL, -1);
+        }
+
         /// A cast coerce_type adds nothing for: its operand stands in its
         /// place, keeping the cast's COLLATE clause (`(c::text) COLLATE
         /// "C"` over a text column is the CollateExpr `(c COLLATE "C")`).
@@ -2094,7 +2176,29 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
         fn castExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
-            if (n.domain_cast or n.enum_cast or n.flat_record_cast) return error.UnsupportedStatement;
+            if (n.domain_cast or n.enum_cast) return error.UnsupportedStatement;
+            if (n.flat_record_cast or (n.cast_type == .unknown and !n.star and self.node(n.a).kind == .row_constructor)) {
+                // coerce_record_to_complex: each member to its field's type.
+                var composite: Composite = .{};
+                try self.castComposite(n, &composite);
+                const field_of = self.env.composite_field orelse return error.UnsupportedStatement;
+                try self.expr(scope, n.a);
+                var slot: *u16 = &self.node(n.a).b;
+                var index: usize = 0;
+                var field: Column = .{};
+                while (slot.* != none) : (index += 1) {
+                    if (!field_of(self.env.ptr, composite.oid, index, &field)) return error.UnsupportedStatement;
+                    const member = self.node(slot.*);
+                    // A record member is a value of the field's row type.
+                    if (field.oid == 0) {
+                        if (member.kind != .column or !member.star) return error.UnsupportedStatement;
+                    } else try self.coerceAs(slot, field.oid, field.typmod, true);
+                    slot = &self.node(slot.*).next;
+                }
+                if (field_of(self.env.ptr, composite.oid, index, &field)) return error.UnsupportedStatement;
+                n.flat_record_cast = true;
+                return setType(n, R.RECORD, -1);
+            }
             // `'literal'::unknown` is the literal (an unknown Const).
             if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(self.ident(n.name).slice(), "unknown")) {
                 try self.expr(scope, n.a);
@@ -2193,6 +2297,149 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (types.same(name.slice(), "localtime")) return R.TIME;
             if (types.same(name.slice(), "current_time")) return R.TIMETZ;
             return null;
+        }
+
+        /// The functions the grammar gives a syntax of their own
+        /// (COERCE_SQL_SYNTAX; AT TIME ZONE is a node kind).
+        const Syntax = enum { extract, overlaps, normalize, is_normalized, overlay, position, substring, trim, collation_for };
+
+        fn syntaxKind(self: *const Self, n: *const ast.Node) ?Syntax {
+            if (n.kind != .function or n.qualifier.len != 0 or n.name.quoted or n.star or n.distinct or n.window != none) return null;
+            switch (n.func) {
+                .overlaps => return .overlaps,
+                .is_normalized => return .is_normalized,
+                .pg_collation_for => return .collation_for,
+                .btrim, .ltrim, .rtrim => return .trim,
+                .strpos => return .position,
+                .none => {},
+                else => return null,
+            }
+            const name = self.ident(n.name);
+            if (types.same(name.slice(), "extract")) return .extract;
+            if (types.same(name.slice(), "normalize")) return .normalize;
+            if (types.same(name.slice(), "overlay")) return if (self.writtenWith(n.name, &.{"placing"})) .overlay else null;
+            if (types.same(name.slice(), "substring")) return if (self.writtenWith(n.name, &.{ "from", "for", "similar" })) .substring else null;
+            return null;
+        }
+
+        /// The call after `name` separates its first arguments by one of
+        /// `words` (`substring(x FROM 2)`), not by a comma.
+        fn writtenWith(self: *const Self, name: ast.Ident, words: []const []const u8) bool {
+            var tokens: lexer.Tokenizer = .{ .source = self.source, .position = name.span.start + name.span.len, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            while (true) {
+                const token = tokens.next() catch return false;
+                if (token.kind == .end) return false;
+                if (token.kind == .symbol) switch (token.symbol) {
+                    .lparen, .lbracket => depth += 1,
+                    .rparen, .rbracket => {
+                        depth -|= 1;
+                        if (depth == 0) return false;
+                    },
+                    .comma => if (depth == 1) return false,
+                    else => {},
+                };
+                if (depth != 1 or token.kind != .word) continue;
+                for (words) |word| if (std.ascii.eqlIgnoreCase(self.source[token.start..token.end], word)) return true;
+            }
+        }
+
+        /// Marks a function node syntaxFunction analyzed (`integer`).
+        const syntax_call = 4;
+
+        fn syntaxFunction(self: *Self, scope: *const Scope, id: u16, kind: Syntax) Error!bool {
+            const n = self.node(id);
+            var count: usize = 0;
+            var slot: *u16 = &n.b;
+            while (slot.* != none) : (count += 1) {
+                try self.expr(scope, slot.*);
+                slot = &self.node(slot.*).next;
+            }
+            if (count == 0) return error.UnsupportedStatement;
+            const second = self.node(n.b).next;
+            // The text or bytea variant.
+            const base: u32 = if (typeOf(self.node(n.b)) == R.BYTEA) R.BYTEA else R.TEXT;
+            const plan: struct { args: [4]u32, low: usize, high: usize, result: u32 } = switch (kind) {
+                .extract => .{ .args = .{ R.TEXT, 0, 0, 0 }, .low = 2, .high = 2, .result = R.NUMERIC },
+                .overlaps => .{ .args = @splat(0), .low = 4, .high = 4, .result = R.BOOL },
+                .normalize => .{ .args = .{ R.TEXT, R.TEXT, 0, 0 }, .low = 1, .high = 2, .result = R.TEXT },
+                .is_normalized => .{ .args = .{ R.TEXT, R.TEXT, 0, 0 }, .low = 1, .high = 2, .result = R.BOOL },
+                .overlay => .{ .args = .{ base, base, R.INT4, R.INT4 }, .low = 3, .high = 4, .result = base },
+                .position => .{ .args = .{ base, base, 0, 0 }, .low = 2, .high = 2, .result = R.INT4 },
+                .trim => .{ .args = .{ base, base, 0, 0 }, .low = if (base == R.BYTEA) 2 else 1, .high = 2, .result = base },
+                .collation_for => .{ .args = @splat(0), .low = 1, .high = 1, .result = R.TEXT },
+                .substring => blk: {
+                    if (second == none) return error.UnsupportedStatement;
+                    const from = typeOf(self.node(second));
+                    if (from == R.UNKNOWN or from == R.TEXT) {
+                        // substring(text, text): a plain call's display;
+                        // with an escape, SIMILAR ... ESCAPE.
+                        if (base != R.TEXT) return error.UnsupportedStatement;
+                        break :blk .{ .args = .{ R.TEXT, R.TEXT, R.TEXT, 0 }, .low = 2, .high = 3, .result = R.TEXT };
+                    }
+                    break :blk .{ .args = .{ base, R.INT4, R.INT4, 0 }, .low = 2, .high = 3, .result = base };
+                },
+            };
+            if (count < plan.low or count > plan.high) return error.UnsupportedStatement;
+            slot = &n.b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                if (plan.args[position] != 0) try self.coerce(slot, plan.args[position], -1);
+                slot = &self.node(slot.*).next;
+            }
+            switch (kind) {
+                .extract => switch (typeOf(self.node(second))) {
+                    R.DATE, R.TIME, R.TIMETZ, R.TIMESTAMP, R.TIMESTAMPTZ, R.INTERVAL => {},
+                    else => return error.UnsupportedStatement,
+                },
+                .overlaps => {
+                    // overlaps(start, end or length, start, end or length).
+                    const start = typeOf(self.node(n.b));
+                    switch (start) {
+                        R.TIME, R.TIMETZ, R.TIMESTAMP, R.TIMESTAMPTZ => {},
+                        else => return error.UnsupportedStatement,
+                    }
+                    var item = n.b;
+                    position = 0;
+                    while (item != none) : (item = self.node(item).next) {
+                        const oid = typeOf(self.node(item));
+                        if (oid != start and !(position % 2 == 1 and oid == R.INTERVAL and start != R.TIMETZ)) return error.UnsupportedStatement;
+                        position += 1;
+                    }
+                },
+                .collation_for => if (typeOf(self.node(n.b)) == R.UNKNOWN) return error.UnsupportedStatement,
+                else => {},
+            }
+            n.integer = if (kind == .substring and count == 2 and typeOf(self.node(self.node(n.b).next)) == R.TEXT) 0 else syntax_call;
+            try setType(n, plan.result, -1);
+            return true;
+        }
+
+        /// A FROM item's call that is not a plain function call: a value
+        /// function, one with a syntax of its own, COALESCE / NULLIF /
+        /// GREATEST / LEAST, or a CAST.
+        fn syntaxCall(self: *const Self, id: u16) bool {
+            const n = self.node(id);
+            return switch (n.kind) {
+                .coalesce, .nullif, .cast => true,
+                .function => n.func == .greatest or n.func == .least or self.valueFunction(n) != null or self.syntaxKind(n) != null,
+                else => false,
+            };
+        }
+
+        /// looks_like_function: func_expr_windowless accepts its text.
+        fn looksLikeFunction(self: *const Self, id: u16) bool {
+            const n = self.node(id);
+            if (n.collate_clause) return false;
+            return switch (n.kind) {
+                .coalesce, .nullif => true,
+                .function => switch (n.func) {
+                    .greatest, .least => true,
+                    .none, .current_database, .current_schema, .current_user, .session_user, .pg_collation_for, .btrim, .ltrim, .rtrim, .strpos => n.window == none,
+                    else => false,
+                },
+                else => false,
+            };
         }
 
         /// transformWindowFuncCall: a window function or an aggregate over
@@ -2302,6 +2549,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 n.column = if (n.typmod >= 0) @intCast(n.typmod + 1) else 0;
                 n.integer = 1;
                 return setType(n, oid, -1);
+            }
+            if (self.syntaxKind(n)) |kind| {
+                _ = try self.syntaxFunction(scope, id, kind);
+                return;
             }
             if (n.func == .json_constructor) return self.jsonConstructor(scope, id);
             if (n.func == .is_json) return self.jsonIsPredicate(scope, id);
@@ -2492,7 +2743,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (block.set_op != .none) return self.setOperation(index, &scope);
             if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
-                if (item.query != none) try self.query(item.query, &scope, true);
+                if (item.query != none) try self.query(item.query, &scope, !reachesLevel(item));
                 if (item.function != none) try self.fromFunction(@constCast(item), &scope);
             }
             // Scope again: subquery columns are typed now.
@@ -2550,6 +2801,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var call = item.function;
             while (call != none) : (call = self.node(call).next) {
                 const n = self.node(call);
+                if (self.syntaxCall(call)) {
+                    try self.expr(scope, call);
+                    if (typeOf(self.node(call)) == R.UNKNOWN) return error.UnsupportedStatement;
+                    continue;
+                }
                 if (n.kind != .function or n.func != .none or n.distinct or n.star or n.c != none or n.window != none or n.order != none or n.within_group) return error.UnsupportedStatement;
                 var arg = n.b;
                 var count: usize = 0;
@@ -3285,6 +3541,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (!self.flags.paren) try self.out.byte(')');
                     },
                     .binary, .like => {
+                        if (n.kind == .binary and self.node(n.a).kind == .row_constructor and self.node(n.b).kind == .row_constructor) {
+                            // RowCompareExpr.
+                            try self.add("(");
+                            try self.rowText(self.node(n.a).b);
+                            try self.add(" ");
+                            try self.add(try opName(n));
+                            try self.add(" ");
+                            try self.rowText(self.node(n.b).b);
+                            return self.add(")");
+                        }
                         if (!self.flags.paren) try self.out.byte('(');
                         try self.exprParen(n.a, true, id);
                         try self.add(" ");
@@ -3359,6 +3625,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try self.out.byte(')');
                     },
                     .cast => try self.cast(id, show_implicit),
+                    .row_constructor => try self.rowText(n.b),
                     .function => try self.function(id),
                     .at_zone => {
                         // get_func_sql_syntax: F_TIMEZONE_* (arguments
@@ -3470,8 +3737,127 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.subscripts(n.integer, self.node(n.b).next);
             }
 
+            /// get_func_sql_syntax.
+            fn syntaxText(self: *Printer, n: *const ast.Node, kind: Syntax) Error!void {
+                const first = n.b;
+                const second = self.node(first).next;
+                const third = if (second != none) self.node(second).next else none;
+                const fourth = if (third != none) self.node(third).next else none;
+                switch (kind) {
+                    .extract => {
+                        try self.add("EXTRACT(");
+                        var word: Name = .{};
+                        try self.wordOf(first, &word, false);
+                        try self.quote(word.slice());
+                        try self.add(" FROM ");
+                        try self.expr(second, false);
+                        try self.add(")");
+                    },
+                    .overlaps => {
+                        try self.add("((");
+                        try self.expr(first, false);
+                        try self.add(", ");
+                        try self.expr(second, false);
+                        try self.add(") OVERLAPS (");
+                        try self.expr(third, false);
+                        try self.add(", ");
+                        try self.expr(fourth, false);
+                        try self.add("))");
+                    },
+                    .is_normalized, .normalize => {
+                        const test_form = kind == .is_normalized;
+                        try self.add(if (test_form) "(" else "NORMALIZE(");
+                        try self.expr(first, false);
+                        if (test_form) try self.add(" IS");
+                        if (second != none) {
+                            try self.add(if (test_form) " " else ", ");
+                            var word: Name = .{};
+                            try self.wordOf(second, &word, true);
+                            try self.add(word.slice());
+                        }
+                        try self.add(if (test_form) " NORMALIZED)" else ")");
+                    },
+                    .collation_for => {
+                        try self.add("COLLATION FOR (");
+                        try self.expr(first, false);
+                        try self.add(")");
+                    },
+                    .overlay => {
+                        try self.add("OVERLAY(");
+                        try self.expr(first, false);
+                        try self.add(" PLACING ");
+                        try self.expr(second, false);
+                        try self.add(" FROM ");
+                        try self.expr(third, false);
+                        if (fourth != none) {
+                            try self.add(" FOR ");
+                            try self.expr(fourth, false);
+                        }
+                        try self.add(")");
+                    },
+                    .position => {
+                        // b_expr arguments: parenthesized.
+                        try self.add("POSITION((");
+                        try self.expr(second, false);
+                        try self.add(") IN (");
+                        try self.expr(first, false);
+                        try self.add("))");
+                    },
+                    .substring => {
+                        const similar = typeOf(self.node(second)) == R.TEXT;
+                        try self.add("SUBSTRING(");
+                        try self.expr(first, false);
+                        try self.add(if (similar) " SIMILAR " else " FROM ");
+                        try self.expr(second, false);
+                        if (third != none) {
+                            try self.add(if (similar) " ESCAPE " else " FOR ");
+                            try self.expr(third, false);
+                        }
+                        try self.add(")");
+                    },
+                    .trim => {
+                        try self.add(switch (n.func) {
+                            .ltrim => "TRIM(LEADING",
+                            .rtrim => "TRIM(TRAILING",
+                            else => "TRIM(BOTH",
+                        });
+                        if (second != none) {
+                            try self.add(" ");
+                            try self.expr(second, false);
+                        }
+                        try self.add(" FROM ");
+                        try self.expr(first, false);
+                        try self.add(")");
+                    },
+                }
+            }
+
+            /// The text of a keyword the parser keeps as a text literal
+            /// (EXTRACT's field, a normal form): a bare word folds.
+            fn wordOf(self: *const Printer, id: u16, out: *Name, upper: bool) Error!void {
+                const n = self.node(id);
+                if (n.kind != .text_literal or n.text.len > out.bytes.len) return error.UnsupportedStatement;
+                lexer.decodeQuoted(self.rules.source, n.text, &out.bytes);
+                out.len = n.text.len;
+                const start = n.text.start;
+                const quoted = start > 0 and (self.rules.source[start - 1] == '\'' or self.rules.source[start - 1] == '"');
+                for (out.bytes[0..out.len]) |*c| c.* = if (upper) std.ascii.toUpper(c.*) else if (quoted) c.* else types.lower(c.*);
+            }
+
+            /// `ROW(a, b)`: get_rule_expr's RowExpr.
+            fn rowText(self: *Printer, first: u16) Error!void {
+                try self.add("ROW(");
+                var item = first;
+                while (item != none) : (item = self.node(item).next) {
+                    if (item != first) try self.add(", ");
+                    try self.exprTop(item, true);
+                }
+                try self.add(")");
+            }
+
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
+                if (n.integer == syntax_call) if (self.rules.syntaxKind(n)) |kind| return self.syntaxText(n, kind);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
                 if (n.func == .json_constructor) return self.jsonConstructorText(id);
                 if (n.func == .is_json) return self.jsonIsText(id);
@@ -3926,6 +4312,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn cast(self: *Printer, id: u16, show_implicit: bool) Error!void {
                 const n = self.node(id);
                 if (n.distinct and !show_implicit) return self.exprParen(n.a, false, id);
+                if (n.flat_record_cast) {
+                    // ROW(...) made a composite type's value.
+                    var composite: Composite = .{};
+                    try self.rules.castComposite(n, &composite);
+                    try self.expr(n.a, true);
+                    try self.add("::");
+                    if (!composite.visible) {
+                        try self.quote(composite.schema.slice());
+                        try self.add(".");
+                    }
+                    return self.quote(composite.name.slice());
+                }
                 const inner = self.node(n.a);
                 if (self.literalCast(n)) {
                     // A constant: its own label, or the typmod'd type.
@@ -4683,6 +5081,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (!printer.flags.paren) try printer.out.byte(')');
         }
 
+        /// LATERAL as written: the subquery reads this level's items (an
+        /// aliased join group is marked LATERAL by the parser alone).
+        fn reachesLevel(item: *const Ast.FromItem) bool {
+            return item.lateral and !item.join_alias;
+        }
+
         fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
             const rte = &scope.rtes[at];
             const item = &block.items[rte.item];
@@ -4708,8 +5112,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         // only its FROM clause.
                         try self.joinGroupText(printer, rte.query, scope);
                     } else {
+                        if (reachesLevel(item)) try printer.add("LATERAL ");
                         try printer.out.byte('(');
-                        try self.printQuery(printer, rte.query, scope, true, null, true, printer.indent);
+                        try self.printQuery(printer, rte.query, scope, !reachesLevel(item), null, true, printer.indent);
                         try printer.out.byte(')');
                     }
                     print_alias = true;
@@ -4717,9 +5122,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .values => {
                     // A subquery that is a VALUES list: get_basic_select_query
                     // starts it with the pretty indent's space.
+                    if (reachesLevel(item)) try printer.add("LATERAL ");
                     try printer.out.byte('(');
                     if (printer.flags.indent) try printer.out.byte(' ');
-                    try self.valuesText(printer, rte.query);
+                    var values_scope: Scope = .{};
+                    try self.blockScope(&self.pool.queries[rte.query], scope, !reachesLevel(item), &values_scope);
+                    var inner: Printer = .{ .rules = self, .out = printer.out, .flags = printer.flags, .indent = printer.indent, .varprefix = true, .scope = &values_scope };
+                    try self.valuesText(&inner, rte.query);
                     try printer.out.byte(')');
                     print_alias = true;
                 },
@@ -5077,6 +5486,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// its name alone would not find it.
         fn fromCall(self: *const Self, printer: *Printer, call: u16) Error!void {
             const n = self.node(call);
+            if (self.syntaxCall(call)) {
+                // get_rule_expr_funccall: what does not look like a
+                // function call is wrapped in a CAST to its own type.
+                const inner = if (n.kind == .cast and typeOf(self.node(n.a)) == typeOf(n) and castTypmod(n) == typmodOf(self.node(n.a))) n.a else call;
+                if (self.looksLikeFunction(inner)) return printer.expr(inner, false);
+                try printer.add("CAST(");
+                try printer.expr(inner, false);
+                try printer.add(" AS ");
+                try formatType(typeOf(n), typmodOf(n), printer.out);
+                return printer.add(")");
+            }
             if (!self.builtinSrf(call)) {
                 var result: FromFunction = .{};
                 try self.userFunction(call, &result);
@@ -5405,8 +5825,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     if (position == count) return error.UnsupportedStatement;
                     if (self.node(slot.*).kind != .default_value) {
                         try self.expr(&scope, slot.*);
-                        const column = try self.targetColumn(&target, columns[position], trees[position]);
-                        try self.coerceAs(slot, column.oid, column.typmod, true);
+                        const value = self.node(slot.*);
+                        if (trees[position] == none and value.kind == .column and value.star) {
+                            // A whole row into a column of its row type.
+                            if (env.column(env.ptr, &target, columns[position]).oid != 0) return error.UnsupportedStatement;
+                        } else {
+                            const column = try self.targetColumn(&target, columns[position], trees[position]);
+                            try self.coerceAs(slot, column.oid, column.typmod, true);
+                        }
                     }
                     slot = &self.node(slot.*).next;
                 }
@@ -5461,7 +5887,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     while (item != none) : (item = self.node(item).next) {
                         if (!first) try out.byte(',');
                         first = false;
-                        try printer.expr(item, false);
+                        try printer.exprTop(item, false);
                     }
                     try out.byte(')');
                 }
@@ -5472,7 +5898,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 while (item != none) : (item = self.node(item).next) {
                     if (!first) try out.add(", ");
                     first = false;
-                    try printer.expr(item, false);
+                    try printer.exprTop(item, false);
                 }
                 try out.byte(')');
             }

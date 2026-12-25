@@ -34348,7 +34348,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -34520,6 +34520,69 @@ pub fn Database(comptime config: Config) type {
             _ = ptr;
             const routine: *const RC.Routine = @ptrFromInt(function.handle);
             return .{ .name = routine.out_names[index].slice(), .oid = routine.out_oids[index], .typmod = routine.out_typmods[index] };
+        }
+
+        /// The composite type (or relation's row type) `name` finds.
+        fn deparseComposite(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Composite) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const self = scope.db;
+            var path: [routine_path_capacity]u32 = undefined;
+            var count = self.scopePath(scope, false, &path);
+            if (schema) |qualifier| {
+                path[0] = namespaceFor(&self.catalog, qualifier, scope.snap) orelse return false;
+                count = 1;
+            }
+            for (path[0..count]) |namespace| {
+                var oid: u32 = 0;
+                var own: []const u8 = "";
+                if (self.catalog_objects.byName(.composite_type, namespace, name, scope.snap)) |index| {
+                    oid = self.catalog_objects.items[index].oid;
+                    own = self.catalog_objects.items[index].name.slice();
+                } else if (self.catalog.findIn(namespace, name, scope.snap)) |found| {
+                    if (found.kind == 'S') return false;
+                    const table = &self.tables[found.slot];
+                    if (!row_types.hasRowType(table.relkind)) return false;
+                    oid = row_types.rowTypeOf(table.oid);
+                    own = table.name.slice();
+                } else if (self.catalog_objects.userTypeNameTaken(namespace, name, scope.snap)) return false else continue;
+                const space = self.namespaceName(namespace);
+                out.* = .{ .oid = oid, .visible = if (scope.stored_form) namespace == catalog_module.public_namespace else schema == null or self.pathFindsType(scope, namespace, own) };
+                if (own.len > out.name.bytes.len or space.len > out.schema.bytes.len) return false;
+                @memcpy(out.name.bytes[0..own.len], own);
+                out.name.len = @intCast(own.len);
+                @memcpy(out.schema.bytes[0..space.len], space);
+                out.schema.len = @intCast(space.len);
+                return true;
+            }
+            return false;
+        }
+
+        /// TypeIsVisible: no schema before `namespace` on the scope's path
+        /// holds a type or relation of that name.
+        fn pathFindsType(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.scopePath(scope, false, &path);
+            for (path[0..count]) |candidate| {
+                if (candidate == namespace) return true;
+                if (self.catalog_objects.userTypeNameTaken(candidate, name, scope.snap)) return false;
+                if (self.catalog.findIn(candidate, name, scope.snap)) |found| if (found.kind != 'S') return false;
+            }
+            return false;
+        }
+
+        /// Field `index` of composite type `oid` (an OID of 0: a composite
+        /// field); false past the last one.
+        fn deparseCompositeField(ptr: *const anyopaque, oid: u32, index: usize, out: *RU.Column) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const layout = compositeLayoutHook(@constCast(scope.db), oid) orelse return false;
+            var fields: CO.CompositeFields = .{ .bytes = layout };
+            var position: usize = 0;
+            while (fields.next()) |item| : (position += 1) {
+                if (position != index) continue;
+                out.* = if (types.typeFromOid(item.oid) == null) .{} else .{ .oid = item.oid, .typmod = item.typmod };
+                return true;
+            }
+            return false;
         }
 
         /// The domain an unqualified type name finds on the scope's path
