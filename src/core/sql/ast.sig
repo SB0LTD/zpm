@@ -2079,6 +2079,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// Its first query block: the binder's second parse takes the
             /// blocks of the first, which expandRelations expanded.
             dml_block: u16 = 0,
+            /// The body has a WITH list of its own before the
+            /// data-modifying statement; its blocks end at `dml_end`.
+            dml_with: bool = false,
+            dml_end: u16 = 0,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.

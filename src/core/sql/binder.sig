@@ -20272,6 +20272,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
+                if (cte.dml_with) return failAt(context, error.UnsupportedStatement, identStart(cte.name)).message("a WITH list before a data-modifying statement in WITH is not supported", .{}).raise();
                 if (cte.dml == .merge) try mergeCte(context, cte, name.slice());
                 try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
@@ -20507,9 +20508,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// Whether the data-modifying body of `cte` names `name` as an
         /// unqualified FROM item of one of its query blocks.
         fn dmlReadsItself(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!bool {
-            const first = context.pool.query_len;
-            _ = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
-            for (context.pool.queries[first..context.pool.query_len]) |*block| {
+            const first = if (cte.dml_with) cte.dml_block else context.pool.query_len;
+            if (!cte.dml_with) _ = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            for (context.pool.queries[first..if (cte.dml_with) cte.dml_end else context.pool.query_len]) |*block| {
                 for (block.items[0..block.item_count]) |*item| {
                     if (item.schema != null or item.query != none) continue;
                     const item_name = toName(context, item.name);

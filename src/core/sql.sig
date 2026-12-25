@@ -25690,7 +25690,7 @@ pub fn Database(comptime config: Config) type {
             const cte_count = pool.queries[top].cte_count;
             for (0..cte_count) |position| {
                 const cte = pool.queries[top].ctes[position];
-                if ((cte.dml != .update and cte.dml != .delete) or cte.dml_nested) continue;
+                if ((cte.dml != .update and cte.dml != .delete) or cte.dml_nested or cte.dml_with) continue;
                 // Only the target's name and shape are kept: the nested
                 // parse's nodes and blocks are dropped (the binder parses
                 // the entry again).
@@ -38266,6 +38266,58 @@ pub fn Database(comptime config: Config) type {
                 .hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.", .{}).raise();
         }
 
+        /// Whether a data-modifying WITH entry that only the DO UPDATE's SET
+        /// or WHERE reads changed the conflicting row. PostgreSQL runs such
+        /// an entry while it evaluates them, after the INSERT found and
+        /// locked the row; ExecUpdate then finds the row modified by its own
+        /// command (TM_SelfModified) and skips it. The entries run first
+        /// here. Told apart for an INSERT of one row: a row a later
+        /// proposed row meets again stays 21000.
+        noinline fn conflictEntryWrote(self: *Self, insert: *const B.Insert, table_index: usize, version: u32, snap: Snapshot) bool {
+            const plans = &self.workspace.plans;
+            const nodes = &self.workspace.pool().nodes;
+            if (insert.plan != ast.none or (insert.rows != ast.none and nodes[insert.rows].next != ast.none)) return false;
+            for (plans.dml[0..plans.dml_len]) |*dml| if (dml.* == .insert and &dml.insert == insert) return false;
+            const table = &self.tables[table_index];
+            const creation = table.versions[version].pendingCreation() orelse return false;
+            if (!snap.own(creation.tx) or creation.cid != snap.cid) return false;
+            // The row was there before the statement.
+            if (S.visibleAt(table, table.versions[version].rowSlot(), snap) == null) return false;
+            if (insert.rows != ast.none and self.readsModifyingEntry(insert.rows)) return false;
+            for (&insert.values) |id| if (insert.rows == ast.none and self.readsModifyingEntry(id)) return false;
+            const update = &insert.conflict.update;
+            if (self.readsModifyingEntry(update.where)) return true;
+            for (update.values[0..table.column_count]) |id| if (self.readsModifyingEntry(id)) return true;
+            return false;
+        }
+
+        /// Whether an expression's subqueries read a data-modifying WITH
+        /// entry (directly, or through derived tables and WITH queries).
+        fn readsModifyingEntry(self: *const Self, id: u16) bool {
+            const plans = &self.workspace.plans;
+            const nodes = &self.workspace.pool().nodes;
+            var at = id;
+            while (at != ast.none) : (at = nodes[at].next) {
+                const n = &nodes[at];
+                switch (n.kind) {
+                    .scalar_subquery, .exists_subquery, .in_subquery => if (n.integer >= 0 and n.integer < plans.len and self.planReadsModifyingEntry(@intCast(n.integer), 0)) return true,
+                    else => {},
+                }
+                if (self.readsModifyingEntry(n.a) or self.readsModifyingEntry(n.b) or self.readsModifyingEntry(n.c)) return true;
+            }
+            return false;
+        }
+
+        fn planReadsModifyingEntry(self: *const Self, id: u16, depth: usize) bool {
+            const plans = &self.workspace.plans;
+            const p = &plans.items[id];
+            if (p.dml != B.no_dml) return true;
+            if (depth > config.subqueries) return false;
+            for ([_]u16{ p.left, p.right }) |branch| if (p.set_op != .none and branch != ast.none and self.planReadsModifyingEntry(branch, depth + 1)) return true;
+            for (p.sources[0..p.source_count]) |*source| if (source.plan != ast.none and self.planReadsModifyingEntry(source.plan, depth + 1)) return true;
+            return false;
+        }
+
         fn conflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
             const table = &self.tables[table_index];
             const entry = &table.versions[version];
@@ -38677,6 +38729,7 @@ pub fn Database(comptime config: Config) type {
                 if (try self.arbiterTaken(slot, table_index, arbiter, &cells, snap)) |version| switch (conflict.action) {
                     .nothing, .none => return 0,
                     .update => {
+                        if (self.workspace.plans.dml_len != 0 and self.conflictEntryWrote(insert, table_index, version, snap)) return 0;
                         if (table_index == insert.table) return self.conflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                         return self.routedConflictUpdate(slot, ctx, table_index, &conflict.update, version, &cells, snap);
                     },
