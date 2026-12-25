@@ -61008,6 +61008,30 @@ pub fn Database(comptime config: Config) type {
             where: u16 = ast.none,
         };
 
+        /// The unqualified relations of a temporary view's definition (the
+        /// blocks from `first` on) that the session's temporary schema
+        /// holds, named through pg_temp: the rewritten statement no longer
+        /// tells whose text a name comes from (storedNamespace's rule).
+        noinline fn qualifyTemporary(self: *Self, text: *RewriteText, first: usize, temporary: u32) Error!void {
+            const pool = self.workspace.pool();
+            var qualifier: ?ast.Ident = null;
+            for (pool.queries[first..pool.query_len]) |*block| {
+                items: for (block.items[0..block.item_count]) |*item| {
+                    if (item.schema != null or item.query != ast.none or item.function != ast.none or item.name.len == 0) continue;
+                    const name = identName(text.bytes[0..text.len], item.name);
+                    for (pool.queries[first..pool.query_len]) |*other| for (other.ctes[0..other.cte_count]) |*cte| {
+                        if (types.same(identName(text.bytes[0..text.len], cte.name).slice(), name.slice())) continue :items;
+                    };
+                    if (self.catalog.findIn(temporary, name.slice(), self.routine_snap) == null) continue;
+                    if (qualifier == null) qualifier = try text.ident("pg_temp");
+                    item.schema = qualifier;
+                    if (block.from) |*from| if (block.item_count == 1) {
+                        from.schema = qualifier;
+                    };
+                }
+            }
+        }
+
         /// PostgreSQL's view_query_is_auto_updatable over the stored
         /// definition, parsed into the pool from `text`.
         fn viewShape(self: *Self, view: usize, text: *RewriteText, for_columns: bool) Error!ViewShape {
@@ -61015,7 +61039,10 @@ pub fn Database(comptime config: Config) type {
             _ = try text.add(" ");
             const start = try text.add(table.query.slice());
             const pool = self.workspace.pool();
+            const first = pool.query_len;
             const query = try P.parseQueryAt(text.bytes[0..text.len], start, text.len, pool);
+            const temporary = self.ownTempNamespace();
+            if (temporary != 0 and table.namespace == temporary) try self.qualifyTemporary(text, first, temporary);
             const q = &pool.queries[query];
             if (q.distinct or q.distinct_on_count != 0) return self.viewError(view_details.distinct);
             if (q.group_count != 0 or q.grouping_sets != ast.none or q.rollup) return self.viewError(view_details.group);
