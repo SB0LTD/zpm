@@ -597,7 +597,7 @@ fn protocol() !void {
 const Files = struct {
     const Entry = struct { name: [32]u8 = undefined, name_len: usize = 0, bytes: [8192]u8 = undefined, len: usize = 0, used: bool = false };
     const Open = struct { entry: usize = 0, at: usize = 0, live: bool = false };
-    var entries: [10]Entry = @splat(.{});
+    var entries: [12]Entry = @splat(.{});
     var handles: [4]Open = @splat(.{});
     var chunk: usize = 7;
     var opens: usize = 0;
@@ -734,6 +734,80 @@ fn progress() !void {
     }
     _ = try a.query("SELECT count(*) FROM pg_stat_progress_copy");
     try check(a.session.result.row(0)[0].integer == 0);
+    try quiet(store);
+}
+
+/// The response tags of one simple COPY: `notices` NoticeResponses, then
+/// `last` ('C' or 'E'), then ReadyForQuery.
+fn noticesBefore(bytes: []const u8, notices: usize, last: u8) !void {
+    var frames: Frames = .{ .bytes = bytes };
+    for (0..notices) |_| try check(((try frames.next()) orelse return error.CopyContractFailed).tag == 'N');
+    try check(((try frames.next()) orelse return error.CopyContractFailed).tag == last);
+    try check(((try frames.next()) orelse return error.CopyContractFailed).tag == 'Z');
+    try check((try frames.next()) == null);
+}
+
+/// Messages raised by a server-file COPY arrive in its own response, before
+/// CommandComplete or the error (copy.sql's progress trigger).
+fn fileNotices() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    store.database.setLargeObjectFiles(Files.access);
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    const b = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    b.* = .{ .connection = .{ .store = store, .id = 2 } };
+    try a.startup();
+    try b.startup();
+    _ = try a.query("CREATE TABLE n (id INTEGER PRIMARY KEY, label TEXT)");
+    _ = try a.query("CREATE FUNCTION told() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF TG_LEVEL = 'ROW' THEN RAISE NOTICE 'row %', NEW.id; RETURN NEW; END IF; RAISE INFO 'done'; RETURN NULL; END$$");
+    _ = try a.query("CREATE TRIGGER told_row BEFORE INSERT ON n FOR EACH ROW EXECUTE FUNCTION told()");
+    _ = try a.query("CREATE TRIGGER told_end AFTER INSERT ON n FOR EACH STATEMENT EXECUTE FUNCTION told()");
+
+    // Row and statement triggers.
+    Files.put("/data/n", "1\ta\n2\tb\n");
+    var bytes = try a.query("COPY n FROM '/data/n'");
+    try noticesBefore(bytes, 3, 'C');
+    try check(equal(tagOf(bytes).?, "COPY 2"));
+    try check(equal(noticeField(bytes, 0, 'M').?, "row 1") and equal(noticeField(bytes, 1, 'M').?, "row 2"));
+    try check(equal(noticeField(bytes, 2, 'M').?, "done") and equal(noticeField(bytes, 2, 'S').?, "INFO"));
+    try noticesBefore(try a.query("DELETE FROM n"), 0, 'C');
+
+    // ON_ERROR IGNORE's summary.
+    Files.put("/data/n", "x\ta\n3\tb\n");
+    bytes = try a.query("COPY n FROM '/data/n' (on_error ignore)");
+    try noticesBefore(bytes, 3, 'C');
+    try check(equal(tagOf(bytes).?, "COPY 1"));
+    var summary = false;
+    for (0..3) |index| summary = summary or equal(noticeField(bytes, index, 'M').?, "1 row was skipped due to data type incompatibility");
+    try check(summary);
+
+    // An error after a row's NOTICE: the NOTICE first, nothing left over.
+    Files.put("/data/n", "4\ta\nx\tb\n");
+    bytes = try a.query("COPY n FROM '/data/n'");
+    try noticesBefore(bytes, 1, 'E');
+    try check(equal(sqlstate(bytes).?, "22P02") and equal(noticeField(bytes, 0, 'M').?, "row 4"));
+    try noticesBefore(try a.query("DELETE FROM n"), 0, 'C');
+
+    // A parked row: every message once the COPY ends.
+    Files.put("/data/n", "5\ta\n6\tb\n");
+    _ = try a.query("BEGIN");
+    _ = try a.query("INSERT INTO n VALUES (6, 'a')");
+    var reply = try b.handle(frame(&message, 'Q', "COPY n FROM '/data/n'\x00"));
+    try check(reply.blocked and reply.written == 0);
+    _ = try a.query("ROLLBACK");
+    try check(b.connection.wakeReady());
+    reply = try b.handle("");
+    bytes = output[0..reply.written];
+    try check(equal(tagOf(bytes).?, "COPY 2"));
+    try check(equal(noticeField(bytes, 0, 'M').?, "row 5"));
+    try noticesBefore(try b.query("DELETE FROM n WHERE id = 99"), 0, 'C');
+
+    // TO 'file': what the query's functions raise.
+    _ = try a.query("CREATE FUNCTION tell() RETURNS INTEGER LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 'told'; RETURN 1; END$$");
+    bytes = try a.query("COPY (SELECT tell()) TO '/out/n'");
+    try noticesBefore(bytes, 1, 'C');
+    try check(equal(tagOf(bytes).?, "COPY 1") and equal(Files.get("/out/n"), "1\n"));
     try quiet(store);
 }
 
@@ -1384,6 +1458,7 @@ pub fn main(init: std.process.Init) !void {
     try protocol();
     try files();
     try progress();
+    try fileNotices();
     try copyFramesStartClean();
     try wideSlots();
     try postgresSemantics();
