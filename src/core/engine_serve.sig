@@ -474,6 +474,11 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             if (token < max_vocabulary) self.seen.set(token);
         }
 
+        const Word = @TypeOf(@as(std.StaticBitSet(max_vocabulary), undefined).masks[0]);
+        fn has(self: *const Self, id: usize) bool {
+            return self.seen.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word)) & 1 != 0;
+        }
+
         pub fn pick(self: *Self, logits: []const f32) error{InvalidLogits}!u32 {
             const settings = self.settings;
             const n = @min(logits.len, max_vocabulary);
@@ -482,16 +487,23 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             const wanted: usize = if (settings.temperature == 0) 1 else settings.top_k;
             var count: usize = 0;
             var repeated: usize = 0;
-            if (penalize) for (0..n) |id| if (self.seen.isSet(id)) {
-                self.ids[count] = @intCast(id);
-                self.values[count] = logits[id];
-                self.repeated[count] = @intCast(count);
-                count += 1;
+            // `isSet` takes the set by value: asking it for every token of a
+            // vocabulary copied gigabytes. The words are read in place.
+            if (penalize) for (&self.seen.masks, 0..) |word, w| {
+                var left = word;
+                while (left != 0) : (left &= left - 1) {
+                    const id = w * @bitSizeOf(Word) + @ctz(left);
+                    if (id >= n) break;
+                    self.ids[count] = @intCast(id);
+                    self.values[count] = logits[id];
+                    self.repeated[count] = @intCast(count);
+                    count += 1;
+                }
             };
             repeated = count;
             if (wanted == 0 or wanted > 1024 or wanted >= n) {
                 for (logits[0..n], 0..) |value, id| {
-                    if (penalize and self.seen.isSet(id)) continue;
+                    if (penalize and self.has(id)) continue;
                     self.ids[count] = @intCast(id);
                     self.values[count] = value;
                     count += 1;
@@ -505,7 +517,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                 for (logits[0..n], 0..) |value, id| {
                     if (value != value) broken = true;
                     if (size == wanted and !(value > heap[0])) continue;
-                    if (penalize and self.seen.isSet(id)) continue;
+                    if (penalize and self.has(id)) continue;
                     if (size < wanted) {
                         size += 1;
                         rise(heap[0..size], heap_ids[0..size], value, @intCast(id));
