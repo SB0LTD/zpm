@@ -79,6 +79,8 @@ pub fn Routines(comptime config: types.Config) type {
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
+        /// Types of one TRANSFORM clause (54000 beyond).
+        pub const transform_capacity: usize = 8;
 
         /// A declared parameter: its mode ('i' IN, 'o' OUT, 'b' INOUT, 'v'
         /// VARIADIC, 't' a RETURNS TABLE column) and DEFAULT text.
@@ -168,6 +170,9 @@ pub fn Routines(comptime config: types.Config) type {
             /// WINDOW (prokind 'w'): only a CREATE OR REPLACE over a
             /// function of another kind is answered (its 42809).
             window: bool = false,
+            /// TRANSFORM FOR TYPE t [, ...]: each type's text (protrftypes).
+            transforms: [transform_capacity]Span = undefined,
+            transform_count: usize = 0,
             settings: [RC.arg_bytes]u8 = @splat(0),
             settings_len: usize = 0,
             setting_count: usize = 0,
@@ -1588,6 +1593,18 @@ pub fn Routines(comptime config: types.Config) type {
                         try cursor.advance();
                         continue;
                     }
+                    if (try cursor.take("transform")) {
+                        if (out.transform_count != 0) return error.Syntax;
+                        while (true) {
+                            try cursor.expect("for");
+                            try cursor.expect("type");
+                            if (out.transform_count == out.transforms.len) return error.ProgramLimitExceeded;
+                            out.transforms[out.transform_count] = try transformType(cursor);
+                            out.transform_count += 1;
+                            if (!try cursor.takeSymbol(.comma)) break;
+                        }
+                        continue;
+                    }
                     return error.UnsupportedStatement;
                 } else return error.Syntax;
             }
@@ -1632,6 +1649,49 @@ pub fn Routines(comptime config: types.Config) type {
             if (language and out.language == internal_language and internalBody(out.body.slice()) == null) return error.UndefinedFunction;
             if (!language and !out.sql_body) return error.InvalidFunctionDefinition;
             try validateSignature(out);
+        }
+
+        /// A TRANSFORM clause's type name (func_type: words, a schema, a
+        /// modifier and array bounds) as its span of the statement.
+        fn transformType(cursor: *Cursor) Error!Span {
+            var span: Span = .{ .start = cursor.start() };
+            if (cursor.current.kind != .word and cursor.current.kind != .quoted_word) return error.Syntax;
+            const double = cursor.is("double");
+            const varying = cursor.is("character") or cursor.is("char") or cursor.is("bit");
+            const zoned = cursor.is("time") or cursor.is("timestamp");
+            span.end = cursor.after();
+            try cursor.advance();
+            if ((double and cursor.is("precision")) or (varying and cursor.is("varying"))) {
+                span.end = cursor.after();
+                try cursor.advance();
+            } else if (cursor.symbol(.dot)) {
+                try cursor.advance();
+                if (cursor.current.kind != .word and cursor.current.kind != .quoted_word) return error.Syntax;
+                span.end = cursor.after();
+                try cursor.advance();
+            }
+            if (try cursor.takeSymbol(.lparen)) {
+                while (!cursor.symbol(.rparen)) {
+                    if (cursor.current.kind == .end) return error.Syntax;
+                    try cursor.advance();
+                }
+                span.end = cursor.after();
+                try cursor.advance();
+            }
+            if (zoned and (cursor.is("with") or cursor.is("without"))) {
+                try cursor.advance();
+                try cursor.expect("time");
+                if (!cursor.is("zone")) return error.Syntax;
+                span.end = cursor.after();
+                try cursor.advance();
+            }
+            while (try cursor.takeSymbol(.lbracket)) {
+                if (cursor.current.kind == .integer) try cursor.advance();
+                if (!cursor.symbol(.rbracket)) return error.Syntax;
+                span.end = cursor.after();
+                try cursor.advance();
+            }
+            return span;
         }
 
         fn sqlBody(cursor: *Cursor, out: *CreateRoutine) Error!void {
