@@ -11,6 +11,7 @@ pub const input = @import("input.sig");
 pub const unicode = @import("unicode.sig");
 pub const demo_page = @import("demo_page.sig");
 pub const widgets = @import("widgets/widgets.sig");
+pub const rich = @import("rich/root.sig");
 
 test {
     _ = canvas;
@@ -25,4 +26,5 @@ test {
     _ = @import("face.sig");
     _ = @import("kit_test.sig");
     _ = widgets;
+    _ = rich;
 }

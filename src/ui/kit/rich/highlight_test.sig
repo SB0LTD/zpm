@@ -160,7 +160,7 @@ test "one hostile line of 1 MiB takes linear time" {
         worst = @max(worst, ms);
     };
     std.debug.print("highlight: slowest 1 MiB line {d:.1} ms\n", .{worst});
-    try t.expect(worst < 1500);
+    try t.expect(worst < @as(f64, if (@import("builtin").mode == .debug) 15_000 else 1500));
 }
 
 test "timing: 200 KB of code" {

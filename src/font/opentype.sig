@@ -84,6 +84,9 @@ pub const Font = struct {
         return f;
     }
 
+    inline fn u8at(f: *const Font, off: u32) u8 {
+        return if (off < f.data.len) f.data[off] else 0;
+    }
     inline fn u16at(f: *const Font, off: u32) u16 {
         if (off + 2 > f.data.len) return 0;
         return std.mem.readInt(u16, f.data[off..][0..2], .big);
@@ -170,63 +173,38 @@ pub const Font = struct {
         const nc: u32 = @intCast(ncont);
         if (nc == 0) return;
         const npts: u32 = @as(u32, f.u16at(base + 10 + 2 * (nc - 1))) + 1;
-        if (npts > 512) return;
         const inslen = f.u16at(base + 10 + 2 * nc);
-        var p: u32 = base + 12 + 2 * nc + inslen;
-        var flags: [512]u8 = undefined;
-        var xs: [512]i16 = undefined;
-        var ys: [512]i16 = undefined;
+        const flags: u32 = base + 12 + 2 * nc + inslen;
+        // The flags say where the x and y coordinates behind them start.
+        var p = flags;
+        var x_len: u32 = 0;
+        var y_len: u32 = 0;
         var i: u32 = 0;
         while (i < npts) {
-            const fl = f.data[p];
+            if (p >= f.data.len) return;
+            const fl = f.u8at(p);
             p += 1;
-            flags[i] = fl;
-            i += 1;
+            var n: u32 = 1;
             if (fl & 8 != 0) {
-                var rep = f.data[p];
+                n += f.u8at(p);
                 p += 1;
-                while (rep > 0 and i < npts) : (rep -= 1) {
-                    flags[i] = fl;
-                    i += 1;
-                }
             }
+            n = @min(n, npts - i);
+            i += n;
+            x_len += n * coordSize(fl, 2, 16);
+            y_len += n * coordSize(fl, 4, 32);
         }
-        var v: i16 = 0;
-        i = 0;
-        while (i < npts) : (i += 1) {
-            const fl = flags[i];
-            if (fl & 2 != 0) {
-                const d: i16 = f.data[p];
-                p += 1;
-                v += if (fl & 16 != 0) d else -d;
-            } else if (fl & 16 == 0) {
-                v +%= f.i16at(p);
-                p += 2;
-            }
-            xs[i] = v;
-        }
-        v = 0;
-        i = 0;
-        while (i < npts) : (i += 1) {
-            const fl = flags[i];
-            if (fl & 4 != 0) {
-                const d: i16 = f.data[p];
-                p += 1;
-                v += if (fl & 32 != 0) d else -d;
-            } else if (fl & 32 == 0) {
-                v +%= f.i16at(p);
-                p += 2;
-            }
-            ys[i] = v;
-        }
+        if (@as(usize, p) + x_len + y_len > f.data.len) return;
         const saved = path.xform;
         path.xform = xf;
         defer path.xform = saved;
+        var points = Points{ .f = f, .flag_at = flags, .x_at = p, .y_at = p + x_len };
         var start: u32 = 0;
         var c: u32 = 0;
         while (c < nc) : (c += 1) {
             const end: u32 = f.u16at(base + 10 + 2 * c);
-            emitContour(path, flags[start .. end + 1], xs[start .. end + 1], ys[start .. end + 1]);
+            if (end >= npts or end < start) return;
+            emitContour(path, &points, end + 1 - start);
             start = end + 1;
         }
     }
@@ -361,10 +339,11 @@ pub const Font = struct {
     /// Pair kerning in font units (negative tightens).
     pub fn kerning(f: *const Font, left: u16, right: u16) i16 {
         for (f.kern_lookups[0..f.kern_lookup_count]) |lookup| {
-            var ltype = f.u16at(lookup);
             const nsub = f.u16at(lookup + 4);
             var s: u32 = 0;
             while (s < nsub) : (s += 1) {
+                // (each subtable of an extension lookup says its own type)
+                var ltype = f.u16at(lookup);
                 var sub = lookup + f.u16at(lookup + 6 + 2 * s);
                 if (ltype == 9) { // Extension
                     ltype = f.u16at(sub + 2);
@@ -507,53 +486,96 @@ fn f2dot14(v: i16) f32 {
     return @as(f32, @floatFromInt(v)) / 16384.0;
 }
 
-/// TrueType contour → path, handling off-curve runs (implied midpoints).
-fn emitContour(path: anytype, flags: []const u8, xs: []const i16, ys: []const i16) void {
-    const n = flags.len;
-    if (n == 0) return;
-    const onc = struct {
-        fn f(fl: u8) bool {
-            return fl & 1 != 0;
-        }
-    }.f;
-    // Start at an on-curve point (or the midpoint of two off-curve points).
-    var first: usize = 0;
-    while (first < n and !onc(flags[first])) first += 1;
-    var sx: f32 = undefined;
-    var sy: f32 = undefined;
-    if (first == n) {
-        sx = (@as(f32, @floatFromInt(xs[0])) + @as(f32, @floatFromInt(xs[n - 1]))) / 2;
-        sy = (@as(f32, @floatFromInt(ys[0])) + @as(f32, @floatFromInt(ys[n - 1]))) / 2;
-        first = 0;
-    } else {
-        sx = @floatFromInt(xs[first]);
-        sy = @floatFromInt(ys[first]);
-    }
-    path.moveTo(sx, sy);
-    var have_ctrl = false;
-    var cx: f32 = 0;
-    var cy: f32 = 0;
-    var k: usize = 1;
-    while (k <= n) : (k += 1) {
-        const idx = (first + k) % n;
-        const px: f32 = @floatFromInt(xs[idx]);
-        const py: f32 = @floatFromInt(ys[idx]);
-        if (onc(flags[idx])) {
-            if (have_ctrl) path.quadTo(cx, cy, px, py) else path.lineTo(px, py);
-            have_ctrl = false;
-        } else {
-            if (have_ctrl) {
-                const mx = (cx + px) / 2;
-                const my = (cy + py) / 2;
-                path.quadTo(cx, cy, mx, my);
+/// Bytes a coordinate takes: `short` is the flag of a one-byte step, `same`
+/// that of an unchanged one.
+fn coordSize(fl: u8, short: u8, same: u8) u32 {
+    return if (fl & short != 0) 1 else if (fl & same != 0) 0 else 2;
+}
+
+/// Reads a simple glyph's points one after another. A copy reads on from the
+/// same point, so a glyph of any size needs no buffer.
+const Points = struct {
+    f: *const Font,
+    flag_at: u32,
+    x_at: u32,
+    y_at: u32,
+    flag: u8 = 0,
+    repeat: u8 = 0,
+    x: i16 = 0,
+    y: i16 = 0,
+
+    const Point = struct { on: bool, x: f32, y: f32 };
+
+    fn next(p: *Points) Point {
+        if (p.repeat > 0) p.repeat -= 1 else {
+            p.flag = p.f.u8at(p.flag_at);
+            p.flag_at += 1;
+            if (p.flag & 8 != 0) {
+                p.repeat = p.f.u8at(p.flag_at);
+                p.flag_at += 1;
             }
-            cx = px;
-            cy = py;
-            have_ctrl = true;
+        }
+        p.x +%= p.step(&p.x_at, 2, 16);
+        p.y +%= p.step(&p.y_at, 4, 32);
+        return .{ .on = p.flag & 1 != 0, .x = @floatFromInt(p.x), .y = @floatFromInt(p.y) };
+    }
+
+    fn step(p: *const Points, at: *u32, short: u8, same: u8) i16 {
+        const from = at.*;
+        const size = coordSize(p.flag, short, same);
+        at.* += size;
+        if (size == 0) return 0;
+        if (size == 2) return p.f.i16at(from);
+        const d: i16 = p.f.u8at(from);
+        return if (p.flag & same != 0) d else -d;
+    }
+};
+
+/// The next `n` points as a contour → path, handling off-curve runs (implied
+/// midpoints). `points` stands behind them afterwards.
+fn emitContour(path: anytype, points: *Points, n: u32) void {
+    // Start at an on-curve point, or else between the last and the first of
+    // the off-curve points.
+    const begin = points.*;
+    var first: u32 = 0;
+    var s: Points.Point = undefined;
+    var f0: Points.Point = undefined;
+    var found = false;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        s = points.next();
+        if (i == 0) f0 = s;
+        if (s.on) {
+            found = true;
+            first = i + 1;
+            break;
         }
     }
-    if (have_ctrl) path.quadTo(cx, cy, sx, sy);
+    if (!found) {
+        // (s is the last point; go round from the first one)
+        s = .{ .on = true, .x = (f0.x + s.x) / 2, .y = (f0.y + s.y) / 2 };
+        first = n;
+    }
+    path.moveTo(s.x, s.y);
+    var ctrl: ?Points.Point = null;
+    // To the end of the contour, then from its beginning to the start.
+    i = first;
+    while (i < n) : (i += 1) curveTo(path, &ctrl, points.next());
+    var again = begin;
+    i = 0;
+    while (i < first) : (i += 1) curveTo(path, &ctrl, again.next());
+    if (ctrl) |c| path.quadTo(c.x, c.y, s.x, s.y);
     path.close();
+}
+
+fn curveTo(path: anytype, ctrl: *?Points.Point, p: Points.Point) void {
+    if (p.on) {
+        if (ctrl.*) |c| path.quadTo(c.x, c.y, p.x, p.y) else path.lineTo(p.x, p.y);
+        ctrl.* = null;
+        return;
+    }
+    if (ctrl.*) |c| path.quadTo(c.x, c.y, (c.x + p.x) / 2, (c.y + p.y) / 2);
+    ctrl.* = p;
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -763,4 +785,119 @@ test "a truncated or foreign file is no font" {
     try testing.expect(Font.init("not a font at all, really") == null);
     // a directory pointing past the end
     try testing.expect(table(buf[0 .. n / 2], "name") == null);
+}
+
+/// Writes big-endian numbers one after another.
+const TestBytes = struct {
+    buf: []u8,
+    n: usize = 0,
+    fn u8_(w: *TestBytes, v: u8) void {
+        w.buf[w.n] = v;
+        w.n += 1;
+    }
+    fn u16_(w: *TestBytes, vs: []const u16) void {
+        for (vs) |v| {
+            std.mem.writeInt(u16, w.buf[w.n..][0..2], v, .big);
+            w.n += 2;
+        }
+    }
+    fn u32_(w: *TestBytes, v: u32) void {
+        std.mem.writeInt(u32, w.buf[w.n..][0..4], v, .big);
+        w.n += 4;
+    }
+};
+
+test "kerning in every subtable of an extension lookup" {
+    var buf: [256]u8 = @splat(0);
+    var w = TestBytes{ .buf = &buf };
+    // GPOS lookup of type 9 at byte 8, three subtables, each a pointer to a
+    // PairPos of one pair: (1, 2) by -10, (3, 4) by -20, (5, 6) by -30.
+    w.n = 8;
+    w.u16_(&.{ 9, 0, 3, 12, 20, 28 });
+    for (0..3) |i| {
+        w.u16_(&.{ 1, 2 });
+        w.u32_(@intCast(24 + 28 * i - 8 * i));
+    }
+    for ([_][3]u16{ .{ 1, 2, 10 }, .{ 3, 4, 20 }, .{ 5, 6, 30 } }) |p| {
+        // PairPos 1: coverage at 18, one set at 12; the pair, its value
+        w.u16_(&.{ 1, 18, 4, 0, 1, 12, 1, p[1], 0 -% p[2], 1, 1, p[0], 0, 0 });
+    }
+    var f = Font{ .data = &buf };
+    f.kern_lookups[0] = 8;
+    f.kern_lookup_count = 1;
+    try testing.expectEqual(@as(i16, -10), f.kerning(1, 2));
+    try testing.expectEqual(@as(i16, -20), f.kerning(3, 4));
+    try testing.expectEqual(@as(i16, -30), f.kerning(5, 6));
+    try testing.expectEqual(@as(i16, 0), f.kerning(1, 4));
+}
+
+/// A font whose glyph 0 is what the caller writes after `at` bytes.
+fn testGlyph(buf: []const u8, len: usize) Font {
+    // (long loca at 0: the glyph starts at byte 8)
+    return .{ .data = buf[0..len], .loca_long = true, .num_glyphs = 1, .loca = 0, .glyf = 8 };
+}
+
+test "a glyph of more than 512 points" {
+    const points = 1400;
+    var buf: [8192]u8 = @splat(0);
+    var w = TestBytes{ .buf = &buf, .n = 8 };
+    // Two contours of 700 points each on a line, x + 1 each time, y once 5.
+    w.u16_(&.{ 2, 0, 0, 0, 0, points / 2 - 1, points - 1, 0 });
+    // on the curve, x a positive byte, y unchanged; repeated
+    var left: usize = points;
+    while (left > 0) {
+        const n = @min(left, 256);
+        w.u8_(1 | 2 | 16 | 32 | 8);
+        w.u8_(@intCast(n - 1));
+        left -= n;
+    }
+    for (0..points) |_| w.u8_(1);
+    std.mem.writeInt(u32, buf[4..8], @intCast(w.n - 8), .big);
+    var path = TestPath{};
+    testGlyph(&buf, w.n).outline(0, &path, TestXf{}, 0);
+    try testing.expectEqual(@as(u32, 2), path.moves);
+    try testing.expectEqual(@as(u32, points), path.lines);
+    try testing.expectEqual(@as(u32, 2), path.closes);
+    // back at the second contour's first point
+    try testing.expectEqual(@as(f32, points / 2 + 1), path.x);
+}
+
+test "a contour of off-curve points only starts between its last and first" {
+    var buf: [128]u8 = @splat(0);
+    var w = TestBytes{ .buf = &buf, .n = 8 };
+    // A square of control points: a round shape through the middle of each
+    // side. (0,0) (100,0) (100,100) (0,100)
+    w.u16_(&.{ 1, 0, 0, 0, 0, 3, 0 });
+    for (0..4) |_| w.u8_(0);
+    w.u16_(&.{ 0, 100, 0, 0 -% @as(u16, 100) });
+    w.u16_(&.{ 0, 0, 100, 0 });
+    std.mem.writeInt(u32, buf[4..8], @intCast(w.n - 8), .big);
+    const Trace = struct {
+        xform: TestXf = .{},
+        at: [8][4]f32 = undefined,
+        n: usize = 0,
+        fn add(p: *@This(), v: [4]f32) void {
+            p.at[p.n] = v;
+            p.n += 1;
+        }
+        fn moveTo(p: *@This(), x: f32, y: f32) void {
+            p.add(.{ -1, -1, x, y });
+        }
+        fn lineTo(p: *@This(), x: f32, y: f32) void {
+            p.add(.{ -2, -2, x, y });
+        }
+        fn quadTo(p: *@This(), cx: f32, cy: f32, x: f32, y: f32) void {
+            p.add(.{ cx, cy, x, y });
+        }
+        fn close(_: *@This()) void {}
+    };
+    var path = Trace{};
+    testGlyph(&buf, w.n).outline(0, &path, TestXf{}, 0);
+    try testing.expectEqualSlices([4]f32, &.{
+        .{ -1, -1, 0, 50 },
+        .{ 0, 0, 50, 0 },
+        .{ 100, 0, 100, 50 },
+        .{ 100, 100, 50, 100 },
+        .{ 0, 100, 0, 50 },
+    }, path.at[0..path.n]);
 }

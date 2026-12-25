@@ -25,6 +25,10 @@ pub const Font = struct {
     glyph: *const fn (ctx: *anyopaque, cp: u21, variant: Variant, size: f32) Metrics,
     /// A run of ordinary text.
     text: *const fn (ctx: *anyopaque, s: []const u8, variant: Variant, size: f32) Metrics,
+    /// Height of the font's minus sign and fraction bars over the baseline,
+    /// and the thickness of lines, in em.
+    axis: f32 = 0.25,
+    thick: f32 = 0.045,
 };
 
 pub const PieceKind = enum(u8) {
@@ -51,6 +55,8 @@ pub const Piece = struct {
     w: f32 = 0,
     h: f32 = 0,
     size: f32 = 0,
+    /// Thickness of the font's lines, in em.
+    thick: f32 = 0.045,
     text: []const u8 = "",
     /// 0xRRGGBB plus 0xFF000000, or 0 for the text colour.
     color: u32 = 0,
@@ -918,9 +924,6 @@ fn length(s: []const u8) f32 {
 
 // ── Setting ──────────────────────────────────────────────────────────────
 
-const axis = 0.25;
-const thick = 0.045;
-
 /// Space between neighbours in 1/18 em; negative means only at full size.
 fn gapBetween(l: Class, r: Class) i8 {
     const t = [8][8]i8{
@@ -958,6 +961,7 @@ const Layout = struct {
         if (l.n == l.out.len) return error.PiecesFull;
         l.out[l.n] = p;
         l.out[l.n].color = l.color;
+        l.out[l.n].thick = l.font.thick;
         l.n += 1;
     }
 
@@ -989,13 +993,13 @@ const Layout = struct {
         if (b.height() >= h * 0.95) return b;
         l.n = from;
         const w = @min(b.w * (1 + 0.12 * (h / e - 1)), b.w * 1.6);
-        const top = -axis * e - h / 2;
+        const top = -l.font.axis * e - h / 2;
         try l.put(.{ .kind = .stretch, .cp = cp, .x = 0, .y = top, .w = w, .h = h, .size = e });
         return .{ .w = w, .ascent = -top, .descent = top + h };
     }
 
-    fn fenceHeight(b: Box, e: f32) f32 {
-        const reach = @max(b.ascent - axis * e, b.descent + axis * e);
+    fn fenceHeight(l: *const Layout, b: Box, e: f32) f32 {
+        const reach = @max(b.ascent - l.font.axis * e, b.descent + l.font.axis * e);
         return @max(2 * reach * 0.95, 2 * reach - 0.35 * e);
     }
 
@@ -1060,7 +1064,7 @@ const Layout = struct {
                     const from = l.n;
                     const b = try l.glyph(n.cp, .roman, e * grow);
                     // Centred on the axis.
-                    const up = axis * e + (b.descent - b.ascent) / 2;
+                    const up = l.font.axis * e + (b.descent - b.ascent) / 2;
                     l.shift(from, 0, -up);
                     return .{ .w = b.w, .ascent = b.ascent + up, .descent = b.descent - up };
                 }
@@ -1149,15 +1153,15 @@ const Layout = struct {
                 if (vec) {
                     l.n = from;
                     const w = @max(b.w * 0.8, 0.4 * e);
-                    try l.put(.{ .kind = .stretch, .cp = n.cp, .x = (b.w - w) / 2 + 0.05 * e, .y = -b.ascent - 0.22 * e, .w = w, .h = 0.16 * e, .size = e });
-                    return .{ .w = b.w, .ascent = b.ascent + 0.24 * e, .descent = b.descent };
+                    try l.put(.{ .kind = .stretch, .cp = n.cp, .x = (b.w - w) / 2 + 0.05 * e, .y = -b.ascent - 0.27 * e, .w = w, .h = 0.16 * e, .size = e });
+                    return .{ .w = b.w, .ascent = b.ascent + 0.29 * e, .descent = b.descent };
                 }
                 l.shift(from, (b.w - s.w) / 2 + 0.03 * e, -rise);
                 return .{ .w = b.w, .ascent = @max(b.ascent, s.ascent + rise), .descent = b.descent };
             },
             .wide => {
                 const b = try l.lay(n.a, style);
-                const t = thick * e;
+                const t = l.font.thick * e;
                 switch (n.cp) {
                     0xAF => {
                         try l.put(.{ .kind = .rule, .y = -b.ascent - 3 * t - t, .w = b.w, .h = t });
@@ -1187,7 +1191,7 @@ const Layout = struct {
                 const mid = l.n;
                 if (n.c != NONE) under = try l.lay(n.c, small);
                 const w = @max(@max(over.w, under.w) + 0.6 * e, 1.2 * e);
-                const mid_y = -axis * e;
+                const mid_y = -l.font.axis * e;
                 const lift = mid_y - 0.16 * e - over.descent;
                 const drop = mid_y + 0.16 * e + under.ascent;
                 for (l.out[from..mid]) |*p| {
@@ -1205,7 +1209,7 @@ const Layout = struct {
         const e = l.em(style);
         const inner = style.inside();
         const big = style == .display;
-        const t = thick * e;
+        const t = l.font.thick * e;
         const start = l.n;
         const num = try l.lay(n.a, inner);
         const mid = l.n;
@@ -1213,17 +1217,17 @@ const Layout = struct {
         const gap: f32 = if (big) 3 * t else 1.6 * t;
         const pad = 0.12 * e;
         const w = @max(num.w, den.w) + 2 * pad;
-        const up = @max(axis * e + t / 2 + gap + num.descent, if (big) 0.677 * e else 0.42 * e);
-        const down = @max(-axis * e + t / 2 + gap + den.ascent, if (big) 0.686 * e else 0.345 * e);
+        const up = @max(l.font.axis * e + t / 2 + gap + num.descent, if (big) 0.677 * e else 0.42 * e);
+        const down = @max(-l.font.axis * e + t / 2 + gap + den.ascent, if (big) 0.686 * e else 0.345 * e);
         for (l.out[start..mid]) |*p| {
             p.x += (w - num.w) / 2;
             p.y -= up;
         }
         l.shift(mid, (w - den.w) / 2, down);
-        if (n.flag == 1) try l.put(.{ .kind = .rule, .x = pad / 2, .y = -axis * e - t / 2, .w = w - pad, .h = t });
+        if (n.flag == 1) try l.put(.{ .kind = .rule, .x = pad / 2, .y = -l.font.axis * e - t / 2, .w = w - pad, .h = t });
         var box: Box = .{ .w = w, .ascent = up + num.ascent, .descent = down + den.descent };
         if (n.cp != 0) {
-            const h = fenceHeight(box, e);
+            const h = l.fenceHeight(box, e);
             var from = l.n;
             const left = try l.fence(n.cp, h, e);
             // The sign was added last but stands first.
@@ -1238,7 +1242,7 @@ const Layout = struct {
 
     fn root(l: *Layout, n: Node, style: Style) Error!Box {
         const e = l.em(style);
-        const t = thick * e;
+        const t = l.font.thick * e;
         const from = l.n;
         const b = try l.lay(n.a, style);
         const a = @max(b.ascent, 0.5 * e);
@@ -1293,7 +1297,7 @@ const Layout = struct {
                 down = @max(down, 0.247 * e);
                 // Keep the two apart.
                 const space = (up - sup.descent) - (sub.ascent - down);
-                if (space < 4 * thick * e) down += 4 * thick * e - space;
+                if (space < 4 * l.font.thick * e) down += 4 * l.font.thick * e - space;
             }
         }
         for (l.out[from..mid]) |*p| {
@@ -1399,7 +1403,7 @@ const Layout = struct {
         const strut_up: f32 = if (small) 0.7 * e else 0.84 * e;
         const strut_down: f32 = if (small) 0.25 * e else 0.36 * e;
         const loose: f32 = if (n.start == 1) 0.3 * e else 0;
-        const t = thick * e;
+        const t = l.font.thick * e;
         var y: f32 = 0;
         var at = cells_at;
         r = n.a;
@@ -1447,7 +1451,7 @@ const Layout = struct {
             try l.put(.{ .kind = .rule, .x = bx, .y = 0, .w = t, .h = height });
         };
         // Centre the whole on the axis of the text around it.
-        const top = -axis * l.em(style) - height / 2;
+        const top = -l.font.axis * l.em(style) - height / 2;
         l.shift(first, 0, top);
         var box: Box = .{ .w = total, .ascent = -top, .descent = top + height };
         if (n.cp != 0 or n.cp2 != 0) {
@@ -1487,7 +1491,7 @@ const Layout = struct {
             l.shift(from, inner.w, 0);
             inner = .{ .w = inner.w + b.w, .ascent = @max(inner.ascent, b.ascent), .descent = @max(inner.descent, b.descent) };
         }
-        const h = fenceHeight(inner, e);
+        const h = l.fenceHeight(inner, e);
         const stop = l.n;
         var moved: f32 = 0;
         k = n.a;
@@ -1623,7 +1627,7 @@ pub const Strokes = struct {
 
 /// Lines that draw a `stretch` or `frame` piece.
 pub fn strokes(p: Piece) Strokes {
-    var s: Strokes = .{ .width = thick * 1.15 * p.size };
+    var s: Strokes = .{ .width = p.thick * 1.15 * p.size };
     const pad = s.width / 2;
     const l = p.x + p.w * 0.18 + pad;
     const r = p.x + p.w * 0.82 - pad;

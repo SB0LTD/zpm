@@ -11,17 +11,34 @@
 //! module. Code blocks, tables and wide formulas are `Region`s: their items
 //! may reach past the visible width, and the caller clips to the region and
 //! subtracts its `scroll_x`.
+//!
+//! Right-to-left text: a paragraph is ordered as one (UAX #9), across bold,
+//! links and formulas. Every text item then reads one way (`Font.rtl`); inline
+//! code and formulas are ordered like single characters and read left to right
+//! inside. Lists, quotes and tables that begin right to left are mirrored.
 const std = @import("std");
 const md = @import("markdown.sig");
 const math = @import("math.sig");
 const hl = @import("highlight.sig");
+const bidi = @import("../bidi.sig");
 
 pub const NONE = md.NONE;
 pub const Error = error{ ItemsFull, LeavesFull, RegionsFull, StatesFull };
 
 // ── What it asks of the text module ──────────────────────────────────────
 
-pub const Font = struct { size: f32, bold: bool = false, italic: bool = false, mono: bool = false };
+pub const Font = struct {
+    size: f32,
+    bold: bool = false,
+    italic: bool = false,
+    mono: bool = false,
+    /// The whole text reads right to left, whatever its characters are. Not
+    /// set: it stands in left-to-right order (its own letters may still run
+    /// the other way, as in a comment in code).
+    rtl: bool = false,
+};
+/// Part of a line of text, from its left edge.
+pub const Extent = struct { x: f32, w: f32 };
 pub const Metrics = struct { ascent: f32, descent: f32 };
 
 pub const Measure = struct {
@@ -33,16 +50,23 @@ pub const Measure = struct {
     caret: ?*const fn (ctx: *anyopaque, text: []const u8, at: usize, font: Font) f32 = null,
     /// Byte offset nearest to `x`. Without it, found with `caret`.
     offset: ?*const fn (ctx: *anyopaque, text: []const u8, x: f32, font: Font) usize = null,
+    /// The parts of the text that bytes a..b cover: several when directions
+    /// mix. Without it, the stretch between the two carets.
+    extents: ?*const fn (ctx: *anyopaque, text: []const u8, a: usize, b: usize, font: Font, out: []Extent) usize = null,
     /// Size of a picture, null while it is not loaded.
     image: ?*const fn (ctx: *anyopaque, link: u32) ?[2]f32 = null,
     math: ?math.Font = null,
 
     fn caretX(m: Measure, text: []const u8, at: usize, font: Font) f32 {
         if (m.caret) |f| return f(m.ctx, text, at, font);
-        return if (at == 0) 0 else m.width(m.ctx, text[0..at], font);
+        const before = if (at == 0) 0 else m.width(m.ctx, text[0..at], font);
+        return if (font.rtl) m.width(m.ctx, text, font) - before else before;
     }
-    fn offsetAt(m: Measure, text: []const u8, x: f32, font: Font) usize {
-        if (m.offset) |f| return f(m.ctx, text, x, font);
+    fn offsetAt(m: Measure, text: []const u8, px: f32, mode: Font) usize {
+        if (m.offset) |f| return f(m.ctx, text, px, mode);
+        var font = mode;
+        font.rtl = false;
+        const x = if (mode.rtl) m.width(m.ctx, text, font) - px else px;
         // Halve the range, always on character starts.
         var lo: usize = 0;
         var hi: usize = text.len;
@@ -71,11 +95,17 @@ pub const Theme = struct {
     quote_indent: f32 = 16,
     code_header: f32 = 34,
     code_pad: f32 = 12,
+    /// Between the header and the first line.
+    code_top: f32 = 8,
+    /// The strip that says how many lines are hidden, or hides them again.
+    code_footer: f32 = 32,
     chip_pad: f32 = 4,
     cell_pad_x: f32 = 12,
     cell_pad_y: f32 = 7,
     /// Widest cell in a table that scrolls sideways.
     cell_max: f32 = 340,
+    /// Room for the scroll bar under a table or formula that is too wide.
+    scroll_room: f32 = 10,
     image_max: [2]f32 = .{ 480, 360 },
 };
 
@@ -113,7 +143,8 @@ pub const ItemKind = enum(u8) {
     code_line,
     // Decoration, without source text.
     bullet,
-    /// Text of the number in `aux`, followed by a dot.
+    /// Text of the number in `aux`, followed by a dot. In a mirrored list
+    /// marks have `font.rtl` and stand to the right of the text.
     number,
     /// `aux` is 1 when checked.
     checkbox,
@@ -182,6 +213,10 @@ pub const Region = struct {
     content_w: f32,
     /// Lines left out by `max_code_lines`.
     hidden: u32 = 0,
+    /// Has a footer to show and hide the lines after `max_code_lines`.
+    foldable: bool = false,
+    /// A table whose first column is on the right.
+    rtl: bool = false,
     wrapped: bool = false,
     lang: hl.Lang = .plain,
     /// The caller's; kept while the block grows.
@@ -201,6 +236,45 @@ pub const Storage = struct {
     math: math.Storage,
     /// Formula text without quote marks. A longer formula shows its source.
     scratch: []u8,
+    /// For paragraphs with right-to-left text; holds nothing between calls, so
+    /// any number of layouts may share one (about 290 KB).
+    order: *Order,
+};
+
+/// Work space for ordering a paragraph and its lines.
+pub const Order = struct {
+    para: bidi.Paragraph = .{},
+    cps: [bidi.MAX]u32 = undefined,
+    /// Where each stands in the source, rising.
+    at: [bidi.MAX]u32 = undefined,
+    n: usize = 0,
+    line: [bidi.MAX]u8 = undefined,
+    pieces: [MAX_PIECES]Piece = undefined,
+    levels: [MAX_PIECES]u8 = undefined,
+    seen: [MAX_PIECES]u16 = undefined,
+
+    const MAX_PIECES = 1024;
+    /// Part of an item that reads one way, or the space of a line ending.
+    const Piece = struct { item: u32, start: u32, end: u32, x: f32 = 0, w: f32 };
+
+    fn add(o: *Order, cp: u32, at: u32) bool {
+        if (o.n == o.cps.len) return false;
+        o.cps[o.n] = cp;
+        o.at[o.n] = at;
+        o.n += 1;
+        return true;
+    }
+
+    /// The last character at or before a source offset.
+    fn indexOf(o: *const Order, off: u32) usize {
+        var lo: usize = 0;
+        var hi = o.n;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (o.at[mid] <= off) lo = mid + 1 else hi = mid;
+        }
+        return lo -| 1;
+    }
 };
 
 pub fn Buffers(comptime n: struct { items: usize, leaves: usize, regions: usize, lines: usize, scratch: usize = 16384 }) type {
@@ -211,9 +285,10 @@ pub fn Buffers(comptime n: struct { items: usize, leaves: usize, regions: usize,
         states: [n.lines]hl.State = undefined,
         math: math.Workspace(4096, 4096) = .{},
         scratch: [n.scratch]u8 = undefined,
+        order: Order = .{},
 
         pub fn storage(b: *@This()) Storage {
-            return .{ .items = &b.items, .leaves = &b.leaves, .regions = &b.regions, .states = &b.states, .math = b.math.storage(), .scratch = &b.scratch };
+            return .{ .items = &b.items, .leaves = &b.leaves, .regions = &b.regions, .states = &b.states, .math = b.math.storage(), .scratch = &b.scratch, .order = &b.order };
         }
     };
 }
@@ -232,6 +307,28 @@ pub const Hit = struct {
 };
 
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32, region: u32 = NONE };
+
+const LRI = 0x2066;
+const PDI = 0x2069;
+
+/// Whether anything in `s` could make it read right to left.
+fn hasRtl(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        // Lead bytes below U+0590's cannot.
+        if (s[i] < 0xD6) {
+            i += 1;
+            continue;
+        }
+        const c = md.decode(s[i..]);
+        i += c.len;
+        switch (c.cp) {
+            0x590...0x8FF, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFB1D...0xFDFF, 0xFE70...0xFEFE, 0x10800...0x10FFF, 0x1E800...0x1EFFF => return true,
+            else => {},
+        }
+    }
+    return false;
+}
 
 const MAX_COLS = 64;
 const TableCache = struct {
@@ -384,6 +481,7 @@ pub const Layout = struct {
                 }
             }
         } else l.cut(keep, from);
+        if (shorter < l.n_regions) l.endRows(shorter, true);
         if (shorter < l.n_regions) l.s.regions[shorter].h = l.bottom() - l.s.regions[shorter].y;
         var i = from;
         while (i < d.blocks.len) {
@@ -452,7 +550,10 @@ pub const Layout = struct {
         // The slot still holds the region laid out before: keep its scroll.
         const same = l.n_regions < l.old_regions and slot.block == r.block and slot.kind == r.kind;
         const scroll = if (same) slot.scroll_x else 0;
+        const content = if (same) slot.content_w else 0;
         slot.* = r;
+        // (`rows` looks at how far the table was scrolled)
+        if (r.kind == .table) slot.content_w = content;
         slot.scroll_x = if (r.kind == .table) scroll else @min(scroll, r.maxScroll());
         l.n_regions += 1;
         return l.n_regions - 1;
@@ -466,13 +567,35 @@ pub const Layout = struct {
         };
     }
 
-    /// Left edge of a block's content.
-    fn left(l: *Layout, block: u32) f32 {
-        var x: f32 = 0;
+    const Sides = struct { l: f32 = 0, r: f32 = 0 };
+
+    /// Where a block's content starts and ends, from both edges.
+    fn sides(l: *Layout, block: u32) Sides {
+        var s: Sides = .{};
         var p = block;
-        while (p != NONE) : (p = l.doc.blocks[p].parent) x += l.indentOf(l.doc.blocks[p].kind);
+        while (p != NONE) : (p = l.doc.blocks[p].parent) {
+            const d = l.indentOf(l.doc.blocks[p].kind);
+            if (d == 0) continue;
+            if (l.mirrored(p)) s.r += d else s.l += d;
+        }
         // Very deep nesting keeps some room for text.
-        return @min(x, @max(0, l.o.width - 80));
+        const most = @max(0, l.o.width - 80);
+        s.l = @min(s.l, most);
+        s.r = @min(s.r, most - s.l);
+        return s;
+    }
+
+    /// Whether a list, quote or table begins with right-to-left text. Only
+    /// its first leaf counts, so it never changes when more is added.
+    fn mirrored(l: *Layout, container: u32) bool {
+        const bs = l.doc.blocks;
+        var i = container;
+        // Items follow their list: numbers stay in one column.
+        if (bs[i].kind == .item and bs[i].parent != NONE) i = bs[i].parent;
+        const end = bs[i].end;
+        while (i < end and !bs[i].kind.isLeaf()) i += 1;
+        if (i >= end or !bs[i].kind.hasSpans()) return false;
+        return l.isRtl(l.doc.blockSpans(bs[i]));
     }
 
     fn gapBefore(l: *Layout, block: u32) f32 {
@@ -500,8 +623,8 @@ pub const Layout = struct {
         const t = l.o.theme;
         const gap = l.gapBefore(block);
         const y = l.bottom() + gap;
-        const x = l.left(block);
-        const leaf = try l.addLeaf(.{ .block = block, .y = y, .h = 0, .x = x, .w = l.o.width - x, .first = l.n_items, .kind = bs[block].kind });
+        const s = l.sides(block);
+        const leaf = try l.addLeaf(.{ .block = block, .y = y, .h = 0, .x = s.l, .w = l.o.width - s.l - s.r, .first = l.n_items, .kind = bs[block].kind });
         const line_h = l.lineHeight(t.size);
         const base = y + l.baselineIn(.{ .size = t.size }, line_h);
         var p = block;
@@ -512,8 +635,12 @@ pub const Layout = struct {
             // `p` starts in this leaf when only ancestors stand between.
             if (p != block and p + 1 != child) first = false;
             child = p;
-            const right = l.left(p);
-            const mark: Item = .{ .kind = .bullet, .x = @max(0, right - t.indent), .y = y, .w = @max(0, @min(right, t.indent) - 8), .h = line_h, .baseline = base, .font = .{ .size = t.size } };
+            if (l.indentOf(b.kind) == 0) continue;
+            const edges = l.sides(p);
+            const rtl = l.mirrored(p);
+            const room = @max(0, @min(if (rtl) edges.r else edges.l, t.indent) - 8);
+            const mark_x = if (rtl) l.o.width - edges.r + 8 else @max(0, edges.l - t.indent);
+            const mark: Item = .{ .kind = .bullet, .x = mark_x, .y = y, .w = room, .h = line_h, .baseline = base, .font = .{ .size = t.size, .rtl = rtl } };
             switch (b.kind) {
                 .item => if (first) {
                     var it = mark;
@@ -540,13 +667,19 @@ pub const Layout = struct {
                 .quote => {
                     // The bar also covers the gap to the leaf above it.
                     const joined = !first and gap > 0;
-                    try l.add(.{ .kind = .quote_bar, .x = @max(0, right - t.quote_indent), .y = if (joined) y - gap else y, .w = 3, .h = 0 });
+                    try l.add(.{ .kind = .quote_bar, .x = l.barX(p), .y = if (joined) y - gap else y, .w = 3, .h = 0 });
                 },
                 else => {},
             }
         }
         leaf.decor = l.n_items - leaf.first;
         return leaf;
+    }
+
+    fn barX(l: *Layout, quote: u32) f32 {
+        const edges = l.sides(quote);
+        const d = l.o.theme.quote_indent;
+        return if (l.mirrored(quote)) l.o.width - @max(0, edges.r - d) - 3 else @max(0, edges.l - d);
     }
 
     fn finish(l: *Layout, leaf: *Leaf, h: f32) void {
@@ -613,6 +746,8 @@ pub const Layout = struct {
         x: f32 = 0,
         first: u32 = 0,
         rtl: bool = false,
+        /// `Order` holds this paragraph: its lines are put in visual order.
+        mixed: bool = false,
         how: md.Align = .none,
         /// Pieces since the last place where the line may break.
         unit: [48]Frag = undefined,
@@ -630,6 +765,7 @@ pub const Layout = struct {
         l.line.first = l.n_items;
         l.line.n = 0;
         l.line.rtl = false;
+        l.line.mixed = false;
         l.line.how = .none;
         l.line.last_cp = 0;
         l.line.widest = 0;
@@ -651,7 +787,8 @@ pub const Layout = struct {
         const d = l.doc;
         const spans = d.blockSpans(b);
         l.line.how = how;
-        l.line.rtl = l.isRtl(spans);
+        l.line.mixed = l.resolve(spans);
+        l.line.rtl = l.line.mixed and l.s.order.para.rtl();
         for (spans, b.first_span..) |s, at| {
             const index: u32 = @intCast(at);
             const font = l.fontOf(base, s);
@@ -685,21 +822,60 @@ pub const Layout = struct {
         try l.endLine();
     }
 
+    /// Whether the first letter with a direction reads right to left.
     fn isRtl(l: *Layout, spans: []const md.Span) bool {
         var seen: usize = 0;
         for (spans) |s| if (s.kind == .text) {
             var i: usize = s.start;
-            while (i < s.end and seen < 256) : (seen += 1) {
+            while (i < s.end and seen < 1024) : (seen += 1) {
                 const c = md.decode(l.doc.source[i..s.end]);
                 i += c.len;
-                switch (c.cp) {
-                    'A'...'Z', 'a'...'z', 0xC0...0x58F, 0x900...0x1FFF, 0x2C00...0xD7FF => return false,
-                    0x590...0x8FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF => return true,
+                switch (bidi.classOf(c.cp)) {
+                    .L => return false,
+                    .R, .AL => return true,
                     else => {},
                 }
             }
         };
         return false;
+    }
+
+    /// Finds the direction of every character of a paragraph, if any of it
+    /// could read right to left. Not for one longer than `bidi.MAX`: its
+    /// pieces then stand in the order of their text.
+    fn resolve(l: *Layout, spans: []const md.Span) bool {
+        const src = l.doc.source;
+        var buf: [4]u8 = undefined;
+        for (spans) |s| {
+            if (s.kind == .entity and hasRtl(l.doc.spanText(s, &buf))) break;
+            if ((s.kind == .text or s.kind == .html) and hasRtl(src[s.start..s.end])) break;
+        } else return false;
+        const o = l.s.order;
+        o.n = 0;
+        for (spans) |s| {
+            if (s.kind == .text or s.kind == .html) {
+                // An address reads left to right as one, slashes and all.
+                const address = s.link != NONE and switch (l.doc.links[s.link].kind) {
+                    .autolink, .www, .email => true,
+                    else => false,
+                };
+                if (address and !o.add(LRI, s.start)) return false;
+                var i = s.start;
+                while (i < s.end) {
+                    const c = md.decode(src[i..s.end]);
+                    if (!o.add(c.cp, i)) return false;
+                    i += c.len;
+                }
+                if (address and !o.add(PDI, s.end - 1)) return false;
+            } else if (!o.add(switch (s.kind) {
+                .soft_break, .hard_break => ' ',
+                .entity => s.aux,
+                // Code, formulas, pictures: one sign without a direction.
+                else => 0xFFFC,
+            }, s.start)) return false;
+        }
+        o.para.resolve(o.cps[0..o.n], .auto);
+        return true;
     }
 
     /// The space of a line ending. It has no item: a selection closes the hole.
@@ -875,6 +1051,11 @@ pub const Layout = struct {
             it.x = x;
             x += it.w + if (gap < 0.6) 0 else gap;
         }
+        var flip = s.rtl;
+        if (s.mixed) if (try l.reorderLine()) |w| {
+            x = w;
+            flip = false;
+        };
         const h = @max(s.h, @ceil(up + down + 2));
         const base = s.y + (h - up - down) / 2 + up;
         const free = s.w - x;
@@ -884,8 +1065,8 @@ pub const Layout = struct {
             .right => @max(0, free),
             else => if (s.rtl) free else 0,
         };
-        for (items) |*it| {
-            if (s.rtl) it.x = x - it.x - it.w;
+        for (l.s.items[s.first..l.n_items]) |*it| {
+            if (flip) it.x = x - it.x - it.w;
             it.x += s.x0 + shift;
             it.y = s.y;
             it.h = h;
@@ -896,6 +1077,87 @@ pub const Layout = struct {
         s.y += h;
         s.x = 0;
         s.first = l.n_items;
+    }
+
+    /// Puts the items of a `mixed` line in visual order and cuts those that
+    /// read both ways. Returns the line's width, null if it is in too many
+    /// pieces for that.
+    fn reorderLine(l: *Layout) Error!?f32 {
+        const o = l.s.order;
+        const first = l.line.first;
+        const items = l.s.items[first..l.n_items];
+        const last = items[items.len - 1];
+        const a = o.indexOf(items[0].start);
+        const b = o.indexOf(if (last.kind == .text) @max(last.end, 1) - 1 else last.start) + 1;
+        const levels = o.line[0 .. b - a];
+        o.para.lineLevels(a, b, levels);
+        var n: usize = 0;
+        for (items, 0..) |it, k| {
+            // (a piece for the item, one for its blanks, one for the gap)
+            if (n + 3 > o.pieces.len) return null;
+            const from = std.math.clamp(o.indexOf(it.start), a, b - 1);
+            const index: u32 = @intCast(k);
+            o.pieces[n] = .{ .item = index, .start = it.start, .end = it.end, .w = it.w };
+            o.levels[n] = levels[from - a];
+            n += 1;
+            if (it.kind == .text and !l.isAtom(it)) {
+                const head = n - 1;
+                const text = l.doc.source[it.start..it.end];
+                // Blanks at the end of the line take no room.
+                const solid = if (k + 1 == items.len) it.start + @as(u32, @intCast(std.mem.trimEnd(u8, text, " \t").len)) else it.end;
+                var i = from + 1;
+                while (i < b and o.at[i] < it.end) : (i += 1) {
+                    if (o.cps[i] == LRI or o.cps[i] == PDI) continue;
+                    const lv = levels[i - a];
+                    if (o.at[i] == it.start or (lv == o.levels[n - 1] and o.at[i] != solid)) continue;
+                    if (n + 3 > o.pieces.len) return null;
+                    o.pieces[n - 1].end = o.at[i];
+                    o.pieces[n] = .{ .item = index, .start = o.at[i], .end = it.end, .w = 0 };
+                    o.levels[n] = lv;
+                    n += 1;
+                }
+                if (n - head > 1) for (o.pieces[head..n]) |*p| {
+                    p.w = if (p.start >= solid) 0 else l.m.width(l.m.ctx, l.doc.source[p.start..p.end], it.font);
+                };
+            }
+            if (k + 1 == items.len) break;
+            const next = items[k + 1];
+            const gap = next.x - it.x - it.w;
+            if (gap < 0.6) continue;
+            var j = std.math.clamp(o.indexOf(next.start), a, b - 1);
+            var level = @min(o.levels[n - 1], levels[j - a]);
+            while (j > a and o.at[j - 1] >= it.end) j -= 1;
+            if (o.at[j] >= it.end and o.at[j] < next.start) level = levels[j - a];
+            o.pieces[n] = .{ .item = NONE, .start = 0, .end = 0, .w = gap };
+            o.levels[n] = level;
+            n += 1;
+        }
+        bidi.reorder(o.levels[0..n], o.seen[0..n]);
+        var x: f32 = 0;
+        for (o.seen[0..n]) |k| {
+            o.pieces[k].x = x;
+            x += o.pieces[k].w;
+        }
+        var count: u32 = 0;
+        for (o.pieces[0..n]) |p| count += @intFromBool(p.item != NONE);
+        if (l.s.items.len - first < count) return error.ItemsFull;
+        // From the back: a piece never comes to stand before its item.
+        var to = first + count;
+        while (n > 0) {
+            n -= 1;
+            const p = o.pieces[n];
+            if (p.item == NONE) continue;
+            to -= 1;
+            var it = l.s.items[first + p.item];
+            it.start = p.start;
+            it.end = p.end;
+            it.x = p.x;
+            it.w = p.w;
+            it.font.rtl = it.kind != .code and o.levels[n] & 1 == 1;
+            l.s.items[to] = it;
+        }
+        l.n_items = first + count;
+        return x;
     }
 
     fn mathText(l: *Layout, b: md.Block, start: u32, end: u32) ?[]const u8 {
@@ -910,9 +1172,20 @@ pub const Layout = struct {
         return math.layout(l.s.math, text, f, .{ .size = size, .display = display, .partial = open }) catch null;
     }
 
-    fn formula(l: *Layout, b: md.Block, s: md.Span, index: u32, font: Font) Error!void {
+    fn formula(l: *Layout, b: md.Block, s: md.Span, index: u32, font_: Font) Error!void {
         const display = s.kind == .math_display;
-        const r = l.setMath(b, s.start, s.end, display, s.open, font.size) orelse {
+        var font = font_;
+        var set = l.setMath(b, s.start, s.end, display, s.open, font.size);
+        // Text has no scroll bar: a wide formula gets smaller, and one that
+        // would be too small to read is shown as source.
+        for (0..3) |_| {
+            const w = (set orelse break).box.w;
+            if (w <= l.line.w) break;
+            font.size = @floor(font.size * l.line.w / w * 20) / 20;
+            set = if (font.size < font_.size * 0.6) null else l.setMath(b, s.start, s.end, display, s.open, font.size);
+        } else set = null;
+        const r = set orelse {
+            font = font_;
             // Shown as source.
             var plain = s;
             plain.kind = .code;
@@ -991,8 +1264,8 @@ pub const Layout = struct {
         // Left open at a blank line: not a formula after all.
         const r = if (!b.complete and !b.open) null else l.setMath(b, start, end, true, !b.complete, size);
         if (r) |f| {
-            const h = @ceil(f.box.height() + 12);
             const over = f.box.w > leaf.w;
+            const h = @ceil(f.box.height() + 12) + if (over) t.scroll_room else 0;
             leaf.region = try l.addRegion(.{ .kind = .math, .block = block, .x = leaf.x, .y = leaf.y, .w = leaf.w, .h = h, .content_w = @max(f.box.w, 0) });
             try l.add(.{ .kind = .math, .x = leaf.x + if (over) 0 else (leaf.w - f.box.w) / 2, .y = leaf.y, .w = f.box.w, .h = h, .baseline = leaf.y + 6 + f.box.ascent, .font = .{ .size = size }, .start = start, .end = end, .aux = 1 });
             return l.finish(leaf, h);
@@ -1048,7 +1321,7 @@ pub const Layout = struct {
         const most: u32 = if (l.o.max_code_lines == 0 or choice.expanded) NONE else l.o.max_code_lines;
         if (b.first_line + b.line_count > l.s.states.len) return error.StatesFull;
         const leaf = try l.begin(block);
-        const top = leaf.y + t.code_header;
+        const top = leaf.y + t.code_header + t.code_top;
         const x = leaf.x + t.code_pad;
         const room = leaf.w - 2 * t.code_pad;
         const base = l.baselineIn(font, pitch);
@@ -1081,7 +1354,8 @@ pub const Layout = struct {
         }
         const hidden: u32 = if (lines.len > most) @as(u32, @intCast(lines.len)) - most else 0;
         if (y == top) y += pitch;
-        const h = y + t.code_pad - leaf.y;
+        const foldable = l.o.max_code_lines != 0 and lines.len > l.o.max_code_lines;
+        const h = y + t.code_pad - leaf.y + if (foldable) t.code_footer else 0;
         leaf.lines = @intCast(lines.len);
         leaf.lang = lang;
         leaf.region = try l.addRegion(.{
@@ -1094,6 +1368,7 @@ pub const Layout = struct {
             .top = t.code_header,
             .content_w = widest + 2 * t.code_pad,
             .hidden = hidden,
+            .foldable = foldable,
             .wrapped = wrap,
             .lang = lang,
         });
@@ -1242,7 +1517,8 @@ pub const Layout = struct {
             sum_nat += a.*;
             sum_least += b.*;
         }
-        const room = l.o.width - l.left(table) - 2 * t.cell_pad_x * @as(f32, @floatFromInt(n));
+        const edges = l.sides(table);
+        const room = l.o.width - edges.l - edges.r - 2 * t.cell_pad_x * @as(f32, @floatFromInt(n));
         c.w = @splat(0);
         for (c.w[0..n], nat[0..n], least[0..n]) |*w, a, b| {
             w.* = if (sum_nat <= room) a else if (sum_least <= room) b + (a - b) * (room - sum_least) / @max(sum_nat - sum_least, 0.01) else std.math.clamp(a, b, @max(b, t.cell_max));
@@ -1252,8 +1528,8 @@ pub const Layout = struct {
     }
 
     fn startTable(l: *Layout, table: u32) Error!void {
-        const x = l.left(table);
-        const region = try l.addRegion(.{ .kind = .table, .block = table, .x = x, .y = 0, .w = l.o.width - x, .h = 0, .content_w = 0 });
+        const edges = l.sides(table);
+        const region = try l.addRegion(.{ .kind = .table, .block = table, .x = edges.l, .y = 0, .w = l.o.width - edges.l - edges.r, .h = 0, .content_w = 0, .rtl = l.mirrored(table) });
         try l.rows(table, table + 1, region);
         l.s.regions[region].y = l.s.leaves[l.leafOf(table + 1)].y;
         l.s.regions[region].h = l.bottom() - l.s.regions[region].y;
@@ -1263,9 +1539,14 @@ pub const Layout = struct {
         const bs = l.doc.blocks;
         const t = l.o.theme;
         const cols: usize = @min(@max(bs[table].num, 1), MAX_COLS);
-        const x0 = l.left(table);
         var total: f32 = 0;
         for (l.table.w[0..cols]) |w| total += w + 2 * t.cell_pad_x;
+        const r = &l.s.regions[region];
+        // The first column is at the right: the table starts there, and
+        // shows that end until the reader scrolls.
+        const x0 = r.x + if (r.rtl) @max(0, r.w - total) else 0;
+        const at_start = r.scroll_x >= r.maxScroll() - 0.5;
+        if (from > table + 1) l.endRows(region, false);
         var i = from;
         while (i < bs[table].end) {
             const row = bs[i];
@@ -1276,7 +1557,7 @@ pub const Layout = struct {
             const first_leaf = l.n_leaves;
             var y: f32 = undefined;
             var h: f32 = l.lineHeight(t.size);
-            var x = x0;
+            var x = if (r.rtl) x0 + total else x0;
             for (i + 1..row.end) |c| {
                 const at: u32 = @intCast(c);
                 const cell = bs[c];
@@ -1292,37 +1573,63 @@ pub const Layout = struct {
                         leaf = try l.addLeaf(.{ .block = at, .y = y, .h = 0, .x = x, .w = 0, .first = l.n_items, .kind = .cell });
                         var p = bs[table].parent;
                         while (p != NONE) : (p = bs[p].parent) if (bs[p].kind == .quote)
-                            try l.add(.{ .kind = .quote_bar, .x = @max(0, l.left(p) - t.quote_indent), .y = y, .w = 3, .h = 0 });
+                            try l.add(.{ .kind = .quote_bar, .x = l.barX(p), .y = y, .w = 3, .h = 0 });
                     }
                     if (row.header) try l.add(.{ .kind = .row_fill, .x = x0, .y = y, .w = total, .h = 0 });
                     try l.add(.{ .kind = .row_line, .x = x0, .y = y, .w = total, .h = 0 });
                     leaf.decor = l.n_items - leaf.first;
                 } else leaf = try l.addLeaf(.{ .block = at, .y = y, .h = 0, .x = x, .w = 0, .first = l.n_items, .kind = .cell });
-                leaf.x = x;
                 leaf.w = w + 2 * t.cell_pad_x;
+                if (r.rtl) x -= leaf.w;
+                leaf.x = x;
                 leaf.region = region;
                 l.startLines(x + t.cell_pad_x, w, y + t.cell_pad_y, l.lineHeight(t.size));
                 try l.inlineSpans(cell, .{ .size = t.size, .bold = row.header }, cell.alignment());
                 leaf.count = l.n_items - leaf.first;
                 h = @max(h, l.line.y - y - t.cell_pad_y);
-                x += leaf.w;
+                if (!r.rtl) x += leaf.w;
             }
             h += 2 * t.cell_pad_y;
             for (l.s.leaves[first_leaf..l.n_leaves]) |*leaf| {
                 leaf.h = h;
                 for (l.s.items[leaf.first..][0..leaf.decor]) |*it| switch (it.kind) {
                     .row_fill => it.h = h,
-                    .row_line => it.y = y + h,
+                    // (`baseline` keeps the height, for `endRows`)
+                    .row_line => {
+                        it.y = y + h;
+                        it.baseline = h;
+                    },
                     .quote_bar => it.h = y + h - it.y,
                     else => {},
                 };
             }
             i = row.end;
         }
-        const r = &l.s.regions[region];
         r.content_w = total;
+        l.endRows(region, true);
         r.h = l.bottom() - r.y;
-        r.scroll_x = @min(r.scroll_x, r.maxScroll());
+        r.scroll_x = if (r.rtl and at_start) r.maxScroll() else @min(r.scroll_x, r.maxScroll());
+    }
+
+    /// Room for the scroll bar under the row that is the last one now, or none
+    /// when more rows follow it.
+    fn endRows(l: *Layout, region: u32, last: bool) void {
+        const r = l.s.regions[region];
+        const room = if (last and r.content_w > r.w) l.o.theme.scroll_room else 0;
+        const end = l.n_leaves;
+        if (end == 0 or l.s.leaves[end - 1].region != region) return;
+        var first = end - 1;
+        while (first > 0 and l.s.leaves[first - 1].region == region and l.s.leaves[first - 1].y == l.s.leaves[first].y) first -= 1;
+        const top = l.s.leaves[first];
+        const decor = l.s.items[top.first..][0..top.decor];
+        var h = top.h;
+        for (decor) |it| {
+            if (it.kind == .row_line) h = it.baseline + room;
+        }
+        for (l.s.leaves[first..end]) |*leaf| leaf.h = h;
+        for (decor) |*it| {
+            if (it.kind == .quote_bar) it.h = top.y + h - it.y;
+        }
     }
 
     // ── Looking things up ────────────────────────────────────────────────
@@ -1456,8 +1763,10 @@ pub const Layout = struct {
 
     /// x of the caret before source offset `at`, inside the item.
     fn caretIn(l: *const Layout, it: Item, at: u32) f32 {
-        if (at <= it.start) return if (l.isAtom(it) or it.kind == .code_line) it.x else it.x + l.edge(it, 0);
-        if (l.isAtom(it)) return it.x + it.w;
+        // Blanks at the end of a line take no room.
+        if (it.w == 0) return it.x;
+        if (l.isAtom(it)) return if ((at <= it.start) != it.font.rtl) it.x else it.x + it.w;
+        if (at <= it.start) return if (it.kind == .code_line) it.x else it.x + l.edge(it, 0);
         const k = @min(at, it.end) - it.start;
         const text = l.doc.source[it.start..it.end];
         if (it.kind == .code_line) return it.x + @as(f32, @floatFromInt(it.aux)) * l.m.width(l.m.ctx, "0", it.font) + @constCast(l).codeWidth(text[0..k], it.font);
@@ -1477,8 +1786,17 @@ pub const Layout = struct {
         var x = px;
         if (leaf.region != NONE) x += l.s.regions[leaf.region].scroll_x;
         // The cells of a row stand side by side.
-        while (leaf.kind == .cell and x >= leaf.x + leaf.w and f + 1 < l.n_leaves and l.s.leaves[f + 1].y == leaf.y) {
-            f += 1;
+        if (leaf.kind == .cell) {
+            var k = f;
+            var far: f32 = std.math.floatMax(f32);
+            while (k < l.n_leaves and l.s.leaves[k].y == leaf.y) : (k += 1) {
+                const c = l.s.leaves[k];
+                const d = if (x < c.x) c.x - x else if (x >= c.x + c.w) x - c.x - c.w + 0.01 else 0;
+                if (d < far) {
+                    far = d;
+                    f = k;
+                }
+            }
             leaf = l.s.leaves[f];
         }
         const b = l.doc.blocks[leaf.block];
@@ -1506,17 +1824,54 @@ pub const Layout = struct {
         h.inside = far == 0 and y >= it.y and y < it.y + it.h and it.kind.isText();
         if (h.inside) h.link = it.link;
         if (l.isAtom(it)) {
-            h.offset = if (x < it.x + it.w / 2) it.start else it.end;
+            h.offset = if ((x < it.x + it.w / 2) != it.font.rtl) it.start else it.end;
         } else if (it.kind == .code_line) {
-            h.offset = it.start + l.codeOffset(it, x - it.x);
+            h.offset = it.start + l.codeOffset(leaf, it, x - it.x);
         } else {
             h.offset = it.start + @as(u32, @intCast(l.m.offsetAt(l.doc.source[it.start..it.end], x - it.x - l.padOf(it), it.font)));
         }
         return h;
     }
 
-    fn codeOffset(l: *const Layout, it: Item, x: f32) u32 {
+    /// Source offset of a run's end.
+    fn after(l: *const Layout, r: Run) u32 {
+        return @intCast(@intFromPtr(r.text.ptr) - @intFromPtr(l.doc.source.ptr) + r.text.len);
+    }
+
+    /// What a..b covers of code that holds right-to-left text; 0 when the two
+    /// carets say it all.
+    fn mixedParts(l: *const Layout, leaf: Leaf, it: Item, a: u32, b: u32, out: []Extent) usize {
+        const f = l.m.extents orelse return 0;
+        if ((it.kind != .code and it.kind != .code_line) or !hasRtl(l.doc.source[it.start..it.end])) return 0;
+        if (it.kind == .code) {
+            const n = f(l.m.ctx, l.doc.source[it.start..it.end], a - it.start, b - it.start, it.font, out);
+            for (out[0..n]) |*p| p.x += it.x + l.padOf(it);
+            return n;
+        }
+        var buf: [256]Run = undefined;
+        var n: usize = 0;
+        for (l.codeRuns(leaf, it, &buf)) |r| {
+            const end = l.after(r);
+            const start = end - @as(u32, @intCast(r.text.len));
+            if (end <= a or start >= b) continue;
+            const m = f(l.m.ctx, r.text, @max(a, start) - start, @min(b, end) - start, it.font, out[n..]);
+            for (out[n..][0..m]) |*p| p.x += it.x + r.x;
+            n += m;
+        }
+        return n;
+    }
+
+    fn codeOffset(l: *const Layout, leaf: Leaf, it: Item, x: f32) u32 {
         const text = l.doc.source[it.start..it.end];
+        if (hasRtl(text)) {
+            var buf: [256]Run = undefined;
+            for (l.codeRuns(leaf, it, &buf)) |r| {
+                const w = l.m.width(l.m.ctx, r.text, it.font);
+                if (x >= r.x + w and l.after(r) < it.end) continue;
+                return l.after(r) - @as(u32, @intCast(r.text.len)) + @as(u32, @intCast(l.m.offsetAt(r.text, x - r.x, it.font))) - it.start;
+            }
+            return 0;
+        }
         const cell = l.m.width(l.m.ctx, "0", it.font);
         var at = @as(f32, @floatFromInt(it.aux)) * cell;
         var i: usize = 0;
@@ -1542,17 +1897,30 @@ pub const Layout = struct {
             // Empty code lines inside the range show a small mark.
             const none = it.start == it.end and it.start >= a and it.start < b;
             if (!none and (it.end <= a or it.start >= b)) continue;
-            const p = l.caretIn(it, a);
-            const q = if (none) p + it.font.size * 0.3 else l.caretIn(it, b);
-            const lo = @min(p, q);
-            const hi = @max(p, q);
-            if (n > 0 and out[n - 1].y == it.y and out[n - 1].region == e.leaf.region and lo - (out[n - 1].x + out[n - 1].w) < it.font.size * 0.7 and lo >= out[n - 1].x) {
-                out[n - 1].w = hi - out[n - 1].x;
-                continue;
+            var parts: [32]Extent = undefined;
+            const n_parts = if (none) 0 else l.mixedParts(e.leaf.*, it, @max(a, it.start), @min(b, it.end), &parts);
+            if (n_parts == 0) {
+                const p = l.caretIn(it, a);
+                const q = if (none) p + it.font.size * 0.3 else l.caretIn(it, b);
+                parts[0] = .{ .x = @min(p, q), .w = @abs(p - q) };
             }
-            if (n == out.len) return null;
-            out[n] = .{ .x = lo, .y = it.y, .w = hi - lo, .h = it.h, .region = e.leaf.region };
-            n += 1;
+            const close = it.font.size * 0.7;
+            for (parts[0..@max(n_parts, 1)]) |part| {
+                if (n > 0 and out[n - 1].y == it.y and out[n - 1].region == e.leaf.region) {
+                    // Next to the last one, on either side: one box.
+                    const r = &out[n - 1];
+                    const right = part.x + part.w;
+                    if ((part.x >= r.x and part.x - (r.x + r.w) < close) or (right <= r.x + r.w and r.x - right < close)) {
+                        const lo = @min(r.x, part.x);
+                        r.w = @max(r.x + r.w, right) - lo;
+                        r.x = lo;
+                        continue;
+                    }
+                }
+                if (n == out.len) return null;
+                out[n] = .{ .x = part.x, .y = it.y, .w = part.w, .h = it.h, .region = e.leaf.region };
+                n += 1;
+            }
         }
         return out[0..n];
     }
@@ -1757,6 +2125,50 @@ pub fn copyCode(doc: md.Doc, block: u32, out: []u8) CopyError![]const u8 {
         try w.put("    "[0..l.pad]);
         try w.put(doc.source[l.start..l.end]);
         try w.put("\n");
+    }
+    return out[0..w.n];
+}
+
+pub const TableFormat = enum { tsv, csv };
+
+/// A whole table for a spreadsheet: tabs for the clipboard, commas for a
+/// file. Cells that hold the separator, quotes or a line ending are quoted.
+pub fn copyTable(doc: md.Doc, table: u32, how: TableFormat, out: []u8) CopyError![]const u8 {
+    var w: Writer = .{ .out = out };
+    const bs = doc.blocks;
+    var i = table + 1;
+    while (i < bs[table].end) {
+        const row = bs[i];
+        for (bs[i + 1 .. row.end], 0..) |cell, k| {
+            if (k > 0) try w.put(if (how == .tsv) "\t" else ",");
+            const from = w.n;
+            for (doc.blockSpans(cell)) |s| {
+                var buf: [4]u8 = undefined;
+                try w.put(doc.spanText(s, &buf));
+            }
+            const text = out[from..w.n];
+            if (std.mem.findAny(u8, text, if (how == .tsv) "\t\n" else ",\"\n") == null) continue;
+            // Quoted in place, from the back.
+            const more = std.mem.countScalar(u8, text, '"') + 2;
+            if (more > out.len - w.n) return error.NoSpace;
+            var to = w.n + more;
+            var at = w.n;
+            w.n = to;
+            to -= 1;
+            out[to] = '"';
+            while (at > from) {
+                at -= 1;
+                to -= 1;
+                out[to] = out[at];
+                if (out[at] == '"') {
+                    to -= 1;
+                    out[to] = '"';
+                }
+            }
+            out[from] = '"';
+        }
+        try w.put("\n");
+        i = @max(row.end, i + 1);
     }
     return out[0..w.n];
 }

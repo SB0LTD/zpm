@@ -407,6 +407,40 @@ test "time: 200 KB, whole and streamed" {
     std.debug.print("layout: 200 KB whole {d:.2} ms ({d} leaves, {d} items); 10000 updates {d:.1} ms with parsing, slowest {d:.2} ms, {d:.1} leaves each; find {d:.2} ms ({d})\n", .{ whole, one.l.n_leaves, one.l.n_items, stream, worst, @as(f64, @floatFromInt(two.l.work)) / 10000, found, f.count });
 }
 
+test "a table that starts to scroll while it grows" {
+    // Rows of several widths, one at a time, and a paragraph after them.
+    const src = "| a | b |\n|---|---|\n| one | two |\n| three | averylongwordaverylongword |\n| x | y |\n| averylongwordaverylongword | z |\n| 1 | 2 |\n\nEnd\n";
+    for ([_]f32{ 100, 260, 300, 600 }) |w| {
+        one.start();
+        for (1..src.len + 1) |n| {
+            try one.feed(src[0..n], n == src.len, .{ .width = w });
+            try two.whole(src[0..n], .{ .width = w });
+            two.start();
+            try two.feed(src[0..n], n == src.len, .{ .width = w });
+            try same(&one, &two);
+        }
+        // Text never stands under the bar.
+        const r = one.l.regions()[0];
+        for (one.l.leaves()) |leaf| if (leaf.kind == .cell) for (one.l.leafItems(leaf)) |it| {
+            if (it.kind == .text and r.maxScroll() > 0) try t.expect(it.y + it.h <= r.y + r.h - 10);
+        };
+    }
+}
+
+test "a wide formula in a line gets smaller, then turns into source" {
+    const src = "So $$aaaaaaaaaaaaaaaaaaaaaaaaa$$ is";
+    for ([_]f32{ 400, 160, 60 }) |w| {
+        try one.whole(src, .{ .width = w });
+        try sound(&one.l, w);
+        const it = for (one.l.leafItems(one.l.leaves()[0])) |it| {
+            if (it.kind == .math or it.kind == .code) break it;
+        } else unreachable;
+        try t.expectEqual(if (w == 60) dl.ItemKind.code else .math, it.kind);
+        try t.expect(it.x >= 0 and it.x + it.w <= w + 0.5);
+        if (w == 160) try t.expect(it.font.size < 15 and it.font.size >= 9);
+    }
+}
+
 test "hostile messages: linear, and a full buffer is an error" {
     const parts = [_][]const u8{ "a", "[", "(", "> ", "- a\n", "-\n", "| a ", "`a` ", "*a* ", "\n", "\xff", "```\n", "$x$ ", "# a\n", "&amp;", "a ", "\u{301}", "\u{65e5}", "![a](b)", "a\n", "\t", "    a\n", "1. ", "<a>" };
     var worst: f64 = 0;
