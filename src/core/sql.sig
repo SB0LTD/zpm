@@ -8886,9 +8886,9 @@ pub fn Database(comptime config: Config) type {
             }
 
             /// `"key":` after a comma (every key but an object's first).
-            fn key(self: *PlanDocument, name: []const u8) void {
+            fn key(self: *PlanDocument, label: []const u8) void {
                 self.raw(",");
-                self.string(name);
+                self.string(label);
                 self.raw(":");
             }
 
@@ -9177,7 +9177,7 @@ pub fn Database(comptime config: Config) type {
             }
             var parsed: A.Statement = undefined;
             try P.parseInto(text, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect }, &parsed);
-            const schema: ?ast.Ident, const target: ast.Ident, const only: bool, const event: u8 = switch (parsed) {
+            const schema: ?ast.Ident, const relation: ast.Ident, const only: bool, const event: u8 = switch (parsed) {
                 .insert => |*insert| .{ insert.schema, insert.table, false, tg.tg_insert },
                 .update => |*update| .{ update.schema, update.table, update.only, tg.tg_update },
                 .delete => |*delete| .{ delete.schema, delete.table, delete.only, tg.tg_delete },
@@ -9207,7 +9207,7 @@ pub fn Database(comptime config: Config) type {
                 return self.explainWrite(try B.resolveQualified(&context, base[0], base[1]), event, base[2], conflict, snap, lines);
             }
             const context = self.bindContext(text, .standard, snap);
-            return self.explainWrite(try B.resolveQualified(&context, schema, target), event, only, conflict, snap, lines);
+            return self.explainWrite(try B.resolveQualified(&context, schema, relation), event, only, conflict, snap, lines);
         }
 
         fn separatePlans(lines: *ExplainLines) Error!void {
@@ -9271,18 +9271,18 @@ pub fn Database(comptime config: Config) type {
         /// viewModifyAt runs it (`role`: the owner of the view above, when
         /// the statement was rewritten onto this one), and the plans are
         /// those of the queries the rules put in its place.
-        noinline fn explainViewRules(self: *Self, slot: u16, original: []const u8, text: []const u8, statement: *A.Statement, view: usize, role: ?u32, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+        noinline fn explainViewRules(self: *Self, slot: u16, original: []const u8, text: []const u8, parsed: *A.Statement, view: usize, role: ?u32, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
             if (result.cells.len == 0) return error.RowCapacity;
-            const event = eventOf(statement);
+            const event = eventOf(parsed);
             const rule_event = ruleEventOf(event);
             try self.lockTable(slot, view, .row_exclusive);
             if (!self.insteadTriggers(view, event, snap) and self.ruleKind(view, rule_event, snap) != .everything) {
                 self.error_detail = "Views with conditional DO INSTEAD rules are not automatically updatable.";
                 return self.viewNotUpdatable(error.ObjectNotInPrerequisiteState, view, viewAction(event));
             }
-            if (statement.* == .insert and statement.insert.conflict != null)
+            if (parsed.* == .insert and parsed.insert.conflict != null)
                 return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
-            const returning = switch (statement.*) {
+            const returning = switch (parsed.*) {
                 .insert => |*insert| insert.returning.targets.len,
                 .update => |*update| update.returning.targets.len,
                 .delete => |*delete| delete.returning.targets.len,
@@ -9290,7 +9290,7 @@ pub fn Database(comptime config: Config) type {
             };
             _ = try self.insteadNothing(view, rule_event, returning != 0, snap);
             {
-                const source = try expandRelations(self, &self.workspace, text, snap, statement, self.session.role, &self.session);
+                const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
                 var context = self.bindContext(source, mode, snap);
                 context.stored_source_start = original.len;
                 context.view_target = true;
@@ -9298,7 +9298,7 @@ pub fn Database(comptime config: Config) type {
                 const ddl_mark = self.ddl.len;
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
-                try B.bindInto(&context, statement, &bound);
+                try B.bindInto(&context, parsed, &bound);
                 const invoker = self.session.role;
                 defer self.session.role = invoker;
                 if (role) |owner| self.session.role = owner;
@@ -38071,6 +38071,7 @@ pub fn Database(comptime config: Config) type {
             var row_usage: B.ColumnUsage = .{ .table = alter.table };
             if (changes) self.rowTypeRoutines(source, &row_usage, snap);
             const row_routine = row_usage.row_routine_count != 0;
+            var last_rule: u32 = 0;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
@@ -38105,8 +38106,126 @@ pub fn Database(comptime config: Config) type {
                 if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
                     .detail("{f} depends on column {s} of {f}", .{ self.relationLabel(view), column_name, self.relationLabel(source) })
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                // reportDependentObjects names the dependents as they were
+                // created: a rule made before this view comes first.
+                try self.alterRuleCheck(slot, alter, &kept, &retyped, &last_rule, view.oid, snap);
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+            if (changes) try self.alterRuleCheck(slot, alter, &kept, &retyped, &last_rule, std.math.maxInt(u32), snap);
+        }
+
+        /// Rules older than OID `before` whose qualification or actions use
+        /// a column of `alter.table` this ALTER drops or retypes, with
+        /// alterViewCheck's outcomes: a rule depends on every column its
+        /// queries read or set (recordDependencyOnExpr over ev_action and
+        /// ev_qual), and CASCADE drops the rule alone.
+        noinline fn alterRuleCheck(self: *Self, slot: u16, alter: *const B.AlterTable, kept: *const [config.columns]bool, retyped: *const [config.columns]bool, last: *u32, before: u32, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            // The next rule by OID each time (`last`: the one checked before,
+            // which the statement's snapshot still sees when dropped): a
+            // dropped view takes its own rules along.
+            while (true) {
+                var next: ?usize = null;
+                for (self.objects.rules[0..self.objects.rules_end], 0..) |*rule, position| {
+                    if (!rule.live or !rule.stamp.visible(snap) or rule.oid <= last.* or rule.oid >= before) continue;
+                    if (next == null or rule.oid < self.objects.rules[next.?].oid) next = position;
+                }
+                const position = next orelse return;
+                const rule = &self.objects.rules[position];
+                last.* = rule.oid;
+                const owner = self.visibleTableSlot(rule.table_oid, snap) orelse continue;
+                if (self.tables[owner].pending_drop) continue;
+                var reads: B.ColumnUsage = .{ .table = alter.table };
+                try self.ruleColumnUsage(slot, position, owner, &reads, snap);
+                var dropped: ?usize = null;
+                for (0..source.column_count) |column| {
+                    if (!reads.used[column]) continue;
+                    if (retyped[column]) return self.raiseWith(error.UnsupportedStatement).message("cannot alter type of a column used by a view or rule", .{})
+                        .detail("rule {s} on {f} depends on column \"{s}\"", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]), source.columns[column].name.slice() }).raise();
+                    if (!kept[column] and dropped == null) dropped = column;
+                }
+                const column = dropped orelse continue;
+                const column_name = source.columns[column].name.slice();
+                if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
+                    .detail("rule {s} on {f} depends on column {s} of {f}", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]), column_name, self.relationLabel(source) })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("rule {s} on {f}", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]) });
+                try self.dropObjectGone(slot, .rule, position, snap);
+            }
+        }
+
+        /// The columns of `usage.table` rule `position` (on table `owner`)
+        /// reads or sets.
+        fn ruleColumnUsage(self: *Self, slot: u16, position: usize, owner: usize, reads: *B.ColumnUsage, snap: Snapshot) Error!void {
+            const rule = &self.objects.rules[position];
+            const source = &self.tables[reads.table];
+            const depends = owner == reads.table or mentionsWord(rule.action.slice(), source.name.slice()) or mentionsWord(rule.where.slice(), source.name.slice());
+            if (!depends) return;
+            var where_buffer: [config.routine_bytes + 8]u8 = undefined;
+            if (rule.where.len != 0) {
+                const where = std.fmt.bufPrint(&where_buffer, "SELECT {s}", .{rule.where.slice()}) catch return error.TextCapacity;
+                try self.ruleTextUsage(slot, where, owner, reads, snap);
+            }
+            var action_copy: RC.Text = rule.action;
+            const action = action_copy.slice();
+            var statements: R.Statements = .{ .source = action };
+            while (try statements.next()) |span| try self.ruleTextUsage(slot, action[span.start..span.end], owner, reads, snap);
+        }
+
+        /// One query of a rule: its bound column references, the columns
+        /// its write assigns, and NEW / OLD of the rule's own table. A text
+        /// that no longer binds (its relations changed since) names only
+        /// the latter.
+        noinline fn ruleTextUsage(self: *Self, slot: u16, text: []const u8, owner: usize, reads: *B.ColumnUsage, snap: Snapshot) Error!void {
+            const mark = try self.nestedEnter(slot);
+            defer self.nestedLeave(slot, mark);
+            const pool = self.workspace.pool();
+            var parsed: A.Statement = undefined;
+            P.parseInto(text, pool, .{ .mode = .standard, .dialect = self.dialect }, &parsed) catch return;
+            if (owner == reads.table) for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind != .column) continue;
+                const table = &self.tables[owner];
+                // NEW / OLD alone or with a star: the whole row.
+                const whole = n.star or n.qualifier.len == 0;
+                const row = identName(text, if (n.qualifier.len == 0) n.name else n.qualifier);
+                if (!types.same(row.slice(), "new") and !types.same(row.slice(), "old")) continue;
+                const name = identName(text, n.name);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (whole or std.mem.eql(u8, column.name.slice(), name.slice())) reads.used[index] = true;
+                }
+            };
+            const expanded = expandRelations(self, &self.workspace, text, snap, &parsed, CO.bootstrap_role, &self.session) catch return;
+            if (parsed == .select) {
+                const top = parsed.select;
+                parsed = .{ .query = top };
+                pool.complex = true;
+            }
+            var frame: R.Frame = .{};
+            frame.variables.record_table = &self.tables[owner];
+            frame.variables.node_low = 0;
+            frame.variables.node_high = pool.len;
+            var context = self.bindContext(expanded, .standard, snap);
+            context.stored_source_start = text.len;
+            context.column_usage = reads;
+            context.variables = &frame.variables;
+            context.view_target = true;
+            context.describe_only = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            B.bindInto(&context, &parsed, &bound) catch return;
+            switch (bound) {
+                .insert => |*insert| if (insert.table == reads.table) {
+                    for (insert.mapping[0..insert.count]) |column| reads.used[column] = true;
+                    for (insert.values, 0..) |value, column| if (value != ast.none) {
+                        reads.used[column] = true;
+                    };
+                },
+                .update => |*update| if (update.table == reads.table) for (update.values, 0..) |value, column| if (value != ast.none) {
+                    reads.used[column] = true;
+                },
+                else => {},
             }
         }
 
@@ -46102,7 +46221,7 @@ pub fn Database(comptime config: Config) type {
                         },
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
-                            const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
+                            const namespace = (try self.tempQualifier(name.slice())) orelse namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             // The owner, or a role with pg_maintain's privileges.
                             if (!self.ownsNamespace(namespace, snap) and !self.catalog_objects.memberOf(self.session.role, CO.role_pg_maintain, true, snap))

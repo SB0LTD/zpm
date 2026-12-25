@@ -27826,25 +27826,6 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// A visible view or materialized view that reads relation `oid`.
-        /// A routine returns SETOF `entry`'s row type (RETURNS SETOF
-        /// table, its columns still the table's): views reading it in FROM
-        /// depend on the columns they read (the engine's alterViewCheck).
-        fn rowTypeSetRoutine(context: *const Context, entry: *const S.Table) bool {
-            const set = context.routines orelse return false;
-            if (!row_types.hasRowType(entry.relkind)) return false;
-            const row_type = row_types.rowTypeOf(entry.oid);
-            for (&set.routines) |*routine| {
-                if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
-                if (routine.out_count == 0 and routine.return_oid == row_type) return true;
-                if (!routine.rowtype or routine.out_count != entry.column_count) continue;
-                const same = for (entry.columns[0..entry.column_count], 0..) |*column, index| {
-                    if (!types.same(routine.out_names[index].slice(), column.name.slice())) break false;
-                } else true;
-                if (same) return true;
-            }
-            return false;
-        }
-
         fn dependentViews(context: *const Context, oid: u32) bool {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
@@ -29179,9 +29160,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             };
             // Views keep their stored text: their tables keep column names.
-            // Dropped and retyped columns are checked against each view's
-            // column usage by the engine (ddl-alter, wave 5).
-            if (dependentViews(context, entry.oid) or rowTypeSetRoutine(context, entry)) for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+            // Dropped and retyped columns are checked against the column usage
+            // of each view and rule by the engine (ddl-alter, wave 5).
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .drop_column, .alter_type => out.view_check = true,
                 // RENAME is refused after its own checks (below).
                 else => {},
