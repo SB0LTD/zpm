@@ -16828,15 +16828,24 @@ pub fn Database(comptime config: Config) type {
                     if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
                 }
             }
+            // ATPrepAlterColumnType: a virtual column's or partitioned
+            // table's retyping looks for row type users first (below).
+            var prepared = false;
+            for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, origin| {
+                if (origin >= source.column_count) continue;
+                const old = &source.columns[origin];
+                if (column.data_type == old.data_type and column.typmod == old.typmod) continue;
+                if (old.virtual or source.relkind == 'p') prepared = true;
+            }
             // RememberAllDependentForRebuilding: a partition key reading a
             // field of the row type depends on the column itself (elog).
-            for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, origin| {
+            if (!prepared) for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, origin| {
                 if (origin >= source.column_count) continue;
                 const old = &source.columns[origin];
                 if (column.data_type == old.data_type and column.typmod == old.typmod) continue;
                 if (self.partitionKeyField(source, old.name.slice(), snap)) |user|
                     return self.raiseWith(error.InternalError).message("unexpected object depending on column: table {s}", .{self.tables[user].name.slice()}).raise();
-            }
+            };
             if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type) != null) {
                 if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
                     const table = &self.tables[user.table];
