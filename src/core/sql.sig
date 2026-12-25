@@ -46467,6 +46467,19 @@ pub fn Database(comptime config: Config) type {
                 .select => |query| self.workspace.pool().queries[query].from == null,
                 else => false,
             }) return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
+            // Such a query WITH HOLD that calls something runs at the first
+            // FETCH or at COMMIT (HoldPortal), whichever comes first.
+            if (declare.hold and !self.statement_implicit and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
+                self.active_params == null and self.session.params == null and switch (inner) {
+                .select => |query| blk: {
+                    const q = &self.workspace.pool().queries[query];
+                    if (q.from != null) break :blk false;
+                    break :blk for (q.targets[0..q.count]) |item| {
+                        if (!item.star and !scrollSafeTarget(self.workspace.pool(), item.expr, 0)) break true;
+                    } else false;
+                },
+                else => false,
+            }) return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
             // A simple single-table query keeps its rows' rowids for WHERE
             // CURRENT OF (B11 wave 5). Without FOR UPDATE / SHARE, as
             // PostgreSQL's plan search, a sorted scan is not simply
@@ -46551,6 +46564,8 @@ pub fn Database(comptime config: Config) type {
             self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             cursor.locking = locking;
+            // Which changes came after it (lockedRowsLeft).
+            if (locking) stream.scan.snapshot = snap;
             cursor.carried = carried;
             cursor.binary = declare.binary;
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
@@ -46703,6 +46718,10 @@ pub fn Database(comptime config: Config) type {
             if (self.cursors.slots[index].pending) try self.openPendingCursor(slot, index, result);
             const cursor = &self.cursors.slots[index];
             if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
+            if (cursor.locking and cursor.table != null and cursor.position < cursor.count) self.lockedRowsLeft(slot, index, if (fetch.all or fetch.count < 0) std.math.maxInt(usize) else switch (fetch.direction) {
+                .absolute => @as(usize, @intCast(fetch.count)) -| cursor.position,
+                else => @intCast(fetch.count),
+            });
             const step = cursorStep(cursor, fetch.direction, fetch.count, fetch.all) catch |err| return self.scrollRefused(err);
             if (fetch.move) {
                 cursor.position = step.position;
@@ -46719,6 +46738,43 @@ pub fn Database(comptime config: Config) type {
             try self.copyCursorRows(cursor, step, result);
             cursor.position = step.position;
             self.outcome = .{ .command = .fetch };
+        }
+
+        /// The next `wanted` rows of a FOR UPDATE / SHARE cursor, without
+        /// those this transaction changed since its DECLARE: the FETCH that
+        /// reaches a row locks it, and passes over one it finds updated or
+        /// deleted by a later command of its own transaction (ExecLockRows'
+        /// TM_SelfModified). Such a cursor never runs backward.
+        fn lockedRowsLeft(self: *Self, slot: u16, index: usize, wanted: usize) void {
+            const cursor = &self.cursors.slots[index];
+            const declared = self.cursor_streams[index].scan.snapshot;
+            const tx = &self.txs[slot];
+            if (declared.slot != slot or declared.epoch != tx.epoch or tx.write_len == 0) return;
+            const table = &self.tables[cursor.table.?];
+            if (!table.live or table.oid != cursor.table_oid) return;
+            var row = cursor.position;
+            var found: usize = 0;
+            while (row < cursor.count and found < wanted) {
+                // A run of rows that are gone leaves in one move.
+                var end = row;
+                while (end < cursor.count and changedSince(table, self.cursors.rowids[cursor.base + end], declared)) end += 1;
+                self.cursors.removeRows(index, row, end - row);
+                if (row == cursor.count) return;
+                row += 1;
+                found += 1;
+            }
+        }
+
+        /// Whether the transaction of `declared` updated or deleted the row
+        /// `rowid` in a command after it.
+        fn changedSince(table: *const S.Table, rowid: u64, declared: Snapshot) bool {
+            const row = S.findRow(table, rowid) orelse return false;
+            const newest = table.rows[row].newest;
+            if (newest == 0) return false;
+            const version = &table.versions[newest - 1];
+            if (version.pendingDeletion()) |change| if (declared.own(change.tx) and change.cid > declared.cid) return true;
+            const change = version.pendingCreation() orelse return false;
+            return declared.own(change.tx) and change.cid > declared.cid;
         }
 
         /// A FETCH's result columns: the cursor's.
@@ -46942,7 +46998,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .binary = declare.binary, .pending = true };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .binary = declare.binary, .pending = true };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -46985,7 +47041,8 @@ pub fn Database(comptime config: Config) type {
                 else => return error.Syntax,
             }
             stream.* = .{ .always = pending.always, .mode = pending.mode };
-            self.cursor_stream_capture = stream;
+            // A held cursor keeps its rows past the transaction.
+            self.cursor_stream_capture = if (self.cursors.slots[index].hold) null else stream;
             defer self.cursor_stream_capture = null;
             const saved_capture = self.result_scan_capture;
             self.result_scan_capture = null;
@@ -54407,10 +54464,18 @@ pub fn Database(comptime config: Config) type {
             return trigger.initially_deferred;
         }
 
-        /// A deferred constraint trigger has events left (COMMIT fires
-        /// them first).
+        /// COMMIT has statements to run first (fireDeferredTriggers): a
+        /// deferred constraint trigger has events left, or a held cursor
+        /// has not run its query.
         pub fn deferredTriggersPending(self: *const Self, slot: u16) bool {
             if (!self.active(slot)) return false;
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
+                if (cursor.used and cursor.pending and cursor.hold and cursor.slot == slot and cursor.epoch == self.txs[slot].epoch) return true;
+            }
+            return self.deferredEventsPending(slot);
+        }
+
+        fn deferredEventsPending(self: *const Self, slot: u16) bool {
             const tx = &self.txs[slot];
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
                 if (!trigger.live or !trigger.constraint or !trigger.deferrable) continue;
@@ -54437,8 +54502,39 @@ pub fn Database(comptime config: Config) type {
         /// constraint triggers' events, as SET CONSTRAINTS ALL IMMEDIATE
         /// does, inside the transaction (an error rolls it back); `result`
         /// is caller-owned statement storage the trigger statements may use.
+        /// Then the held cursors whose query has not run yet do
+        /// (PreCommit_Portals after AfterTriggerFireDeferred).
         pub fn fireDeferredTriggers(self: *Self, slot: u16, result: *Result) Error!void {
-            if (!self.deferredTriggersPending(slot)) return;
+            try self.fireDeferredEvents(slot, result);
+            if (!self.active(slot)) return;
+            for (0..self.cursors.slot_end) |index| {
+                const cursor = &self.cursors.slots[index];
+                if (!cursor.used or !cursor.pending or !cursor.hold or cursor.slot != slot or cursor.epoch != self.txs[slot].epoch) continue;
+                var text: [2 * config.name_bytes + 16]u8 = undefined;
+                var used: usize = 0;
+                for ("MOVE 0 IN \"") |byte| {
+                    text[used] = byte;
+                    used += 1;
+                }
+                for (cursor.name.slice()) |byte| {
+                    if (byte == '"') {
+                        text[used] = byte;
+                        used += 1;
+                    }
+                    text[used] = byte;
+                    used += 1;
+                }
+                text[used] = '"';
+                const saved = self.outcome;
+                defer self.outcome = saved;
+                try self.statement(slot, text[0 .. used + 1], result, .{ .hold_result = true });
+                // What its functions wrote queues events of its own.
+                try self.fireDeferredEvents(slot, result);
+            }
+        }
+
+        fn fireDeferredEvents(self: *Self, slot: u16, result: *Result) Error!void {
+            if (!self.deferredEventsPending(slot)) return;
             // An autocommit statement's RETURNING rows wait in the workspace
             // until the commit writes them out: the trigger statements run
             // above them (B11 wave 6; they were 0A000).
