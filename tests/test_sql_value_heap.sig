@@ -665,6 +665,9 @@ fn routineValues() !void {
     // A variable kept across the loop's reclaimed values.
     try logged("CREATE FUNCTION kp() RETURNS BOOLEAN LANGUAGE plpgsql AS $$DECLARE k TEXT := repeat('k', 5000); s TEXT; BEGIN FOR i IN 1..200 LOOP s := repeat('m', 100000); END LOOP; RETURN k = repeat('k', 5000) AND s = repeat('m', 100000); END$$");
     try both("SELECT kp()", "t", @src());
+    // A query loop's rows, and a handler, across the same reclaiming.
+    try logged("CREATE FUNCTION fq() RETURNS BOOLEAN LANGUAGE plpgsql AS $$DECLARE r RECORD; s TEXT; o BOOLEAN := true; k TEXT := repeat('k', 5000); BEGIN FOR r IN SELECT i, repeat(chr(96 + i), 300) AS v FROM generate_series(1, 10) i LOOP FOR j IN 1..30 LOOP s := repeat('m', 100000); END LOOP; BEGIN s := 'x'; RAISE EXCEPTION 'no'; EXCEPTION WHEN OTHERS THEN o := o AND SQLERRM = 'no'; END; o := o AND r.v = repeat(chr(96 + r.i), 300); END LOOP; RETURN o AND k = repeat('k', 5000); END$$");
+    try both("SELECT fq()", "t", @src());
     try logged("CREATE FUNCTION fe() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE x TEXT; o TEXT := ''; BEGIN FOREACH x IN ARRAY ARRAY[repeat('1', 300), repeat('2', 400)] LOOP o := o || x; END LOOP; RETURN o; END$$");
     try both("SELECT fe() = repeat('1', 300) || repeat('2', 400)", "t", @src());
     try logged("CREATE FUNCTION sf(n INT) RETURNS TEXT LANGUAGE sql AS $$SELECT repeat('s', n)$$");
@@ -675,7 +678,7 @@ fn routineValues() !void {
     try run(&db, "CALL po('p')");
     const out = try text(&result.row(0)[0]);
     try check(out.len == 801 and out[0] == 'p' and out[800] == 'o', @src());
-    for ([_][]const u8{ "DROP FUNCTION lp(INT)", "DROP FUNCTION kp()", "DROP FUNCTION fe()", "DROP FUNCTION sf(INT)", "DROP FUNCTION rq()", "DROP PROCEDURE po(TEXT)", "DROP TABLE rv" }) |source| try logged(source);
+    for ([_][]const u8{ "DROP FUNCTION lp(INT)", "DROP FUNCTION kp()", "DROP FUNCTION fq()", "DROP FUNCTION fe()", "DROP FUNCTION sf(INT)", "DROP FUNCTION rq()", "DROP PROCEDURE po(TEXT)", "DROP TABLE rv" }) |source| try logged(source);
 }
 
 /// COPY fires triggers whose functions build long values (copy.sql's

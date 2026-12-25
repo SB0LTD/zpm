@@ -272,7 +272,17 @@ in this wave:
 Each spill checks the per-value limit (54000 beyond it) and the region's
 room (54000 WorkspaceCapacity). Values computed by one statement stay in the
 region until the statement ends, so one statement's computed large values
-must fit `scratch` together.
+must fit `scratch` together. A PL/pgSQL body is the exception (round 21):
+between two of its statements, once half of the region is taken, the long
+values of its variables and trigger rows slide together (`V.settle`) and the
+rest is free again; a set-returning body keeps everything its emitted rows
+refer to. A DO block or CALL keeps the region below its captured rows while
+its own statements run.
+
+**Array and record elements.** An element's length is a u16; from 65535
+bytes on it is 0xffff and a u32 (`Arrays.putLength` / `takeLength`, for
+texts, nested arrays and nested records). The change log writes elements by
+themselves and is unchanged.
 
 **JSONB wide containers.** The canonical binary had u16 string lengths and
 u16 container sizes and counts, so a document was at most 64 KiB. A string
@@ -353,13 +363,12 @@ Open:
   varchar(n) truncation to a long length. (Arrays and records spill:
   `Arrays.Writer.beginIn` / `Records.Builder.beginIn` through
   `Io.arrayWriter` / `Io.recordBuilder`; producers still inline-only include
-  catalog arrays, binary `array_recv` parameters, PL/pgSQL FOREACH slices,
-  `show_trgm`, `tsvector_to_array`, and the typmod coercion of a long array
+  most catalog arrays, binary `array_recv` parameters, `show_trgm`, `tsvector_to_array`, and the typmod coercion of a long array
   whose elements change.)
 - Detached reads (`ReadContext`) return stored large values, but build
   computed ones only when the caller's session sets `max_value_bytes` (and
   then in the context's own fixed value region).
-- Routine variables and kept rows of large values (54000).
-- ALTER TABLE ADD COLUMN with a long DEFAULT (fill values stay inline).
+- Stored definition texts (defaults, CHECK and index expressions) are not
+  values: each keeps its own inline limit.
 - One CALL that loops over large writes keeps one statement scratch.
 - Narrow rows and table definition format 10 (section 6).
