@@ -236,6 +236,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// names them too, made unique (set_relation_column_names over
             /// the columns the relation will have).
             added: []const []const u8 = &.{},
+            /// Columns an ALTER TABLE DROP COLUMN is about to take (by
+            /// position; empty: none): an alias list leaves them out.
+            dropped: []const bool = &.{},
+
+            fn gone(self: *const Relation, column: usize) bool {
+                return column < self.dropped.len and self.dropped[column];
+            }
         };
 
         /// The most inputs a FROM item's user function has here.
@@ -970,12 +977,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn columnsRenamed(self: *const Self, scope: *const Scope, at: u8) Error!bool {
             var scratch: Name = .{};
             var printed: Name = .{};
-            for (0..scope.rtes[at].width) |column| {
+            const rte = &scope.rtes[at];
+            for (0..rte.width) |column| {
+                if (rte.kind == .relation and rte.relation.gone(column)) continue;
                 const info = try self.columnOf(scope, at, column, &scratch);
                 try self.columnName(scope, at, column, &printed);
                 const own = if (info.print.len != 0) info.print else info.name;
                 if (!std.mem.eql(u8, own, printed.slice())) return true;
             }
+            // A column about to be added whose name a join's USING takes.
+            if (rte.kind == .relation) for (rte.relation.added) |own| {
+                if (!columnNameFree(scope, at, own, null)) return true;
+            };
             return false;
         }
 
@@ -4627,13 +4640,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // aliases, or names that had to change.
             if (item.column_aliases != none or renamed) {
                 try printer.out.byte('(');
-                var name: Name = .{};
-                for (0..rte.width) |column| {
-                    if (column != 0) try printer.add(", ");
-                    try self.columnName(scope, at, column, &name);
-                    try printer.quote(name.slice());
-                }
-                if (rte.kind == .relation) try self.addedAliases(printer, scope, at);
+                var slots: [max_alias_slots]AliasSlot = undefined;
+                var count: usize = 0;
+                if (rte.kind == .query and item.join_alias) {
+                    var inner: Scope = .{};
+                    try self.blockScope(&self.pool.queries[rte.query], scope, true, &inner);
+                    if (inner.top_count != 1) return error.UnsupportedStatement;
+                    try self.aliasSlots(&inner, inner.tops[0], &slots, &count);
+                } else try self.leafSlots(rte, &slots, &count);
+                try self.aliasNames(printer, scope, at, slots[0..count]);
                 try printer.out.byte(')');
             }
             // get_tablesample_def: after any alias.
@@ -5010,40 +5025,101 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try printer.out.byte(')');
         }
 
-        /// The names an alias list gives the columns an ADD COLUMN is
-        /// about to append: their own, made unique against the entry's
-        /// other printed names (make_colname_unique).
-        fn addedAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
+        /// A column of an entry's alias list: one the entry has (`column`),
+        /// or one an ADD COLUMN is about to append (`added`).
+        const AliasSlot = struct { column: u16 = 0, gone: bool = false, added: []const u8 = "" };
+
+        const max_alias_slots = @as(usize, config.columns) + 72;
+
+        fn pushSlot(slots: *[max_alias_slots]AliasSlot, count: *usize, slot: AliasSlot) Error!void {
+            if (count.* == slots.len) return error.UnsupportedStatement;
+            slots[count.*] = slot;
+            count.* += 1;
+        }
+
+        fn leafSlots(self: *const Self, rte: *const Rte, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
+            _ = self;
+            const table = rte.kind == .relation;
+            for (0..rte.width) |column| try pushSlot(slots, count, .{ .column = @intCast(column), .gone = table and rte.relation.gone(column) });
+            if (table) for (rte.relation.added) |name| try pushSlot(slots, count, .{ .added = name });
+        }
+
+        /// The columns of entry `at` as expandRTE will list them after
+        /// the ALTER TABLE being written for: a join's merged columns,
+        /// then its left and right operands' others, each operand's added
+        /// columns after its own.
+        fn aliasSlots(self: *const Self, scope: *const Scope, at: u8, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
             const rte = &scope.rtes[at];
+            if (rte.kind != .join) return self.leafSlots(rte, slots, count);
+            const merged = try self.usingCount(scope, at);
+            for (0..merged) |k| try pushSlot(slots, count, .{ .column = @intCast(k) });
+            var position = merged;
+            var scratch: Name = .{};
+            for ([_]u8{ rte.left, rte.right }) |side| {
+                const first = count.*;
+                try self.aliasSlots(scope, side, slots, count);
+                var kept = first;
+                for (first..count.*) |index| {
+                    var slot = slots[index];
+                    if (slot.added.len == 0) {
+                        const info = try self.columnOf(scope, side, slot.column, &scratch);
+                        if (merged != 0 and try self.isUsing(scope, at, info.name)) continue;
+                        slot.column = @intCast(position);
+                        position += 1;
+                    }
+                    slots[kept] = slot;
+                    kept += 1;
+                }
+                count.* = kept;
+            }
+        }
+
+        /// An alias list: the entry's own columns by their assigned names
+        /// (a dropped one left out), an added column by its own name made
+        /// unique against them (make_colname_unique).
+        fn aliasNames(self: *const Self, printer: *Printer, scope: *const Scope, at: u8, slots: []const AliasSlot) Error!void {
             const max_added = 8;
-            if (rte.relation.added.len > max_added) return error.UnsupportedStatement;
             var given: [max_added]Name = undefined;
-            for (rte.relation.added, 0..) |own, index| {
+            var given_count: usize = 0;
+            var first = true;
+            for (slots) |*slot| {
+                if (slot.gone) continue;
+                if (!first) try printer.add(", ");
+                first = false;
+                var name: Name = .{};
+                if (slot.added.len == 0) {
+                    try self.columnName(scope, at, slot.column, &name);
+                    try printer.quote(name.slice());
+                    continue;
+                }
+                if (given_count == max_added) return error.UnsupportedStatement;
                 var base: Name = .{};
-                base.len = @min(own.len, base.bytes.len);
-                @memcpy(base.bytes[0..base.len], own[0..base.len]);
-                var candidate = base;
+                base.len = @min(slot.added.len, base.bytes.len);
+                @memcpy(base.bytes[0..base.len], slot.added[0..base.len]);
+                name = base;
                 var number: usize = 0;
-                while (try self.aliasTaken(scope, at, candidate.slice(), given[0..index])) {
+                while (try self.aliasTaken(scope, at, name.slice(), slots, given[0..given_count])) {
                     number += 1;
                     if (number == 10000) return error.UnsupportedStatement;
                     var digits: [8]u8 = undefined;
                     const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return error.UnsupportedStatement;
-                    candidate = base;
-                    const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
-                    @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
-                    candidate.len = keep + suffix.len;
+                    name = base;
+                    const keep = @min(name.len, name.bytes.len - suffix.len);
+                    @memcpy(name.bytes[keep..][0..suffix.len], suffix);
+                    name.len = keep + suffix.len;
                 }
-                given[index] = candidate;
-                try printer.add(", ");
-                try printer.quote(candidate.slice());
+                given[given_count] = name;
+                given_count += 1;
+                try printer.quote(name.slice());
             }
         }
 
-        fn aliasTaken(self: *const Self, scope: *const Scope, at: u8, name: []const u8, given: []const Name) Error!bool {
+        fn aliasTaken(self: *const Self, scope: *const Scope, at: u8, name: []const u8, slots: []const AliasSlot, given: []const Name) Error!bool {
+            if (!columnNameFree(scope, at, name, null)) return true;
             var printed: Name = .{};
-            for (0..scope.rtes[at].width) |column| {
-                try self.columnName(scope, at, column, &printed);
+            for (slots) |*slot| {
+                if (slot.gone or slot.added.len != 0) continue;
+                try self.columnName(scope, at, slot.column, &printed);
                 if (std.mem.eql(u8, printed.slice(), name)) return true;
             }
             for (given) |*other| if (std.mem.eql(u8, other.slice(), name)) return true;

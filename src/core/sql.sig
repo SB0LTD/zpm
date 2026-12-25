@@ -34308,10 +34308,12 @@ pub fn Database(comptime config: Config) type {
             added: ?*const DeparseAdded = null,
         };
 
-        /// The columns an ADD COLUMN appends to relation `oid`.
+        /// The columns an ADD COLUMN appends to relation `oid`, and those
+        /// a DROP COLUMN takes from it (by position; empty: none).
         pub const DeparseAdded = struct {
             oid: u32,
             names: []const []const u8,
+            dropped: []const bool = &.{},
         };
 
         /// The names a relation takes in the statement renaming it (or
@@ -34357,11 +34359,13 @@ pub fn Database(comptime config: Config) type {
                 namespace = rename.namespace;
             };
             var added: []const []const u8 = &.{};
+            var dropped: []const bool = &.{};
             if (scope.added) |pending| if (pending.oid == table.oid) {
                 added = pending.names;
+                dropped = pending.dropped;
             };
             return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = name, .schema = self.namespaceName(namespace),
-                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count, .added = added };
+                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count, .added = added, .dropped = dropped };
         }
 
         fn deparseRelation(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Relation) bool {
@@ -37117,7 +37121,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
             if (renamesRelation(source, alter)) {
                 try self.rewriteDependentViews(slot, alter, snap);
-            } else if (alter.command == .alter_table and addsColumns(alter)) try self.freezeDependentViews(slot, alter, snap);
+            } else if (alter.command == .alter_table and (addsColumns(alter) or dropsColumns(source, alter))) try self.freezeDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
@@ -37717,6 +37721,12 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        fn dropsColumns(source: *const S.Table, alter: *const B.AlterTable) bool {
+            var kept: usize = 0;
+            for (alter.sources[0..alter.count]) |origin| kept += @intFromBool(origin != S.added_column);
+            return kept < source.column_count;
+        }
+
         /// `name` appears in `text` as a word (any case).
         fn mentionsWord(text: []const u8, name: []const u8) bool {
             if (name.len == 0 or name.len > text.len) return false;
@@ -37739,6 +37749,10 @@ pub fn Database(comptime config: Config) type {
         /// ruleutils' text of its query written before the add (a column
         /// alias list over the relation names the new columns too, made
         /// unique). A view outside the deparser's subset keeps its text.
+        /// DROP COLUMN of a column no view reads: a view whose text has
+        /// column alias lists stores its text without the dropped column's
+        /// alias (one outside the deparser's subset refuses the drop:
+        /// its other aliases would name other columns).
         noinline fn freezeDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             const source = &self.tables[alter.table];
             var names: [8][]const u8 = undefined;
@@ -37749,18 +37763,33 @@ pub fn Database(comptime config: Config) type {
                 names[name_count] = alter.columns[column].name.slice();
                 name_count += 1;
             }
-            const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count] };
+            const drops = dropsColumns(source, alter);
+            var dropped: [config.columns]bool = @splat(drops);
+            if (drops) for (alter.sources[0..alter.count]) |origin| if (origin != S.added_column) {
+                dropped[origin] = false;
+            };
+            const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count], .dropped = if (drops) dropped[0..source.column_count] else &.{} };
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
-                if (view.pending_drop or view.relkind != 'v' or self.temporaryNamespace(view.namespace)) continue;
+                if (view.pending_drop or view.relkind != 'v') continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
                 if (!depends) continue;
+                var aliased = false;
+                if (drops) {
+                    var usage: B.ColumnUsage = .{ .table = alter.table };
+                    try self.viewColumnUsage(slot, found.slot, &usage, snap);
+                    aliased = usage.aliased;
+                }
+                if (self.temporaryNamespace(view.namespace)) {
+                    if (aliased) return self.aliasedDrop(view);
+                    continue;
+                }
                 const stored = view.query.slice();
-                var wanted = std.mem.indexOfScalar(u8, stored, '*') != null or mentionsWord(stored, "natural");
+                var wanted = aliased or (name_count != 0 and (std.mem.indexOfScalar(u8, stored, '*') != null or mentionsWord(stored, "natural")));
                 for (names[0..name_count]) |name| wanted = wanted or mentionsWord(stored, name);
                 if (!wanted) continue;
                 if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
@@ -37776,7 +37805,10 @@ pub fn Database(comptime config: Config) type {
                 for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
                 const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .added = &added };
                 const buffer = &rewrite.extras.query.bytes;
-                const length = (deparseView(&scope, view, false, buffer) catch continue) orelse continue;
+                const length = (deparseView(&scope, view, false, buffer) catch null) orelse {
+                    if (aliased) return self.aliasedDrop(view);
+                    continue;
+                };
                 // The stored text: the query alone (no `;`, no indent).
                 var text = std.mem.trim(u8, buffer[0..length], " \n");
                 if (text.len != 0 and text[text.len - 1] == ';') text = text[0 .. text.len - 1];
@@ -37784,6 +37816,10 @@ pub fn Database(comptime config: Config) type {
                 rewrite.extras.query.len = @intCast(text.len);
                 try self.alterTable(slot, rewrite, snap);
             }
+        }
+
+        fn aliasedDrop(self: *Self, view: *const S.Table) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("cannot drop a column of a relation {f} reads through a column alias list", .{self.relationLabel(view)}).raise();
         }
 
         /// restrict_nonsystem_relation_kind on a DML target view (55000,

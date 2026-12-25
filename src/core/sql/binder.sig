@@ -1195,7 +1195,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// column of one in FROM is the table's column
             /// (process_function_rte_ref).
             row_routines: [4]u32 = @splat(0),
-            row_routine_count: usize = 0 };
+            row_routine_count: usize = 0,
+            /// A FROM item of the query has a column alias list (which
+            /// names its columns by position).
+            aliased: bool = false };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -1428,8 +1431,12 @@ pub fn Binder(comptime config: types.Config) type {
         };
 
         fn noteRead(context: *const Context, table: ?usize, column: usize) void {
+            const index = table orelse return;
+            if (context.column_usage) |usage| if (index == usage.table and column < config.columns) {
+                usage.used[column] = true;
+            };
             const reads = context.column_reads orelse return;
-            reads.note(table orelse return, column);
+            reads.note(index, column);
         }
 
         /// Column `column` of a join alias (bound as plan `plan_index`, a
@@ -1438,7 +1445,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// operand's column, a merged USING column's left (or right)
         /// operand, both of a FULL join's.
         fn noteJoinAliasRead(context: *const Context, plan_index: u16, column: usize) void {
-            if (context.column_reads == null) return;
+            if (context.column_reads == null and context.column_usage == null) return;
             const plans = context.plans orelse return;
             if (plan_index >= plans.len) return;
             const p = &plans.items[plan_index];
@@ -17998,7 +18005,9 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             if (context.column_usage) |usage| {
-                if (rel.table) |table| {
+                // A table under a column alias list (read_table): what the
+                // query reads through the aliases, not the whole list.
+                if (rel.table orelse rel.read_table) |table| {
                     if (table == usage.table and column < config.columns) usage.used[column] = true;
                 } else if (usage.row_routine_count != 0 and column < config.columns and rowRoutineColumn(context, rel, usage, column)) usage.used[column] = true;
             }
@@ -22208,6 +22217,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.unread_star != none and q == &context.pool.queries[context.unread_star]) {
                 var unread = context.*;
                 unread.column_reads = null;
+                unread.column_usage = null;
                 unread.unread_star = none;
                 return expandStarColumns(&unread, scope, q, p, target);
             }
@@ -24123,13 +24133,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// columns is 42P10.
         fn applyColumnAliases(context: *const Context, item: *const Ast.FromItem, rel: *Relation, source: *Source) Error!void {
             const plans = plansOf(context);
+            if (context.column_usage) |usage| usage.aliased = true;
             if (rel.plan == none or rel.cte != no_cte) {
                 // A table's wrapper reads no column itself: a column the
                 // query uses through the aliases is a read of the table's
                 // column (privileges.sql's `atest5 b(one, x, y, z)`).
                 const table = if (rel.plan == none and rel.cte == no_cte) rel.table else null;
                 var unread = context.*;
-                if (table != null) unread.column_reads = null;
+                if (table != null) {
+                    unread.column_reads = null;
+                    unread.column_usage = null;
+                }
                 const wrapper = try wrapRelation(&unread, rel, source.*);
                 // A table keeps its row type: aliases rename the item's
                 // columns, not the type's fields (row_to_json(i) of
