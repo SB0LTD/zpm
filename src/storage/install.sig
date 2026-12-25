@@ -112,8 +112,9 @@ pub fn isText(b: []const u8) bool {
     return true;
 }
 
-/// Where an install gets the owner's files from (the system it is run from:
-/// there is no old boot partition to read).
+/// Where the owner's files come from when the drive has none: the system
+/// the job is run from. An install has no old boot partition to read; a
+/// repair takes a file from here only where the old one is blank.
 pub const Bring = struct {
     ctx: *anyopaque,
     /// The file `name` into `out`, all of it. False: it is not to be had.
@@ -220,6 +221,8 @@ pub const Job = struct {
     /// The image's end is empty, so a copy can be there; it is there.
     tail_empty: bool = true,
     copied: bool = false,
+    /// Files a repair took from the caller, the drive having them blank.
+    brought: usize = 0,
 
     /// `buffer` is the job's until it ends.
     pub fn start(j: *Job, disk: block.Disk, config: Config, buffer: []u8) void {
@@ -384,6 +387,8 @@ pub const Job = struct {
             if (k.exact) j.fate[i] = .left;
         }
 
+        if (j.old == .volume or j.old == .copy) j.fillBlanks();
+
         const new = j.findPlaces();
         if (j.keptCount() > 0 and j.tail_empty) {
             if (fat.tailFree(&new.?, j.image() / BLOCK - 1, COPY_BYTES / BLOCK) catch false) {
@@ -415,6 +420,22 @@ pub const Job = struct {
             const to = std.mem.sliceAsBytes(j.kept[slot..][0..n]);
             slot += n;
             j.fate[i] = if (!from.readFile(from.ctx, &k.name, to)) .left else if (isBlank(to)) .blank else if (k.good(to)) .kept else .left;
+        }
+    }
+
+    /// A repair: files the drive has blank, from the caller if it has them.
+    fn fillBlanks(j: *Job) void {
+        const from = j.config.bring orelse return;
+        var slot: usize = 0;
+        for (j.config.keep, 0..) |*k, i| {
+            const n = k.bytes / BLOCK;
+            const to = std.mem.sliceAsBytes(j.kept[slot..][0..n]);
+            slot += n;
+            if (j.fate[i] != .blank) continue;
+            if (from.readFile(from.ctx, &k.name, to) and !isBlank(to) and k.good(to)) {
+                j.fate[i] = .kept;
+                j.brought += 1;
+            } else @memset(to, ' ');
         }
     }
 
