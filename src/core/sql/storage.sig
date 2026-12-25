@@ -4861,7 +4861,7 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             if (comptime !dynamic_banks) return;
             table.bank_plan.runs = extras.index_count;
-            if (table.bank_plan.rows == 0 and (extras.relkind == 'v' or extras.relkind == 'p')) {
+            if (table.bank_plan.rows == 0 and (extras.relkind == 'v' or extras.relkind == 'p' or extras.relkind == 'f')) {
                 table.bank_plan.rows = 1;
                 table.bank_plan.versions = 2;
             }
@@ -5569,7 +5569,7 @@ pub fn Storage(comptime config: types.Config) type {
                     var scratch: V.Cell = undefined;
                     const cell = borrowVersionCell(table, version, column, &scratch);
                     if (cell.* == .null_value) return error.NotNullViolation;
-                    try V.validate(&definitions[column], cell);
+                    try V.validateValue(&definitions[column], cell);
                     hash = mix(hash ^ V.hash(cell));
                 }
                 var position: usize = @intCast(hash & (bank.len - 1));

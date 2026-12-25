@@ -1686,7 +1686,7 @@ fn foreignAndPublications() !void {
     try rejects("CREATE SERVER s FOREIGN DATA WRAPPER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UndefinedFunction, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN DATA WRAPPER f VALIDATOR bar", error.UndefinedFunction, servers, "tdd_server;typed");
-    try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     try rejects("DROP FOREIGN DATA WRAPPER tdd_fdw", error.DependentObjects, servers, "tdd_server;typed");
     // Options (round 6): stored in order, checked by
     // postgresql_fdw_validator, changed by ALTER ... OPTIONS.

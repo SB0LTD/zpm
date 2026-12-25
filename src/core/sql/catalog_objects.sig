@@ -1628,7 +1628,8 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
                 try p.expect("wrapper");
                 return .{ .create_fdw = try p.fdw() };
             }
-            if (p.word("table")) return error.UnsupportedStatement;
+            // CREATE FOREIGN TABLE is the statement parser's.
+            if (p.word("table")) return if (dialect == .postgres) null else error.UnsupportedStatement;
             return error.Syntax;
         }
         if (try p.take("server")) return .{ .create_server = try p.server() };
@@ -4171,6 +4172,14 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn findKey(self: *const Self, key: *const Object, snap: storage.Snapshot) ?usize {
             for (&self.items, 0..) |*o, index| if (visible(o, snap) and sameKey(o, key)) return index;
             return null;
+        }
+
+        /// The wrapper of the server whose OID `server` spells.
+        pub fn foreignWrapperName(self: *const Self, server: []const u8, snap: storage.Snapshot) []const u8 {
+            const oid = std.fmt.parseInt(u32, server, 10) catch return "";
+            const index = self.byOid(.server, oid, snap) orelse return "";
+            const fdw = self.byOid(.fdw, self.items[index].target, snap) orelse return "";
+            return self.items[fdw].name.slice();
         }
 
         pub fn byOid(self: *const Self, kind: Kind, oid: u32, snap: storage.Snapshot) ?usize {

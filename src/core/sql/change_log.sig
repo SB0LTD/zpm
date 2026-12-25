@@ -2841,7 +2841,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const extras = &out.extras;
             extras.relkind = try reader.int(u8);
             switch (extras.relkind) {
-                'r', 'v', 'm', 'p' => {},
+                'r', 'v', 'm', 'p', 'f' => {},
                 else => return error.InvalidChangeRecord,
             }
             const wide = out.wide;
@@ -3644,11 +3644,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             }
                             if (origin == @as(u16, if (wide) 0xffff else 0xff)) {
                                 sources[position] = S.added_column;
-                                const fill = (try decodeValue(&reader)).cell;
-                                V.validate(column, &fill) catch |err| {
+                                region.used = 0;
+                                const fill = [1]V.Cell{(try decodeValue(&reader)).cell};
+                                V.validateValue(column, &fill[0]) catch |err| {
                                     // A NULL fill under NOT NULL is valid only for an empty table.
                                     if (err != error.NotNullViolation or vt.live_rows != 0) return error.ChangeRecordConflict;
                                 };
+                                scratch.value_units = @addWithOverflow(scratch.value_units, try outOfLineUnits(&fill))[0];
                                 continue;
                             }
                             if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
@@ -4273,7 +4275,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 sources[position] = if (origin == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(origin);
                 layout[position] = sources[position];
-                if (sources[position] == S.added_column) fills[position] = (try decodeValue(reader)).cell;
+                if (sources[position] == S.added_column) {
+                    region.used = 0;
+                    reader.values = region;
+                    fills[position] = try ownedReplayCell(db, (try decodeValue(reader)).cell);
+                    reader.values = null;
+                }
             }
             try resolveDefaultOids(&definition, table.columns[0..table.column_count], sources[0..definition.count], &db.next_default_oid);
             const old_count = table.column_count;

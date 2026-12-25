@@ -589,6 +589,157 @@ fn detachedReads() !void {
     try run(&db, "DROP TABLE dr");
 }
 
+/// Both databases give `expected` for the query.
+fn both(source: []const u8, expected: []const u8, src: std.builtin.SourceLocation) !void {
+    try expectText(&db, source, expected, src);
+    try expectText(&replica, source, expected, src);
+}
+
+/// Long values inside arrays and records (round 21, values lane): element
+/// lengths past 16 bits, casts of a long record to a composite type, and
+/// both replayed.
+fn compositeValues() !void {
+    try logged("CREATE TYPE lc AS (a INT, b TEXT)");
+    try logged("CREATE TABLE cv (id INT PRIMARY KEY, c lc, ca lc[], ta TEXT[])");
+    try logged("INSERT INTO cv VALUES (1, ROW(7, repeat('x', 200000)), ARRAY[ROW(1, repeat('y', 100000))::lc, ROW(2, 'z')::lc], ARRAY[repeat('w', 70000), 'v'])");
+    try both("SELECT length((c).b) || ',' || (c).a FROM cv", "200000,7", @src());
+    try both("SELECT length((ca[1]).b) || ',' || (ca[2]).b || ',' || array_length(ca, 1) FROM cv", "100000,z,2", @src());
+    try both("SELECT length(ta[1]) || ',' || ta[2] FROM cv", "70000,v", @src());
+    // The boundary itself, and the texts around it.
+    try both("SELECT string_agg(length((ARRAY[repeat('q', n), 'end'])[1]) || (ARRAY[repeat('q', n), 'end'])[2], ',' ORDER BY n) FROM (VALUES (65534), (65535), (65536)) v(n)", "65534end,65535end,65536end", @src());
+    // record_in and record_out of a long field.
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO cv VALUES (2, '(8,{s})', NULL, NULL)", .{pattern(document[0..5000], 3)}));
+    try both("SELECT length((c).b) || ',' || length(c::text) FROM cv WHERE id = 2", "5000,5004", @src());
+    // Assignment to one field keeps the other.
+    try logged("UPDATE cv SET c.a = 9 WHERE id = 2");
+    try both("SELECT (c).a || ',' || length((c).b) FROM cv WHERE id = 2", "9,5000", @src());
+    // FieldStore inside an array of composites (arrays.sql).
+    try logged("UPDATE cv SET ca[2].b = repeat('f', 400) WHERE id = 1");
+    try both("SELECT length((ca[1]).b) || ',' || length((ca[2]).b) || ',' || (ca[2]).a FROM cv WHERE id = 1", "100000,400,2", @src());
+    try both("SELECT length(string_agg((u).b, '')) FROM (SELECT unnest(ca) u FROM cv WHERE id = 1) s", "100400", @src());
+    try both("SELECT row_to_json(r)->>'f1' = '1' AND length(row_to_json(r)->>'f2') = 300 FROM (SELECT ROW(1, repeat('j', 300)) r) s", "t", @src());
+    try logged("DROP TABLE cv");
+    try logged("DROP TYPE lc");
+}
+
+/// ALTER TABLE ... ADD COLUMN with a long default fills the rows, in the
+/// change record too (fast_default.sql).
+fn longDefaults() !void {
+    try logged("CREATE TABLE ld (id INT PRIMARY KEY)");
+    try logged("INSERT INTO ld VALUES (1), (2)");
+    try logged("ALTER TABLE ld ADD COLUMN b TEXT DEFAULT repeat('d', 3000)");
+    try both("SELECT string_agg(length(b)::text, ',') FROM ld", "3000,3000", @src());
+    try logged("INSERT INTO ld VALUES (3)");
+    // Two long fills in one statement, and collections after it.
+    try logged("ALTER TABLE ld ADD COLUMN c TEXT DEFAULT repeat('e', 90000), ADD COLUMN d TEXT DEFAULT repeat('f', 700)");
+    _ = db.vacuum();
+    try run(&db, "SELECT repeat('n', 50000)");
+    _ = db.vacuum();
+    try both("SELECT bool_and(b = repeat('d', 3000) AND c = repeat('e', 90000) AND d = repeat('f', 700)) FROM ld", "t", @src());
+    try logged("CREATE TABLE le (id INT)");
+    try logged("ALTER TABLE le ADD COLUMN b TEXT DEFAULT repeat('g', 3000)");
+    try logged("INSERT INTO le VALUES (1)");
+    try both("SELECT length(b) FROM le", "3000", @src());
+    try logged("DROP TABLE le");
+    try logged("DROP TABLE ld");
+}
+
+/// Long values in routines: variables that outlive later statements, SQL
+/// function results, RETURN QUERY, CALL outputs and long loops.
+fn routineValues() !void {
+    try logged("CREATE TABLE rv (id INT PRIMARY KEY, t TEXT)");
+    try logged(
+        \\DO $$DECLARE a TEXT; b TEXT; r RECORD; n INT;
+        \\BEGIN
+        \\  SELECT repeat('a', 900) INTO a;
+        \\  b := format('%s-%s', a, repeat('b', 900));
+        \\  SELECT 5 AS k, repeat('c', 900) AS v INTO r;
+        \\  FOR i IN 1..20 LOOP SELECT length(repeat('z', 5000)) INTO n; END LOOP;
+        \\  INSERT INTO rv VALUES (1, a), (2, b), (3, r.v);
+        \\END$$
+    );
+    try both("SELECT bool_and(t = CASE id WHEN 1 THEN repeat('a', 900) WHEN 2 THEN repeat('a', 900) || '-' || repeat('b', 900) ELSE repeat('c', 900) END) FROM rv", "t", @src());
+    // 200 turns of 100 kB do not fit the 8 MB region at once.
+    try logged("CREATE FUNCTION lp(n INT) RETURNS INT LANGUAGE plpgsql AS $$DECLARE s TEXT := ''; k INT := 0; BEGIN FOR i IN 1..n LOOP s := repeat('l', 100000); k := k + length(s); END LOOP; RETURN k; END$$");
+    try both("SELECT lp(200)", "20000000", @src());
+    // A variable kept across the loop's reclaimed values.
+    try logged("CREATE FUNCTION kp() RETURNS BOOLEAN LANGUAGE plpgsql AS $$DECLARE k TEXT := repeat('k', 5000); s TEXT; BEGIN FOR i IN 1..200 LOOP s := repeat('m', 100000); END LOOP; RETURN k = repeat('k', 5000) AND s = repeat('m', 100000); END$$");
+    try both("SELECT kp()", "t", @src());
+    try logged("CREATE FUNCTION fe() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE x TEXT; o TEXT := ''; BEGIN FOREACH x IN ARRAY ARRAY[repeat('1', 300), repeat('2', 400)] LOOP o := o || x; END LOOP; RETURN o; END$$");
+    try both("SELECT fe() = repeat('1', 300) || repeat('2', 400)", "t", @src());
+    try logged("CREATE FUNCTION sf(n INT) RETURNS TEXT LANGUAGE sql AS $$SELECT repeat('s', n)$$");
+    try both("SELECT length(sf(4000)) + length(sf(6000))", "10000", @src());
+    try logged("CREATE FUNCTION rq() RETURNS SETOF TEXT LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT t FROM rv ORDER BY id; RETURN NEXT repeat('n', 500); END$$");
+    try both("SELECT string_agg(length(x)::text, ',') FROM rq() x", "900,1801,900,500", @src());
+    try logged("CREATE PROCEDURE po(INOUT v TEXT) LANGUAGE plpgsql AS $$BEGIN v := v || repeat('o', 800); END$$");
+    try run(&db, "CALL po('p')");
+    const out = try text(&result.row(0)[0]);
+    try check(out.len == 801 and out[0] == 'p' and out[800] == 'o', @src());
+    for ([_][]const u8{ "DROP FUNCTION lp(INT)", "DROP FUNCTION kp()", "DROP FUNCTION fe()", "DROP FUNCTION sf(INT)", "DROP FUNCTION rq()", "DROP PROCEDURE po(TEXT)", "DROP TABLE rv" }) |source| try logged(source);
+}
+
+/// COPY fires triggers whose functions build long values (copy.sql's
+/// progress row as jsonb).
+fn copyTrigger() !void {
+    try logged("CREATE TABLE cs (id INT, t TEXT)");
+    try logged("CREATE TABLE cl (n INT, j TEXT)");
+    try logged("CREATE FUNCTION ct() RETURNS TRIGGER LANGUAGE plpgsql AS $$DECLARE r RECORD; BEGIN IF TG_LEVEL = 'ROW' THEN NEW.t := NEW.t || repeat('+', 600); RETURN NEW; END IF; WITH d AS (SELECT count(*) AS n, repeat('r', 700) AS pad FROM cs) SELECT INTO r (to_jsonb(d)) AS value FROM d; INSERT INTO cl VALUES ((r.value->>'n')::int, r.value::text); RETURN NULL; END$$");
+    try logged("CREATE TRIGGER cr BEFORE INSERT ON cs FOR EACH ROW EXECUTE FUNCTION ct()");
+    try logged("CREATE TRIGGER ca AFTER INSERT ON cs FOR EACH STATEMENT EXECUTE FUNCTION ct()");
+    const source = "COPY cs FROM STDIN";
+    const slot = try db.begin();
+    db.copyStorage(&result);
+    _ = try db.copyBegin(slot, source, false);
+    for ([_][]const u8{ "1", "2" }) |id| {
+        var row: DB.Row = .{};
+        try db.copyBuild(slot, source, &.{ id, "x" }, &row);
+        try db.copyInsert(slot, &row);
+    }
+    try check(try db.copyEnd(slot) == 2, @src());
+    try replica.applyChangeRecord(try db.prepareCommit(slot, &record), &scratch);
+    db.publishCommit(slot);
+    try both("SELECT bool_and(t = 'x' || repeat('+', 600)) FROM cs", "t", @src());
+    try both("SELECT n || ',' || (j::jsonb->>'pad' = repeat('r', 700)) FROM cl", "2,true", @src());
+    for ([_][]const u8{ "DROP TABLE cs", "DROP TABLE cl", "DROP FUNCTION ct()" }) |drop| try logged(drop);
+}
+
+/// CREATE / DROP FOREIGN TABLE over a wrapper without a handler.
+fn foreignTables() !void {
+    try logged("CREATE FOREIGN DATA WRAPPER fw");
+    try logged("CREATE SERVER fs FOREIGN DATA WRAPPER fw");
+    try expectError(error.UndefinedObject, db.execute("CREATE FOREIGN TABLE ft (a INT) SERVER nosuch", &result), @src());
+    try expectError(error.Syntax, db.execute("CREATE FOREIGN TABLE ft (a INT)", &result), @src());
+    try expectError(error.UnsupportedStatement, db.execute("CREATE FOREIGN TABLE ft (a INT PRIMARY KEY) SERVER fs", &result), @src());
+    try expectError(error.DuplicateObject, db.execute("CREATE FOREIGN TABLE ft (a INT) SERVER fs OPTIONS (x '1', x '2')", &result), @src());
+    try logged("CREATE FOREIGN TABLE ft (a INT NOT NULL, b TEXT) SERVER fs OPTIONS (delimiter ',', \"be quoted\" 'it''s')");
+    try logged("CREATE FOREIGN TABLE IF NOT EXISTS ft (a INT) SERVER fs");
+    try both("SELECT c.relkind || ',' || s.srvname || ',' || f.ftoptions::text FROM pg_foreign_table f JOIN pg_class c ON c.oid = f.ftrelid JOIN pg_foreign_server s ON s.oid = f.ftserver", "f,fs,{\"delimiter=,\",\"be quoted=it's\"}", @src());
+    try both("SELECT relfilenode::int + relam::int || coalesce(reloptions::text, '') FROM pg_class WHERE relname = 'ft'", "0", @src());
+    // GetFdwRoutineByServerId (55000), COPY FREEZE (0A000) and DROP TABLE.
+    try expectError(error.ObjectNotInPrerequisiteState, db.execute("SELECT * FROM ft", &result), @src());
+    try expectError(error.ObjectNotInPrerequisiteState, db.execute("INSERT INTO ft VALUES (1)", &result), @src());
+    try expectError(error.ObjectNotInPrerequisiteState, db.execute("DELETE FROM ft", &result), @src());
+    try expectError(error.WrongObjectType, db.execute("CREATE INDEX ON ft (a)", &result), @src());
+    try expectError(error.WrongObjectType, db.execute("DROP TABLE ft", &result), @src());
+    for ([_][]const u8{ "COPY ft (a) FROM STDIN (FREEZE)", "COPY ft (a) FROM STDIN" }, [_]anyerror{ error.UnsupportedStatement, error.ObjectNotInPrerequisiteState }) |source, expected| {
+        const slot = try db.begin();
+        db.copyStorage(&result);
+        _ = try db.copyBegin(slot, source, false);
+        var row: DB.Row = .{};
+        try expectError(expected, db.copyBuild(slot, source, &.{"1"}, &row), @src());
+        db.abort(slot);
+    }
+    // The server's dependents: 2BP01, or dropped with CASCADE.
+    try expectError(error.DependentObjects, db.execute("DROP SERVER fs", &result), @src());
+    try expectError(error.DependentObjects, db.execute("DROP FOREIGN DATA WRAPPER fw", &result), @src());
+    try logged("DROP FOREIGN TABLE ft");
+    try both("SELECT count(*) FROM pg_foreign_table", "0", @src());
+    try logged("CREATE FOREIGN TABLE f1 (a INT) SERVER fs");
+    try logged("CREATE FOREIGN TABLE f2 (a INT) SERVER fs");
+    try logged("DROP FOREIGN DATA WRAPPER fw CASCADE");
+    try both("SELECT (SELECT count(*) FROM pg_class WHERE relkind = 'f') + (SELECT count(*) FROM pg_foreign_server)", "0", @src());
+}
+
 pub fn main() !void {
     try heapUnits();
     try unboundDatabase();
@@ -607,5 +758,10 @@ pub fn main() !void {
     try detachedReads();
     try storedRanges();
     try longNumbers();
+    try compositeValues();
+    try longDefaults();
+    try routineValues();
+    try copyTrigger();
+    try foreignTables();
     std.debug.print("value-heap contract: {d} assertions passed\n", .{assertions});
 }

@@ -1713,6 +1713,9 @@ pub fn Ast(comptime config: types.Config) type {
             on_commit: ?OnCommit = null,
             /// CREATE UNLOGGED TABLE (relpersistence 'u'; tableddl lane).
             unlogged: bool = false,
+            /// CREATE FOREIGN TABLE: `access_method` is the SERVER name and
+            /// `options` the OPTIONS list.
+            foreign: bool = false,
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,

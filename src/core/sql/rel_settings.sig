@@ -16,6 +16,8 @@
 //!   "\x03<n>:s=<c>"     attstorage of column n (p, e, m, x)
 //!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4)
 //!   "\x03<n>:t=<v>"     attstattarget of column n
+//!   "\x01f=<oid>"       a foreign table's server
+//!   "\x04<name>=<v>"    an option of a foreign table (ftoptions)
 //!
 //! Every function works on caller storage; nothing allocates.
 const std = @import("std");
@@ -35,6 +37,11 @@ pub const access_method_key = "\x01a";
 /// "\x01A=<name>": the USING name from the binder, until the Database
 /// resolves it into access_method_key (never stored).
 pub const access_method_name_key = "\x01A";
+
+/// "\x01f=<oid>": a foreign table's server (pg_foreign_table.ftserver).
+pub const foreign_server_key = "\x01f";
+/// "\x04<name>=<value>": an option of a foreign table (ftoptions).
+pub const foreign_option_key = "\x04";
 
 /// "\x01s=<n>,<siglen>,<index>": key element n of index <index> has its
 /// operator class's siglen option (tsvector_ops, gist_trgm_ops).

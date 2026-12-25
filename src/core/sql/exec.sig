@@ -2141,9 +2141,10 @@ pub fn Exec(comptime config: types.Config) type {
                     try ctx.session.checkpoint();
                     ordinal += 1;
                     var out: V.Text = .{};
-                    var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                    var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
                     try builder.append(element_type, -1, &element);
                     try builder.append(.integer, -1, &.{ .integer = ordinal });
+                    try Io.finishRecord(&builder, ctx.session);
                     const cell: V.Cell = .{ .record = out };
                     if (!try sink.row(sink.context, &cell)) return;
                 }
@@ -18446,11 +18447,12 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn breadthRecord(self: *Query, definition: *const B.CteDef, row_cells: []const V.Cell, depth: i64) Error!V.Cell {
                 const tys = self.plans.items[definition.plan].tys;
                 var out: V.Text = .{};
-                var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                var builder = try Io.recordBuilder(&out, types.record_oid, self.session);
                 try builder.append(.integer, -1, &.{ .integer = depth });
                 for (definition.search_columns[0..definition.search_count]) |column| {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
+                try Io.finishRecord(&builder, self.session);
                 return .{ .record = out };
             }
 
@@ -18461,10 +18463,11 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
                 const tys = self.plans.items[definition.plan].tys;
                 var element: V.Text = .{};
-                var builder = try V.Records.Builder.begin(&element, types.record_oid);
+                var builder = try Io.recordBuilder(&element, types.record_oid, self.session);
                 for (definition.search_columns[0..definition.search_count]) |column| {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
+                try Io.finishRecord(&builder, self.session);
                 const above: ?*const V.Cell = if (parent) |up| &self.work.cells[up + definition.ord_column] else null;
                 var count: usize = 1;
                 if (above) |cell| {

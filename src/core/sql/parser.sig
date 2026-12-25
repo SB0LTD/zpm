@@ -1559,6 +1559,7 @@ pub fn Parser(comptime config: types.Config) type {
                 return .{ .create_index = try self.createIndex(true) };
             }
             if (try self.takeRaw("index")) return .{ .create_index = try self.createIndex(false) };
+            if (self.tokens.dialect == .postgres and try self.takeRaw("foreign")) return .{ .create_table = try self.createIn(true) };
             const prefix = try self.temporaryPrefix();
             const temporary = prefix != .none;
             if (!temporary) self.unlogged_prefix = try self.takeRaw("unlogged");
@@ -4946,12 +4947,21 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn create(self: *Self) Error!Ast.CreateTable {
+            return self.createIn(false);
+        }
+
+        /// CREATE [FOREIGN] TABLE. A foreign table takes an element list,
+        /// INHERITS, then SERVER name [OPTIONS (...)]; its PARTITION OF
+        /// form and options of a column are not provided.
+        fn createIn(self: *Self, foreign: bool) Error!Ast.CreateTable {
             try self.expectWord("TABLE");
             const conditional = try self.ifNotExists();
             const reference = try self.qualifiedName();
             var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional, .unlogged = self.unlogged_prefix };
             self.table_ident = reference.name;
-            if (self.mode == .standard) {
+            out.foreign = foreign;
+            if (foreign and self.rawWord("partition")) return error.UnsupportedStatement;
+            if (self.mode == .standard and !foreign) {
                 // create_as_target's table_access_method_clause.
                 if (self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
                 // create_as_target's OptWith (round 18).
@@ -5067,6 +5077,13 @@ pub fn Parser(comptime config: types.Config) type {
                         if (storage) like.storage = including;
                         if (statistics) like.statistics = including;
                     }
+                    // transformTableLikeClause and expandTableLikeClause
+                    // copy none of these to a foreign table.
+                    if (foreign) {
+                        like.indexes = false;
+                        like.identity = false;
+                        like.storage = false;
+                    }
                     if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
                     continue;
@@ -5087,6 +5104,7 @@ pub fn Parser(comptime config: types.Config) type {
                 } else {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const column = try self.columnDef(out.if_not_exists, &out.invalid_definition, &has_primary, sink);
+                    if (foreign and self.rawWord("options")) return error.UnsupportedStatement;
                     try self.pool.pushColumnDef(&out.columns, &column);
                 }
                 if (!try self.takeSymbol(.comma)) break;
@@ -5102,12 +5120,34 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
+            if (foreign) {
+                if (!try self.takeRaw("server")) return error.Syntax;
+                out.access_method = try self.identifier();
+                if (try self.takeRaw("options")) try self.foreignOptions(&out);
+                try self.finish();
+                return out;
+            }
             if (self.mode == .standard and try self.takeRaw("partition")) try self.partitionSpec(&out);
             if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeWord("USING")) out.access_method = try self.identifier();
             if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
             return out;
+        }
+
+        /// create_generic_options after OPTIONS: `( name 'value', ... )`.
+        fn foreignOptions(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.option_count == Ast.rel_options) return self.overList("options of one foreign table", Ast.rel_options, error.StatementTooComplex);
+                const name = try self.label();
+                if (self.current.kind != .string) return error.Syntax;
+                out.options[out.option_count] = .{ .name = name, .has_value = true, .string = true, .value = .{ .start = self.current.start, .len = self.current.end - self.current.start } };
+                out.option_count += 1;
+                try self.advance();
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         /// CREATE TABLE's WITH (name [= value], ...) storage parameters or
