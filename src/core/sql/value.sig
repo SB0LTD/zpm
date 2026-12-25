@@ -605,7 +605,7 @@ pub fn regInput(session: *const Session, reg: ast.Reg, input: []const u8) Error!
     const found: ?u32 = switch (reg) {
         .none => null,
         .regclass => blk: {
-            const oid = try hook.call(hook.ptr, .regclass, input, 0, false, true);
+            const oid = try hook.call(hook.ptr, .regclass, input, 0, 0, true);
             break :blk if (oid < 0) null else @intCast(oid);
         },
         .regtype => blk: {
