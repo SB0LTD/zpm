@@ -1336,6 +1336,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// root is bound (its matched pass; the root's binding runs the
             /// inserts, in the root's column numbering).
             merge_inserts: bool = true,
+            /// The family root `family_target` is a member of (MERGE).
+            family_shape: ?usize = null,
             /// Column privileges (privileges lane, B11 wave 5): the columns
             /// the statement reads from tables the role reads only through
             /// column grants. Stored view bodies and column expressions
@@ -1702,6 +1704,9 @@ pub fn Binder(comptime config: types.Config) type {
             using_alias: ast.Ident = .{},
             /// ON CONFLICT's EXCLUDED row: reading it needs no privilege.
             privilege_exempt: bool = false,
+            /// The table whose columns `*` and a whole-row reference show, by
+            /// name, instead of this one's (MERGE RETURNING of a family member).
+            shape: ?usize = null,
             /// A row-security expansion of this table: column reads of the
             /// derived table are reads of the table (privileges lane).
             read_table: ?usize = null,
@@ -2337,7 +2342,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const no_dml: u8 = 0xff;
 
         /// The bound statement of a data-modifying WITH entry.
-        pub const DmlBound = union(enum) { insert: Insert, update: Update, delete: Delete };
+        pub const DmlBound = union(enum) { insert: Insert, update: Update, delete: Delete, merge: Merge };
 
         /// Statement-scoped plans (inside Database.workspace).
         pub const Plans = struct {
@@ -4186,6 +4191,16 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     return none;
                 },
+                .coalesce, .in_list, .row_constructor, .row_compare, .row_in => {
+                    const first = setCallIn(context, n.a);
+                    if (first != none) return first;
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) {
+                        const found = setCallIn(context, item);
+                        if (found != none) return found;
+                    }
+                    return none;
+                },
                 else => return none,
             }
         }
@@ -5414,6 +5429,12 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, inner, key.expr);
                     if (context.node(key.expr).ty == .unknown) try coerce(context, key.expr, .text);
                     try orderableType(context.node(key.expr).ty);
+                    try usingOperator(context, key, context.node(key.expr).ty);
+                    if (key.using != 0 and Ast.using_operators[key.using - 1][0] == '*') {
+                        // The layout names one such key among the first seven.
+                        if (layout.image_key != 0 or index >= 7) return error.UnsupportedStatement;
+                        layout.image_key = index + 1;
+                    }
                     try keyCollation(context, key.expr, true);
                     if (n.distinct) {
                         // findTargetlistEntrySQL99: the argument with its
@@ -6511,8 +6532,71 @@ pub fn Binder(comptime config: types.Config) type {
             if(generatedConstant(context,bound.offset)) _=try generatedValue(context,bound.offset);
         }
 
-        fn valueWindowName(context:*const Context,n:*const ast.Node) bool {
+        /// The built-in window function window call `n` is: its own name, or
+        /// the function a user window function names (windowRoutine).
+        fn windowName(context:*const Context,n:*const ast.Node) V.Name {
+            if(n.window!=none and n.column!=0 and n.column<=routine_catalog.window_symbols.len) return literalName(routine_catalog.window_symbols[n.column-1].name);
+            return toName(context,n.name);
+        }
+
+        /// A call with OVER of a user window function (CREATE FUNCTION ...
+        /// LANGUAGE internal WINDOW AS 'window_nth_value'): its arguments in
+        /// the parameters' order, named ones placed and DEFAULTs added, then
+        /// typed as the built-in's (func_get_detail). False: `n` names none.
+        fn windowRoutine(context:*const Context,n:*ast.Node) Error!bool {
+            const set=context.routines orelse return false;
+            var single:[1]u32=.{catalog.public_namespace};
+            const path=callPath(context,n,&single) catch return false;
             const name=toName(context,n.name);
+            var chosen:?usize=null;
+            for(set.routines[0..set.routines_end],0..) |*routine,index| {
+                if(!routine.live or routine.windowFunction()==null or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(),name.slice())) continue;
+                if(routineHidden(set,index,path,context.snapshot)) continue;
+                // Overloads would need the arguments' types first.
+                if(chosen!=null) return error.AmbiguousFunction;
+                chosen=index;
+            }
+            const routine=&set.routines[chosen orelse return false];
+            if(n.star or n.c!=none) return error.UndefinedFunction;
+            var values:[config.routine_args]u16=@splat(none);
+            var item=n.b;var position:usize=0;
+            while(item!=none) : (position+=1) {
+                const arg=context.node(item);
+                const next=arg.next;
+                var value_id=item;var at=position;
+                if(arg.kind==.named_argument) {
+                    if(arg.name.len==0) return error.UndefinedFunction;
+                    value_id=arg.a;
+                    const wanted=toName(context,arg.name);
+                    at=for(routine.arg_names[0..routine.arg_count],0..) |*known,index| {
+                        if(types.same(known.slice(),wanted.slice())) break index;
+                    } else return error.UndefinedFunction;
+                }
+                if(at>=routine.arg_count or values[at]!=none) return error.UndefinedFunction;
+                values[at]=value_id;item=next;
+            }
+            for(values[0..routine.arg_count],0..) |*value_id,input| if(value_id.*==none) {
+                if(input<routine.arg_count-routine.default_count) return error.UndefinedFunction;
+                // A DEFAULT is its own text: only a constant whose value the
+                // node holds outlives reading it.
+                const text=routine.defaultText(input);
+                const id=P.parseExpression(text,context.pool) catch return error.UndefinedFunction;
+                const kind=context.node(id).kind;
+                if(kind!=.int_literal and kind!=.null_literal) return error.UnsupportedStatement;
+                value_id.*=id;
+            };
+            n.b=none;var last:u16=none;
+            for(values[0..routine.arg_count]) |id| {
+                context.node(id).next=none;
+                if(last==none) n.b=id else context.node(last).next=id;
+                last=id;
+            }
+            n.column=@intCast(routine.windowFunction().?+1);
+            return true;
+        }
+
+        fn valueWindowName(context:*const Context,n:*const ast.Node) bool {
+            const name=windowName(context,n);
             return types.same(name.slice(),"first_value") or types.same(name.slice(),"last_value") or types.same(name.slice(),"nth_value");
         }
         fn typeValueArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
@@ -6520,7 +6604,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(n.c!=none) return error.UnsupportedStatement;
             if(n.star or n.b==none) return error.UndefinedFunction;
             const first=n.b;const second=context.node(first).next;
-            const name=toName(context,n.name);const nth=types.same(name.slice(),"nth_value");
+            const name=windowName(context,n);const nth=types.same(name.slice(),"nth_value");
             if(nth) {if(second==none or context.node(second).next!=none) return error.UndefinedFunction;}
             else if(second!=none) return error.UndefinedFunction;
             try typeExpr(context,&inner,first);
@@ -6536,7 +6620,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn offsetWindowName(context:*const Context,n:*const ast.Node) bool {
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             return types.same(name.slice(),"lag") or types.same(name.slice(),"lead");
         }
         fn typeOffsetArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
@@ -6564,14 +6648,14 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn rankWindowName(context:*const Context,n:*const ast.Node) bool {
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             return types.same(name.slice(),"rank") or types.same(name.slice(),"dense_rank") or types.same(name.slice(),"row_number") or types.same(name.slice(),"percent_rank") or types.same(name.slice(),"cume_dist");
         }
         fn typeRankArguments(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
             var inner=scope.*;inner.windows=false;inner.inside_window=true;
             var item=n.b;
             while(item!=none) : (item=context.node(item).next) try typeExpr(context,&inner,item);
-            const name=toName(context,n.name);
+            const name=windowName(context,n);
             if(n.b!=none) return if(types.same(name.slice(),"row_number")) error.UndefinedFunction else error.WrongObjectType;
             // Native PostgreSQL also accepts zero-argument window calls as fn(*).
             n.ty=if(types.same(name.slice(),"percent_rank") or types.same(name.slice(),"cume_dist")) .float8 else .int8;
@@ -6664,7 +6748,8 @@ pub fn Binder(comptime config: types.Config) type {
             const spec=&context.pool.windows[n.window];
             try inheritWindow(context,spec,scope.window_defs,none);
             var inner=scope.*;inner.windows=false;inner.inside_window=true;inner.clause=.window_argument;
-            const name=toName(context,n.name);
+            if(n.func==.none and n.column==0 and aggregateKind(context,n)==.none and !rankWindowName(context,n) and !offsetWindowName(context,n) and !valueWindowName(context,n)) _=try windowRoutine(context,n);
+            const name=windowName(context,n);
             const tile=types.same(name.slice(),"ntile");
             const ranking=rankWindowName(context,n) or tile;
             const offset_window=offsetWindowName(context,n);
@@ -17398,6 +17483,22 @@ pub fn Binder(comptime config: types.Config) type {
             return context.plans.?;
         }
 
+        /// The columns `*` and a whole-row reference show of `rel`: those
+        /// of the family root its member stands for, by name (`shape`), or
+        /// its own.
+        fn shapeWidth(context: *const Context, rel: *const Relation) usize {
+            return if (rel.shape) |root| context.tables[root].column_count else relationWidth(context, rel);
+        }
+
+        fn shapeColumn(context: *const Context, rel: *const Relation, shown: usize) ?usize {
+            const root = rel.shape orelse return shown;
+            const child = &context.tables[rel.table orelse return shown];
+            const name = context.tables[root].columns[shown].name;
+            return for (child.columns[0..child.column_count], 0..) |*column, position| {
+                if (types.same(column.name.slice(), name.slice())) break position;
+            } else null;
+        }
+
         fn relationWidth(context: *const Context, rel: *const Relation) usize {
             if (rel.view) |view| return catalog.viewColumns(view).len;
             if (rel.table) |index| return context.tables[index].column_count;
@@ -17878,6 +17979,7 @@ pub fn Binder(comptime config: types.Config) type {
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
             if (routine.kind == 'p') return procedureCalled(context, n, name.slice(), values[0..count]);
+            if (routine.windowFunction() != null) return failAt(context, error.WrongObjectType, identStart(n.name)).message("window function {s} requires an OVER clause", .{name.slice()}).raise();
             if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
                 var line: [config.name_bytes + 64]u8 = undefined;
                 const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
@@ -18744,6 +18846,10 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                         if (!types.same(rel.name.slice(), q.slice())) continue;
+                        // scanNameSpaceForRefname: two items of one block by
+                        // that name.
+                        if (s.plan != none) for (s.rels[index + 1 .. s.rel_count]) |*other| if (types.same(other.name.slice(), q.slice()))
+                            return failAt(context, error.AmbiguousAlias, identStart(n.qualifier)).message("table reference \"{s}\" is ambiguous", .{q.slice()}).raise();
                         const column = selectableColumn(context, rel, wanted.slice(), true) orelse return missingColumn(context, scope, n);
                         if (repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                         try opaqueColumn(context, scope, rel, column);
@@ -18983,17 +19089,25 @@ pub fn Binder(comptime config: types.Config) type {
                     if (rel.using_alias.len == 0 or !types.same(toName(context, rel.using_alias).slice(), wanted.slice())) continue;
                     var head: u16 = none;
                     var last: u16 = none;
+                    // The row keeps the merged columns' names: a plan that
+                    // never runs holds them (as bindWholeRow's derived table).
+                    var names: u16 = none;
                     for (s.using[0..s.using_count]) |*entry| {
                         if (entry.item != index) continue;
                         const id = try context.pool.add(.{ .kind = .column });
                         try bindUsing(context, scope, context.node(id), s, level, entry);
+                        if (context.plans != null) {
+                            if (names == none) names = try newPlan(context);
+                            const shown = try context.pool.add(.{ .kind = .null_literal, .ty = context.node(id).ty, .constant = true });
+                            try addTarget(context, &plansOf(context).items[names], shown, entry.name);
+                        }
                         if (last == none) head = id else context.node(last).next = id;
                         last = id;
                     }
                     if (head == none) return error.TableNotFound;
                     const next = n.next;
                     const name = n.name;
-                    n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                    n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name, .integer = if (names == none) 0 else @as(i64, names) + 1 };
                     return bindRecordValue(context, scope, nodeIndex(context, n));
                 }
             }
@@ -19019,7 +19133,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// table entry's) row type, else an anonymous record.
         fn relationRowType(context: *const Context, rel: *const Relation) i32 {
             if (rel.row_type != 0) return @intCast(rel.row_type);
-            const index = rel.table orelse return -1;
+            const index = rel.shape orelse rel.table orelse return -1;
             const table = &context.tables[index];
             if (!row_types.hasRowType(table.relkind)) return -1;
             return @intCast(row_types.rowTypeOf(table.oid));
@@ -19042,7 +19156,8 @@ pub fn Binder(comptime config: types.Config) type {
             var head: u16 = none;
             var last: u16 = none;
             var count: usize = 0;
-            for (0..relationWidth(context, rel)) |column| {
+            for (0..shapeWidth(context, rel)) |shown| {
+                const column = shapeColumn(context, rel, shown) orelse return error.UnsupportedStatement;
                 const column_name = relationColumnName(context, rel, column);
                 if (column_name.len != 0 and column_name[0] == 0) continue;
                 try opaqueColumn(context, scope, rel, column);
@@ -19757,7 +19872,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
-                if (cte.dml == .merge) return mergeCte(context, cte, name.slice());
+                if (cte.dml == .merge) try mergeCte(context, cte, name.slice());
                 try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
@@ -19941,8 +20056,7 @@ pub fn Binder(comptime config: types.Config) type {
             local.count += 1;
         }
 
-        /// A MERGE WITH entry: its RETURNING rows are not captured
-        /// (0A000). Without RETURNING, a FROM reference to it is
+        /// A MERGE WITH entry without RETURNING: a FROM reference to it is
         /// PostgreSQL's parse-time 0A000 at that reference (merge.sql).
         fn mergeCte(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!void {
             const first = context.pool.query_len;
@@ -19956,7 +20070,6 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!types.same(toName(context, item.name).slice(), name)) continue;
                 return failAt(context, error.UnsupportedStatement, identStart(item.name)).message("WITH query \"{s}\" does not have a RETURNING clause", .{name}).raise();
             };
-            return error.UnsupportedStatement;
         }
 
         /// Whether a column type has a hash equality (pg_opclass.dat: bit,
@@ -20016,6 +20129,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => |insert| .{ .insert = insert },
                 .update => |update| .{ .update = update },
                 .delete => |delete| .{ .delete = delete },
+                .merge => |merge| .{ .merge = merge },
                 else => return error.UnsupportedStatement,
             };
             plans.dml_len += 1;
@@ -20023,6 +20137,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => |*insert| &insert.returning,
                 .update => |*update| &update.returning,
                 .delete => |*delete| &delete.returning,
+                .merge => |*merge| &merge.returning,
             };
             const plan_id = try newPlan(context);
             const p = &plans.items[plan_id];
@@ -20357,9 +20472,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// checkNameSpaceConflicts (parse_relation.c, B12 wave 7, RB-35): two
         /// FROM items of one query level with the same name are 42712, unless
         /// both are unaliased relations of different schemas.
-        fn nameConflict(scope: *const Scope, rel: *const Relation, index: usize) bool {
+        fn nameConflict(rel: *const Relation, others: []const Relation) bool {
             if (rel.name.len == 0) return false;
-            for (scope.rels[0..index]) |*other| {
+            for (others) |*other| {
                 if (!std.mem.eql(u8, other.name.slice(), rel.name.slice())) continue;
                 const relations = !rel.aliased and !other.aliased and rel.namespace != 0 and other.namespace != 0 and
                     (rel.table != null or rel.view != null or rel.plan != none) and (other.table != null or other.view != null or other.plan != none);
@@ -24298,7 +24413,11 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
-                if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
+                // Items before the parenthesized operand this one is in are
+                // compared once that operand ends (transformFromClauseItem):
+                // a LATERAL item inside finds a shared name ambiguous first.
+                const operand = if (item.group_end != none) index else enclosingGroup(q, index);
+                if (nameConflict(&rel, scope.rels[operand..index])) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
                 // A JOIN ... USING alias shares the FROM namespace with the
                 // relation names (checkNameSpaceConflicts).
                 if (usingAliasConflict(context, &scope, &rel, index)) |name| return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
@@ -24312,7 +24431,10 @@ pub fn Binder(comptime config: types.Config) type {
                 var group = index;
                 while (group != 0) {
                     group -= 1;
-                    if (q.items[group].group_end == index) try bindJoinCondition(context, &scope, q, id, group, index);
+                    if (q.items[group].group_end != index) continue;
+                    for (scope.rels[group .. index + 1]) |*inside| if (nameConflict(inside, scope.rels[enclosingGroup(q, group)..group]))
+                        return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{inside.name.slice()}).raise();
+                    try bindJoinCondition(context, &scope, q, id, group, index);
                 }
             }
             const p = &plans.items[id];
@@ -24589,6 +24711,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.constant_source_safe=!q.distinct and q.order_count==0 and !q.limit_present and !q.offset_present;
             try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
+            if (q.order_count != 0) try lowerDistinctSets(context,id);
             if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {
@@ -24813,7 +24936,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.window_count==p.windows.len) return over(context, .windows, error.StatementTooComplex);
                 const spec=&context.pool.windows[n.window];
                 var win:Window=.{.frame=spec.frame,.start=spec.start,.end=spec.end,.exclude=spec.exclude,.output_node=id};
-                const name=toName(context,n.name);
+                const name=windowName(context,n);
                 win.kind=if(types.same(name.slice(),"rank")) .rank else if(types.same(name.slice(),"dense_rank")) .dense_rank else if(types.same(name.slice(),"row_number")) .row_number else if(types.same(name.slice(),"lag")) .lag else if(types.same(name.slice(),"lead")) .lead else if(types.same(name.slice(),"percent_rank")) .percent_rank else if(types.same(name.slice(),"cume_dist")) .cume_dist else if(types.same(name.slice(),"ntile")) .ntile else if(types.same(name.slice(),"first_value")) .first_value else if(types.same(name.slice(),"last_value")) .last_value else if(types.same(name.slice(),"nth_value")) .nth_value else .aggregate;
                 if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                     win.offset_repeatable=repeatableFrameInput(context,spec.start.offset) and repeatableFrameInput(context,spec.end.offset);
@@ -25098,7 +25221,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A column of the grouped block's child standing for `id`.
         fn groupInputColumn(context:*const Context,id:u16,column:u16) Error!u16 {
             const n=context.node(id);
-            return context.pool.add(.{.kind=.column,.relation=0,.column=column,.ty=n.ty,.typmod=n.typmod,.name=n.name,.collation=n.collation,.collation_state=n.collation_state});
+            return context.pool.add(.{.kind=.column,.relation=0,.column=column,.ty=n.ty,.typmod=n.typmod,.name=n.name,.collation=n.collation,.collation_state=n.collation_state,.reg=n.reg,.nominal=n.nominal,.nominal_array=n.nominal_array});
         }
 
         /// A copy of `id` reading the child block's columns (its own
@@ -25128,6 +25251,46 @@ pub fn Binder(comptime config: types.Config) type {
                 last=lowered;
             }
             return head;
+        }
+
+        /// DISTINCT ON with an ORDER BY none of whose keys returns a set
+        /// (make_sort_input_target): the select list's set-returning calls
+        /// run above the Sort and the Unique, once per kept row. The block's
+        /// input, sorted and made distinct, becomes a child block; this one
+        /// projects the sets over it and applies LIMIT.
+        fn lowerDistinctSets(context:*const Context,id:u16) Error!void {
+            const plans=plansOf(context);const p=&plans.items[id];
+            if(p.distinct!=.on or p.set_call_count==0) return;
+            for(p.order[0..p.order_count]) |key| if(setCallIn(context,p.targets[key.column])!=none) return;
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;Plans.detachColumns(input);
+            input.planned_checked=true;input.planned_error=null;
+            input.count=0;input.width=0;input.order_count=0;input.set_call_count=0;input.unnest_column=none;
+            input.limit=0xffffffffffffffff;input.offset=0;input.limit_expr=none;input.offset_expr=none;input.with_ties=false;
+            for(p.targets[0..p.width],0..) |*target,column| {
+                if(setCallIn(context,target.*)!=none) {target.*=try groupInputTree(context,input,target.*);continue;}
+                const at=try windowInput(context,input,target.*);
+                if(column<p.count) input.collations[at]=p.collations[column];
+                input.window_late[at]=!repeatableWindowInput(context,target.*);
+                target.*=try groupInputColumn(context,target.*,at);
+            }
+            input.width=input.count;
+            try planRoom(context,input,input.count,input.width);
+            for(p.order[0..p.order_count]) |*key| {
+                const at=context.node(p.targets[key.column]).column;
+                for(input.distinct_on[0..input.distinct_on_count],p.distinct_on[0..p.distinct_on_count]) |*on,column| if(column==key.column) {on.*=at;};
+                input.order[input.order_count]=key.*;input.order[input.order_count].column=at;input.order_count+=1;
+            }
+            p.set_call_count=0;p.unnest_column=none;
+            for(p.targets[0..p.width],0..) |target,column| if(setCallIn(context,target)!=none) {
+                try collectSetCalls(context,target,p,.none);
+                if(p.unnest_column==none) p.unnest_column=@intCast(column);
+            };
+            p.distinct=.none;p.distinct_on_count=0;
+            // The child's order is the block's; WITH TIES still compares it.
+            if(!p.with_ties) p.order_count=0;
+            p.source_count=1;p.sources[0]=.{.plan=child};p.where=none;p.general_join=false;
+            p.grouped=false;p.rollup=false;p.key_count=0;p.agg_count=0;p.window_aggregate_count=0;p.having=none;p.grouping_sets=none;
+            p.window_count=0;p.window_partition_len=0;p.window_order_len=0;
         }
 
         fn lowerWindows(context:*const Context,id:u16) Error!void {
@@ -31695,6 +31858,12 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// transformFkeyCheckAttrs: a unique index a foreign key may
+        /// reference has neither a predicate nor expression elements.
+        fn referencedIndex(index: *const S.Index) bool {
+            return index.enforced() and index.predicate.slice().len == 0 and index.expressions.slice().len == 0;
+        }
+
         /// FOREIGN KEY ... REFERENCES table [(columns)]: the referenced
         /// columns default to its primary key and must be exactly a primary
         /// key or non-deferrable UNIQUE constraint or index of it (42830);
@@ -31843,9 +32012,23 @@ pub fn Binder(comptime config: types.Config) type {
                     if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
                 for (table.indexes[0..table.index_count]) |*index| {
-                    if (index.enforced() and sameColumnSet(index.keyColumns(), &used)) unique = true;
+                    if (referencedIndex(index) and sameColumnSet(index.keyColumns(), &used)) unique = true;
                 }
             } else {
+                // ALTER TABLE ... ADD FOREIGN KEY onto the table itself: its
+                // unique indexes (by column name, as the same statement may
+                // have changed the numbering).
+                if (context.catalog.findIn(out.namespace, out.name.slice(), context.snapshot)) |found| if (found.kind != 'S') {
+                    const existing = &context.tables[found.slot];
+                    for (existing.indexes[0..existing.index_count]) |*index| {
+                        if (!referencedIndex(index)) continue;
+                        var key_used: [config.columns]bool = @splat(false);
+                        const complete = for (index.keyColumns()) |key| {
+                            key_used[definitionColumn(columns, existing.columns[key].name.slice()) orelse break false] = true;
+                        } else true;
+                        if (complete and std.mem.eql(bool, &key_used, &used)) unique = true;
+                    }
+                };
                 for (columns, 0..) |*column, index| {
                     if (column.primary_key) {
                         var exact = true;
@@ -32600,8 +32783,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (merge.with != none and context.pool.queries[merge.with].recursive)
                 return fail(context, error.UnsupportedStatement).message("WITH RECURSIVE is not supported for MERGE statement", .{}).raise();
             // Through a family (Database.familyMerge) each member, and the
-            // root for the inserts, is bound as the target in turn.
+            // root for the inserts, is bound as the target in turn. Its
+            // RETURNING list shows a member's rows as the root's.
             const family = context.family_target != null;
+            const shape: ?usize = if (family and merge.returning.targets.len != 0) context.family_shape else null;
             const named = context.family_target orelse try resolveTarget(context, merge.table.schema, merge.table.name);
             // CheckValidResultRel (42809).
             if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
@@ -32708,7 +32893,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
-            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, merge, &scope, out);
+            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, shape, merge, &scope, out);
             return;
         }
 
@@ -32716,7 +32901,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// table): `*` is every relation's columns, OLD / NEW (or their
         /// WITH aliases) the row before and after the action, and
         /// merge_action() the action's name.
-        fn bindMergeReturning(context: *const Context, index: usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
+        fn bindMergeReturning(context: *const Context, index: usize, shape: ?usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
             const list = &merge.returning;
             if (list.output) return error.UnsupportedStatement;
             var scope = sources.*;
@@ -32737,7 +32922,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (clash and alias != null) return failAt(context, error.DuplicateAlias, at).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
                 // A relation already named old / new keeps the name.
                 scope.rels[images + slot] = .{ .table = index, .name = if (clash) .{} else name, .namespace = table.namespace, .catalog_oid = table.oid, .qualified_only = true };
+                scope.rels[images + slot].shape = shape;
             }
+            scope.rels[0].shape = shape;
             if (list.old_alias != null and list.new_alias != null and types.same(old_name.slice(), new_name.slice()))
                 return failAt(context, error.DuplicateAlias, @max(list.old_at, list.new_at)).message("table name \"{s}\" specified more than once", .{new_name.slice()}).raise();
             scope.rel_count = images + 2;
@@ -32761,7 +32948,8 @@ pub fn Binder(comptime config: types.Config) type {
                     for (first..last) |position| {
                         const relation = if (target.expr != none) position else if (position + 1 < last) position + 1 else 0;
                         const rel = &scope.rels[relation];
-                        for (0..relationWidth(context, rel)) |column| {
+                        for (0..shapeWidth(context, rel)) |shown| {
+                            const column = shapeColumn(context, rel, shown) orelse return error.UnsupportedStatement;
                             if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                             const ty = relationColumnType(context, rel, column);
                             const typmod = relationColumnTypmod(context, rel, column);

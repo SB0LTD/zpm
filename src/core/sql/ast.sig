@@ -903,12 +903,14 @@ pub const collation_name_capacity: usize = 16;
 /// argument count in bits 0..4 (a hypothetical-set aggregate has as many
 /// direct arguments as keys, up to 24; B12 wave 7, RB-31), sort key count
 /// in bits 5..12, then per key two bits at 13 + 2 * index: DESC and NULLS
-/// FIRST.
+/// FIRST. Bits 61..63 hold 1 + the index of the key that orders records by
+/// their binary images (USING *< or *>; 0: none).
 pub const AggregateInput = struct {
     values: usize = 1,
     keys: usize = 0,
     descending: u64 = 0,
     nulls_first: u64 = 0,
+    image_key: usize = 0,
 
     pub fn encode(self: *const AggregateInput) i64 {
         var word: u64 = @as(u64, @intCast(self.values & 31)) | (@as(u64, @intCast(self.keys & 0xff)) << 5);
@@ -916,12 +918,13 @@ pub const AggregateInput = struct {
             word |= ((self.descending >> @intCast(index)) & 1) << @intCast(13 + 2 * index);
             word |= ((self.nulls_first >> @intCast(index)) & 1) << @intCast(14 + 2 * index);
         }
+        word |= @as(u64, @intCast(self.image_key & 7)) << 61;
         return @bitCast(word);
     }
 
     pub fn decode(raw: i64) AggregateInput {
         const word: u64 = @bitCast(raw);
-        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff) };
+        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff), .image_key = @intCast(word >> 61) };
         if (out.keys > 24) out.keys = 24;
         for (0..out.keys) |index| {
             out.descending |= ((word >> @intCast(13 + 2 * index)) & 1) << @intCast(index);

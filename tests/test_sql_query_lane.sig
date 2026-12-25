@@ -494,7 +494,7 @@ fn queryLane16() !void {
 // MERGE ... RETURNING into a two-level partitioned table (merge.sql
 // "Sub-partitioning"): old, new and the target's columns of every row.
 // Its own database: the main one has no free table slots.
-const MergeDB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+const MergeDB = sql.Database(.{ .tables = 8, .columns = 16, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64, .relations = 8 });
 var merge_db: MergeDB = .{};
 var merge_result: MergeDB.Result = .{};
 fn mergeSubPartitions() !void {
@@ -710,6 +710,170 @@ fn queryLane19() !void {
     try rows("SELECT row(1.0) *= ANY (ARRAY[row(1.00)]), row(1.0) *= ANY (ARRAY[row(1.00), row(1.0)]), row(1.0) *= ALL (ARRAY[row(1.0), row(1.00)])", &.{"f|t|f"});
 }
 
+/// Round 20 (answers lane): results that differed from PostgreSQL 18.7's in
+/// join.sql, tsrf.sql, update.sql, insert.sql, merge.sql, aggregates.sql and
+/// window.sql. Its own databases: the main one has no free table slots.
+var answers_db: MergeDB = .{};
+var answers_parts: MergeDB = .{};
+var answers_merge: MergeDB = .{};
+/// Cases of this round that failed; every one is reported before the
+/// contract fails.
+var answers_failures: usize = 0;
+fn setUp(target: *MergeDB, statements: []const []const u8) void {
+    for (statements) |text| target.execute(text, &merge_result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ text, @errorName(err), if (target.messages.describes(err)) target.messages.text(.message) else "" });
+        answers_failures += 1;
+    };
+}
+fn answersLines(target: *MergeDB, source: []const u8, expected: []const []const u8) void {
+    mergeLines(target, source, expected) catch |err| {
+        if (target.messages.describes(err)) std.debug.print("  {s}\n", .{target.messages.text(.message)});
+        answers_failures += 1;
+    };
+}
+fn refuses(target: *MergeDB, source: []const u8, message: []const u8, detail: []const u8) void {
+    assertions += 2;
+    if (target.execute(source, &merge_result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        answers_failures += 1;
+    } else |err| {
+        const described = target.messages.describes(err);
+        const got = if (described) target.messages.text(.message) else @errorName(err);
+        const got_detail = if (described) target.messages.text(.detail) else "";
+        if (std.mem.eql(u8, got, message) and std.mem.eql(u8, got_detail, detail)) return;
+        std.debug.print("{s}: got \"{s}\" / \"{s}\"\n", .{ source, got, got_detail });
+        answers_failures += 1;
+    }
+}
+
+fn answersQueries() void {
+    const d = &answers_db;
+    // DISTINCT ON runs below the select list's set-returning calls unless
+    // ORDER BY reads one (make_sort_input_target).
+    const t = "FROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b)";
+    answersLines(d, "SELECT DISTINCT ON (a) a, b, generate_series(1,3) g " ++ t ++ " ORDER BY a, b DESC", &.{ "1|4|1", "1|4|2", "1|4|3", "3|2|1", "3|2|2", "3|2|3", "5|3|1", "5|3|2", "5|3|3" });
+    answersLines(d, "SELECT DISTINCT ON (a) a, b, generate_series(1,3) g " ++ t ++ " ORDER BY a, b DESC, g DESC", &.{ "1|4|3", "3|2|3", "5|3|3" });
+    answersLines(d, "SELECT DISTINCT ON (a) a, b, generate_series(1,3) g " ++ t, &.{ "1|1|1", "3|2|1", "5|3|1" });
+    answersLines(d, "SELECT DISTINCT ON (g) a, b, generate_series(1,3) g " ++ t, &.{ "3|2|1", "5|1|2", "3|1|3" });
+    setUp(d, &.{
+        "CREATE TABLE b (id int PRIMARY KEY, c_id int)", "CREATE TABLE d (a int, b int)",
+        "INSERT INTO b VALUES (0, 0), (1, NULL)",         "INSERT INTO d VALUES (1, 3), (2, 2), (3, 1)",
+    });
+    answersLines(d, "select d.* from d left join (select distinct on (id) id, generate_series(1, 2) as g from b order by id) s on d.a = s.id order by 1, 2", &.{ "1|3", "1|3", "2|2", "3|1" });
+    // A JOIN ... USING alias is a row of the merged columns by name.
+    answersLines(d, "SELECT row_to_json(x.*) FROM (VALUES (1, 'one')) j1(i, t) JOIN (VALUES (1, -1)) j2(i, k) USING (i) AS x", &.{"{\"i\":1}"});
+    // LATERAL inside a joined operand reads the items before the operand
+    // (join.sql: 80 rows).
+    setUp(d, &.{
+        "CREATE TABLE int4_tbl (f1 int4)", "INSERT INTO int4_tbl VALUES (0), (123456), (-123456), (2147483647), (-2147483647)",
+        "CREATE TABLE int8_tbl (q1 int8, q2 int8)",
+        "INSERT INTO int8_tbl VALUES (123, 456), (123, 4567890123456789), (4567890123456789, 123), (4567890123456789, 4567890123456789), (4567890123456789, -4567890123456789)",
+    });
+    answersLines(d, "select t1.f1, s1.f1, t3.q2 from (values (1), (2)) t1(f1), lateral (select t1.f1 offset 0) s1 full join (values (2, 20), (3, 30)) t3(q1, q2) on s1.f1 = t3.q1 order by 1, 2 nulls last, 3", &.{ "1|1|NULL", "1|NULL|20", "1|NULL|30", "2|2|20", "2|NULL|30" });
+    answersLines(d, "select a.x, s.y, b.z from (values (1), (2)) a(x) left join ((values (1), (2)) b(z) cross join lateral (select a.x * 10 + b.z) s(y)) on b.z >= a.x order by 1, 2", &.{ "1|11|1", "1|12|2", "2|22|2" });
+    answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::int4 as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
+    // join.sql: the same over a domain column (int4 = cardinal_number).
+    answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::information_schema.cardinal_number as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
+    refuses(d, "select * from int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss)", "table reference \"x\" is ambiguous", "");
+    refuses(d, "select * from int8_tbl x cross join (int4_tbl x cross join int4_tbl y)", "table name \"x\" specified more than once", "");
+    // A foreign key onto its own table's unique index.
+    setUp(d, &.{
+        "CREATE TABLE fkest (x integer, x10 integer, x10b integer, x100 integer)", "INSERT INTO fkest VALUES (1, 0, 0, 0), (10, 1, 1, 0)",
+        "CREATE UNIQUE INDEX ON fkest(x, x10, x100)", "ALTER TABLE fkest ADD CONSTRAINT fk FOREIGN KEY (x, x10b, x100) REFERENCES fkest (x, x10, x100)",
+    });
+    refuses(d, "INSERT INTO fkest VALUES (2, 0, 1, 0)", "insert or update on table \"fkest\" violates foreign key constraint \"fk\"", "Key (x, x10b, x100)=(2, 1, 0) is not present in table \"fkest\".");
+    setUp(d, &.{ "DROP TABLE fkest", "DROP TABLE int8_tbl", "DROP TABLE b" });
+    // ORDER BY r USING *< tells -0 from 0; DISTINCT keeps both.
+    answersLines(d, "select array_agg(distinct r order by r using <, r using *<) from (values (row(-0.0::float8)), (row(0.0::float8))) v(r), generate_series(1,2) i", &.{"{(0),(-0)}"});
+    answersLines(d, "select array_agg(r order by r using <, r using *<) from (values (row(-0.0::float8)), (row(0.0::float8))) v(r)", &.{"{(0),(-0)}"});
+    // ON CONFLICT DO UPDATE locks the row it updates: xmax is its own.
+    setUp(d, &.{ "CREATE TABLE upsert_test (a int primary key, b text)", "INSERT INTO upsert_test VALUES (1, 'Foo')" });
+    answersLines(d, "INSERT INTO upsert_test VALUES (1, 'Bar') ON CONFLICT(a) DO UPDATE SET b = excluded.b RETURNING b, xmin = pg_current_xact_id()::xid, xmax = pg_current_xact_id()::xid", &.{"Bar|t|t"});
+    // A user window function (window.sql nth_value_def).
+    setUp(d, &.{"CREATE FUNCTION nth_value_def(val anyelement, n integer = 1) RETURNS anyelement LANGUAGE internal WINDOW IMMUTABLE STRICT AS 'window_nth_value'"});
+    const ten = " OVER (PARTITION BY four), ten, four FROM (VALUES (0, 0), (0, 0), (4, 0), (1, 1), (1, 1), (7, 1), (9, 1), (0, 2), (1, 3), (3, 3)) s(ten, four) ORDER BY four, ten";
+    answersLines(d, "SELECT nth_value_def(n := 2, val := ten)" ++ ten, &.{ "0|0|0", "0|0|0", "0|4|0", "1|1|1", "1|1|1", "1|7|1", "1|9|1", "NULL|0|2", "3|1|3", "3|3|3" });
+    answersLines(d, "SELECT nth_value_def(ten)" ++ ten, &.{ "0|0|0", "0|0|0", "0|4|0", "1|1|1", "1|1|1", "1|7|1", "1|9|1", "0|0|2", "1|1|3", "1|3|3" });
+    answersLines(d, "SELECT prokind FROM pg_proc WHERE proname = 'nth_value_def'", &.{"w"});
+    refuses(d, "SELECT nth_value_def(1)", "window function nth_value_def requires an OVER clause", "");
+}
+
+fn answersPartitions() void {
+    const d = &answers_parts;
+    // update.sql: a row the UPDATE moves meets the view's check option.
+    setUp(d, &.{
+        "CREATE TABLE range_parted (a text, b bigint, c numeric) PARTITION BY RANGE (a, b)",
+        "CREATE TABLE part_b_10_b_20 PARTITION OF range_parted FOR VALUES FROM ('b', 10) TO ('b', 20)",
+        "CREATE TABLE part_a_1_a_10 PARTITION OF range_parted FOR VALUES FROM ('a', 1) TO ('a', 10)",
+        "CREATE TABLE part_def PARTITION OF range_parted DEFAULT",
+        "CREATE VIEW upview AS SELECT * FROM range_parted WHERE (select c > 100) WITH CHECK OPTION",
+        "INSERT INTO range_parted VALUES ('a', 4, 200)",
+    });
+    refuses(d, "UPDATE upview set a = 'b', b = 15, c = 90 WHERE b = 4", "new row violates check option for view \"upview\"", "Failing row contains (b, 15, 90).");
+    setUp(d, &.{"UPDATE upview set a = 'b', b = 15 WHERE b = 4"});
+    answersLines(d, "SELECT tableoid::regclass::text, * FROM range_parted", &.{"part_b_10_b_20|b|15|200"});
+    // The default partition's constraint lists its siblings in bound order.
+    answersLines(d, "SELECT pg_get_partition_constraintdef('part_def'::regclass)", &.{"(NOT ((a IS NOT NULL) AND (b IS NOT NULL) AND (((a = 'a'::text) AND (b >= '1'::bigint) AND (b < '10'::bigint)) OR ((a = 'b'::text) AND (b >= '10'::bigint) AND (b < '20'::bigint)))))"});
+    setUp(d, &.{ "DROP VIEW upview", "DROP TABLE range_parted" });
+    // insert.sql: a routed row's failing partition constraint shows the
+    // columns of the table the statement names.
+    setUp(d, &.{
+        "create table mlparted5 (c text, a int not null, b int not null) partition by list (c)",
+        "create table mlparted5a (a int not null, c text, b int not null)",
+        "alter table mlparted5 attach partition mlparted5a for values in ('a')",
+        "create function mlparted5abrtrig_func() returns trigger as $$ begin new.c = 'b'; return new; end; $$ language plpgsql",
+        "create trigger mlparted5abrtrig before insert on mlparted5a for each row execute procedure mlparted5abrtrig_func()",
+    });
+    refuses(d, "insert into mlparted5 (a, b, c) values (1, 40, 'a')", "new row for relation \"mlparted5a\" violates partition constraint", "Failing row contains (b, 1, 40).");
+}
+
+fn answersMerge() void {
+    const d = &answers_merge;
+    setUp(d, &.{
+        "CREATE TABLE sq_target (tid integer NOT NULL, balance integer)", "CREATE TABLE sq_source (delta integer, sid integer)",
+        "INSERT INTO sq_target VALUES (1,100), (2,200), (3,300)",         "INSERT INTO sq_source VALUES (10, 1), (20, 2), (40, 4)",
+        "CREATE TABLE merge_log (tid integer NOT NULL, last_change text)", "INSERT INTO merge_log VALUES (1, 'Original value')",
+        "UPDATE sq_source SET delta = 20 WHERE sid = 2",
+    });
+    // merge.sql "RETURNING in CTEs": MERGE as a data-modifying WITH entry.
+    const m = "WITH m AS (MERGE INTO sq_target t USING sq_source s ON tid = sid WHEN MATCHED AND tid >= 2 THEN UPDATE SET balance = t.balance + delta WHEN NOT MATCHED THEN INSERT (balance, tid) VALUES (delta, sid) WHEN MATCHED AND tid < 2 THEN DELETE " ++
+        "RETURNING merge_action() AS action, old AS old_data, new AS new_data, t.*, CASE merge_action() WHEN 'INSERT' THEN 'Inserted '||t WHEN 'UPDATE' THEN 'Added '||delta||' to balance' WHEN 'DELETE' THEN 'Removed '||t END AS description), " ++
+        "m2 AS (MERGE INTO merge_log l USING m ON l.tid = m.tid WHEN MATCHED THEN UPDATE SET last_change = description WHEN NOT MATCHED THEN INSERT VALUES (m.tid, description) RETURNING m.*, merge_action() AS log_action, old AS old_log, new AS new_log, l.*) ";
+    answersLines(d, m ++ "SELECT * FROM m2 ORDER BY tid", &.{
+        "DELETE|(1,100)|NULL|1|100|Removed (1,100)|UPDATE|(1,\"Original value\")|(1,\"Removed (1,100)\")|1|Removed (1,100)",
+        "UPDATE|(2,200)|(2,220)|2|220|Added 20 to balance|INSERT|NULL|(2,\"Added 20 to balance\")|2|Added 20 to balance",
+        "INSERT|NULL|(4,40)|4|40|Inserted (4,40)|INSERT|NULL|(4,\"Inserted (4,40)\")|4|Inserted (4,40)",
+    });
+    answersLines(d, "SELECT * FROM merge_log ORDER BY tid", &.{ "1|Removed (1,100)", "2|Added 20 to balance", "4|Inserted (4,40)" });
+    answersLines(d, "SELECT * FROM sq_target ORDER BY tid", &.{ "2|220", "3|300", "4|40" });
+    // The entry's own privileges are checked (ACL_DELETE of its target).
+    setUp(d, &.{ "CREATE ROLE answers_reader", "GRANT SELECT ON sq_target, sq_source TO answers_reader", "SET ROLE answers_reader" });
+    refuses(d, "WITH x AS (DELETE FROM sq_target RETURNING tid) SELECT * FROM x", "permission denied for table sq_target", "");
+    refuses(d, "WITH x AS (MERGE INTO sq_target t USING sq_source s ON tid = sid WHEN MATCHED THEN DELETE RETURNING tid) SELECT * FROM x", "permission denied for table sq_target", "");
+    setUp(d, &.{ "RESET ROLE", "DROP TABLE merge_log", "DROP TABLE sq_target" });
+    // MERGE ... RETURNING over an inheritance family: `m.*` is the named
+    // table's columns, whichever child a row is in.
+    setUp(d, &.{
+        "CREATE TABLE measurement (city_id int not null, logdate date not null, peaktemp int, unitsales int)",
+        "CREATE TABLE measurement_y2007 (filler text, peaktemp int, logdate date not null, city_id int not null, unitsales int)",
+        "ALTER TABLE measurement_y2007 INHERIT measurement",
+        "INSERT INTO measurement_y2007 VALUES ('x', 10, '2007-01-15', 1, 10)",
+    });
+    answersLines(d, "MERGE INTO measurement m USING (VALUES (1, 5)) nm(city_id, peaktemp) ON m.city_id = nm.city_id WHEN MATCHED THEN UPDATE SET peaktemp = greatest(m.peaktemp, nm.peaktemp) + 1, unitsales = 7 RETURNING merge_action(), m.*, m", &.{"UPDATE|1|2007-01-15|11|7|(1,2007-01-15,11,7)"});
+    setUp(d, &.{"DROP TABLE measurement CASCADE"});
+    // merge.sql "test RLS enforcement": the partitioned table's policies.
+    setUp(d, &.{
+        "CREATE TABLE pa_target (tid integer, balance float, val text) PARTITION BY LIST (tid)",
+        "CREATE TABLE part1 PARTITION OF pa_target FOR VALUES IN (0,1,2)", "CREATE TABLE part2 PARTITION OF pa_target DEFAULT",
+        "INSERT INTO pa_target SELECT id, id * 100, 'initial' FROM generate_series(1,4) AS id",
+        "ALTER TABLE pa_target ENABLE ROW LEVEL SECURITY",                 "ALTER TABLE pa_target FORCE ROW LEVEL SECURITY",
+        "CREATE POLICY pa_target_pol ON pa_target USING (tid != 0)",       "GRANT ALL ON pa_target TO answers_reader",
+        "SET ROLE answers_reader",
+    });
+    refuses(d, "MERGE INTO pa_target t USING sq_source s ON t.tid = s.sid AND t.tid IN (1,2,3,4) WHEN MATCHED THEN UPDATE SET tid = tid - 1", "new row violates row-level security policy for table \"pa_target\"", "");
+    setUp(d, &.{"RESET ROLE"});
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -737,5 +901,10 @@ pub fn main() !void {
     try mergeReturningCells();
     try mergeReturningSubqueries();
     try viewsLane18();
+    answers_db.session.clock = &fixedClock;
+    answersQueries();
+    answersPartitions();
+    answersMerge();
+    if (answers_failures != 0) return error.QueryLaneContractFailed;
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

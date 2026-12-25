@@ -771,6 +771,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// aggregated omits: an ordered-set aggregate's direct argument
             /// naming one is NULL there, as in the set's output row.
             grouping_omitted: u64 = 0,
+            /// The slots (workspace refs) of the left tuple a parenthesized
+            /// join operand with LATERAL items runs for (joinStep).
+            operand_left: ?List = null,
 
             const Windowing = struct { plan: *const B.Plan, window: *Window };
 
@@ -5081,6 +5084,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const enclosing_stages = self.where_stages;
                 self.where_stages = if (where_stages.build(self, p.where, p.source_count)) &where_stages else null;
                 defer self.where_stages = enclosing_stages;
+                const enclosing_left = self.operand_left;
+                self.operand_left = null;
+                defer self.operand_left = enclosing_left;
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
@@ -5165,6 +5171,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = try self.refs(width);
                     if (out.count == 0) out.start = at;
                     @memset(self.work.refs[at..][0..width], absent);
+                    if (self.operand_left) |left| @memcpy(self.work.refs[at..][0..left.count], self.work.refs[left.start..][0..left.count]);
                     self.work.refs[at + slot] = handle;
                     out.count += 1;
                 }
@@ -5183,7 +5190,22 @@ pub fn Exec(comptime config: types.Config) type {
                     const index = if (slot < split) li else ri;
                     self.work.refs[at + slot] = if (index) |i| self.work.refs[side.start + i * side.width + slot] else absent;
                 }
+                // The left tuple a LATERAL operand runs for is no part of
+                // the side a join inside it null-extends.
+                if (li == null) if (self.operand_left) |before| @memcpy(self.work.refs[at..][0..before.count], self.work.refs[before.start..][0..before.count]);
                 out.count += 1;
+            }
+
+            /// Whether an item of the parenthesized operand j..end reads
+            /// FROM items before the operand: it then runs per left tuple.
+            fn operandLateral(self: *const Query, p: *const B.Plan, j: usize, end: usize) bool {
+                for (p.sources[j .. end + 1]) |*source| {
+                    if (!source.lateral or source.plan == none) continue;
+                    const child = &self.plans.items[source.plan];
+                    if (child.param_count == B.param_overflow) return true;
+                    for (child.params[0..child.param_count]) |param| if (param.level == 1 and param.relation < j) return true;
+                }
+                return false;
             }
 
             fn setSlots(self: *const Query, p: *const B.Plan, ctx: *E.Context, rows: *TupleRows, tuples: Tuples, index: usize, first: usize, last: usize) void {
@@ -5201,6 +5223,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
                 const lateral = source.lateral and end == j;
+                const operand_lateral = end != j and source.join != .right and source.join != .full and self.operandLateral(p, j, end);
                 // WHERE conjuncts over the items before a LATERAL item are
                 // judged before it runs for a left tuple: a tuple they
                 // reject yields no row of the result, whatever the item
@@ -5240,6 +5263,21 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[lists + index * 2] = rows.start;
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
+                } else if (operand_lateral) {
+                    // The operand's tuples for each left tuple, whose slots
+                    // they repeat so that the items inside can read them.
+                    lists = try self.refs(@as(usize, left.count) * 2);
+                    const enclosing = self.operand_left;
+                    defer self.operand_left = enclosing;
+                    for (0..left.count) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, ctx, tuple_rows, left, index);
+                        self.operand_left = .{ .start = @intCast(left.start + index * left.width), .count = @intCast(j) };
+                        var group_judged: ?usize = null;
+                        const rows = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
+                        self.work.refs[lists + index * 2] = rows.start;
+                        self.work.refs[lists + index * 2 + 1] = rows.count;
+                    }
                 } else if (end == j) {
                     right = try self.leafTuples(p, j, try self.sourceRows(source, outer, false, j, none));
                 } else {
@@ -5265,6 +5303,10 @@ pub fn Exec(comptime config: types.Config) type {
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = width };
                 for (0..left.count) |li| {
                     var any = false;
+                    if (operand_lateral) {
+                        right.start = self.work.refs[lists + li * 2];
+                        right.count = self.work.refs[lists + li * 2 + 1];
+                    }
                     if (lateral) {
                         const rows: List = .{ .start = self.work.refs[lists + li * 2], .count = self.work.refs[lists + li * 2 + 1] };
                         for (self.handles(rows)) |handle| {
@@ -15430,7 +15472,10 @@ pub fn Exec(comptime config: types.Config) type {
                 if (rows.count > 1 and sort_count != 0) {
                     const scratch = try self.refs(rows.count);
                     const sorter: RowSorter = .{ .query = self, .keys = &sort_keys, .key_count = sort_count };
-                    _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
+                    if (layout.image_key != 0) {
+                        const images: ImageSorter = .{ .rows = sorter, .image = layout.image_key - 1 };
+                        _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &images);
+                    } else _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
                 }
                 if (agg.distinct and rows.count > 1) {
                     const items = self.handles(rows);
@@ -15446,6 +15491,12 @@ pub fn Exec(comptime config: types.Config) type {
                                 same = false;
                                 break;
                             }
+                        }
+                        // An image key is a DISTINCT column too: values that
+                        // are equal but not identical both stay.
+                        if (same and layout.image_key != 0) {
+                            const column = key_base + layout.image_key - 1;
+                            same = try imageOrder(&self.work.cells[items[index] + column], &self.work.cells[items[kept - 1] + column]) == 0;
                         }
                         if (same) continue;
                         items[kept] = items[index];
@@ -15605,6 +15656,38 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             const whole_row = [1]B.SortKey{.{ .column = 0, .descending = false, .nulls_first = false }};
+
+            /// record_image_cmp over two sort-key cells (NULLs equal here).
+            fn imageOrder(x: *const V.Cell, y: *const V.Cell) Error!i8 {
+                if (x.* != .record or y.* != .record) return 0;
+                return V.Records.imageCompare(x.record.slice(), y.record.slice());
+            }
+
+            /// RowSorter with key `image` ordering records by their binary
+            /// images (an aggregate's ORDER BY ... USING *<).
+            const ImageSorter = struct {
+                rows: RowSorter,
+                image: usize,
+
+                pub fn order(self: *const ImageSorter, a: u32, b: u32) Error!i8 {
+                    try self.rows.query.session.checkpoint();
+                    const before: RowSorter = .{ .query = self.rows.query, .keys = self.rows.keys, .key_count = self.image };
+                    const first = try before.compareFrom(a, b, 0);
+                    if (first != 0) return first;
+                    const key = self.rows.keys[self.image];
+                    const work = self.rows.query.work;
+                    const x = &work.cells[a + key.column];
+                    const y = &work.cells[b + key.column];
+                    if ((x.* == .null_value) != (y.* == .null_value)) return if ((x.* == .null_value) == key.nulls_first) -1 else 1;
+                    const result = try imageOrder(x, y);
+                    if (result != 0) return if (key.descending) -result else result;
+                    return self.rows.compareFrom(a, b, self.image + 1);
+                }
+
+                pub fn checkpoint(self: *const ImageSorter) Error!void {
+                    try self.rows.query.session.checkpoint();
+                }
+            };
 
             /// Orders materialized rows (cell offsets) by sort keys.
             const RowSorter = struct {
@@ -15919,6 +16002,14 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
+            /// Whether a sort key of `p` holds one of its set-returning calls.
+            fn setSortKey(self: *const Query, p: *const B.Plan) bool {
+                for (p.order[0..p.order_count]) |key| {
+                    for (p.set_calls[0..p.set_call_count]) |call| if (setCallWithin(self.pool, p.targets[key.column], call, false)) return true;
+                }
+                return false;
+            }
+
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
@@ -15926,8 +16017,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted)))) {
                     // PostgreSQL sorts before a select list's set-returning
                     // calls run (make_sort_input_target): their rows keep
-                    // the order they were produced in for equal keys.
-                    if (p.set_call_count != 0) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
+                    // the order they were produced in for equal keys. A key
+                    // that is a set-returning call itself sorts after them.
+                    if (p.set_call_count != 0 and !self.setSortKey(p)) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
                 }
                 if (p.distinct != .none and list.count > 1) {
                     const items = self.handles(list);

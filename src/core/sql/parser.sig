@@ -6531,17 +6531,13 @@ pub fn Parser(comptime config: types.Config) type {
                     while (try self.joinClause(out)) joined = true;
                     if (joined) {
                         var nullable = false;
-                        var lateral = false;
                         for (out.items[start + 1 .. out.item_count]) |*item| {
                             if (item.join == .right or item.join == .full) nullable = true;
                         }
-                        for (out.items[start..out.item_count]) |*item| {
-                            if (item.lateral or item.function != none) lateral = true;
-                        }
                         if (nullable) {
-                            // The engine runs a parenthesized operand on its own:
-                            // a LATERAL item there cannot see the items before it.
-                            if (lateral or out.items[start].group_end != none) return error.UnsupportedStatement;
+                            // A parenthesized first operand already ends the
+                            // same item's group.
+                            if (out.items[start].group_end != none) return error.UnsupportedStatement;
                             out.items[start].group_end = @intCast(out.item_count - 1);
                             self.pool.complex = true;
                         }

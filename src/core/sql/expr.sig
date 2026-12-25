@@ -3220,9 +3220,10 @@ pub fn Eval(comptime config: types.Config) type {
                 };
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
-            // An anonymous whole row of a derived table keeps its column
-            // names (PostgreSQL's blessed row type), for row_to_json.
-            if (n.star and n.integer > 0 and n.typmod <= 0) try appendFieldNames(ctx, n, &builder);
+            // An anonymous whole row of a derived table (or of a JOIN ...
+            // USING alias) keeps its column names (PostgreSQL's blessed row
+            // type), for row_to_json.
+            if (n.integer > 0 and n.typmod <= 0) try appendFieldNames(ctx, n, &builder);
             try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
