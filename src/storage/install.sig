@@ -143,6 +143,8 @@ pub const Why = enum {
     block_size,
     too_small,
     removable,
+    /// Another drive answers where the chosen one was.
+    another,
     /// Other drives hold the rest of what is on it.
     member,
     /// A repair: the drive's tables are not the ones written here.
@@ -162,6 +164,7 @@ pub const Why = enum {
             .block_size => "the drive uses 4096-byte blocks",
             .too_small => "the drive is too small",
             .removable => "the drive is removable",
+            .another => "the drive that answers is not the one you confirmed",
             .member => "the drive is part of a RAID or LVM volume",
             .layout => "the drive's partitions are not the ones Galaxy makes",
             .drive_read => "the drive could not be read",
@@ -281,6 +284,14 @@ pub const Job = struct {
     }
     pub fn keptCount(j: *const Job) usize {
         return std.mem.count(@TypeOf(j.fate[0]), &j.fate, &.{.kept});
+    }
+
+    /// The caller found a reason to go no further. (The drive is as `touched`
+    /// says; nothing more is written.)
+    pub fn stop(j: *Job, why: Why) void {
+        if (j.over()) return;
+        j.fail(why);
+        j.wipe();
     }
 
     fn fail(j: *Job, why: Why) void {
@@ -759,4 +770,5 @@ fn only(e: gpt.Error) LayoutError {
 test {
     _ = @import("gpt_test.sig");
     _ = @import("install_test.sig");
+    _ = @import("contents.sig");
 }
