@@ -1,0 +1,149 @@
+//! The kit's OpenGL check: opens a window behind all others that never takes
+//! the keyboard, draws the demo page with the OpenGL back end, reads the
+//! frame from the back buffer, compares it with the software back end's and
+//! exits by itself. Usage: demo <path prefix for the pictures>
+//! Exit code 0: they agree.
+
+const std = @import("std");
+const kit = @import("ui_kit");
+const app = @import("app_window");
+const w32 = @import("win32");
+
+const MAX = 3000 * 2100 * 4;
+
+const S = struct {
+    var window: app.Window = undefined;
+    var transfer: [65536]u8 = undefined;
+    var text: kit.text.System = undefined;
+    var list: kit.canvas.Storage(.{}) = .{};
+    var images: kit.canvas.Images = .{};
+    var pictures: kit.demo_page.Pictures = undefined;
+    var gl: kit.canvas_gl.Backend = undefined;
+    var plain: kit.canvas_gl.Backend = undefined;
+    var hard_px: [MAX]u8 = undefined;
+    var soft_px: [MAX]u8 = undefined;
+    var fallback: [MAX]u8 = undefined;
+    var png: [MAX + 1 << 20]u8 = undefined;
+};
+
+/// Channel steps (of 255) two pictures may differ by: every layer under a
+/// pixel may round the other way.
+const TOLERANCE = 4;
+
+pub fn main() !void {
+    const w = &S.window;
+    try w.open(.{
+        .class_name = w32.L("ZpmKitDemo"),
+        .title = "zpm kit demo",
+        .width = kit.demo_page.WIDTH,
+        .height = kit.demo_page.HEIGHT,
+        .behind = true,
+        .no_activate = true,
+        .vsync = false,
+        .transfer = &S.transfer,
+    });
+    defer w.close();
+    try w.makeCurrent();
+    try S.text.init();
+    try S.pictures.init(&S.images);
+    S.gl.init(&S.fallback);
+    defer S.gl.deinit();
+    std.debug.print("{d}x{d} scale {d}, shaders: {}\n{s}", .{ w.width, w.height, w.scale, S.gl.accelerated(), S.gl.log[0..S.gl.log_len] });
+    if (!S.gl.accelerated()) return error.NoShaders;
+
+    var worst: u32 = 0;
+    var strays: usize = 0;
+    // Three frames: the second changes a picture and adds glyphs, the third
+    // goes through the path without shaders.
+    for (0..3) |frame| {
+        app.pump(0);
+        while (w.next()) |_| {}
+        if (frame == 1) {
+            for (&S.pictures.photo_px, 0..) |*p, i| {
+                if (i % 4 != 3) p.* = 255 - p.*;
+            }
+            try S.images.touch(S.pictures.photo);
+        }
+        S.text.beginFrame();
+        var l = S.list.list();
+        try l.begin(w.width, w.height, w.scale);
+        try kit.demo_page.draw(&l, &S.text, &S.pictures);
+        if (frame == 1) _ = try S.text.draw(&l, 700, 680, "second frame, new glyphs: Qß%&", .{ .size = 17 }, .{ 1, 1, 1, 1 });
+        try l.end();
+        const start = ticks();
+        const b = if (frame < 2) &S.gl else blk: {
+            S.plain.init(&S.fallback);
+            S.plain.deinit();
+            break :blk &S.plain;
+        };
+        try b.render(&l, &S.images, &S.text.atlas, kit.glass.Theme.canvas);
+        const size = @as(usize, w.width) * w.height * 4;
+        try b.readPixels(S.hard_px[0..size]);
+        const took = ticks() - start;
+        w.swap();
+        const t = try kit.canvas_soft.Target.init(S.soft_px[0..size], w.width, w.height);
+        t.clear(kit.glass.Theme.canvas);
+        const soft_start = ticks();
+        try kit.canvas_soft.render(&l, &S.images, &S.text.atlas, t);
+        const soft_took = ticks() - soft_start;
+        const d = compare(S.hard_px[0..size], S.soft_px[0..size], w.width);
+        std.debug.print("frame {d}: {d} commands, {d} quads in {d} draws, {d} us with reading back, software {d} us; largest difference {d}, {d} pixels beyond {d}\n", .{ frame, l.commands().len, b.quads, b.draws, took, soft_took, d.worst, d.strays, TOLERANCE });
+        worst = @max(worst, d.worst);
+        strays = @max(strays, d.strays);
+        const g = try kit.canvas_soft.Target.init(S.hard_px[0..size], w.width, w.height);
+        try save(frame, "gl", try g.png(&S.png));
+        if (frame == 1) try save(frame, "soft", try t.png(&S.png));
+    }
+    if (strays > 0) return error.PicturesDiffer;
+}
+
+const Difference = struct { worst: u32, strays: usize };
+
+fn compare(a: []const u8, b: []const u8, width: u32) Difference {
+    var out = Difference{ .worst = 0, .strays = 0 };
+    var i: usize = 0;
+    while (i < a.len) : (i += 4) {
+        var most: u32 = 0;
+        // (a window's buffer need not have alpha)
+        for (a[i..][0..3], b[i..][0..3]) |p, q| most = @max(most, if (p > q) p - q else q - p);
+        out.worst = @max(out.worst, most);
+        if (most > TOLERANCE) {
+            out.strays += 1;
+            if (out.strays <= 10) std.debug.print("  at {d},{d}: {any} and {any}\n", .{ i / 4 % width, i / 4 / width, a[i..][0..3], b[i..][0..3] });
+        }
+    }
+    return out;
+}
+
+fn ticks() i64 {
+    var t: w32.LARGE_INTEGER = .{};
+    var f: w32.LARGE_INTEGER = .{};
+    _ = w32.QueryPerformanceCounter(&t);
+    _ = w32.QueryPerformanceFrequency(&f);
+    return @divTrunc(t.QuadPart * 1_000_000, f.QuadPart);
+}
+
+fn save(frame: usize, kind: []const u8, bytes: []const u8) !void {
+    // The prefix: what follows the program's name on the command line.
+    const line = std.mem.span(w32.GetCommandLineW());
+    var i: usize = 0;
+    var quoted = false;
+    while (i < line.len and (quoted or line[i] != ' ')) : (i += 1) {
+        if (line[i] == '"') quoted = !quoted;
+    }
+    while (i < line.len and line[i] == ' ') i += 1;
+    var name: [600]u16 = undefined;
+    var tail: [64]u8 = undefined;
+    const t = try std.fmt.bufPrint(&tail, "{d}-{s}.png", .{ frame, kind });
+    const prefix = line[i..];
+    if (prefix.len == 0) return;
+    if (prefix.len + t.len >= name.len) return error.NameTooLong;
+    @memcpy(name[0..prefix.len], prefix);
+    for (t, 0..) |c, k| name[prefix.len + k] = c;
+    name[prefix.len + t.len] = 0;
+    const h = w32.CreateFileW(@ptrCast(&name), w32.GENERIC_WRITE, 0, null, w32.CREATE_ALWAYS, w32.FILE_ATTRIBUTE_NORMAL, null);
+    if (h == w32.INVALID_HANDLE_VALUE) return error.CannotWrite;
+    defer _ = w32.CloseHandle(h);
+    var n: w32.DWORD = 0;
+    if (w32.WriteFile(h, bytes.ptr, @intCast(bytes.len), &n, null) == 0 or n != bytes.len) return error.CannotWrite;
+}

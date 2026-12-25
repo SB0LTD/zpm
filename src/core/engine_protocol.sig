@@ -1,0 +1,976 @@
+//! The studio's engine protocol: JSON lines between an app and a text engine
+//! that runs in its own process. One UTF-8 object per line, at most 1 MiB.
+//!
+//! App to engine: generate, cancel, quit. Engine to app: loading, ready,
+//! prefill, delta, done, error. Both directions are encoded and decoded
+//! here, over caller-owned storage. Every line is untrusted: it is checked
+//! as strict JSON before a field is read, and nothing is ever cut short in
+//! silence. Unknown fields are ignored.
+//!
+//! Beside the lines: joining UTF-8 characters that span two tokens, telling
+//! reasoning from the answer when the markers span two deltas, and finding
+//! stop strings. Layer 0: no I/O, no clock, no allocator.
+const std = @import("std");
+const json = @import("json_pull");
+
+/// Longest line, without its newline.
+pub const max_line = 1 << 20;
+pub const max_messages = 2048;
+pub const max_stops = 16;
+pub const max_stop_bytes = 256;
+const max_depth = 64;
+
+// ── Requests ────────────────────────────────────────────────────────────────
+
+pub const Role = enum { system, user, assistant, tool };
+
+/// `reasoning`, `tool_calls` and `tool_call_id` are additions to the first
+/// protocol: an engine keeps its state between turns only when it sees its
+/// own earlier answer again, reasoning and tool calls included.
+pub const Message = struct {
+    role: Role,
+    content: []const u8 = "",
+    /// Null when the message does not say: qwen35 then looks for it in the
+    /// content. Send what the engine streamed, even when it was empty.
+    reasoning: ?[]const u8 = null,
+    /// Raw JSON array in the usual form
+    /// [{"id":"..","type":"function","function":{"name":"..","arguments":{..}}}],
+    /// or empty.
+    tool_calls: []const u8 = "",
+    /// Which call a tool message answers.
+    tool_call_id: []const u8 = "",
+};
+
+/// What a missing field means is the neutral value here: greedy, nothing
+/// filtered, nothing penalized.
+pub const Sampling = struct {
+    temperature: f32 = 0,
+    top_p: f32 = 1,
+    top_k: u32 = 0,
+    min_p: f32 = 0,
+    repeat_penalty: f32 = 1,
+    seed: u64 = 0,
+
+    /// Why an engine must refuse these values, or null when it can use them.
+    pub fn problem(self: Sampling) ?[]const u8 {
+        if (!(self.temperature >= 0 and self.temperature <= 100)) return "temperature must be from 0 to 100";
+        if (!(self.top_p > 0 and self.top_p <= 1)) return "top_p must be above 0 and at most 1";
+        if (!(self.min_p >= 0 and self.min_p <= 1)) return "min_p must be from 0 to 1";
+        if (!(self.repeat_penalty >= 0.01 and self.repeat_penalty <= 100)) return "repeat_penalty must be from 0.01 to 100";
+        return null;
+    }
+
+    /// The likeliest token every time: an engine may draft ahead.
+    pub fn greedy(self: Sampling) bool {
+        return self.temperature == 0 and self.repeat_penalty == 1;
+    }
+};
+
+pub const Generate = struct {
+    id: u64,
+    messages: []const Message,
+    /// 0: until the model stops or the context is full.
+    max_tokens: u32 = 0,
+    sampling: Sampling = .{},
+    thinking: bool = false,
+    stop: []const []const u8 = &.{},
+    /// Raw JSON array of tool definitions, or empty.
+    tools: []const u8 = "",
+};
+
+pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
+
+pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyStops, StopTooLong, LineTooLong };
+
+/// What a decoded request points into. It can be reused once the request is
+/// finished with.
+pub const RequestStore = struct {
+    messages: [max_messages]Message,
+    stops: [max_stops][]const u8,
+    text: [max_line]u8,
+    used: usize,
+    /// The id of the last line, when it had one: a refusal can name it.
+    id: ?u64,
+
+    fn copy(self: *RequestStore, bytes: []const u8) RequestError![]const u8 {
+        if (bytes.len > self.text.len - self.used) return error.LineTooLong;
+        const out = self.text[self.used..][0..bytes.len];
+        @memcpy(out, bytes);
+        self.used += bytes.len;
+        return out;
+    }
+
+    fn string(self: *RequestStore, reader: *const json.Reader, token: json.Token) RequestError![]const u8 {
+        if (token.kind != .string) return error.BadField;
+        const out = json.unescape(reader.str(token), self.text[self.used..]) orelse return error.Malformed;
+        self.used += out.len;
+        return out;
+    }
+};
+
+pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Request {
+    store.used = 0;
+    store.id = null;
+    if (line.len > max_line) return error.LineTooLong;
+    if (!validObject(line)) return error.Malformed;
+    var reader = json.Reader.init(line);
+    _ = reader.next();
+    const Op = enum { generate, cancel, quit };
+    var op: ?Op = null;
+    var unknown_op = false;
+    var out: Generate = .{ .id = 0, .messages = &.{} };
+    var has_messages = false;
+    // A refusal should name the request even when the id comes after the
+    // field that is wrong, so the first problem waits for the end.
+    var problem: ?RequestError = null;
+    while (true) {
+        const key = reader.next();
+        if (key.kind != .string) break;
+        const name = reader.str(key);
+        const value = reader.next();
+        const start = reader;
+        readField(store, &reader, name, value, &out, &has_messages) catch |err| {
+            if (problem == null) problem = err;
+        };
+        if (std.mem.eql(u8, name, "op")) {
+            op = if (value.kind == .string) std.meta.stringToEnum(Op, reader.str(value)) else null;
+            unknown_op = op == null;
+        } else if (std.mem.eql(u8, name, "id")) {
+            store.id = integer(u64, &reader, value) catch null;
+        }
+        reader = start;
+        _ = reader.skip(value) orelse return error.Malformed;
+    }
+    if (unknown_op) return error.UnknownOperation;
+    switch (op orelse return error.MissingField) {
+        .quit => return .quit,
+        .cancel => return .{ .cancel = store.id orelse return error.MissingField },
+        .generate => {
+            if (problem) |err| return err;
+            out.id = store.id orelse return error.MissingField;
+            if (!has_messages) return error.MissingField;
+            return .{ .generate = out };
+        },
+    }
+}
+
+fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, seed, thinking, stop, tools };
+    switch (std.meta.stringToEnum(Field, name) orelse return) {
+        .messages => {
+            out.messages = try readMessages(store, reader, value);
+            has_messages.* = true;
+        },
+        .max_tokens => out.max_tokens = try integer(u32, reader, value),
+        .temperature => out.sampling.temperature = try real(reader, value),
+        .top_p => out.sampling.top_p = try real(reader, value),
+        .top_k => out.sampling.top_k = try integer(u32, reader, value),
+        .min_p => out.sampling.min_p = try real(reader, value),
+        .repeat_penalty => out.sampling.repeat_penalty = try real(reader, value),
+        .seed => out.sampling.seed = try integer(u64, reader, value),
+        .thinking => out.thinking = switch (value.kind) {
+            .true_ => true,
+            .false_ => false,
+            else => return error.BadField,
+        },
+        .stop => {
+            if (value.kind == .null_) return;
+            if (value.kind != .begin_array) return error.BadField;
+            var count: usize = 0;
+            while (true) : (count += 1) {
+                const item = reader.next();
+                if (item.kind == .end_array) break;
+                if (count == max_stops) return error.TooManyStops;
+                const text = try store.string(reader, item);
+                if (text.len == 0) return error.BadField;
+                if (text.len > max_stop_bytes) return error.StopTooLong;
+                store.stops[count] = text;
+            }
+            out.stop = store.stops[0..count];
+        },
+        .tools => out.tools = try rawArray(store, reader, value),
+    }
+}
+
+fn readMessages(store: *RequestStore, reader: *json.Reader, value: json.Token) RequestError![]const Message {
+    if (value.kind != .begin_array) return error.BadField;
+    var count: usize = 0;
+    while (true) : (count += 1) {
+        const item = reader.next();
+        if (item.kind == .end_array) break;
+        if (item.kind != .begin_object) return error.BadField;
+        if (count == max_messages) return error.TooManyMessages;
+        const message = &store.messages[count];
+        var role: ?Role = null;
+        message.* = .{ .role = .user };
+        while (true) {
+            const key = reader.next();
+            if (key.kind != .string) break;
+            const field = reader.next();
+            const Field = enum { role, content, reasoning, tool_calls, tool_call_id };
+            switch (std.meta.stringToEnum(Field, reader.str(key)) orelse {
+                _ = reader.skip(field) orelse return error.Malformed;
+                continue;
+            }) {
+                .role => role = if (field.kind == .string) std.meta.stringToEnum(Role, reader.str(field)) orelse return error.BadField else return error.BadField,
+                .content => message.content = if (field.kind == .null_) "" else try store.string(reader, field),
+                .reasoning => message.reasoning = if (field.kind == .null_) null else try store.string(reader, field),
+                .tool_calls => message.tool_calls = try rawArray(store, reader, field),
+                .tool_call_id => message.tool_call_id = if (field.kind == .null_) "" else try store.string(reader, field),
+            }
+        }
+        message.role = role orelse return error.MissingField;
+    }
+    return store.messages[0..count];
+}
+
+/// An array kept as JSON; null and [] are empty.
+fn rawArray(store: *RequestStore, reader: *json.Reader, value: json.Token) RequestError![]const u8 {
+    if (value.kind == .null_) return "";
+    if (value.kind != .begin_array) return error.BadField;
+    const raw = reader.raw(value) orelse return error.Malformed;
+    var inner = json.Reader.init(raw);
+    _ = inner.next();
+    if (inner.next().kind == .end_array) return "";
+    return store.copy(raw);
+}
+
+fn integer(comptime T: type, reader: *const json.Reader, value: json.Token) RequestError!T {
+    if (value.kind != .number) return error.BadField;
+    const text = reader.str(value);
+    for (text) |c| if (c < '0' or c > '9') return error.BadField;
+    return std.fmt.parseInt(T, text, 10) catch error.BadField;
+}
+
+fn real(reader: *const json.Reader, value: json.Token) RequestError!f32 {
+    if (value.kind != .number) return error.BadField;
+    const wide = std.fmt.parseFloat(f64, reader.str(value)) catch return error.BadField;
+    const out: f32 = @floatCast(wide);
+    return if (std.math.isFinite(out)) out else error.BadField;
+}
+
+pub const WriteError = error{ Full, BadText, BadJson };
+
+/// One request as a line, newline included.
+pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
+    if (out.len == 0) return error.Full;
+    var w = json.Writer.init(out[0..@min(out.len - 1, max_line)]);
+    w.beginObject();
+    switch (request) {
+        .quit => w.field("op", "quit"),
+        .cancel => |id| {
+            w.field("op", "cancel");
+            number(&w, "id", id);
+        },
+        .generate => |g| {
+            w.field("op", "generate");
+            number(&w, "id", g.id);
+            w.key("messages");
+            w.beginArray();
+            for (g.messages) |message| {
+                w.beginObject();
+                w.field("role", @tagName(message.role));
+                try putText(&w, "content", message.content);
+                if (message.reasoning) |reasoning| try putText(&w, "reasoning", reasoning);
+                if (message.tool_calls.len != 0) try rawValue(&w, "tool_calls", message.tool_calls);
+                if (message.tool_call_id.len != 0) try putText(&w, "tool_call_id", message.tool_call_id);
+                w.endObject();
+            }
+            w.endArray();
+            if (g.max_tokens != 0) number(&w, "max_tokens", g.max_tokens);
+            float(&w, "temperature", g.sampling.temperature);
+            float(&w, "top_p", g.sampling.top_p);
+            number(&w, "top_k", g.sampling.top_k);
+            float(&w, "min_p", g.sampling.min_p);
+            float(&w, "repeat_penalty", g.sampling.repeat_penalty);
+            number(&w, "seed", g.sampling.seed);
+            w.key("thinking");
+            w.boolean(g.thinking);
+            if (g.stop.len != 0) {
+                w.key("stop");
+                w.beginArray();
+                for (g.stop) |stop| {
+                    if (!std.unicode.utf8ValidateSlice(stop)) return error.BadText;
+                    w.string(stop);
+                }
+                w.endArray();
+            }
+            if (g.tools.len != 0) try rawValue(&w, "tools", g.tools);
+        },
+    }
+    return finish(&w, out);
+}
+
+fn finish(w: *json.Writer, out: []u8) error{Full}![]const u8 {
+    w.endObject();
+    if (w.overflow) return error.Full;
+    out[w.len] = '\n';
+    return out[0 .. w.len + 1];
+}
+
+fn putText(w: *json.Writer, name: []const u8, value: []const u8) error{BadText}!void {
+    if (!std.unicode.utf8ValidateSlice(value)) return error.BadText;
+    w.field(name, value);
+}
+
+/// JSON from elsewhere may be spread over lines: its newlines are only
+/// spacing, and one here would end the line early.
+fn rawValue(w: *json.Writer, name: []const u8, value: []const u8) error{BadJson}!void {
+    if (!validValue(value)) return error.BadJson;
+    w.key(name);
+    const start = w.len;
+    w.raw(value);
+    for (w.buf[start..w.len]) |*c| if (c.* == '\n' or c.* == '\r') {
+        c.* = ' ';
+    };
+}
+
+fn number(w: *json.Writer, name: []const u8, value: u64) void {
+    var digits: [24]u8 = undefined;
+    w.key(name);
+    w.raw(std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable);
+}
+
+fn float(w: *json.Writer, name: []const u8, value: f32) void {
+    var digits: [128]u8 = undefined;
+    w.key(name);
+    // A value JSON cannot hold reads as a bad field on the other side.
+    if (!std.math.isFinite(value)) return w.null_();
+    w.raw(std.fmt.bufPrint(&digits, "{d}", .{value}) catch unreachable);
+}
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+pub const Channel = enum { text, reasoning };
+pub const Reason = enum { stop, length, cancelled };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false };
+pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features };
+/// `done` and `total` count the prompt's tokens, those `reused` from the
+/// last turn included.
+pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32 };
+pub const Delta = struct { id: u64, channel: Channel, text: []const u8 };
+pub const Done = struct {
+    id: u64,
+    reason: Reason,
+    prompt_tokens: u32,
+    reused_tokens: u32,
+    output_tokens: u32,
+    prefill_ms: u64,
+    decode_ms: u64,
+};
+/// `id` null: not about one request.
+pub const Failure = struct { id: ?u64, code: []const u8, message: []const u8 };
+pub const Event = union(enum) { loading: f32, ready: Ready, prefill: Prefill, delta: Delta, done: Done, failed: Failure };
+
+/// The codes the engines here send. An app must accept others.
+pub const code = struct {
+    pub const bad_request = "bad_request";
+    pub const line_too_long = "line_too_long";
+    pub const busy = "busy";
+    pub const context_full = "context_full";
+    pub const invalid_sampling = "invalid_sampling";
+    pub const engine_failed = "engine_failed";
+    pub const engine_lost = "engine_lost";
+    pub const load_failed = "load_failed";
+};
+
+/// One event as a line, newline included.
+pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
+    if (out.len == 0) return error.Full;
+    var w = json.Writer.init(out[0..@min(out.len - 1, max_line)]);
+    w.beginObject();
+    switch (event) {
+        .loading => |fraction| {
+            w.field("ev", "loading");
+            float(&w, "fraction", fraction);
+        },
+        .ready => |ready| {
+            w.field("ev", "ready");
+            try putText(&w, "model", ready.model);
+            number(&w, "context", ready.context);
+            number(&w, "load_ms", ready.load_ms);
+            w.key("features");
+            w.beginArray();
+            if (ready.features.cancel) w.string("cancel");
+            if (ready.features.sampling) w.string("sampling");
+            if (ready.features.thinking) w.string("thinking");
+            if (ready.features.tools) w.string("tools");
+            w.endArray();
+        },
+        .prefill => |prefill| {
+            w.field("ev", "prefill");
+            number(&w, "id", prefill.id);
+            number(&w, "done", prefill.done);
+            number(&w, "total", prefill.total);
+            number(&w, "reused", prefill.reused);
+        },
+        .delta => |delta| {
+            w.field("ev", "delta");
+            number(&w, "id", delta.id);
+            w.field("channel", @tagName(delta.channel));
+            try putText(&w, "text", delta.text);
+        },
+        .done => |done| {
+            w.field("ev", "done");
+            number(&w, "id", done.id);
+            w.field("reason", @tagName(done.reason));
+            number(&w, "prompt_tokens", done.prompt_tokens);
+            number(&w, "reused_tokens", done.reused_tokens);
+            number(&w, "output_tokens", done.output_tokens);
+            number(&w, "prefill_ms", done.prefill_ms);
+            number(&w, "decode_ms", done.decode_ms);
+        },
+        .failed => |failure| {
+            w.field("ev", "error");
+            if (failure.id) |id| number(&w, "id", id) else {
+                w.key("id");
+                w.null_();
+            }
+            try putText(&w, "code", failure.code);
+            try putText(&w, "message", failure.message);
+        },
+    }
+    return finish(&w, out);
+}
+
+pub const EventError = error{ Malformed, MissingField, BadField, UnknownEvent, LineTooLong, StoreFull };
+
+/// Decode one line. Strings are unescaped into `store`; a store as long as
+/// the line always holds them.
+pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
+    if (line.len > max_line) return error.LineTooLong;
+    if (!validObject(line)) return error.Malformed;
+    const Kind = enum { loading, ready, prefill, delta, done, @"error" };
+    const kind = kind: {
+        const fields: Fields = .{ .line = line };
+        const token = fields.find("ev") orelse return error.MissingField;
+        if (token.kind != .string) return error.BadField;
+        break :kind std.meta.stringToEnum(Kind, line[token.start..token.end]) orelse return error.UnknownEvent;
+    };
+    var fields: Fields = .{ .line = line, .store = store };
+    return switch (kind) {
+        .loading => .{ .loading = fraction: {
+            const token = fields.find("fraction") orelse return error.MissingField;
+            const value = real(&json.Reader.init(line), token) catch return error.BadField;
+            if (!(value >= 0 and value <= 1)) return error.BadField;
+            break :fraction value;
+        } },
+        .ready => .{ .ready = .{
+            .model = try fields.string("model"),
+            .context = try fields.count(u32, "context"),
+            .load_ms = try fields.count(u64, "load_ms"),
+            .features = features: {
+                var out: Features = .{};
+                const token = fields.find("features") orelse break :features out;
+                if (token.kind != .begin_array) return error.BadField;
+                var reader: json.Reader = .{ .src = line, .pos = token.end };
+                while (true) {
+                    const item = reader.next();
+                    if (item.kind == .end_array) break;
+                    if (item.kind != .string) return error.BadField;
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools }, reader.str(item)) orelse continue) {
+                        .cancel => out.cancel = true,
+                        .sampling => out.sampling = true,
+                        .thinking => out.thinking = true,
+                        .tools => out.tools = true,
+                    }
+                }
+                break :features out;
+            },
+        } },
+        .prefill => .{ .prefill = .{
+            .id = try fields.count(u64, "id"),
+            .done = try fields.count(u32, "done"),
+            .total = try fields.count(u32, "total"),
+            .reused = try fields.count(u32, "reused"),
+        } },
+        .delta => .{ .delta = .{
+            .id = try fields.count(u64, "id"),
+            .channel = std.meta.stringToEnum(Channel, try fields.string("channel")) orelse return error.BadField,
+            .text = try fields.string("text"),
+        } },
+        .done => .{ .done = .{
+            .id = try fields.count(u64, "id"),
+            .reason = std.meta.stringToEnum(Reason, try fields.string("reason")) orelse return error.BadField,
+            .prompt_tokens = try fields.count(u32, "prompt_tokens"),
+            .reused_tokens = try fields.count(u32, "reused_tokens"),
+            .output_tokens = try fields.count(u32, "output_tokens"),
+            .prefill_ms = try fields.count(u64, "prefill_ms"),
+            .decode_ms = try fields.count(u64, "decode_ms"),
+        } },
+        .@"error" => .{ .failed = .{
+            .id = id: {
+                const token = fields.find("id") orelse break :id null;
+                if (token.kind == .null_) break :id null;
+                break :id integer(u64, &json.Reader.init(line), token) catch return error.BadField;
+            },
+            .code = try fields.string("code"),
+            .message = try fields.string("message"),
+        } },
+    };
+}
+
+/// The members of a line already checked as one object.
+const Fields = struct {
+    line: []const u8,
+    store: []u8 = &.{},
+    used: usize = 0,
+
+    fn find(self: *const Fields, name: []const u8) ?json.Token {
+        var reader = json.Reader.init(self.line);
+        _ = reader.next();
+        return reader.findKey(name);
+    }
+    fn count(self: *const Fields, comptime T: type, name: []const u8) EventError!T {
+        const token = self.find(name) orelse return error.MissingField;
+        return integer(T, &json.Reader.init(self.line), token) catch error.BadField;
+    }
+    fn string(self: *Fields, name: []const u8) EventError![]const u8 {
+        const token = self.find(name) orelse return error.MissingField;
+        if (token.kind != .string) return error.BadField;
+        const raw = self.line[token.start..token.end];
+        const out = json.unescape(raw, self.store[self.used..]) orelse
+            return if (raw.len > self.store.len - self.used) error.StoreFull else error.Malformed;
+        self.used += out.len;
+        return out;
+    }
+};
+
+// ── Strict JSON ─────────────────────────────────────────────────────────────
+
+/// One JSON object and nothing else: valid UTF-8, balanced, separators in
+/// place, at most 64 levels. The pull reader is lenient; this is the gate.
+pub fn validObject(source: []const u8) bool {
+    const start = std.mem.indexOfNone(u8, source, " \t\r\n") orelse return false;
+    return source[start] == '{' and validValue(source);
+}
+
+/// One JSON value and nothing else.
+pub fn validValue(source: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(source)) return false;
+    const Expect = enum { value, value_or_end, key, key_or_end, colon, comma_or_end, nothing };
+    var expect: Expect = .value;
+    var objects: [max_depth]bool = undefined;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) i += 1;
+        if (i == source.len) return expect == .nothing;
+        const c = source[i];
+        switch (expect) {
+            .nothing => return false,
+            .colon => {
+                if (c != ':') return false;
+                i += 1;
+                expect = .value;
+                continue;
+            },
+            .key, .key_or_end => {
+                if (c == '"') {
+                    i = stringEnd(source, i) orelse return false;
+                    expect = .colon;
+                    continue;
+                }
+                if (c != '}' or expect == .key) return false;
+                i += 1;
+                depth -= 1;
+            },
+            .comma_or_end => {
+                i += 1;
+                const object = objects[depth - 1];
+                if (c == ',') {
+                    expect = if (object) .key else .value;
+                    continue;
+                }
+                if (c != @as(u8, if (object) '}' else ']')) return false;
+                depth -= 1;
+            },
+            .value, .value_or_end => switch (c) {
+                '{', '[' => {
+                    if (depth == max_depth) return false;
+                    objects[depth] = c == '{';
+                    depth += 1;
+                    i += 1;
+                    expect = if (c == '{') .key_or_end else .value_or_end;
+                    continue;
+                },
+                ']' => {
+                    if (expect != .value_or_end) return false;
+                    i += 1;
+                    depth -= 1;
+                },
+                '"' => i = stringEnd(source, i) orelse return false,
+                't' => i = word(source, i, "true") orelse return false,
+                'f' => i = word(source, i, "false") orelse return false,
+                'n' => i = word(source, i, "null") orelse return false,
+                else => i = numberEnd(source, i) orelse return false,
+            },
+        }
+        expect = if (depth == 0) .nothing else .comma_or_end;
+    }
+}
+
+fn word(source: []const u8, at: usize, comptime name: []const u8) ?usize {
+    return if (std.mem.startsWith(u8, source[at..], name)) at + name.len else null;
+}
+
+fn stringEnd(source: []const u8, at: usize) ?usize {
+    var i = at + 1;
+    while (i < source.len) : (i += 1) switch (source[i]) {
+        '"' => return i + 1,
+        0...0x1f => return null,
+        '\\' => {
+            i += 1;
+            if (i == source.len) return null;
+            switch (source[i]) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+                'u' => {
+                    if (source.len - i < 5) return null;
+                    for (source[i + 1 ..][0..4]) |c| if (!std.ascii.isHex(c)) return null;
+                    i += 4;
+                },
+                else => return null,
+            }
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn numberEnd(source: []const u8, at: usize) ?usize {
+    var i = at;
+    if (source[i] == '-') i += 1;
+    const whole = digitsEnd(source, i);
+    if (whole == i or (source[i] == '0' and whole != i + 1)) return null;
+    i = whole;
+    if (i < source.len and source[i] == '.') {
+        const end = digitsEnd(source, i + 1);
+        if (end == i + 1) return null;
+        i = end;
+    }
+    if (i < source.len and (source[i] == 'e' or source[i] == 'E')) {
+        i += 1;
+        if (i < source.len and (source[i] == '+' or source[i] == '-')) i += 1;
+        const end = digitsEnd(source, i);
+        if (end == i) return null;
+        i = end;
+    }
+    return i;
+}
+
+fn digitsEnd(source: []const u8, at: usize) usize {
+    var i = at;
+    while (i < source.len and source[i] >= '0' and source[i] <= '9') i += 1;
+    return i;
+}
+
+// ── Bytes to lines ──────────────────────────────────────────────────────────
+
+/// Cuts a byte stream into lines. Read into `space`, `commit` what arrived,
+/// then take `next` until it is null.
+pub fn Lines(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        pub const Item = union(enum) {
+            /// Valid until the next `space`.
+            line: []const u8,
+            /// A line longer than the capacity. It was dropped whole.
+            too_long,
+        };
+
+        buffer: [capacity]u8,
+        start: usize,
+        scan: usize,
+        end: usize,
+        dropping: bool,
+        report: bool,
+
+        pub fn reset(self: *Self) void {
+            self.start = 0;
+            self.scan = 0;
+            self.end = 0;
+            self.dropping = false;
+            self.report = false;
+        }
+
+        /// Never empty. Call only after `next` returned null.
+        pub fn space(self: *Self) []u8 {
+            if (self.start != 0 and (self.start == self.end or self.end > capacity - @min(4096, capacity / 2))) {
+                std.mem.copyForwards(u8, &self.buffer, self.buffer[self.start..self.end]);
+                self.end -= self.start;
+                self.scan -= self.start;
+                self.start = 0;
+            }
+            if (self.end == capacity) {
+                self.report = !self.dropping;
+                self.dropping = true;
+                self.start = 0;
+                self.scan = 0;
+                self.end = 0;
+            }
+            return self.buffer[self.end..];
+        }
+
+        pub fn commit(self: *Self, bytes: usize) void {
+            std.debug.assert(bytes <= capacity - self.end);
+            self.end += bytes;
+        }
+
+        pub fn next(self: *Self) ?Item {
+            if (self.report) {
+                self.report = false;
+                return .too_long;
+            }
+            while (std.mem.indexOfScalar(u8, self.buffer[self.scan..self.end], '\n')) |offset| {
+                const at = self.scan + offset;
+                const begin = self.start;
+                self.start = at + 1;
+                self.scan = at + 1;
+                if (self.dropping) {
+                    self.dropping = false;
+                    continue;
+                }
+                const line = std.mem.trim(u8, self.buffer[begin..at], " \t\r");
+                if (line.len != 0) return .{ .line = line };
+            }
+            if (self.dropping) self.start = self.end;
+            self.scan = self.end;
+            return null;
+        }
+
+        /// Bytes of a line whose newline never came. Ask at end of input.
+        pub fn unfinished(self: *const Self) bool {
+            return self.dropping or std.mem.trim(u8, self.buffer[self.start..self.end], " \t\r").len != 0;
+        }
+    };
+}
+
+// ── Token bytes to text ─────────────────────────────────────────────────────
+
+/// Joins characters that span two tokens. Bytes that can never be UTF-8
+/// become U+FFFD, one for each byte.
+pub const Utf8Joiner = struct {
+    held: [4]u8 = undefined,
+    len: usize = 0,
+
+    /// `out` must hold three bytes for each byte pushed, and nine more.
+    pub fn push(self: *Utf8Joiner, bytes: []const u8, out: []u8) error{Full}![]const u8 {
+        if (out.len < (bytes.len + 3) * 3) return error.Full;
+        var n: usize = 0;
+        for (bytes) |byte| {
+            self.held[self.len] = byte;
+            self.len += 1;
+            n += self.settle(out[n..], false);
+        }
+        return out[0..n];
+    }
+
+    /// No more bytes: a character left unfinished becomes U+FFFD.
+    pub fn finish(self: *Utf8Joiner, out: *[12]u8) []const u8 {
+        return out[0..self.settle(out, true)];
+    }
+
+    fn settle(self: *Utf8Joiner, out: []u8, last: bool) usize {
+        var n: usize = 0;
+        while (self.len != 0) {
+            const wanted = std.unicode.utf8ByteSequenceLength(self.held[0]) catch 0;
+            if (wanted != 0 and self.len >= wanted and std.unicode.utf8ValidateSlice(self.held[0..wanted])) {
+                @memcpy(out[n..][0..wanted], self.held[0..wanted]);
+                n += wanted;
+                self.drop(wanted);
+                continue;
+            }
+            if (!last and wanted > self.len and promising(self.held[0..self.len])) break;
+            @memcpy(out[n..][0..3], "\u{FFFD}");
+            n += 3;
+            self.drop(1);
+        }
+        return n;
+    }
+
+    fn drop(self: *Utf8Joiner, count: usize) void {
+        std.mem.copyForwards(u8, &self.held, self.held[count..self.len]);
+        self.len -= count;
+    }
+
+    fn promising(bytes: []const u8) bool {
+        for (bytes[1..]) |byte| if (byte & 0xc0 != 0x80) return false;
+        if (bytes.len < 2) return true;
+        return switch (bytes[0]) {
+            0xe0 => bytes[1] >= 0xa0,
+            0xed => bytes[1] < 0xa0,
+            0xf0 => bytes[1] >= 0x90,
+            0xf4 => bytes[1] < 0x90,
+            else => true,
+        };
+    }
+};
+
+/// Tells reasoning from the answer. A marker counts where the chat template
+/// puts it: <think> before anything else, and the first </think> after it.
+/// Anywhere later the same characters are text. The markers, and the
+/// newlines right after one, are not passed on.
+pub const ReasoningSplitter = struct {
+    pub const open = "<think>";
+    pub const close = "</think>";
+    const max_space = 32;
+
+    state: enum { start, reasoning, answer },
+    matched: usize = 0,
+    space: [max_space]u8 = undefined,
+    space_len: usize = 0,
+    after_marker: bool,
+
+    /// Reasoning always comes before text.
+    pub const Parts = struct { reasoning: []const u8, text: []const u8 };
+
+    /// `reasoning`: the prompt already ends inside <think>.
+    pub fn init(reasoning: bool) ReasoningSplitter {
+        return .{ .state = if (reasoning) .reasoning else .start, .after_marker = reasoning };
+    }
+
+    /// `out` must hold what is pushed and 40 bytes more.
+    pub fn push(self: *ReasoningSplitter, bytes: []const u8, out: []u8) error{Full}!Parts {
+        if (out.len < bytes.len + max_space + close.len) return error.Full;
+        var w: Out = .{ .out = out };
+        for (bytes) |byte| self.feed(byte, &w);
+        return w.parts();
+    }
+
+    /// No more text: what was held back in case it began a marker.
+    pub fn finish(self: *ReasoningSplitter, out: []u8) error{Full}!Parts {
+        if (out.len < max_space + close.len) return error.Full;
+        var w: Out = .{ .out = out };
+        self.release(&w);
+        return w.parts();
+    }
+
+    const Out = struct {
+        out: []u8,
+        n: usize = 0,
+        text_from: ?usize = null,
+        fn put(self: *Out, bytes: []const u8, answer: bool) void {
+            if (answer and self.text_from == null) self.text_from = self.n;
+            @memcpy(self.out[self.n..][0..bytes.len], bytes);
+            self.n += bytes.len;
+        }
+        fn parts(self: *const Out) Parts {
+            const middle = self.text_from orelse self.n;
+            return .{ .reasoning = self.out[0..middle], .text = self.out[middle..self.n] };
+        }
+    };
+
+    fn release(self: *ReasoningSplitter, w: *Out) void {
+        switch (self.state) {
+            .start => {
+                if (self.space_len == 0 and self.matched == 0) return;
+                w.put(self.space[0..self.space_len], true);
+                w.put(open[0..self.matched], true);
+                self.space_len = 0;
+                self.state = .answer;
+            },
+            .reasoning => if (self.matched != 0) w.put(close[0..self.matched], false),
+            .answer => {},
+        }
+        self.matched = 0;
+    }
+
+    fn feed(self: *ReasoningSplitter, c: u8, w: *Out) void {
+        if (self.after_marker and self.matched == 0) {
+            if (c == '\n' or c == '\r') return;
+        }
+        const marker: []const u8 = switch (self.state) {
+            .start => open,
+            .reasoning => close,
+            .answer => {
+                self.after_marker = false;
+                return w.put(&.{c}, true);
+            },
+        };
+        if (self.matched != 0 and c != marker[self.matched]) {
+            self.after_marker = false;
+            self.release(w);
+            if (self.state == .answer) return w.put(&.{c}, true);
+        }
+        if (c == marker[self.matched]) {
+            self.matched += 1;
+            if (self.matched < marker.len) return;
+            self.matched = 0;
+            self.space_len = 0;
+            self.after_marker = true;
+            self.state = if (self.state == .start) .reasoning else .answer;
+            return;
+        }
+        if (self.state == .start) {
+            if (std.ascii.isWhitespace(c) and self.space_len < max_space) {
+                self.space[self.space_len] = c;
+                self.space_len += 1;
+                return;
+            }
+            self.release(w);
+            self.state = .answer;
+            return w.put(&.{c}, true);
+        }
+        self.after_marker = false;
+        w.put(&.{c}, false);
+    }
+};
+
+/// Finds stop strings in text that arrives in pieces. Text that may begin
+/// one is held back until it is clear.
+pub const StopFinder = struct {
+    stops: [max_stops][max_stop_bytes]u8 = undefined,
+    lens: [max_stops]usize = undefined,
+    count: usize = 0,
+    held: [max_stop_bytes]u8 = undefined,
+    held_len: usize = 0,
+
+    pub const Found = struct { text: []const u8, stopped: bool };
+
+    pub fn init(self: *StopFinder, stops: []const []const u8) error{Full}!void {
+        self.count = 0;
+        self.held_len = 0;
+        if (stops.len > max_stops) return error.Full;
+        for (stops, 0..) |stop, i| {
+            if (stop.len == 0 or stop.len > max_stop_bytes) return error.Full;
+            @memcpy(self.stops[i][0..stop.len], stop);
+            self.lens[i] = stop.len;
+        }
+        self.count = stops.len;
+    }
+
+    /// `out` must hold what is pushed and `max_stop_bytes` more. After
+    /// `stopped`, the stop string and what follows it are gone.
+    pub fn push(self: *StopFinder, bytes: []const u8, out: []u8) error{Full}!Found {
+        const total = self.held_len + bytes.len;
+        if (out.len < total) return error.Full;
+        @memcpy(out[0..self.held_len], self.held[0..self.held_len]);
+        @memcpy(out[self.held_len..total], bytes);
+        const seen = out[0..total];
+        self.held_len = 0;
+        var first: ?usize = null;
+        for (self.stops[0..self.count], self.lens[0..self.count]) |*stop, len| {
+            const at = std.mem.indexOf(u8, seen, stop[0..len]) orelse continue;
+            if (first == null or at < first.?) first = at;
+        }
+        if (first) |at| return .{ .text = seen[0..at], .stopped = true };
+        var keep: usize = 0;
+        for (self.stops[0..self.count], self.lens[0..self.count]) |*stop, len| {
+            var n = @min(len - 1, total);
+            while (n > keep) : (n -= 1) {
+                if (std.mem.endsWith(u8, seen, stop[0..n])) {
+                    keep = n;
+                    break;
+                }
+            }
+        }
+        @memcpy(self.held[0..keep], seen[total - keep ..]);
+        self.held_len = keep;
+        return .{ .text = seen[0 .. total - keep], .stopped = false };
+    }
+
+    pub fn finish(self: *StopFinder) []const u8 {
+        defer self.held_len = 0;
+        return self.held[0..self.held_len];
+    }
+};

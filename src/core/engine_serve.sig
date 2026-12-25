@@ -1,0 +1,557 @@
+//! The engine side of engine_protocol: reads requests, runs one at a time
+//! over a backend, and streams what the model writes.
+//!
+//! Between turns the model's state is kept when the new conversation starts
+//! with exactly the tokens it has read. An earlier answer that comes back
+//! unchanged is given as the tokens the model wrote, since writing the same
+//! text out again may cut it differently. Anything else starts over:
+//! recurrent state cannot be cut back.
+//!
+//! No I/O and no clock of its own. The parts it is made from:
+//!
+//!   Backend  reset() !void                 an empty state
+//!            prefill(rest: []const u32, control: Control) !Chunk
+//!                                          read some of the prompt's rest;
+//!                                          after the last, the likeliest
+//!                                          next token
+//!            advance(history: []const u32, left: usize, greedy: bool) !Step
+//!                                          read history's last token
+//!            logits() ![]const f32         after the last token read
+//!            extends(tokens: usize) bool   optional: false when reading so
+//!                                          many more is slower than all
+//!   Codec    encode, special, decode, size: see chat_encode.QwenCodec
+//!   Host     write(bytes) !void, nowNs() u64,
+//!            tryRead(out) !?usize          null: nothing there; 0: the end
+//!            waitRead(out) !usize
+//!
+//! Layer 0. The server is large and holds every buffer: keep it static.
+const std = @import("std");
+const protocol = @import("engine_protocol");
+const chat = @import("chat_encode");
+const sampling = @import("sampling");
+
+/// Given to a backend whose prompt pass is long.
+pub const Control = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, usize) bool,
+
+    /// `done` tokens of `rest` are read. True: stop, and return
+    /// error.Cancelled. The state counts as lost then.
+    pub fn stop(self: Control, done: usize) bool {
+        return self.call(self.context, done);
+    }
+};
+
+pub const Chunk = struct { read: usize, token: u32 = 0 };
+
+/// The tokens the model agreed to ahead, all read by now, and the likeliest
+/// one after them.
+pub const Step = struct { accepted: [2]u32 = undefined, count: usize = 0, next: u32 };
+
+pub const Info = struct {
+    model: []const u8,
+    context: usize,
+    load_ms: u64,
+    dialect: chat.Dialect,
+};
+
+pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type, comptime max_context: usize, comptime max_vocabulary: usize) type {
+    return struct {
+        const Self = @This();
+        const max_spans = 512;
+        /// An answer in the prompt, as the model wrote it.
+        const Span = struct { start: usize, len: usize, key: u64, thinking: bool };
+
+        backend: *Backend,
+        codec: *Codec,
+        host: *Host,
+        info: Info,
+        ends: [2]?u32,
+
+        lines: protocol.Lines(protocol.max_line + 2),
+        store: protocol.RequestStore,
+        line: [64 << 10]u8,
+        text: [protocol.max_line + (64 << 10)]u8,
+        scratch: [256 << 10]u8,
+        /// Tokens of the conversation. The first `read` are in the model.
+        tokens: [max_context]u32,
+        read: usize,
+        /// Whether `read` is the truth about the model's state.
+        known: bool,
+        next_tokens: [max_context]u32,
+        spans: [max_spans]Span,
+        span_count: usize,
+        next_spans: [max_spans]Span,
+        next_span_count: usize,
+        reasoning: [512 << 10]u8,
+        reasoning_len: usize,
+        answer: [512 << 10]u8,
+        answer_len: usize,
+        answer_whole: bool,
+        sampler: Sampler(max_vocabulary),
+
+        active: u64,
+        cancelled: bool,
+        ended: bool,
+        reported_ns: u64,
+        prompt_tokens: usize,
+        reused: usize,
+
+        /// The backend must be loaded and its state empty.
+        pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: Info) error{ContextTooLong}!void {
+            if (info.context == 0 or info.context > max_context) return error.ContextTooLong;
+            self.backend = backend;
+            self.codec = codec;
+            self.host = host;
+            self.info = info;
+            self.ends = .{ codec.special("<|im_end|>"), codec.special("<|endoftext|>") };
+            self.lines.reset();
+            self.read = 0;
+            self.known = true;
+            self.span_count = 0;
+            self.ended = false;
+        }
+
+        /// Serve until quit or the end of input.
+        pub fn run(self: *Self) !void {
+            try self.emit(.{ .ready = .{
+                .model = self.info.model,
+                .context = @intCast(self.info.context),
+                .load_ms = self.info.load_ms,
+                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true },
+            } });
+            while (!self.ended) {
+                while (self.lines.next()) |item| {
+                    try self.handle(item);
+                    if (self.ended) return;
+                }
+                const n = try self.host.waitRead(self.lines.space());
+                if (n == 0) {
+                    if (self.lines.unfinished()) try self.fail(null, protocol.code.bad_request, "the input ended inside a line");
+                    return;
+                }
+                self.lines.commit(n);
+            }
+        }
+
+        fn handle(self: *Self, item: anytype) !void {
+            const request = (try self.decode(item)) orelse return;
+            switch (request) {
+                .quit => self.ended = true,
+                // It ended before the cancel arrived.
+                .cancel => {},
+                .generate => |asked| try self.answerOne(asked),
+            }
+        }
+
+        fn decode(self: *Self, item: anytype) !?protocol.Request {
+            const line = switch (item) {
+                .line => |line| line,
+                .too_long => {
+                    try self.fail(null, protocol.code.line_too_long, "a line may hold 1 MiB");
+                    return null;
+                },
+            };
+            return protocol.decodeRequest(line, &self.store) catch |err| {
+                try self.fail(self.store.id, protocol.code.bad_request, @errorName(err));
+                return null;
+            };
+        }
+
+        /// Look at the input without waiting. True: stop the answer.
+        fn stopping(self: *Self) !bool {
+            while (!self.cancelled and !self.ended) {
+                while (self.lines.next()) |item| {
+                    const request = (try self.decode(item)) orelse continue;
+                    switch (request) {
+                        .quit => self.ended = true,
+                        .cancel => |id| self.cancelled = id == self.active,
+                        .generate => |other| try self.fail(other.id, protocol.code.busy, "another answer is being written"),
+                    }
+                    // Lines after the cancel wait for their turn.
+                    if (self.cancelled or self.ended) return true;
+                }
+                const n = (try self.host.tryRead(self.lines.space())) orelse return false;
+                if (n == 0) self.ended = true;
+                self.lines.commit(n);
+            }
+            return true;
+        }
+
+        fn answerOne(self: *Self, request: protocol.Generate) !void {
+            self.active = request.id;
+            self.cancelled = false;
+            self.writeAnswer(request) catch |err| switch (@as(anyerror, err)) {
+                error.HostWrite, error.HostRead => return err,
+                else => {
+                    self.known = false;
+                    try self.fail(request.id, protocol.code.engine_failed, @errorName(err));
+                    self.startOver() catch |again| {
+                        try self.fail(null, protocol.code.engine_lost, @errorName(again));
+                        return error.EngineLost;
+                    };
+                },
+            };
+        }
+
+        fn startOver(self: *Self) !void {
+            self.known = false;
+            self.read = 0;
+            self.span_count = 0;
+            try self.backend.reset();
+            self.known = true;
+        }
+
+        fn writeAnswer(self: *Self, request: protocol.Generate) !void {
+            const id = request.id;
+            const start = self.host.nowNs();
+            const count = self.encode(request) catch |err| {
+                const full = err == error.TokenCapacity;
+                return self.fail(id, if (full) protocol.code.context_full else protocol.code.bad_request, if (full) "the conversation does not fit the context" else @errorName(err));
+            };
+            var message: [160]u8 = undefined;
+            if (count >= self.info.context) return self.fail(id, protocol.code.context_full, std.fmt.bufPrint(&message, "the conversation takes {d} tokens and the context holds {d}", .{ count, self.info.context }) catch unreachable);
+            if (request.sampling.problem()) |problem| return self.fail(id, protocol.code.invalid_sampling, problem);
+            // Polling for a cancel decodes into the same store, so nothing
+            // of the request may be needed from there after this point.
+            const settings = request.sampling;
+            var finder: protocol.StopFinder = .{};
+            try finder.init(request.stop);
+            const room = self.info.context - count;
+            const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
+
+            const next = self.next_tokens[0..count];
+            self.reused = 0;
+            if (self.known and self.read != 0 and self.read < count and std.mem.eql(u32, self.tokens[0..self.read], next[0..self.read]) and self.extends(count - self.read)) {
+                self.reused = self.read;
+            } else if (!self.known or self.read != 0) try self.startOver();
+            @memcpy(self.tokens[self.read..count], next[self.read..]);
+            @memcpy(self.spans[0..self.next_span_count], self.next_spans[0..self.next_span_count]);
+            self.span_count = self.next_span_count;
+            self.prompt_tokens = count;
+
+            var token: u32 = 0;
+            self.reported_ns = 0;
+            try self.report(self.read);
+            const control: Control = .{ .context = self, .call = progress };
+            while (self.read < count) {
+                if (try self.stopping()) return self.done(.cancelled, start, null, 0);
+                const chunk = self.backend.prefill(self.tokens[self.read..count], control) catch |err| {
+                    if (@as(anyerror, err) != error.Cancelled) return err;
+                    try self.startOver();
+                    return self.done(.cancelled, start, null, 0);
+                };
+                std.debug.assert(chunk.read != 0 and chunk.read <= count - self.read);
+                self.read += chunk.read;
+                token = chunk.token;
+                try self.report(self.read);
+            }
+            const greedy = settings.greedy();
+            if (!greedy) {
+                self.sampler.begin(settings, self.tokens[0..count]);
+                token = try self.pick();
+            }
+            const decode_start = self.host.nowNs();
+
+            self.reasoning_len = 0;
+            self.answer_len = 0;
+            self.answer_whole = true;
+            var writer: Writer = .{ .splitter = .init(request.thinking), .finder = &finder };
+            var emitted: usize = 0;
+            var cut = false;
+            const reason: protocol.Reason = writing: while (true) {
+                if (self.isEnd(token)) break .stop;
+                self.tokens[count + emitted] = token;
+                emitted += 1;
+                if (try self.write(&writer, token)) {
+                    cut = true;
+                    break .stop;
+                }
+                if (emitted == limit) break .length;
+                if (try self.stopping()) break .cancelled;
+                std.debug.assert(self.read + 1 == count + emitted);
+                const step = try self.backend.advance(self.tokens[0 .. self.read + 1], limit - emitted, greedy);
+                std.debug.assert(step.count == 0 or (greedy and step.count <= limit - emitted));
+                self.read += 1 + step.count;
+                // All of these are in the model now, wanted or not.
+                @memcpy(self.tokens[count + emitted ..][0..step.count], step.accepted[0..step.count]);
+                for (step.accepted[0..step.count]) |ahead| {
+                    if (self.isEnd(ahead)) break :writing .stop;
+                    emitted += 1;
+                    if (try self.write(&writer, ahead)) {
+                        cut = true;
+                        break :writing .stop;
+                    }
+                }
+                if (emitted == limit) break .length;
+                token = step.next;
+                if (!greedy) {
+                    self.sampler.saw(self.tokens[count + emitted - 1]);
+                    token = try self.pick();
+                }
+            };
+            // After a stop string the model has read text the app never saw:
+            // then this answer is not one to continue from.
+            if (!cut) try self.flush(&writer);
+            if (!cut) self.remember(count, emitted, request.thinking);
+            return self.done(reason, start, decode_start, emitted);
+        }
+
+        fn extends(self: *Self, tokens: usize) bool {
+            return if (@hasDecl(Backend, "extends")) self.backend.extends(tokens) else true;
+        }
+
+        fn isEnd(self: *const Self, token: u32) bool {
+            for (self.ends) |end| if (end != null and end.? == token) return true;
+            return false;
+        }
+
+        fn pick(self: *Self) !u32 {
+            const logits = try self.backend.logits();
+            return self.sampler.pick(logits[0..@min(logits.len, self.codec.size())]);
+        }
+
+        // ── The prompt ──
+
+        fn encode(self: *Self, request: protocol.Generate) !usize {
+            self.next_span_count = 0;
+            const Sink = chat.TokenSink(Codec, Own);
+            var sink: Sink = .{ .codec = self.codec, .own = .{ .server = self, .messages = request.messages }, .out = &self.next_tokens, .text = &self.text };
+            try chat.render(.{ .dialect = self.info.dialect, .messages = request.messages, .tools = request.tools, .thinking = request.thinking, .scratch = &self.scratch }, &sink);
+            try sink.flush();
+            return sink.count;
+        }
+
+        const Own = struct {
+            server: *Self,
+            messages: []const protocol.Message,
+
+            pub fn body(own: Own, sink: anytype, index: usize) !bool {
+                const self = own.server;
+                if (!self.known or self.span_count == 0 or self.next_span_count == max_spans) return false;
+                const key = chat.answerKey(self.info.dialect, own.messages[index], &self.scratch) orelse return false;
+                // The same answer may stand twice: take them in order.
+                const after = if (self.next_span_count == 0) 0 else self.next_spans[self.next_span_count - 1].start;
+                for (self.spans[0..self.span_count]) |span| {
+                    if (span.key != key or (self.next_span_count != 0 and span.start <= after)) continue;
+                    try sink.literal(chat.answerStart(self.info.dialect, span.thinking));
+                    try sink.flush();
+                    const start = sink.count;
+                    try sink.tokens(self.tokens[span.start..][0..span.len]);
+                    self.next_spans[self.next_span_count] = .{ .start = start, .len = span.len, .key = key, .thinking = span.thinking };
+                    self.next_span_count += 1;
+                    return true;
+                }
+                return false;
+            }
+        };
+
+        fn remember(self: *Self, start: usize, len: usize, thinking: bool) void {
+            if (!self.answer_whole or len == 0 or self.span_count == max_spans) return;
+            const key = chat.answerKey(self.info.dialect, .{
+                .role = .assistant,
+                .reasoning = self.reasoning[0..self.reasoning_len],
+                .content = self.answer[0..self.answer_len],
+            }, &self.scratch) orelse return;
+            self.spans[self.span_count] = .{ .start = start, .len = len, .key = key, .thinking = thinking };
+            self.span_count += 1;
+        }
+
+        // ── The answer ──
+
+        const Writer = struct {
+            joiner: protocol.Utf8Joiner = .{},
+            splitter: protocol.ReasoningSplitter,
+            finder: *protocol.StopFinder,
+        };
+        const max_token = chat.max_token_bytes;
+        const max_text = (max_token + 4) * 3;
+
+        /// True when a stop string ends the answer.
+        fn write(self: *Self, writer: *Writer, token: u32) !bool {
+            var bytes: [max_token]u8 = undefined;
+            var joined: [max_text]u8 = undefined;
+            var split: [max_text + 64]u8 = undefined;
+            const parts = try writer.splitter.push(try writer.joiner.push(try self.codec.decode(token, &bytes), &joined), &split);
+            return self.show(writer, parts);
+        }
+
+        fn show(self: *Self, writer: *Writer, parts: protocol.ReasoningSplitter.Parts) !bool {
+            try self.delta(.reasoning, parts.reasoning);
+            if (parts.text.len == 0) return false;
+            var out: [max_text + 64 + protocol.max_stop_bytes]u8 = undefined;
+            const found = try writer.finder.push(parts.text, &out);
+            try self.delta(.text, found.text);
+            return found.stopped;
+        }
+
+        /// What was held back, now that nothing follows.
+        fn flush(self: *Self, writer: *Writer) !void {
+            var joined: [12]u8 = undefined;
+            var split: [128]u8 = undefined;
+            var last: [64]u8 = undefined;
+            if (try self.show(writer, try writer.splitter.push(writer.joiner.finish(&joined), &split))) return;
+            if (try self.show(writer, try writer.splitter.finish(&last))) return;
+            try self.delta(.text, writer.finder.finish());
+        }
+
+        fn delta(self: *Self, channel: protocol.Channel, text: []const u8) !void {
+            if (text.len == 0) return;
+            try self.emit(.{ .delta = .{ .id = self.active, .channel = channel, .text = text } });
+            const buffer: []u8, const len = if (channel == .text) .{ &self.answer, &self.answer_len } else .{ &self.reasoning, &self.reasoning_len };
+            if (text.len > buffer.len - len.*) {
+                self.answer_whole = false;
+                return;
+            }
+            @memcpy(buffer[len.*..][0..text.len], text);
+            len.* += text.len;
+        }
+
+        // ── Events ──
+
+        fn progress(context: *anyopaque, read: usize) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            // A broken pipe shows again at the next event.
+            self.report(self.read + read) catch return true;
+            return self.stopping() catch true;
+        }
+
+        fn report(self: *Self, read: usize) !void {
+            const now = self.host.nowNs();
+            if (self.reported_ns != 0 and read != self.prompt_tokens and now -| self.reported_ns < 50 * std.time.ns_per_ms) return;
+            self.reported_ns = now;
+            try self.emit(.{ .prefill = .{ .id = self.active, .done = @intCast(read), .total = @intCast(self.prompt_tokens), .reused = @intCast(self.reused) } });
+        }
+
+        fn done(self: *Self, reason: protocol.Reason, start: u64, decode_start: ?u64, emitted: usize) !void {
+            const now = self.host.nowNs();
+            const middle = decode_start orelse now;
+            try self.emit(.{ .done = .{
+                .id = self.active,
+                .reason = reason,
+                .prompt_tokens = @intCast(self.prompt_tokens),
+                .reused_tokens = @intCast(self.reused),
+                .output_tokens = @intCast(emitted),
+                .prefill_ms = (middle -| start) / std.time.ns_per_ms,
+                .decode_ms = (now -| middle) / std.time.ns_per_ms,
+            } });
+        }
+
+        fn fail(self: *Self, id: ?u64, code: []const u8, message: []const u8) !void {
+            try self.emit(.{ .failed = .{ .id = id, .code = code, .message = message } });
+        }
+
+        fn emit(self: *Self, event: protocol.Event) !void {
+            const line = try protocol.writeEvent(&self.line, event);
+            self.host.write(line) catch return error.HostWrite;
+        }
+    };
+}
+
+/// Chooses a token through zpm's sampling. Only tokens that can still win
+/// are handed to it: with a top-k those are the k likeliest and the ones the
+/// repeat penalty moves. Its later filters go by the share of what top-k
+/// left, so the odds are those of the whole vocabulary, for less work.
+pub fn Sampler(comptime max_vocabulary: usize) type {
+    return struct {
+        const Self = @This();
+        settings: protocol.Sampling,
+        random: sampling.Rng,
+        /// Tokens the conversation holds, each penalized once.
+        seen: std.StaticBitSet(max_vocabulary),
+        ids: [max_vocabulary]u32,
+        values: [max_vocabulary]f32,
+        repeated: [max_vocabulary]u32,
+
+        pub fn begin(self: *Self, settings: protocol.Sampling, history: []const u32) void {
+            self.settings = settings;
+            self.random = .init(settings.seed);
+            self.seen = .empty;
+            for (history) |token| self.saw(token);
+        }
+
+        pub fn saw(self: *Self, token: u32) void {
+            if (token < max_vocabulary) self.seen.set(token);
+        }
+
+        pub fn pick(self: *Self, logits: []const f32) error{InvalidLogits}!u32 {
+            const settings = self.settings;
+            const n = @min(logits.len, max_vocabulary);
+            if (n == 0) return error.InvalidLogits;
+            const penalize = settings.repeat_penalty != 1;
+            const wanted: usize = if (settings.temperature == 0) 1 else settings.top_k;
+            var count: usize = 0;
+            var repeated: usize = 0;
+            if (penalize) for (0..n) |id| if (self.seen.isSet(id)) {
+                self.ids[count] = @intCast(id);
+                self.values[count] = logits[id];
+                self.repeated[count] = @intCast(count);
+                count += 1;
+            };
+            repeated = count;
+            if (wanted == 0 or wanted > 1024 or wanted >= n) {
+                for (logits[0..n], 0..) |value, id| {
+                    if (penalize and self.seen.isSet(id)) continue;
+                    self.ids[count] = @intCast(id);
+                    self.values[count] = value;
+                    count += 1;
+                }
+            } else {
+                // A heap of the `wanted` likeliest, the least of them first.
+                const heap_ids = self.ids[count..][0..wanted];
+                const heap = self.values[count..][0..wanted];
+                var size: usize = 0;
+                var broken = false;
+                for (logits[0..n], 0..) |value, id| {
+                    if (value != value) broken = true;
+                    if (size == wanted and !(value > heap[0])) continue;
+                    if (penalize and self.seen.isSet(id)) continue;
+                    if (size < wanted) {
+                        size += 1;
+                        rise(heap[0..size], heap_ids[0..size], value, @intCast(id));
+                    } else sink(heap, heap_ids, value, @intCast(id));
+                }
+                if (broken) return error.InvalidLogits;
+                count += size;
+            }
+            for (self.values[0..count]) |value| if (!std.math.isFinite(value)) return error.InvalidLogits;
+            // The filters cut at a probability, so the order does not matter.
+            const chosen = sampling.sample(self.values[0..count], .{
+                .temperature = settings.temperature,
+                .top_k = settings.top_k,
+                .top_p = settings.top_p,
+                .min_p = settings.min_p,
+                .repetition_penalty = settings.repeat_penalty,
+            }, &self.random, self.repeated[0..repeated]);
+            return self.ids[chosen];
+        }
+
+        fn rise(values: []f32, ids: []u32, value: f32, id: u32) void {
+            var at = values.len - 1;
+            while (at > 0) {
+                const parent = (at - 1) / 2;
+                if (values[parent] <= value) break;
+                values[at] = values[parent];
+                ids[at] = ids[parent];
+                at = parent;
+            }
+            values[at] = value;
+            ids[at] = id;
+        }
+
+        fn sink(values: []f32, ids: []u32, value: f32, id: u32) void {
+            var at: usize = 0;
+            while (true) {
+                var child = 2 * at + 1;
+                if (child >= values.len) break;
+                if (child + 1 < values.len and values[child + 1] < values[child]) child += 1;
+                if (values[child] >= value) break;
+                values[at] = values[child];
+                ids[at] = ids[child];
+                at = child;
+            }
+            values[at] = value;
+            ids[at] = id;
+        }
+    };
+}
