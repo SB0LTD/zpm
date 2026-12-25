@@ -48679,7 +48679,7 @@ pub fn Database(comptime config: Config) type {
                             // statistics: pg_statistic reads its partitions.
                             const stats = self.tableStats(index);
                             stats.analyze_count +%= 1;
-                            stats.last_analyze_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+                            stats.last_analyze_us = (self.session.statement_us orelse if (self.session.clock) |clock| clock() else null) orelse activity.TableStats.never;
                         }
                     }
                 },
