@@ -1075,6 +1075,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// CREATE INDEX / REINDEX CONCURRENTLY: a failed build leaves
             /// the index behind, invalid.
             concurrently: bool = false,
+            /// DROP TABLE ... CASCADE taking this table's foreign keys to
+            /// it along: the relation that goes (0 for a statement's own
+            /// ALTER). Its keys' queued checks go with them.
+            cascaded_from: u32 = 0,
             /// ATTACH / DETACH PARTITION (ddl-dml, wave 4): the partitioned
             /// table, locked as PostgreSQL does (SHARE UPDATE EXCLUSIVE for
             /// ATTACH, ACCESS EXCLUSIVE for DETACH); ATTACH checks every row

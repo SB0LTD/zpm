@@ -239,6 +239,13 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// `grantee` (a built-in handler: heap_tableam_handler, bthandler ...).
     /// pg_am has no owner and no namespace.
     access_method = 161,
+    // PL/pgSQL lane (round 21): kind 170.
+    /// pg_trigger.tgenabled of triggers a table does not store itself:
+    /// table (`target`), `grantee` the row trigger of a partitioned table
+    /// above it whose clone this is, or 0 for the table's internal triggers
+    /// (its foreign keys' checks and actions), tgenabled in `flags`. Absent:
+    /// a clone fires as its parent's does, an internal trigger is 'O'.
+    trigger_state = 170,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -4121,6 +4128,9 @@ pub fn Objects(comptime config: types.Config) type {
         /// Bumped by every committed version of a role, membership or role
         /// settings row (login caches compare it; see Database.roleAuthGeneration).
         auth_generation: u64 = 0,
+        /// A trigger_state object was inserted since the store opened: the
+        /// row write paths look for one only then.
+        trigger_states: bool = false,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4148,6 +4158,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
+                .trigger_state => a.target == b.target and a.grantee == b.grantee,
                 .fk_clone => a.oid == b.oid,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
@@ -4296,6 +4307,17 @@ pub fn Objects(comptime config: types.Config) type {
             o.xmax_cid = 0;
             o.xmax_csn = 0;
             if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
+            if (o.kind == .trigger_state) self.trigger_states = true;
+        }
+
+        /// The recorded tgenabled of table `table`'s clone of row trigger
+        /// `trigger` (0: its internal triggers), if any.
+        pub fn triggerState(self: *const Self, table: u32, trigger: u32, snap: storage.Snapshot) ?u8 {
+            if (!self.trigger_states) return null;
+            for (&self.items) |*o| {
+                if (o.kind == .trigger_state and o.target == table and o.grantee == trigger and visible(o, snap)) return @intCast(o.flags);
+            }
+            return null;
         }
 
         pub fn mark(self: *Self, index: usize, xmax: storage.TxRef, cid: u32) void {
@@ -4740,7 +4762,7 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
-                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or
+                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -4774,6 +4796,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 .index_inherits => o.oid == 0 and o.target != 0 and o.grantee != 0 and o.target != o.grantee and o.sub == 0,
+                .trigger_state => o.oid == 0 and o.target != 0 and o.sub == 0,
                 .fk_clone => o.oid >= first_oid and o.target != 0 and o.grantee != 0 and o.sub != 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
                 // legacy grantor) or the grantor's OID. Grant rows carry
@@ -4915,6 +4938,7 @@ pub fn Objects(comptime config: types.Config) type {
                     o.split == o.text_len and o.text_len % 2 == 0 and o.text_len <= 2 * publication_column_capacity,
                 .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .index_inherits => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .trigger_state => !has_name and o.owner == 0 and (o.flags == 'O' or o.flags == 'D' or o.flags == 'R' or o.flags == 'A') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .fk_clone => has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
@@ -5453,6 +5477,7 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!self.explicitPublication(target) or (grantee != 2200 and grantee < first_oid) or !ctx.objectSchemaLive(grantee)) return error.ChangeRecordConflict;
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
+                    .trigger_state => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
                     .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);

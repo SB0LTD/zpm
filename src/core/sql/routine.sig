@@ -498,6 +498,11 @@ pub fn Routines(comptime config: types.Config) type {
             /// rename; an empty `name` is ALL / USER. As .alter_rule, ENABLE
             /// / DISABLE RULE's ev_enabled.
             enable: u8 = 0,
+            /// ALTER TABLE ONLY: a partitioned table's partitions keep theirs.
+            only: bool = false,
+            /// DISABLE / ENABLE TRIGGER ALL: the internal triggers too
+            /// (USER leaves them).
+            system: bool = false,
             if_exists: bool = false };
 
         pub const Statement = union(Kind) {
@@ -2749,7 +2754,7 @@ pub fn Routines(comptime config: types.Config) type {
                             try cursor.expect("exists");
                             target.if_exists = true;
                         }
-                        _ = try cursor.take("only");
+                        target.only = try cursor.take("only");
                         target.table = try tableName(cursor);
                         if (try cursor.take("disable")) {
                             target.enable = 'D';
@@ -2766,7 +2771,8 @@ pub fn Routines(comptime config: types.Config) type {
                             return;
                         }
                         try cursor.expect("trigger");
-                        if (!(try cursor.take("all")) and !(try cursor.take("user"))) target.name = try cursor.identifier();
+                        target.system = try cursor.take("all");
+                        if (!target.system and !(try cursor.take("user"))) target.name = try cursor.identifier();
                         try finish(cursor);
                         return;
                     }

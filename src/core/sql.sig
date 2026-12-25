@@ -6094,7 +6094,7 @@ pub fn Database(comptime config: Config) type {
                     .update => .update,
                     .delete => .delete,
                     // PREPARE fired the deferred triggers.
-                    .event_role => continue,
+                    .event_role, .event_when => continue,
                     else => return error.UnsupportedStatement,
                 };
                 const table = &self.tables[entry.table];
@@ -7561,7 +7561,10 @@ pub fn Database(comptime config: Config) type {
                     var attached_drops: [64]u32 = undefined;
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
-                    if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
+                    if (!definition.attach and definition.partition_parent != null) {
+                        try self.detachForeignKeyRefs(definition.table, snap);
+                        try self.detachTriggerStates(slot, definition.table, snap);
+                    }
                     if (definition.settings) try self.alterAccessMethod(definition, snap);
                     self.alterTable(slot, definition, snap) catch |err| return if (definition.concurrently) self.keepInvalidIndex(slot, definition, null, err) else err;
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
@@ -10925,6 +10928,7 @@ pub fn Database(comptime config: Config) type {
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
+                .trigger_state => o.target == oid,
                 .fk_clone => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
@@ -36867,6 +36871,7 @@ pub fn Database(comptime config: Config) type {
                     };
                     const context = self.bindContext("", .standard, snap);
                     var alter = B.identityAlter(&context, found.slot);
+                    alter.cascaded_from = table.oid;
                     var kept: usize = 0;
                     for (alter.constraints[0..alter.constraint_count]) |constraint| {
                         if (constraint.kind == .foreign and constraint.ref_oid == table.oid) continue;
@@ -37018,7 +37023,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command != .create_index) "ALTER TABLE" else if (alter.built == 0) "CREATE INDEX" else "REINDEX INDEX", snap);
+            if (alter.command != .create_view) try self.checkNotInUseBut(alter.table, alter.cascaded_from, if (alter.command != .create_index) "ALTER TABLE" else if (alter.built == 0) "CREATE INDEX" else "REINDEX INDEX", snap);
             if (alter.command == .alter_table) {
                 if (alter.partition_parent) |parent| try self.checkNotInUse(parent, "ALTER TABLE", snap);
                 try self.droppedForeignInUse(alter, snap);
@@ -38480,7 +38485,7 @@ pub fn Database(comptime config: Config) type {
             const mutation = &self.txs[slot];
             const previous = &self.tables[table_index].versions[version];
             previous.markDeletion(mutation.ref(slot), snap.cid);
-            mutation.push(.{ .kind = .delete, .table = @intCast(table_index), .old = version }) catch unreachable;
+            mutation.push(.{ .kind = .delete, .table = @intCast(table_index), .fk_replica = self.internalTriggersOff(self.tables[table_index].oid, snap), .old = version }) catch unreachable;
             return true;
         }
 
@@ -40146,6 +40151,7 @@ pub fn Database(comptime config: Config) type {
             // session_replication_role = replica: no RI trigger fires.
             if (self.txs[slot].fk_replica) return;
             const table = &self.tables[table_index];
+            if (self.internalTriggersOff(table.oid, snap)) return;
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
                 if (old) |previous| {
@@ -40318,7 +40324,7 @@ pub fn Database(comptime config: Config) type {
         /// clones' delete events on the source are skipped, as
         /// AfterTriggerSaveEvent does for a cross-partition update).
         noinline fn movedReferences(self: *Self, slot: u16, source: usize, root: usize, destination: ?usize, old: *const E.Row, new: *const E.Row, snap: Snapshot) Error!void {
-            if (self.txs[slot].fk_replica) return;
+            if (self.txs[slot].fk_replica or self.internalTriggersOff(self.tables[source].oid, snap)) return;
             var current = source;
             for (0..config.tables) |_| {
                 const table = &self.tables[current];
@@ -40362,7 +40368,7 @@ pub fn Database(comptime config: Config) type {
         /// (not its partitioned ancestors').
         fn referencedChangeScoped(self: *Self, slot: u16, table_index: usize, old: *const E.Row, new: ?*const E.Row, own_only: bool, snap: Snapshot) Error!void {
             // session_replication_role = replica: no check, no action.
-            if (self.txs[slot].fk_replica) return;
+            if (self.txs[slot].fk_replica or self.internalTriggersOff(self.tables[table_index].oid, snap)) return;
             const parent = &self.tables[table_index];
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
@@ -40520,7 +40526,7 @@ pub fn Database(comptime config: Config) type {
                         if (child.versions[goal].hasDeletion()) continue;
                         try self.reserveWrites(slot, 1);
                         child.versions[goal].markDeletion(tx.ref(slot), snap.cid);
-                        tx.push(.{ .kind = .delete, .table = @intCast(child_index), .old = goal }) catch unreachable;
+                        tx.push(.{ .kind = .delete, .table = @intCast(child_index), .fk_replica = self.internalTriggersOff(child.oid, snap), .old = goal }) catch unreachable;
                     },
                     .set_null, .set_default => {
                         var updated: E.Row = undefined;
@@ -40693,7 +40699,7 @@ pub fn Database(comptime config: Config) type {
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, stored);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
             S.indexKey(table, version);
-            tx.push(.{ .kind = .update, .table = @intCast(table_index), .old = old, .new = version }) catch unreachable;
+            tx.push(.{ .kind = .update, .table = @intCast(table_index), .fk_replica = self.internalTriggersOff(table.oid, snap), .old = old, .new = version }) catch unreachable;
         }
 
         /// SET CONSTRAINTS: the transaction's ALL or per-name modes. Setting
@@ -41346,7 +41352,7 @@ pub fn Database(comptime config: Config) type {
             table.next_rowid = @max(table.next_rowid, rowid + 1);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid }, stored);
             S.indexKey(table, version);
-            tx.push(.{ .kind = .insert, .table = @intCast(table_index), .new = version }) catch unreachable;
+            tx.push(.{ .kind = .insert, .table = @intCast(table_index), .fk_replica = self.internalTriggersOff(table.oid, snap), .new = version }) catch unreachable;
         }
 
         // ---- COPY (design §4.7, §5.17) ----------------------------------
@@ -42362,7 +42368,7 @@ pub fn Database(comptime config: Config) type {
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.rowTriggerList(index, snap, &list);
             for (list[0..count]) |position| {
-                if (self.triggerMatches(&self.objects.triggers[position], routine_catalog.tg_before, true, event)) return true;
+                if (self.rowTriggerMatches(&self.objects.triggers[position], index, routine_catalog.tg_before, event, snap)) return true;
             }
             return false;
         }
@@ -42688,7 +42694,7 @@ pub fn Database(comptime config: Config) type {
                     if (!table.versions[goal].hasDeletion()) {
                         try self.reserveWrites(slot, 1);
                         table.versions[goal].markDeletion(tx.ref(slot), snap.cid);
-                        tx.push(.{ .kind = .delete, .table = @intCast(merge.table), .old = goal }) catch unreachable;
+                        tx.push(.{ .kind = .delete, .table = @intCast(merge.table), .fk_replica = self.internalTriggersOff(table.oid, snap), .old = goal }) catch unreachable;
                     }
                     try self.mergeReturn(slot, ctx, merge, "DELETE", goal, written);
                 },
@@ -43271,7 +43277,7 @@ pub fn Database(comptime config: Config) type {
             try checkPendingLatePrimary(table);
             try self.reserveWrites(slot, 1);
             table.versions[goal].markDeletion(tx.ref(slot), snap.cid);
-            tx.push(.{ .kind = .delete, .table = @intCast(table_index), .old = goal }) catch unreachable;
+            tx.push(.{ .kind = .delete, .table = @intCast(table_index), .fk_replica = self.internalTriggersOff(table.oid, snap), .old = goal }) catch unreachable;
         }
 
         /// A primary key added to a table created in this transaction changes
@@ -43372,7 +43378,7 @@ pub fn Database(comptime config: Config) type {
                         }
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
-                    .catalog_insert, .catalog_delete, .event_role => {},
+                    .catalog_insert, .catalog_delete, .event_role, .event_when => {},
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),
                     .object_insert => {
                         try writer.op(.object_create);
@@ -44949,6 +44955,7 @@ pub fn Database(comptime config: Config) type {
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
+                .trigger_state => self.temporaryOid(object.target),
                 .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
@@ -45076,7 +45083,7 @@ pub fn Database(comptime config: Config) type {
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
                 .object_delete => self.temporaryObject(&self.catalog_objects.items[entry.old]),
-                .catalog_insert, .catalog_delete, .event_role => true,
+                .catalog_insert, .catalog_delete, .event_role, .event_when => true,
                 else => false,
             };
         }
@@ -53521,10 +53528,132 @@ pub fn Database(comptime config: Config) type {
         fn triggerMatches(self: *const Self, trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
             // ALTER TABLE ... DISABLE TRIGGER; session_replication_role.
             if (!trigger.fires(self.replicaSession())) return false;
-            const kind = trigger.tgtype;
+            return matchesKind(trigger.tgtype, timing, row, event);
+        }
+
+        fn matchesKind(kind: u8, timing: u8, row: bool, event: u8) bool {
             if ((kind & tg.tg_row != 0) != row) return false;
             if (kind & event == 0) return false;
             return kind & (tg.tg_before | tg.tg_instead) == timing;
+        }
+
+        /// triggerMatches of a row trigger for the rows of `table_index`:
+        /// the trigger's own table or a partition below it, whose clone has
+        /// a tgenabled of its own.
+        fn rowTriggerMatches(self: *const Self, trigger: *const RC.Trigger, table_index: usize, timing: u8, event: u8, snap: Snapshot) bool {
+            if (!matchesKind(trigger.tgtype, timing, true, event)) return false;
+            return RC.Trigger.firesAs(self.cloneEnabled(trigger, table_index, snap), self.replicaSession());
+        }
+
+        /// tgenabled of row trigger `trigger` on `table_index`: the nearest
+        /// recorded clone state on the way up to the trigger's table, else
+        /// the trigger's own.
+        fn cloneEnabled(self: *const Self, trigger: *const RC.Trigger, table_index: usize, snap: Snapshot) u8 {
+            if (!self.catalog_objects.trigger_states) return trigger.enabled;
+            var current = table_index;
+            for (0..config.tables) |_| {
+                const table = &self.tables[current];
+                if (table.oid == trigger.table_oid) break;
+                if (self.catalog_objects.triggerState(table.oid, trigger.oid, snap)) |enabled| return enabled;
+                if (table.parent == 0 or table.partition.bound == .none) break;
+                current = self.visibleTableSlot(table.parent, snap) orelse break;
+            }
+            return trigger.enabled;
+        }
+
+        /// Whether the internal triggers of table `oid` (its foreign keys'
+        /// checks, and the actions of those that reference it) are switched
+        /// off: ALTER TABLE ... DISABLE TRIGGER ALL.
+        fn internalTriggersOff(self: *const Self, oid: u32, snap: Snapshot) bool {
+            const enabled = self.catalog_objects.triggerState(oid, 0, snap) orelse return false;
+            return !RC.Trigger.firesAs(enabled, self.replicaSession());
+        }
+
+        /// Records tgenabled `enabled` of trigger `trigger` on table `oid`
+        /// (trigger_state); null: no state of its own.
+        fn setTriggerState(self: *Self, slot: u16, oid: u32, trigger: u32, enabled: ?u8, snap: Snapshot) Error!void {
+            var state: O.Object = .{ .kind = .trigger_state, .target = oid, .grantee = trigger, .flags = enabled orelse 'O' };
+            const latest = self.ownWritesSnapshot(slot, snap);
+            if (self.catalog_objects.findKey(&state, latest)) |index| {
+                if (enabled) |value| if (self.catalog_objects.items[index].flags == value) return;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+            if (enabled == null) return;
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &state, false, snap);
+        }
+
+        /// The clone states of a dropped trigger go with it.
+        fn dropTriggerStates(self: *Self, slot: u16, trigger: u32, snap: Snapshot) Error!void {
+            if (!self.catalog_objects.trigger_states) return;
+            const latest = self.ownWritesSnapshot(slot, snap);
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .trigger_state or o.grantee != trigger or !O.visible(o, latest) or o.xmax.epoch != 0) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
+        /// DETACH PARTITION drops the clones of the former parents' row
+        /// triggers (DropClonedTriggersFromPartition), below it too.
+        fn detachTriggerStates(self: *Self, slot: u16, partition: usize, snap: Snapshot) Error!void {
+            if (!self.catalog_objects.trigger_states) return;
+            const latest = self.ownWritesSnapshot(slot, snap);
+            const root = self.tables[partition].oid;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .trigger_state or o.grantee == 0 or !O.visible(o, latest) or o.xmax.epoch != 0) continue;
+                const table = self.visibleTableSlot(o.target, snap) orelse continue;
+                if (o.target != root and !self.partitionOf(table, root, snap)) continue;
+                const kept = for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
+                    if (!trigger.live or trigger.oid != o.grantee or !trigger.stamp.visible(latest)) continue;
+                    if (trigger.table_oid == root) break true;
+                    const owner = self.visibleTableSlot(trigger.table_oid, snap) orelse continue;
+                    if (self.partitionOf(owner, root, snap)) break true;
+                } else false;
+                if (kept) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
+        /// The name of table `table_index`'s first internal trigger (its
+        /// enforced foreign keys' checks and the actions of those that
+        /// reference it, a deferrable key's recheck) in name order.
+        noinline fn internalTriggerName(self: *const Self, table_index: usize, snap: Snapshot, out: *[40]u8) ?[]const u8 {
+            const table = &self.tables[table_index];
+            var length: usize = 0;
+            const Least = struct {
+                fn note(best: *[40]u8, used: *usize, prefix: []const u8, oid: u32) void {
+                    if (oid == 0) return;
+                    var buffer: [40]u8 = undefined;
+                    const name = std.fmt.bufPrint(&buffer, "{s}_ConstraintTrigger_{s}{d}", .{ prefix[0..2], prefix[2..], oid }) catch return;
+                    if (used.* != 0 and types.bytesOrder(best[0..used.*], name) <= 0) return;
+                    @memcpy(best[0..name.len], name);
+                    used.* = name.len;
+                }
+            };
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and !constraint.not_enforced) Least.note(out, &length, "RIc_", foreignKeyTriggerOid(constraint.oid, 2));
+            }
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                for (child.constraints[0..child.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    if (constraint.ref_oid == table.oid or self.partitionOf(table_index, constraint.ref_oid, snap)) Least.note(out, &length, "RIa_", foreignKeyTriggerOid(constraint.oid, 0));
+                }
+            }
+            if (length != 0) return out[0..length];
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (!constraint.deferrable or (constraint.kind != .unique and constraint.kind != .primary and constraint.kind != .exclusion)) continue;
+                const oid = if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid;
+                if (oid < change_log.first_oid) continue;
+                return std.fmt.bufPrint(out, "{s}_ConstraintTrigger_{d}", .{ if (constraint.kind == .primary) "PK" else "Unique", unique_trigger_base | (oid - change_log.first_oid) }) catch null;
+            }
+            return null;
         }
 
         fn sameCell(a: *const V.Cell, b: *const V.Cell) bool {
@@ -53841,7 +53970,11 @@ pub fn Database(comptime config: Config) type {
 
         fn anyTrigger(self: *const Self, timing: u8, row: bool, event: u8, snap: Snapshot) bool {
             for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
-                if (trigger.live and trigger.stamp.visible(snap) and self.triggerMatches(trigger, timing, row, event)) return true;
+                if (!trigger.live or !trigger.stamp.visible(snap)) continue;
+                // A partition's clone may fire while its parent's does not.
+                if (row and self.catalog_objects.trigger_states) {
+                    if (matchesKind(trigger.tgtype, timing, row, event)) return true;
+                } else if (self.triggerMatches(trigger, timing, row, event)) return true;
             }
             return false;
         }
@@ -53854,7 +53987,7 @@ pub fn Database(comptime config: Config) type {
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
-                if (!self.triggerMatches(trigger, tg.tg_before, true, event)) continue;
+                if (!self.rowTriggerMatches(trigger, table_index, tg.tg_before, event, snap)) continue;
                 if (!self.updateOfFires(trigger, event, assigned, table_index, new, old, table_index, snap)) continue;
                 var old_copy: E.Row = undefined;
                 if (old) |row| old_copy = row.*;
@@ -54007,16 +54140,14 @@ pub fn Database(comptime config: Config) type {
             // own AFTER triggers; writes of nested statements in between
             // (BEFORE triggers, functions) carry later command ids.
             const end = tx.write_len;
+            const queued = self.queuedConditions(snap);
+            if (queued.count() != 0) try self.queueConditions(slot, start, end, assigned, snap, scope, &queued);
+            var condition_at = end;
             var deferred = false;
             var index = start;
             while (index < @min(end, tx.write_len)) : (index += 1) {
                 const entry = tx.writes[index];
-                const event: u8 = switch (entry.kind) {
-                    .insert => tg.tg_insert,
-                    .update => tg.tg_update,
-                    .delete => tg.tg_delete,
-                    else => continue,
-                };
+                const event = writeEvent(entry) orelse continue;
                 if (self.writeCid(entry) != snap.cid) continue;
                 if (scope.target) |statement_table| {
                     const own = entry.table == statement_table or self.descends(entry.table, statement_table);
@@ -54036,18 +54167,23 @@ pub fn Database(comptime config: Config) type {
                 for (list[0..count]) |position| {
                     try self.session.checkpoint();
                     const trigger = &self.objects.triggers[position];
-                    if (!self.triggerMatches(trigger, 0, true, event)) continue;
+                    if (!self.rowTriggerMatches(trigger, entry.table, 0, event, snap)) continue;
                     // A deferred constraint trigger fires at COMMIT or SET
                     // CONSTRAINTS ... IMMEDIATE (B11 wave 5); never inside a
                     // security-restricted operation (afterTriggerMarkEvents).
+                    const held: ?bool = if (queued.isSet(position)) self.queuedCondition(slot, index, position, &condition_at) else null;
                     if (self.triggerDeferred(slot, trigger)) {
-                        if (self.security_restricted and self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
-                            try self.triggerWhen(trigger, entry.table, new, old)) return self.raiseWith(error.InsufficientPrivilege).message("cannot fire deferred trigger within security-restricted operation", .{}).raise();
+                        if (self.security_restricted and (held orelse (self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
+                            try self.triggerWhen(trigger, entry.table, new, old)))) return self.raiseWith(error.InsufficientPrivilege).message("cannot fire deferred trigger within security-restricted operation", .{}).raise();
                         deferred = true;
                         continue;
                     }
-                    if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
-                    if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
+                    if (held) |fires| {
+                        if (!fires) continue;
+                    } else {
+                        if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
+                        if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
+                    }
                     _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
                 }
             }
@@ -54057,6 +54193,100 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, trigger_index| {
                 if (trigger.live and trigger.constraint and !self.triggerDeferred(slot, trigger)) tx.trigger_handled[trigger_index] = @intCast(tx.write_len);
             }
+        }
+
+        fn writeEvent(entry: M.Write) ?u8 {
+            return switch (entry.kind) {
+                .insert => tg.tg_insert,
+                .update => tg.tg_update,
+                .delete => tg.tg_delete,
+                else => null,
+            };
+        }
+
+        const TriggerSet = std.StaticBitSet(config.triggers);
+
+        /// AFTER ROW triggers whose WHEN condition calls a user function.
+        /// PostgreSQL evaluates a condition when the row's event is queued
+        /// (TriggerEnabled in AfterTriggerSaveEvent), before any AFTER
+        /// trigger of the statement fires and before COMMIT for a deferred
+        /// one; only a function call can tell the difference.
+        fn queuedConditions(self: *const Self, snap: Snapshot) TriggerSet {
+            var out: TriggerSet = .empty;
+            for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
+                if (!trigger.live or trigger.when.len == 0 or trigger.tgtype & tg.tg_row == 0 or trigger.tgtype & (tg.tg_before | tg.tg_instead) != 0 or !trigger.stamp.visible(snap)) continue;
+                if (self.conditionCalls(trigger.when.slice(), snap)) out.set(index);
+            }
+            return out;
+        }
+
+        /// Whether condition `text` calls a user function: a name before `(`.
+        fn conditionCalls(self: *const Self, text: []const u8, snap: Snapshot) bool {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes, .dialect = .postgres };
+            var name: []const u8 = "";
+            while (true) {
+                const token = tokens.next() catch return false;
+                if (token.kind == .end) return false;
+                if (token.kind == .word or token.kind == .quoted_word) {
+                    name = token.raw(text);
+                    continue;
+                }
+                defer name = "";
+                if (name.len == 0 or token.kind != .symbol or token.symbol != .lparen) continue;
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (routine.live and routine.kind == 'f' and routine.stamp.visible(snap) and std.ascii.eqlIgnoreCase(routine.name.slice(), name)) return true;
+                }
+            }
+        }
+
+        /// Evaluates the conditions of `queued` for the events of the writes
+        /// start..end an AFTER ROW pass covers, in the order it fires them,
+        /// each result an event_when entry.
+        noinline fn queueConditions(self: *Self, slot: u16, start: usize, end: usize, assigned: ?*const [config.columns]u16, snap: Snapshot, scope: AfterScope, queued: *const TriggerSet) Error!void {
+            const tx = &self.txs[slot];
+            for (start..end) |index| {
+                const entry = tx.writes[index];
+                const event = writeEvent(entry) orelse continue;
+                if (self.writeCid(entry) != snap.cid) continue;
+                if (scope.target) |statement_table| {
+                    if ((entry.table == statement_table or self.descends(entry.table, statement_table)) == scope.cascaded) continue;
+                }
+                var list: [config.triggers]RC.TriggerIndex = undefined;
+                const count = self.rowTriggerList(entry.table, snap, &list);
+                for (list[0..count]) |position| {
+                    if (!queued.isSet(position)) continue;
+                    const trigger = &self.objects.triggers[position];
+                    if (!self.rowTriggerMatches(trigger, entry.table, 0, event, snap)) continue;
+                    const table = &self.tables[entry.table];
+                    var new_row: E.Row = undefined;
+                    var old_row: E.Row = undefined;
+                    if (entry.kind != .delete) S.copyVersionRow(table, entry.new, &new_row);
+                    if (entry.kind != .insert) S.copyVersionRow(table, entry.old, &old_row);
+                    const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
+                    const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
+                    const fires = self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap) and
+                        try self.triggerWhen(trigger, entry.table, new, old);
+                    try self.reserveWrites(slot, 1);
+                    tx.push(.{ .kind = .event_when, .table = 0, .old = @intCast(index), .new = @as(u32, position) * 2 + @intFromBool(fires) }) catch unreachable;
+                }
+            }
+        }
+
+        /// The queued result for write `index` and trigger slot `position`:
+        /// events fire in the order they were queued, so the entry after the
+        /// last one found (`hint`) is usually it.
+        fn queuedCondition(self: *const Self, slot: u16, index: usize, position: usize, hint: *usize) ?bool {
+            const tx = &self.txs[slot];
+            const from = @max(index + 1, hint.*);
+            for ([2][2]usize{ .{ from, tx.write_len }, .{ index + 1, @min(from, tx.write_len) } }) |range| {
+                if (range[0] >= range[1]) continue;
+                for (tx.writes[range[0]..range[1]], range[0]..) |entry, at| {
+                    if (entry.kind != .event_when or entry.old != index or entry.new / 2 != position) continue;
+                    hint.* = at + 1;
+                    return entry.new & 1 == 1;
+                }
+            }
+            return null;
         }
 
         /// The deferred events of the writes from `start` on were queued by
@@ -54174,6 +54404,8 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             }
             if (count == 0) return;
+            const queued = self.queuedConditions(snap);
+            var condition_at: usize = 0;
             var marks: [config.triggers]u32 = undefined;
             while (true) {
                 const end = tx.write_len;
@@ -54203,6 +54435,8 @@ pub fn Database(comptime config: Config) type {
                         if (trigger.tgtype & event == 0) continue;
                         const owner = self.visibleTableSlot(trigger.table_oid, snap) orelse continue;
                         if (entry.table != owner and !self.descends(entry.table, owner)) continue;
+                        // A disabled trigger queued no event.
+                        if (!self.rowTriggerMatches(trigger, entry.table, 0, event, snap)) continue;
                         try self.session.checkpoint();
                         if (!loaded) {
                             if (entry.kind != .delete) S.copyVersionRow(table, entry.new, &new_row);
@@ -54211,8 +54445,13 @@ pub fn Database(comptime config: Config) type {
                         }
                         const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                         const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
-                        if (!self.updateOfFires(trigger, event, null, entry.table, new, old, entry.table, snap)) continue;
-                        if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
+                        const held: ?bool = if (queued.isSet(index)) self.queuedCondition(slot, position, index, &condition_at) else null;
+                        if (held) |fires| {
+                            if (!fires) continue;
+                        } else {
+                            if (!self.updateOfFires(trigger, event, null, entry.table, new, old, entry.table, snap)) continue;
+                            if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
+                        }
                         try self.callQueuedTrigger(slot, position, trigger, entry.table, event, new, old, snap);
                     }
                 }
@@ -54227,7 +54466,7 @@ pub fn Database(comptime config: Config) type {
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
-                if (self.triggerMatches(&self.objects.triggers[position], tg.tg_before, true, event)) return true;
+                if (self.rowTriggerMatches(&self.objects.triggers[position], table_index, tg.tg_before, event, snap)) return true;
             }
             return self.ruleKind(table_index, rule_event, snap) == .conditional;
         }
@@ -54382,9 +54621,12 @@ pub fn Database(comptime config: Config) type {
             const index = try self.objectSlot(.trigger);
             const oid = try self.takeOid();
             const constraint_oid = if (definition.constraint) try self.takeOid() else 0;
-            if (existing) |old| try self.dropObject(slot, .trigger, old, snap);
+            if (existing) |old| {
+                try self.dropTriggerStates(slot, self.objects.triggers[old].oid, snap);
+                try self.dropObject(slot, .trigger, old, snap);
+            }
             const item = &self.objects.triggers[index];
-            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = function_oid, .tgtype = kind, .column_count = definition.column_count, .nargs = definition.nargs, .args_len = definition.args_len,
+            item.* = .{ .oid = oid, .name = definition.name, .table_oid = table.oid, .function_oid = function_oid, .tgtype = kind, .column_count = @intCast(definition.column_count), .nargs = definition.nargs, .args_len = definition.args_len,
                 .old_table = definition.old_table, .new_table = definition.new_table, .constraint = definition.constraint, .deferrable = definition.deferrable,
                 .initially_deferred = definition.initially_deferred, .constraint_oid = constraint_oid, .constraint_relid = constraint_relid };
             @memcpy(item.columns[0..definition.column_count], columns[0..definition.column_count]);
@@ -54986,14 +55228,52 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
+            try self.checkNotInUse(table_index, "ALTER TABLE", snap);
             const every = alter.name.len == 0;
+            // The internal triggers: ALL covers them (USER does not), for a
+            // superuser only, and the partitions' with a partitioned table's.
+            if (every and alter.system) {
+                var buffer: [40]u8 = undefined;
+                if (self.internalTriggerName(table_index, snap, &buffer)) |system_trigger| {
+                    if (!self.privilegedRole(snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied: \"{s}\" is a system trigger", .{system_trigger}).raise();
+                    const state: ?u8 = if (alter.enable == 'O') null else alter.enable;
+                    try self.setTriggerState(slot, table.oid, 0, state, snap);
+                    if (table.relkind == 'p' and !alter.only) {
+                        var members: [config.tables]usize = undefined;
+                        const member_count = self.familyMembers(table_index, snap, &members);
+                        for (members[1..member_count]) |member| try self.setTriggerState(slot, self.tables[member].oid, 0, state, snap);
+                    }
+                }
+            }
             var list: [config.triggers]RC.TriggerIndex = undefined;
-            const count = self.objects.tableTriggers(table.oid, snap, &list);
+            const count = self.rowTriggerList(table_index, snap, &list);
             var found = false;
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
+                const own = trigger.table_oid == table.oid;
+                if (!own and trigger.tgtype & tg.tg_row == 0) continue;
                 if (!every and !types.same(trigger.name.slice(), alter.name.slice())) continue;
                 found = true;
+                // The partitions' clones: the same state, or with ONLY the
+                // one they had.
+                if (table.relkind == 'p' and trigger.tgtype & tg.tg_row != 0) {
+                    const before = self.cloneEnabled(trigger, table_index, snap);
+                    var members: [config.tables]usize = undefined;
+                    const member_count = self.familyMembers(table_index, snap, &members);
+                    for (members[1..member_count]) |member| {
+                        const partition = &self.tables[member];
+                        if (!alter.only) {
+                            try self.setTriggerState(slot, partition.oid, trigger.oid, null, snap);
+                        } else if (partition.parent == table.oid and before != alter.enable and self.catalog_objects.triggerState(partition.oid, trigger.oid, snap) == null) {
+                            try self.setTriggerState(slot, partition.oid, trigger.oid, before, snap);
+                        }
+                    }
+                }
+                if (!own) {
+                    if (self.cloneEnabled(trigger, table_index, snap) != alter.enable) try self.setTriggerState(slot, table.oid, trigger.oid, alter.enable, snap);
+                    continue;
+                }
                 if (trigger.enabled == alter.enable) continue;
                 if (self.objects.triggerWriter(table.oid, trigger.name.slice(), snap)) |other| return self.waitObject(slot, other);
                 try self.reserveWrites(slot, 2);
@@ -55577,6 +55857,7 @@ pub fn Database(comptime config: Config) type {
                 .trigger => CO.class_trigger,
                 else => 0,
             };
+            if (class == .trigger) try self.dropTriggerStates(slot, self.objects.triggers[index].oid, snap);
             if (comment_class != 0) {
                 const comment: O.Object = .{ .kind = .comment, .grantee = comment_class, .target = self.objects.oidOf(class, index) };
                 if (self.catalog_objects.findKey(&comment, snap)) |found| {
@@ -59682,6 +59963,14 @@ pub fn Database(comptime config: Config) type {
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
         fn checkNotInUse(self: *Self, index: usize, verb: []const u8, snap: Snapshot) Error!void {
+            return self.checkNotInUseBut(index, 0, verb, snap);
+        }
+
+        /// checkNotInUse, the queued checks of its foreign keys to relation
+        /// `dropped` aside (0 for none): a cascade that removes them
+        /// (performMultipleDeletions) asks nothing, and the events of a
+        /// trigger that is gone never fire.
+        fn checkNotInUseBut(self: *Self, index: usize, dropped: u32, verb: []const u8, snap: Snapshot) Error!void {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
@@ -59702,7 +59991,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.cursorReads(cursor, index, snap)) return self.inUse(index, verb);
             }
             if (self.nested_depth != 0 and self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
-            if (self.pendingEvents(snap.slot, index, snap)) return self.raiseWith(error.ObjectInUse).message("cannot {s} \"{s}\" because it has pending trigger events", .{ verb, self.tables[index].name.slice() }).raise();
+            if (self.pendingEvents(snap.slot, index, dropped, snap)) return self.raiseWith(error.ObjectInUse).message("cannot {s} \"{s}\" because it has pending trigger events", .{ verb, self.tables[index].name.slice() }).raise();
         }
 
         /// CheckAlterTableIsSafe of the relations whose foreign key triggers
@@ -59721,14 +60010,14 @@ pub fn Database(comptime config: Config) type {
                 if (source.relkind != 'p') continue;
                 var members: [config.tables]usize = undefined;
                 const count = self.familyMembers(alter.table, snap, &members);
-                for (members[1..count]) |member| try self.checkNotInUse(member, "ALTER TABLE", snap);
+                for (members[1..count]) |member| try self.checkNotInUseBut(member, alter.cascaded_from, "ALTER TABLE", snap);
             }
         }
 
         /// AfterTriggerPendingOnRel: the transaction wrote a row of table
         /// `index` whose foreign key check, or constraint trigger, still
         /// waits for COMMIT or SET CONSTRAINTS ... IMMEDIATE.
-        noinline fn pendingEvents(self: *Self, slot: u16, index: usize, snap: Snapshot) bool {
+        noinline fn pendingEvents(self: *Self, slot: u16, index: usize, dropped: u32, snap: Snapshot) bool {
             if (slot >= self.txs.len or !self.txs[slot].active) return false;
             const tx = &self.txs[slot];
             const oid = self.tables[index].oid;
@@ -59738,11 +60027,13 @@ pub fn Database(comptime config: Config) type {
                 for (tx.writes[0..tx.write_len]) |entry| {
                     if (entry.fk_replica or (entry.kind != .insert and entry.kind != .update and entry.kind != .delete)) continue;
                     const table = &self.tables[entry.table];
-                    if (table.oid != oid or !table.live) continue;
+                    // Rows written before a rewrite have no check left.
+                    if (table.oid != oid or !table.live or table.pending_drop) continue;
                     const old: ?*const E.Row = if (entry.kind != .insert) S.borrowVersionRow(table, entry.old, &old_scratch) else null;
                     const new: ?*const E.Row = if (entry.kind != .delete) S.borrowVersionRow(table, entry.new, &new_scratch) else null;
                     if (new) |row| for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                         if (constraint.kind != .foreign or constraint.not_enforced or !self.deferredNow(slot, table, position)) continue;
+                        if (dropped != 0 and constraint.ref_oid == dropped) continue;
                         // RI_FKey_fk_upd_check_required.
                         if (old) |before| {
                             const own = if (table.versions[entry.old].pendingCreation()) |change| snap.own(change.tx) else false;
@@ -60380,7 +60671,7 @@ pub fn Database(comptime config: Config) type {
                     for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
                         if (!trigger.live or !trigger.stamp.visible(snapshot) or trigger.table_oid != self.tables[ancestor].oid or trigger.tgtype & tg.tg_row == 0) continue;
                         const parent_oid = if (ancestor == direct) trigger.oid else clonedTriggerOid(index, direct);
-                        try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
+                        try sink.add(&.{ intCell(clonedTriggerOid(index, member)), intCell(table.oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = self.cloneEnabled(trigger, member, snapshot) }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(parent_oid),
                             intCell(trigger.constraint_relid), intCell(if (trigger.constraint_oid != 0) clonedConstraintOid(index, member) else 0), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                             if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
                     }
@@ -60409,32 +60700,53 @@ pub fn Database(comptime config: Config) type {
                     // A deferrable UNIQUE / PRIMARY KEY / EXCLUDE constraint's
                     // recheck trigger (index_constraint_create).
                     if (constraint.deferrable and (constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion))
-                        try uniqueRecheckTriggerRow(sink, table, constraint, if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid);
+                        try uniqueRecheckTriggerRow(sink, self.internalEnabled(table.oid, snapshot), table, constraint, if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid);
                     if (constraint.kind != .foreign or constraint.not_enforced) continue;
                     if (foreignKeyTriggerOid(constraint.oid, 0) == 0) continue;
                     const parent = self.parentForeignKey(table, constraint, snapshot);
                     if (parent == 0) {
                         const no_action_delete = constraint.on_delete == .no_action;
                         const no_action_update = constraint.on_update == .no_action;
-                        try foreignKeyTriggerRow(sink, constraint, 0, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_delete, false), no_action_delete);
-                        try foreignKeyTriggerRow(sink, constraint, 1, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_update, true), no_action_update);
+                        const enabled = self.internalEnabled(constraint.ref_oid, snapshot);
+                        try foreignKeyTriggerRow(sink, enabled, constraint, constraint.oid, 0, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_delete, false), no_action_delete);
+                        try foreignKeyTriggerRow(sink, enabled, constraint, constraint.oid, 1, constraint.ref_oid, table.oid, 0, foreignKeyActionFunction(constraint.on_update, true), no_action_update);
                     }
-                    try foreignKeyTriggerRow(sink, constraint, 2, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 2), 1644, true);
-                    try foreignKeyTriggerRow(sink, constraint, 3, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 3), 1645, true);
+                    const enabled = self.internalEnabled(table.oid, snapshot);
+                    try foreignKeyTriggerRow(sink, enabled, constraint, constraint.oid, 2, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 2), 1644, true);
+                    try foreignKeyTriggerRow(sink, enabled, constraint, constraint.oid, 3, table.oid, constraint.ref_oid, foreignKeyTriggerOid(parent, 3), 1645, true);
                 }
             }
+            // The action triggers of a referenced partitioned table's
+            // partitions (addFkRecurseReferenced): each clone's own.
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .fk_clone or !O.visible(o, snapshot)) continue;
+                const table_slot = self.visibleTableSlot(o.target, snapshot) orelse continue;
+                const table = &self.tables[table_slot];
+                const constraint = self.cloneForeignKey(table, o, snapshot) orelse continue;
+                if (constraint.not_enforced or foreignKeyTriggerOid(o.oid, 0) == 0) continue;
+                const enabled = self.internalEnabled(o.grantee, snapshot);
+                const parent: u32 = @bitCast(o.sub);
+                try foreignKeyTriggerRow(sink, enabled, constraint, o.oid, 0, o.grantee, table.oid, foreignKeyTriggerOid(parent, 0), foreignKeyActionFunction(constraint.on_delete, false), constraint.on_delete == .no_action);
+                try foreignKeyTriggerRow(sink, enabled, constraint, o.oid, 1, o.grantee, table.oid, foreignKeyTriggerOid(parent, 1), foreignKeyActionFunction(constraint.on_update, true), constraint.on_update == .no_action);
+            }
+        }
+
+        /// tgenabled of table `oid`'s internal triggers.
+        fn internalEnabled(self: *const Self, oid: u32, snap: Snapshot) u8 {
+            return self.catalog_objects.triggerState(oid, 0, snap) orelse 'O';
         }
 
         /// One internal foreign-key trigger row: `which` 0 ON DELETE action,
         /// 1 ON UPDATE action, 2 INSERT check, 3 UPDATE check. A RESTRICT,
         /// CASCADE, SET NULL or SET DEFAULT action is never deferrable.
-        fn foreignKeyTriggerRow(sink: *X.RowSink, constraint: *const S.Constraint, which: u32, relation: u32, other: u32, parent: u32, function: u32, follows_constraint: bool) Error!void {
-            const oid = foreignKeyTriggerOid(constraint.oid, which);
+        /// `constraint_oid`: the constraint's, or its clone's for a partition.
+        fn foreignKeyTriggerRow(sink: *X.RowSink, enabled: u8, constraint: *const S.Constraint, constraint_oid: u32, which: u32, relation: u32, other: u32, parent: u32, function: u32, follows_constraint: bool) Error!void {
+            const oid = foreignKeyTriggerOid(constraint_oid, which);
             var name_buffer: [40]u8 = undefined;
             const name = std.fmt.bufPrint(&name_buffer, "RI_ConstraintTrigger_{s}_{d}", .{ if (which < 2) "a" else "c", oid }) catch unreachable;
             const tgtype: i64 = switch (which) { 0 => 9, 2 => 5, else => 17 };
-            try sink.add(&.{ intCell(oid), intCell(relation), nameCell(name), intCell(function), intCell(tgtype), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(parent),
-                intCell(other), intCell(constraint.oid), boolCell(follows_constraint and constraint.deferrable), boolCell(follows_constraint and constraint.initially_deferred),
+            try sink.add(&.{ intCell(oid), intCell(relation), nameCell(name), intCell(function), intCell(tgtype), .{ .pg_internal_char = enabled }, boolCell(true), intCell(0), intCell(parent),
+                intCell(other), intCell(constraint_oid), boolCell(follows_constraint and constraint.deferrable), boolCell(follows_constraint and constraint.initially_deferred),
                 .null_value, .null_value });
         }
 
@@ -60444,12 +60756,12 @@ pub fn Database(comptime config: Config) type {
         /// Unique_ConstraintTrigger_ and its OID, unique_key_recheck,
         /// deferrable as the constraint. OIDs derived from the
         /// constraint's in a range of their own.
-        fn uniqueRecheckTriggerRow(sink: *X.RowSink, table: *const S.Table, constraint: *const S.Constraint, constraint_oid: u32) Error!void {
+        fn uniqueRecheckTriggerRow(sink: *X.RowSink, enabled: u8, table: *const S.Table, constraint: *const S.Constraint, constraint_oid: u32) Error!void {
             if (constraint_oid < change_log.first_oid or constraint_oid - change_log.first_oid >= 1 << 28) return;
             const oid = unique_trigger_base | (constraint_oid - change_log.first_oid);
             var name_buffer: [40]u8 = undefined;
             const name = std.fmt.bufPrint(&name_buffer, "{s}_ConstraintTrigger_{d}", .{ if (constraint.kind == .primary) "PK" else "Unique", oid }) catch unreachable;
-            try sink.add(&.{ intCell(oid), intCell(table.oid), nameCell(name), intCell(1250), intCell(21), .{ .pg_internal_char = 'O' }, boolCell(true), intCell(0), intCell(0),
+            try sink.add(&.{ intCell(oid), intCell(table.oid), nameCell(name), intCell(1250), intCell(21), .{ .pg_internal_char = enabled }, boolCell(true), intCell(0), intCell(0),
                 intCell(0), intCell(constraint_oid), boolCell(true), boolCell(constraint.initially_deferred),
                 .null_value, .null_value });
         }
