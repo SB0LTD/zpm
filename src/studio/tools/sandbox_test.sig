@@ -1,0 +1,100 @@
+//! The sandbox against the probe and against real interpreters. Needs the
+//! probe program: STUDIO_PROBE names it.
+const std = @import("std");
+const services = @import("studio_services");
+const sandbox = @import("sandbox.sig");
+const probe = @import("sandbox_probe.sig");
+const support = @import("test_support.sig");
+const sys = services.sys;
+const testing = std.testing;
+
+var box: sandbox.Sandbox = .{};
+var space: sandbox.Workspace = .{};
+
+test "sandbox: nothing runs before the proof" {
+    const s = struct {
+        var fresh: sandbox.Sandbox = .{};
+        var w: sandbox.Workspace = .{};
+    };
+    try testing.expectError(error.NotProven, s.fresh.run(&s.w, .{ .language = .command, .code = "echo hi" }));
+    var tmp: support.Temp = .{};
+    try tmp.init();
+    defer tmp.deinit();
+    // A probe that is not there proves nothing.
+    const status = s.fresh.prove(tmp.path(), "C:\\no\\such\\probe.exe", probe.flag);
+    try testing.expect(!status.proven());
+    var line: [200]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, status.describe(&line), "Code cannot run"));
+    try testing.expectError(error.NotProven, s.fresh.run(&s.w, .{ .language = .command, .code = "echo hi" }));
+}
+
+fn has(r: sandbox.Result, want: []const u8) !void {
+    if (std.mem.find(u8, r.output, want) != null) return;
+    std.debug.print("wanted {s}; {s} code {d}\n{s}\n{s}\n", .{ want, @tagName(r.end), r.code, r.output, r.errors });
+    return error.TestUnexpectedResult;
+}
+
+test "sandbox: every limit holds on this machine, then code runs" {
+    var path: [sys.path_max]u8 = undefined;
+    const exe = sys.env("STUDIO_PROBE", &path) orelse return error.SkipZigTest;
+    var tmp: support.Temp = .{};
+    try tmp.init();
+    defer tmp.deinit();
+    const status = box.prove(tmp.path(), exe, probe.flag);
+    for (status.held, status.detail, 0..) |held, detail, i| std.debug.print("  {s}: {} ({d})\n", .{ @tagName(@as(sandbox.Proof, @fromBackingInt(@intCast(i)))), held, detail });
+    if (status.trouble) |err| std.debug.print("  trouble: {s}\n", .{@errorName(err)});
+    try testing.expect(status.proven());
+
+    try space.open(tmp.path(), "chat-1");
+    defer space.close();
+    try space.stage("data.txt", "granted");
+    try tmp.write("private.txt", "secret");
+    var r = try box.run(&space, .{ .language = .command, .code = "echo hello & type ..\\in\\data.txt & type ..\\..\\private.txt" });
+    try has(r, "hello");
+    try has(r, "granted");
+    try testing.expect(std.mem.find(u8, r.output, "secret") == null);
+
+    // The app's environment does not come along.
+    r = try box.run(&space, .{ .language = .command, .code = "set" });
+    try testing.expect(std.mem.find(u8, r.output, "STUDIO_PROBE") == null);
+
+    r = try box.run(&space, .{ .language = .powershell, .code =
+        \\$ErrorActionPreference = 'Continue'
+        \\"sum $((1..10 | Measure-Object -Sum).Sum)"
+        \\Set-Content made.txt 'made'; "file $(Get-Content made.txt)"
+        \\try { [IO.File]::ReadAllText("$PSScriptRoot\..\..\private.txt") } catch { 'refused' }
+        \\try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('192.0.2.1', 9); 'connected' } catch { 'offline' }
+    });
+    for ([_][]const u8{ "sum 55", "file made", "refused", "offline" }) |want| try has(r, want);
+
+    // Another chat's folder is as closed as the user's.
+    const s = struct {
+        var other: sandbox.Workspace = .{};
+    };
+    try s.other.open(tmp.path(), "chat-2");
+    defer s.other.close();
+    r = try box.run(&s.other, .{ .language = .command, .code = "type ..\\..\\chat-1\\work\\made.txt" });
+    try testing.expect(r.code != 0 and std.mem.find(u8, r.output, "made") == null);
+
+    // Children end with the run, and cancel ends it early.
+    r = try box.run(&space, .{ .language = .command, .code = "start /b ping -n 30 127.0.0.1 >nul & exit 0" });
+    try testing.expect(r.end == .exited and r.elapsed_ms < 10_000);
+    var cancel: sandbox.Cancel = .{};
+    cancel.request();
+    r = try box.run(&space, .{ .language = .powershell, .code = "Start-Sleep 30", .cancel = &cancel });
+    try testing.expectEqual(sandbox.End.cancelled, r.end);
+
+    var python: [sys.path_max]u8 = undefined;
+    const given = sys.env("STUDIO_PYTHON", &python);
+    var choice: [1][]const u8 = undefined;
+    if (given) |p| {
+        choice[0] = p;
+        box.python_choices = &choice;
+    }
+    const found = box.findPython(&space);
+    std.debug.print("  python: {s}\n", .{@tagName(found)});
+    if (found == .ready) {
+        r = try box.run(&space, .{ .language = .python, .code = "import json\nprint(json.dumps({'x': 2**10}))\nopen('p.txt','w').write('ok')" });
+        try has(r, "{\"x\": 1024}");
+    } else try testing.expectError(if (found == .not_installed) error.NotInstalled else error.NotReadable, box.run(&space, .{ .language = .python, .code = "print(1)" }));
+}
