@@ -31198,6 +31198,7 @@ pub fn Database(comptime config: Config) type {
         /// sequence is one block.
         fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (kind == .filenode or kind == .filenode_relation) return self.relationFilenode(kind, oid);
             // A derived TOAST table holds nothing here (long values stay in
             // the engine's value storage); its index is a metapage.
             if (toast.derived(oid)) {
@@ -31207,7 +31208,7 @@ pub fn Database(comptime config: Config) type {
                 return switch (kind) {
                     .relation, .table => if (index) size_block else 0,
                     .indexes => if (index) 0 else size_block,
-                    .total => size_block,
+                    else => size_block,
                 };
             }
             var relations: [K.relation_rows]K.Found = undefined;
@@ -31233,15 +31234,15 @@ pub fn Database(comptime config: Config) type {
                     return switch (kind) {
                         .relation, .table => heap,
                         .indexes => indexes,
-                        .total => heap + indexes,
+                        else => heap + indexes,
                     };
                 }
                 var entries = IndexEntries.init(table);
                 while (entries.next()) |entry| {
                     if (entry.oid != oid) continue;
                     return switch (kind) {
-                        .relation, .table, .total => if (stored) indexSize(rows, entry.keys.len) else 0,
                         .indexes => 0,
+                        else => if (stored) indexSize(rows, entry.keys.len) else 0,
                     };
                 }
             }
@@ -31250,6 +31251,37 @@ pub fn Database(comptime config: Config) type {
 
         fn indexSize(rows: u64, keys: usize) i64 {
             return size_block + sizeBlocks(rows * (16 + 8 * @as(u64, keys)));
+        }
+
+        /// pg_relation_filenode / RelidByRelfilenumber: a relation with
+        /// storage keeps its OID as its file number (pg_class.relfilenode).
+        fn relationFilenode(self: *const Self, kind: value_module.SizeKind, oid: u32) ?i64 {
+            if (toast.derived(oid)) {
+                var name: Name = .{};
+                _ = self.toastIdentity(oid, &name) orelse return null;
+                return oid;
+            }
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(self.seq_snap, &relations);
+            for (relations[0..count]) |found| {
+                const hidden = kind == .filenode_relation;
+                if (found.kind == 'S') {
+                    if (self.seqs[found.slot].oid != oid) continue;
+                    return if (hidden and self.temporaryNamespace(self.seqs[found.slot].namespace)) null else oid;
+                }
+                const table = &self.tables[found.slot];
+                const stored = table.relkind == 'r' or table.relkind == 'm';
+                if (table.oid != oid) {
+                    var entries = IndexEntries.init(table);
+                    while (entries.next()) |entry| {
+                        if (entry.oid == oid) break;
+                    } else continue;
+                }
+                if (!stored or (hidden and self.temporaryNamespace(table.namespace))) return null;
+                return oid;
+            }
+            // A system catalog's file is its own too.
+            return if (relationVisible(@constCast(self), oid) != null) oid else null;
         }
 
         fn relationPublishable(ptr: *anyopaque, oid: u32) ?bool {
@@ -35232,6 +35264,9 @@ pub fn Database(comptime config: Config) type {
         /// pg_get_partition_constraintdef prints them.
         const QualText = struct {
             text: CatalogTextWriter,
+            /// The partition the constraint is printed for (a whole-row key
+            /// reads its row converted to the parent's type).
+            child: ?*const S.Table = null,
             spans: [96][2]usize = undefined,
             count: usize = 0,
 
@@ -35284,8 +35319,28 @@ pub fn Database(comptime config: Config) type {
             }
             var buffer: [512]u8 = undefined;
             const scope = self.writerScope();
+            if (parent.partition.key_types[position] == .record) {
+                const named = std.mem.trim(u8, source, "() ");
+                if (q.child) |child| if (types.same(named, parent.name.slice())) {
+                    q.text.add("(");
+                    q.text.ident(child.name.slice());
+                    q.text.add(".*)::");
+                    return self.qualRecordType(parent, q);
+                };
+            }
             // The deparsed operator expression brings its own parentheses.
             q.text.add(if (self.deparseExpression(&scope, parent, source, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else source);
+        }
+
+        /// The composite type of a row value key.
+        fn qualRecordType(self: *const Self, parent: *const S.Table, q: *QualText) void {
+            var source = parent.partition.expressions.slice();
+            if (std.mem.indexOfScalar(u8, source, 0)) |end| source = source[0..end];
+            const scope = self.writerScope();
+            const oid = if (self.deparseExpressionType(&scope, parent, source)) |known| known.oid else row_types.rowTypeOf(parent.oid);
+            var buffer: [type_text_bytes]u8 = undefined;
+            const len = (postgresTypeName(@ptrCast(@constCast(self)), oid, &buffer) catch null) orelse 0;
+            if (len != 0) q.text.add(buffer[0..len]) else q.text.ident(parent.name.slice());
         }
 
         /// ruleutils get_const_expr for a bound value: integer and boolean
@@ -35314,7 +35369,12 @@ pub fn Database(comptime config: Config) type {
             q.text.add("(");
             self.qualKey(parent, position, q);
             q.text.add(op);
-            self.qualConstant(cell, parent.partition.key_types[position], q);
+            if (parent.partition.key_types[position] == .record) {
+                var buffer: [Io.format_bytes]u8 = undefined;
+                if (Io.format(cell, false, &self.session, &buffer)) |formatted| q.text.literal(formatted) else |_| q.text.shortened = true;
+                q.text.add("::");
+                self.qualRecordType(parent, q);
+            } else self.qualConstant(cell, parent.partition.key_types[position], q);
             q.text.add(")");
             q.push(start);
         }
@@ -35323,7 +35383,10 @@ pub fn Database(comptime config: Config) type {
             const start = q.mark();
             q.text.add("(");
             self.qualKey(parent, position, q);
-            q.text.add(if (not_null) " IS NOT NULL)" else " IS NULL)");
+            // A row value's test is IS [NOT] DISTINCT FROM NULL (ruleutils'
+            // NullTest whose argisrow is false over a composite type).
+            const row = parent.partition.key_types[position] == .record;
+            q.text.add(if (row) (if (not_null) " IS DISTINCT FROM NULL)" else " IS NOT DISTINCT FROM NULL)") else if (not_null) " IS NOT NULL)" else " IS NULL)");
             q.push(start);
         }
 
@@ -35474,6 +35537,7 @@ pub fn Database(comptime config: Config) type {
         /// `table` under `parent`; false when it has none.
         fn qualLevel(self: *const Self, parent: *const S.Table, table: *const S.Table, snapshot: Snapshot, q: *QualText) bool {
             const bound = &table.partition;
+            if (q.child == null) q.child = table;
             switch (bound.bound) {
                 .none => return false,
                 .hash => {
@@ -35585,7 +35649,7 @@ pub fn Database(comptime config: Config) type {
                 current = self.visibleTableSlot(self.tables[current].parent, snapshot) orelse break;
             }
             var scratch: [4096]u8 = undefined;
-            var q: QualText = .{ .text = .{ .out = &scratch, .quote_all = self.session.quote_all_identifiers } };
+            var q: QualText = .{ .text = .{ .out = &scratch, .quote_all = self.session.quote_all_identifiers }, .child = &self.tables[slot] };
             var level = depth;
             while (level > 0) {
                 level -= 1;
@@ -36357,7 +36421,7 @@ pub fn Database(comptime config: Config) type {
             S.setExtras(table, &create.extras);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
             self.syncHeapLayout(table.oid);
-            _ = try self.compileKeyPrograms(index, snap, .{});
+            _ = try self.compileKeyPrograms(index, snap, .{ .partition = .without });
             // A primary key's index owns the next OID (pg_class relkind i);
             // the constraints take the OIDs after it.
             self.oid_counter += S.oidWidth(table);
@@ -36373,6 +36437,15 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.create(index, table, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
+            // The partition key's expressions may name the table's own row
+            // type, which exists from here on (DefineRelation computes the
+            // partition attributes after heap_create_with_catalog).
+            if (table.partition.expressions.len != 0) {
+                const saved_lookup = self.seq_snap;
+                defer self.seq_snap = saved_lookup;
+                self.seq_snap = self.ownWritesSnapshot(slot, snap);
+                _ = try self.compileKeyPrograms(index, self.seq_snap, .{ .partition = .only });
+            }
             if (write_owner) {
                 var ownership: O.Object = .{ .kind = .relation, .target = table.oid, .owner = creator };
                 _ = try self.objectInsert(slot, &ownership, false, snap);
@@ -61172,7 +61245,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Which key-program binding errors a statement reports (wave 6):
         /// see compileKeyPrograms. Replay reports none.
-        const KeyStrictness = struct { replay: bool = false, created: ?usize = null, retyped: [config.columns]bool = @splat(false) };
+        const KeyStrictness = struct { replay: bool = false, partition: enum { with, without, only } = .with, created: ?usize = null, retyped: [config.columns]bool = @splat(false) };
 
         /// Replay (B11 wave 6): a logged definition carries expression
         /// texts, not key programs; compile them as the primary did and
@@ -61199,7 +61272,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn compileKeyPrograms(self: *Self, table_index: usize, snap: Snapshot, strictness: KeyStrictness) Error!bool {
             const table = &self.tables[table_index];
             var changed = false;
-            for (table.indexes[0..table.index_count], 0..) |*index, which| {
+            for (table.indexes[0..if (strictness.partition == .only) 0 else table.index_count], 0..) |*index, which| {
                 const before = index.program.ready() or index.program.has_predicate;
                 index.program = .{};
                 defer changed = changed or before or index.program.ready() or index.program.has_predicate;
@@ -61231,7 +61304,7 @@ pub fn Database(comptime config: Config) type {
             }
             // A partition key's expressions (ComputePartitionAttrs): typed
             // against the table, immutable, compiled for routing.
-            if (table.partition.strategy != .none and table.partition.expressions.len != 0) partition: {
+            if (strictness.partition != .without and table.partition.strategy != .none and table.partition.expressions.len != 0) partition: {
                 const partition = &table.partition;
                 partition.program = .{};
                 var context = self.bindContext(partition.expressions.slice(), .standard, snap);

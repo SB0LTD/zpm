@@ -4904,6 +4904,15 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
                 .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
+                .pg_relation_filenode => {
+                    // A regclass argument: an untyped literal is a name.
+                    if (count == 1 and context.node(args[0]).ty == .unknown) args[0] = try regArgument(context, args[0], .regclass);
+                    return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .oid);
+                },
+                .pg_filenode_relation => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid }, .oid);
+                    n.reg = .regclass;
+                },
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     // A regclass argument: an untyped literal is a relation
                     // name (regclassin; 42P01 when missing).
@@ -32725,12 +32734,19 @@ pub fn Binder(comptime config: types.Config) type {
             entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
-                context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else try relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name);
+                context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name) catch |err| {
+                // ATAddForeignKeyConstraint opens it by table_openrv.
+                if (err == error.TableNotFound) return relationMissingPlain(context, definition.ref_table.schema, definition.ref_table.name);
+                return err;
+            };
             const self_reference = namespace == out.namespace and types.same(referenced_name.slice(), out.name.slice());
             var parent_columns: []const V.Column = columns;
             var parent: ?*const S.Table = null;
             if (!self_reference) {
-                const slot = try resolveQualified(context, definition.ref_table.schema, definition.ref_table.name);
+                const slot = resolveQualified(context, definition.ref_table.schema, definition.ref_table.name) catch |err| {
+                    if (err == error.TableNotFound) return relationMissingPlain(context, definition.ref_table.schema, definition.ref_table.name);
+                    return err;
+                };
                 const table = &context.tables[slot];
                 // A partitioned table is referenced through its partitions.
                 if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
@@ -34347,7 +34363,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A partition key element as a column for coercion and messages
         /// (the column, else its type under the expression's text).
-        fn partitionKeyColumn(entry: *const S.Table, position: usize) V.Column {
+        fn partitionKeyColumn(context: *const Context, entry: *const S.Table, position: usize) V.Column {
             const key = entry.partition.keys[position];
             if (key != S.expression_key) return entry.columns[key];
             var column: V.Column = .{ .data_type = entry.partition.key_types[position] };
@@ -34358,6 +34374,15 @@ pub fn Binder(comptime config: types.Config) type {
             }
             var text: []const u8 = "";
             for (0..ordinal + 1) |_| text = parts.next() orelse "";
+            // A row value key: its composite type.
+            if (column.data_type == .record) {
+                const index = findTableOid(context, entry.oid) orelse return column;
+                var sources: [S.partition_keys][]const u8 = undefined;
+                var roots: [S.partition_keys]u16 = undefined;
+                var key_types: [S.partition_keys]ast.Type = undefined;
+                const count = bindPartitionKeyExpressions(context, index, &entry.partition, &sources, &roots, &key_types) catch 0;
+                if (ordinal < count) column.typmod = context.node(roots[ordinal]).typmod;
+            }
             column.name.len = @min(text.len, column.name.bytes.len);
             @memcpy(column.name.bytes[0..column.name.len], text[0..column.name.len]);
             return column;
@@ -34406,7 +34431,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .list => {
                     if (strategy != .list) return failAt(context, error.InvalidTableDefinition, spec.start).message("invalid bound specification for a {s} partition", .{label}).raise();
                     bound.bound = .list;
-                    const key = partitionKeyColumn(entry, 0);
+                    const key = partitionKeyColumn(context, entry, 0);
                     for (spec.values[0..spec.count], spec.starts[0..spec.count]) |id, start| {
                         const cell = try partitionBoundValue(context, &empty, id, start, &key);
                         // Duplicate values are kept once.
@@ -34442,7 +34467,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 try bound.push(&absent);
                                 continue;
                             }
-                            const key = partitionKeyColumn(entry, position);
+                            const key = partitionKeyColumn(context, entry, position);
                             const cell = try partitionBoundValue(context, &empty, spec.values[at], spec.starts[at], &key);
                             if (cell == .null_value) return fail(context, error.InvalidTableDefinition).message("cannot specify NULL in range bound", .{}).raise();
                             try bound.push(&cell);
@@ -34493,7 +34518,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// evaluated (a NULL is kept: LIST allows it, RANGE rejects it).
         fn partitionBoundValue(context: *const Context, scope: *const Scope, id: u16, start: u32, column: *const V.Column) Error!V.Cell {
             try partitionBoundShape(context, id, start);
-            try typeExpr(context, scope, id);
+            typeExpr(context, scope, id) catch |err| {
+                // `(1+1) COLLATE c` over a type without collations: at the
+                // COLLATE keyword.
+                if (err == error.TypeMismatch) if (context.report) |report| if (report.active and report.position == 0 and std.mem.startsWith(u8, report.text(.message), "collations are not supported")) {
+                    if (collateKeyword(context.source, start)) |at| report.at(at);
+                };
+                return err;
+            };
             const assigned = assignment(context, id, column) catch |err| switch (err) {
                 error.TypeMismatch, error.CannotCoerce, error.UndefinedFunction => {
                     var buffer: [64]u8 = undefined;

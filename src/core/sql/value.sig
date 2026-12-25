@@ -247,7 +247,10 @@ pub const LargeObjectFileHook = struct {
 };
 
 pub const VisibleKind = enum { opfamily, opclass, operator, conversion, ts_config, ts_dict, ts_parser, ts_template, statistics_obj, collation };
-pub const SizeKind = enum { relation, table, indexes, total };
+/// `filenode`: a relation's file number (its OID; null without storage);
+/// `filenode_relation`: the relation of a file number (null for none or a
+/// temporary one).
+pub const SizeKind = enum { relation, table, indexes, total, filenode, filenode_relation };
 
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
