@@ -2117,7 +2117,9 @@ pub fn Binder(comptime config: types.Config) type {
             // pg_ls_logicalsnapdir / pg_ls_logicalmapdir /
             // pg_ls_replslotdir (round 19, types lane): `function` is the
             // call, its `integer` the ServerFiles.
-            server_files };
+            server_files,
+            // pg_get_keywords(): the rows of keywords.sig.
+            keywords };
 
         /// The server-directory listings of genfile.c a FROM item may call.
         pub const ServerFiles = enum(u8) { archive_status, summaries, logical_snapshots, logical_mappings, replslot };
@@ -23672,6 +23674,15 @@ pub fn Binder(comptime config: types.Config) type {
                 call.ty = .record;
                 series = .server_files;
                 ty = .text;
+            } else if (context.dialect == .postgres and !call.name.quoted and types.same(name.slice(), "pg_get_keywords") and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                if (call.star or call.distinct or call.c != none or call.order != none or call.b != none) return error.UndefinedFunction;
+                if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                    return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
+                call.ty = .record;
+                series = .keywords;
+                ty = .text;
             } else if (unnestName(context, item.name, item.schema)) {
                 unnest_count = try bindUnnestArguments(context, &inner, call, &unnest_types);
                 if (unnest_count == 0) {
@@ -23876,6 +23887,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (series == .server_files) {
                 // proallargtypes' OUT columns (name, size, modification).
                 const fields = [_]FB.RecordField{ .{ .name = "name", .ty = .text }, .{ .name = "size", .ty = .int8 }, .{ .name = "modification", .ty = .timestamptz } };
+                try roomColumns(context, p, fields.len);
+                for (fields, 0..) |field, column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                    p.names[column] = literalName(field.name);
+                    p.tys[column] = field.ty;
+                    p.typmods[column] = -1;
+                }
+                p.count = fields.len;
+            }
+            if (series == .keywords) {
+                const fields = [_]FB.RecordField{ .{ .name = "word", .ty = .text }, .{ .name = "catcode", .ty = .pg_internal_char }, .{ .name = "barelabel", .ty = .boolean }, .{ .name = "catdesc", .ty = .text }, .{ .name = "baredesc", .ty = .text } };
                 try roomColumns(context, p, fields.len);
                 for (fields, 0..) |field, column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });

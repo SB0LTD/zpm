@@ -34197,7 +34197,9 @@ pub fn Database(comptime config: Config) type {
             // one, and attaching it later keeps that.
             const no_inherit = switch (kind) {
                 .check => constraint != null and constraint.?.no_inherit,
-                .primary, .unique, .exclusion => key_parent == null,
+                // A partition's own constraint older than the parent's was
+                // attached to it.
+                .primary, .unique, .exclusion => key_parent == null or oid < key_parent.?.constraint,
                 .foreign => clone_parent == 0 and table.partition.bound == .none and table.relkind != 'p',
             };
             try sink.add(&.{
@@ -59392,6 +59394,10 @@ pub fn Database(comptime config: Config) type {
             defer self.routineContextLeave();
             if (retset) {
                 _ = self.returnQueryRows(frame, text, sink, columns, false) catch |err| {
+                    // inline_set_returning_function: a body it can inline
+                    // is checked against the call's column list there.
+                    const called = &self.objects.routines[routine];
+                    if (err == error.InvalidFunctionDefinition and !called.strict and inlineBody(called) != null) self.context_items[self.context_len - 1].kind = .sql_inlining;
                     self.routineContextCapture(err);
                     return err;
                 };

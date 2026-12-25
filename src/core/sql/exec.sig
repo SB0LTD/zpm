@@ -1141,6 +1141,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
                 if (p.series == .event_objects) return self.eventObjectRows(p);
                 if (p.series == .server_files) return self.serverFileRows(p, &ctx);
+                if (p.series == .keywords) return self.keywordRows(p);
                 if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
@@ -1194,7 +1195,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows, .server_files => unreachable,
+                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows, .server_files, .keywords => unreachable,
                 }
                 if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
@@ -1502,6 +1503,26 @@ pub fn Exec(comptime config: types.Config) type {
                     row_cells[0] = try E.textCell(option[0 .. separator orelse option.len]);
                     row_cells[1] = if (separator) |index| try E.textCell(option[index + 1 ..]) else .null_value;
                     if (p.ordinality) row_cells[2] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// pg_get_keywords: every word of the grammar with its category.
+            noinline fn keywordRows(self: *Query, p: *const B.Plan) Error!List {
+                const list = @import("keywords.sig");
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                for (&list.words) |entry| {
+                    try self.session.checkpoint();
+                    const keyword: list.Keyword = .of(entry);
+                    const at = try self.cells(p.width);
+                    const row_cells = self.work.cells[at..][0..p.width];
+                    row_cells[0] = try E.textCell(keyword.word);
+                    row_cells[1] = .{ .pg_internal_char = keyword.category };
+                    row_cells[2] = .{ .boolean = keyword.bare_label };
+                    row_cells[3] = try E.textCell(keyword.categoryText());
+                    row_cells[4] = try E.textCell(keyword.labelText());
+                    if (p.ordinality) row_cells[5] = .{ .integer = @as(i64, rows.count) + 1 };
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
