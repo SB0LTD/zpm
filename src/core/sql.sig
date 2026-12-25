@@ -9220,7 +9220,9 @@ pub fn Database(comptime config: Config) type {
         /// part of the statement subtransaction: any later failure undoes all.
         const Modifying = struct {
             started: [config.ctes]bool = @splat(false),
-            start: [config.ctes]usize = @splat(0),
+            start: [config.ctes]u32 = @splat(0),
+            /// Where the statement's own writes begin, once every entry ran.
+            main: u32 = std.math.maxInt(u32),
             progress: [config.ctes]usize = @splat(0),
             affected: [config.ctes]usize = @splat(0),
         };
@@ -9358,7 +9360,7 @@ pub fn Database(comptime config: Config) type {
                     // action a second time.
                     if (state.started[k]) return error.UnsupportedStatement;
                     state.started[k] = true;
-                    state.start[k] = tx.write_len;
+                    state.start[k] = @intCast(tx.write_len);
                     work.dml_rows[k] = try self.ruleCte(slot, source, dml, snap);
                     continue;
                 }
@@ -9391,7 +9393,7 @@ pub fn Database(comptime config: Config) type {
                         },
                     };
                     state.started[k] = true;
-                    state.start[k] = tx.write_len;
+                    state.start[k] = @intCast(tx.write_len);
                 }
                 tx.progress = state.progress[k];
                 tx.progress_affected = state.affected[k];
@@ -9416,9 +9418,10 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                const last = if (k + 1 < plans.dml_len and state.started[k + 1]) state.start[k + 1] else tx.write_len;
+                const last = if (k + 1 < plans.dml_len and state.started[k + 1]) state.start[k + 1] else @min(state.main, tx.write_len);
                 work.dml_rows[k] = try self.captureReturning(source, returning, table_index, state.start[k], last, slot, snap.cid);
             }
+            if (state.main == std.math.maxInt(u32)) state.main = @intCast(tx.write_len);
             tx.progress = 0;
             tx.progress_affected = 0;
         }
@@ -9541,7 +9544,8 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
             // inside the CALL / DO statement's subtransaction).
-            const start = self.statement_start;
+            // Data-modifying WITH entries wrote before it.
+            const start = if (self.workspace.plans.dml_len != 0 and self.modifying[slot].main <= tx.write_len) @max(self.statement_start, self.modifying[slot].main) else self.statement_start;
             const writes = tx.writes[start..tx.write_len];
             var count: usize = 0;
             for (writes) |entry| if (self.returnedKind(entry.kind, kinds) and (entry.table == table_index or self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
@@ -34348,7 +34352,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .session = scope.session, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .session = scope.session, .escape_backslash = scope.session.nonstandard_strings and !scope.stored_form, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -37905,9 +37909,9 @@ pub fn Database(comptime config: Config) type {
                 if (!depends) continue;
                 var aliased = false;
                 if (drops) {
-                    var usage: B.ColumnUsage = .{ .table = alter.table };
-                    try self.viewColumnUsage(slot, found.slot, &usage, snap);
-                    aliased = usage.aliased;
+                    var reads: B.ColumnUsage = .{ .table = alter.table };
+                    try self.viewColumnUsage(slot, found.slot, &reads, snap);
+                    aliased = reads.aliased;
                 }
                 if (self.temporaryNamespace(view.namespace)) {
                     if (aliased) return self.aliasedDrop(view);
@@ -55609,13 +55613,13 @@ pub fn Database(comptime config: Config) type {
         /// One SELECT action: its rows join the ones the statement keeps.
         /// They were kept below the suspended statement's saved state
         /// (stageRows) and move down to its own part of the workspace.
-        fn runSelectAction(self: *Self, table_index: usize, rule: usize, statement: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8, count: *RuleCount, snap: Snapshot) Error!void {
+        fn runSelectAction(self: *Self, table_index: usize, rule: usize, ordinal: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8, count: *RuleCount, snap: Snapshot) Error!void {
             if (count.select_refused) return self.raiseWith(error.UnsupportedStatement).message("the rows of this SELECT rule action cannot be returned", .{}).raise();
             const out = count.selected orelse {
                 _ = try self.ruleStatement(table_index, new, old, text, null, snap);
                 return;
             };
-            if (out.on and (out.rule != rule or out.statement != statement))
+            if (out.on and (out.rule != rule or out.statement != ordinal))
                 return self.raiseWith(error.UnsupportedStatement).message("a statement whose rules return more than one result set is not supported", .{}).raise();
             var kept: RowStaging = .{ .labels = 0 };
             const saved = self.row_staging;
@@ -55631,7 +55635,7 @@ pub fn Database(comptime config: Config) type {
                 if (work.cell_low + labels > kept.start) return work.short(.work_cells);
                 const at = try X.stageCells(work, labels);
                 std.mem.copyForwards(Cell, work.cells[at..][0..labels], work.cells[kept.labels.?..][0..labels]);
-                out.* = .{ .on = true, .capacity = out.capacity, .labels = at, .base = at + labels, .width = kept.width, .rule = rule, .statement = statement };
+                out.* = .{ .on = true, .capacity = out.capacity, .labels = at, .base = at + labels, .width = kept.width, .rule = rule, .statement = ordinal };
             }
             if (kept.width != out.width) return error.TypeMismatch;
             if ((out.rows + kept.rows) * out.width > out.capacity) return error.RowCapacity;

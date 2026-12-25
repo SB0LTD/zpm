@@ -101,11 +101,12 @@ pub const Out = struct {
         try self.byte('"');
     }
 
-    /// simple_quote_literal.
-    pub fn literal(self: *Out, value: []const u8) Error!void {
+    /// simple_quote_literal: never E'...'; backslashes double only while
+    /// standard_conforming_strings is off.
+    pub fn literal(self: *Out, value: []const u8, escape_backslash: bool) Error!void {
         try self.byte('\'');
         for (value) |c| {
-            if (c == '\'' or c == '\\') try self.byte(c);
+            if (c == '\'' or (c == '\\' and escape_backslash)) try self.byte(c);
             try self.byte(c);
         }
         try self.byte('\'');
@@ -309,6 +310,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             composite_field: ?*const fn (ptr: *const anyopaque, oid: u32, index: usize, out: *Column) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
+            /// Text for a session with standard_conforming_strings off
+            /// (stored text is always read with it on).
+            escape_backslash: bool = false,
             /// The text is a stored definition (not shown): an alias
             /// set_rtable_names made up is marked (generated_alias).
             stored_form: bool = false,
@@ -4374,7 +4378,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (types.digit(text[0]) and std.mem.indexOfAny(u8, text, "eE.") != null) {
                             try self.add(text);
                         } else {
-                            try self.out.literal(text);
+                            try self.out.literal(text, self.rules.env.escape_backslash);
                             label = true;
                         }
                     },
@@ -4390,18 +4394,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             switch (oid) {
                                 R.INT4 => {
                                     if (output[0] == '-') {
-                                        try self.out.literal(output);
+                                        try self.out.literal(output, self.rules.env.escape_backslash);
                                         label = true;
                                     } else try self.add(output);
                                 },
                                 R.NUMERIC => if (types.digit(output[0]) and std.mem.indexOfAny(u8, output, "eE.") != null) {
                                     try self.add(output);
                                 } else {
-                                    try self.out.literal(output);
+                                    try self.out.literal(output, self.rules.env.escape_backslash);
                                     label = true;
                                 },
                                 R.BOOL => try self.add(if (std.mem.eql(u8, output, "t")) "true" else "false"),
-                                else => try self.out.literal(output),
+                                else => try self.out.literal(output, self.rules.env.escape_backslash),
                             }
                         }
                     },
@@ -4431,7 +4435,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return error.UnsupportedStatement;
                 }
                 lexer.decodeQuoted(self.rules.source, raw, &chunk);
-                try self.out.literal(chunk[0..raw.len]);
+                try self.out.literal(chunk[0..raw.len], self.rules.env.escape_backslash);
             }
 
             /// The output function applied to the input function: the
@@ -5479,7 +5483,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn jsonPathCanonical(printer: *Printer, text: []const u8) Error!void {
             var value_buffer: [Io.format_bytes]u8 = undefined;
             const output = try printer.typedText(R.JSONPATH, text, &value_buffer);
-            try printer.out.literal(output);
+            try printer.out.literal(output, printer.rules.env.escape_backslash);
         }
 
         /// get_func_expr's call in FROM: a user function qualified when
