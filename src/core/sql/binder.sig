@@ -16583,9 +16583,12 @@ pub fn Binder(comptime config: types.Config) type {
                     // (typeIsOfTypedTable; the layouts are the same).
                     if (n.typmod > 0 and typedTableType(context, @intCast(n.typmod)) == @as(u32, @intCast(typmod)))
                         return recordCastNode(context, id, .record, typmod);
-                    if (n.typmod > 0 and !(mode == .explicit and rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod))))
+                    // A child table's row converts to an ancestor's in
+                    // any context (coerce_type: typeInheritsFrom).
+                    const inherits = n.typmod > 0 and rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod));
+                    if (n.typmod > 0 and !inherits)
                         return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
-                    if (mode != .explicit) return error.TypeMismatch;
+                    if (mode != .explicit and !inherits) return error.TypeMismatch;
                     return recordCastNode(context, id, .record, typmod);
                 },
                 else => {
@@ -16605,6 +16608,24 @@ pub fn Binder(comptime config: types.Config) type {
             const pool = context.rel_options orelse return 0;
             const text = RS.find(pool.find(relation), RS.of_type_key) orelse return 0;
             return std.fmt.parseInt(u32, text, 10) catch 0;
+        }
+
+        /// Adds the row types of `table`'s ancestors to the free slots of
+        /// `out` (nearest first; the ones past its capacity are left out).
+        fn ancestorRowTypes(context: *const Context, table: *const S.Table, out: []u32, depth: usize) void {
+            if (depth > 32) return;
+            var oids: [1 + S.more_parent_capacity]u32 = undefined;
+            const parents = S.parentsOf(table, &oids);
+            for (parents) |parent| {
+                const row_type = row_types.rowTypeOf(parent);
+                for (out) |*target| {
+                    if (target.* == row_type) break;
+                    if (target.* != 0) continue;
+                    target.* = row_type;
+                    break;
+                }
+            }
+            for (parents) |parent| if (visibleOid(context, parent)) |slot| ancestorRowTypes(context, &context.tables[slot], out, depth + 1);
         }
 
         /// Whether row type `from` is a table's whose ancestors include the
@@ -18333,6 +18354,9 @@ pub fn Binder(comptime config: types.Config) type {
                         target.* = of_type;
                         break;
                     };
+                    // A child table's row to its ancestors' row types.
+                    if (row_types.relationOfRowType(@intCast(value_node.typmod))) |relation| if (visibleOid(context, relation)) |slot|
+                        ancestorRowTypes(context, &context.tables[slot], &supplied[position].implicit_to, 0);
                 }
             }
             var best: ?usize = null;
@@ -29740,6 +29764,21 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         if (merged_existing) continue;
                     }
+                    // A NOT NULL constraint the statement adds by name comes
+                    // before the key's own (transformIndexConstraints keeps
+                    // an explicitly named one).
+                    if (definition.kind == .primary) for (context.pool.namesOf(definition.columns)) |ident| {
+                        const key = toName(context, ident);
+                        const at = alterColumn(out, key.slice()) orelse continue;
+                        if (out.columns[at].not_null) continue;
+                        for (context.pool.actionsOf(alter.actions)) |*other| {
+                            if (other.* != .add_not_null) continue;
+                            const element = &other.add_not_null;
+                            if (element.name == null or element.no_inherit or element.not_valid or !types.same(toName(context, element.column).slice(), key.slice())) continue;
+                            try setNotNull(context, alter.only, &context.tables[found.slot], out, at, toName(context, element.name.?), false, false, .add);
+                            break;
+                        }
+                    };
                     // Bound in place (a failure fails the statement); only
                     // the NOT NULL flags are kept to see which it sets.
                     const added = out.constraint_count;
@@ -29826,7 +29865,7 @@ pub fn Binder(comptime config: types.Config) type {
                         var parent_oids: [1 + S.more_parent_capacity]u32 = undefined;
                         if (parentsGiveNotNull(context, S.parentsOf(entry, &parent_oids), column.name.slice()))
                             return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
-                        if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
+                        if (inPrimaryKey(out, position)) return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is in a primary key", .{out.columns[position].name.slice()}).raise();
                         switch (column.default_kind) {
                             .identity_always, .identity_by_default => return error.Syntax,
                             else => {},

@@ -4682,6 +4682,8 @@ pub fn Database(comptime config: Config) type {
         /// items keep the lines (.hold), the last one sends them before
         /// its sql_drop / ddl_command_end triggers fire (.last).
         cascade_hold: enum(u8) { none, hold, last } = .none,
+        /// The running DROP list wrote its relations' cascade lines.
+        cascade_planned: bool = false,
         cascade_bytes: [config.message_bytes]u8 = undefined,
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
@@ -10131,6 +10133,7 @@ pub fn Database(comptime config: Config) type {
             self.cascade_hold = .hold;
             defer {
                 self.cascade_hold = .none;
+                self.cascade_planned = false;
                 self.cascade_count = 0;
                 self.cascade_used = 0;
             }
@@ -10225,6 +10228,7 @@ pub fn Database(comptime config: Config) type {
                                 self.clearMessages();
                                 self.cascade_count = 0;
                                 self.cascade_used = 0;
+                                self.cascade_planned = false;
                                 if (reversed) last_run = true;
                                 reversed = !reversed;
                                 started = false;
@@ -10243,6 +10247,7 @@ pub fn Database(comptime config: Config) type {
                     if (!progress) {
                         if (restrict) {
                             restrict = false;
+                            self.cascade_planned = self.noteListCascade(slot, source, list, &done);
                             continue;
                         }
                         break;
@@ -16197,6 +16202,15 @@ pub fn Database(comptime config: Config) type {
                     if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
                 }
             }
+            // RememberAllDependentForRebuilding: a partition key reading a
+            // field of the row type depends on the column itself (elog).
+            for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, origin| {
+                if (origin >= source.column_count) continue;
+                const old = &source.columns[origin];
+                if (column.data_type == old.data_type and column.typmod == old.typmod) continue;
+                if (self.partitionKeyField(source, old.name.slice(), snap)) |user|
+                    return self.raiseWith(error.InternalError).message("unexpected object depending on column: table {s}", .{self.tables[user].name.slice()}).raise();
+            }
             if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type) != null) {
                 if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
                     const table = &self.tables[user.table];
@@ -16211,6 +16225,31 @@ pub fn Database(comptime config: Config) type {
                 const user = self.typeExpressionUser(row_type, source.name.slice(), source.namespace, snap);
                 if (user.len != 0) return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because {s} uses its row type", .{ source.name.slice(), user.slice() }).raise();
             }
+        }
+
+        /// The table whose partition key selects field `field` from a value
+        /// cast to `source`'s row type.
+        fn partitionKeyField(self: *const Self, source: *const S.Table, field: []const u8, snap: Snapshot) ?usize {
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind != 'p') continue;
+                var keys = std.mem.splitScalar(u8, self.tables[relation.slot].partition.expressions.slice(), 0);
+                while (keys.next()) |key| {
+                    if (!self.namesType(key, source.name.slice(), source.namespace)) continue;
+                    var tokens: lexer.Tokenizer = .{ .source = key, .text_limit = std.math.maxInt(usize) };
+                    var closed = false;
+                    var selecting = false;
+                    while (true) {
+                        const token = tokens.next() catch break;
+                        if (token.kind == .end) break;
+                        if (selecting and types.same(token.raw(key), field)) return relation.slot;
+                        selecting = closed and token.kind == .symbol and token.symbol == .dot;
+                        closed = token.kind == .symbol and token.symbol == .rparen;
+                    }
+                }
+            }
+            return null;
         }
 
         /// find_composite_type_dependencies' stored expressions: the object
@@ -16261,6 +16300,18 @@ pub fn Database(comptime config: Config) type {
                     while (parts.next()) |part| names = names or self.namesType(part, name, namespace);
                     if (!names) continue;
                     self.callerLine(&out, "index {s}", .{index.name.slice()});
+                    return out;
+                }
+            }
+            // An extended statistics expression whose value has the type
+            // inside (its datums are stored), or that names it.
+            for (&self.catalog_objects.items) |*object| {
+                if (object.kind != .statistics or !O.visible(object, snap)) continue;
+                const slot = self.visibleTableSlot(object.target, snap) orelse continue;
+                var parts = object.statisticsExpressions();
+                while (parts.next()) |part| {
+                    if (!self.namesType(part, name, namespace) and !self.expressionYields(part, oid, &self.tables[slot], snap)) continue;
+                    self.callerLine(&out, "statistics object {s}", .{object.name.slice()});
                     return out;
                 }
             }
@@ -16351,7 +16402,14 @@ pub fn Database(comptime config: Config) type {
                     }
                     return false;
                 },
-                else => return false,
+                else => {
+                    // Any other form (an array, ROW, COALESCE, ...): the type
+                    // it has, or one inside it.
+                    const scope = self.writerScope();
+                    const typed = self.deparseExpressionType(&scope, table, text) orelse return false;
+                    const nested = if ((typed.oid == types.record_array_oid or typed.oid == types.record_oid) and typed.typmod > 0) @as(u32, @intCast(typed.typmod)) else typed.oid;
+                    return self.rowTypeReaches(nested, oid, snap) catch true;
+                },
             }
         }
 
@@ -32736,7 +32794,7 @@ pub fn Database(comptime config: Config) type {
         /// base type's; round 4, ddl lane) or derived from its kind.
         fn typeRowIo(sink: *X.RowSink, cells: []const Cell, given: ?catalog_module.TypeIo) Error!void {
             if (cells.len != catalog_module.pg_type_base_columns) return error.InternalError;
-            var row: [catalog_module.pg_type_base_columns + 11]Cell = undefined;
+            var row: [catalog_module.pg_type_base_columns + 12]Cell = undefined;
             @memcpy(row[0..cells.len], cells);
             const oid: u32 = if (cells[0] == .integer) @intCast(cells[0].integer) else 0;
             const kind: u8 = if (cells[4] == .pg_internal_char) cells[4].pg_internal_char else 'b';
@@ -32764,8 +32822,9 @@ pub fn Database(comptime config: Config) type {
             };
             if (kind == 'd') io.byval = io.byval and length > 0;
             // regproc columns: their functions' names on output.
-            row[cells.len..][0..11].* = .{ .{ .regproc = io.receive }, .{ .regproc = io.send }, .{ .regproc = io.output }, .{ .regproc = io.modin }, .{ .regproc = io.modout }, .{ .regproc = io.analyze },
-                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), .{ .regproc = io.subscript }, boolCell(io.preferred) };
+            row[cells.len..][0..12].* = .{ .{ .regproc = io.receive }, .{ .regproc = io.send }, .{ .regproc = io.output }, .{ .regproc = io.modin }, .{ .regproc = io.modout }, .{ .regproc = io.analyze },
+                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), .{ .regproc = io.subscript }, boolCell(io.preferred),
+                if (kind == 'd') cells[catalog_module.pg_type_base_columns - 1] else .null_value };
             return sink.add(&row);
         }
 
@@ -36973,6 +37032,63 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// The `drop cascades to` lines of the listed relations still to
+        /// drop, which performMultipleDeletions plans together: the
+        /// dependents of the first listed one come first, and one reached
+        /// from it is not reached again. False (each item then notes its
+        /// own) when the list names something else than relations.
+        noinline fn noteListCascade(self: *Self, slot: u16, source: []const u8, list: *const DropList, done: []const bool) bool {
+            const snap = self.routineSnapshot(slot, false);
+            var tokens: lexer.Tokenizer = .{ .source = source[0..list.head_end], .text_limit = config.text_bytes, .dialect = .postgres };
+            _ = tokens.next() catch return false;
+            const kind = tokens.next() catch return false;
+            const kind_text = kind.raw(source[0..list.head_end]);
+            if (!types.keyword(kind_text, "table") and !types.keyword(kind_text, "view") and !types.keyword(kind_text, "materialized")) return false;
+            var roots: [config.drop_list_items]u32 = undefined;
+            var root_count: usize = 0;
+            for (list.items[0..list.count], done[0..list.count]) |span, gone| {
+                if (gone) continue;
+                const text = source[span[0]..span[1]];
+                var parts: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes, .dialect = .postgres };
+                var names: [2]Name = undefined;
+                var count: usize = 0;
+                while (true) {
+                    const token = parts.next() catch return false;
+                    if (token.kind == .end) break;
+                    if (token.kind == .symbol and token.symbol == .dot) continue;
+                    if ((token.kind != .word and token.kind != .quoted_word) or count == names.len) return false;
+                    const raw = token.raw(text);
+                    if (raw.len > config.name_bytes) return false;
+                    names[count] = literalName(raw);
+                    if (token.kind == .word) for (names[count].bytes[0..names[count].len]) |*byte| {
+                        byte.* = types.lower(byte.*);
+                    };
+                    count += 1;
+                }
+                if (count == 0) return false;
+                const namespace = (self.relationNamespace(self.session.role, if (count == 2) names[0].slice() else null, names[count - 1].slice(), snap) catch return false) orelse return false;
+                const found = self.catalog.findIn(namespace, names[count - 1].slice(), snap) orelse return false;
+                if (found.kind == 'S') return false;
+                roots[root_count] = @intCast(found.slot);
+                root_count += 1;
+            }
+            var relations: [K.relation_rows]K.Found = undefined;
+            const relation_count = self.catalog.visibleRelations(snap, &relations);
+            var plan: CascadePlan = .{};
+            for (roots[0..root_count]) |root| {
+                if (plan.done.isSet(root)) continue;
+                if (!self.planCascade(&plan, root, 0, relations[0..relation_count], snap)) return false;
+            }
+            var position = plan.len;
+            while (position > 0) {
+                position -= 1;
+                const entry = plan.order[position];
+                if (entry.ref == 0 and std.mem.indexOfScalar(u32, roots[0..root_count], entry.slot) != null) continue;
+                self.noteCascadeEntry(&plan, entry, snap);
+            }
+            return true;
+        }
+
         /// DROP TABLE (RESTRICT) of a partition whose partitioned
         /// ancestor a foreign key references: the key's clone on the
         /// partition depends on it, reported as the parent constraint
@@ -37037,7 +37153,7 @@ pub fn Database(comptime config: Config) type {
             // read it and inheritance children / partitions. RESTRICT is
             // 2BP01; CASCADE drops the views and children and removes the
             // foreign keys from the referencing tables.
-            if (cascade and chain == null) link.planned = self.noteTableCascade(index, snap);
+            if (cascade and chain == null) link.planned = self.cascade_planned or self.noteTableCascade(index, snap);
             var relations: [K.relation_rows]K.Found = undefined;
             const relation_count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..relation_count]) |found| {
@@ -48554,7 +48670,15 @@ pub fn Database(comptime config: Config) type {
         /// Schemas unqualified relation names search: the routine path and
         /// the session's temporary schema (F531).
         fn relationPath(self: *const Self, snap: Snapshot, out: *[relation_path_capacity]u32) usize {
-            return self.schemaSearchPath(snap, self.ownTempNamespace(), out);
+            var count = self.schemaSearchPath(snap, self.ownTempNamespace(), out);
+            // Relations moved into pg_catalog (allow_system_table_mods) are
+            // always on the path. Searched last: no name costs more unless
+            // the listed schemas miss it.
+            if (count != out.len) {
+                out[count] = catalog_module.catalog_namespace;
+                count += 1;
+            }
+            return count;
         }
 
         /// The first schema of the search path holding a relation (table,
@@ -49993,7 +50117,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else if (definition.return_oid == types.record_array_oid) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;

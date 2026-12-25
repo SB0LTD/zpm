@@ -227,6 +227,8 @@ const pg_type_columns = [_]ViewColumn{
     col("typmodin", .regproc),   col("typmodout", .regproc), col("typanalyze", .regproc),
     col("typalign", .pg_internal_char), col("typbyval", .boolean), col("typndims", .int4),
     col("typsubscript", .regproc), col("typispreferred", .boolean),
+    // A domain's DEFAULT as an expression (typdefault keeps its text).
+    nodeTree("typdefaultbin"),
 };
 /// The columns every pg_type row producer writes before typeRow adds the
 /// I/O columns (U-06).
