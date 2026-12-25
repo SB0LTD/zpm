@@ -79,7 +79,6 @@ pub const Chip = struct {
     context: u64 = 0,
     closed: u16 = 0,
     commands_done: u8 = 0,
-    frames_done: u8 = 0,
     /// Commands in the order they came: group << 8 | command.
     log: [512]u16 = undefined,
     log_len: usize = 0,
@@ -89,9 +88,13 @@ pub const Chip = struct {
     station: bool = false,
     associated: bool = false,
     gathering: bool = false,
-    queue: bool = false,
-    tfds: u64 = 0,
-    byte_counts: u64 = 0,
+    queues: [2]Queue = .{ .{}, .{} },
+    /// The access point's record as last told (flags), and the rates.
+    station_flags: u32 = 0,
+    rates: [28]u8 = @splat(0),
+    qos_flags: u32 = 0,
+    /// Frames from the air were several in one: which part the next is.
+    part: ?u8 = null,
     pairwise: ?[16]u8 = null,
     group: [4]?[16]u8 = @splat(null),
     scan_channels: [67]u8 = undefined,
@@ -104,7 +107,8 @@ pub const Chip = struct {
     mute: ?u16 = null,
     pack: bool = false,
 
-    const queue_id = 1;
+    /// Without a class (1), and best effort (2).
+    const Queue = struct { on: bool = false, tfds: u64 = 0, byte_counts: u64 = 0, done: u32 = 0 };
     const rx_at = 292 * 4096;
 
     pub fn memory(self: *Chip) Memory {
@@ -197,14 +201,13 @@ pub const Chip = struct {
         }
         c.closed = 0;
         c.commands_done = 0;
-        c.frames_done = 0;
         c.phy = 0;
         c.mac = false;
         c.binding = false;
         c.station = false;
         c.associated = false;
         c.gathering = false;
-        c.queue = false;
+        c.queues = .{ .{}, .{} };
         c.pairwise = null;
         c.group = @splat(null);
         c.running = true;
@@ -252,18 +255,26 @@ pub const Chip = struct {
     /// decrypted, the CCMP header still there.
     pub fn air(c: *Chip, frame: []const u8, channel: u8, dbm: u8, pn: ?u48) void {
         var b: [2048]u8 = @splat(0);
-        var len = frame.len;
+        const class = frame[0] & 0x8c == 0x88;
+        const hl: usize = if (class) 26 else 24;
+        const pad: usize = if (class) 2 else 0; // (after the CCMP header)
+        var len = frame.len + pad;
         var status: u32 = 3;
-        @memcpy(b[48..72], frame[0..24]);
+        if (class) b[3] |= 0x20;
+        if (c.part) |part| {
+            b[3] |= 0x40;
+            b[4] = part;
+        }
+        @memcpy(b[48..][0..hl], frame[0..hl]);
         if (pn) |n| {
             status |= 0x200 | 0x840;
             b[49] |= 0x40;
-            put16(&b, 72, @truncate(n));
-            b[75] = 0x20;
-            put32(&b, 76, @intCast(n >> 16));
-            @memcpy(b[80..][0 .. frame.len - 24], frame[24..]);
+            put16(&b, 48 + hl, @truncate(n));
+            b[51 + hl] = 0x20;
+            put32(&b, 52 + hl, @intCast(n >> 16));
             len += 8;
-        } else @memcpy(b[72..][0 .. frame.len - 24], frame[24..]);
+        }
+        @memcpy(b[48 + len - (frame.len - hl) ..][0 .. frame.len - hl], frame[hl..]);
         put16(&b, 0, @intCast(len));
         put32(&b, 12, status);
         b[32] = dbm;
@@ -373,6 +384,7 @@ pub const Chip = struct {
                     c.associated = false;
                 } else {
                     std.debug.assert(c.mac and c.station);
+                    c.qos_flags = get32(b, 56);
                     c.associated = get32(b, 136) != 0;
                     if (!c.associated) std.debug.assert(!c.gathering and get32(b, 100) == 0);
                 }
@@ -384,18 +396,28 @@ pub const Chip = struct {
             0x118 => {
                 std.debug.assert(c.binding and c.station == (b[0] == 1));
                 c.station = true;
+                if (get32(b, 24) & 1 << 12 == 0) c.station_flags = get32(b, 20);
+                std.debug.assert(get32(b, 20) & ~get32(b, 24) == 0);
                 put32(&out, 0, 1);
             },
             0x517 => {
                 std.debug.assert(c.station);
-                c.queue = get32(b, 0) == 0;
-                if (c.queue) {
-                    std.debug.assert(b[8] == 15 and get32(b, 16) == 5);
-                    c.byte_counts = get64(b, 20);
-                    c.tfds = get64(b, 28);
+                const which: usize = switch (b[8]) {
+                    15 => 0,
+                    0 => 1,
+                    else => unreachable,
+                };
+                const q = &c.queues[which];
+                std.debug.assert(q.on == (get32(b, 0) == 1));
+                q.on = !q.on;
+                if (q.on) {
+                    std.debug.assert(get32(b, 16) == 5);
+                    q.byte_counts = get64(b, 20);
+                    q.tfds = get64(b, 28);
+                    std.debug.assert(q.byte_counts != c.queues[1 - which].byte_counts and q.tfds != c.queues[1 - which].tfds);
                 }
-                put16(&out, 0, queue_id);
-                put16(&out, 4, c.frames_done);
+                put16(&out, 0, @intCast(which + 1));
+                put16(&out, 4, @truncate(q.done & 255));
                 n = 8;
             },
             0x1d1 => c.gathering = switch (get32(b, 0)) {
@@ -404,7 +426,7 @@ pub const Chip = struct {
                 else => unreachable,
             },
             0x119 => {
-                std.debug.assert(c.station and !c.queue and c.pairwise == null and !c.associated);
+                std.debug.assert(c.station and !c.queues[0].on and !c.queues[1].on and c.pairwise == null and !c.associated);
                 c.station = false;
             },
             0x305 => if (get32(b, 4) == 1) {
@@ -422,6 +444,7 @@ pub const Chip = struct {
                 std.debug.assert((place.* == null) == (key != null));
                 place.* = key;
             },
+            0x50f => c.rates = b[0..28].*,
             else => {},
         }
         c.packet(group, op, index, 0, out[0..n]);
@@ -435,29 +458,33 @@ pub const Chip = struct {
     }
 
     fn frames(c: *Chip, queue: u32, until: u8) void {
-        std.debug.assert(queue == queue_id and c.queue);
-        while (c.frames_done != until) {
-            const tfds: [*]const [256]u8 = @ptrFromInt(c.tfds);
+        const q = &c.queues[queue - 1];
+        std.debug.assert(q.on);
+        while (q.done & 255 != until) {
+            const tfds: [*]const [256]u8 = @ptrFromInt(q.tfds);
             var buf: [2048]u8 = undefined;
-            const b = gather(&tfds[c.frames_done], &buf);
+            const b = gather(&tfds[q.done & 255], &buf);
             const len = get16(b, 4);
-            std.debug.assert(b[0] == 0x1c and b[2] == c.frames_done and b[3] == queue_id and b.len == 24 + @as(usize, len));
-            std.debug.assert(get16(b, 6) == 0x0c00);
-            const counts: [*]const u16 = @ptrFromInt(c.byte_counts);
-            std.debug.assert(counts[c.frames_done] == (len + 3) / 4);
+            const class = queue == 2;
+            const hl: usize = if (class) 26 else 24;
+            const pad: usize = if (class) 2 else 0;
+            std.debug.assert(b[0] == 0x1c and b[2] == q.done & 255 and b[3] == queue and b.len == 24 + pad + len);
+            std.debug.assert(class == (b[24] & 0x8c == 0x88) and get16(b, 6) == @as(u16, if (class) 0x2d00 else 0x0c00));
+            const counts: [*]const u16 = @ptrFromInt(q.byte_counts);
+            std.debug.assert(counts[q.done & 255] == (len + 3) / 4);
             const own_rate = get32(b, 8) & 1 != 0;
             const encrypt = get32(b, 8) & 2 == 0;
             std.debug.assert(own_rate == (get32(b, 20) != 0));
             if (own_rate) std.debug.assert(get32(b, 20) == @as(u32, if (c.phy > 14) 0x4100 else 0x4000));
             std.debug.assert(encrypt == (b[25] & 0x40 != 0));
             if (encrypt) std.debug.assert(c.pairwise != null);
-            c.frames_done +%= 1;
+            q.done = (q.done + 1) & 4095;
             var r: [48]u8 = @splat(0);
             r[0] = 1;
             r[40] = 1;
-            put32(&r, 44, c.frames_done);
-            c.packet(1, 0x1c, b[2], queue_id, &r);
-            if (c.sent) |f| f(b[24..48], b[48..], encrypt);
+            put32(&r, 44, q.done);
+            c.packet(1, 0x1c, b[2], @intCast(queue), &r);
+            if (c.sent) |f| f(b[24..][0..hl], b[24 + hl + pad ..], encrypt);
         }
     }
 };

@@ -128,7 +128,7 @@ test "an access point's whole life, on both bands, twice" {
     for ([_]u8{ 6, 44, 6 }) |channel| {
         try device.attach(testLink(channel, 0));
         device.poll();
-        try expect(chip.phy == channel and chip.queue and device.protection == .held);
+        try expect(chip.phy == channel and chip.queues[0].on and !chip.queues[1].on and device.protection == .held);
         const h = [_]u8{0xb0} ++ [_]u8{0} ** 23;
         try expect(device.send(&h, .{ &.{ 0, 0, 1 }, &.{ 0, 0, 0 } }, false));
         try expect(frame_header[0] == 0xb0 and frame_len == 6 and frame_body[2] == 1 and !frame_encrypted);
@@ -153,6 +153,44 @@ test "an access point's whole life, on both bands, twice" {
         try expect(chip.phy == 0 and !chip.mac and !chip.station and chip.pairwise == null and chip.group[2] == null);
         try expect(!device.send(&h, .{ &.{}, &.{} }, false));
     }
+}
+
+const n_ap = [_]u8{ 45, 26, 0xef, 0x09, 0x17, 0xff, 0xff } ++ [_]u8{0} ** 21 ++ [_]u8{ 61, 22, 44, 0, 3 } ++ [_]u8{0} ** 19;
+const wmm_ap = [_]u8{ 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0x8a, 0, 0x03, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0, 0x62, 0x32, 0x2f, 0 };
+
+test "802.11n: said by the access point, told to the firmware, frames with a class" {
+    try setup();
+    try device.start(&firmware);
+    chip.sent = onSent;
+    var e = wifi.Bss.parse(beacon(&([_]u8{ 0, 2, 'h', 'i' } ++ wifi.rates_5 ++ n_ap ++ wmm_ap ++ psk), 0x11, 44)).?;
+    try expect(e.wmm and e.ht.?.capability == 0x09ef and e.ht.?.ampdu == 0x17 and e.ht.?.mcs[1] == 0xff and e.ht.?.protect);
+    try expect(e.turns[1].aifs == 7 and e.turns[3].min == 3 and e.turns[3].max == 7 and e.turns[3].txop == 1504 and e.turns[2].txop == 3008);
+    e.timing.dtim_period = 1;
+    for (0..2) |_| {
+        try device.attach(e.link(device.mac, 0));
+        try expect(chip.queues[0].on and chip.queues[1].on);
+        try device.associated(e.link(device.mac, 5));
+        try expect(chip.station_flags == 1 << 28 | 3 << 19 | 5 << 23 and chip.qos_flags == 3);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 1, 3, 1, 0, 0, 0xf0, 0x0f, 0xff, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0xff, 0x0e, 0, 0 }, &chip.rates);
+        try device.installKey(0, false, @splat(7));
+        // Past the firmware's count of 4096, both queues in turn.
+        for (0..4500) |i| {
+            const d = [_]u8{ 0x88, 0x41 } ++ [_]u8{0} ** 24;
+            const body = [_]u8{@truncate(i)} ** 1400;
+            try expect(device.send(&d, .{ body[0..8], body[8 .. 8 + i % 1300] }, false));
+            try expect(frame_encrypted and frame_len == 8 + i % 1300 and frame_body[7] == @as(u8, @truncate(i)));
+            const h = [_]u8{0xd0} ++ [_]u8{0} ** 23;
+            if (i % 7 == 0) try expect(device.send(&h, .{ &.{1}, &.{} }, true));
+            if (i % 100 == 99) device.poll();
+        }
+        device.poll();
+        try expect(device.queued() == 0);
+        try device.detach(e.link(device.mac, 5));
+        try expect(!chip.queues[0].on and !chip.queues[1].on);
+    }
+    // Without WMM there is no 802.11n.
+    e.wmm = false;
+    try expect(e.link(device.mac, 0).ht == null);
 }
 
 test "a queue nobody empties fills up and refuses, without losing count" {
@@ -196,6 +234,16 @@ test "received frames: plain, decrypted, several to a buffer, 2000 in a row" {
         const m = heard orelse return error.TestUnexpectedResult;
         try expect(m.rssi == -60 and m.channel == 36 and m.encrypted == (pn != null) and m.pn == pn orelse 0);
         try std.testing.expectEqualSlices(u8, f[24..], m.body);
+        try expect(m.part == null);
+    }
+    // With a traffic class: two bytes longer, two of filling.
+    f[0] = 0x88;
+    for ([_]?u48{ null, 77 }) |pn| {
+        chip.part = if (pn == null) null else 3;
+        chip.air(&f, 36, 60, pn);
+        device.poll();
+        try expect(heard.?.header.len == 26 and heard.?.part == @as(?u7, if (pn == null) null else 3));
+        try std.testing.expectEqualSlices(u8, f[26..], heard.?.body);
     }
 }
 
@@ -254,7 +302,7 @@ test "beacons: names, bands, timing and what can be joined" {
     bad[4 + 7] = 2; // TKIP group key
     try expect(wifi.Bss.parse(beacon(&bad, 0x11, 6)).?.security == .unsupported);
     // Every cut, and every length byte wrong: no read past the end.
-    const whole = name ++ psk;
+    const whole = name ++ psk ++ n_ap ++ wmm_ap;
     for (0..whole.len) |n| _ = wifi.Bss.parse(beacon(whole[0..n], 0x11, 6));
     for (0..whole.len) |i| for ([_]u8{ 0, 1, 254, 255 }) |v| {
         var m = whole;
