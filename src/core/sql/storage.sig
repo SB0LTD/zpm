@@ -805,11 +805,100 @@ pub fn Storage(comptime config: types.Config) type {
             /// ddl lane): kept in `expression` as a little-endian u16 per
             /// column (these kinds have no expression of their own).
             pub fn includeColumns(self: *const Constraint, out: *[key_capacity]ColumnNumber) []const ColumnNumber {
-                if (self.kind != .unique and self.kind != .primary) return out[0..0];
-                const bytes = self.expression.slice();
+                const bytes = switch (self.kind) {
+                    .unique, .primary => self.expression.slice(),
+                    .exclusion => self.exclusionParts().includes,
+                    else => return out[0..0],
+                };
                 const count = @min(bytes.len / 2, key_capacity);
                 for (0..count) |position| out[position] = @intCast(@as(u16, bytes[2 * position]) | (@as(u16, bytes[2 * position + 1]) << 8));
                 return out[0..count];
+            }
+
+            /// Renumbers INCLUDE column `slot` (includeColumns' order).
+            pub fn setIncludeColumn(self: *Constraint, slot: usize, column: usize) void {
+                const at = 2 * slot + @as(usize, if (self.kind == .exclusion) exclusion_header else 0);
+                const number: u16 = @intCast(column);
+                self.expression.bytes[at] = @truncate(number);
+                self.expression.bytes[at + 1] = @truncate(number >> 8);
+            }
+
+            /// An EXCLUDE constraint's index definition (round 20), kept in
+            /// `expression`: the access method (index_catalog.Method + 1,
+            /// 0x80: hash), the INCLUDE count, the expressions' length (u16),
+            /// the INCLUDE columns (a u16 each), the expression elements'
+            /// texts (NUL-separated, a key column `expression_key` each) and
+            /// the WHERE predicate's text. Empty (a definition logged before
+            /// round 20, a WITHOUT OVERLAPS key): gist over plain columns.
+            pub const ExclusionParts = struct {
+                method: u8 = 2,
+                hash: bool = false,
+                includes: []const u8 = "",
+                expressions: []const u8 = "",
+                predicate: []const u8 = "",
+
+                /// Neither expressions nor a predicate: the check compares
+                /// stored columns only.
+                pub fn plain(self: *const ExclusionParts) bool {
+                    return self.expressions.len == 0 and self.predicate.len == 0;
+                }
+
+                pub fn same(self: *const ExclusionParts, other: *const ExclusionParts) bool {
+                    return self.method == other.method and self.hash == other.hash and
+                        mem.eql(u8, self.expressions, other.expressions) and mem.eql(u8, self.predicate, other.predicate);
+                }
+            };
+            const exclusion_header = 4;
+
+            pub fn exclusionParts(self: *const Constraint) ExclusionParts {
+                if (self.kind != .exclusion or self.period != 0) return .{};
+                return parseExclusion(self.expression.slice()) orelse .{};
+            }
+
+            fn parseExclusion(text: []const u8) ?ExclusionParts {
+                if (text.len < exclusion_header or text[0] & 0x7f == 0) return null;
+                const included = @as(usize, text[1]) * 2;
+                const written = @as(usize, text[2]) | (@as(usize, text[3]) << 8);
+                const rest = text[exclusion_header..];
+                if (included + written > rest.len) return null;
+                return .{ .method = (text[0] & 0x7f) - 1, .hash = text[0] & 0x80 != 0, .includes = rest[0..included], .expressions = rest[included..][0..written], .predicate = rest[included + written ..] };
+            }
+
+            /// Stores the index definition; TextCapacity when it does not fit.
+            pub fn setExclusion(self: *Constraint, parts: *const ExclusionParts) Error!void {
+                const length = exclusion_header + parts.includes.len + parts.expressions.len + parts.predicate.len;
+                // The parts may stand in this very text.
+                var out: V.Text = .{};
+                if (length > config.text_bytes or parts.expressions.len > 0xffff) return error.TextCapacity;
+                out.bytes[0] = (parts.method + 1) | @as(u8, if (parts.hash) 0x80 else 0);
+                out.bytes[1] = @intCast(parts.includes.len / 2);
+                out.bytes[2] = @truncate(parts.expressions.len);
+                out.bytes[3] = @truncate(parts.expressions.len >> 8);
+                var at: usize = exclusion_header;
+                for ([_][]const u8{ parts.includes, parts.expressions, parts.predicate }) |piece| {
+                    @memcpy(out.bytes[at..][0..piece.len], piece);
+                    at += piece.len;
+                }
+                out.len = @intCast(length);
+                self.expression = out;
+            }
+
+            /// Whether a logged EXCLUDE text is well formed over a table of
+            /// `column_count` columns: one expression per expression key.
+            pub fn validExclusion(self: *const Constraint, column_count: usize) bool {
+                var wanted: usize = 0;
+                for (self.keyColumns()) |column| wanted += @intFromBool(column == expression_key);
+                if (self.expression.len == 0) return wanted == 0;
+                const parts = (if (self.period != 0) null else parseExclusion(self.expression.slice())) orelse return false;
+                if (parts.method >= 5 or (parts.hash and parts.method != 0)) return false;
+                if (parts.includes.len / 2 + self.column_count > key_capacity) return false;
+                var position: usize = 0;
+                while (position < parts.includes.len) : (position += 2) {
+                    if ((@as(usize, parts.includes[position]) | (@as(usize, parts.includes[position + 1]) << 8)) >= column_count) return false;
+                }
+                var written: usize = if (parts.expressions.len == 0) 0 else 1;
+                for (parts.expressions) |byte| written += @intFromBool(byte == 0);
+                return written == wanted;
             }
         };
 
@@ -947,9 +1036,29 @@ pub fn Storage(comptime config: types.Config) type {
             /// (index_catalog.Opclass; 0: the type's default).
             opclasses: [key_capacity]u8 = @splat(0),
 
-            /// A catalog-only index (gin, gist, brin, spgist).
+            /// `method` bit of an index a failed CREATE INDEX / REINDEX
+            /// CONCURRENTLY left behind (indisvalid and indisready false):
+            /// a definition without entries, neither planned nor enforced,
+            /// until REINDEX builds it.
+            pub const invalid_bit: u8 = 8;
+
+            /// A catalog-only index (gin, gist, brin, spgist, or invalid).
             pub fn catalogOnly(self: *const Index) bool {
                 return self.method != 0;
+            }
+
+            pub fn invalid(self: *const Index) bool {
+                return self.method & invalid_bit != 0;
+            }
+
+            /// The access method alone (index_catalog.Method).
+            pub fn accessMethod(self: *const Index) u8 {
+                return self.method & ~invalid_bit;
+            }
+
+            /// A unique index writes are checked against.
+            pub fn enforced(self: *const Index) bool {
+                return self.unique and !self.invalid();
             }
 
             pub fn keyColumns(self: *const Index) []const ColumnNumber {
@@ -1558,7 +1667,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// columns by name with their options and classes, INCLUDE
         /// columns, expressions and predicate.
         pub fn sameIndex(at: []const V.Column, a: *const Index, bt: []const V.Column, b: *const Index) bool {
-            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.method != b.method) return false;
+            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.accessMethod() != b.accessMethod()) return false;
             if (a.key_count != b.key_count or a.include_count != b.include_count) return false;
             for (a.keyColumns(), b.keyColumns(), a.options[0..a.key_count], b.options[0..b.key_count], a.opclasses[0..a.key_count], b.opclasses[0..b.key_count]) |ak, bk, ao, bo, ac, bc| {
                 if (ao != bo or ac != bc) return false;
@@ -1905,7 +2014,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether every allocated version of `table` fits an ordered
         /// index entry of `index` (CREATE INDEX over existing rows).
         pub fn keysFit(table: *const Table, index: *const Index) bool {
-            if (index.hash) return true;
+            if (index.hash or index.invalid()) return true;
             var row_scratch: VersionRowScratch = undefined;
             for (0..table.version_high) |version| {
                 if (table.versions[version].rowLink() == 0) continue;
@@ -6146,7 +6255,15 @@ pub fn Storage(comptime config: types.Config) type {
             table.version_used -= 1;
         }
 
+        /// A row slot past the high-water mark, a freed one once the
+        /// directory is full. An empty directory restarts at slot 0 (the
+        /// slots of a rolled-back INSERT), so rows keep insertion order; a
+        /// table with published scan slots keeps them.
         pub fn allocRow(table: *Table, rowid: u64) u32 {
+            if (table.row_used == 0 and table.row_high != 0 and table.scan_high == 0) {
+                table.row_free = 0;
+                exclusive.publishWord(usize, &table.row_high, 0);
+            }
             var slot: u32 = @intCast(table.row_high);
             const fresh = !(table.row_high == table.rows.len and table.row_free != 0);
             if (!fresh) {

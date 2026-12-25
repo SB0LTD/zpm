@@ -4524,19 +4524,71 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("EXCLUDE")) {
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .exclusion };
                 if (try self.takeWord("USING")) {
-                    _ = try self.accessMethod(true);
+                    const ident = try self.identifier();
+                    var buffer: [64]u8 = undefined;
+                    const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
+                    if (types.same(method, "hash")) out.method = 0x81 else {
+                        const known = index_catalog.methodByName(method) orelse return error.UndefinedObject;
+                        // amgettuple: gin and brin have none (DefineIndex).
+                        if (known == .gin or known == .brin) return error.UnsupportedStatement;
+                        out.method = @intFromEnum(known) + 1;
+                    }
                 }
                 try self.expectSymbol(.lparen);
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    const column = try self.identifier();
+                    // ExclusionConstraintElem: an index_elem WITH operator.
+                    const open_at = self.tokenStart();
+                    var tag: u8 = 0;
+                    const column: ast.Ident = element: {
+                        const next = try self.peek();
+                        if (try self.takeSymbol(.lparen)) {
+                            const start = self.tokenStart();
+                            _ = try self.expression();
+                            var span = try self.storedSpan(start);
+                            try self.expectSymbol(.rparen);
+                            if (self.rawWord("collate")) {
+                                try self.advance();
+                                _ = try self.collationName();
+                                span = try self.storedSpan(open_at);
+                            }
+                            tag = 0x80;
+                            break :element .{ .span = span, .len = span.len };
+                        }
+                        if (self.current.kind == .word and next.kind == .symbol and next.symbol == .lparen) {
+                            _ = try self.expression();
+                            const span = try self.storedSpan(open_at);
+                            tag = 0x80;
+                            break :element .{ .span = span, .len = span.len };
+                        }
+                        const ident = try self.identifier();
+                        if (self.rawWord("collate")) {
+                            try self.advance();
+                            const value = try self.collationName();
+                            if (value.state != .explicit or value.value != collation_module.default_oid) {
+                                const span = try self.storedSpan(open_at);
+                                tag = 0x80;
+                                break :element .{ .span = span, .len = span.len };
+                            }
+                        }
+                        break :element ident;
+                    };
+                    // An operator class: none is stored for a constraint.
+                    if (!self.isWord("WITH") and (self.current.kind == .word or self.current.kind == .quoted_word)) return error.UnsupportedStatement;
                     try self.expectWord("WITH");
                     const operator: u8 = if (try self.takeSymbol(.eq)) 1 else if (try self.takeSymbol(.overlap)) 2 else if (try self.takeSymbol(.adjacent)) 3 else return error.UnsupportedStatement;
-                    try self.pool.pushName(&out.columns, column, operator);
+                    try self.pool.pushName(&out.columns, column, operator | tag);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
-                if (self.isWord("WHERE") or self.rawWord("include")) return error.UnsupportedStatement;
+                try self.includeColumns(&out);
+                if (try self.takeWord("WHERE")) {
+                    try self.expectSymbol(.lparen);
+                    const start = self.tokenStart();
+                    out.node = try self.expression();
+                    out.expression = try self.storedSpan(start);
+                    try self.expectSymbol(.rparen);
+                }
                 try self.deferrability(&out);
                 return out;
             }
@@ -7864,19 +7916,6 @@ pub fn Parser(comptime config: types.Config) type {
             if (ident.len > out.len) return null;
             identBytes(source, ident, out);
             return out[0..ident.len];
-        }
-
-        /// An index access method name; true for hash.
-        fn accessMethod(self: *Self, allow_gist: bool) Error!bool {
-            const ident = try self.identifier();
-            var buffer: [64]u8 = undefined;
-            const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
-            if (types.same(method, "btree") or (allow_gist and types.same(method, "gist"))) return false;
-            if (types.same(method, "hash")) return true;
-            for ([_][]const u8{ "gist", "gin", "brin", "spgist" }) |known| {
-                if (types.same(method, known)) return error.UnsupportedStatement;
-            }
-            return error.UndefinedObject;
         }
 
         fn requireCatalogQualifier(self: *const Self, name: ast.Ident) Error!void {

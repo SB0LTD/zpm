@@ -7378,7 +7378,7 @@ pub fn Database(comptime config: Config) type {
                     const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     if (definition.attach) if (definition.partition_parent) |parent| try self.attachTriggerConflicts(definition.table, parent, snap);
                     if (!definition.attach and definition.partition_parent != null) try self.detachForeignKeyRefs(definition.table, snap);
-                    try self.alterTable(slot, definition, snap);
+                    self.alterTable(slot, definition, snap) catch |err| return if (definition.concurrently) self.keepInvalidIndex(slot, definition, null, err) else err;
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     // CREATE INDEX: the partitions that kept an equivalent
                     // index of their own (round 18).
@@ -7388,7 +7388,10 @@ pub fn Database(comptime config: Config) type {
                     if (definition.command == .create_index and definition.family_type and definition.extras.index_count != 0)
                         try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap, &kept);
                     if (definition.partition_parent != null) {
-                        if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
+                        if (definition.attach) {
+                            try self.attachPartitionIndexes(slot, altered_oid, null, snap);
+                            if (definition.built != 0) try self.attachNestedIndexes(slot, altered_oid, definition.table, snap);
+                        } else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
                     try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
                     break :blk 0;
@@ -10678,7 +10681,9 @@ pub fn Database(comptime config: Config) type {
         /// AttachPartitionEnsureIndexes attach it, DETACH PARTITION makes
         /// it the partition's own again. Nothing else is stored: its
         /// pg_inherits row, relispartition, conislocal, coninhcount and
-        /// conparentid follow from the parent's constraint.
+        /// conparentid follow from the parent's constraint. A key added
+        /// with ONLY (its `no_inherit`) takes the constraints marked
+        /// attached (`inherited`), a UNIQUE one under a PRIMARY KEY too.
         const KeyParent = struct { constraint: u32, index: u32, table: usize };
 
         fn keyConstraintParent(self: *const Self, table: *const S.Table, kind: S.ConstraintKind, constraint: ?*const S.Constraint, snap: Snapshot) ?KeyParent {
@@ -10690,6 +10695,9 @@ pub fn Database(comptime config: Config) type {
             const own: []const S.ColumnNumber = if (kind == .primary) primaryColumns(table, &own_buffer) else (constraint orelse return null).keyColumns();
             if (kind == .primary) {
                 if (!S.keyed(parent) or parent.primary_constraint_oid == 0) return null;
+                if (S.primaryConstraint(parent)) |at| if (parent.constraints[at].no_inherit) {
+                    if (!table.constraints[S.primaryConstraint(table) orelse return null].inherited) return null;
+                };
                 var buffer: [config.columns]S.ColumnNumber = undefined;
                 if (!sameKeyNames(table, own, parent, primaryColumns(parent, &buffer))) return null;
                 return .{ .constraint = parent.primary_constraint_oid, .index = S.primaryIndexOid(parent), .table = slot };
@@ -10697,18 +10705,28 @@ pub fn Database(comptime config: Config) type {
             const item = constraint.?;
             for (parent.constraints[0..parent.constraint_count]) |*other| {
                 if (other.kind != kind or other.period != item.period or other.nulls_not_distinct != item.nulls_not_distinct) continue;
+                if (other.no_inherit and !item.inherited) continue;
                 if (!sameKeyNames(table, own, parent, other.keyColumns())) continue;
+                if (kind == .exclusion) {
+                    const parts = item.exclusionParts();
+                    if (!parts.same(&other.exclusionParts())) continue;
+                }
                 if (kind == .exclusion and !std.mem.eql(S.ExclusionOperator, item.operators[0..item.column_count], other.operators[0..other.column_count])) continue;
                 const index = index_catalog.uniqueIndexOid(other.oid);
                 if (index == 0) continue;
                 return .{ .constraint = other.oid, .index = index, .table = slot };
             }
+            if (kind == .unique and item.inherited and parent.primary_constraint_oid != 0) if (S.primaryConstraint(parent)) |at| {
+                if (parent.constraints[at].no_inherit and sameKeyNames(table, own, parent, parent.constraints[at].keyColumns()))
+                    return .{ .constraint = parent.primary_constraint_oid, .index = S.primaryIndexOid(parent), .table = slot };
+            };
             return null;
         }
 
         fn sameKeyNames(table: *const S.Table, keys: []const S.ColumnNumber, other: *const S.Table, other_keys: []const S.ColumnNumber) bool {
             if (keys.len == 0 or keys.len != other_keys.len) return false;
             for (keys, other_keys) |a, b| {
+                if (a == S.expression_key and b == S.expression_key) continue;
                 if (a >= table.column_count or b >= other.column_count) return false;
                 if (!std.mem.eql(u8, table.columns[a].name.slice(), other.columns[b].name.slice())) return false;
             }
@@ -10790,7 +10808,7 @@ pub fn Database(comptime config: Config) type {
                 var attached = false;
                 for (child.indexes[0..child.index_count]) |*index| {
                     if (self.indexParent(index.oid, snap) != oid) continue;
-                    attached = self.partitionedIndexValidIn(relations, child, index.oid, snap, depth + 1);
+                    attached = !index.invalid() and self.partitionedIndexValidIn(relations, child, index.oid, snap, depth + 1);
                     break;
                 }
                 if (!attached) return false;
@@ -10819,8 +10837,40 @@ pub fn Database(comptime config: Config) type {
                 for (child.indexes[0..child.index_count]) |*candidate| {
                     if (self.indexParent(candidate.oid, after) != null) continue;
                     if (!S.sameIndex(parent.columns[0..parent.column_count], wanted, child.columns[0..child.column_count], candidate)) continue;
+                    // ATTACH PARTITION takes no invalid index; one it just
+                    // made gets its own partitions' next.
+                    if (only == null and (candidate.invalid() or (self.indexOwner(candidate.oid, snap) != null and !self.partitionedIndexValid(child, candidate.oid, after)))) continue;
                     try self.linkIndex(slot, candidate.oid, wanted.oid, snap);
                     break;
+                }
+            }
+        }
+
+        /// ATTACH PARTITION of a partitioned table: the indexes it got
+        /// (`before`: its definition until then) go to its own partitions
+        /// too, parents first (AttachPartitionEnsureIndexes through
+        /// DefineIndex).
+        noinline fn attachNestedIndexes(self: *Self, slot: u16, oid: u32, before: usize, snap: Snapshot) Error!void {
+            var after = self.ownWritesSnapshot(slot, snap);
+            const root = self.visibleTableSlot(oid, after) orelse return;
+            if (self.tables[root].relkind != 'p') return;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root, after, &members);
+            // The definition each member had before the statement: its
+            // partitions' slots stay, only a changed table takes a new one.
+            for (members[1..count]) |member| {
+                after = self.ownWritesSnapshot(slot, snap);
+                const parent_oid = self.tables[member].parent;
+                const parent = self.visibleTableSlot(parent_oid, after) orelse continue;
+                const old = if (parent_oid == oid) before else self.visibleTableSlot(parent_oid, snap) orelse continue;
+                const member_oid = self.tables[member].oid;
+                var context = self.bindContext("", .standard, after);
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
+                if (try B.partitionIndexes(&context, member, parent, old)) |definition| try self.alterTable(slot, definition, snap);
+                for (0..self.tables[parent].index_count) |position| {
+                    const index_oid = self.tables[parent].indexes[position].oid;
+                    if (self.indexOwner(index_oid, snap) == null) try self.attachPartitionIndexes(slot, member_oid, index_oid, snap);
                 }
             }
         }
@@ -12709,6 +12759,15 @@ pub fn Database(comptime config: Config) type {
                     for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
                         if (extensions_module.calledIn(extension, text)) |function| {
                             detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on function {s}()", .{ index.name.slice(), function })) |shown| shown.len else |_| 0;
+                            return true;
+                        }
+                    }
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    const parts = constraint.exclusionParts();
+                    for ([_][]const u8{ parts.expressions, parts.predicate }) |text| {
+                        if (extensions_module.calledIn(extension, text)) |function| {
+                            detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on function {s}()", .{ constraint.name.slice(), function })) |shown| shown.len else |_| 0;
                             return true;
                         }
                     }
@@ -20049,6 +20108,11 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
+                    if (constraint.kind == .exclusion) {
+                        const parts = constraint.exclusionParts();
+                        if (try self.textUsesCollation(slot, parts.expressions, false, oid, snap) or
+                            try self.textUsesCollation(slot, parts.predicate, false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
+                    }
                     if (constraint.kind != .check) continue;
                     if (try self.textUsesCollation(slot, constraint.expression.slice(), false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
                 }
@@ -31994,7 +32058,7 @@ pub fn Database(comptime config: Config) type {
                             definition.add(" (");
                             for (constraint.keyColumns(), 0..) |column, position| {
                                 if (position != 0) definition.add(", ");
-                                definition.ident(table.columns[column].name.slice());
+                                if (column < table.column_count) definition.ident(table.columns[column].name.slice());
                             }
                             definition.add(")");
                             try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(constraint.name.slice()), .null_value, nameCell(definition.slice()) });
@@ -32088,21 +32152,42 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn hash(self: *const IndexEntry) bool {
+                if (self.exclusion()) return self.constraint.?.exclusionParts().hash;
                 return if (self.index) |index| index.hash else false;
+            }
+
+            /// The expression elements' texts (NUL-separated) and the
+            /// predicate's, of a CREATE INDEX or an EXCLUDE constraint.
+            fn expressions(self: *const IndexEntry) []const u8 {
+                if (self.index) |index| return index.expressions.slice();
+                return if (self.constraint) |constraint| constraint.exclusionParts().expressions else "";
+            }
+
+            fn predicate(self: *const IndexEntry) []const u8 {
+                if (self.index) |index| return index.predicate.slice();
+                return if (self.constraint) |constraint| constraint.exclusionParts().predicate else "";
             }
 
             /// pg_class.relam (0: btree; B11 wave 7 adds gin and the rest).
             fn accessMethod(self: *const IndexEntry) u32 {
-                if (self.exclusion()) return index_catalog.methodOid(.gist, false);
+                if (self.exclusion()) {
+                    const parts = self.constraint.?.exclusionParts();
+                    return index_catalog.methodOid(@enumFromInt(parts.method), parts.hash);
+                }
                 const index = self.index orelse return 0;
-                if (!index.hash and index.method == 0) return 0;
-                return index_catalog.methodOid(@enumFromInt(index.method), index.hash);
+                if (!index.hash and index.accessMethod() == 0) return 0;
+                return index_catalog.methodOid(@enumFromInt(index.accessMethod()), index.hash);
+            }
+
+            /// Left by a failed concurrent build (indisvalid, indisready).
+            fn invalid(self: *const IndexEntry) bool {
+                return if (self.index) |index| index.invalid() else false;
             }
 
             /// The access method and operator class of key `position`.
             fn method(self: *const IndexEntry) index_catalog.Method {
-                if (self.exclusion()) return .gist;
-                return if (self.index) |index| @enumFromInt(index.method) else .btree;
+                if (self.exclusion()) return @enumFromInt(self.constraint.?.exclusionParts().method);
+                return if (self.index) |index| @enumFromInt(index.accessMethod()) else .btree;
             }
 
             /// An EXCLUDE (or WITHOUT OVERLAPS) constraint's index.
@@ -32167,7 +32252,7 @@ pub fn Database(comptime config: Config) type {
                         if (oid == 0) continue;
                         // An EXCLUDE constraint's gist index; a WITHOUT
                         // OVERLAPS key's is unique (tableddl lane).
-                        if (constraint.kind == .exclusion) return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 };
+                        if (constraint.kind == .exclusion) return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 });
                         return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint });
                     }
                     const secondary = position - table.constraint_count;
@@ -32284,7 +32369,7 @@ pub fn Database(comptime config: Config) type {
             var collations: [config.columns]i64 = undefined;
             var classes: [config.columns]i64 = undefined;
             var options: [config.columns]i64 = undefined;
-            var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
+            var expressions = entry.expressions();
             var expression_text: V.Text = .{};
             var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = scope.session.quote_all_identifiers };
             for (entry.keys, 0..) |column, position| {
@@ -32299,7 +32384,7 @@ pub fn Database(comptime config: Config) type {
             var expression_reference: [48]u8 = undefined;
             var predicate_reference: [48]u8 = undefined;
             const has_expressions = expression_writer.len != 0 or expression_writer.shortened;
-            const predicate = if (entry.index) |index| index.predicate.slice() else "";
+            const predicate = entry.predicate();
             var key_cell: V.Text = .{};
             var collation_cell: V.Text = .{};
             var class_cell: V.Text = .{};
@@ -32309,8 +32394,8 @@ pub fn Database(comptime config: Config) type {
                 intCell(entry.oid), intCell(table.oid), intCell(@intCast(width)), intCell(@intCast(entry.keys.len)),
                 boolCell(entry.unique), boolCell(entry.nullsNotDistinct()), boolCell(entry.primary), boolCell(entry.exclusion()),
                 boolCell(!entry.deferrable()), boolCell(self.namedSetting(table.oid, rel_settings.cluster_key, entry.name)),
-                boolCell(entry.index == null or self.partitionedIndexValid(table, entry.oid, scope.snap)), boolCell(false),
-                boolCell(true), boolCell(true), boolCell(self.namedSetting(table.oid, rel_settings.replica_index_key, entry.name)),
+                boolCell(if (entry.index == null) !B.keyIncomplete(&self.catalog, &self.tables, scope.snap, table, entry.name) else !entry.invalid() and self.partitionedIndexValid(table, entry.oid, scope.snap)), boolCell(false),
+                boolCell(!entry.invalid()), boolCell(true), boolCell(self.namedSetting(table.oid, rel_settings.replica_index_key, entry.name)),
                 try vectorCell(.smallint, keys[0..width], &key_cell), try vectorCell(.oid, collations[0..entry.keys.len], &collation_cell),
                 try vectorCell(.oid, classes[0..entry.keys.len], &class_cell), try vectorCell(.smallint, options[0..entry.keys.len], &option_cell),
                 if (!has_expressions) .null_value else try E.textCell(nodeTreeReference(&expression_reference, "INDEXPRS :indexrelid", entry.oid)),
@@ -32342,7 +32427,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn indexAttributeRows(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table) Error!void {
             var entries = IndexEntries.init(table);
             while (entries.next()) |entry| {
-                var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
+                var expressions = entry.expressions();
                 var names: [2 * config.columns]Name = undefined;
                 var attnum: usize = 0;
                 for (entry.keys, 0..) |column, position| {
@@ -32442,9 +32527,9 @@ pub fn Database(comptime config: Config) type {
             }
             text.ident(table.name.slice());
             text.add(" USING ");
-            text.ident(if (index) |secondary| index_catalog.methodName(@enumFromInt(secondary.method), secondary.hash) else if (entry.exclusion()) "gist" else "btree");
+            text.ident(index_catalog.methodName(entry.method(), entry.hash()));
             text.add(" (");
-            var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
+            var expressions = entry.expressions();
             for (keys, 0..) |column, position| {
                 if (position != 0) text.add(", ");
                 self.writeIndexKey(scope, table, column, &expressions, pretty, true, text);
@@ -32472,13 +32557,13 @@ pub fn Database(comptime config: Config) type {
                 text.add(")");
             }
             if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
-            const secondary = index orelse return;
-            if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
-            if (secondary.predicate.len != 0) {
+            if (index) |secondary| if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
+            const predicate = entry.predicate();
+            if (predicate.len != 0) {
                 text.add(" WHERE ");
-                if (!self.writeDeparsed(scope, text, table, secondary.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                if (!self.writeDeparsed(scope, text, table, predicate, ruleutils_types.BOOL, false, pretty)) {
                     if (!pretty) text.add("(");
-                    text.add(secondary.predicate.slice());
+                    text.add(predicate);
                     if (!pretty) text.add(")");
                 }
             }
@@ -32707,15 +32792,16 @@ pub fn Database(comptime config: Config) type {
                     const entry = while (entries.next()) |candidate| {
                         if (candidate.oid == reference.id) break candidate;
                     } else return null;
-                    const index = entry.index orelse return null;
                     if (reference.kind == .predicate) {
-                        if (!self.writeDeparsed(scope, &text, table, index.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                        const predicate = entry.predicate();
+                        if (predicate.len == 0) return null;
+                        if (!self.writeDeparsed(scope, &text, table, predicate, ruleutils_types.BOOL, false, pretty)) {
                             text.add("(");
-                            text.add(index.predicate.slice());
+                            text.add(predicate);
                             text.add(")");
                         }
                     } else {
-                        var expressions = index.expressions.slice();
+                        var expressions = entry.expressions();
                         while (expressions.len != 0) {
                             const element = self.indexElement(scope, table, takeIndexExpression(&expressions));
                             if (element.attribute != null) continue;
@@ -32770,7 +32856,7 @@ pub fn Database(comptime config: Config) type {
             var shape: array_module.Shape = .{ .element = .smallint, .ndim = 1 };
             shape.dims[0] = @intCast(columns.len);
             var writer = try V.Arrays.Writer.begin(&out, &shape);
-            for (columns) |column| try writer.append(&intCell(@as(i64, column) + 1));
+            for (columns) |column| try writer.append(&intCell(if (column == S.expression_key) 0 else @as(i64, column) + 1));
             return .{ .array = out };
         }
 
@@ -32823,6 +32909,8 @@ pub fn Database(comptime config: Config) type {
             const keys: []const S.ColumnNumber = switch (kind) {
                 .primary => primaryColumns(table, &key_buffer),
                 .check => if (constraint) |item| checkColumns(table, item.expression.slice(), pool, &key_buffer) else key_buffer[0..0],
+                // conkey lists an EXCLUDE expression as 0.
+                .exclusion => constraint.?.keyColumns(),
                 else => if (constraint) |item| item.keyColumns() else key_buffer[0..0],
             };
             var reference: [48]u8 = undefined;
@@ -33014,7 +33102,7 @@ pub fn Database(comptime config: Config) type {
             const parent = &self.tables[slot];
             var entries = IndexEntries.init(parent);
             while (entries.next()) |entry| {
-                if (!entry.unique) continue;
+                if (!entry.unique or entry.invalid()) continue;
                 if (entry.index) |index| if (index.predicate.len != 0 or index.expressions.len != 0) continue;
                 if (sameIndexKeys(constraint.refColumns(), entry.keys)) return entry.oid;
             }
@@ -34702,8 +34790,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                 },
-                // WITHOUT OVERLAPS keys (tableddl lane); other EXCLUDE
-                // constraints as gist ones (the access method is not kept).
+                // WITHOUT OVERLAPS keys (tableddl lane), else EXCLUDE.
                 .exclusion => {
                     const item = constraint.?;
                     if (item.period != 0) {
@@ -34714,14 +34801,26 @@ pub fn Database(comptime config: Config) type {
                         }
                         text.add(" WITHOUT OVERLAPS)");
                     } else {
-                        text.add("EXCLUDE USING gist (");
+                        const parts = item.exclusionParts();
+                        text.add("EXCLUDE USING ");
+                        text.add(index_catalog.methodName(@enumFromInt(parts.method), parts.hash));
+                        text.add(" (");
+                        var expressions = parts.expressions;
                         for (item.keyColumns(), item.operators[0..item.column_count], 0..) |column, operator, position| {
                             if (position != 0) text.add(", ");
-                            text.ident(table.columns[column].name.slice());
+                            self.writeIndexKey(&scope, table, column, &expressions, pretty, true, &text);
                             text.add(" WITH ");
                             text.add(operator.text());
                         }
                         text.add(")");
+                        writeIncludeColumns(table, item, &text);
+                        // pg_get_indexdef_worker parenthesizes a
+                        // constraint's predicate itself.
+                        if (parts.predicate.len != 0) {
+                            text.add(" WHERE (");
+                            if (!self.writeDeparsed(&scope, &text, table, parts.predicate, ruleutils_types.BOOL, false, pretty)) text.add(parts.predicate);
+                            text.add(")");
+                        }
                     }
                 },
             }
@@ -34738,21 +34837,20 @@ pub fn Database(comptime config: Config) type {
             const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             const keys = entry.keys;
-            const index = entry.index;
             if (column == 0) {
                 const schema = if (pretty and self.inRelationSearchPath(table.namespace, table.name.slice())) null else self.namespaceName(table.namespace);
                 self.writeIndexDefinition(&scope, table, schema, entry, pretty, &text);
             } else if (column > 0) {
                 const position: usize = @intCast(column - 1);
                 if (position < keys.len) {
-                    var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
+                    var expressions = entry.expressions();
                     for (keys[0..position]) |key| if (key == S.expression_key) {
                         _ = takeIndexExpression(&expressions);
                     };
                     self.writeIndexKey(&scope, table, keys[position], &expressions, pretty, false, &text);
-                } else if (index) |secondary| {
-                    const included = position - keys.len;
-                    if (included < secondary.include_count) text.ident(table.columns[secondary.includes[included]].name.slice());
+                } else {
+                    const included = entry.includes();
+                    if (position - keys.len < included.len) text.ident(table.columns[included[position - keys.len]].name.slice());
                 }
             }
             if (text.shortened) return error.TextCapacity;
@@ -35112,7 +35210,7 @@ pub fn Database(comptime config: Config) type {
                 for (constraint.keyColumns()) |key| if (key == column) return true;
             }
             for (table.indexes[0..table.index_count]) |*index| {
-                if (!index.unique or index.predicate.len != 0) continue;
+                if (!index.enforced() or index.predicate.len != 0) continue;
                 var plain = true;
                 for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
                 if (!plain) continue;
@@ -35542,7 +35640,7 @@ pub fn Database(comptime config: Config) type {
         /// columns, without a WHERE clause.
         fn usableUniqueIndex(view: *const S.Table) bool {
             for (view.indexes[0..view.index_count]) |*index| {
-                if (!index.unique or index.predicate.len != 0) continue;
+                if (!index.enforced() or index.predicate.len != 0) continue;
                 var plain = true;
                 for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
                 if (plain) return true;
@@ -36054,7 +36152,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE", snap);
+            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command != .create_index) "ALTER TABLE" else if (alter.built == 0) "CREATE INDEX" else "REINDEX INDEX", snap);
             if (alter.command == .alter_table) {
                 if (alter.partition_parent) |parent| try self.checkNotInUse(parent, "ALTER TABLE", snap);
                 try self.droppedForeignInUse(alter, snap);
@@ -36186,10 +36284,9 @@ pub fn Database(comptime config: Config) type {
             if (!S.indexFits(copy, alter.extras.index_count, source.version_used)) return error.IndexCapacity;
             // CREATE INDEX over existing rows: every entry within
             // index_key_bytes (PostgreSQL's index row size limit, 54000).
-            if (alter.command == .create_index and alter.extras.index_count != 0) {
-                const created = &alter.extras.indexes[alter.extras.index_count - 1];
+            if ((alter.command == .create_index or alter.built != 0) and alter.extras.index_count != 0) for (alter.extras.indexes[alter.extras.index_count - @max(1, alter.built) .. alter.extras.index_count]) |*created| {
                 if (!S.keysFit(source, created)) return if (S.oversizedKey(source, created)) |bytes| self.indexRowSize(created, bytes) else error.IndexCapacity;
-            }
+            };
             S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
             try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
@@ -36217,7 +36314,7 @@ pub fn Database(comptime config: Config) type {
                 // So does a unique partial index's predicate (B11 wave 7).
                 if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
             }
-            if (alter.command == .create_index and copy.index_count != 0) try self.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
+            if ((alter.command == .create_index or alter.built != 0) and copy.index_count != 0) for (copy.indexes[copy.index_count - @max(1, alter.built) .. copy.index_count]) |*created| try self.keysAdmit(source, created);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
             try C.assignDefaultOids(copy.columns[0..copy.column_count], source.columns[0..source.column_count], alter.sources[0..alter.count], &self.next_default_oid);
@@ -37059,7 +37156,7 @@ pub fn Database(comptime config: Config) type {
                         if (range_eval_module.RangeEval(config, E).emptyValue(&cells[period]))
                             return self.raiseWith(error.CheckViolation).message("empty WITHOUT OVERLAPS value found in column \"{s}\" in relation \"{s}\"", .{ table.columns[period].name.slice(), table.name.slice() }).raise();
                     }
-                    switch (try exclusionCheck(table, constraint, cells, @intCast(row), snap)) {
+                    switch (try self.exclusionCheck(table, constraint, cells, @intCast(row), snap)) {
                         .free, .wait => {},
                         .taken => |other| return self.exclusionCreateViolation(table, constraint, cells, other),
                     }
@@ -37102,7 +37199,7 @@ pub fn Database(comptime config: Config) type {
                         },
                     }
                 }
-                if (alter.check_index) |which| switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), snap, self.session.control)) {
+                if (alter.check_index != null or alter.built != 0) for (0..table.index_count) |which| if (alter.check_index == which or (which + alter.built >= table.index_count and table.indexes[which].enforced())) switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), snap, self.session.control)) {
                     .free => {},
                     .taken => return self.uniqueCreateViolation(table, table.indexes[which].name.slice(), table.indexes[which].keyColumns(), cells),
                     .wait => |owner| {
@@ -37310,8 +37407,10 @@ pub fn Database(comptime config: Config) type {
                     for (leaf.constraints[0..leaf.constraint_count], 0..) |*candidate, index| {
                         if (candidate.kind != .exclusion or candidate.column_count != wanted.column_count) continue;
                         var same = true;
-                        for (candidate.keyColumns(), wanted.keyColumns(), candidate.operators[0..candidate.column_count], wanted.operators[0..wanted.column_count]) |a, b, x, y| same = same and columnIn(parent, b, leaf) == a and x == y;
-                        if (same) return .{ .exclusion = index };
+                        for (candidate.keyColumns(), wanted.keyColumns(), candidate.operators[0..candidate.column_count], wanted.operators[0..wanted.column_count]) |a, b, x, y|
+                            same = same and x == y and (if (b == S.expression_key) a == b else columnIn(parent, b, leaf) == a);
+                        const parts = candidate.exclusionParts();
+                        if (same and parts.same(&wanted.exclusionParts())) return .{ .exclusion = index };
                     }
                     return error.UnsupportedStatement;
                 },
@@ -37826,6 +37925,11 @@ pub fn Database(comptime config: Config) type {
                 _ = self.raiseWith(error.ExclusionViolation).message("could not create exclusion constraint \"{s}\"", .{constraint.name.slice()})
             else
                 _ = self.raiseWith(error.ExclusionViolation).message("conflicting key value violates exclusion constraint \"{s}\"", .{constraint.name.slice()});
+            if (constraint.exclusionParts().expressions.len != 0) {
+                self.exclusionTextDetail(table, constraint, cells, existing, creating);
+                _ = self.amendFailure(error.ExclusionViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
+                return error.ExclusionViolation;
+            }
             self.messages.put(.detail, "Key ");
             self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
             self.messages.append(.detail, if (creating) " conflicts with key (" else " conflicts with existing key (");
@@ -37842,6 +37946,51 @@ pub fn Database(comptime config: Config) type {
             self.messages.append(.detail, ").");
             _ = self.amendFailure(error.ExclusionViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
             return error.ExclusionViolation;
+        }
+
+        /// exclusionReport's DETAIL over expression keys, each as
+        /// pg_get_indexdef_columns prints it (BuildIndexValueDescription).
+        noinline fn exclusionTextDetail(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32, creating: bool) void {
+            const role = self.session.role;
+            if (self.catalog_objects.rowSecurity(role, table.oid, self.seq_snap)) return;
+            if (!self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, self.seq_snap)) return;
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const scope = self.writerScope();
+            var buffer: [512]u8 = undefined;
+            var names: CatalogTextWriter = .{ .out = &buffer, .quote_all = self.session.quote_all_identifiers };
+            var expressions = constraint.exclusionParts().expressions;
+            for (constraint.keyColumns(), 0..) |column, position| {
+                if (position != 0) names.add(", ");
+                self.writeIndexKey(&scope, table, column, &expressions, true, false, &names);
+            }
+            if (names.shortened) return;
+            const context = self.bindContext("", .standard, self.seq_snap);
+            var texts: ExclusionTexts = .{};
+            texts.predicate = B.bindExclusionParts(&context, self.tableSlotOf(table), constraint, &texts.sources, &texts.roots) catch return;
+            const ctx = self.evalContext("");
+            var row_scratch: S.VersionRowScratch = undefined;
+            const stored = S.borrowVersionRow(table, existing, &row_scratch);
+            const report = &self.messages;
+            for ([_]*const E.Row{ cells, stored }, 0..) |row, side| {
+                if (side == 0) report.put(.detail, "Key (") else report.append(.detail, if (creating) " conflicts with key (" else " conflicts with existing key (");
+                report.append(.detail, names.out[0..names.len]);
+                report.append(.detail, ")=(");
+                var ordinal: usize = 0;
+                for (constraint.keyColumns(), 0..) |column, position| {
+                    if (position != 0) report.append(.detail, ", ");
+                    if (column != S.expression_key) {
+                        self.appendCellText(&row[column]);
+                        continue;
+                    }
+                    const value = texts.value(&ctx, ordinal, row) catch V.Cell.null_value;
+                    ordinal += 1;
+                    self.appendCellText(&value);
+                }
+                report.append(.detail, ")");
+            }
+            report.append(.detail, ".");
         }
 
         /// ri_ReportViolation for a referencing row: `insert or update on
@@ -38538,7 +38687,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .exclusion) continue;
-                if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
+                const parts = constraint.exclusionParts();
+                if (parts.plain()) if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
                 // WITHOUT OVERLAPS keys refuse an empty period (PostgreSQL
                 // ExecWithoutOverlapsNotEmpty, 23514; tableddl lane).
                 if (constraint.period != 0) {
@@ -38550,7 +38700,7 @@ pub fn Database(comptime config: Config) type {
                     self.txs[slot].deferred_checks = true;
                     continue;
                 }
-                switch (try exclusionCheck(table, constraint, cells, own_slot, snap)) {
+                switch (try self.exclusionCheck(table, constraint, cells, own_slot, snap)) {
                     .free => {},
                     .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                     .wait => |owner| {
@@ -38562,7 +38712,86 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn exclusionCheck(table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+        /// The expression elements and predicate of an EXCLUDE constraint,
+        /// bound over `table` in the statement pool.
+        const ExclusionTexts = struct {
+            sources: [S.key_capacity][]const u8 = undefined,
+            roots: [S.key_capacity]u16 = undefined,
+            predicate: u16 = ast.none,
+
+            fn inPredicate(self: *const ExclusionTexts, ctx: *const E.Context, constraint: *const S.Constraint, cells: *const E.Row) Error!bool {
+                if (self.predicate == ast.none) return true;
+                var sub = ctx.*;
+                sub.source = constraint.exclusionParts().predicate;
+                sub.row = cells;
+                const verdict = try E.eval(&sub, self.predicate);
+                return verdict == .boolean and verdict.boolean;
+            }
+
+            fn value(self: *const ExclusionTexts, ctx: *const E.Context, ordinal: usize, cells: *const E.Row) Error!V.Cell {
+                var sub = ctx.*;
+                sub.source = self.sources[ordinal];
+                sub.row = cells;
+                return E.eval(&sub, self.roots[ordinal]);
+            }
+        };
+
+        /// exclusionCheck over expressions or a predicate: a row outside the
+        /// predicate neither conflicts nor is conflicted with
+        /// (ExecInsertIndexTuples, check_exclusion_or_unique_constraint).
+        noinline fn exclusionTextCheck(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+            try stack_guard.check();
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const context = self.bindContext("", .standard, snap);
+            var texts: ExclusionTexts = .{};
+            texts.predicate = try B.bindExclusionParts(&context, self.tableSlotOf(table), constraint, &texts.sources, &texts.roots);
+            const ctx = self.evalContext("");
+            if (!try texts.inPredicate(&ctx, constraint, cells)) return .free;
+            var keys: [S.key_capacity]V.Cell = undefined;
+            var ordinal: usize = 0;
+            for (constraint.keyColumns(), 0..) |column, position| {
+                if (column == S.expression_key) {
+                    keys[position] = try texts.value(&ctx, ordinal, cells);
+                    ordinal += 1;
+                } else keys[position] = cells[column];
+                if (keys[position] == .null_value) return .free;
+            }
+            var waiting: ?u16 = null;
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (table.versions[0..table.version_high], 0..) |*version, index| {
+                if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
+                // An aborted, deleted or invisible version is left alone:
+                // its expressions are not evaluated again.
+                var candidate = waiting;
+                const state = S.classify(version, index, snap, &candidate);
+                if (state == null and candidate == waiting and waiting == null) continue;
+                try self.session.checkpoint();
+                const stored = S.borrowVersionRow(table, @intCast(index), &row_scratch);
+                var all = true;
+                for (constraint.keyColumns(), constraint.operators[0..constraint.column_count], 0..) |column, operator, position| {
+                    if (!all) break;
+                    if (column != S.expression_key) all = try exclusionMatch(operator, &stored[column], &keys[position]);
+                }
+                ordinal = 0;
+                for (constraint.keyColumns(), constraint.operators[0..constraint.column_count], 0..) |column, operator, position| {
+                    if (!all) break;
+                    if (column != S.expression_key) continue;
+                    const value = try texts.value(&ctx, ordinal, stored);
+                    ordinal += 1;
+                    all = try exclusionMatch(operator, &value, &keys[position]);
+                }
+                if (!all or !try texts.inPredicate(&ctx, constraint, stored)) continue;
+                waiting = candidate;
+                if (state) |found| return found;
+            }
+            return if (waiting) |owner| .{ .wait = owner } else .free;
+        }
+
+        fn exclusionCheck(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, own_slot: u32, snap: Snapshot) Error!S.KeyState {
+            const parts = constraint.exclusionParts();
+            if (!parts.plain()) return self.exclusionTextCheck(table, constraint, cells, own_slot, snap);
             for (constraint.keyColumns()) |column| if (cells[column] == .null_value) return .free;
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
@@ -39656,7 +39885,7 @@ pub fn Database(comptime config: Config) type {
                         .taken => return self.uniqueViolation(self.tableSlotOf(table), if (constraint.kind == .primary) .primary else .{ .constraint = position }, cells),
                         .free, .wait => {},
                     },
-                    .exclusion => switch (try exclusionCheck(table, constraint, cells, row, snap)) {
+                    .exclusion => switch (try self.exclusionCheck(table, constraint, cells, row, snap)) {
                         .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                         .free, .wait => {},
                     },
@@ -40021,7 +40250,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap);
                 },
                 .constraint => |index| S.uniqueCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
-                .exclusion => |index| try exclusionCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
+                .exclusion => |index| try self.exclusionCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
                 .index => |which| blk: {
                     if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                     break :blk try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control);
@@ -40042,7 +40271,7 @@ pub fn Database(comptime config: Config) type {
             // arbitrates DO NOTHING too (ExecCheckIndexConstraints).
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .exclusion or constraint.deferrable) continue;
-                switch (try exclusionCheck(table, constraint, cells, 0xffffffff, snap)) {
+                switch (try self.exclusionCheck(table, constraint, cells, 0xffffffff, snap)) {
                     .free => {},
                     .taken => |version| return version,
                     .wait => |owner| {
@@ -40085,7 +40314,7 @@ pub fn Database(comptime config: Config) type {
             }
             // UNIQUE indexes (CREATE UNIQUE INDEX) probe their own entries.
             for (table.indexes[0..table.index_count], 0..) |*index, which| {
-                if (!index.unique) continue;
+                if (!index.enforced()) continue;
                 if (old) |previous| if (!S.indexKeyChanged(index, previous, cells)) continue;
                 if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                 switch (try S.indexUniqueCheck(table, which, cells, own_slot, snap, self.session.control)) {
@@ -44278,18 +44507,34 @@ pub fn Database(comptime config: Config) type {
                                 const where = std.fmt.bufPrint(&context_text, "while reindexing partitioned {s} \"{s}.{s}\"", .{ if (found.index != null) "index" else "table", self.namespaceName(table.namespace), relation }) catch "";
                                 return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (found.index != null) "REINDEX INDEX" else "REINDEX TABLE"}).field(.context, where).raise();
                             }
+                            // ReindexRelationConcurrently: a table's
+                            // invalid indexes are left alone.
+                            if (spec.concurrently and found.index == null) for (table.indexes[0..table.index_count]) |*index| if (index.invalid())
+                                self.notice(.warning).state("XX002").message("skipping reindex of invalid index \"{s}.{s}\"", .{ self.namespaceName(table.namespace), index.name.slice() })
+                                    .hint("Use DROP INDEX or REINDEX INDEX.", .{}).send();
                             // ReindexTable: a plain table without indexes
                             // (its TOAST table's index counts) is a NOTICE.
                             if (found.index == null and table.relkind != 'p') {
                                 var entries = IndexEntries.init(table);
-                                if (entries.next() == null and !toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
+                                const none = while (entries.next()) |entry| {
+                                    if (!spec.concurrently or !entry.invalid()) break false;
+                                } else true;
+                                if (none and !toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
                                     if (spec.concurrently)
                                         self.notice(.notice).message("table \"{s}\" has no indexes that can be reindexed concurrently", .{table.name.slice()}).send()
                                     else
                                         self.notice(.notice).message("table \"{s}\" has no indexes to reindex", .{table.name.slice()}).send();
                                 }
                             }
+                            const oid = table.oid;
                             if (spec.verbose and table.relkind != 'p') self.reindexVerbose(table, if (found.index != null) identName(source, item.name).slice() else null, spec.concurrently);
+                            if (table.relkind == 'p') {
+                                var members: [config.tables]usize = undefined;
+                                const count = if (spec.concurrently or found.index != null) 0 else self.familyMembers(found.table, snap, &members);
+                                for (members[0..count]) |member| try self.reindexInvalid(slot, self.tables[member].oid, null, false, snap);
+                            } else if (found.index != null)
+                                try self.reindexInvalid(slot, oid, identName(source, item.name).slice(), spec.concurrently, snap)
+                            else if (!spec.concurrently) try self.reindexInvalid(slot, oid, null, false, snap);
                         },
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
@@ -44302,6 +44547,7 @@ pub fn Database(comptime config: Config) type {
                             // concurrent run with one warning.
                             if (spec.concurrently and namespace == catalog_module.catalog_namespace)
                                 self.privilegeWarning("0A000", "cannot reindex system catalogs concurrently, skipping all", .{});
+                            if (!spec.concurrently) try self.reindexInvalidIn(slot, namespace, snap);
                         },
                         .database, .system => {
                             // ReindexMultipleTables: SYSTEM CONCURRENTLY is
@@ -44314,6 +44560,7 @@ pub fn Database(comptime config: Config) type {
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
+                            if (!spec.concurrently and spec.reindex == .database) try self.reindexInvalidIn(slot, null, snap);
                         },
                         .none => return error.Syntax,
                     }
@@ -44382,6 +44629,82 @@ pub fn Database(comptime config: Config) type {
                 else
                     self.notice(.info).message("index \"{s}\" was reindexed", .{name}).send();
             }
+        }
+
+        /// REINDEX SCHEMA (`namespace`) / DATABASE: every table's invalid
+        /// indexes.
+        fn reindexInvalidIn(self: *Self, slot: u16, namespace: ?u32, snap: Snapshot) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'r' and found.kind != 'm') continue;
+                const table = &self.tables[found.slot];
+                if (namespace) |wanted| if (table.namespace != wanted) continue;
+                try self.reindexInvalid(slot, table.oid, null, false, snap);
+            }
+        }
+
+        /// REINDEX of the invalid indexes of table `oid` (`name`: that
+        /// one): built like new ones they become valid. Every other index
+        /// is maintained by each write and has nothing to rebuild.
+        noinline fn reindexInvalid(self: *Self, slot: u16, oid: u32, name: ?[]const u8, concurrently: bool, snap: Snapshot) Error!void {
+            const at = self.visibleTableSlot(oid, snap) orelse return;
+            const table = &self.tables[at];
+            if (for (table.indexes[0..table.index_count]) |*index| {
+                if (index.invalid()) break false;
+            } else true) return;
+            var context = self.bindContext("", .standard, snap);
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            const definition = try B.rebuildInvalid(&context, at, name) orelse return;
+            const extra = if (concurrently) B.concurrentIndexName(&context, table.namespace, name orelse "") else Name{};
+            self.alterTable(slot, definition, snap) catch |err| return if (concurrently) self.keepInvalidIndex(slot, definition, &extra, err) else err;
+        }
+
+        /// A failed CREATE INDEX / REINDEX CONCURRENTLY. PostgreSQL commits
+        /// the index's catalog rows as invalid before it builds it, so a
+        /// failing build leaves them (index.c, DefineIndex and
+        /// ReindexRelationConcurrently). Here the build runs first: when it
+        /// fails, its transaction ends and the next one records the index
+        /// (REINDEX: an `extra` one next to it) as invalid and commits;
+        /// the statement then fails with the build's error. A caller that
+        /// cannot commit inside a statement keeps nothing.
+        noinline fn keepInvalidIndex(self: *Self, slot: u16, definition: *B.AlterTable, extra: ?*const Name, err: Error) Error {
+            const hook = self.statement_control orelse return err;
+            if (err == error.WouldBlock or !self.statement_outside_block or self.nested_depth != 0 or self.routine_depth != 0) return err;
+            const last = &definition.extras.indexes[definition.extras.index_count - 1];
+            const namespace = self.tables[definition.table].namespace;
+            last.method |= S.Index.invalid_bit;
+            definition.check_index = null;
+            definition.built = 0;
+            if (extra) |name| {
+                if (definition.extras.index_count == S.index_capacity) return err;
+                const copy = &definition.extras.indexes[definition.extras.index_count];
+                copy.* = last.*;
+                copy.oid = 0;
+                copy.name = name.*;
+                definition.extras.index_count += 1;
+                if (err == error.PrimaryKeyViolation) {
+                    var text: [config.name_bytes + 48]u8 = undefined;
+                    self.messages.put(.message, std.fmt.bufPrint(&text, "could not create unique index \"{s}\"", .{name.slice()}) catch "");
+                    _ = self.amendFailure(err).schema(self.namespaceName(namespace)).constraint(name.slice());
+                }
+            }
+            self.endStatementTransaction(hook, slot, false) catch |failure| return failure;
+            self.alterTable(slot, definition, self.seq_snap) catch |failure| return failure;
+            self.endStatementTransaction(hook, slot, true) catch |failure| return failure;
+            return err;
+        }
+
+        /// Ends the running statement's transaction through its caller's
+        /// hook; the statement goes on in the next one (routineTransaction).
+        fn endStatementTransaction(self: *Self, hook: TransactionControl, slot: u16, commit: bool) Error!void {
+            self.txs[slot].running_snap = null;
+            const ended = hook.end(hook.context, slot, commit);
+            self.call_commits +%= 1;
+            if (self.call_commits == 0) self.call_commits = 1;
+            try self.continueStatement(slot);
+            try ended;
         }
 
         /// The relation (and index) a REINDEX INDEX / TABLE names.
