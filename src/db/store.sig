@@ -1805,6 +1805,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "text_search_config")) {
                     session.text_search_config = Raw.textSearchSetting(self.engine_session.values.text_search_config.slice());
                 }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "settings")) session.settings = &self.engine_session;
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "bytea_escape")) session.bytea_escape = self.byteaEscape();
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "restricted_relation_kinds")) {
                     session.restricted_relation_kinds = self.engine_session.values.restricted_relation_kinds;

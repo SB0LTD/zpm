@@ -366,7 +366,21 @@ pub fn Eval(comptime config: types.Config) type {
             count: usize = 0,
             new: ?*const Row = null,
             old: ?*const Row = null,
+            /// Arguments still to be evaluated, when read (null: none).
+            lazy: ?*LazyArguments = null,
         };
+
+        /// The arguments of an inlined SQL function body: input p is
+        /// evaluated by `value`, which fills its cell and clears bit p, at
+        /// the body's first read of it.
+        pub const LazyArguments = struct {
+            ptr: *anyopaque,
+            pending: u64,
+            value: *const fn (ptr: *anyopaque, input: usize) Error!void,
+        };
+
+        /// What RoutineHook.lazy receives: the caller's context and call.
+        pub const LazyCall = struct { ctx: *const Context, call: *const ast.Node };
 
         fn routineFrame(ctx: *const Context) ?*const Frame {
             var current: ?*const Context = ctx;
@@ -382,6 +396,7 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.relation) {
                 0 => {
                     if (n.integer < 0 or n.integer >= frame.count) return error.UnsupportedStatement;
+                    if (frame.lazy) |lazy| if (n.integer < 64 and lazy.pending >> @intCast(n.integer) & 1 != 0) try lazy.value(lazy.ptr, @intCast(n.integer));
                     return frame.cells[@intCast(n.integer)];
                 },
                 1 => return if (frame.new) |row| row[n.column] else .null_value,
@@ -394,6 +409,7 @@ pub fn Eval(comptime config: types.Config) type {
         fn routineCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             try stack_guard.check();
             const hook = ctx.session.routines orelse return error.UnsupportedStatement;
+            if (n.insensitive) if (hook.lazy) |lazy| return lazyCall(ctx, n, hook, lazy);
             var args: [config.routine_args]V.Cell = undefined;
             var count: usize = 0;
             // Inputs taking their DEFAULT (B11 wave 4), evaluated by the hook.
@@ -430,6 +446,25 @@ pub fn Eval(comptime config: types.Config) type {
                 const call = hook.call_defaults orelse return error.UnsupportedStatement;
                 try call(hook.ptr, @intCast(n.integer), &args, count, defaulted, &out);
             } else try hook.call(hook.ptr, @intCast(n.integer), &args, count, &out);
+            return out;
+        }
+
+        /// A call of a SQL function PostgreSQL inlines (inline_function):
+        /// the body evaluates an argument when it reads it, so the arms a
+        /// CASE does not take never run.
+        noinline fn lazyCall(ctx: *const Context, n: *const ast.Node, hook: anytype, lazy: anytype) Error!V.Cell {
+            var count: usize = 0;
+            var defaulted: u64 = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == 64) return error.ColumnCapacity;
+                if (node(ctx, item).kind == .default_value) defaulted |= @as(u64, 1) << @intCast(count);
+                count += 1;
+            }
+            if (n.symmetric) notePolymorphic(&ctx.pool.nodes, hook, n);
+            var out: V.Cell = .null_value;
+            const call: LazyCall = .{ .ctx = ctx, .call = n };
+            try lazy(hook.ptr, @intCast(n.integer), &call, count, defaulted, &out);
             return out;
         }
 
@@ -2918,7 +2953,7 @@ pub fn Eval(comptime config: types.Config) type {
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
                 .json_set_call => return json_sets.Rows(config, @This()).compositeValue(ctx, n),
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),

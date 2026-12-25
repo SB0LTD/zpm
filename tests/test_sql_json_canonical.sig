@@ -27,6 +27,26 @@ fn run() !void {
         const pos=J.field(a.bytes[0..a.len],key) orelse return error.KeyMissing;
         try check(jsonb.numberAt(a.bytes[0..a.len],pos).coef()==i);
     }
+    // A number kept out of line (round 20): one encoding, checked on replay.
+    try J.parse("[1e1000,-1.5e-200,12]",&a);
+    try check(jsonb.validBinary(a.bytes[0..a.len],64,38));
+    const first=jsonb.numberAt(a.bytes[0..a.len],5);
+    try check(first.long and first.dscale==0);
+    try check(!jsonb.validBinary(a.bytes[0..a.len-1],64,38));
+    const long_size=jsonb.sizeAt(a.bytes[0..a.len],5);
+    var one:[600]u8=undefined;
+    @memcpy(one[0..long_size],a.bytes[5..][0..long_size]);
+    try check(jsonb.validBinary(one[0..long_size],64,38));
+    // A limb of 10^9 or more, a high zero limb, a length past the end.
+    @memset(one[10..14],0xff);
+    try check(!jsonb.validBinary(one[0..long_size],64,38));
+    @memset(one[10..14],0);
+    @memset(one[long_size-4..long_size],0);
+    try check(!jsonb.validBinary(one[0..long_size],64,38));
+    try check(!jsonb.validBinary(one[0..8],64,38));
+    // 12 fits inline: its out-of-line form is refused.
+    const twelve=[_]u8{one[0],0,0,0,0,0xff,4,0,0,0,12,0,0,0};
+    try check(!jsonb.validBinary(&twelve,64,38));
     // Nested containers must not each reserve a full key array on the stack.
     at=0;
     for(0..63) |_| append(&at,"{\"z\":0,\"a\":");
