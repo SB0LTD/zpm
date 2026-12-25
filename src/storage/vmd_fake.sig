@@ -16,6 +16,8 @@ pub const Tree = struct {
         class: u32 = 0x010802,
         bars: [6]Bar = @splat(.{}),
         is_bridge: bool = false,
+        /// A port's Slot Capabilities.
+        slot: u32 = 0,
         /// Asleep (D3hot) as the firmware left it, and its link's state.
         asleep: bool = false,
         /// It answers only this long after its bridge is numbered; null:
@@ -56,6 +58,7 @@ pub const Tree = struct {
             n.regs[0x40 / 4] = 0x0003_6001; // power management, then PCI Express
             n.regs[0x44 / 4] = if (n.asleep) 0x8003 else 0;
             n.regs[0x60 / 4] = 0x0142_0010;
+            n.regs[0x74 / 4] = n.slot;
             if (n.is_bridge) {
                 // The firmware's leavings: everything open, numbered wrongly.
                 n.regs[0x18 / 4] = 0x2005_0500;

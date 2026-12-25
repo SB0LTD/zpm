@@ -20,6 +20,7 @@ pub const Chip = struct {
         locked: bool = false,
         removable: bool = false,
         external: bool = false,
+        hot_plug: bool = false,
         model: []const u8 = "SAMSUNG SSD PM851 mSATA 256GB",
         serial: []const u8 = "S1KRNYAF500123",
         cache: []u8 = &.{},
@@ -100,6 +101,8 @@ pub const Chip = struct {
     bios_busy: bool = false,
     bios_never: bool = false,
     remap: u32 = 0,
+    /// The drive is another one once a command was swallowed.
+    swap_on_swallow: ?[]const u8 = null,
 
     dead: bool = false,
     reset_hangs: bool = false,
@@ -126,6 +129,17 @@ pub const Chip = struct {
             return null;
         }
         return self.ram[@intCast(at - base)..][0..len];
+    }
+
+    /// Pulled out of its bay and put back, or another drive in its place,
+    /// while the controller stays on: what the cache held is gone.
+    pub fn replug(self: *Chip, p: *Port) void {
+        _ = self;
+        @memcpy(p.cache, p.medium);
+        p.serr |= 1 << 26 | 1 << 16;
+        p.busy = 0x80;
+        p.waiting_fis = true;
+        p.parked = false;
     }
 
     /// The machine loses its power without a word.
@@ -218,7 +232,8 @@ pub const Chip = struct {
                     else => 0x0000_0101,
                 };
             }
-            if (p.job_at) |at| if (self.now >= at) {
+            // (nothing is sent to a drive that is not ready)
+            if (p.job_at) |at| if (self.now >= at and p.busy & 0x88 == 0) {
                 p.job_at = null;
                 self.work(p);
             };
@@ -260,7 +275,7 @@ pub const Chip = struct {
                 0x0c => @truncate(p.fb >> 32),
                 0x10 => reported(p),
                 0x14 => 0,
-                0x18 => p.cmd | @as(u32, @intFromBool(p.cr)) << 15 | @as(u32, @intFromBool(p.fr)) << 14 | @as(u32, @intFromBool(p.external)) << 21 | 4,
+                0x18 => p.cmd | @as(u32, @intFromBool(p.cr)) << 15 | @as(u32, @intFromBool(p.fr)) << 14 | @as(u32, @intFromBool(p.external)) << 21 | @as(u32, @intFromBool(p.hot_plug)) << 18 | 4,
                 0x20 => @as(u32, p.err) << 8 | p.busy,
                 0x24 => p.sig,
                 0x28 => if (p.det == 3) 0x133 else p.det,
@@ -456,6 +471,11 @@ pub const Chip = struct {
         if (p.swallow > 0) {
             p.swallow -= 1;
             p.busy = 0xd0;
+            if (self.swap_on_swallow) |s| {
+                p.serial = s;
+                @memset(p.medium, 0xee);
+                @memset(p.cache, 0xee);
+            }
             return;
         }
         if (p.link_errors > 0) {

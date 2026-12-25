@@ -17,6 +17,7 @@
 //! Configuration cycles must not overlap (some of these processors deadlock
 //! otherwise): one caller at a time.
 const std = @import("std");
+const attach = @import("attach.sig");
 
 pub const VENDOR: u16 = 0x8086;
 /// Tiger Lake, Rocket Lake, Alder Lake, Raptor Lake, Meteor Lake, Arrow
@@ -59,6 +60,8 @@ pub const Found = struct {
     /// Its register BAR (0 for NVMe, 5 for AHCI): a processor's address.
     base: u64,
     size: u64,
+    /// What the bridges above it say of unplugging it.
+    above: attach.Evidence = .{},
 };
 
 pub const MAX_FOUND = 8;
@@ -97,6 +100,14 @@ pub fn Domain(comptime Io: type) type {
             self.why = why;
             return error.Unsupported;
         }
+
+        const Config = struct {
+            io: *Io,
+            f: u32,
+            pub fn read32(c: *const @This(), at: u32) u32 {
+                return c.io.read32(c.f + at);
+            }
+        };
 
         // ── Configuration space behind it ───────────────────────────────
 
@@ -195,7 +206,7 @@ pub fn Domain(comptime Io: type) type {
                 }
             }
             if (woken) self.io.delay(100_000);
-            self.visit(bus, 0);
+            self.visit(bus, 0, .{});
         }
 
         fn present(id: u32) bool {
@@ -230,7 +241,7 @@ pub fn Domain(comptime Io: type) type {
             }
         }
 
-        fn visit(self: *Self, bus: u16, depth: u32) void {
+        fn visit(self: *Self, bus: u16, depth: u32, above: attach.Evidence) void {
             self.quiet(bus);
             for (0..32) |d| {
                 var functions: u8 = 1;
@@ -245,9 +256,9 @@ pub fn Domain(comptime Io: type) type {
                     const class = self.io.read32(f + 8) >> 8;
                     if (header & 0x7f == 1 and class >> 8 == CLASS_BRIDGE) {
                         self.bridges += 1;
-                        self.bridge(f, bus, depth);
+                        self.bridge(f, bus, depth, above);
                     } else if (header & 0x7f == 0) {
-                        self.endpoint(f, bus, @intCast(d), @intCast(n), id, class);
+                        self.endpoint(f, bus, @intCast(d), @intCast(n), id, class, above);
                     }
                 }
             }
@@ -260,7 +271,7 @@ pub fn Domain(comptime Io: type) type {
 
         /// A bridge: its buses, and once what is behind it is placed, its
         /// window.
-        fn bridge(self: *Self, f: u32, bus: u16, depth: u32) void {
+        fn bridge(self: *Self, f: u32, bus: u16, depth: u32, above: attach.Evidence) void {
             if (depth + 1 >= MAX_DEPTH or self.next_bus > self.bus_end) return;
             const secondary = self.next_bus;
             self.next_bus += 1;
@@ -269,7 +280,7 @@ pub fn Domain(comptime Io: type) type {
             const from = std.mem.alignForward(u64, self.next_at, 1 << 20);
             if (self.answers(f, secondary)) {
                 self.next_at = from;
-                self.visit(secondary, depth + 1);
+                self.visit(secondary, depth + 1, above.below(attach.bridge(&Config{ .io = self.io, .f = f })));
             }
             self.put32(f + 0x18, timer | @as(u32, self.next_bus - 1) << 16 | @as(u32, secondary) << 8 | bus);
             if (self.next_at <= from) return;
@@ -300,7 +311,7 @@ pub fn Domain(comptime Io: type) type {
             return false;
         }
 
-        fn endpoint(self: *Self, f: u32, bus: u16, d: u5, n: u3, id: u32, class: u32) void {
+        fn endpoint(self: *Self, f: u32, bus: u16, d: u5, n: u3, id: u32, class: u32, above: attach.Evidence) void {
             const kind: Kind = switch (class) {
                 CLASS_NVME => .nvme,
                 CLASS_AHCI => .ahci,
@@ -365,6 +376,7 @@ pub fn Domain(comptime Io: type) type {
                 .config = f,
                 .base = base,
                 .size = size,
+                .above = above,
             };
             self.count += 1;
         }

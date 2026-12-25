@@ -35,7 +35,7 @@ fn reached(tree: *Tree, d: *Domain, i: usize, node: usize, bar: usize) !void {
 
 test "a Tiger Lake laptop: a root port asleep, its NVMe drive behind it" {
     var nodes = [_]Tree.Node{
-        .{ .dev = 6, .is_bridge = true, .id = 0x9a09_8086, .asleep = true },
+        .{ .dev = 6, .is_bridge = true, .id = 0x9a09_8086, .asleep = true, .slot = 2 << 19 | 0x40 },
         .{ .parent = 0, .bars = NVME_BARS },
     };
     var tree = Tree{ .nodes = &nodes };
@@ -49,6 +49,8 @@ test "a Tiger Lake laptop: a root port asleep, its NVMe drive behind it" {
     try t.expectEqual(0x5002, d.found[0].device);
     try t.expectEqual(1, d.found[0].bus);
     try t.expectEqual(0x4000, d.found[0].size);
+    try t.expectEqual(2, d.found[0].above.slot);
+    try t.expect(d.found[0].above.maybe and !d.found[0].above.external);
     try reached(&tree, &d, 0, 1, 0);
     try clean(&tree);
     // Again (after a resume), the same.

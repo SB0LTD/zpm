@@ -315,8 +315,12 @@ test "link errors: a port reset, and three more tries" {
     try disk.write(4, in[0..4096]);
     try t.expectEqual(before + 3, p.resets); // (it was left busy)
     try t.expectEqualSlices(u8, in[0..4096], p.cache[4 * 512 ..][0..4096]);
-    p.link_errors = 4;
+    p.link_errors = 40;
+    const wrote = p.writes;
     try t.expectError(error.Device, disk.write(4, in[0..4096]));
+    try t.expectError(error.Device, disk.write(4, in[0..4096]));
+    p.link_errors = 0;
+    try t.expectEqual(wrote, p.writes);
     try disk.read(4, out[0..4096]); // (and it still works after that)
     try clean();
     // It was unplugged and came back.
@@ -341,7 +345,9 @@ test "a command that is not answered: a port reset, once more, then given up on"
     p.swallow = 100;
     var from = chip.now;
     try t.expectError(error.Timeout, disk.read(0, out[0..512]));
-    try t.expect(chip.now - from >= 30 * SECOND and chip.now - from < 35 * SECOND);
+    // (15 s for the read, 10 for asking who it is: not sent a second time)
+    try t.expect(chip.now - from >= 25 * SECOND and chip.now - from < 30 * SECOND);
+    try t.expect(p.last_code == 0xec);
     try t.expect(!p.cr and !p.fr);
     from = chip.now;
     try t.expectError(error.Timeout, disk.write(0, in[0..512]));
@@ -377,6 +383,7 @@ test "the cache, shutdown, sleep and a power cut" {
     try disk.read(0, out[0..1024]); // (started again)
     try t.expectEqualSlices(u8, in[0..512], out[0..512]);
     try t.expect(!std.mem.eql(u8, in[512..1024], out[512..1024]));
+    try t.expectError(error.Device, disk.flush()); // (and says so)
     try clean();
     // Shut down for good: flushed, parked, its engines off.
     try disk.write(1, in[512..1024]);
@@ -408,6 +415,126 @@ test "the cache, shutdown, sleep and a power cut" {
     const wrote = p.writes;
     try t.expectError(error.Timeout, disk.write(0, in[0..512]));
     try t.expectEqual(wrote, p.writes);
+}
+
+/// Another drive (or the same) is put in the port.
+fn swap(p: *Chip.Port, serial: []const u8) void {
+    p.serial = serial;
+    @memset(p.medium, 0xee);
+    chip.replug(p);
+}
+fn untouched(p: *Chip.Port) !void {
+    for (p.medium, p.cache) |a, b| try t.expect(a == 0xee and b == 0xee);
+}
+
+test "another drive in the bay is never written: swapped while idle, during a command, while shut down" {
+    for (0..5) |how| {
+        new(1);
+        const p = plug(0, 0, 9);
+        try hba.start(20 * SECOND);
+        const disk = hba.disk(0);
+        const d = &hba.drives[0];
+        fill(3, in[0..4096]);
+        switch (how) {
+            0 => {},
+            1 => { // the first try is not answered: a port reset finds it
+                p.swallow = 1;
+                chip.swap_on_swallow = "ANOTHER-DRIVE";
+            },
+            2 => _ = hba.shutdown(20 * SECOND, true),
+            3 => { // only that the link was away is seen
+                swap(p, "ANOTHER-DRIVE");
+                p.serr = 1 << 16;
+            },
+            else => p.blocks = 1000, // (the same names, another size)
+        }
+        if (how != 1 and how != 3) swap(p, if (how == 4) p.serial else "ANOTHER-DRIVE");
+        try t.expectError(error.Timeout, disk.write(4, in[0..4096]));
+        try t.expect(d.state == .dead);
+        try t.expectEqualStrings("another drive in its place", hba.why);
+        try t.expectEqual(0, p.writes);
+        try untouched(p);
+        // And never again, whatever comes back.
+        const sent = p.commands;
+        try t.expectError(error.Timeout, disk.write(4, in[0..4096]));
+        try t.expectError(error.Timeout, disk.flush());
+        try t.expectEqual(sent, p.commands);
+        try clean();
+    }
+}
+
+test "the same drive out and in again goes on, with the data that was asked for" {
+    new(1);
+    const p = plug(0, 0, 9);
+    try hba.start(20 * SECOND);
+    const disk = hba.disk(0);
+    chip.replug(p);
+    fill(9, in[0..4096]);
+    try disk.write(4, in[0..4096]);
+    try t.expectEqualSlices(u8, in[0..4096], p.cache[4 * 512 ..][0..4096]);
+    // A retry after a reset and an IDENTIFY still has its own data.
+    p.swallow = 1;
+    fill(10, in[0..4096]);
+    try disk.write(40, in[0..4096]);
+    try t.expectEqualSlices(u8, in[0..4096], p.cache[40 * 512 ..][0..4096]);
+    try hba.reidentify(&hba.drives[0]);
+    try t.expectEqual(0xec, p.last_code);
+    try disk.flush();
+    swap(p, "ANOTHER-DRIVE");
+    try t.expectError(error.Changed, hba.reidentify(&hba.drives[0]));
+    try untouched(p);
+    try clean();
+}
+
+test "a flush after a failed one, a failed shutdown or a lost cache is never a silent success" {
+    new(1);
+    const p = plug(0, 0, 9);
+    try hba.start(20 * SECOND);
+    const disk = hba.disk(0);
+    fill(5, in[0..512]);
+    try disk.write(1, in[0..512]);
+    p.fail = .{ .code = 0xea, .err = 0x04, .times = 1 };
+    try t.expectError(error.Device, disk.flush());
+    try t.expectEqual(0, p.flushes);
+    try disk.flush();
+    try t.expectEqual(1, p.flushes);
+    // A shutdown whose flush fails: the next flush starts it again and asks.
+    try disk.write(2, in[0..512]);
+    p.fail = .{ .code = 0xea, .err = 0x40, .times = 1 };
+    try t.expect(!hba.shutdown(20 * SECOND, false));
+    try t.expect(!hba.shutdown(20 * SECOND, false));
+    try t.expectEqual(1, p.flushes);
+    try disk.flush();
+    try t.expectEqual(2, p.flushes);
+    try t.expectEqualSlices(u8, in[0..512], p.medium[2 * 512 ..][0..512]);
+    // Its power or its link went with the data: said once.
+    for (0..4) |how| {
+        try disk.write(3, in[0..512]);
+        switch (how) {
+            0 => chip.powerCut(),
+            1 => chip.replug(p),
+            2 => {
+                chip.replug(p);
+                try t.expect(!hba.shutdown(20 * SECOND, false));
+            },
+            else => {
+                p.fail = .{ .code = 0xea, .err = 0x40, .times = 1 };
+                try t.expect(!hba.shutdown(20 * SECOND, false));
+                chip.powerCut();
+            },
+        }
+        try disk.read(3, out[0..512]);
+        try t.expectError(error.Device, disk.flush());
+        try disk.flush();
+    }
+    // After a shutdown that went well a power cut loses nothing.
+    try disk.write(3, in[0..512]);
+    try t.expect(hba.shutdown(20 * SECOND, false));
+    chip.powerCut();
+    try disk.flush();
+    try disk.write(3, in[0..512]);
+    try disk.flush();
+    try clean();
 }
 
 test "a shutdown is bounded" {

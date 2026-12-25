@@ -66,6 +66,7 @@ const CMD_FRE: u32 = 1 << 4;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const CMD_ESP: u32 = 1 << 21;
+const CMD_HPCP: u32 = 1 << 18;
 /// Link power management by the controller itself (ALPE, ASP).
 const CMD_LINK_SAVING: u32 = 3 << 26;
 const CMD_ICC: u32 = 0xf << 28;
@@ -73,9 +74,11 @@ const CMD_ACTIVE: u32 = 1 << 28;
 const IS_TFES: u32 = 1 << 30;
 /// Host bus fatal, host bus data and interface fatal errors, overflow.
 const IS_BROKEN: u32 = 0x3900_0000;
-const IS_LINK: u32 = 1 << 27 | IS_CAME;
+const IS_LINK: u32 = 1 << 27 | 1 << 22 | IS_CAME; // (22: PhyRdy changed)
 /// PCS: the drive came anew; it wants a COMRESET (6.2.2.3).
 const IS_CAME: u32 = 1 << 6;
+/// PxSERR: the link was away (PhyRdy changed) or a drive announced itself.
+const SERR_CAME: u32 = 1 << 26 | 1 << 16;
 const TFD_BUSY: u32 = 0x88; // BSY, DRQ
 const TFD_ERR: u32 = 0x21; // ERR, and DF (the drive's own fault)
 /// No Partial, no Slumber: the link stays awake.
@@ -119,6 +122,9 @@ pub const Memory = struct {
 const LIST = 0x000;
 const FIS = 0x400;
 const TABLE = 0x500;
+/// What IDENTIFY answers: apart from the data, which a command that is tried
+/// again still needs.
+const ANSWER = 0x800;
 
 const ADMIN_US = 10_000_000;
 const IO_US = 15_000_000;
@@ -146,6 +152,16 @@ pub fn Hba(comptime Io: type) type {
             long: bool = false, // 48-bit addresses
             cached: bool = false,
             rotating: bool = false,
+            /// Its port says it can be unplugged while running.
+            hot_plug: bool = false,
+            /// Written since its cache was last flushed.
+            dirty: bool = false,
+            /// Its power or link went while dirty: some of it may be gone.
+            /// The next flush says so.
+            lost: bool = false,
+            /// Its link was reset and it has not said who it is since: nothing
+            /// else is sent before it does.
+            unsure: bool = false,
             model_text: [40]u8 = @splat(0),
             model_len: u8 = 0,
             serial_text: [20]u8 = @splat(0),
@@ -286,6 +302,7 @@ pub fn Hba(comptime Io: type) type {
             std.debug.assert(self.mem.base % 4096 == 0 and self.mem.data_pages <= Memory.max_data_pages);
             const top = self.mem.base +% self.mem.bus + Memory.pages(self.mem.data_pages) * 4096;
             if (self.cap & CAP_S64A == 0 and top > 1 << 32) return error.BadRequest;
+            if (self.drive_count != 0) self.noteLoss();
             try self.takeOver();
             try self.reset();
             self.countHidden();
@@ -308,6 +325,17 @@ pub fn Hba(comptime Io: type) type {
                     n += 1;
                 };
                 self.drive_count = n;
+            }
+        }
+
+        /// Before a restart: the registers are not as this driver left them,
+        /// or the link was away: what a cache held may be gone.
+        fn noteLoss(self: *Self) void {
+            const on = self.io.read32(reg.GHC) & GHC_AE != 0;
+            for (self.drives[0..self.drive_count]) |*d| {
+                if (!d.dirty) continue;
+                const list: u32 = @truncate(self.area(d, LIST) +% self.mem.bus);
+                if (!on or self.get(d.port, reg.CLB) != list or self.cameAnew(d)) d.lost = true;
             }
         }
 
@@ -464,17 +492,19 @@ pub fn Hba(comptime Io: type) type {
             const was = d.*;
             d.state = .running;
             errdefer d.state = was.state;
-            try self.command(d, .{ .code = ata.identify, .len = 512 }, ADMIN_US);
-            const found = parse(self.buffer()[0..512]) catch |e| return self.refuse(switch (e) {
+            try self.command(d, IDENTIFY, ADMIN_US);
+            const found = parse(self.answer(d)) catch |e| return self.refuse(switch (e) {
                 error.NotADisk => "not a fixed disk",
                 error.Old => "a drive without DMA",
                 error.Locked => "locked with a password",
                 error.BlockSize => "a block size that is not 512 or 4096",
                 error.Empty => "a drive without blocks",
             });
-            if (was.known) {
-                if (found.blocks != was.blocks or found.shift != was.shift or !std.mem.eql(u8, found.model(), was.model()) or !std.mem.eql(u8, found.serial(), was.serial())) return error.Changed;
+            if (was.known and !same(d, &found)) {
+                self.why = ANOTHER;
+                return error.Changed;
             }
+            d.hot_plug = self.get(d.port, reg.CMD) & CMD_HPCP != 0;
             d.blocks = found.blocks;
             d.shift = found.shift;
             d.long = found.long;
@@ -490,6 +520,7 @@ pub fn Hba(comptime Io: type) type {
             const own = self.mem.data_pages * 4096;
             d.max_bytes = if (d.long) own else @min(own, @as(u32, 256) << d.shift);
             d.known = true;
+            d.unsure = false;
             // Its fastest transfer mode, for bridges that care; a drive that
             // does not is asked in vain.
             if (found.mode) |mode| self.command(d, .{ .code = ata.set_features, .feature = 3, .count = mode }, ADMIN_US) catch |e| if (e != error.Refused) return e;
@@ -521,7 +552,18 @@ pub fn Hba(comptime Io: type) type {
             /// Bytes to or from the data buffer.
             len: u32 = 0,
             write: bool = false,
+            /// Answers go to the port's own page.
+            own: bool = false,
         };
+        const IDENTIFY = Command{ .code = ata.identify, .len = 512, .own = true };
+        const ANOTHER = "another drive in its place";
+
+        fn answer(self: *Self, d: *const Drive) *const [512]u8 {
+            return @ptrFromInt(self.area(d, ANSWER));
+        }
+        fn same(d: *const Drive, found: *const Found) bool {
+            return found.blocks == d.blocks and found.shift == d.shift and std.mem.eql(u8, found.model(), d.model()) and std.mem.eql(u8, found.serial(), d.serial());
+        }
 
         fn buffer(self: *Self) []u8 {
             return @as([*]u8, @ptrFromInt(self.mem.base + Memory.fixed_pages * 4096))[0 .. self.mem.data_pages * 4096];
@@ -545,7 +587,7 @@ pub fn Hba(comptime Io: type) type {
                 0,
             };
             for (fis, 0..) |v, i| table[i] = v;
-            const from = self.mem.base + Memory.fixed_pages * 4096 +% self.mem.bus;
+            const from = (if (c.own) self.area(d, ANSWER) else self.mem.base + Memory.fixed_pages * 4096) +% self.mem.bus;
             table[32] = @truncate(from);
             table[33] = @truncate(from >> 32);
             table[34] = 0;
@@ -590,13 +632,26 @@ pub fn Hba(comptime Io: type) type {
             }
         }
 
+        /// The link was away since the last look, or is now.
+        fn cameAnew(self: *Self, d: *const Drive) bool {
+            return self.get(d.port, reg.SERR) & SERR_CAME != 0 or self.get(d.port, reg.SSTS) & 0xf != 3;
+        }
+
         /// The port ready for its next command after an error (6.2.2.1).
-        fn recover(self: *Self, d: *Drive, hard: bool) Error!void {
+        /// True: its link was reset or had been away, so that it may be
+        /// another drive now.
+        fn recover(self: *Self, d: *Drive, timeout: bool) Error!bool {
+            const came = self.cameAnew(d);
+            if (came and d.dirty) d.lost = true;
+            const hard = timeout or came;
+            var fresh = false;
             self.resets += 1;
             const stopped = if (self.stopCommands(d.port)) true else |e| if (e == error.Gone) return e else false;
             self.clearErrors(d.port);
             if (hard or !stopped or self.get(d.port, reg.TFD) & TFD_BUSY != 0) {
                 // COMRESET (10.4.2)
+                fresh = true;
+                d.unsure = true;
                 self.put(d.port, reg.SCTL, SCTL_AWAKE | 1);
                 self.io.delay(2_000);
                 self.put(d.port, reg.SCTL, SCTL_AWAKE);
@@ -606,6 +661,55 @@ pub fn Hba(comptime Io: type) type {
                 try self.wait(at(d.port, reg.TFD), TFD_BUSY, 0, 15_000_000);
             }
             self.run(d.port);
+            return fresh;
+        }
+
+        /// The drive on the port asked who it is, until an answer comes from
+        /// a link that stayed up: nothing else is sent before that.
+        fn ask(self: *Self, d: *Drive) Error!void {
+            var tries: u32 = 0;
+            while (true) : (tries += 1) {
+                var failed: Error = error.Link;
+                if (self.once(d, IDENTIFY, ADMIN_US)) {
+                    if (!self.cameAnew(d)) break;
+                } else |e| failed = e;
+                if (failed == error.Gone or failed == error.Timeout) return failed;
+                // (ready for the next command, even when this gives up)
+                _ = try self.recover(d, false);
+                if (tries == 3) return failed;
+            }
+            const found = parse(self.answer(d)) catch {
+                self.why = ANOTHER;
+                return error.Changed;
+            };
+            if (same(d, &found)) {
+                d.unsure = false;
+                return;
+            }
+            self.why = ANOTHER;
+            return error.Changed;
+        }
+
+        /// ask(), and a drive that is another one or does not answer is not
+        /// used again. (After link errors only, it is asked again next time.)
+        fn confirm(self: *Self, d: *Drive) Error!void {
+            self.ask(d) catch |e| {
+                if (e == error.Gone) {
+                    self.state = .dead;
+                    self.io.stopDma();
+                    return e;
+                }
+                if (e == error.Link) return e;
+                self.giveUp(d);
+                return if (e == error.Changed) e else error.Timeout;
+            };
+        }
+
+        /// The drive itself asked again whether it is still the one that was
+        /// found. If not it is not used again.
+        pub fn reidentify(self: *Self, d: *Drive) Error!void {
+            try self.ready(d);
+            try self.confirm(d);
         }
 
         /// A command with what can be done when it fails: again after a link
@@ -620,10 +724,12 @@ pub fn Hba(comptime Io: type) type {
                     self.io.stopDma();
                     return e;
                 }
-                self.recover(d, e == error.Timeout or self.last_is & IS_CAME != 0) catch |worse| {
+                const fresh = self.recover(d, e == error.Timeout or self.last_is & IS_CAME != 0) catch |worse| {
                     self.giveUp(d);
                     return if (worse == error.Gone) worse else error.Timeout;
                 };
+                // (meet() compares what a first IDENTIFY says)
+                if (fresh and d.known and c.code != ata.identify) try self.confirm(d);
                 tries += 1;
                 // (aborted: the drive does not know the command)
                 const known = e != error.Refused or self.last_tfd >> 8 & 0x04 == 0 or self.last_tfd >> 8 & 0x80 != 0;
@@ -655,7 +761,16 @@ pub fn Hba(comptime Io: type) type {
                         self.io.stopDma();
                         return error.Gone;
                     }
-                    if (!self.awake(d)) try self.start(RESTART_US);
+                    if (!self.awake(d)) {
+                        try self.start(RESTART_US);
+                    } else if (self.cameAnew(d) or d.unsure) {
+                        // Out and in again while nobody asked: maybe another.
+                        if (self.cameAnew(d)) _ = self.recover(d, false) catch |e| {
+                            self.giveUp(d);
+                            return if (e == error.Gone) e else error.Timeout;
+                        };
+                        try self.confirm(d);
+                    }
                 },
             }
             if (d.state != .running) return error.Timeout;
@@ -704,16 +819,26 @@ pub fn Hba(comptime Io: type) type {
             try check(d, lba, from.len);
             try self.ready(d);
             @memcpy(self.buffer()[0..from.len], from);
+            if (d.cached) d.dirty = true;
             try self.transfer(d, lba, from.len, true);
         }
 
         /// What was written is on the medium. (With its cache off it was
-        /// when each write ended.)
+        /// when each write ended.) An error, once, when the drive lost its
+        /// power or its link since: some of it may be gone.
         pub fn flush(self: *Self, d: *Drive) Error!void {
-            if (self.state == .down and d.state == .running) return; // (a shutdown flushes)
-            if (d.state == .running and self.state == .running and !d.cached) return;
-            try self.ready(d);
-            try self.command(d, .{ .code = if (d.long) ata.flush_ext else ata.flush, .device = 0x40 }, FLUSH_US);
+            if (d.state != .running or self.state == .dead) return error.Timeout;
+            // (a shutdown that went well flushed it: not dirty)
+            if (d.dirty) {
+                try self.ready(d);
+                try self.command(d, .{ .code = if (d.long) ata.flush_ext else ata.flush, .device = 0x40 }, FLUSH_US);
+                d.dirty = false;
+            }
+            if (d.lost) {
+                d.lost = false;
+                self.why = "it lost its power or link before a flush";
+                return error.Link;
+            }
         }
 
         // ── Shutdown ────────────────────────────────────────────────────
@@ -724,7 +849,11 @@ pub fn Hba(comptime Io: type) type {
         /// used.
         pub fn shutdown(self: *Self, us: u64, power_goes: bool) bool {
             switch (self.state) {
-                .new, .down => return true,
+                .new => return true,
+                .down => {
+                    for (self.drives[0..self.drive_count]) |*d| if (d.dirty) return false;
+                    return true;
+                },
                 .dead => return false,
                 .running => {},
             }
@@ -732,17 +861,34 @@ pub fn Hba(comptime Io: type) type {
             defer self.deadline = std.math.maxInt(u64);
             var good = true;
             for (self.drives[0..self.drive_count]) |*d| {
-                if (d.state != .running) continue;
+                if (d.state != .running) {
+                    if (d.dirty) good = false;
+                    continue;
+                }
                 var fine = true;
                 // (its power went already: nothing to say to it)
-                if (!self.awake(d)) continue;
-                if (d.cached) self.once(d, .{ .code = if (d.long) ata.flush_ext else ata.flush, .device = 0x40 }, FLUSH_US) catch {
-                    fine = false;
-                };
-                if (power_goes and fine) self.once(d, .{ .code = ata.standby_immediate, .device = 0x40 }, ADMIN_US) catch {
-                    fine = false;
-                };
-                if (!fine) good = false;
+                if (!self.awake(d)) {
+                    if (d.dirty) good = false;
+                    continue;
+                }
+                const came = self.cameAnew(d);
+                if (came or d.unsure) {
+                    // (not asked anything: it may be another drive)
+                    if (d.dirty) {
+                        if (came) d.lost = true;
+                        good = false;
+                    }
+                } else {
+                    if (d.cached) {
+                        if (self.once(d, .{ .code = if (d.long) ata.flush_ext else ata.flush, .device = 0x40 }, FLUSH_US)) {
+                            d.dirty = false;
+                        } else |_| fine = false;
+                    }
+                    if (power_goes and fine) self.once(d, .{ .code = ata.standby_immediate, .device = 0x40 }, ADMIN_US) catch {
+                        fine = false;
+                    };
+                    if (!fine) good = false;
+                }
                 self.stopCommands(d.port) catch {
                     good = false;
                     continue;

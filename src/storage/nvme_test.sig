@@ -546,6 +546,82 @@ test "another drive after sleep is not written" {
     try t.expectEqual(0, d.writes);
 }
 
+test "asked who it is while running" {
+    var d = drive(9);
+    var c = controller(&d);
+    try c.start(20_000_000);
+    const disk = c.disk(0);
+    try c.reidentify();
+    try disk.read(0, out[0..512]);
+    try t.expect(c.shutdown(10_000_000));
+    try c.reidentify(); // (awake again for it)
+    try clean(&d);
+    // Another drive, whether its controller was reset or not.
+    for (0..2) |how| {
+        d = drive(9);
+        c = controller(&d);
+        try c.start(20_000_000);
+        d.serial = "21091A800999";
+        if (how == 1) d.powerCut();
+        try t.expectError(error.Changed, c.reidentify());
+        try t.expectError(error.Timeout, disk.write(0, in[0..512]));
+        try t.expectEqual(0, d.writes);
+    }
+    // Swapped under a command that was not answered.
+    d = drive(9);
+    c = controller(&d);
+    try c.start(20_000_000);
+    d.swallow = 1;
+    d.serial = "21091A800999";
+    try t.expectError(error.Timeout, disk.write(0, in[0..512]));
+    try t.expectEqual(0, d.writes);
+}
+
+test "a flush after a failed one, a failed shutdown or a lost cache is never a silent success" {
+    var d = drive(9);
+    var c = controller(&d);
+    try c.start(20_000_000);
+    const disk = c.disk(0);
+    fill(5, in[0..512]);
+    try disk.write(1, in[0..512]);
+    d.refuse = .{ .opcode = 0, .status = 0x4006, .times = 1 };
+    try t.expectError(error.Device, disk.flush());
+    try t.expectEqual(0, d.flushes);
+    try disk.flush();
+    try t.expectEqual(1, d.flushes);
+    // A shutdown that did not end: the next flush starts it and asks.
+    try disk.write(2, in[0..512]);
+    d.never_shuts_down = true;
+    try t.expect(!c.shutdown(3_000_000));
+    try t.expect(!c.shutdown(3_000_000));
+    d.never_shuts_down = false;
+    try disk.flush();
+    try t.expectEqual(2, d.flushes);
+    try t.expectEqualSlices(u8, in[0..512], d.spaces[0].medium[2 * 512 ..][0..512]);
+    // Its power went with the data: said once.
+    for (0..3) |how| {
+        try disk.write(3, in[0..512]);
+        if (how == 1) {
+            d.never_shuts_down = true;
+            try t.expect(!c.shutdown(3_000_000));
+            d.never_shuts_down = false;
+        }
+        d.powerCut();
+        if (how == 2) try t.expect(!c.shutdown(3_000_000));
+        try disk.read(3, out[0..512]);
+        try t.expectError(error.Device, disk.flush());
+        try disk.flush();
+    }
+    // After a shutdown that went well a power cut loses nothing.
+    try disk.write(3, in[0..512]);
+    try t.expect(c.shutdown(10_000_000));
+    d.powerCut();
+    try disk.flush();
+    try disk.write(3, in[0..512]);
+    try disk.flush();
+    try clean(&d);
+}
+
 test "names are made fit to print" {
     var b: [40]u8 = undefined;
     try t.expectEqualStrings("A B?C", nvme.tidy(&b, "  A B\x1bC   "));

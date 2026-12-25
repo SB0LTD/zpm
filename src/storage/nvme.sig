@@ -159,6 +159,11 @@ pub fn Controller(comptime Io: type) type {
             blocks: u64 = 0,
             shift: u5 = 9,
             read_only: bool = false,
+            /// Written since its cache was last flushed.
+            dirty: bool = false,
+            /// The power went while dirty: some of it may be gone. The next
+            /// flush says so.
+            lost: bool = false,
 
             fn ctx(p: *anyopaque) *Space {
                 return @ptrCast(@alignCast(p));
@@ -415,6 +420,10 @@ pub fn Controller(comptime Io: type) type {
         /// it must be the same drive.
         pub fn start(self: *Self, us: u64) Error!void {
             if (self.state == .dead) return error.Timeout;
+            // (it was left enabled, even by a shutdown: its power went)
+            if (self.known and self.io.read32(reg.CC) & CC_EN == 0) for (&self.spaces) |*s| if (s.dirty) {
+                s.lost = true;
+            };
             self.deadline = self.io.nowUs() +| us;
             defer self.deadline = std.math.maxInt(u64);
             self.begin() catch |e| {
@@ -592,6 +601,8 @@ pub fn Controller(comptime Io: type) type {
         pub fn write(self: *Self, s: *Space, lba: u64, data: []const u8) Error!void {
             const n = try self.check(s, lba, data.len);
             if (s.read_only) return error.ReadOnly;
+            try self.ready();
+            if (self.cached) s.dirty = true;
             const prp = self.describe(data.len);
             @memcpy(self.buffer(data.len), data);
             self.transfer(.{ .opcode = nvm.write, .space = s.id, .prp1 = prp[0], .prp2 = prp[1], .dw10 = @truncate(lba), .dw11 = @truncate(lba >> 32), .dw12 = n - 1 }, IO_US) catch |e| {
@@ -604,11 +615,38 @@ pub fn Controller(comptime Io: type) type {
         }
 
         /// What was written is on the medium. (Without a volatile cache it
-        /// was when each write ended.)
-        pub fn flush(self: *Self, s: *const Space) Error!void {
-            if (self.state == .down) return; // (a shutdown flushes)
-            if (self.state == .running and !self.cached) return;
-            try self.transfer(.{ .opcode = nvm.flush, .space = s.id }, FLUSH_US);
+        /// was when each write ended.) An error, once, when the drive lost
+        /// its power since: some of it may be gone.
+        pub fn flush(self: *Self, s: *Space) Error!void {
+            if (self.state == .dead) return error.Timeout;
+            // (a shutdown that went well flushed it: not dirty)
+            if (s.dirty) {
+                try self.transfer(.{ .opcode = nvm.flush, .space = s.id }, FLUSH_US);
+                s.dirty = false;
+            }
+            if (s.lost) {
+                s.lost = false;
+                self.why = "it lost its power before a flush";
+                return error.Refused;
+            }
+        }
+
+        /// The drive itself asked again whether it is still the one that was
+        /// found. If not it is not used again.
+        pub fn reidentify(self: *Self) Error!void {
+            try self.ready();
+            if (self.who()) return else |e| switch (e) {
+                // (a start asks it too)
+                error.Timeout, error.Fatal => return self.start(RESTART_US),
+                else => {
+                    self.giveUp();
+                    return e;
+                },
+            }
+        }
+        fn who(self: *Self) Error!void {
+            try self.identifyController();
+            try self.identifySpaces();
         }
 
         // ── Shutdown (7.6.2) ────────────────────────────────────────────
@@ -617,12 +655,22 @@ pub fn Controller(comptime Io: type) type {
         /// it said so (or was never started). It starts again when used.
         pub fn shutdown(self: *Self, us: u64) bool {
             switch (self.state) {
-                .new, .down => return true,
+                .new => return true,
+                .down => {
+                    for (&self.spaces) |*s| if (s.dirty) return false;
+                    return true;
+                },
                 .dead => return false,
                 .running => {},
             }
             self.deadline = self.io.nowUs() +| us;
             defer self.deadline = std.math.maxInt(u64);
+            const enabled = self.io.read32(reg.CC);
+            if (enabled == 0xffff_ffff or enabled & CC_EN == 0) { // (its power went already)
+                self.state = .down;
+                for (&self.spaces) |*s| if (s.dirty) return false;
+                return true;
+            }
             // (a queue that is not deleted in time does not keep it from the
             // shutdown itself)
             for ([_]u8{ admin.delete_sq, admin.delete_cq }) |opcode|
@@ -634,6 +682,7 @@ pub fn Controller(comptime Io: type) type {
             // (RTD3E is a typical time; drives that give none get as long as
             // Linux allows)
             self.waitStatus(CSTS_SHST, CSTS_SHST_DONE, std.math.clamp(2 * self.shutdown_us, 5_000_000, 30_000_000)) catch return false;
+            for (&self.spaces) |*s| s.dirty = false;
             return true;
         }
     };
