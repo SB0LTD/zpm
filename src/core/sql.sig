@@ -17668,6 +17668,16 @@ pub fn Database(comptime config: Config) type {
             return self.domainDefaultValue(oid, out, self.routine_snap);
         }
 
+        /// COPY's input of an array of an array domain: its elements' text
+        /// read and printed as the domain's arrays; any other array as is.
+        noinline fn nestedDomainArray(self: *Self, oid: u32, cell: *const Cell, snap: Snapshot) Error!Cell {
+            if (oid <= change_log.first_oid or self.catalog_objects.byOid(.domain, oid, snap) != null) return cell.*;
+            const index = self.catalog_objects.byOid(.domain, oid - 1, snap) orelse return cell.*;
+            const domain = &self.catalog_objects.items[index].domain;
+            if (!types.isArray(domain.base)) return cell.*;
+            return Io.ArrayText.nested(cell.array.slice(), domain.base, domain.typmod, &self.session);
+        }
+
         /// CoerceToDomain: `cell` becomes a value of domain `oid` (or of a
         /// domain's array type: each element).
         noinline fn checkDomainValue(self: *Self, oid: u32, cell: *const Cell, snap: Snapshot) Error!void {
@@ -17677,7 +17687,15 @@ pub fn Database(comptime config: Config) type {
                 if (cell.* != .array) return error.TypeMismatch;
                 var reader = V.Arrays.Reader.init(cell.array.slice());
                 var element: Cell = undefined;
-                while (reader.next(&element)) try self.checkDomainChain(index, &element, snap);
+                const domain = &self.catalog_objects.items[index].domain;
+                // An array domain's elements are their arrays' text.
+                const nested = types.isArray(domain.base);
+                const base = domain.base;
+                const typmod = domain.typmod;
+                while (reader.next(&element)) {
+                    if (nested and element == .text) element = try Io.parse(base, typmod, element.text.slice(), &self.session);
+                    try self.checkDomainChain(index, &element, snap);
+                }
                 return;
             };
             return error.UndefinedObject;
@@ -42568,7 +42586,7 @@ pub fn Database(comptime config: Config) type {
                         field = null_text;
                     } else if (field != null and bound.force_null[position] and std.mem.eql(u8, field.?, null_text)) field = null;
                 }
-                const cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
+                var cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
                     if (options.on_error_ignore and messages.softInputState(err) != null) return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
                     // varchar(n) / char(n) lengths name the typmod (an array's
                     // element type's too).
@@ -42581,6 +42599,7 @@ pub fn Database(comptime config: Config) type {
                     described.* = true;
                     return err;
                 } else .null_value;
+                if (column.domain != 0 and cell == .array) cell = try self.nestedDomainArray(column.domain, &cell, snap);
                 // A domain's constraints refuse the input softly too.
                 if (options.on_error_ignore and column.domain != 0) {
                     self.checkDomainValue(column.domain, &cell, snap) catch |err| {

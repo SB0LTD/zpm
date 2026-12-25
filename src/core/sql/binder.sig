@@ -8666,6 +8666,7 @@ pub fn Binder(comptime config: types.Config) type {
                         const builder = if (n.name.len != 0) failAt(context, error.IndeterminateDatatype, identStart(n.name)) else fail(context, error.IndeterminateDatatype);
                         return builder.message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
                     }
+                    if (nestedMembers(context, n.b)) |index| return nestedConstructor(context, n, index);
                     // int2vector / oidvector elements are scalars: an
                     // int2vector[] / oidvector[] (their text forms).
                     if (vectorElements(context, n.b)) |vector| {
@@ -8684,8 +8685,11 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (nested) {
                         if (!types.isArray(common)) return error.TypeMismatch;
+                        const domain = commonDomainArray(context, n.b);
                         n.b = try convertList(context, n.b, common);
                         n.ty = common;
+                        n.nominal = domain;
+                        n.nominal_array = domain != 0;
                     } else if (common == .record) {
                         // An array of composite values (records lane): one
                         // composite type (row constructors take it) or record[].
@@ -8756,7 +8760,27 @@ pub fn Binder(comptime config: types.Config) type {
                     if (array.nominal_array) {
                         n.nominal = if (layout.slice()) array.nominal else array.nominal - 1;
                         n.nominal_array = layout.slice();
+                    } else if (array.nominal != 0) {
+                        // A domain over a domain's array type.
+                        const base_array = domainArrayBase(context, array.nominal);
+                        if (base_array != 0) {
+                            n.nominal = if (layout.slice()) base_array else base_array - 1;
+                            n.nominal_array = layout.slice();
+                        }
                     }
+                    if (!layout.slice() and n.nominal != 0) if (nestedDomain(context, n.nominal + 1)) |index| {
+                        // The element's array, read back from its text (its
+                        // constraints held when it was stored).
+                        const next = n.next;
+                        const nominal = n.nominal;
+                        const inner = try context.pool.add(n.*);
+                        context.node(inner).next = none;
+                        context.node(inner).nominal = 0;
+                        const info = &compositeCatalog(context).?.items[index].domain;
+                        n.* = .{ .kind = .cast, .a = inner, .cast_type = info.base, .typmod = info.typmod, .ty = info.base, .nominal = nominal, .next = next, .implicit_coercion = true };
+                        const own: u16 = @intCast((@intFromPtr(n) - @intFromPtr(context.node(0))) / @sizeOf(ast.Node));
+                        try context.pool.raise(own, inner);
+                    };
                 },
                 .array_any => {
                     var left = n.b;
@@ -8949,6 +8973,26 @@ pub fn Binder(comptime config: types.Config) type {
                     const typmod = outputTypmod(context, base);
                     const target = if (layout.slice()) base_ty else element;
                     const from = context.node(assigned).ty;
+                    if (context.node(base).nominal_array) if (nestedDomain(context, context.node(base).nominal)) |index| {
+                        const nominal = context.node(base).nominal;
+                        const own = context.node(assigned).nominal;
+                        const stored = if (layout.slice()) (if (own == nominal) assigned else null) else try nestedElement(context, assigned, index, .assignment);
+                        const item = stored orelse {
+                            var target_buffer: [128]u8 = undefined;
+                            var from_buffer: [128]u8 = undefined;
+                            const builder = if (n.name.len != 0) failAt(context, error.TypeMismatch, identStart(n.name)) else fail(context, error.TypeMismatch);
+                            return builder.message("subscripted assignment to \"{s}\" requires type {s} but expression is of type {s}", .{ toName(context, n.name).slice(), nominalTypeName(context, if (layout.slice()) nominal else nominal - 1, target, &target_buffer), nominalTypeName(context, own, from, &from_buffer) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
+                        };
+                        context.node(base).next = item;
+                        context.node(item).next = rest;
+                        try convertTail(context, item, .int4, .assignment);
+                        n.ty = base_ty;
+                        n.typmod = -1;
+                        n.nominal = nominal;
+                        n.nominal_array = true;
+                        n.constant = false;
+                        return;
+                    };
                     // transformAssignmentSubscripts' 42804 with the target column.
                     if (from != .unknown and !value.castable(from, target, .assignment) and n.name.len != 0) {
                         return failAt(context, error.TypeMismatch, identStart(n.name)).message("subscripted assignment to \"{s}\" requires type {s} but expression is of type {s}", .{ toName(context, n.name).slice(), typeDisplayName(target), typeDisplayName(from) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
@@ -13035,6 +13079,11 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
+                    } else if (n.domain_cast and n.nominal_array and inner.kind == .function and inner.func == .array_constructor and nestedDomain(context, n.nominal) != null) {
+                        // ARRAY[...]::domain[]: each member takes the domain.
+                        var member = inner.b;
+                        while (member != none) : (member = context.node(member).next) try typeExpr(context, scope, member);
+                        try nestedConstructor(context, inner, nestedDomain(context, n.nominal).?);
                     } else if (inner.kind == .function and inner.func == .array_constructor and castArrayTarget(target)) {
                         try typeArrayUnderCast(context, scope, n.a, target, n.typmod);
                     } else if (inner.kind == .function and inner.func == .array_constructor and inner.b != none and types.recordArray(target) and n.typmod > 0) {
@@ -13100,7 +13149,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) context.node(n.a).typmod = n.typmod;
 
                         try coerce(context, n.a, target);
-                    } else if (!value.castable(from, target, .explicit)) {
+                    } else if (!value.castable(from, target, .explicit) or (n.domain_cast and n.nominal_array and !nestedCastable(from) and nestedDomain(context, n.nominal) != null)) {
                         // find_coercion_pathway found none (42846).
                         if (from == .record or types.enumType(from) or target == .record or types.enumType(target)) return error.CannotCoerce;
                         var from_buffer: [64]u8 = undefined;
@@ -13967,6 +14016,18 @@ pub fn Binder(comptime config: types.Config) type {
             if (types.recordArray(target)) return convert(context, id, target, column.typmod, .assignment);
             if (types.enumType(target)) return convert(context, id, target, column.typmod, .assignment);
             const ty = context.node(id).ty;
+            if (column.domain != 0) if (nestedDomain(context, column.domain)) |index| {
+                if (context.node(id).nominal_array and context.node(id).nominal == column.domain) return id;
+                if (ty != .unknown) return assignmentMismatch(context, id, column, ty, target, error.TypeMismatch);
+                try coerce(context, id, target);
+                const cast_id = try context.pool.add(.{ .kind = .cast, .a = id, .star = true, .implicit_coercion = true });
+                const n = context.node(cast_id);
+                try setDomainCast(context, n, index);
+                n.ty = n.cast_type;
+                n.constant = false;
+                try context.pool.raise(cast_id, id);
+                return cast_id;
+            };
             if (ty == .unknown) {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
                 // A user base type's input routine is its typmod's (the
@@ -14004,12 +14065,12 @@ pub fn Binder(comptime config: types.Config) type {
             const report = context.report orelse return err;
             if (report.active and report.err == err) return err;
             if (ty == .unknown) return err;
-            var column_buffer: [64]u8 = undefined;
-            var value_buffer: [64]u8 = undefined;
+            var column_buffer: [128]u8 = undefined;
+            var value_buffer: [128]u8 = undefined;
             const builder = if (expressionStart(context, id)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
             // A composite value is named by its type (format_type_be).
-            const shown = if (ty == .record) valueTypeName(context, ty, context.node(id).typmod) else typeNameText(ty, &value_buffer);
-            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), typeNameText(target, &column_buffer), shown })
+            const shown = if (ty == .record) valueTypeName(context, ty, context.node(id).typmod) else nominalTypeName(context, context.node(id).nominal, ty, &value_buffer);
+            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), nominalTypeName(context, column.domain, target, &column_buffer), shown })
                 .hint("You will need to rewrite or cast the expression.", .{}).raise();
         }
 
@@ -17073,10 +17134,16 @@ pub fn Binder(comptime config: types.Config) type {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
                 if (definition.user_array) {
-                    // Arrays of array domains stay open (no arrays of
-                    // arrays); a composite domain's array is a record[]
-                    // whose typmod is the composite (as such a column).
-                    if (types.isArray(info.base)) return error.UnsupportedStatement;
+                    // An array of an array domain holds its elements' text
+                    // (nestedDomain; the typmod is theirs, not the text's).
+                    if (types.isArray(info.base)) {
+                        column.data_type = types.arrayData(.text).?;
+                        column.domain = object.oid + 1;
+                        column.typmod = -1;
+                        return;
+                    }
+                    // A composite domain's array is a record[] whose typmod
+                    // is the composite (as such a column).
                     column.data_type = types.arrayData(types.dataTypeOf(info.base)) orelse return error.UnsupportedStatement;
                     column.domain = object.oid + 1;
                 } else {
@@ -17482,6 +17549,129 @@ pub fn Binder(comptime config: types.Config) type {
             return oid > catalog_objects.first_oid and user_types.byOid(.domain, oid - 1, context.snapshot) != null;
         }
 
+        /// An array of a domain over an array (round 21, types lane): no
+        /// value holds an array of arrays, so it is a text[] of its
+        /// elements' array text, which array_out prints as PostgreSQL
+        /// prints the arrays. `integer` of a cast to one carries the
+        /// elements' value type and typmod (never 0), through which the
+        /// evaluator reads and prints every element (domain_in's base).
+        fn nestedWord(base: ast.Type, typmod: i32) i64 {
+            return (@as(i64, @intFromEnum(base)) << 32) | @as(i64, @as(u32, @bitCast(typmod)));
+        }
+
+        /// The catalog index of the array domain whose array type `oid` is,
+        /// else null.
+        fn nestedDomain(context: *const Context, oid: u32) ?usize {
+            if (oid <= catalog_objects.first_oid) return null;
+            const user_types = compositeCatalog(context) orelse return null;
+            if (user_types.byOid(.domain, oid, context.snapshot) != null) return null;
+            const index = user_types.byOid(.domain, oid - 1, context.snapshot) orelse return null;
+            return if (types.isArray(user_types.items[index].domain.base)) index else null;
+        }
+
+        /// The array type OID of a value of domain `oid` over a domain's
+        /// array type (getBaseType), else 0.
+        fn domainArrayBase(context: *const Context, oid: u32) u32 {
+            const user_types = compositeCatalog(context) orelse return 0;
+            var at = oid;
+            for (0..config.routine_depth) |_| {
+                const index = user_types.byOid(.domain, at, context.snapshot) orelse return if (domainArrayType(context, at)) at else 0;
+                at = user_types.items[index].domain.baseOid();
+            }
+            return 0;
+        }
+
+        /// The domain (or `domain[]`) a value or column names, else `ty`.
+        fn nominalTypeName(context: *const Context, oid: u32, ty: ast.Type, out: *[128]u8) []const u8 {
+            if (oid != 0) if (compositeCatalog(context)) |user_types| {
+                const array = domainArrayType(context, oid);
+                if (user_types.byOid(.domain, if (array) oid - 1 else oid, context.snapshot)) |index|
+                    return std.fmt.bufPrint(out, "{s}{s}", .{ user_types.items[index].name.slice(), if (array) "[]" else "" }) catch typeDisplayName(ty);
+            }
+            return typeNameText(ty, out[0..64]);
+        }
+
+        /// An element of a nested domain array (nestedDomain `index`): the
+        /// value coerced to the domain by `mode`, as text; null when it has
+        /// no such cast. The caller keeps the list links.
+        noinline fn nestedElement(context: *const Context, id: u16, index: usize, mode: value.Context) Error!?u16 {
+            const object = &compositeCatalog(context).?.items[index];
+            const base = object.domain.base;
+            const from = context.node(id).ty;
+            var typed = id;
+            if (from == .unknown) {
+                try coerce(context, id, base);
+            } else if (context.node(id).nominal != object.oid) {
+                if (!value.castable(from, base, mode)) return null;
+            }
+            if (from == .unknown or context.node(id).nominal != object.oid) {
+                typed = try context.pool.add(.{ .kind = .cast, .a = id, .implicit_coercion = true });
+                const n = context.node(typed);
+                try setDomainCast(context, n, index);
+                n.ty = n.cast_type;
+                n.constant = false;
+                try context.pool.raise(typed, id);
+            }
+            const text = try context.pool.add(.{ .kind = .cast, .a = typed, .cast_type = .text, .typmod = -1, .ty = .text, .implicit_coercion = true });
+            try context.pool.raise(text, typed);
+            return text;
+        }
+
+        /// ARRAY[...] of values of nested domain array element `index`.
+        noinline fn nestedConstructor(context: *const Context, n: *ast.Node, index: usize) Error!void {
+            var link = &n.b;
+            while (link.* != none) {
+                const id = link.*;
+                const after = context.node(id).next;
+                context.node(id).next = none;
+                const element = (try nestedElement(context, id, index, .explicit)) orelse return error.CannotCoerce;
+                link.* = element;
+                context.node(element).next = after;
+                link = &context.node(element).next;
+            }
+            n.ty = types.arrayType(.text).?;
+            n.typmod = -1;
+            n.nominal = compositeCatalog(context).?.items[index].oid + 1;
+            n.nominal_array = true;
+            n.constant = false;
+        }
+
+        /// The domain every member of an ARRAY[...] list has, when it is
+        /// one over an array (NULLs take it); null otherwise.
+        fn nestedMembers(context: *const Context, head: u16) ?usize {
+            var common: u32 = 0;
+            var item = head;
+            while (item != none) : (item = context.node(item).next) {
+                const n = context.node(item);
+                if (n.ty == .unknown) continue;
+                if (n.nominal == 0 or n.nominal_array or !types.isArray(n.ty) or (common != 0 and common != n.nominal)) return null;
+                common = n.nominal;
+            }
+            return if (common != 0) nestedDomain(context, common + 1) else null;
+        }
+
+        /// The domain array type every sub-array of an ARRAY[...] list has,
+        /// else 0.
+        fn commonDomainArray(context: *const Context, head: u16) u32 {
+            var common: u32 = 0;
+            var item = head;
+            while (item != none) : (item = context.node(item).next) {
+                const n = context.node(item);
+                if (!n.nominal_array or (common != 0 and common != n.nominal)) return 0;
+                common = n.nominal;
+            }
+            return common;
+        }
+
+        /// The operand of a cast to a nested domain array: a string's
+        /// array_in, another array's elements through their text, else
+        /// 42846.
+        fn nestedCastable(from: ast.Type) bool {
+            if (from == .unknown or value.stringType(from)) return true;
+            const element = types.elementType(from) orelse return false;
+            return value.stringType(element);
+        }
+
         /// A cast to the domain at catalog index `index`: its value type's
         /// cast (and typmod), then CoerceToDomain (domains lane, B11 wave
         /// 6). A version-1 domain keeps its constraint inline (`boolean`).
@@ -17493,8 +17683,19 @@ pub fn Binder(comptime config: types.Config) type {
             n.nominal = object.oid;
             // `domain[]`: its array type, element by element.
             n.nominal_array = false;
+            if (n.star and types.isArray(info.base)) {
+                n.cast_type = types.arrayType(.text).?;
+                n.nominal = object.oid + 1;
+                n.nominal_array = true;
+                n.boolean = false;
+                n.domain_not_null = false;
+                n.domain_comparison = .none;
+                n.integer = nestedWord(info.base, info.typmod);
+                n.typmod = -1;
+                return;
+            }
             if (n.star) {
-                if (types.isArray(info.base) or info.base == .record) return error.UnsupportedStatement;
+                if (info.base == .record) return error.UnsupportedStatement;
                 n.cast_type = types.arrayType(info.base) orelse return error.UnsupportedStatement;
                 n.nominal = object.oid + 1;
                 n.nominal_array = true;

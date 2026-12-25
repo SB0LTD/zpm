@@ -470,6 +470,31 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             return .{ .array = result };
         }
 
+        /// A text[] whose elements are the text of `base` arrays, each read
+        /// and printed as one (an array of a domain over an array).
+        pub fn nested(bytes: []const u8, base: Type, typmod: i32, session: *const Io.SessionValues) Error!V.Cell {
+            var layout = A.shape(bytes);
+            layout.element = .text;
+            var result: V.Text = .{};
+            var writer = try Io.arrayWriter(&result, &layout, session);
+            errdefer writer.discard();
+            var reader = A.Reader.init(bytes);
+            var cell: V.Cell = undefined;
+            while (reader.next(&cell)) {
+                try session.checkpoint();
+                writer.hold();
+                var printed: V.Cell = .null_value;
+                if (cell != .null_value) {
+                    const read = Io.parse(base, typmod, cell.text.slice(), session) catch |err| return elementFailure(session, err, base, cell.text.slice());
+                    printed = try Io.cast(read, base, .text, -1, session);
+                }
+                try writer.rejoin();
+                try writer.append(&printed);
+            }
+            try Io.finishArray(&writer, session);
+            return .{ .array = result };
+        }
+
         /// The element typmod coercion of an array value (`explicit`: the
         /// truncating explicit-cast kind).
         pub fn applyTypmod(bytes: []const u8, element: Type, typmod: i32, explicit: bool) Error!V.Cell {
