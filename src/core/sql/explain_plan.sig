@@ -2106,6 +2106,11 @@ pub fn Explain(comptime config: types.Config) type {
             var next = first + 1;
             while (next <= last) {
                 const s = &p.sources[next];
+                if (B.acrossKeys(self.pool, self.plans, p, next, last) != null) {
+                    cur = try self.realAcross(plan_id, cs, cur, next, first == 0);
+                    next += 2;
+                    continue;
+                }
                 const end: usize = if (s.group_end != none) s.group_end else next;
                 if (end < next or end > last) return error.StatementTooComplex;
                 const lateral = s.lateral and end == next;
@@ -2143,6 +2148,49 @@ pub fn Explain(comptime config: types.Config) type {
                 next = end + 1;
             }
             return cur;
+        }
+
+        /// exec joinAcross: LATERAL item j + 1 runs for each row so far,
+        /// then item j is hashed and joined to those rows.
+        noinline fn realAcross(self: *Self, plan_id: u16, cs: *Conjuncts, left: RealItem, j: usize, outermost: bool) Error!RealItem {
+            const p = self.plan(plan_id);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            const item = try self.realScan(plan_id, j, cs, false);
+            const behind = try self.realScan(plan_id, j + 1, cs, false);
+            const ran = planner.clampRows(left.rows * behind.rows);
+            const loop = try self.newOut(.{ .kind = .nest_loop, .join = .inner, .rows = ran, .width = width });
+            self.outs[loop].first = left.out;
+            self.outs[left.out].next = behind.out;
+            const rows = planner.clampRows(ran * item.rows * self.clauseSel(plan_id, p.sources[j + 1].on));
+            const out = try self.newOut(.{ .kind = .hash_join, .join = .inner, .rows = rows, .width = width });
+            var start = self.ref_count;
+            var keys: usize = 0;
+            try self.pushAcross(plan_id, p.sources[j + 1].on, j, true, &keys);
+            self.propFrom(out, .hash_cond, start, true);
+            start = self.ref_count;
+            keys = 0;
+            try self.pushAcross(plan_id, p.sources[j + 1].on, j, false, &keys);
+            if (outermost) {
+                try self.pushStage(cs, plan_id, @intCast(j));
+                try self.pushStage(cs, plan_id, @intCast(j + 1));
+            }
+            self.propFrom(out, .join_filter, start, true);
+            self.outs[out].first = loop;
+            self.outs[loop].next = try self.wrap(.hash, item.out, item.rows, width, .{});
+            return .{ .out = out, .rows = rows };
+        }
+
+        /// The conjuncts of `root` that are keys of joinAcross's hash join
+        /// (`wanted`), or the other ones.
+        fn pushAcross(self: *Self, plan_id: u16, root: u16, j: usize, wanted: bool, keys: *usize) Error!void {
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.pushAcross(plan_id, n.a, j, wanted, keys);
+                return self.pushAcross(plan_id, n.b, j, wanted, keys);
+            }
+            const key = keys.* < join_hash.key_capacity and JHP.keyPairOf(self.pool, root, j, true) != null;
+            if (key) keys.* += 1;
+            if (key == wanted) try self.pushRef(.{ .node = root, .plan = plan_id });
         }
 
         /// PostgreSQL's planner over the block (planner.sig): kept for the

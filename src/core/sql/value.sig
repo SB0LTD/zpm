@@ -42,6 +42,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
 const qualified_names = @import("qualified_names.sig");
+const row_types = @import("row_types.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -1524,6 +1525,34 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// ExecEvalConvertRowtype (convert_tuples_by_name): a table's row as
+        /// the row of another table, usually an ancestor, whose columns it
+        /// holds by name, wherever they stand; its other columns drop out.
+        /// Null when a column is missing or of another type.
+        noinline fn rowByNames(bytes: []const u8, layout: []const u8, typmod: i32, session: *const Session) Error!?V.Cell {
+            const from = compositeLayout(session, V.Records.typeOf(bytes)) orelse return null;
+            var out: V.Text = .{};
+            var builder = try recordBuilder(&out, @intCast(typmod), session);
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (fields.next()) |field| {
+                var sources: catalog_objects.CompositeFields = .{ .bytes = from };
+                var reader = V.Records.Reader.init(bytes);
+                var item: V.Records.Field = .{};
+                const found = while (sources.next()) |source| {
+                    if (!reader.next(&item)) break false;
+                    if (std.mem.eql(u8, source.name, field.name)) break source.oid == field.oid;
+                } else false;
+                if (!found) {
+                    builder.discard();
+                    return null;
+                }
+                errdefer builder.discard();
+                try builder.append(item.data_type, item.typmod, &item.cell);
+            }
+            try finishRecord(&builder, session);
+            return .{ .record = out };
+        }
+
         /// Record casts: to and from the string types by I/O conversion,
         /// between records when the target is anonymous or the same type,
         /// or when its fields have exactly the value's field types. Casts to
@@ -1535,6 +1564,9 @@ pub fn Io(comptime config: types.Config) type {
                 if (to == .record) {
                     if (typmod <= 0 or V.Records.typeOf(bytes) == @as(u32, @intCast(typmod))) return cell;
                     const layout = compositeLayout(session, @intCast(typmod)) orelse return error.CannotCoerce;
+                    if (row_types.relationOfRowType(@intCast(typmod)) != null and row_types.relationOfRowType(V.Records.typeOf(bytes)) != null) {
+                        if (try rowByNames(bytes, layout, typmod, session)) |converted| return converted;
+                    }
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};

@@ -176,10 +176,31 @@ pub const TableStats = struct {
     n_tup_del: i64 = 0,
     mod_since_analyze: i64 = 0,
     ins_since_vacuum: i64 = 0,
-    last_vacuum_us: ?i64 = null,
-    last_analyze_us: ?i64 = null,
-    vacuum_count: i64 = 0,
-    analyze_count: i64 = 0,
+    /// `never` until the first VACUUM / ANALYZE.
+    last_vacuum_us: i64 = never,
+    last_analyze_us: i64 = never,
+    vacuum_count: u32 = 0,
+    analyze_count: u32 = 0,
+    /// pg_class.reltuples and relpages as a superuser's UPDATE of pg_class
+    /// left them; VACUUM and ANALYZE go back to the defaults.
+    size: RelationSize = .{},
+    /// The sizes an open transaction wrote: its slot + 1 (0: none) and the
+    /// savepoints it had then.
+    pending: RelationSize = .{},
+    pending_slot: u16 = 0,
+    pending_depth: u8 = 0,
+
+    pub const never: i64 = -0x8000000000000000;
+
+    /// The sizes the transaction in `slot` sees.
+    pub fn sizeFor(self: *const TableStats, slot: u16) RelationSize {
+        return if (self.pending_slot == @as(u32, slot) + 1) self.pending else self.size;
+    }
+};
+
+pub const RelationSize = struct {
+    tuples: f32 = -1,
+    pages: i32 = 0,
 };
 
 /// Cumulative counters of the database (pg_stat_database).
