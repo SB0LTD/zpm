@@ -439,7 +439,9 @@ pub const Toasts = struct {
     }
 };
 
-/// Draw the toasts, newest at the bottom right; the tag of one whose button
+/// Draw the newest toast in the middle of the title bar, where it covers
+/// nothing one works with; the others wait behind it, with their time
+/// standing still, and it says how many. The tag of one whose button
 /// was pressed. Call it last, once a frame. Time stops while the pointer is
 /// on one.
 pub fn toasts(ui: *Ui, key: []const u8, ts: *Toasts) ?u32 {
@@ -454,13 +456,20 @@ pub fn toasts(ui: *Ui, key: []const u8, ts: *Toasts) ?u32 {
     if (!ui.beginTop()) return null;
     defer ui.endOverlay();
     const t = ui.theme;
-    const w = @min(t.options.font_size * 25, ui.window.w - 24);
-    var bottom = ui.window.h - 14;
+    const w = @min(t.options.font_size * 36, ui.window.w - 24);
     var pressed: ?u32 = null;
     var gone: ?usize = null;
     i = ts.n;
     while (i > 0) {
         i -= 1;
+        if (i + 1 < ts.n) {
+            const x = &ts.items[i];
+            if (x.until != 0) x.until = @max(x.until, ui.now + 2500);
+            continue;
+        }
+        var more_buf: [16]u8 = undefined;
+        const more: []const u8 = if (i == 0) "" else std.fmt.bufPrint(&more_buf, "+{d}", .{i}) catch "";
+        const more_w = if (more.len != 0) @round(t.options.font_size * 1.8) else 0;
         const x = &ts.items[i];
         ui.pushIndex(x.serial);
         defer ui.pop();
@@ -469,14 +478,12 @@ pub fn toasts(ui: *Ui, key: []const u8, ts: *Toasts) ?u32 {
         const close_w = @round(t.control * 0.8);
         const action = x.action[0..x.action_len];
         const action_w = if (action.len > 0) basic.buttonWidth(ui, action, false) else 0;
-        const text_w = w - 2 * t.pad - s - t.gap - close_w - (if (action_w > 0) action_w + t.gap else 0);
+        const text_w = w - 2 * t.pad - s - t.gap - close_w - more_w - (if (action_w > 0) action_w + t.gap else 0);
         const text_h = basic.textHeight(ui, x.str(), .body, text_w);
-        const h = @max(text_h, t.control * 0.8) + t.pad * 1.4;
+        const h = @max(text_h, t.control * 0.8) + t.pad * 0.7;
         const k = ui.progressOf(x.since, 180);
         if (k < 1) ui.again();
-        const r = Rect.init(ui.window.w - 14 - w * k, bottom - h, w, h);
-        bottom -= h + 8;
-        if (r.y < 0) continue;
+        const r = Rect.init(@round((ui.window.w - w) / 2), @round(4 - (1 - k) * 20), w, h);
         ui.catchPointer(r);
         ui.list.alpha = k;
         ui.ok(t.sheet(ui.list, r, t.panel_radius, t.popup, 10));
@@ -491,6 +498,7 @@ pub fn toasts(ui: *Ui, key: []const u8, ts: *Toasts) ?u32 {
         };
         basic.icon(ui, row.next(s), which, s, c.ink);
         if (basic.iconButton(ui, layout.center(row.last(close_w), close_w, close_w), "close", .close, "Close", .{ .keep_focus = true })) gone = i;
+        if (more_w > 0) basic.label(ui, row.last(more_w), more, .{ .style = .small });
         if (action.len > 0 and basic.button(ui, layout.center(row.last(action_w), action_w, t.control * 0.85), "action", action, .{ .keep_focus = true })) {
             pressed = x.tag;
             gone = i;
