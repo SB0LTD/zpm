@@ -9329,8 +9329,8 @@ pub fn Database(comptime config: Config) type {
             };
             for (plans.dml[0..plans.dml_len], 0..) |*dml, k| {
                 if (memberEntry(dml)) continue;
-                var after = k + 1;
-                while (after < plans.dml_len and memberEntry(&plans.dml[after])) after += 1;
+                var next = k + 1;
+                while (next < plans.dml_len and memberEntry(&plans.dml[next])) next += 1;
                 if (self.replacedCte(dml, snap)) {
                     // A statement resumed after a wait cannot run the
                     // action a second time.
@@ -9383,8 +9383,8 @@ pub fn Database(comptime config: Config) type {
                 const enclosing = self.merge_returned;
                 self.merge_returned = &merged;
                 defer self.merge_returned = enclosing;
-                const family = after != k + 1 or self.tables[table_index].relkind == 'p' and dml.* != .insert and dml.* != .merge;
-                (if (family) self.runFamilyEntry(slot, source, k, after, table_index, snap) else self.runModifying(slot, source, dml, snap)) catch |err| {
+                const family = next != k + 1 or self.tables[table_index].relkind == 'p' and dml.* != .insert and dml.* != .merge;
+                (if (family) self.runFamilyEntry(slot, source, k, next, table_index, snap) else self.runModifying(slot, source, dml, snap)) catch |err| {
                     state.progress[k] = tx.progress;
                     state.affected[k] = tx.progress_affected;
                     return err;
@@ -9395,7 +9395,7 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                const last = if (after < plans.dml_len and state.started[after]) state.start[after] else tx.write_len;
+                const last = if (next < plans.dml_len and state.started[next]) state.start[next] else tx.write_len;
                 // Through a family an UPDATE returns the rows it moved as
                 // their inserts (returnedWrite).
                 const outer_returning = self.family_returning;

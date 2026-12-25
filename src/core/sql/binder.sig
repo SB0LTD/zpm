@@ -20635,8 +20635,8 @@ pub fn Binder(comptime config: types.Config) type {
                     queued += 1;
                 }
             }
-            for (queue[1..queued]) |member| {
-                if (nested.tables[member].relkind == 'p') continue;
+            for (queue[1..queued]) |heir| {
+                if (nested.tables[heir].relkind == 'p') continue;
                 if (plans.dml_len == config.ctes) return fail(nested, error.StatementTooComplex).message("the data-modifying WITH queries write more than {d} tables (the ctes limit)", .{config.ctes}).raise();
                 const first_block = nested.pool.query_len;
                 var statement = try P.parseNestedWithDialect(nested.source, cte.dml_start, nested.pool, nested.dialect);
@@ -20647,7 +20647,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .delete => |*delete| delete.returning = .{},
                     else => return error.UnsupportedStatement,
                 }
-                nested.family_target = member;
+                nested.family_target = heir;
                 var bound: Bound = undefined;
                 try bindStatement(nested, &statement, &bound);
                 switch (bound) {
