@@ -367,8 +367,10 @@ pub fn stationCommand(b: *[48]u8, modify: bool, link: Link, antennas: u32) void 
     b[0] = @intFromBool(modify);
     if (!modify) {
         b[8..14].* = link.bssid;
-        put16(b, 2, 0xffff); // no aggregates until agreed, in any class
     }
+    // No aggregates until agreed, in any class: said with every change, as
+    // Linux does.
+    put16(b, 2, 0xffff);
     var flags: u32 = 0;
     var mask: u32 = 0x3c000000; // channel width, streams
     if (modify) if (link.ht) |ht| {
@@ -796,6 +798,11 @@ pub fn Device(comptime Io: type) type {
         tx: [2]Queue = .{ .{}, .{} },
         tx_five: bool = false,
         tx_failed: u32 = 0,
+        /// Reports of frames sent several in one.
+        tx_joined: u32 = 0,
+        /// The last things the firmware said that nothing here listens to
+        /// (group << 8 | code), for the log when it stops sending.
+        unheard: [6]u16 = @splat(0),
 
         alive: enum { no, ok, bad } = .no,
         initialized: bool = false,
@@ -814,6 +821,8 @@ pub fn Device(comptime Io: type) type {
             id: u8 = 0,
             at: u8 = 0,
             done: u8 = 0,
+            /// When a frame last left it, or came to it while empty.
+            moved: u64 = 0,
         };
         const queue_class = [2]u8{ 15, 0 };
 
@@ -1221,7 +1230,8 @@ pub fn Device(comptime Io: type) type {
                 },
                 0x104 => d.initialized = true,
                 0x1c1 => if (Mpdu.parse(b)) |m| d.io.mpdu(m),
-                0x11c => d.transmitted(p.queue, b),
+                0x11c => d.transmitted(b),
+                0x1c5 => d.transmittedJoined(b),
                 0x10f => d.scanning = false,
                 0x4fe => d.faulted = true, // too hot: the firmware switched the radio off
                 0x1a2, 0x3f6 => if (b.len >= 8) {
@@ -1230,7 +1240,10 @@ pub fn Device(comptime Io: type) type {
                 0x3fb => if (b.len >= 16 and get32(b, 12) == 0) {
                     d.protection = if (get32(b, 4) == 1 and get32(b, 8) == 1) .held else .none;
                 },
-                else => {},
+                else => |what| if (p.notice and d.unheard[0] != what) {
+                    std.mem.copyBackwards(u16, d.unheard[1..], d.unheard[0 .. d.unheard.len - 1]);
+                    d.unheard[0] = what;
+                },
             }
         }
 
@@ -1446,23 +1459,49 @@ pub fn Device(comptime Io: type) type {
             put16(t, 0, if (len == 0) 2 else 3);
             const bytes = d.at(*[640]u8, @as(usize, at_bytes) + if (class) @as(usize, 1024) else 0);
             put16(bytes, 2 * @as(usize, queue.at), @intCast((header.len + len + 3) / 4));
+            if (queue.at == queue.done) queue.moved = d.io.nowUs();
             queue.at +%= 1;
             d.io.barrier();
             d.wr(csr.write_pointer, @as(u32, queue.id) << 16 | queue.at);
             return true;
         }
 
-        fn transmitted(d: *Self, id: u8, b: []const u8) void {
-            const queue = for (&d.tx) |*q| {
-                if (q.added and q.id == id) break q;
-            } else return;
+        /// Frames have waited this long and none left: the firmware no longer
+        /// sends (it gives up on a frame well before). Only a restart helps.
+        pub fn stuck(d: *Self, us: u64) bool {
+            const now = d.io.nowUs();
+            for (&d.tx) |*q| if (q.added and q.at != q.done and now -% q.moved > us) return true;
+            return false;
+        }
+
+        /// Everything before `next` has left queue `id`. (The firmware counts
+        /// on to 4096, past the ring's 256.)
+        fn left(d: *Self, id: u16, next: u8) void {
+            for (&d.tx) |*q| if (q.added and q.id == id) {
+                if (next == q.done or next -% q.done > q.at -% q.done) return;
+                q.done = next;
+                q.moved = d.io.nowUs();
+            };
+        }
+
+        /// Several frames sent in one and acknowledged together.
+        fn transmittedJoined(d: *Self, b: []const u8) void {
+            if (b.len < 32) return;
+            d.tx_joined +%= 1;
+            const n = get16(b, 28);
+            for (0..n) |i| {
+                const at_queue = 32 + 8 * i;
+                if (b.len < at_queue + 8) return;
+                d.left(get16(b, at_queue), @truncate(get16(b, at_queue + 2)));
+            }
+        }
+
+        fn transmitted(d: *Self, b: []const u8) void {
+            // (of several in one, `transmittedJoined` tells)
             if (b.len < 48 or b[0] != 1) return;
             const status = b[40];
             if (status != 1 and status != 2) d.tx_failed +%= 1;
-            // Everything before this one has left the queue. (It counts on to
-            // 4096, past the ring's 256.)
-            const next: u8 = @truncate(get32(b, 44));
-            if (next -% queue.done <= queue.at -% queue.done) queue.done = next;
+            d.left(get16(b, 36), @truncate(get32(b, 44)));
         }
 
         /// The firmware's own account of a fault: words from its two error

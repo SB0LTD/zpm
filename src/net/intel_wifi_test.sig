@@ -188,6 +188,28 @@ test "802.11n: said by the access point, told to the firmware, frames with a cla
         try device.detach(e.link(device.mac, 5));
         try expect(!chip.queues[0].on and !chip.queues[1].on);
     }
+    // Sent several in one all the same: their reports empty the queue too.
+    try device.attach(e.link(device.mac, 0));
+    try device.associated(e.link(device.mac, 5));
+    try device.installKey(0, false, @splat(7));
+    chip.joins = true;
+    for (0..1000) |i| {
+        const d = [_]u8{ 0x88, 0x41 } ++ [_]u8{0} ** 24;
+        try expect(device.send(&d, .{ &.{ 1, 2 }, &.{3} }, false));
+        if (i % 50 == 49) device.poll();
+    }
+    try expect(device.queued() == 0 and device.tx_joined == 1000);
+    chip.joins = false;
+    // Nothing leaves any more: noticed once it lasts, not when idle.
+    chip.now += 60_000_000;
+    try expect(!device.stuck(5_000_000));
+    chip.stuck = true;
+    const last = [_]u8{ 0x88, 0x41 } ++ [_]u8{0} ** 24;
+    try expect(device.send(&last, .{ &.{1}, &.{} }, false));
+    try expect(!device.stuck(5_000_000));
+    chip.now += 6_000_000;
+    device.poll();
+    try expect(device.stuck(5_000_000));
     // Without WMM there is no 802.11n.
     e.wmm = false;
     try expect(e.link(device.mac, 0).ht == null);

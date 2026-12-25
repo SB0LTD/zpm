@@ -106,6 +106,10 @@ pub const Chip = struct {
     refuse: ?u16 = null,
     mute: ?u16 = null,
     pack: bool = false,
+    /// Frames are taken from the queues but never sent.
+    stuck: bool = false,
+    /// Best effort frames go several in one, and are reported that way.
+    joins: bool = false,
 
     /// Without a class (1), and best effort (2).
     const Queue = struct { on: bool = false, tfds: u64 = 0, byte_counts: u64 = 0, done: u32 = 0 };
@@ -395,6 +399,7 @@ pub const Chip = struct {
             },
             0x118 => {
                 std.debug.assert(c.binding and c.station == (b[0] == 1));
+                std.debug.assert(get16(b, 2) == 0xffff or get32(b, 24) & 1 << 12 != 0); // aggregates in no class
                 c.station = true;
                 if (get32(b, 24) & 1 << 12 == 0) c.station_flags = get32(b, 20);
                 std.debug.assert(get32(b, 20) & ~get32(b, 24) == 0);
@@ -460,6 +465,7 @@ pub const Chip = struct {
     fn frames(c: *Chip, queue: u32, until: u8) void {
         const q = &c.queues[queue - 1];
         std.debug.assert(q.on);
+        if (c.stuck) return;
         while (q.done & 255 != until) {
             const tfds: [*]const [256]u8 = @ptrFromInt(q.tfds);
             var buf: [2048]u8 = undefined;
@@ -481,9 +487,18 @@ pub const Chip = struct {
             q.done = (q.done + 1) & 4095;
             var r: [48]u8 = @splat(0);
             r[0] = 1;
+            put16(&r, 36, @intCast(queue));
             r[40] = 1;
             put32(&r, 44, q.done);
-            c.packet(1, 0x1c, b[2], @intCast(queue), &r);
+            if (c.joins and class) {
+                r[0] = 2; // (says nothing of the queue)
+                c.packet(1, 0x1c, b[2], @intCast(queue), &r);
+                var several: [40]u8 = @splat(0);
+                several[28] = 1;
+                put16(&several, 32, @intCast(queue));
+                put16(&several, 34, @intCast(q.done));
+                c.notice(1, 0xc5, &several);
+            } else c.packet(1, 0x1c, b[2], @intCast(queue), &r);
             if (c.sent) |f| f(b[24..][0..hl], b[24 + hl + pad ..], encrypt);
         }
     }
