@@ -2659,15 +2659,15 @@ fn objectIdentities() !void {
 /// pg_get_object_address / pg_identify_object / pg_describe_object of every
 /// kind of object_address.sql (round 21, security lane): identities as in
 /// its expected output, each address found again from its own parts.
-const AddressCase = struct { kind: []const u8, names: []const u8, args: []const u8, identity: []const u8 };
+const AddressCase = struct { kind: []const u8, names: []const u8, args: []const u8, identity: []const u8, long: bool = false };
 const address_cases = [_]AddressCase{
         .{ .kind = "default acl", .names = "{oa_user,oa_s}", .args = "{r}", .identity = "default acl|NULL|NULL|for role oa_user in schema oa_s on tables" },
         .{ .kind = "default acl", .names = "{oa_user}", .args = "{r}", .identity = "default acl|NULL|NULL|for role oa_user on tables" },
-        .{ .kind = "function", .names = "{pg_catalog,pg_identify_object}", .args = "{pg_catalog.oid,pg_catalog.oid,int4}", .identity = "function|pg_catalog|NULL|pg_catalog.pg_identify_object(pg_catalog.oid,pg_catalog.oid,integer)" },
+        .{ .kind = "function", .names = "{pg_catalog,pg_identify_object}", .args = "{pg_catalog.oid,pg_catalog.oid,int4}", .identity = "function|pg_catalog|NULL|pg_catalog.pg_identify_object(pg_catalog.oid,pg_catalog.oid,integer)", .long = true },
         .{ .kind = "user mapping", .names = "{oa_user}", .args = "{integer}", .identity = "user mapping|NULL|NULL|oa_user on server integer" },
         .{ .kind = "access method", .names = "{btree}", .args = "{}", .identity = "access method|NULL|btree|btree" },
-        .{ .kind = "operator of access method", .names = "{btree,integer_ops,1}", .args = "{integer,integer}", .identity = "operator of access method|NULL|NULL|operator 1 (integer, integer) of pg_catalog.integer_ops USING btree" },
-        .{ .kind = "function of access method", .names = "{btree,integer_ops,2}", .args = "{integer,integer}", .identity = "function of access method|NULL|NULL|function 2 (integer, integer) of pg_catalog.integer_ops USING btree" },
+        .{ .kind = "operator of access method", .names = "{btree,integer_ops,1}", .args = "{integer,integer}", .identity = "operator of access method|NULL|NULL|operator 1 (integer, integer) of pg_catalog.integer_ops USING btree", .long = true },
+        .{ .kind = "function of access method", .names = "{btree,integer_ops,2}", .args = "{integer,integer}", .identity = "function of access method|NULL|NULL|function 2 (integer, integer) of pg_catalog.integer_ops USING btree", .long = true },
         .{ .kind = "default value", .names = "{oa_s,t,b}", .args = "{}", .identity = "default value|NULL|NULL|for oa_s.t.b" },
         .{ .kind = "cast", .names = "{int8}", .args = "{int4}", .identity = "cast|NULL|NULL|(bigint AS integer)" },
         .{ .kind = "table constraint", .names = "{oa_s,t,a_chk}", .args = "{}", .identity = "table constraint|oa_s|NULL|a_chk on oa_s.t" },
@@ -2686,6 +2686,21 @@ const address_cases = [_]AddressCase{
         .{ .kind = "publication namespace", .names = "{oa_s}", .args = "{oa_pub_schema}", .identity = "publication namespace|NULL|NULL|oa_s in publication oa_pub_schema" },
 };
 
+/// PreventInTransactionBlock (25001).
+fn blockFails(source: []const u8, message: []const u8) !void {
+    const tx = try db.begin();
+    defer db.abort(tx);
+    var result: DB.Result = .{};
+    if (db.statement(tx, source, &result, .{})) |_| return error.InvalidStatementAccepted else |err| {
+        try check(err == error.ActiveSqlTransaction);
+        try same(if (db.errorReport(err)) |report| report.text(.message) else "", message);
+    }
+}
+
+/// Longer texts than DB's.
+const Wide = sql.Database(.{ .tables = 2, .columns = 8, .rows_per_table = 8, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .relations = 8, .expr_nodes = 1024 });
+var wide_db: Wide = .{};
+
 fn objectAddressKinds() !void {
     // subscription.sql's option errors, in PostgreSQL's order.
     try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (nope)", error.Syntax, "unrecognized subscription parameter: \"nope\"");
@@ -2698,7 +2713,7 @@ fn objectAddressKinds() !void {
     try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (slot_name = NONE)", error.Syntax, "subscription with slot_name = NONE must also set enabled = false");
     try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION 'testconn' PUBLICATION bar WITH (connect = false)", error.Syntax, "invalid connection string syntax: missing \"=\" after \"testconn\" in connection info string");
     try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION foo, bar, foo WITH (connect = false)", error.DuplicateObject, "publication name \"foo\" used more than once");
-    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar", error.ActiveSqlTransaction, "CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block");
+    try blockFails("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar", "CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block");
 
     try run("CREATE USER oa_user");
     try as("oa_user");
@@ -2723,7 +2738,8 @@ fn objectAddressKinds() !void {
     try run("ALTER SUBSCRIPTION oa_two RENAME TO oa_three");
     try expect("SELECT subname, subslotname FROM pg_subscription ORDER BY subname", "oa_sub|NULL;oa_three|oa_two");
     // The slot is at the publisher: only a slotless subscription can go.
-    try failsMessage("DROP SUBSCRIPTION oa_three", error.ActiveSqlTransaction, "DROP SUBSCRIPTION cannot run inside a transaction block");
+    try failsMessage("DROP SUBSCRIPTION oa_three", error.UnsupportedStatement, "");
+    try blockFails("DROP SUBSCRIPTION oa_three", "DROP SUBSCRIPTION cannot run inside a transaction block");
     try failsMessage("DROP SUBSCRIPTION nope", error.UndefinedObject, "subscription \"nope\" does not exist");
     try run("DROP SUBSCRIPTION IF EXISTS nope");
 
@@ -2744,7 +2760,10 @@ fn objectAddressKinds() !void {
         var source: [1024]u8 = undefined;
         errdefer std.debug.print("object address: {s} {s}\n", .{ case.kind, case.names });
         var wanted: [512]u8 = undefined;
-        try expect(try std.fmt.bufPrint(&source, "SELECT i.*, a = b FROM pg_get_object_address('{s}', '{s}', '{s}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i, pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x(t, n, g), pg_get_object_address(t, n, g) b", .{ case.kind, case.names, case.args }), try std.fmt.bufPrint(&wanted, "{s}|t", .{case.identity}));
+        const text = try std.fmt.bufPrint(&source, "SELECT i.*, a = b FROM pg_get_object_address('{s}', '{s}', '{s}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i, pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x(t, n, g), pg_get_object_address(t, n, g) b", .{ case.kind, case.names, case.args });
+        // Built-in objects whose texts pass the main fixture's 128 bytes.
+        const got = if (case.long) try queryOn(&wide_db, text) else try query(&db, text);
+        try same(got, try std.fmt.bufPrint(&wanted, "{s}|t", .{case.identity}));
     }
     const describe = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_get_object_address(";
     try expect(describe ++ "'default value', '{oa_s,t,b}', '{}')", "default value for column b of table oa_s.t");

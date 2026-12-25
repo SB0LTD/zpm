@@ -511,7 +511,7 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn constrainRow(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             if (!derived.defer_not_null) for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells, ctx.modified_columns);
-            }
+            };
             try checkConstraints(ctx, table, derived, cells);
         }
 

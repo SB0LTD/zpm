@@ -24467,7 +24467,7 @@ pub fn Database(comptime config: Config) type {
                 if (value.kind == .number) {
                     if (types.same(text, "1")) return true;
                     if (types.same(text, "0")) return false;
-                } else if (collation_module.optionBoolean(text)) |on| return on;
+                } else if (collation.optionBoolean(text)) |on| return on;
             }
             return self.raiseWith(error.Syntax).message("{s} requires a Boolean value", .{name}).raise();
         }
@@ -24541,7 +24541,7 @@ pub fn Database(comptime config: Config) type {
                         } else if (types.keyword(text, "parallel")) {
                             out.flags |= CO.subscription_stream_parallel;
                         } else if (!types.same(text, "0")) {
-                            const on = collation_module.optionBoolean(text) orelse
+                            const on = collation.optionBoolean(text) orelse
                                 return self.raiseWith(error.Syntax).message("streaming requires a Boolean value or \"parallel\"", .{}).raise();
                             if (on) out.flags |= CO.subscription_stream_on;
                         }
@@ -27661,9 +27661,9 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A pg_amop or pg_amproc row.
-        const FamilyMember = struct { family: u32, left: u32, right: u32, number: u32, target: u32 };
+        const MemberFacts = struct { family: u32, left: u32, right: u32, number: u32, target: u32 };
 
-        fn familyMember(self: *const Self, operator: bool, oid: u32, snap: Snapshot) ?FamilyMember {
+        fn familyMember(self: *const Self, operator: bool, oid: u32, snap: Snapshot) ?MemberFacts {
             if (operator) for (index_operator_catalog.btree_strategies) |e| {
                 if (e.oid == oid) return .{ .family = e.family, .left = e.left, .right = e.right, .number = e.number, .target = e.operator };
             };
@@ -27701,7 +27701,7 @@ pub fn Database(comptime config: Config) type {
                 3764 => if (oid == catalog_module.simple_template.oid) return catalog_module.simple_template.name,
                 3600 => if (oid == catalog_module.simple_dictionary.oid) return catalog_module.simple_dictionary.name,
                 3602 => if (oid == catalog_module.simple_configuration.oid) return catalog_module.simple_configuration.name,
-                CO.class_collation => for (collation_module.oids, collation_module.names) |entry, name| if (entry == oid) return name,
+                CO.class_collation => for (collation.oids, collation.names) |entry, name| if (entry == oid) return name,
                 else => {},
             }
             return null;
@@ -29060,20 +29060,20 @@ pub fn Database(comptime config: Config) type {
             }
             if (eq(t, "cast")) {
                 const source = try self.addressType(names[0]);
-                const target = try self.addressType(args[0]);
+                const result = try self.addressType(args[0]);
                 classid.* = 2605;
-                for (&catalog_module.builtin_casts) |*cast| if (cast[1] == source and cast[2] == target) {
+                for (&catalog_module.builtin_casts) |*cast| if (cast[1] == source and cast[2] == result) {
                     objid.* = cast[0];
                     return true;
                 };
                 for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
-                    if (!cast.live or cast.source != source or cast.target != target or !cast.stamp.visible(snap)) continue;
+                    if (!cast.live or cast.source != source or cast.target != result or !cast.stamp.visible(snap)) continue;
                     objid.* = cast.oid;
                     return true;
                 }
                 var from: [type_text_bytes]u8 = undefined;
                 var to: [type_text_bytes]u8 = undefined;
-                return self.raiseWith(error.UndefinedObject).message("cast from type {s} to type {s} does not exist", .{ from[0..self.castTypeText(source, &from)], to[0..self.castTypeText(target, &to)] }).raise();
+                return self.raiseWith(error.UndefinedObject).message("cast from type {s} to type {s} does not exist", .{ from[0..self.castTypeText(source, &from)], to[0..self.castTypeText(result, &to)] }).raise();
             }
             if (eq(t, "transform")) {
                 const type_oid = try self.addressType(names[0]);
@@ -29418,7 +29418,7 @@ pub fn Database(comptime config: Config) type {
             } else if (is(object_type, "collation")) {
                 const joined = joinedNames(names, &text);
                 if (names.len > 2) return self.raiseWith(error.Syntax).message("improper qualified name (too many dotted names): {s}", .{joined}).raise();
-                var found: ?u32 = if (names.len == 1 or is(names[0], "pg_catalog")) collation_module.builtinByName(names[names.len - 1]) else null;
+                var found: ?u32 = if (names.len == 1 or is(names[0], "pg_catalog")) collation.builtinByName(names[names.len - 1]) else null;
                 if (found == null) for (&self.catalog_objects.items) |*o| {
                     if (o.kind != .collation or !O.visible(o, snap) or !is(o.name.slice(), names[names.len - 1])) continue;
                     if (names.len == 2 and !is(self.namespaceName(o.target), names[0])) continue;
