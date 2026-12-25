@@ -4636,6 +4636,8 @@ pub fn Database(comptime config: Config) type {
         /// top-level statement's text.
         activity_registry: ?activity.Registry = null,
         table_stats: [config.tables]activity.TableStats = @splat(.{}),
+        /// A transaction wrote RelationSize values that are not settled.
+        relation_sizes_open: bool = false,
         database_stats: activity.DatabaseStats = .{},
         activity_query: []const u8 = "",
         /// One item's command of a multi-object DROP (B12 wave 7).
@@ -6452,6 +6454,7 @@ pub fn Database(comptime config: Config) type {
                 lock_start = tx.subs[tx.sub_len - 1].lock_start;
             }
             M.abortSlice(self, slot, start, lock_start);
+            if (self.relation_sizes_open) self.settleRelationSizes(slot, false, tx.userSavepoints());
             if (tx.large_objects.used) tx.large_objects.discard(tx.userSavepoints(), null);
             self.sessionRollback(slot, tx.userSavepoints(), true);
             self.wake_epoch +%= 1;
@@ -6572,6 +6575,7 @@ pub fn Database(comptime config: Config) type {
             M.abortSlice(self, slot, sub.write_start, sub.lock_start);
             tx.read_only = sub.read_only;
             tx.sub_len = index + 1;
+            if (self.relation_sizes_open) self.settleRelationSizes(slot, false, index + 1);
             if (tx.large_objects.used) tx.large_objects.discard(index + 1, null);
             self.sessionRollback(slot, index + 1, false);
             if (self.ownSession(slot)) |state| state.rollbackTo(index);
@@ -7224,6 +7228,14 @@ pub fn Database(comptime config: Config) type {
                     return;
                 }
             }
+            // UPDATE pg_class SET reltuples / relpages: a query whose rows
+            // are kept as the relations' sizes.
+            var size_set: RelationSizeSet = .{};
+            const sizes = if (explain == null and view_owner == null and statement_copy == .update) try self.relationSizeUpdate(original, &statement_copy, &size_set, snap) else null;
+            if (sizes) |rewritten| {
+                if (self.txs[slot].read_only) return self.readOnlyFailure(parsed);
+                text = rewritten;
+            }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
             // EXPLAIN ANALYZE runs one bound statement: a family's members
             // are not expanded under it.
@@ -7328,6 +7340,10 @@ pub fn Database(comptime config: Config) type {
                     defer {
                         self.workspace.query.pinned_cells = 0;
                         self.workspace.query.pinned_refs = 0;
+                    }
+                    if (sizes != null) {
+                        self.outcome = .{ .affected = try self.storeRelationSizes(slot, source, root, size_set, snap), .command = .update };
+                        return;
                     }
                     if (plans.dml_len != 0) try self.queryModifyingCtes(slot, source, snap);
                     return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
@@ -31513,6 +31529,8 @@ pub fn Database(comptime config: Config) type {
             reloptions: Cell = .null_value,
             /// reltoastrelid: the derived TOAST table (toast.sig; 0: none).
             toast: u32 = 0,
+            /// relpages and reltuples of a table (activity.RelationSize).
+            size: activity.RelationSize = .{},
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
@@ -31532,10 +31550,11 @@ pub fn Database(comptime config: Config) type {
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
                 intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(properties.toast), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
-                // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
+                // PostgreSQL transaction IDs. It has no ANALYZE row estimate:
+                // relpages and reltuples are what an UPDATE of pg_class set.
                 intCell(properties.row_type), intCell(properties.owner),
-                intCell(switch (kind) { 'i' => if (access == catalog_module.hash_access_method) 6 else 1, 'S' => 1, else => 0 }),
-                .{ .float4 = switch (kind) { 'i' => 0, 'S' => 1, else => -1 } },
+                intCell(switch (kind) { 'i' => if (access == catalog_module.hash_access_method) 6 else 1, 'S' => 1, else => properties.size.pages }),
+                .{ .float4 = switch (kind) { 'i' => 0, 'S' => 1, else => properties.size.tuples } },
                 intCell(0), intCell(0), intCell(0), intCell(0),
                 // relfilenode: a relation with storage keeps its own OID as
                 // its file number; views, partitioned tables and indexes
@@ -32805,7 +32824,9 @@ pub fn Database(comptime config: Config) type {
                 switch (view) {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
-                        const class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
+                        var class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
+                        const kept = &self.table_stats[found.slot];
+                        if (kept.oid == table.oid) class.size = kept.sizeFor(snapshot.slot);
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class);
                         var entries = IndexEntries.init(table);
@@ -37137,7 +37158,7 @@ pub fn Database(comptime config: Config) type {
                     // A new domain column takes the domain's DEFAULT; its
                     // constraints check every existing row's value (domains
                     // lane, B11 wave 6).
-                    if (column.domain == 0) continue;
+                    if (column.domain == 0 or alter.rewrites[position] == B.domain_default_rewrite) continue;
                     var cell: Cell = .null_value;
                     _ = try value_module.domainDefault(&self.session, column.domain, &cell);
                     if (cell != .null_value or self.tableHasRows(source, snap)) fills[position] = try D.store(column, cell, &self.session);
@@ -37492,6 +37513,13 @@ pub fn Database(comptime config: Config) type {
                     }
                     for (alter.rewrites[0..alter.count], 0..) |id, column| {
                         if (id == ast.none or id == B.new_row_rewrite) continue;
+                        if (id == B.domain_default_rewrite) {
+                            const added = &copy.columns[column];
+                            var cell: Cell = .null_value;
+                            _ = try value_module.domainDefault(&self.session, added.domain, &cell);
+                            S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(added, cell, &self.session)));
+                            continue;
+                        }
                         var sub = ctx;
                         const span = alter.rewrite_spans[column];
                         if (span.len != 0) sub.source = span.slice(alter.rewrite_source);
@@ -43501,6 +43529,7 @@ pub fn Database(comptime config: Config) type {
         /// own notifications), cursors and the settings stack.
         fn endSessionTransaction(self: *Self, slot: u16, committed: bool) void {
             const tx = &self.txs[slot];
+            if (self.relation_sizes_open) self.settleRelationSizes(slot, committed, 0);
             if (committed and self.pending_temp_namespaces != 0) for (&self.temp_spaces) |*space| {
                 if (space.creator) |creator| if (creator.slot == slot and creator.epoch == tx.epoch) {
                     space.provisional = false;
@@ -45972,7 +46001,8 @@ pub fn Database(comptime config: Config) type {
                 if (spec.full) try self.evaluateIndexes(index, null, snap);
                 stats.vacuum_count +%= 1;
                 table.heap_layout |= 0x80;
-                stats.last_vacuum_us = now;
+                stats.last_vacuum_us = now orelse activity.TableStats.never;
+                stats.size = .{};
                 stats.ins_since_vacuum = 0;
             }
             if (spec.operation == .analyze or spec.analyze) {
@@ -45981,7 +46011,8 @@ pub fn Database(comptime config: Config) type {
                 try self.evaluateIndexes(index, null, snap);
                 stats.analyze_count +%= 1;
                 table.heap_layout |= 0x80;
-                stats.last_analyze_us = now;
+                stats.last_analyze_us = now orelse activity.TableStats.never;
+                stats.size = .{};
                 stats.mod_since_analyze = 0;
             }
         }
@@ -53251,6 +53282,27 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// ATColumnChangeRequiresRewrite over a USING expression: only the
+        /// column itself under casts that keep the stored values does not
+        /// rewrite the table.
+        fn usingRewrites(self: *Self, id: u16, origin: usize, old: *const V.Column, new: *const V.Column) bool {
+            const pool = self.workspace.pool();
+            var at = id;
+            var to = new.data_type;
+            var to_mod = new.typmod;
+            while (at < pool.len and pool.nodes[at].kind == .cast) {
+                const n = &pool.nodes[at];
+                if (n.a == ast.none or n.domain_cast or n.nominal != 0) return true;
+                const from = types.dataTypeOf(n.ty);
+                if (self.typeChangeRewrites(from, n.typmod, to, to_mod)) return true;
+                to = from;
+                to_mod = n.typmod;
+                at = n.a;
+            }
+            if (at >= pool.len or pool.nodes[at].kind != .column or pool.nodes[at].column != origin) return true;
+            return self.typeChangeRewrites(old.data_type, old.typmod, to, to_mod);
+        }
+
         /// table_rewrite before ALTER TABLE rewrites a table's rows
         /// (reason AT_REWRITE_DEFAULT_VAL = 2, AT_REWRITE_COLUMN_REWRITE =
         /// 4), when some table_rewrite
@@ -53274,12 +53326,16 @@ pub fn Database(comptime config: Config) type {
                     reason |= 2;
                     continue;
                 }
-                if (alter.rewrite_spans[column].len != 0 or origin >= source.column_count) {
+                if (origin >= source.column_count) {
                     reason |= 4;
                     continue;
                 }
                 const old = &source.columns[origin];
                 const new = &alter.columns[column];
+                if (alter.rewrite_spans[column].len != 0) {
+                    if (self.usingRewrites(id, origin, old, new)) reason |= 4;
+                    continue;
+                }
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
             // Another access method (AT_REWRITE_ACCESS_METHOD): 8. A
@@ -59156,6 +59212,123 @@ pub fn Database(comptime config: Config) type {
             return stats;
         }
 
+        // ---- UPDATE pg_class SET reltuples / relpages ----------------------
+
+        /// Ends the relation sizes transaction `slot` wrote under `depth`
+        /// savepoints or more: kept, or dropped with their (sub)transaction.
+        noinline fn settleRelationSizes(self: *Self, slot: u16, committed: bool, depth: usize) void {
+            var open = false;
+            for (&self.table_stats) |*stats| {
+                if (stats.pending_slot == 0) continue;
+                if (stats.pending_slot != @as(u32, slot) + 1 or stats.pending_depth < depth) {
+                    open = true;
+                    continue;
+                }
+                if (committed) stats.size = stats.pending;
+                stats.pending_slot = 0;
+            }
+            self.relation_sizes_open = open;
+        }
+
+        /// A superuser may write any catalog in PostgreSQL. The columns of
+        /// pg_class that hold no definition, relpages and reltuples, can be
+        /// written here: `UPDATE pg_class SET reltuples = v ... WHERE c`
+        /// becomes the query `SELECT oid, v, ... FROM pg_class ... WHERE c`,
+        /// whose rows storeRelationSizes keeps. Returns the text that query
+        /// reads, or null for every other statement, which resolveTarget
+        /// refuses.
+        noinline fn relationSizeUpdate(self: *Self, original: []const u8, parsed: *A.Statement, set: *RelationSizeSet, snap: Snapshot) Error!?[]const u8 {
+            const update = &parsed.update;
+            if (self.dialect != .postgres or !types.same(identName(original, update.table).slice(), "pg_class")) return null;
+            if (update.schema) |schema| if (!types.same(identName(original, schema).slice(), "pg_catalog")) return null;
+            if (!self.privilegedRole(snap) or self.dependRelation(original, update.schema, update.table, snap) != null) return null;
+            if (update.returning.targets.len != 0 or update.with != ast.none or update.current_of != null) return null;
+            const pool = self.workspace.pool();
+            const items = pool.assignmentsOf(update.assignments);
+            for (items) |*item| {
+                if (item.indirection != ast.none or pool.nodes[item.value].kind == .default_value) return null;
+                const column = identName(original, item.column);
+                const place = if (types.same(column.slice(), "reltuples")) &set.tuples else if (types.same(column.slice(), "relpages")) &set.pages else return null;
+                if (place.* != 0) return null;
+                set.count += 1;
+                place.* = set.count;
+            }
+            const sources: usize = if (update.from == ast.none) 0 else pool.queries[update.from].item_count;
+            if (sources + 1 > config.relations) return null;
+
+            const work = &self.workspace.query;
+            const limit = original.len + 16;
+            const need = nested_module.cellsFor(Cell, limit);
+            if (work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return work.short(.work_cells);
+            const at = work.cells.len - work.top_cells - work.pinned_cells - need;
+            work.top_cells = work.cells.len - at - work.pinned_cells;
+            if (work.cell_high > at) work.cell_high = at;
+            const bytes: [*]u8 = @ptrCast(&work.cells[at]);
+            var text: RewriteText = .{ .bytes = bytes[0..limit], .len = 0 };
+            _ = try text.add(original);
+            const oid = try text.ident("oid");
+
+            const root = try pool.newQuery();
+            const q = &pool.queries[root];
+            q.items[0] = .{ .schema = update.schema, .name = update.table, .alias = update.alias, .only = update.only };
+            for (0..sources) |index| {
+                const item = &q.items[index + 1];
+                item.* = pool.queries[update.from].items[index];
+                if (item.group_end != ast.none) item.group_end += 1;
+                if (index == 0) {
+                    item.join = .cross;
+                    item.comma_separated = true;
+                }
+            }
+            q.item_count = sources + 1;
+            q.where = update.where;
+            try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .column, .name = oid, .qualifier = update.alias orelse update.table }) });
+            for (items, 1..) |*item, position| {
+                const ty: types.Type = if (set.tuples == position) .float4 else .int4;
+                try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = -1, .a = item.value }) });
+            }
+            pool.complex = true;
+            parsed.* = .{ .query = root };
+            return text.bytes[0..text.len];
+        }
+
+        /// Output columns of relationSizeUpdate's query (0: not assigned;
+        /// column 0 is the relation's OID).
+        const RelationSizeSet = struct { tuples: u8 = 0, pages: u8 = 0, count: u8 = 0 };
+
+        /// Keeps the rows of relationSizeUpdate's query for the transaction
+        /// (settleRelationSizes). Only a table, a materialized view or a
+        /// view has a place for them.
+        noinline fn storeRelationSizes(self: *Self, slot: u16, source: []const u8, root: u16, set: RelationSizeSet, snap: Snapshot) Error!usize {
+            reader_exclusion.require();
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
+            const depth = self.txs[slot].userSavepoints();
+            if (depth > std.math.maxInt(u8)) return error.StatementTooComplex;
+            for (0..list.count) |position| {
+                try self.session.checkpoint();
+                const row = X.rowAt(&self.workspace.query, list, position);
+                const oid: u32 = @intCast(row[0].integer);
+                const index = self.visibleTableSlot(oid, snap) orelse
+                    return self.raiseWith(error.UnsupportedStatement).message("the statistics of relation {d} cannot be changed", .{oid})
+                        .detail("Only tables, views and materialized views keep a changed relpages or reltuples.", .{}).raise();
+                const stats = self.tableStats(index);
+                if (stats.pending_slot != 0 and stats.pending_slot != @as(u32, slot) + 1)
+                    return self.raiseWith(error.SerializationFailure).message("could not serialize access due to concurrent update", .{}).raise();
+                var size = stats.sizeFor(slot);
+                for ([_]u8{ set.tuples, set.pages }, [_][]const u8{ "reltuples", "relpages" }) |column, name| {
+                    if (column != 0 and row[column] == .null_value)
+                        return self.raiseWith(error.NotNullViolation).message("null value in column \"{s}\" of relation \"pg_class\" violates not-null constraint", .{name}).raise();
+                }
+                if (set.tuples != 0) size.tuples = row[set.tuples].float4;
+                if (set.pages != 0) size.pages = @intCast(row[set.pages].integer);
+                stats.pending = size;
+                stats.pending_slot = slot + 1;
+                stats.pending_depth = @intCast(depth);
+                self.relation_sizes_open = true;
+            }
+            return list.count;
+        }
+
         fn countTuples(self: *Self, index: usize, inserted: usize, updated: usize, deleted: usize) void {
             if (index >= config.tables) return;
             const stats = self.tableStats(index);
@@ -59581,6 +59754,11 @@ pub fn Database(comptime config: Config) type {
                     return if (value) |us| .{ .timestamptz = us } else .null_value;
                 }
             }.of;
+            const settled = struct {
+                fn of(value: i64) Cell {
+                    return if (value != activity.TableStats.never) .{ .timestamptz = value } else .null_value;
+                }
+            }.of;
             const zero = intCell(0);
             const nothing: Cell = .{ .float8 = 0 };
             try sink.add(&.{
@@ -59590,7 +59768,7 @@ pub fn Database(comptime config: Config) type {
                 stamp(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
                 intCell(stats.n_tup_ins), intCell(stats.n_tup_upd), intCell(stats.n_tup_del), zero, zero,
                 intCell(live), intCell(@max(versions - live, 0)), intCell(stats.mod_since_analyze), intCell(stats.ins_since_vacuum),
-                stamp(stats.last_vacuum_us), .null_value, stamp(stats.last_analyze_us), .null_value,
+                settled(stats.last_vacuum_us), .null_value, settled(stats.last_analyze_us), .null_value,
                 intCell(stats.vacuum_count), zero, intCell(stats.analyze_count), zero,
                 nothing, nothing, nothing, nothing,
             });

@@ -1044,6 +1044,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// AlterTable.rewrites of an added generated column: computed over
         /// the new row once its other columns have their values.
         pub const new_row_rewrite: u16 = none - 1;
+        /// An added column of a domain whose DEFAULT is volatile: each row
+        /// takes its own value of it.
+        pub const domain_default_rewrite: u16 = none - 2;
 
         pub const AlterTable = struct {
             sets_defaults: bool = false,
@@ -16461,8 +16464,11 @@ pub fn Binder(comptime config: types.Config) type {
                     // (typeIsOfTypedTable; the layouts are the same).
                     if (n.typmod > 0 and typedTableType(context, @intCast(n.typmod)) == @as(u32, @intCast(typmod)))
                         return recordCastNode(context, id, .record, typmod);
-                    if (n.typmod > 0 and !(mode == .explicit and rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod))))
+                    if (n.typmod > 0) {
+                        // coerce_type: typeInheritsFrom, in any context.
+                        if (rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod))) return recordCastNode(context, id, .record, typmod);
                         return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
+                    }
                     if (mode != .explicit) return error.TypeMismatch;
                     return recordCastNode(context, id, .record, typmod);
                 },
@@ -18211,6 +18217,10 @@ pub fn Binder(comptime config: types.Config) type {
                         target.* = of_type;
                         break;
                     };
+                    // A child table's row converts to its ancestors' row
+                    // types (can_coerce_type: typeInheritsFrom).
+                    if (row_types.relationOfRowType(@intCast(value_node.typmod))) |relation|
+                        ancestorRowTypes(context, relation, &supplied[position].implicit_to, 0);
                 }
             }
             var best: ?usize = null;
@@ -24385,6 +24395,114 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The equality keys that join item `j` after the LATERAL item
+        /// behind it, or null when the items join in written order. In
+        /// `a, b JOIN LATERAL (VALUES (a.x)) s ON b.y = s.x` item b has no
+        /// condition of its own: joined first it makes the product of a and
+        /// b, whatever s then keeps of it. When s reads no column of b, it
+        /// runs for each row of a, and b is joined to those rows through
+        /// the keys of the ON clause of s (exec joinAcross). Both joins are
+        /// inner, so the rows are the same.
+        pub fn acrossKeys(pool: *const Ast.Pool, plans: *const Plans, p: *const Plan, j: usize, last: usize) ?join_hash.Keys {
+            if (j == 0 or j + 1 > last) return null;
+            const item = &p.sources[j];
+            const behind = &p.sources[j + 1];
+            if ((item.join != .inner and item.join != .cross) or behind.join != .inner) return null;
+            if (item.lateral or item.on != none or item.group_end != none) return null;
+            if (!behind.lateral or behind.on == none or behind.group_end != none or behind.plan == none) return null;
+            const child = &plans.items[behind.plan];
+            if (child.param_count == param_overflow) return null;
+            for (child.params[0..child.param_count]) |param| if (param.level == 1 and param.relation >= j) return null;
+            var keys: join_hash.Keys = .{};
+            return if (JHP.collectOf(pool, behind.on, j, true, &keys)) keys else null;
+        }
+
+        /// The WHERE conjuncts of `p` over one FROM subquery that is a bare
+        /// product of its items (`(SELECT ... FROM a, b) t WHERE t.x = 1`)
+        /// are also conditions of that subquery (subquery_is_pushdown_safe):
+        /// its join then keeps only the rows WHERE keeps, not the product.
+        /// Only conjuncts that cannot fail go down, over output columns that
+        /// are plain columns of the subquery's items. WHERE stays as
+        /// written.
+        noinline fn filterProducts(context: *const Context, p: *Plan) Error!void {
+            if (p.where == none or p.general_join or p.locking or p.carry) return;
+            for (p.sources[0..p.source_count], 0..) |*source, k| {
+                switch (source.join) {
+                    .first, .inner, .cross => {},
+                    else => return,
+                }
+                if (source.plan == none or source.table != null or source.view != null or source.cte != no_cte or source.lateral or source.family) continue;
+                const child = &plansOf(context).items[source.plan];
+                if (child.source_count < 2 or child.where != none or !plainJoin(child)) continue;
+                var product = true;
+                for (child.sources[0..child.source_count]) |*inner| {
+                    if (inner.on != none or inner.lateral or inner.group_end != none or (inner.join != .first and inner.join != .inner and inner.join != .cross)) product = false;
+                }
+                if (!product) continue;
+                var terms: [index_conjuncts]u16 = undefined;
+                const count = conjunctsOf(context, p.where, &terms) orelse return;
+                for (terms[0..count]) |term| {
+                    if (!JHP.infallible(context.pool, term, 0) or !readsOnly(context, child, term, k)) continue;
+                    const copy = try cloneTree(context, term);
+                    toInner(context, child, copy);
+                    child.where = if (child.where == none) copy else try context.pool.add(.{ .kind = .and_op, .a = child.where, .b = copy, .ty = .boolean });
+                }
+            }
+        }
+
+        /// A block that returns one row for each row of its join.
+        fn plainJoin(child: *const Plan) bool {
+            return !(child.set_op != .none or child.values != none or child.function != none or child.dml != no_dml or child.grouped or child.rollup or
+                child.grouping_sets != none or child.window_count != 0 or child.unnest_column != none or child.set_call_count != 0 or
+                child.distinct != .none or child.limit_expr != none or child.offset_expr != none or child.with_ties or
+                child.limit != 0xffffffffffffffff or child.offset != 0 or child.locking or child.carry or
+                child.decor.count != 0 or child.range.term != none or child.general_join);
+        }
+
+        /// An expression that reads at least one column, all of them output
+        /// columns of item k (`child`) that are plain columns inside it.
+        /// The expression passed JHP.infallible, which admits no other
+        /// reference than columns and catalog_tableoid.
+        fn readsOnly(context: *const Context, child: *const Plan, id: u16, k: usize) bool {
+            var read = false;
+            return readsWithin(context, child, id, k, &read) and read;
+        }
+
+        fn readsWithin(context: *const Context, child: *const Plan, id: u16, k: usize, read: *bool) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            if (n.kind == .catalog_tableoid) return false;
+            if (n.kind == .column) {
+                read.* = true;
+                if (n.level != 0 or n.relation != k or n.column >= child.count) return false;
+                const inner = context.node(child.targets[n.column]);
+                return inner.kind == .column and inner.level == 0 and inner.ty == n.ty;
+            }
+            if (!readsWithin(context, child, n.a, k, read) or !readsWithin(context, child, n.c, k, read)) return false;
+            if (!listOwner(n.kind)) return readsWithin(context, child, n.b, k, read);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!readsWithin(context, child, item, k, read)) return false;
+            return true;
+        }
+
+        /// Turns the output columns readsOnly accepted into the columns
+        /// they are inside `child`.
+        fn toInner(context: *const Context, child: *const Plan, id: u16) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                const next = n.next;
+                n.* = context.node(child.targets[n.column]).*;
+                n.next = next;
+                return;
+            }
+            toInner(context, child, n.a);
+            toInner(context, child, n.c);
+            if (!listOwner(n.kind)) return toInner(context, child, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) toInner(context, child, item);
+        }
+
         // ---- shared sublink blocks (planner lane) --------------------------
 
         /// An expression whose value is the same wherever the statement
@@ -25120,6 +25238,7 @@ pub fn Binder(comptime config: types.Config) type {
                 where_scope.srf_clause = .where;
                 p.where = try bindWhere(context, &where_scope, q.where);
             }
+            try filterProducts(context, p);
             if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
                 p.sources[0].index = planIndex(context, table, p.where);
             };
@@ -27542,6 +27661,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             if (n.kind == .function and (n.func == .clock_timestamp or n.func == .builtin_volatile)) return true;
+            if (n.kind == .function and n.func == .routine and volatileRoutine(context, n)) return true;
             if (rowVolatileDefault(context, n.a) or rowVolatileDefault(context, n.c)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
@@ -27549,6 +27669,43 @@ pub fn Binder(comptime config: types.Config) type {
                 return false;
             }
             return rowVolatileDefault(context, n.b);
+        }
+
+        /// A call of a VOLATILE user function, or one whose omitted
+        /// arguments have a volatile DEFAULT (expand_function_arguments
+        /// puts it into the call).
+        fn volatileRoutine(context: *const Context, n: *const ast.Node) bool {
+            const routines = context.routines orelse return true;
+            if (n.integer < 0 or n.integer >= routines.routines.len) return true;
+            const routine = &routines.routines[@intCast(n.integer)];
+            if (routine.volatility == 'v') return true;
+            var item = n.b;
+            var input: usize = 0;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).kind == .default_value and input < routine.arg_count and volatileText(context, routine.defaultText(input))) return true;
+                input += 1;
+            }
+            return false;
+        }
+
+        /// A stored DEFAULT text that gives each row its own value. One
+        /// that does not bind counts as such.
+        fn volatileText(context: *const Context, text: []const u8) bool {
+            if (text.len == 0) return false;
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.source = text;
+            const id = P.parseExpression(text, context.pool) catch return true;
+            const scope: Scope = .{};
+            typeExpr(&sub, &scope, id) catch return true;
+            return rowVolatileDefault(&sub, id) or volatileNode(&sub, id, false);
+        }
+
+        /// The DEFAULT of domain `oid` is volatile.
+        fn volatileDomain(context: *const Context, oid: u32) bool {
+            const objects = context.composite_types orelse context.user_type_catalog orelse return false;
+            const index = objects.byOid(.domain, oid, context.snapshot) orelse return false;
+            return volatileText(context, objects.items[index].domainDefault());
         }
 
         /// volatileDefault; `clock`: whether clock_timestamp() counts.
@@ -29195,6 +29352,9 @@ pub fn Binder(comptime config: types.Config) type {
                             out.rewrite_spans[out.count] = definition.expression;
                         } else out.fills[out.count] = id;
                     }
+                    // No DEFAULT of its own: the domain's (ATExecAddColumn).
+                    if (column.default_kind == .none and column.domain != 0 and context.dialect == .postgres and volatileDomain(context, column.domain))
+                        out.rewrites[out.count] = domain_default_rewrite;
 
                     column.not_null_no_inherit = column.not_null and definition.not_null_no_inherit;
                     if (context.family_target != null and column.not_null) {
@@ -31227,6 +31387,25 @@ pub fn Binder(comptime config: types.Config) type {
                 if (ancestorOf(context, &context.tables[slot], oid, depth + 1)) return true;
             }
             return false;
+        }
+
+        /// Adds the row types of table `relation`'s ancestors, nearest
+        /// first, to the free entries of `out` (as many as there are).
+        fn ancestorRowTypes(context: *const Context, relation: u32, out: []u32, depth: usize) void {
+            if (depth > 32) return;
+            const slot = visibleOid(context, relation) orelse return;
+            var oids: [1 + S.more_parent_capacity]u32 = undefined;
+            const parents = S.parentsOf(&context.tables[slot], &oids);
+            for (parents) |parent| {
+                const row_type = row_types.rowTypeOf(parent);
+                for (out) |*target| {
+                    if (target.* == row_type) break;
+                    if (target.* != 0) continue;
+                    target.* = row_type;
+                    break;
+                } else return;
+            }
+            for (parents) |parent| ancestorRowTypes(context, parent, out, depth + 1);
         }
 
         // ---- NOT NULL constraints through inheritance (PostgreSQL 18) ----

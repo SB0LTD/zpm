@@ -808,6 +808,106 @@ fn answersQueries() void {
     refuses(d, "SELECT nth_value_def(1)", "window function nth_value_def requires an OVER clause", "");
 }
 
+/// Round 21 (answers lane): joins whose product must not be made, the sizes
+/// of pg_class and a child's row where a parent's row type is declared. The
+/// databases hold 64 row references, less than either join's product.
+var answers21_db: MergeDB = .{};
+var answers21_sizes: MergeDB = .{};
+fn answersJoins21() void {
+    const d = &answers21_db;
+    setUp(d, &.{
+        "CREATE TABLE ta (unique1 int, unique2 int)",
+        "CREATE TABLE tb (unique1 int, unique2 int)",
+        "INSERT INTO ta SELECT g, 15 - g FROM generate_series(0, 15) g",
+        "INSERT INTO tb SELECT g, 15 - g FROM generate_series(0, 15) g",
+    });
+    // join.sql: "lateral with VALUES" (tenk1: 10000 rows each).
+    answersLines(d, "select count(*) from ta a, tb b join lateral (values(a.unique1)) ss(x) on b.unique2 = ss.x", &.{"16"});
+    answersLines(d, "select count(*) from ta a, tb b join lateral (values(a.unique1),(-1)) ss(x) on b.unique2 = ss.x", &.{"16"});
+    answersLines(d, "select a.unique1, b.unique1, ss.x from ta a, tb b join lateral (values(a.unique1),(null::int),(a.unique1 + 2)) ss(x) on b.unique2 = ss.x where b.unique1 > a.unique1 and a.unique1 < 7 and b.unique1 <> 10 order by 1, 2", &.{ "0|13|2", "0|15|0", "1|12|3", "1|14|1", "2|11|4", "2|13|2", "3|12|3", "4|9|6", "4|11|4", "5|8|7", "6|7|8", "6|9|6" });
+    // groupingsets.sql: a condition on a subquery's product.
+    answersLines(d, "select x, y from (select t1.unique1 as x, t1.unique2 as y from ta t1, tb t2) as t where x = 1 group by grouping sets (x, y) order by 1 nulls last", &.{ "1|NULL", "NULL|14" });
+    answersLines(d, "select x, y from (select a.unique1 as x, b.unique2 as y from ta a, tb b) as t where x = 1 and y < 3 order by 1, 2", &.{ "1|0", "1|1", "1|2" });
+    answersLines(d, "select x, not x as not_x, q2 from (select a.unique1 = 1 as x, b.unique1 as q1, b.unique2 as q2 from ta a, tb b) as t where x and q2 > 13 group by grouping sets (x, q2) order by 3 nulls last", &.{ "NULL|NULL|14", "NULL|NULL|15", "t|f|NULL" });
+    // A condition that can fail stays above the product: PostgreSQL's
+    // own order for a leakproof and a leaky condition is not promised,
+    // but the rows are.
+    answersLines(d, "select x from (select a.unique1 as x, b.unique1 as y from (values (0), (2)) a(unique1), (values (1)) b(unique1)) t where x <> 0 and 4 / x = 2", &.{"2"});
+    // inherit.sql: a function of a parent's row type, columns by name.
+    setUp(d, &.{
+        "DROP TABLE ta",                                                                "DROP TABLE tb",
+        "CREATE TABLE p1(ff1 int)",                                                     "CREATE TABLE p2(f1 text)",
+        "CREATE FUNCTION p2text(p2) RETURNS text AS 'select $1.f1' LANGUAGE sql",       "CREATE TABLE c1(f3 int) INHERITS (p1, p2)",
+        "INSERT INTO c1 VALUES (123456789, 'hi', 42)",
+    });
+    answersLines(d, "select p2text(c1.*) from c1", &.{"hi"});
+    answersLines(d, "select p2text(c1) from c1", &.{"hi"});
+    answersLines(d, "select c1::p1, c1::p2, c1::p1::text from c1", &.{"(123456789)|(hi)|(123456789)"});
+    setUp(d, &.{"CREATE TABLE lone(ff1 int)"});
+    refuses(d, "select p2text(lone) from lone", "function p2text(lone) does not exist", "");
+}
+
+/// groupingsets.sql writes pg_class.reltuples as superuser.
+fn answersSizes21() void {
+    const d = &answers21_sizes;
+    const read = "SELECT reltuples, relpages FROM pg_class WHERE relname = 'gs'";
+    setUp(d, &.{ "CREATE TABLE gs (a int)", "CREATE TABLE other (a int)", "UPDATE pg_class SET reltuples = 10 WHERE relname = 'gs'" });
+    answersLines(d, "SELECT relname::text, reltuples FROM pg_class WHERE relname IN ('gs', 'other') ORDER BY 1", &.{ "gs|10", "other|-1" });
+    setUp(d, &.{"UPDATE pg_catalog.pg_class c SET reltuples = c.reltuples + 1, relpages = v.n FROM (VALUES (7)) v(n) WHERE c.oid = 'gs'::regclass"});
+    answersLines(d, read, &.{"11|7"});
+    // Undone with the transaction and with a savepoint; other
+    // transactions see the change after the commit.
+    sizesInTransaction(d, 50, .abort, 11);
+    sizesInTransaction(d, 60, .rollback_to, 11);
+    sizesInTransaction(d, 70, .commit, 70);
+    // Every other catalog write stays refused, and so does this one for a
+    // role that is not a superuser.
+    refuses(d, "UPDATE pg_class SET relname = 'x' WHERE relname = 'gs'", "permission denied for table pg_class", "");
+    refuses(d, "UPDATE pg_class SET reltuples = 1, relname = 'x' WHERE relname = 'gs'", "permission denied for table pg_class", "");
+    refuses(d, "DELETE FROM pg_class WHERE relname = 'gs'", "permission denied for table pg_class", "");
+    setUp(d, &.{ "CREATE ROLE plain21", "SET ROLE plain21" });
+    refuses(d, "UPDATE pg_class SET reltuples = 1 WHERE relname = 'gs'", "permission denied for table pg_class", "");
+    setUp(d, &.{"RESET ROLE"});
+    answersLines(d, read, &.{"70|7"});
+}
+
+
+const SizesEnd = enum { abort, rollback_to, commit };
+fn sizesInTransaction(d: *MergeDB, wanted: f32, end: SizesEnd, after: f32) void {
+    changeSizes(d, wanted, end, after) catch |err| {
+        std.debug.print("pg_class sizes, {s}: {s}\n", .{ @tagName(end), @errorName(err) });
+        answers_failures += 1;
+    };
+}
+fn changeSizes(d: *MergeDB, wanted: f32, end: SizesEnd, after: f32) !void {
+    const read = "SELECT reltuples FROM pg_class WHERE relname = 'gs'";
+    try d.execute(read, &merge_result);
+    const before = merge_result.row(0)[0].float4;
+    const slot = try d.begin();
+    var open = true;
+    errdefer if (open) d.abort(slot);
+    try d.savepoint(slot, "s");
+    var text: [96]u8 = undefined;
+    try d.statement(slot, try std.fmt.bufPrint(&text, "UPDATE pg_class SET reltuples = {d} WHERE relname = 'gs'", .{wanted}), &merge_result, .{});
+    try d.statement(slot, read, &merge_result, .{});
+    try check(merge_result.row(0)[0].float4 == wanted);
+    try d.execute(read, &merge_result);
+    try check(merge_result.row(0)[0].float4 == before);
+    switch (end) {
+        .abort => d.abort(slot),
+        .rollback_to => {
+            _ = try d.rollbackTo(slot, "s");
+            try d.statement(slot, read, &merge_result, .{});
+            try check(merge_result.row(0)[0].float4 == before);
+            d.publishCommit(slot);
+        },
+        .commit => d.publishCommit(slot),
+    }
+    open = false;
+    try d.execute(read, &merge_result);
+    try check(merge_result.row(0)[0].float4 == after);
+}
+
 fn answersPartitions() void {
     const d = &answers_parts;
     // update.sql: a row the UPDATE moves meets the view's check option.
@@ -1009,6 +1109,8 @@ pub fn main() !void {
     answersQueries();
     answersPartitions();
     answersMerge();
+    answersJoins21();
+    answersSizes21();
     if (answers_failures != 0) return error.QueryLaneContractFailed;
     try queryLane20();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
