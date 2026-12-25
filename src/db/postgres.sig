@@ -2866,6 +2866,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
+                        if (comptime @hasField(DB.Result, "rule_rows")) if (self.result.rule_rows) self.result.dropRows();
                         try self.writeNotice(db, w);
                         self.active_portal = index;
                         p.row = 0;

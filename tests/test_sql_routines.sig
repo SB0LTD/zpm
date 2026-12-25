@@ -709,9 +709,9 @@ fn rules() !void {
     try completes("INSERT INTO r VALUES (10, 5), (11, 500)", .insert, 1);
     try fails("CREATE RULE x AS ON INSERT TO r WHERE OLD.id > 1 DO INSTEAD NOTHING", error.InvalidObjectDefinition);
     try fails("CREATE RULE x AS ON DELETE TO r WHERE NEW.id > 1 DO INSTEAD NOTHING", error.InvalidObjectDefinition);
-    // INSERT / UPDATE / DELETE actions run (B11 wave 4, contract-sql-nested-stmts);
-    // SELECT actions are outside the subset (0A000).
-    try fails("CREATE RULE x AS ON DELETE TO r DO INSTEAD SELECT 1", error.UnsupportedStatement);
+    // Actions run (contract-sql-nested-stmts, contract-sql-viewsdml); a
+    // SELECT action cannot lock OLD (transformLockingClause, 42P01).
+    try fails("CREATE RULE x AS ON DELETE TO r DO INSTEAD SELECT * FROM r FOR UPDATE OF old", error.TableNotFound);
     // ON SELECT rules belong to views (DefineQueryRewrite, 42809).
     try failsWith("CREATE RULE x AS ON SELECT TO r DO INSTEAD SELECT * FROM r", error.WrongObjectType, "relation \"r\" cannot have ON SELECT rules", "This operation is not supported for tables.", null);
     try failsWith("MERGE INTO r USING (SELECT 1 AS id) s ON r.id = s.id WHEN MATCHED THEN DELETE", error.UnsupportedStatement, "cannot execute MERGE on relation \"r\"", "MERGE is not supported for relations with rules.", null);

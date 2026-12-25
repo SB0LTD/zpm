@@ -2621,8 +2621,8 @@ pub fn Routines(comptime config: types.Config) type {
                 out.instead = true;
             } else _ = try cursor.take("also");
             if (try cursor.take("nothing")) return finish(cursor);
-            // INSERT / UPDATE / DELETE actions (B11 wave 4), one or several
-            // in parentheses; SELECT and NOTIFY actions are outside it.
+            // One action statement (gram.y RuleActionStmt: SELECT, VALUES,
+            // INSERT, UPDATE, DELETE or NOTIFY), or several in parentheses.
             if (cursor.symbol(.lparen)) {
                 out.action = try parenthesized(cursor);
                 out.multiple = true;
@@ -2654,10 +2654,9 @@ pub fn Routines(comptime config: types.Config) type {
                     count += 1;
                     continue;
                 }
-                // WITH actions reach Database.createRule, which words
-                // transformRuleStmt's OLD / NEW check before refusing them.
-                const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete") or types.keyword(word, "with");
-                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete") or types.keyword(word, "with") or
+                    types.keyword(word, "select") or types.keyword(word, "values");
+                if (!known) return error.Syntax;
                 // RETURNING in non-INSTEAD or conditional rules: worded by
                 // Database.ruleReturningList.
                 count += 1;
@@ -2676,6 +2675,24 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.advance();
             }
             return false;
+        }
+
+        /// The keyword of a statement's own command: the first word, or the
+        /// word after a WITH list ("" when the text has none).
+        pub fn commandWordOf(text: []const u8) []const u8 {
+            const first = firstWordOf(text);
+            if (!types.keyword(first, "with")) return first;
+            var cursor = Cursor.init(text, 0) catch return "";
+            var depth: usize = 0;
+            while (!cursor.atEnd()) {
+                if (cursor.symbol(.lparen)) depth += 1;
+                if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                if (depth == 0) inline for (.{ "select", "values", "insert", "update", "delete", "merge" }) |word| {
+                    if (cursor.is(word)) return word;
+                };
+                cursor.advance() catch return "";
+            }
+            return "";
         }
 
         pub fn firstWordOf(text: []const u8) []const u8 {

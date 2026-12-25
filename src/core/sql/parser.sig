@@ -77,6 +77,11 @@ pub fn Parser(comptime config: types.Config) type {
         /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
         /// holding the WITH list the top-level query parsed, for topQuery.
         with_dml: u16 = none,
+        /// The nesting level of the WITH entry body being read, where a
+        /// WITH list may precede a data-modifying statement, and whether
+        /// one did (query).
+        body_level: usize = 0,
+        body_dml: bool = false,
         /// The next functionCall is a FROM-clause function (func_table):
         /// OVER after it is a table alias there, never a window.
         from_call: bool = false,
@@ -5805,7 +5810,42 @@ pub fn Parser(comptime config: types.Config) type {
                             .none => return error.Syntax,
                         }
                         self.pool.complex = true;
-                    } else cte.query = try self.query();
+                    } else {
+                        const start = self.tokenStart();
+                        const first_block = self.pool.query_len;
+                        const with_list = self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("WITH");
+                        const outer_level = self.body_level;
+                        self.body_level = if (with_list) self.recursion + 1 else 0;
+                        cte.query = try self.query();
+                        self.body_level = outer_level;
+                        if (self.body_dml) {
+                            // PreparableStmt: `WITH ... DELETE ...`.
+                            self.body_dml = false;
+                            cte.query = none;
+                            cte.dml_nested = self.recursion != 1;
+                            cte.dml_with = true;
+                            cte.dml_start = start;
+                            cte.dml_block = @intCast(first_block);
+                            self.nested += 1;
+                            defer self.nested -= 1;
+                            if (try self.takeWord("INSERT")) {
+                                cte.dml = .insert;
+                                _ = try self.insert();
+                            } else if (try self.takeWord("UPDATE")) {
+                                cte.dml = .update;
+                                _ = try self.update();
+                            } else if (try self.takeWord("DELETE")) {
+                                cte.dml = .delete;
+                                _ = try self.delete();
+                            } else {
+                                try self.advance();
+                                cte.dml = .merge;
+                                _ = try self.merge();
+                            }
+                            cte.dml_end = @intCast(self.pool.query_len);
+                            self.pool.complex = true;
+                        }
+                    }
                     try self.expectSymbol(.rparen);
                     if (self.mode == .standard) try self.searchCycle(&cte);
                     cte_slots[cte_count] = try self.pool.newCte(&cte);
@@ -5821,6 +5861,15 @@ pub fn Parser(comptime config: types.Config) type {
                     block.cte_count = cte_count;
                     block.recursive = recursive;
                     self.with_dml = with;
+                    return with;
+                }
+                if (self.body_level == self.recursion and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE") or self.rawWord("merge"))) {
+                    const with = try self.pool.newQuery();
+                    const block = &self.pool.queries[with];
+                    block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
+                    block.cte_count = cte_count;
+                    block.recursive = recursive;
+                    self.body_dml = true;
                     return with;
                 }
             }
