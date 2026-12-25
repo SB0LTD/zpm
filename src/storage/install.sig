@@ -14,6 +14,8 @@
 //!   keep       a repair: the owner's small files (Config.keep) read from
 //!              the old boot partition into memory, and a copy of them put
 //!              in the partition's last blocks, which no file has. Flushed.
+//!              An install: the files the caller hands over (Config.bring),
+//!              into memory only
 //!   forget     an install: both old partition tables cleared; a repair: the
 //!              boot partition's first block cleared. Flushed.
 //!   data       an install: the data partition's first mebibyte cleared, so
@@ -79,8 +81,8 @@ pub const Source = struct {
     readAt: *const fn (*anyopaque, offset: u64, out: []u8) bool,
 };
 
-/// A small file of the owner's that a repair carries over: the image has it
-/// too, blank, `bytes` long (whole blocks).
+/// A small file of the owner's that a repair carries over, or an install
+/// brings along: the image has it too, blank, `bytes` long (whole blocks).
 pub const Keep = struct {
     /// As FAT stores it, in the folder Config.keep_in.
     name: [11]u8,
@@ -110,6 +112,14 @@ pub fn isText(b: []const u8) bool {
     return true;
 }
 
+/// Where an install gets the owner's files from (the system it is run from:
+/// there is no old boot partition to read).
+pub const Bring = struct {
+    ctx: *anyopaque,
+    /// The file `name` into `out`, all of it. False: it is not to be had.
+    readFile: *const fn (*anyopaque, name: *const [11]u8, out: []u8) bool,
+};
+
 /// What is asked for.
 pub const Kind = enum { install, repair };
 
@@ -127,8 +137,10 @@ pub const Config = struct {
     /// 48 random bytes for the disk's and the partitions' GUIDs.
     random: [48]u8,
     shape: Shape = .{},
-    /// What a repair carries over, and the folder it is in.
+    /// What a repair carries over, and an install when `bring` has it; and
+    /// the folder it is in.
     keep: []const Keep = &.{},
+    bring: ?Bring = null,
     keep_in: [11]u8 = "GALAXY     ".*,
 };
 
@@ -196,7 +208,7 @@ pub const Job = struct {
     other: gpt.Table = .{},
 
     /// Where the kept files were found.
-    old: enum { nowhere, volume, copy } = .nowhere,
+    old: enum { nowhere, volume, copy, brought } = .nowhere,
     /// Each one of config.keep: blank or not there, kept, or left behind
     /// (it had something in it, or that cannot be told).
     fate: [MAX_KEEP]enum { blank, kept, left } = @splat(.blank),
@@ -344,12 +356,18 @@ pub const Job = struct {
             if (m != null) return j.fail(.member);
             layout(&j.table, d.blocks, &j.config);
         }
-        j.next(if (j.config.kind == .repair and j.config.keep.len > 0) .keep else .forget);
+        const has_files = j.config.kind == .repair or j.config.bring != null;
+        j.next(if (has_files and j.config.keep.len > 0) .keep else .forget);
     }
 
-    /// The owner's files into memory, and their copy onto the drive. Nothing
-    /// here but a failed write ends the repair.
+    /// The owner's files into memory, and a repair's copy of them onto the
+    /// drive. Nothing here but a failed write ends the job.
     fn keep(j: *Job) void {
+        if (j.config.kind == .install) {
+            j.bringFiles();
+            _ = j.findPlaces();
+            return j.next(.forget);
+        }
         const last = j.config.shape.espLast();
         const old: ?fat.Volume = fat.Volume.open(j.disk, ESP_FIRST, last) catch null;
         const there = if (old) |*v| (v.find(&.{j.config.keep_in}, true) catch null) != null else false;
@@ -366,7 +384,43 @@ pub const Job = struct {
             if (k.exact) j.fate[i] = .left;
         }
 
-        // Their places in the image (its own blank files).
+        const new = j.findPlaces();
+        if (j.keptCount() > 0 and j.tail_empty) {
+            if (fat.tailFree(&new.?, j.image() / BLOCK - 1, COPY_BYTES / BLOCK) catch false) {
+                // (a copy that is there already is not written again)
+                if (j.old != .copy) {
+                    j.touched = true;
+                    // The old volume may still start: if one of its files
+                    // has these blocks, it is ended first.
+                    if (!(fat.tailFree(&old.?, last, COPY_BYTES / BLOCK) catch false)) {
+                        const zero: [BLOCK]u8 = @splat(0);
+                        j.disk.write(ESP_FIRST, &zero) catch |e| return j.writeFailed(e);
+                        j.disk.flush() catch return j.fail(.drive_write);
+                    }
+                    j.writeCopy() catch |e| return j.writeFailed(e);
+                }
+                j.copied = true;
+            }
+        }
+        j.next(.forget);
+    }
+
+    /// An install: what the caller has of the owner's files, into `kept`.
+    fn bringFiles(j: *Job) void {
+        const from = j.config.bring orelse return;
+        j.old = .brought;
+        var slot: usize = 0;
+        for (j.config.keep, 0..) |*k, i| {
+            const n = k.bytes / BLOCK;
+            const to = std.mem.sliceAsBytes(j.kept[slot..][0..n]);
+            slot += n;
+            j.fate[i] = if (!from.readFile(from.ctx, &k.name, to)) .left else if (isBlank(to)) .blank else if (k.good(to)) .kept else .left;
+        }
+    }
+
+    /// The kept files' places in the image (its own blank files). A file
+    /// without one is left behind.
+    fn findPlaces(j: *Job) ?fat.Volume {
         const image_disk = block.Disk{
             .ctx = @ptrCast(&j.config.source),
             .vtable = &.{ .read = imageRead, .write = imageWrite, .flush = imageFlush },
@@ -384,24 +438,7 @@ pub const Job = struct {
             }
             slot += n;
         }
-        if (j.keptCount() > 0 and j.tail_empty) {
-            if (fat.tailFree(&new.?, image_disk.blocks - 1, COPY_BYTES / BLOCK) catch false) {
-                // (a copy that is there already is not written again)
-                if (j.old != .copy) {
-                    j.touched = true;
-                    // The old volume may still start: if one of its files
-                    // has these blocks, it is ended first.
-                    if (!(fat.tailFree(&old.?, last, COPY_BYTES / BLOCK) catch false)) {
-                        const zero: [BLOCK]u8 = @splat(0);
-                        j.disk.write(ESP_FIRST, &zero) catch |e| return j.writeFailed(e);
-                        j.disk.flush() catch return j.fail(.drive_write);
-                    }
-                    j.writeCopy() catch |e| return j.writeFailed(e);
-                }
-                j.copied = true;
-            }
-        }
-        j.next(.forget);
+        return new;
     }
 
     /// One file of the old volume into `kept`, from `slot`.
