@@ -1180,7 +1180,7 @@ pub fn Routines(comptime config: types.Config) type {
                     try probe.advance();
                     if (try probe.takeSymbol(.dot)) {} else probe = cursor.*;
                 }
-                if (probe.current.kind == .word) if (polymorphic.oidOfName(probe.lexeme())) |oid| {
+                if (probe.current.kind == .word) if (polymorphic.oidOfWord(probe.lexeme())) |oid| {
                     try probe.advance();
                     if (!probe.symbol(.dot) and !probe.symbol(.lbracket) and !probe.symbol(.lparen)) {
                         cursor.* = probe;

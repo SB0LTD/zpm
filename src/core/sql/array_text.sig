@@ -96,7 +96,8 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             const layout = A.shape(bytes);
             var out: Out = .{ .buffer = buffer };
             if (array.isVector(bytes)) return vector(bytes, session, &out);
-            if (layout.ndim == 0) {
+            // array_out: no elements print as {} whatever the bounds are.
+            if (layout.count() == 0) {
                 try out.bytes("{}");
                 return buffer[0..out.len];
             }

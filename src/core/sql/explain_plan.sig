@@ -866,7 +866,7 @@ pub fn Explain(comptime config: types.Config) type {
             const real_pages = planner.heapPages(rows, avg);
             const st = self.tableStat(t);
             const vacuumed = if (st) |s| s.vacuum_count > 0 else false;
-            const analyzed = if (st) |s| s.analyze_count > 0 else false;
+            const analyzed = if (st) |s| s.analyze_count > 0 and table.relkind != 'p' else false;
             var has_stats = vacuumed or analyzed;
             if (!has_stats) {
                 // CREATE INDEX on a filled table sets reltuples too.

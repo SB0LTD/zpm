@@ -6376,7 +6376,8 @@ pub fn Binder(comptime config: types.Config) type {
                     else => return error.UndefinedFunction,
                 },
                 // array_larger/array_smaller compare whole arrays.
-                .min, .max => if (types.isArray(arg_ty)) arg_ty else switch (arg_ty) {
+                // (an actual anyarray, from pg_statistic, included).
+                .min, .max => if (types.isArray(arg_ty) or arg_ty == types.catalog_anyarray) arg_ty else switch (arg_ty) {
                     .int2, .int4, .int8, .numeric, .float4, .float8, .text, .oid, .date, .timestamp, .timestamptz, .interval, .bpchar, .time, .timetz, .money, .bytea => arg_ty,
                     // record_larger / record_smaller (composite lane);
                     // enum_larger / enum_smaller (domains lane).
@@ -8597,7 +8598,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn arrayArgument(context: *const Context, id: u16) Error!void {
             const ty = context.node(id).ty;
             if (ty == .unknown) return error.TypeMismatch;
-            if (!types.isArray(ty)) return error.UndefinedFunction;
+            // An actual anyarray (a pg_statistic column) is an array too.
+            if (!types.isArray(ty) and ty != types.catalog_anyarray) return error.UndefinedFunction;
         }
 
         /// Converts the `next`-linked list after `owner_first` to `target` in
@@ -11804,6 +11806,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn operatorInputScore(context: *const Context, declared: u32, operand: u32, operand_ty: ast.Type) ?u8 {
             if (declared == operand) return 2;
             if (operand == 705) return 1;
+            // A polymorphic input takes what check_generic_type_consistency
+            // lets it (the pair is checked together afterwards).
+            if (polymorphic.isPolymorphic(declared)) {
+                var resolver: polymorphic.Resolver = .{};
+                return if (resolver.add(declared, polymorphic.known(operand_ty, -1)) and resolver.consistent()) 0 else null;
+            }
             const typed = routineValueType(context, declared, -1) orelse return null;
             if (typed.scalarUser()) return null;
             if (value.castable(operand_ty, typed.ty, .implicit)) return 0;
@@ -11902,6 +11910,11 @@ pub fn Binder(comptime config: types.Config) type {
                 var score: u32 = 0;
                 if (binary) score += @as(u32, operatorInputScore(context, o.grantee, left_oid, context.node(left_id).ty) orelse continue) * 4;
                 score += operatorInputScore(context, @bitCast(o.sub), right_oid, context.node(right_id).ty) orelse continue;
+                if (binary and polymorphic.anyPolymorphic(&.{ o.grantee, @bitCast(o.sub) })) {
+                    var resolver: polymorphic.Resolver = .{};
+                    if (!resolver.add(o.grantee, polymorphic.known(context.node(left_id).ty, outputTypmod(context, left_id))) or
+                        !resolver.add(@bitCast(o.sub), polymorphic.known(context.node(right_id).ty, outputTypmod(context, right_id))) or !resolver.consistent()) continue;
+                }
                 // An earlier schema's operator of the same inputs hides it.
                 if (best) |chosen| {
                     const other = &objects.items[chosen];
@@ -11939,7 +11952,21 @@ pub fn Binder(comptime config: types.Config) type {
             // A user function.
             if (context.routines) |set| if (set.routineByOid(info.code, context.snapshot)) |index| {
                 const routine = &set.routines[index];
-                if (polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]) or routine.retset) return error.UnsupportedStatement;
+                if (polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]) or routine.retset) {
+                    // Resolved and typed as an ordinary call of the function.
+                    context.node(right_id).next = none;
+                    if (binary) context.node(left_id).next = right_id;
+                    n.kind = .function;
+                    n.func = .none;
+                    n.a = none;
+                    n.b = if (binary) left_id else right_id;
+                    n.c = none;
+                    n.name = .{};
+                    n.symmetric = false;
+                    n.boolean = false;
+                    try bindRoutine(context, n, if (binary) 2 else 1, index);
+                    return setReturningCall(context, scope, n);
+                }
                 var head: u16 = none;
                 var tail: u16 = none;
                 for (first..2) |position| {
@@ -11981,6 +12008,22 @@ pub fn Binder(comptime config: types.Config) type {
             };
             // Another built-in function, by name.
             for (catalog.builtin_callbacks) |callback| if (callback.oid == info.code) {
+                // unnest(anyarray): one row per element (ProjectSet).
+                if (callback.retset) {
+                    if (binary or !types.same(callback.name, "unnest")) return error.UnsupportedStatement;
+                    const element = types.elementType(context.node(right_id).ty) orelse return error.UndefinedFunction;
+                    const seen = try setCallSlot(context, scope, n);
+                    n.kind = .function;
+                    n.func = .srf_unnest;
+                    n.a = none;
+                    n.b = right_id;
+                    n.name = .{};
+                    n.ty = element;
+                    n.typmod = if (element == .record or vectorTypmod(context.node(right_id).typmod)) context.node(right_id).typmod else -1;
+                    n.constant = false;
+                    seen.* +|= 1;
+                    return;
+                }
                 const func = builtinFunction(callback.name);
                 if (func == .none) return error.UnsupportedStatement;
                 var head: u16 = none;
@@ -18152,6 +18195,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// Arguments are converted to the parameter types; the routine hook
         /// evaluates the body when the call runs.
         fn bindRoutineCall(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            return bindRoutine(context, n, count, null);
+        }
+
+        /// bindRoutineCall; with `only`, a call of that routine (a user
+        /// operator's function), whatever its name and schema.
+        fn bindRoutine(context: *const Context, n: *ast.Node, count: usize, only: ?usize) Error!void {
             var single: [1]u32 = .{catalog.public_namespace};
             const path: []const u32 = if (n.qualifier.len != 0) blk: {
                 single[0] = try qualifierNamespace(context, n.qualifier);
@@ -18161,9 +18210,9 @@ pub fn Binder(comptime config: types.Config) type {
             else if (context.routine_path_known)
                 context.routine_path
             else if (publicLookup(context, n.name)) &single else &.{};
-            if (path.len == 0) return error.UndefinedFunction;
+            if (path.len == 0 and only == null) return error.UndefinedFunction;
             const set = context.routines orelse return error.UndefinedFunction;
-            const name = toName(context, n.name);
+            const name = if (only) |index| set.routines[index].name else toName(context, n.name);
             // The supplied arguments (B11 wave 4: named notation, VARIADIC).
             if (count > config.routine_args) return error.UndefinedFunction;
             var supplied: [config.routine_args]RC.Supplied = undefined;
@@ -18222,8 +18271,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
                 // Aggregates are bound as aggregates (round 2).
                 if (routine.kind == 'a') continue;
-                if (!types.same(routine.name.slice(), name.slice())) continue;
-                if (routineHidden(set, index, path, context.snapshot)) continue;
+                if (only) |wanted| {
+                    if (index != wanted) continue;
+                } else if (!types.same(routine.name.slice(), name.slice()) or routineHidden(set, index, path, context.snapshot)) continue;
                 const param_count = RC.callParams(routine, false, &params);
                 if (compositeCatalog(context)) |objects| RC.resolveParams(params[0..param_count], &objects.items);
                 if (!RC.matchCall(params[0..param_count], supplied[0..count], variadic_call, &candidate)) continue;

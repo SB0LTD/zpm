@@ -1253,6 +1253,8 @@ const index_support_callbacks = blk: {
 /// internal, int4) and JOIN (internal, oid, internal, int2, internal).
 /// The estimators are catalog rows only: no planner runs them.
 const operator_support_callbacks = [_]BuiltinCallback{
+    // CREATE OPERATOR ... (PROCEDURE = unnest, RIGHTARG = anyarray).
+    .{ .oid = 2331, .name = "unnest", .args = &.{2277}, .result = 2283, .source = "array_unnest", .retset = true },
     .{ .oid = 1376, .name = "factorial", .args = &.{20}, .result = 1700, .source = "numeric_fac" },
     .{ .oid = 101, .name = "eqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
     .{ .oid = 102, .name = "neqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },

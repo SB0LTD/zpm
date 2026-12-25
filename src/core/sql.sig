@@ -108,6 +108,7 @@ const mvcc_module = @import("sql/mvcc.sig");
 pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
+const column_statistics = @import("sql/column_statistics.sig");
 const explain_plan_module = @import("sql/explain_plan.sig");
 const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
@@ -32221,6 +32222,7 @@ pub fn Database(comptime config: Config) type {
             // literal has its own slot (a wide Cell is about 8 KiB), and one
             // function holding all of them reached 3 MiB of the 4 MiB stack
             // CI runs wide-cell contracts on.
+            if (view == .pg_statistic or view == .pg_stats) return self.statisticsRows(session_values, snapshot, pool, view, sink);
             if (try self.fixedSchemaViewRows(session_values, snapshot, view, sink)) return;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
@@ -32276,6 +32278,364 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        const ColumnStats = column_statistics.Statistics(config);
+
+        /// One column whose statistics are read: where it is listed and how
+        /// its values are taken.
+        const StatColumn = struct {
+            relation: u32,
+            namespace: u32,
+            table: []const u8,
+            name: []const u8,
+            attnum: usize,
+            data_type: DataType,
+            collation: u32,
+            inherited: bool = false,
+            /// attstattarget (-1 / NULL: the default; 0: none).
+            target: usize = column_statistics.default_target,
+            method: column_statistics.Method,
+        };
+
+        /// pg_statistic and pg_stats: the statistics of every table ANALYZE
+        /// has visited, computed from the rows this snapshot sees when the
+        /// view is read (nothing is stored, so ANALYZE stays cheap and no
+        /// other read pays), and of the system catalogs, which initdb
+        /// analyzes. A row the WHERE rules out by its relation or column
+        /// name is not computed. Expression indexes have no rows here.
+        noinline fn statisticsRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            const role = session_values.role;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                const stats = &self.table_stats[found.slot];
+                if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') continue;
+                if (stats.oid != table.oid or stats.analyze_count == 0) continue;
+                // pg_stats hides a table whose row security applies.
+                if (view == .pg_stats and self.catalog_objects.rowSecurity(role, table.oid, snapshot)) continue;
+                var members: [config.tables]usize = undefined;
+                const member_count = self.familyMembersIn(relations[0..count], found.slot, &members);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (column.virtual) continue;
+                    if (view == .pg_stats and self.catalog_objects.columnPrivilegeMask(role, table.oid, index, snapshot) & CO.priv_select == 0) continue;
+                    var item: StatColumn = .{
+                        .relation = table.oid,
+                        .namespace = table.namespace,
+                        .table = table.name.slice(),
+                        .name = column.name.slice(),
+                        .attnum = index + 1,
+                        .data_type = column.data_type,
+                        .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
+                        .method = column_statistics.methodOf(types.typeOfData(column.data_type)),
+                    };
+                    if (rel_settings.columnSetting(self.rel_options.find(table.oid), index + 1, 't')) |text| {
+                        const target = std.fmt.parseInt(i32, text, 10) catch -1;
+                        if (target >= 0) item.target = @intCast(target);
+                    }
+                    if (item.target == 0) continue;
+                    if (table.relkind != 'p') try self.tableStatistics(&item, members[0..1], snapshot, view, sink);
+                    // The parent's statistics over its whole family.
+                    item.inherited = true;
+                    if (member_count > 1) try self.tableStatistics(&item, members[0..member_count], snapshot, view, sink);
+                }
+            }
+            for (catalog_module.bootstrap_relations) |relation| {
+                if (relation.view == .pg_statistic or relation.view == .pg_largeobject) continue;
+                if (view == .pg_stats and !self.catalogReadable(relation.view, role, snapshot)) continue;
+                try self.catalogStatistics(session_values, relation.view, relation.oid, snapshot, pool, view, sink);
+            }
+        }
+
+        /// Whether a statistics row can pass the statement's WHERE by its
+        /// leading columns (pg_stats: schemaname, tablename, attname,
+        /// inherited; pg_statistic: starelid, staattnum, stainherit).
+        noinline fn statisticsWanted(self: *const Self, item: *const StatColumn, view: catalog_module.View, sink: *X.RowSink) Error!bool {
+            var row: [catalog_module.viewColumns(.pg_statistic).len]Cell = @splat(.null_value);
+            if (view == .pg_stats) {
+                row[0] = nameCell(self.namespaceName(item.namespace));
+                row[1] = nameCell(item.table);
+                row[2] = nameCell(item.name);
+                row[3] = boolCell(item.inherited);
+                return sink.mayKeep(row[0..sink.width], 0xf);
+            }
+            row[0] = intCell(item.relation);
+            row[1] = intCell(@intCast(item.attnum));
+            row[2] = boolCell(item.inherited);
+            return sink.mayKeep(row[0..sink.width], 0x7);
+        }
+
+        /// The sample size of one column: 300 rows per bin, within half of
+        /// the workspace left.
+        fn sampleRows(total: u64, target: usize, sink: *const X.RowSink, width: usize) usize {
+            const wanted = @min(total, @as(u64, target) * column_statistics.rows_per_bin);
+            return @intCast(@min(wanted, @as(u64, sink.room() / (2 * width + 2))));
+        }
+
+        noinline fn tableStatistics(self: *const Self, item: *const StatColumn, members: []const usize, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            if (!try self.statisticsWanted(item, view, sink)) return;
+            var total: u64 = 0;
+            for (members) |member| {
+                const table = &self.tables[member];
+                if (table.relkind == 'p') continue;
+                for (0..table.row_high) |row| {
+                    if (row & 1023 == 0) try sink.query.session.checkpoint();
+                    if (S.visibleAt(table, row, snapshot) != null) total += 1;
+                }
+            }
+            if (total == 0) return;
+            const mark = sink.borrow();
+            defer sink.giveBack(mark);
+            var sampler = column_statistics.Sampler.init(total, sampleRows(total, item.target, sink, 1));
+            const values = try sink.scratch(Cell, @intCast(sampler.wanted));
+            var sample: ColumnStats.Sample = .{ .values = &.{}, .rows = 0, .total_rows = @floatFromInt(total) };
+            var kept: usize = 0;
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (members) |member| {
+                const table = &self.tables[member];
+                if (table.relkind == 'p') continue;
+                const column = for (table.columns[0..table.column_count], 0..) |*candidate, index| {
+                    if (std.mem.eql(u8, candidate.name.slice(), item.name)) break index;
+                } else continue;
+                for (0..table.row_high) |row| {
+                    if (row & 1023 == 0) try sink.query.session.checkpoint();
+                    const version = S.visibleAt(table, row, snapshot) orelse continue;
+                    if (!sampler.take()) continue;
+                    const cells = S.versionValues(table, version, &row_scratch);
+                    try sampleCell(&sample, if (column < cells.len) &cells[column] else &.null_value, values, &kept, sink);
+                }
+            }
+            sample.values = values[0..kept];
+            try self.statisticsRow(item, &sample, view, sink);
+        }
+
+        /// Statistics of a system catalog, from the rows its own view shows.
+        noinline fn catalogStatistics(self: *const Self, session_values: *const value_module.Session, source: catalog_module.View, oid: u32, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            const columns = catalog_module.viewColumns(source);
+            var item: StatColumn = .{ .relation = oid, .namespace = catalog_module.catalog_namespace, .table = @tagName(source), .name = "", .attnum = 0, .data_type = .integer, .collation = 0, .method = .scalar };
+            var wanted: [64]bool = @splat(false);
+            var any = false;
+            for (columns, 0..) |*column, index| {
+                item.name = column.name;
+                item.attnum = index + 1;
+                wanted[index] = try self.statisticsWanted(&item, view, sink);
+                any = any or wanted[index];
+            }
+            if (!any) return;
+            const mark = sink.borrow();
+            defer sink.giveBack(mark);
+            // The catalog's rows twice: counted, then sampled.
+            var collector: X.RowSink.Collector = .{};
+            var inner: X.RowSink = .{ .query = sink.query, .list = .{}, .width = columns.len, .collector = &collector };
+            const values_used = if (sink.valueBytes()) |values| values.used else 0;
+            self.fillViewRows(session_values, snapshot, pool, source, &inner) catch |err| return self.catalogUnsampled(err, values_used, sink);
+            if (sink.valueBytes()) |values| values.used = values_used;
+            const total = collector.count;
+            if (total == 0) return;
+            var sampler = column_statistics.Sampler.init(total, sampleRows(total, item.target, sink, columns.len));
+            const wanted_rows: usize = @intCast(sampler.wanted);
+            collector = .{ .sampler = &sampler, .rows = try sink.scratch(Cell, wanted_rows * columns.len) };
+            self.fillViewRows(session_values, snapshot, pool, source, &inner) catch |err| return self.catalogUnsampled(err, values_used, sink);
+            for (columns, 0..) |*column, index| {
+                if (!wanted[index]) continue;
+                const each = sink.borrow();
+                defer sink.giveBack(each);
+                const values = try sink.scratch(Cell, collector.count);
+                var sample: ColumnStats.Sample = .{ .values = &.{}, .rows = 0, .total_rows = @floatFromInt(total) };
+                var kept: usize = 0;
+                for (0..collector.count) |row| try sampleCell(&sample, &collector.rows[row * columns.len + index], values, &kept, sink);
+                sample.values = values[0..kept];
+                item.name = column.name;
+                item.attnum = index + 1;
+                item.data_type = types.dataTypeOf(column.ty);
+                item.collation = collation.typeCollation(column.ty);
+                item.method = if (column.typmod == ast.pg_node_tree_typmod or column.ty == types.catalog_anyarray) .trivial else column_statistics.methodOf(column.ty);
+                try self.statisticsRow(&item, &sample, view, sink);
+            }
+        }
+
+        /// A catalog whose long texts do not fit the statement's value
+        /// region has no statistics rows; every other failure is raised.
+        fn catalogUnsampled(_: *const Self, err: Error, values_used: usize, sink: *X.RowSink) Error!void {
+            if (err != error.WorkspaceCapacity) return err;
+            if (sink.valueBytes()) |values| values.used = values_used;
+        }
+
+        /// One sampled value: counted, and kept unless NULL or too wide.
+        fn sampleCell(sample: *ColumnStats.Sample, cell: *const Cell, values: []Cell, kept: *usize, sink: *const X.RowSink) Error!void {
+            sample.rows += 1;
+            if (cell.* == .null_value) {
+                sample.nulls += 1;
+                return;
+            }
+            const width = try storedWidth(cell, sink.query.session);
+            sample.total_width += @floatFromInt(width);
+            if (width > column_statistics.width_threshold) {
+                sample.too_wide += 1;
+                return;
+            }
+            values[kept.*] = cell.*;
+            kept.* += 1;
+        }
+
+        /// The bytes of a variable-length value as PostgreSQL stores it: a
+        /// one-byte header below 127 bytes, else four. Our binary forms of
+        /// arrays, jsonb and records stand in for PostgreSQL's.
+        fn storedWidth(cell: *const Cell, session: *const value_module.Session) Error!usize {
+            const payload: usize = switch (cell.*) {
+                .text, .bpchar, .jsonb, .bytea, .xml, .array, .record, .range, .multirange, .tsvector, .tsquery, .geo => |*text| text.slice().len,
+                .inet => |*value| if (value.family == 4) 6 else 18,
+                .bits => |*value| 4 + value.slice().len,
+                .numeric => |*value| blk: {
+                    // Base-10000 digits after a two-byte header.
+                    if (value.long) break :blk 2 + value.longBytes().len / 2;
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    const text = try Io.format(cell, false, session, &buffer);
+                    const point = std.mem.indexOfScalar(u8, text, '.') orelse text.len;
+                    var whole = std.mem.trimStart(u8, text[0..point], "-0").len;
+                    whole = (whole + 3) / 4;
+                    const decimals = if (point < text.len) std.mem.trimEnd(u8, text[point + 1 ..], "0").len else 0;
+                    break :blk 2 + 2 * (whole + (decimals + 3) / 4);
+                },
+                else => 8,
+            };
+            return payload + @as(usize, if (payload < 127) 1 else 4);
+        }
+
+        /// The btree `=` and `<` operators of a type (its text or generic
+        /// container family's when it has none of its own).
+        fn statisticsOperators(data_type: DataType) [2]u32 {
+            const ty = types.typeOfData(data_type);
+            if (types.isArray(ty)) return .{ 1070, 1072 };
+            if (types.enumType(ty)) return .{ 3516, 3518 };
+            if (ty == .record) return .{ 2988, 2990 };
+            if (types.isRange(ty)) return .{ 3882, 3884 };
+            const oid: u32 = switch (ty) {
+                .varchar => 25,
+                .cidr => 869,
+                .regproc, .regtype => 26,
+                else => types.typeOid(data_type),
+            };
+            var out: [2]u32 = @splat(0);
+            for (operator_catalog.operators) |op| {
+                if (op.left != oid or op.right != oid or op.result != 16) continue;
+                if (std.mem.eql(u8, op.name, "=")) out[0] = op.oid;
+                if (std.mem.eql(u8, op.name, "<")) out[1] = op.oid;
+            }
+            // multirange_eq / multirange_lt.
+            if (out[0] == 0 and V.cellTag(data_type) == .multirange) return .{ 2860, 2862 };
+            return out;
+        }
+
+        const StatSlot = struct { kind: i64 = 0, op: u32 = 0, collation: u32 = 0, numbers: Cell = .null_value, values: Cell = .null_value };
+
+        noinline fn statisticsRow(self: *const Self, item: *const StatColumn, sample: *ColumnStats.Sample, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            const type_info = types.typeInfo(item.data_type);
+            if (type_info.len > 0) {
+                sample.fixed_width = type_info.len;
+                // Fixed-width values are never too wide.
+            }
+            const mark = sink.borrow();
+            defer sink.giveBack(mark);
+            const room: ColumnStats.Room = .{
+                .order = try sink.scratch(u32, sample.values.len),
+                .common = try sink.scratch(column_statistics.Common, item.target),
+                .histogram = try sink.scratch(u32, item.target + 1),
+            };
+            const result = ColumnStats.compute(sample, item.method, item.target, &room) orelse return;
+            const operators = statisticsOperators(item.data_type);
+            var slots: [5]StatSlot = @splat(.{});
+            var used: usize = 0;
+            if (result.common.len != 0) {
+                const positions = try sink.scratch(u32, result.common.len);
+                for (result.common, positions) |entry, *position| position.* = room.order[entry.first];
+                slots[used] = .{ .kind = 1, .op = operators[0], .collation = item.collation, .numbers = try frequencyArray(result.common, sample.rows, sink), .values = try sampledArray(item.data_type, sample.values, positions, sink) };
+                used += 1;
+            }
+            if (result.histogram.len != 0) {
+                slots[used] = .{ .kind = 2, .op = operators[1], .collation = item.collation, .values = try sampledArray(item.data_type, sample.values, result.histogram, sink) };
+                used += 1;
+            }
+            if (result.correlation) |correlation| {
+                slots[used] = .{ .kind = 3, .op = operators[1], .collation = item.collation, .numbers = try numberArray(correlation, sink) };
+                used += 1;
+            }
+            if (view == .pg_stats) {
+                var row: [catalog_module.viewColumns(.pg_stats).len]Cell = @splat(.null_value);
+                row[0] = nameCell(self.namespaceName(item.namespace));
+                row[1] = nameCell(item.table);
+                row[2] = nameCell(item.name);
+                row[3] = boolCell(item.inherited);
+                row[4] = .{ .float4 = result.null_frac };
+                row[5] = intCell(result.width);
+                row[6] = .{ .float4 = result.distinct };
+                for (slots[0..used]) |*slot| switch (slot.kind) {
+                    1 => {
+                        row[7] = slot.values;
+                        row[8] = slot.numbers;
+                    },
+                    2 => row[9] = slot.values,
+                    else => row[10] = .{ .float4 = result.correlation.? },
+                };
+                sink.giveBack(mark);
+                return sink.add(&row);
+            }
+            var row: [catalog_module.viewColumns(.pg_statistic).len]Cell = @splat(.null_value);
+            row[0] = intCell(item.relation);
+            row[1] = intCell(@intCast(item.attnum));
+            row[2] = boolCell(item.inherited);
+            row[3] = .{ .float4 = result.null_frac };
+            row[4] = intCell(result.width);
+            row[5] = .{ .float4 = result.distinct };
+            for (&slots, 0..) |*slot, index| {
+                row[6 + index] = intCell(slot.kind);
+                row[11 + index] = intCell(slot.op);
+                row[16 + index] = intCell(slot.collation);
+                row[21 + index] = slot.numbers;
+                row[26 + index] = slot.values;
+            }
+            sink.giveBack(mark);
+            try sink.add(&row);
+        }
+
+        /// stanumbers of the most common values: their share of the sample.
+        fn frequencyArray(common: []const column_statistics.Common, rows: u32, sink: *X.RowSink) Error!Cell {
+            const session = sink.query.session;
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &.{ .element = .real, .ndim = 1, .dims = .{ @intCast(common.len), 0, 0, 0, 0, 0 } }, session);
+            for (common) |entry| try writer.append(&.{ .float4 = @floatCast(@as(f64, @floatFromInt(entry.count)) / @as(f64, @floatFromInt(rows))) });
+            try Io.finishArray(&writer, session);
+            return .{ .array = text };
+        }
+
+        fn numberArray(value: f32, sink: *X.RowSink) Error!Cell {
+            const session = sink.query.session;
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &.{ .element = .real, .ndim = 1, .dims = .{ 1, 0, 0, 0, 0, 0 } }, session);
+            try writer.append(&.{ .float4 = value });
+            try Io.finishArray(&writer, session);
+            return .{ .array = text };
+        }
+
+        /// stavalues: the sampled values at `positions`, as an array of the
+        /// column's type. Values that are arrays themselves are held as
+        /// their text (there are no arrays of arrays), which prints as
+        /// PostgreSQL's.
+        fn sampledArray(data_type: DataType, values: []const Cell, positions: []const u32, sink: *X.RowSink) Error!Cell {
+            const session = sink.query.session;
+            const nested = types.elementData(data_type) != null;
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &.{ .element = if (nested) .text else data_type, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } }, session);
+            for (positions) |position| {
+                if (nested) {
+                    var buffer: [8 * column_statistics.width_threshold]u8 = undefined;
+                    try writer.append(&.{ .text = V.Text.fromValueBytes(try Io.format(&values[position], false, session, &buffer)) });
+                } else try writer.append(&values[position]);
+            }
+            try Io.finishArray(&writer, session);
+            return .{ .array = text };
+        }
+
         /// Bootstrap and fixed catalog views; true when the view was one of them.
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
             if (view == .pg_settings or view == .pg_cursors or view == .pg_prepared_statements) return error.UnsupportedStatement;
@@ -32284,8 +32644,6 @@ pub fn Database(comptime config: Config) type {
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
             if (view == .pg_parameter_acl) return true;
-            // No planner statistics are kept (ANALYZE gathers none).
-            if (view == .pg_statistic or view == .pg_stats) return true;
             // No asynchronous I/O, memory contexts or shared memory
             // segments (the server's regions are ramsql_stat_memory).
             if (view == .pg_aios or view == .pg_backend_memory_contexts or view == .pg_shmem_allocations or view == .pg_shmem_allocations_numa) return true;
@@ -45560,7 +45918,13 @@ pub fn Database(comptime config: Config) type {
                                 try self.maintainTable(slot, member, spec, true, snap);
                             }
                         }
-                        if (table.relkind != 'p') try self.maintainTable(slot, index, spec, true, snap);
+                        if (table.relkind != 'p') try self.maintainTable(slot, index, spec, true, snap) else if ((spec.operation == .analyze or spec.analyze) and self.maintainPermitted(self.session.role, table, snap)) {
+                            // The partitioned table's own (inherited)
+                            // statistics: pg_statistic reads its partitions.
+                            const stats = self.tableStats(index);
+                            stats.analyze_count +%= 1;
+                            stats.last_analyze_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+                        }
                     }
                 },
                 .reindex => {

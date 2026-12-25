@@ -9881,6 +9881,8 @@ pub fn Parser(comptime config: types.Config) type {
             var index: usize = start;
             while (index < self.pool.len) : (index += 1) {
                 const n = &self.pool.nodes[index];
+                // A user operator's function may return a set.
+                if ((n.kind == .unary or n.kind == .binary) and n.op == .user_operator) return true;
                 if (n.kind != .function) continue;
                 var buf: [64]u8 = undefined;
                 const name = identText(self.source, n.name, &buf) orelse continue;
