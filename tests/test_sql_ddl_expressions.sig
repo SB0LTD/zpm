@@ -235,6 +235,16 @@ fn typeUses() !void {
     try run("CREATE TABLE attbl (a numeric)");
     try run("CREATE TABLE atref (b text) PARTITION BY RANGE ((('(1)'::attbl).a + length(b)))");
     try rejectsSaying("ALTER TABLE attbl ALTER COLUMN a TYPE bigint", error.InternalError, "unexpected object depending on column: table atref", null, probe, "0");
+    // A column or table without storage is checked for row type users first.
+    try run("CREATE TABLE gtest31_1 (a int GENERATED ALWAYS AS (123) VIRTUAL)");
+    try run("CREATE TABLE gtest31_2 (b text) PARTITION BY RANGE ((('(1)'::gtest31_1).a + length(b)))");
+    try rejectsSaying("ALTER TABLE gtest31_1 ALTER COLUMN a TYPE bigint", error.UnsupportedStatement, "cannot alter table \"gtest31_1\" because table gtest31_2 uses its row type", null, probe, "0");
+    try run("ALTER TABLE gtest31_1 ALTER COLUMN a SET EXPRESSION AS (124)");
+    try run("DROP TABLE gtest31_1, gtest31_2");
+    try run("CREATE TABLE at_parted (a int, b int) PARTITION BY LIST (b)");
+    try run("CREATE TABLE at_user (b text) PARTITION BY RANGE ((('(1,2)'::at_parted).a + length(b)))");
+    try rejectsSaying("ALTER TABLE at_parted ALTER COLUMN a TYPE bigint", error.UnsupportedStatement, "cannot alter table \"at_parted\" because table at_user uses its row type", null, probe, "0");
+    try run("DROP TABLE at_user, at_parted");
     // pg_type.typdefaultbin.
     try run("CREATE TYPE atcomp AS (a int)");
     try run("CREATE DOMAIN atdomain AS atcomp DEFAULT ROW(333)::atcomp");
