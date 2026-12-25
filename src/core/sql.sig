@@ -4751,6 +4751,17 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// Marks the long fills open ALTERs still have to log (no row holds
+        /// them when the table is empty or its rows were deleted since).
+        pub fn markPendingValues(self: *Self) void {
+            for (&self.txs) |*tx| for (tx.writes[0..tx.write_len]) |entry| {
+                if (entry.kind != .alter_table) continue;
+                for (self.alters[entry.table].fills[0..self.tables[entry.table].column_count]) |*cell| {
+                    if (V.outOfLine(cell)) |bytes| self.value_heap.mark(bytes);
+                }
+            };
+        }
+
         /// Longest string literal a statement may carry: one value when out
         /// of line values are bound, else Config.text_bytes.
         fn literalLimit(self: *const Self) usize {
@@ -7402,6 +7413,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     try self.temporaryView(definition, snap);
                     if (definition.extras.relkind == 'r' or definition.extras.relkind == 'p' or definition.extras.relkind == 'm') try self.tableAccessMethod(definition, snap);
+                    if (definition.extras.relkind == 'f') try self.foreignTableServer(slot, definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
                     for (definition.like_copies[0..definition.like_copy_count]) |*copy| try self.copyLike(slot, definition, copy, snap);
                     // CREATE TABLE ... PARTITION OF: its indexes attach to
@@ -9620,7 +9632,7 @@ pub fn Database(comptime config: Config) type {
                         defer ctx.row = image;
                         ctx.row = ctx.tuple[1];
                         if (ctx.row != null) for (list.targets[0..@min(width, old.cells.len)], 0..) |id, column| {
-                            old.cells[column] = try ownCell(try E.eval(&ctx, id));
+                            old.cells[column] = try self.regionCell(try E.eval(&ctx, id));
                         };
                     };
                 }
@@ -12977,7 +12989,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk .drop_server;
                 },
                 .drop_foreign_table => |*drop| blk: {
-                    try self.dropForeignTables(source, drop, snap);
+                    try self.dropForeignTables(slot, source, drop, snap);
                     break :blk .drop_foreign_table;
                 },
                 .drop_publication => |*drop| blk: {
@@ -17823,7 +17835,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try self.domainDefaultNode(text, &domain, snap);
             var ctx = self.evalContext(text);
             const column: V.Column = .{ .data_type = types.dataTypeOf(domain.base), .typmod = domain.typmod };
-            out.* = try D.store(&column, try E.eval(&ctx, bound), &self.session);
+            out.* = try D.storeValue(&column, try E.eval(&ctx, bound), &self.session);
             return true;
         }
 
@@ -18589,7 +18601,7 @@ pub fn Database(comptime config: Config) type {
                             var layout = V.Arrays.shape(items.slice());
                             layout.element = .text;
                             var out: Text = .{};
-                            var writer = try V.Arrays.Writer.begin(&out, &layout);
+                            var writer = try V.Arrays.Writer.beginIn(&out, &layout, if (result.values.bytes.len != 0) &result.values else null);
                             var reader = V.Arrays.Reader.init(items.slice());
                             var element: Cell = undefined;
                             while (reader.next(&element)) {
@@ -18603,6 +18615,7 @@ pub fn Database(comptime config: Config) type {
                                 const item: Cell = .{ .text = text };
                                 try writer.append(&item);
                             }
+                            try writer.finish(config.max_value_bytes);
                             cell.* = .{ .array = out };
                         },
                         else => {},
@@ -21700,6 +21713,7 @@ pub fn Database(comptime config: Config) type {
             if (CO.userType(o.kind) and (self.compositeTypeUsed(o.oid) or self.routineUsesType(o.oid, snap))) return error.DependentObjects;
             const oid = o.oid;
             const kind = o.kind;
+            if (kind == .server) try self.dropServerTables(slot, oid, snap);
             var writes: usize = 1;
             for (&self.catalog_objects.items) |*other| {
                 if (!O.visible(other, snap) or other.xmax.epoch != 0) continue;
@@ -23608,7 +23622,7 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             const privileged = self.privilegedRole(snap);
             switch (comment.target) {
-                .table, .view, .materialized_view, .column => {
+                .table, .view, .materialized_view, .foreign_table, .column => {
                     const table_slot = self.objectTable(slot, source, comment.object, .access_share, snap) catch |err| switch (err) {
                         error.TableNotFound => {
                             // A composite type's attribute (relkind 'c';
@@ -23625,6 +23639,7 @@ pub fn Database(comptime config: Config) type {
                         .table => table.relkind == 'r' or table.relkind == 'p',
                         .view => table.relkind == 'v',
                         .materialized_view => table.relkind == 'm',
+                        .foreign_table => table.relkind == 'f',
                         else => true,
                     };
                     if (!kind_ok) return error.WrongObjectType;
@@ -23694,7 +23709,6 @@ pub fn Database(comptime config: Config) type {
                     key.grantee = CO.class_type;
                     key.target = object.oid;
                 },
-                .foreign_table => return error.TableNotFound,
                 .large_object => {
                     key.grantee = CO.class_large_object;
                     key.target = comment.large_object;
@@ -23952,11 +23966,68 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// The OID of a foreign table's server (0: another kind).
+        fn foreignServerOf(self: *const Self, table: *const S.Table) u32 {
+            if (table.relkind != 'f') return 0;
+            return std.fmt.parseInt(u32, self.relSetting(table.oid, rel_settings.foreign_server_key) orelse return 0, 10) catch 0;
+        }
+
+        /// GetFdwRoutineByServerId: no wrapper here has a handler (55000).
+        fn foreignNoHandler(self: *Self, table: *const S.Table, snap: Snapshot) Error {
+            const server = self.relSetting(table.oid, rel_settings.foreign_server_key) orelse "";
+            return self.raiseWith(error.ObjectNotInPrerequisiteState).message("foreign-data wrapper \"{s}\" has no handler", .{self.catalog_objects.foreignWrapperName(server, snap)}).raise();
+        }
+
+        /// CreateForeignTable's USAGE on the server (its owner or a
+        /// superuser here, as CREATE SERVER's on the wrapper); a server
+        /// another transaction is dropping or altering is waited for.
+        fn foreignTableServer(self: *Self, slot: u16, create: *const B.Create, snap: Snapshot) Error!void {
+            const oid = std.fmt.parseInt(u32, rel_settings.find(create.extras.reloptions.slice(), rel_settings.foreign_server_key) orelse return error.UndefinedObject, 10) catch return error.UndefinedObject;
+            const index = self.catalog_objects.byOid(.server, oid, snap) orelse return error.UndefinedObject;
+            const server = &self.catalog_objects.items[index];
+            if (O.pendingOf(server, snap)) |other| return self.objectPark(slot, other);
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.catalog_objects.byOid(.server, oid, latest) == null) return error.SerializationFailure;
+            if (!self.ownsObject(server, snap)) return self.denied("permission denied for foreign server {s}", .{server.name.slice()});
+        }
+
+        /// The foreign tables of server `oid` in `out`. One another
+        /// transaction has not committed refuses the statement (40001).
+        fn foreignTablesOf(self: *Self, oid: u32, snap: Snapshot, out: *[config.tables]usize) Error!usize {
+            var count: usize = 0;
+            for (self.tables[0..], 0..) |*table, index| {
+                if (!table.live or table.pending_drop or table.dead_csn != 0 or self.foreignServerOf(table) != oid) continue;
+                if (self.visibleTableSlot(table.oid, snap) == null) return error.SerializationFailure;
+                out[count] = index;
+                count += 1;
+            }
+            return count;
+        }
+
+        /// pg_foreign_table rows.
+        noinline fn foreignTableRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.relkind != 'f' or self.visibleTableSlot(table.oid, snapshot) == null) continue;
+                var entries: [S.reloptions_capacity]u8 = undefined;
+                var len: usize = 0;
+                var items: rel_settings.Items = .{ .bytes = self.rel_options.find(table.oid) };
+                while (items.next()) |item| {
+                    if (item.len == 0 or item[0] != rel_settings.foreign_option_key[0]) continue;
+                    @memcpy(entries[len..][0 .. item.len - 1], item[1..]);
+                    len += item.len - 1;
+                    entries[len] = 0;
+                    len += 1;
+                }
+                try sink.add(&.{ intCell(table.oid), intCell(self.foreignServerOf(table)), try optionsCell(entries[0..len], sink.valueBytes()) });
+            }
+        }
+
         /// DROP FOREIGN TABLE (RemoveRelations with relkind 'f'): a named
         /// schema that does not exist, a missing relation (`, skipping`
         /// NOTICEs with IF EXISTS) or DropErrorMsgWrongType for a relation
-        /// of another kind. No foreign table exists to drop.
-        fn dropForeignTables(self: *Self, source: []const u8, drop: *const CO.DropTypes, snap: Snapshot) Error!void {
+        /// of another kind.
+        fn dropForeignTables(self: *Self, slot: u16, source: []const u8, drop: *const CO.DropTypes, snap: Snapshot) Error!void {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
             for (drop.names[0..drop.count]) |name| {
                 const wanted = objectName(source, name.name);
@@ -23978,6 +24049,11 @@ pub fn Database(comptime config: Config) type {
                     }
                     return self.raiseWith(error.UndefinedObject).message("foreign table \"{s}\" does not exist", .{wanted.slice()}).raise();
                 };
+                if (relation.kind == 'f') {
+                    try self.needOwner(relation.slot, snap);
+                    _ = try self.dropTable(slot, relation.slot, drop.cascade, snap);
+                    continue;
+                }
                 const builder = self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a foreign table", .{wanted.slice()});
                 _ = switch (relation.kind) {
                     'v' => builder.hint("Use DROP VIEW to remove a view.", .{}),
@@ -24867,6 +24943,11 @@ pub fn Database(comptime config: Config) type {
             return std.fmt.bufPrint(out, "user mapping for {s} on server {s}", .{ self.mappingUserName(mapping.grantee, snap), server }) catch out[0..0];
         }
 
+        fn dropServerTables(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!void {
+            var tables: [config.tables]usize = undefined;
+            for (tables[0..try self.foreignTablesOf(oid, snap, &tables)]) |index| _ = try self.dropTable(slot, index, true, snap);
+        }
+
         const ForeignVisit = enum { count, report, cascade };
 
         /// The dependents of a wrapper (its servers, each followed by its
@@ -24897,6 +24978,16 @@ pub fn Database(comptime config: Config) type {
                         .count => {},
                         .report => self.dependentLine(lines, "{s} depends on server {s}", .{ text, server.name.slice() }),
                         .cascade => self.noteCascade("{s}", .{text}),
+                    }
+                }
+                var tables: [config.tables]usize = undefined;
+                for (tables[0..try self.foreignTablesOf(server.oid, snap, &tables)]) |index| {
+                    found += 1;
+                    const table = &self.tables[index];
+                    switch (visit) {
+                        .count => {},
+                        .report => self.dependentLine(lines, "{f} depends on server {s}", .{ self.relationLabel(table), server.name.slice() }),
+                        .cascade => self.noteCascade("{f}", .{self.relationLabel(table)}),
                     }
                 }
             }
@@ -24952,10 +25043,19 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
+            // Their foreign tables go first (each drop reserves its own
+            // writes, and is logged before its server's).
+            if (drop.cascade) for (victims[0..count]) |index| {
+                const victim = &self.catalog_objects.items[index];
+                _ = try self.foreignDependents(slot, kind, victim, .cascade, &lines, snap);
+                for (&self.catalog_objects.items) |*server| {
+                    if (server.kind != .server or !O.visible(server, snap) or server.xmax.epoch != 0) continue;
+                    if ((if (kind == .fdw) server.target else server.oid) == victim.oid) try self.dropServerTables(slot, server.oid, snap);
+                }
+            };
             try self.reserveWrites(slot, writes);
             for (victims[0..count]) |index| {
                 const victim = &self.catalog_objects.items[index];
-                if (drop.cascade) _ = try self.foreignDependents(slot, kind, victim, .cascade, &lines, snap);
                 const oid = victim.oid;
                 for (&self.catalog_objects.items, 0..) |*other, position| {
                     if (other.kind != .server or !O.visible(other, snap) or other.xmax.epoch != 0) continue;
@@ -25135,7 +25235,7 @@ pub fn Database(comptime config: Config) type {
         fn createStatistics(self: *Self, slot: u16, source: []const u8, spec: *const CO.Statistics, snap: Snapshot) Error!void {
             const table_slot = try self.objectTable(slot, source, spec.table, .share_update_exclusive, snap);
             const table = &self.tables[table_slot];
-            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm') return error.WrongObjectType;
+            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm' and table.relkind != 'f') return error.WrongObjectType;
             if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
             const namespace = try self.typeNamespace(source, spec.name, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
@@ -28992,7 +29092,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgForeignDataWrapper(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .fdw and O.visible(o, snapshot)) {
-                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(o.grant_flags), .null_value, try optionsCell(o.optionEntries()) });
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(o.grant_flags), .null_value, try optionsCell(o.optionEntries(), sink.valueBytes()) });
             };
         }
 
@@ -29004,32 +29104,34 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| if (o.kind == .server and O.visible(o, snapshot)) {
                 const server_type: Cell = if (o.flags & CO.server_type != 0) nameCell(o.usingText()) else .null_value;
                 const version: Cell = if (o.flags & CO.server_version != 0) nameCell(o.serverVersionText()) else .null_value;
-                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, try optionsCell(o.optionEntries()) });
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, try optionsCell(o.optionEntries(), sink.valueBytes()) });
             };
         }
 
         /// .pg_user_mapping rows (round 6, catalog lane).
         noinline fn objectRowsPgUserMapping(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*o| if (o.kind == .user_mapping and O.visible(o, snapshot)) {
-                try sink.add(&.{ intCell(o.oid), intCell(o.grantee), intCell(o.target), try optionsCell(o.optionEntries()) });
+                try sink.add(&.{ intCell(o.oid), intCell(o.grantee), intCell(o.target), try optionsCell(o.optionEntries(), sink.valueBytes()) });
             };
         }
 
         /// fdwoptions / srvoptions / umoptions: NULL when there are none,
         /// else the `name=value` entries as text[].
-        fn optionsCell(entries: []const u8) Error!Cell {
+        fn optionsCell(entries: []const u8, values: ?*types.ValueBytes) Error!Cell {
             if (entries.len == 0) return .null_value;
             var count: usize = 0;
             for (entries) |byte| count += @intFromBool(byte == 0);
             var array: Text = .{};
             var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
             shape.dims[0] = @intCast(count);
-            var writer = try V.Arrays.Writer.begin(&array, &shape);
+            var writer = try V.Arrays.Writer.beginIn(&array, &shape, values);
             var items = std.mem.splitScalar(u8, entries[0 .. entries.len - 1], 0);
             while (items.next()) |entry| {
-                const cell = try objectTextCell(entry);
+                // The writer copies a longer entry from where it is.
+                const cell: Cell = if (entry.len > config.text_bytes and values != null) .{ .text = Text.fromValueBytes(entry) } else try objectTextCell(entry);
                 try writer.append(&cell);
             }
+            try writer.finish(config.max_value_bytes);
             return .{ .array = array };
         }
 
@@ -32520,13 +32622,14 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ intCell(catalog_module.global_tablespace), nameCell("pg_global"), intCell(CO.bootstrap_role), .null_value, .null_value });
                 // In-place tablespaces (CREATE TABLESPACE ... LOCATION '').
                 for (&self.catalog_objects.items) |*o| if (o.kind == .tablespace and O.visible(o, snapshot)) {
-                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), .null_value, try optionsCell(o.optionEntries()) });
+                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), .null_value, try optionsCell(o.optionEntries(), sink.valueBytes()) });
                 };
                 return true;
             }
-            // SQL cannot install foreign tables. FDWs and foreign servers
-            // have their own catalogs and do not imply a table binding.
-            if (view == .pg_foreign_table) return true;
+            if (view == .pg_foreign_table) {
+                try self.foreignTableRows(snapshot, sink);
+                return true;
+            }
             if (view == .pg_am) {
                 for (catalog_module.access_methods) |am| {
                     try sink.add(&.{ intCell(am.oid), nameCell(am.name), .{ .regproc = am.handler }, .{ .pg_internal_char = am.kind } });
@@ -32855,7 +32958,7 @@ pub fn Database(comptime config: Config) type {
                             if (constraint.kind == .primary) continue;
                             try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
                         }
-                        if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
+                        if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'f') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
                         try self.constraintTriggerConstraintRows(sink, table, found.slot, snapshot);
@@ -32912,7 +33015,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_attribute, .pg_attrdef => for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (index == 0 and view == .pg_attribute) {
                             try self.indexAttributeRows(&scope, sink, table);
-                            if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm') try systemAttributeRows(sink, oid);
+                            if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm' or table.relkind == 'f') try systemAttributeRows(sink, oid);
                         }
                         const attnum: i64 = @intCast(index + 1);
                         const kind = column.default_kind;
@@ -37161,12 +37264,12 @@ pub fn Database(comptime config: Config) type {
                     if (column.domain == 0 or alter.rewrites[position] == B.domain_default_rewrite) continue;
                     var cell: Cell = .null_value;
                     _ = try value_module.domainDefault(&self.session, column.domain, &cell);
-                    if (cell != .null_value or self.tableHasRows(source, snap)) fills[position] = try D.store(column, cell, &self.session);
+                    if (cell != .null_value or self.tableHasRows(source, snap)) fills[position] = try D.storeValue(column, cell, &self.session);
                     continue;
                 }
                 var ctx = self.evalContext(column.expression.slice());
                 const value = try E.eval(&ctx, alter.fills[position]);
-                if (value != .null_value or (column.domain != 0 and self.tableHasRows(source, snap))) fills[position] = try D.store(column, value, &self.session);
+                if (value != .null_value or (column.domain != 0 and self.tableHasRows(source, snap))) fills[position] = try D.storeValue(column, value, &self.session);
             }
             if (!S.indexFits(copy, alter.extras.index_count, source.version_used)) return error.IndexCapacity;
             // CREATE INDEX over existing rows: every entry within
@@ -37219,6 +37322,8 @@ pub fn Database(comptime config: Config) type {
                 rewritten[column] = true;
                 rewriting = true;
             }
+            // Long fills move to the value heap: the rows share one copy.
+            try VS.ownCells(self, fills[0..alter.count]);
             if (rewriting) {
                 S.copyRelayoutPending(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
                 identity_fill = try self.rewriteRows(slot, index, copy, source, alter, snap);
@@ -40569,10 +40674,10 @@ pub fn Database(comptime config: Config) type {
                                 const id = try B.columnDefault(&context, root, owner_column);
                                 if (id != ast.none) {
                                     var ctx = self.evalContext(owner.columns[owner_column].expression.slice());
-                                    updated[column] = try D.store(&child.columns[column], try E.eval(&ctx, id), &self.session);
+                                    updated[column] = try D.storeValue(&child.columns[column], try E.eval(&ctx, id), &self.session);
                                 }
                             }
-                            try V.validate(&child.columns[column], &updated[column]);
+                            try V.validateValue(&child.columns[column], &updated[column]);
                         }
                         // A default equal to the removed key references nothing.
                         var still = true;
@@ -41943,7 +42048,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             const name = table.name.slice();
             switch (table.relkind) {
-                'r', 'p' => {},
+                'r', 'p', 'f' => {},
                 'v' => if (!self.insteadTriggers(table_index, routine_catalog.tg_insert, tx.copy_snap))
                     return self.raiseWith(error.WrongObjectType).message("cannot copy to view \"{s}\"", .{name}).hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.", .{}).raise(),
                 'm' => return self.raiseWith(error.WrongObjectType).message("cannot copy to materialized view \"{s}\"", .{name}).raise(),
@@ -41952,9 +42057,12 @@ pub fn Database(comptime config: Config) type {
             }
             if (freeze) {
                 if (table.relkind == 'p') return self.raiseWith(error.UnsupportedStatement).message("cannot perform COPY FREEZE on a partitioned table", .{}).raise();
+                if (table.relkind == 'f') return self.raiseWith(error.UnsupportedStatement).message("cannot perform COPY FREEZE on a foreign table", .{}).raise();
                 if (!self.copyFreezeAllowed(slot, table_index))
                     return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", .{}).raise();
             }
+            // CheckValidResultRel: no wrapper here has a handler.
+            if (table.relkind == 'f') return self.foreignNoHandler(table, tx.copy_snap);
             tx.copy_started = true;
             self.copyTriggers(slot, routine_catalog.tg_before) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
         }
@@ -41981,6 +42089,16 @@ pub fn Database(comptime config: Config) type {
             self.statementHooks(slot, snap);
             self.routine_result = self.copy_result;
             self.statement_start = tx.subs[tx.sub_len - 1].write_start;
+            // The triggers' values longer than a cell spill into the value
+            // region, as in a statement. No row is being built: BEFORE
+            // triggers run before the first one, AFTER triggers at the end.
+            const saved_values = self.session.value_bytes;
+            defer self.session.value_bytes = saved_values;
+            if (self.session.max_value_bytes != 0) {
+                const work = &self.workspace.query;
+                work.values = .{ .bytes = work.valueBacking()[work.floor_values..] };
+                self.session.value_bytes = &work.values;
+            }
             if (timing == 0) try self.afterTriggers(slot, self.statement_start, null, snap);
             try self.statementTriggers(table_index, timing, &.{routine_catalog.tg_insert}, snap);
         }
@@ -42437,6 +42555,11 @@ pub fn Database(comptime config: Config) type {
             tx.pin = null;
             tx.waiting_for = .{};
             const snap = tx.copy_snap;
+            // What the insert evaluates spills above the row copyBuildRow
+            // left in the value region.
+            const saved_values = self.session.value_bytes;
+            defer self.session.value_bytes = saved_values;
+            if (self.session.max_value_bytes != 0) self.session.value_bytes = &self.workspace.query.values;
             // A partitioned target routes each row to its leaf (CopyFrom's
             // ExecFindPartition).
             const leaf = if (self.tables[table_index].relkind == 'p') try self.routeRow(slot, table_index, &row.cells, snap) else table_index;
@@ -45559,6 +45682,8 @@ pub fn Database(comptime config: Config) type {
                         const context = self.bindContext(source, .standard, snap);
                         const index = try B.resolveQualified(&context, item.schema, item.name);
                         const table = &self.tables[index];
+                        // analyze_rel asks a foreign table's wrapper.
+                        if (table.relkind == 'f' and spec.operation == .analyze) return self.foreignNoHandler(table, snap);
                         if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return error.WrongObjectType;
                         for (spec.columns[item.column_start..][0..item.column_count]) |column| {
                             const name = identName(source, column);
@@ -48047,7 +48172,7 @@ pub fn Database(comptime config: Config) type {
             const to = types.typeOfData(column.data_type);
             if (to == .boolean and from != .boolean and from != .unknown) return error.TypeMismatch;
             if (cell != .null_value and from != to) cell = try E.cast(cell, if (from == .unknown) .text else from, to, column.typmod, &self.session);
-            return D.store(column, cell, &self.session);
+            return D.storeValue(column, cell, &self.session);
         }
 
         fn routineValue(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
@@ -48684,7 +48809,7 @@ pub fn Database(comptime config: Config) type {
                 out.rows = rows;
                 out.count = columns;
                 if (rows != 0 and !out.rows_only) for (0..columns) |column| {
-                    out.cells[column] = try ownCell(result.row(0)[column]);
+                    out.cells[column] = try self.regionCell(result.row(0)[column]);
                     out.tys[column] = tys[column];
                     out.names[column] = result.column_names[column];
                 };
@@ -48742,7 +48867,34 @@ pub fn Database(comptime config: Config) type {
         /// otherwise); a STABLE or IMMUTABLE one runs under its caller's
         /// snapshot and cannot modify data (0A000). Returns the rows it
         /// processed; `capture` takes its first row (INTO).
+        /// The long values it leaves (captured, kept rows, a CALL's outputs)
+        /// stay in the value region of the statement the routine runs in.
         pub fn routineStatement(self: *Self, frame: *R.Frame, text: []const u8, capture: ?*R.Capture) Error!usize {
+            const work = &self.workspace.query;
+            const staging = self.row_staging;
+            // A procedure's or DO block's statement is not nested, but the
+            // block's variables are still in the region it would reuse.
+            const nested = self.routine_nested != 0;
+            const kept = .{ work.values, work.floor_values };
+            if (!nested) work.floor_values = nested_module.valueFloor(work);
+            const outcome = self.routineStatementIn(frame, text, capture);
+            if (!nested) work.values, work.floor_values = kept;
+            const rows = try outcome;
+            const values = &work.values;
+            if (values.bytes.len == 0) return rows;
+            const backing = work.valueBacking();
+            const before = @intFromPtr(values.bytes.ptr) - @intFromPtr(backing.ptr);
+            if (staging) |out| if (out.done) {
+                values.used = @max(values.used, @min(out.values_end -| before, values.bytes.len));
+                return rows;
+            };
+            const taken: []V.Cell = if (capture) |out| (if (out.rows != 0 and !out.rows_only) out.cells[0..out.count] else &.{}) else &.{};
+            const outputs: []V.Cell = if (R.classify(text) == .call) frame.cells[0..frame.variables.count] else &.{};
+            try V.settle(values, values.used, backing.len - before, &.{ taken, outputs });
+            return rows;
+        }
+
+        fn routineStatementIn(self: *Self, frame: *R.Frame, text: []const u8, capture: ?*R.Capture) Error!usize {
             const slot = self.routine_slot;
             const tx = &self.txs[slot];
             const nested = self.routine_nested != 0;
@@ -48992,7 +49144,7 @@ pub fn Database(comptime config: Config) type {
                     out.count = returned.count;
                     if (returned.count != 0 and returned.rows != 0 and !out.rows_only) {
                         for (0..returned.count) |column| {
-                            out.cells[column] = try ownCell(self.workspace.query.cells[returned.base + column]);
+                            out.cells[column] = try self.regionCell(self.workspace.query.cells[returned.base + column]);
                             out.tys[column] = types.typeOfData(returned.types[column]);
                             // A `record` INTO target takes the row's shape.
                             out.names[column] = returned.names[column];
@@ -49041,7 +49193,7 @@ pub fn Database(comptime config: Config) type {
                 if (list.count != 0 and !out.rows_only) {
                     const row = X.rowAt(work, list, 0);
                     for (0..plan.count) |column| {
-                        out.cells[column] = try ownCell(row[column]);
+                        out.cells[column] = try self.regionCell(row[column]);
                         out.tys[column] = plan.tys[column];
                         out.names[column] = plan.names[column];
                     }
@@ -49072,7 +49224,7 @@ pub fn Database(comptime config: Config) type {
                 out.rows = rows;
                 out.count = columns;
                 if (rows != 0 and !out.rows_only) for (0..columns) |column| {
-                    out.cells[column] = try ownCell(result.row(0)[column]);
+                    out.cells[column] = try self.regionCell(result.row(0)[column]);
                     out.tys[column] = tys[column];
                     out.names[column] = result.column_names[column];
                 };
@@ -50227,7 +50379,7 @@ pub fn Database(comptime config: Config) type {
             const text = routine.defaultText(input);
             const column = self.columnOfOid(routine.arg_oids[input], routine.arg_typmods[input]);
             const value = try self.routineEvaluate(&frame, text, 0, text.len, &column);
-            return D.store(&column, value, &self.session);
+            return D.storeValue(&column, value, &self.session);
         }
 
         /// Frame variables of a routine: its inputs, then OUT / TABLE
@@ -51416,7 +51568,7 @@ pub fn Database(comptime config: Config) type {
                         const from: types.Type = if (arg.unknown) .text else arg.ty;
                         if (from != to or types.enumType(to)) cell = try E.cast(cell, from, to, if (types.enumType(to)) typed.typmod else -1, &self.session);
                     }
-                    break :blk try D.store(&column, cell, &self.session);
+                    break :blk try D.storeValue(&column, cell, &self.session);
                 } else blk: {
                     const arg = args[slot_arg];
                     if (arg.cell == .null_value) break :blk .null_value;
@@ -51516,7 +51668,7 @@ pub fn Database(comptime config: Config) type {
             const to = types.typeOfData(column.data_type);
             // A record result of a composite type takes that type (its
             // fields must have the declared types; composite lane).
-            if (to == .record and cell == .record) return D.store(column, try E.cast(cell, .record, .record, column.typmod, &self.session), &self.session);
+            if (to == .record and cell == .record) return D.storeValue(column, try E.cast(cell, .record, .record, column.typmod, &self.session), &self.session);
             // An enum's typmod is its type: casts read labels with it.
             const typmod = column.typmod;
             if (cell != .null_value and from != to and from != .unknown) {
@@ -51527,7 +51679,7 @@ pub fn Database(comptime config: Config) type {
             } else if (cell != .null_value and types.enumType(to)) {
                 cell = try E.cast(cell, from, to, typmod, &self.session);
             }
-            return D.store(column, cell, &self.session);
+            return D.storeValue(column, cell, &self.session);
         }
 
         /// The caller frame's variable a CALL argument names, if any.
@@ -51542,16 +51694,20 @@ pub fn Database(comptime config: Config) type {
             var out: Text = .{};
             var shape: array_module.Shape = .{ .element = types.dataTypeOf(element), .ndim = 1 };
             shape.dims[0] = @intCast(elements.len);
-            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var writer = try Io.arrayWriter(&out, &shape, &self.session);
+            errdefer writer.discard();
             for (elements) |arg| {
                 var cell = arg.cell;
+                writer.hold();
                 if (cell != .null_value) {
                     const from: types.Type = if (arg.unknown) .text else arg.ty;
                     if (from != element or identity > 0) cell = try E.cast(cell, from, element, identity, &self.session);
                 }
+                try writer.rejoin();
                 try writer.append(&cell);
             }
-            return D.store(&column, .{ .array = out }, &self.session);
+            try Io.finishArray(&writer, &self.session);
+            return D.storeValue(&column, .{ .array = out }, &self.session);
         }
 
         /// A variable named alone (in any parentheses) by a CALL argument.
@@ -51746,7 +51902,7 @@ pub fn Database(comptime config: Config) type {
                 if (q.targets[column].star) return error.UnsupportedStatement;
                 const target_column = if (routine.out_count != 0) self.columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
                 const value = try self.routineValue(&frame, text_body, q.targets[column].expr, mark.len, &target_column, null);
-                row[column] = try D.store(&target_column, value, &self.session);
+                row[column] = try D.storeValue(&target_column, value, &self.session);
             }
             return emit(sink, &row);
         }
@@ -52213,7 +52369,7 @@ pub fn Database(comptime config: Config) type {
                 const to = types.typeOfData(result_column.data_type);
                 if (from != to) cell = try E.cast(cell, if (from == .unknown) .text else from, to, result_column.typmod, &self.session);
             }
-            return D.store(result_column, cell, &self.session);
+            return D.storeValue(result_column, cell, &self.session);
         }
 
         /// A SQL function with several OUT parameters (composite lane): the
@@ -52239,12 +52395,16 @@ pub fn Database(comptime config: Config) type {
         /// already have them).
         fn outputRecord(self: *Self, routine: *const RC.Routine, cells: []const V.Cell, tys: ?[]const types.Type) Error!V.Cell {
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            var builder = try Io.recordBuilder(&out, types.record_oid, &self.session);
+            errdefer builder.discard();
             for (cells, 0..) |cell, output| {
                 const column = self.columnOfOid(routine.out_oids[output], routine.out_typmods[output]);
+                builder.hold();
                 const value = if (tys) |given| try self.castCell(cell, given[output], routine.out_oids[output], routine.out_typmods[output]) else cell;
+                try builder.rejoin();
                 try builder.append(column.data_type, column.typmod, &value);
             }
+            try Io.finishRecord(&builder, &self.session);
             return .{ .record = out };
         }
 
@@ -52252,19 +52412,23 @@ pub fn Database(comptime config: Config) type {
         /// column values, each converted by assignment to its field's type
         /// (a different column count is 42P13 / 42804).
         pub fn compositeOfColumns(self: *Self, oid: i32, cells: []const V.Cell, tys: []const types.Type) Error!V.Cell {
-            if (oid <= 0) return anonymousRecordOf(cells, tys);
+            if (oid <= 0) return self.anonymousRecordOf(cells, tys);
             const layout = value_module.compositeLayout(&self.session, @intCast(oid)) orelse return error.UndefinedObject;
             var fields: CO.CompositeFields = .{ .bytes = layout };
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, @intCast(oid));
+            var builder = try Io.recordBuilder(&out, @intCast(oid), &self.session);
+            errdefer builder.discard();
             var position: usize = 0;
             while (fields.next()) |field| : (position += 1) {
                 if (position == cells.len) return error.InvalidFunctionDefinition;
+                builder.hold();
                 const value = try self.castCell(cells[position], tys[position], field.oid, field.typmod);
+                try builder.rejoin();
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &value);
             }
             if (position != cells.len) return error.InvalidFunctionDefinition;
+            try Io.finishRecord(&builder, &self.session);
             return .{ .record = out };
         }
 
@@ -52272,10 +52436,12 @@ pub fn Database(comptime config: Config) type {
         /// SETOF record): its final query's row, one field per column, of
         /// the query's own column types (the caller's column definition
         /// list takes it apart; ExecMakeTableFunctionResult).
-        fn anonymousRecordOf(cells: []const V.Cell, tys: []const types.Type) Error!V.Cell {
+        fn anonymousRecordOf(self: *Self, cells: []const V.Cell, tys: []const types.Type) Error!V.Cell {
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, routine_catalog.record_oid);
+            var builder = try Io.recordBuilder(&out, routine_catalog.record_oid, &self.session);
+            errdefer builder.discard();
             for (cells, tys) |cell, ty| try builder.append(types.dataTypeOf(if (ty == .unknown) .text else ty), -1, &cell);
+            try Io.finishRecord(&builder, &self.session);
             return .{ .record = out };
         }
 
@@ -58586,23 +58752,28 @@ pub fn Database(comptime config: Config) type {
             /// planned query's targets).
             identities: [config.columns]u32 = @splat(0),
             typed: bool = false,
+            /// The end of the rows' long values in the value region's
+            /// backing (they lie above the suspended statement's own).
+            values_end: usize = 0,
         };
 
         const StagedSource = union(enum) { list: X.List, returned: struct { base: usize, rows: usize }, result: *const Result };
 
-        /// A value leaving a nested statement (INTO captures, kept rows)
-        /// must own its bytes. Values up to Config.text_bytes are inline and
-        /// copy with the cell into the routine frame or the kept rows; a
-        /// larger one points into the nested statement's value region, which
-        /// the next statement reuses, and does not fit that bounded storage:
-        /// 54000 (TextCapacity) instead of a value that could change later.
-        fn ownCell(cell: V.Cell) Error!V.Cell {
-            switch (cell) {
-                inline else => |payload| if (@TypeOf(payload) == V.Text) {
-                    if (payload.indirect()) return error.TextCapacity;
-                },
-            }
-            return cell;
+        /// A value leaving a routine statement (INTO captures, kept rows).
+        /// Up to Config.text_bytes it is inline. A longer one must lie in
+        /// the value region, where routineStatement keeps it for the
+        /// suspended statement: one from a row version, a result or a
+        /// portal is copied there (a later statement may free those).
+        /// Without bound value memory it is 54000 (TextCapacity).
+        fn regionCell(self: *Self, cell: V.Cell) Error!V.Cell {
+            const bytes = V.outOfLine(&cell) orelse return cell;
+            if (self.session.max_value_bytes == 0) return error.TextCapacity;
+            const work = &self.workspace.query;
+            const backing = work.valueBacking();
+            const base = @intFromPtr(backing.ptr);
+            const at = @intFromPtr(bytes.ptr);
+            if (at >= base and at < base + backing.len) return cell;
+            return V.relocated(&cell, try work.values.copy(bytes));
         }
 
         /// Copies a statement's result rows to the top of its free query
@@ -58623,7 +58794,7 @@ pub fn Database(comptime config: Config) type {
             for (0..count) |index| {
                 try self.session.checkpoint();
                 for (0..width) |column| {
-                    work.cells[low + index * width + column] = try ownCell(switch (rows) {
+                    work.cells[low + index * width + column] = try self.regionCell(switch (rows) {
                         .list => |list| X.rowAt(work, list, index)[column],
                         .returned => |returned| work.cells[returned.base + index * width + column],
                         .result => |result| result.row(index)[column],
@@ -58636,7 +58807,7 @@ pub fn Database(comptime config: Config) type {
                 at -= 1;
                 work.cells[start + at] = work.cells[low + at];
             }
-            out.* = .{ .done = true, .start = start, .rows = count, .width = width };
+            out.* = .{ .done = true, .start = start, .rows = count, .width = width, .values_end = nested_module.valueFloor(work) };
             @memcpy(out.tys[0..width], tys);
         }
 
@@ -58749,7 +58920,7 @@ pub fn Database(comptime config: Config) type {
                     var cell = work.cells[start + index * width + position];
                     if (cell != .null_value and staged.tys[position] == .unknown) cell = try E.cast(cell, .text, types.typeOfData(column.data_type), column.typmod, &self.session);
                     if (cell != .null_value and staged.tys[position] != .unknown and staged.tys[position] != types.typeOfData(column.data_type)) cell = try E.cast(cell, staged.tys[position], types.typeOfData(column.data_type), column.typmod, &self.session);
-                    row[position] = try D.store(column, cell, &self.session);
+                    row[position] = try D.storeValue(column, cell, &self.session);
                 }
                 try sink.call(sink.ptr, &row);
             }
@@ -58898,7 +59069,7 @@ pub fn Database(comptime config: Config) type {
                 if (step.rows != 0) {
                     const row = self.cursors.rowCells(cursor, step.first - 1);
                     for (0..cursor.column_count) |column| {
-                        out.cells[column] = try ownCell(row[column]);
+                        out.cells[column] = try self.regionCell(row[column]);
                         out.tys[column] = types.typeOfData(cursor.column_types[column]);
                         out.names[column] = cursor.names[column];
                     }
@@ -59026,7 +59197,7 @@ pub fn Database(comptime config: Config) type {
                     const from = capture.tys[position];
                     const to = types.typeOfData(column.data_type);
                     if (cell != .null_value and from != to) cell = try E.cast(cell, if (from == .unknown) .text else from, to, column.typmod, &self.session);
-                    row[position] = try D.store(column, cell, &self.session);
+                    row[position] = try D.storeValue(column, cell, &self.session);
                 }
             }
             try sink.call(sink.ptr, &row);
@@ -59051,7 +59222,7 @@ pub fn Database(comptime config: Config) type {
                 if (field.data_type != column.data_type)
                     return self.raiseWith(error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
                         .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ types.sqlTypeName(field.data_type), position + 1, types.sqlTypeName(column.data_type) }).raise();
-                row[position] = try D.store(column, field.cell, &self.session);
+                row[position] = try D.storeValue(column, field.cell, &self.session);
             }
         }
 

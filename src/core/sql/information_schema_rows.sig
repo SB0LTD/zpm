@@ -791,11 +791,11 @@ pub fn Rows(comptime config: types.Config) type {
                         if (found.kind == 'S') continue;
                         const table = &self.db.tables[found.slot];
                         switch (table.relkind) {
-                            'r', 'p', 'v' => {},
+                            'r', 'p', 'v', 'f' => {},
                             else => continue,
                         }
                         if (!self.seesRelation(table)) continue;
-                        const insertable = table.relkind != 'v' or self.updatableEvents(table) & event_insert != 0;
+                        const insertable = (table.relkind != 'v' and table.relkind != 'f') or self.updatableEvents(table) & event_insert != 0;
                         const own_temporary = table.namespace != 0 and table.namespace == self.scope.temp;
                         try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable, own_temporary);
                     }
@@ -1113,7 +1113,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (found.kind == 'S') continue;
                         const table = &self.db.tables[found.slot];
                         switch (table.relkind) {
-                            'r', 'p', 'v' => {},
+                            'r', 'p', 'v', 'f' => {},
                             else => continue,
                         }
                         if (!self.seesColumns(table)) continue;

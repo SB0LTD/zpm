@@ -8,7 +8,7 @@
 //!   anonymous record), [4] field count u8, then per field: DataType ordinal
 //!   u8, typmod i32, flag u8 (0 NULL, 1 present) and, when present, the value
 //!   as an array element payload (array.sig), or for an array-typed or
-//!   record field a u16 length and the array's or record's bytes. Integers
+//!   record field a length (Arrays.putLength) and the array's or record's bytes. Integers
 //!   are little-endian.
 //! An anonymous record (2249) of a FROM item's whole row may end with its
 //! column names after the last field (round 4, types lane: PostgreSQL's
@@ -158,9 +158,11 @@ pub fn Records(comptime V: type) type {
                 }
                 if (item.cell != .record) continue;
                 if (top == V.record_depth) return error.StatementTooComplex;
-                // The nested bytes inside the outer value (u16 length, then
+                // The nested bytes inside the outer value (the length, then
                 // the record), not the field copy `item` is reused for.
-                stack[top] = Reader.init(level.bytes[level.last + 2 .. level.at]);
+                var start = level.last;
+                _ = A.takeLength(level.bytes, &start);
+                stack[top] = Reader.init(level.bytes[start..level.at]);
                 top += 1;
                 deepest = @max(deepest, top);
             }
@@ -278,8 +280,7 @@ pub fn Records(comptime V: type) type {
                     if (@as(V.CellTag, cell.*) != V.cellTag(data_type)) return error.TypeMismatch;
                     if (cell.* == .array or cell.* == .record) {
                         const bytes = if (cell.* == .array) cell.array.slice() else cell.record.slice();
-                        if (bytes.len > 0xffff) return error.TextCapacity;
-                        try A.putBytesOut(&self.buf, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
+                        try A.putLength(&self.buf, bytes.len);
                         try A.putBytesOut(&self.buf, bytes);
                     } else try A.encodeElementOut(&self.buf, data_type, cell);
                 }
@@ -392,8 +393,7 @@ pub fn Records(comptime V: type) type {
                 if (cell.* == .null_value) return;
                 if (cell.* == .array or cell.* == .record) {
                     const bytes = if (cell.* == .array) cell.array.slice() else cell.record.slice();
-                    if (bytes.len > 0xffff) return error.TextCapacity;
-                    try A.putBytesOut(&self.buf, &.{ @truncate(bytes.len), @truncate(bytes.len >> 8) });
+                    try A.putLength(&self.buf, bytes.len);
                     try A.putBytesOut(&self.buf, bytes);
                 } else try A.encodeElementOut(&self.buf, data_type, cell);
             }
@@ -419,10 +419,18 @@ pub fn Records(comptime V: type) type {
                 if (self.top < 2) return error.TypeMismatch;
                 const level = self.levels[self.top - 1];
                 const len = self.buf.len - level.start;
-                if (len > 0xffff) return error.TextCapacity;
-                self.buf.bytes[level.start - 2] = @truncate(len);
-                self.buf.bytes[level.start - 1] = @truncate(len >> 8);
                 self.top -= 1;
+                if (len >= 0xffff) {
+                    // The long form of the length: the record moves up.
+                    if (len > 0xffffffff) return error.ProgramLimitExceeded;
+                    defer self.sync();
+                    try A.putBytesOut(&self.buf, &.{ 0, 0, 0, 0 });
+                    std.mem.copyBackwards(u8, self.buf.bytes[level.start + 4 ..][0..len], self.buf.bytes[level.start..][0..len]);
+                    writeU32(self.buf.bytes[level.start..][0..4], @intCast(len));
+                }
+                const short: usize = @min(len, 0xffff);
+                self.buf.bytes[level.start - 2] = @truncate(short);
+                self.buf.bytes[level.start - 1] = @truncate(short >> 8);
             }
         };
 
@@ -451,14 +459,12 @@ pub fn Records(comptime V: type) type {
                 if (!present) {
                     out.cell = .null_value;
                 } else if (V.cellTag(out.data_type) == .array) {
-                    const len = @as(usize, raw[self.at]) | (@as(usize, raw[self.at + 1]) << 8);
-                    self.at += 2;
+                    const len = A.takeLength(raw, &self.at);
                     out.cell = .{ .array = Text.fromValueBytes(raw[self.at..][0..len]) };
                     self.at += len;
                 } else if (out.data_type == .record) {
                     // A nested record (records lane).
-                    const len = @as(usize, raw[self.at]) | (@as(usize, raw[self.at + 1]) << 8);
-                    self.at += 2;
+                    const len = A.takeLength(raw, &self.at);
                     out.cell = .{ .record = Text.fromValueBytes(raw[self.at..][0..len]) };
                     self.at += len;
                 } else out.cell = A.decodeElement(raw, &self.at, out.data_type);
@@ -502,8 +508,7 @@ pub fn Records(comptime V: type) type {
 
         /// The record with field `index` replaced by `cell` (of the field's
         /// data type), into `out`.
-        pub fn withField(bytes: []const u8, index: usize, cell: *const Cell, out: *Text) Error!void {
-            var builder = try Builder.begin(out, typeOid(bytes));
+        pub fn withField(bytes: []const u8, index: usize, cell: *const Cell, builder: *Builder) Error!void {
             var reader = Reader.init(bytes);
             var item: Field = .{};
             while (reader.next(&item)) {
@@ -511,10 +516,19 @@ pub fn Records(comptime V: type) type {
             }
         }
 
-        /// The same fields under another composite type OID.
-        pub fn retyped(bytes: []const u8, type_oid: u32) Text {
+        /// The same fields under another composite type OID. A record
+        /// longer than a cell is copied into `region` first: the bytes it
+        /// lies in may be a row's.
+        pub fn retyped(bytes: []const u8, type_oid: u32, region: ?*types.ValueBytes) Error!Text {
+            if (bytes.len > capacity) {
+                const values = region orelse return error.TextCapacity;
+                const start = values.used;
+                const out = Text.fromValueBytes(try values.copy(bytes));
+                writeU32(values.bytes[start..][0..4], type_oid);
+                return out;
+            }
             var out = Text.fromValueBytes(bytes);
-            if (out.len >= header_bytes and !out.indirect()) writeU32(out.bytes[0..4], type_oid);
+            if (out.len >= header_bytes) writeU32(out.bytes[0..4], type_oid);
             return out;
         }
 

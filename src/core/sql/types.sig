@@ -2060,7 +2060,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 11 (deps lane).
     drop_foreign_table,
     // Round 15 (security lane).
-    load };
+    load,
+    // Round 21 (values lane).
+    create_foreign_table };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -2200,6 +2202,59 @@ pub fn Values(comptime config: Config) type {
                 },
             }
             return out;
+        }
+
+        /// Slides the out-of-line values of `groups` that lie in `values` at
+        /// or above `low` down to `low`, in address order, and leaves
+        /// `values.used` at their end: whatever else was above `low` is
+        /// free. Values that share or overlap bytes keep sharing them.
+        pub fn settle(values: *ValueBytes, low: usize, limit: usize, groups: []const []Cell) Error!void {
+            var end = low;
+            if (values.bytes.len != 0) {
+                const base = @intFromPtr(values.bytes.ptr);
+                const last = base + limit;
+                var from = base + low;
+                while (true) {
+                    // The next value, and every one that overlaps its bytes.
+                    var start = last;
+                    for (groups) |cells| for (cells) |*cell| if (outOfLine(cell)) |bytes| {
+                        const at = @intFromPtr(bytes.ptr);
+                        if (at >= from and at < start) start = at;
+                    };
+                    if (start == last) break;
+                    var stop = start;
+                    var grew = true;
+                    while (grew) {
+                        grew = false;
+                        for (groups) |cells| for (cells) |*cell| if (outOfLine(cell)) |bytes| {
+                            const at = @intFromPtr(bytes.ptr);
+                            if (at < start or (at >= stop and at != start) or at + bytes.len <= stop) continue;
+                            stop = at + bytes.len;
+                            grew = true;
+                        };
+                    }
+                    const length = stop - start;
+                    if (length > values.bytes.len - end) return error.WorkspaceCapacity;
+                    const to = values.bytes.ptr + end;
+                    const source: [*]const u8 = @ptrFromInt(start);
+                    if (@intFromPtr(to) != start) {
+                        std.mem.copyForwards(u8, to[0..length], source[0..length]);
+                        for (groups) |cells| for (cells) |*cell| if (outOfLineAt(cell)) |span| {
+                            if (span.at < start or span.at >= stop) continue;
+                            cell.* = relocated(cell, (to + (span.at - start))[0..span.len]);
+                        };
+                    }
+                    end += length;
+                    from = stop;
+                }
+            }
+            values.used = end;
+        }
+
+        /// Where an out-of-line value's bytes are.
+        fn outOfLineAt(value: *const Cell) ?struct { at: usize, len: usize } {
+            const bytes = outOfLine(value) orelse return null;
+            return .{ .at = @intFromPtr(bytes.ptr), .len = bytes.len };
         }
 
         /// Kinds a table stores out of line (value tag 51 carries them;

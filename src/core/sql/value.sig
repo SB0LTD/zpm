@@ -1466,7 +1466,12 @@ pub fn Io(comptime config: types.Config) type {
         /// too many columns, junk after the right parenthesis).
         pub noinline fn parseRecord(input: []const u8, oid: u32, layout: []const u8, session: *const Session) Error!V.Cell {
             var scratch: [format_bytes]u8 = undefined;
-            return parseRecordIn(input, oid, layout, session, &scratch, 1);
+            // Unquoting never lengthens: a longer literal takes its room
+            // from the top of the value region.
+            var claim: TopClaim = .{};
+            const large: []u8 = if (input.len > scratch.len) claim.take(session, 2) else &.{};
+            defer claim.release();
+            return parseRecordIn(input, oid, layout, session, if (large.len > scratch.len) large else &scratch, 1);
         }
 
         /// record_in over `scratch`: a nested record field's text is
@@ -1479,7 +1484,8 @@ pub fn Io(comptime config: types.Config) type {
             if (at >= input.len or input[at] != '(') return malformedRecord(session, input, "Missing left parenthesis.");
             at += 1;
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, oid);
+            var builder = try recordBuilder(&out, oid, session);
+            errdefer builder.discard();
             var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
             var first = true;
             while (fields.next()) |field| {
@@ -1493,12 +1499,14 @@ pub fn Io(comptime config: types.Config) type {
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const data_type = types.dataTypeOf(typed.ty);
                 const scanned = record_module.scanField(input, &at, scratch) catch |err| return if (err == error.InvalidTextRepresentation) malformedRecord(session, input, "Unexpected end of input.") else err;
+                builder.hold();
                 const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
                     // A nested composite field (records lane).
                     if (level >= V.record_depth) return error.StatementTooComplex;
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
                 } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                try builder.rejoin();
                 // A base type field's typmod is the base type's OID (oidType).
                 try builder.append(data_type, typed.typmod, &cell);
             }
@@ -1507,6 +1515,7 @@ pub fn Io(comptime config: types.Config) type {
             at += 1;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at != input.len) return malformedRecord(session, input, "Junk after right parenthesis.");
+            try finishRecord(&builder, session);
             return .{ .record = out };
         }
 
@@ -1580,7 +1589,7 @@ pub fn Io(comptime config: types.Config) type {
                         if (types.typeOid(item.data_type) != field.oid or item.typmod != field.typmod) return error.CannotCoerce;
                     }
                     if (reader.index != reader.total) return error.CannotCoerce;
-                    return .{ .record = V.Records.retyped(bytes, @intCast(typmod)) };
+                    return .{ .record = try V.Records.retyped(bytes, @intCast(typmod), spillRegion(session)) };
                 }
                 if (!characterType(to)) return error.CannotCoerce;
                 // Text longer than a cell renders out of line (toText).

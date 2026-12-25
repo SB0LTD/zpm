@@ -45,6 +45,7 @@ pub fn Routines(comptime config: types.Config) type {
     const E = expr.Eval(config);
     const D = dml.Dml(config);
     const RC = routine_catalog.Catalog(config);
+    const Io = value_module.Io(config);
     const text_limit = @max(config.text_bytes, config.routine_bytes);
     return struct {
         pub const Text = RC.Text;
@@ -3413,6 +3414,11 @@ pub fn Routines(comptime config: types.Config) type {
                 void_result: bool = false,
                 returned: bool = false,
                 result: V.Cell = .null_value,
+                /// The value region below `values_low` is not this routine's
+                /// to reuse; past `values_full` a statement boundary keeps
+                /// only its variables' long values (compactValues).
+                values_low: usize = 0,
+                values_full: usize = 0,
                 record: Record = .none,
                 /// The error a running handler caught (RAISE without arguments).
                 handling: ?Error = null,
@@ -3448,6 +3454,10 @@ pub fn Routines(comptime config: types.Config) type {
                     if (mode != .run) return self.executeBody(mode);
                     try self.host.routineContextEnter(.{ .kind = .plpgsql, .current = &self.current, .source = self.source, .routine = self.routine_index });
                     defer self.host.routineContextLeave();
+                    if (Io.spillRegion(self.host.routineSession())) |region| {
+                        self.values_low = region.used;
+                        self.values_full = region.used + (region.bytes.len - region.used) / 2;
+                    }
                     self.executeBody(mode) catch |err| {
                         self.host.routineContextCapture(err);
                         return err;
@@ -3483,6 +3493,24 @@ pub fn Routines(comptime config: types.Config) type {
                     if (mode == .run) try self.host.routineCheckpoint();
                 }
 
+                /// Between two statements only the variables (and a trigger's
+                /// rows) hold long values of this routine: once half of the
+                /// region is taken, they slide together and the rest of it
+                /// is free again. A set-returning routine's emitted rows
+                /// still refer to theirs, so it keeps everything.
+                fn compactValues(self: *Self) Error!void {
+                    if (self.rows != null) return;
+                    const region = Io.spillRegion(self.host.routineSession()) orelse return;
+                    if (region.used <= self.values_full or region.used <= self.values_low) return;
+                    const frame = self.frame;
+                    try V.settle(region, self.values_low, region.used, &.{
+                        frame.cells[0..frame.variables.count],
+                        if (frame.new) |row| row[0..] else &.{},
+                        if (frame.old) |row| row[0..] else &.{},
+                    });
+                    self.values_full = region.used + (region.bytes.len - region.used) / 2;
+                }
+
                 fn atBlockEnd(self: *const Self) bool {
                     const c = &self.cursor;
                     return c.atEnd() or c.is("end") or c.is("else") or c.is("elsif") or c.is("elseif") or c.is("when") or c.is("exception");
@@ -3494,6 +3522,7 @@ pub fn Routines(comptime config: types.Config) type {
                     var signal: Signal = .normal;
                     while (!self.atBlockEnd()) {
                         try self.checkpoint(mode);
+                        if (mode == .run) try self.compactValues();
                         const effective: Mode = if (mode == .run and signal != .normal) .skip else mode;
                         const outcome = try self.statement(effective);
                         if (effective == .run and outcome != .normal) signal = outcome;
@@ -4215,7 +4244,6 @@ pub fn Routines(comptime config: types.Config) type {
                     // A wide row (pg_event_trigger_dropped_objects' twelve
                     // columns) outgrows a cell into the session's value
                     // region, as ownLong keeps a long value.
-                    const Io = value_module.Io(config);
                     const session = self.host.routineSession();
                     var out: V.Text = .{};
                     var builder = try Io.recordBuilder(&out, types.record_oid, session);
@@ -4272,7 +4300,7 @@ pub fn Routines(comptime config: types.Config) type {
                         },
                         else => {},
                     }
-                    const stored = try D.store(&column, value, self.host.routineSession());
+                    const stored = try self.ownLong(try D.storeValue(&column, value, self.host.routineSession()));
                     switch (place.record) {
                         0 => unreachable,
                         1 => (self.frame.new orelse try self.materializeNew())[place.index] = stored,
@@ -4310,25 +4338,32 @@ pub fn Routines(comptime config: types.Config) type {
                 /// an unassigned `record` variable is 55000).
                 fn storeField(self: *Self, place: Target, field: usize, value: V.Cell) Error!void {
                     const column = columnOf(place.ty, place.typmod);
-                    const stored = try D.store(&column, value, self.host.routineSession());
+                    const session = self.host.routineSession();
+                    const stored = try self.ownLong(try D.storeValue(&column, value, session));
                     const item = &self.frame.variables.items[place.index];
                     var current = self.frame.cells[place.index];
                     if (current == .null_value) {
                         if (item.typmod <= 0) return error.ObjectNotInPrerequisiteState;
-                        const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
+                        const layout = value_module.compositeLayout(session, @intCast(item.typmod)) orelse return error.UndefinedObject;
                         var out: V.Text = .{};
-                        var builder = try V.Records.Builder.begin(&out, @intCast(item.typmod));
+                        var builder = try Io.recordBuilder(&out, @intCast(item.typmod), session);
+                        errdefer builder.discard();
                         var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                         const nothing: V.Cell = .null_value;
                         while (fields.next()) |entry| {
                             const typed = types.oidType(entry.oid, entry.typmod) orelse return error.UnsupportedStatement;
                             try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &nothing);
                         }
+                        try Io.finishRecord(&builder, session);
                         current = .{ .record = out };
                     }
                     if (current != .record) return error.TypeMismatch;
                     var out: V.Text = .{};
-                    try V.Records.withField(current.record.slice(), field, &stored, &out);
+                    const bytes = current.record.slice();
+                    var builder = try Io.recordBuilder(&out, V.Records.typeOf(bytes), session);
+                    errdefer builder.discard();
+                    try V.Records.withField(bytes, field, &stored, &builder);
+                    try Io.finishRecord(&builder, session);
                     self.frame.cells[place.index] = .{ .record = out };
                 }
 
@@ -4391,18 +4426,22 @@ pub fn Routines(comptime config: types.Config) type {
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};
                     var out: V.Text = .{};
-                    var builder = try V.Records.Builder.begin(&out, oid);
+                    var builder = try Io.recordBuilder(&out, oid, session);
+                    errdefer builder.discard();
                     while (fields.next()) |entry| {
                         const typed = types.oidType(entry.oid, entry.typmod) orelse return error.UnsupportedStatement;
                         var value: V.Cell = .null_value;
+                        builder.hold();
                         if (reader.next(&item) and item.cell != .null_value) {
                             const converted = try self.castValue(item.cell, types.typeOfData(item.data_type), typed.ty, typed.typmod);
                             var column = columnOf(typed.ty, typed.typmod);
                             column.domain = entry.domain;
-                            value = try D.store(&column, converted, session);
+                            value = try D.storeValue(&column, converted, session);
                         }
+                        try builder.rejoin();
                         try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &value);
                     }
+                    try Io.finishRecord(&builder, session);
                     return .{ .record = out };
                 }
 
@@ -4530,7 +4569,7 @@ pub fn Routines(comptime config: types.Config) type {
                         const text = std.fmt.bufPrint(&detail, "Number of returned columns ({d}) does not match expected column count ({d}).", .{ given, expected }) catch "";
                         return self.recordMismatch(message, text);
                     }
-                    return .{ .record = V.Records.retyped(bytes, oid) };
+                    return .{ .record = try V.Records.retyped(bytes, oid, Io.spillRegion(self.host.routineSession())) };
                 }
 
                 /// Whether item `position` of the row constructor `source`
@@ -5493,6 +5532,9 @@ pub fn Routines(comptime config: types.Config) type {
                         // A long array's bytes stay the routine's while the
                         // body's statements run.
                         const owned = try self.ownLong(value);
+                        const values_low = self.values_low;
+                        defer self.values_low = values_low;
+                        if (Io.spillRegion(self.host.routineSession())) |region| self.values_low = region.used;
                         const target_array = row_count == 1 and types.elementType(place.ty) != null;
                         const layout = V.Arrays.shape(owned.array.slice());
                         // exec_stmt_foreach_a's order: the slice, then the
@@ -5557,11 +5599,14 @@ pub fn Routines(comptime config: types.Config) type {
                     var shape: array_module.Shape = .{ .element = layout.element, .ndim = slice };
                     for (0..slice) |dim| shape.dims[dim] = layout.dims[layout.ndim - slice + dim];
                     var out: V.Text = .{};
-                    var writer = try V.Arrays.Writer.begin(&out, &shape);
+                    const session = self.host.routineSession();
+                    var writer = try Io.arrayWriter(&out, &shape, session);
+                    errdefer writer.discard();
                     for (0..shape.count()) |_| {
                         _ = reader.next(&cell);
                         try writer.append(&cell);
                     }
+                    try Io.finishArray(&writer, session);
                     return self.storeCast(place, .{ .array = out }, ty);
                 }
 
@@ -6129,7 +6174,6 @@ pub fn Routines(comptime config: types.Config) type {
                         used += piece.len;
                     }
                     if (used > out.bytes.len) {
-                        const Io = value_module.Io(config);
                         if (Io.textIn(wide[0..used], self.host.routineSession())) |long| {
                             out.* = long;
                             return;

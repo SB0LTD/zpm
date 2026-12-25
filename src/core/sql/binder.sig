@@ -14304,6 +14304,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // A partitioned table holds no rows of its own (FROM ONLY).
                 'r', 'm', 'p' => {},
                 'v' => if (!context.policy_views) return error.UnsupportedStatement,
+                'f' => return foreignNoHandler(context, &context.tables[index]),
                 else => return error.UnsupportedStatement,
             }
             if (context.require_populated and !context.tables[index].populated)
@@ -14320,6 +14321,7 @@ pub fn Binder(comptime config: types.Config) type {
                 'p' => if (!routed) return error.UnsupportedStatement,
                 'm' => return error.WrongObjectType,
                 'v' => if (!context.view_target) return error.UnsupportedStatement,
+                'f' => return foreignNoHandler(context, &context.tables[index]),
                 else => return error.UnsupportedStatement,
             }
             return index;
@@ -14709,6 +14711,7 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             switch (entry.relkind) {
                 'r', 'm', 'p' => {},
+                'f' => return fail(context, error.WrongObjectType).message("cannot create index on relation \"{s}\"", .{entry.name.slice()}).detail("This operation is not supported for foreign tables.", .{}).raise(),
                 else => return error.WrongObjectType,
             }
             if (entry.relkind == 'p' and !family_member) {
@@ -16113,7 +16116,8 @@ pub fn Binder(comptime config: types.Config) type {
         noinline fn checkRecordLiteral(context: *const Context, id: u16, oid: u32) Error!void {
             var buffer: [config.columns * (1 + config.name_bytes + 8)]u8 = undefined;
             const layout = (try rowLayout(context, oid, &buffer)) orelse return error.UndefinedObject;
-            if (E.longLiteral(context.node(id).text)) return error.TextCapacity;
+            // A literal longer than a cell is read when it is evaluated (bindLiteral).
+            if (E.longLiteral(context.node(id).text)) return;
             const text = E.literalText(context.source, context.node(id).text);
             _ = Io.parseRecord(text.slice(), oid, layout, context.session) catch |err| {
                 // Located at the literal, as coerce_type's errposition
@@ -26820,7 +26824,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.invalid_definition) return error.Syntax;
                     const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
                     var reloptions: S.RelOptions = .{};
-                    try bindRelOptions(context, create.options[0..create.option_count], &reloptions);
+                    if (!create.foreign) try bindRelOptions(context, create.options[0..create.option_count], &reloptions);
                     if (create.of_type_oid != 0) {
                         // A typed table's composite type (reloftype).
                         var digits: [16]u8 = undefined;
@@ -26836,7 +26840,8 @@ pub fn Binder(comptime config: types.Config) type {
                         reloptions.bytes[reloptions.len] = 0;
                         reloptions.len += 1;
                     }
-                    if (create.access_method) |method| try accessMethodItem(context, method, &reloptions);
+                    if (create.access_method) |method| if (!create.foreign) try accessMethodItem(context, method, &reloptions);
+                    if (create.foreign) try foreignConstraints(context, create);
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
                         if (namespace == context.temp_namespace and context.temp_namespace != 0) return failAt(context, error.InvalidTableDefinition, identStart(create.schema orelse create.name)).message("only temporary relations may be created in temporary schemas", .{}).raise();
@@ -26997,6 +27002,11 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     out.extras.on_commit = on_commit;
                     try createStorage(context, create, out, &reloptions);
+                    if (create.foreign) {
+                        try foreignTable(context, create, &reloptions);
+                        out.extras.relkind = 'f';
+                        out.command = .create_foreign_table;
+                    }
                     out.extras.reloptions = reloptions;
                     return;
 
@@ -30543,6 +30553,71 @@ pub fn Binder(comptime config: types.Config) type {
         /// STORAGE source's (which must agree too); else the column's own
         /// STORAGE clause. A setting other than the type's own is kept in
         /// the table's settings list (rel_settings "s").
+        /// transformColumnDefinition / transformTableConstraint: a foreign
+        /// table has no key and no foreign key (0A000).
+        noinline fn foreignConstraints(context: *const Context, create: *const Ast.CreateTable) Error!void {
+            for (context.pool.columnDefsOf(create.columns)) |*column| if (column.primary_key) return foreignConstraint(context, "primary key");
+            for (create.constraints[0..create.constraint_count]) |*constraint| switch (constraint.kind) {
+                .check => {},
+                .primary => return foreignConstraint(context, "primary key"),
+                .unique => return foreignConstraint(context, "unique"),
+                .exclusion => return foreignConstraint(context, "exclusion"),
+                .foreign => return foreignConstraint(context, "foreign key"),
+            };
+        }
+
+        fn foreignConstraint(context: *const Context, comptime noun: []const u8) Error {
+            return fail(context, error.UnsupportedStatement).message(noun ++ " constraints are not supported on foreign tables", .{}).raise();
+        }
+
+        /// CreateForeignTable: the server by name (42704) and the OPTIONS,
+        /// kept as the table's internal settings.
+        noinline fn foreignTable(context: *const Context, create: *const Ast.CreateTable, reloptions: *S.RelOptions) Error!void {
+            const name = toName(context, create.access_method.?);
+            const objects = compositeCatalog(context) orelse return error.UnsupportedStatement;
+            const server = objects.byName(.server, 0, name.slice(), context.snapshot) orelse
+                return fail(context, error.UndefinedObject).message("server \"{s}\" does not exist", .{name.slice()}).raise();
+            var list: RS.Builder = .{ .out = &reloptions.bytes, .len = reloptions.len };
+            var digits: [16]u8 = undefined;
+            try list.add(&.{ RS.foreign_server_key, "=", std.fmt.bufPrint(&digits, "{d}", .{objects.items[server].oid}) catch unreachable });
+            for (create.options[0..create.option_count]) |*option| {
+                const option_name = toName(context, option.name);
+                const raw = option.value.slice(context.source);
+                var decoded: [S.reloptions_capacity]u8 = undefined;
+                var len: usize = 0;
+                var at: usize = 0;
+                while (at < raw.len) : (at += 1) {
+                    if (len == decoded.len) return foreignOptionsFull(context);
+                    decoded[len] = raw[at];
+                    len += 1;
+                    // '' inside the literal is one quote.
+                    if (raw[at] == '\'' and at + 1 < raw.len and raw[at + 1] == '\'') at += 1;
+                }
+                var key: [config.name_bytes + 1]u8 = undefined;
+                key[0] = RS.foreign_option_key[0];
+                @memcpy(key[1..][0..option_name.len], option_name.slice());
+                var items: RS.Items = .{ .bytes = list.slice() };
+                while (items.next()) |item| {
+                    if (item.len > option_name.len + 1 and std.mem.startsWith(u8, item, key[0 .. option_name.len + 1]) and item[option_name.len + 1] == '=')
+                        return fail(context, error.DuplicateObject).message("option \"{s}\" provided more than once", .{option_name.slice()}).raise();
+                }
+                list.add(&.{ key[0 .. option_name.len + 1], "=", decoded[0..len] }) catch return foreignOptionsFull(context);
+            }
+            reloptions.len = @intCast(list.len);
+        }
+
+        fn foreignOptionsFull(context: *const Context) Error {
+            return fail(context, error.ProgramLimitExceeded).message("the options of one foreign table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+        }
+
+        /// GetFdwRoutineByServerId: no wrapper here has a handler (55000).
+        noinline fn foreignNoHandler(context: *const Context, table: *const S.Table) Error {
+            const pool = context.rel_options orelse return error.UnsupportedStatement;
+            const objects = compositeCatalog(context) orelse return error.UnsupportedStatement;
+            const name = objects.foreignWrapperName(RS.find(pool.find(table.oid), RS.foreign_server_key) orelse "", context.snapshot);
+            return fail(context, error.ObjectNotInPrerequisiteState).message("foreign-data wrapper \"{s}\" has no handler", .{name}).raise();
+        }
+
         fn createStorage(context: *const Context, create: *const Ast.CreateTable, out: *const Create, reloptions: *S.RelOptions) Error!void {
             var like_slots: [2]?usize = .{ null, null };
             if (create.like) |*like| if (like.storage) {

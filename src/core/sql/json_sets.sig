@@ -190,12 +190,12 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
 
         /// One row for a key/value set call in a select list: an anonymous
         /// record (key text, value).
-        fn pairRecord(key: []const u8, value: *const V.Cell, value_type: ast.Type) Error!V.Cell {
+        fn pairRecord(ctx: *const E.Context, key: *const V.Cell, value: *const V.Cell, value_type: ast.Type) Error!V.Cell {
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.record_oid);
-            const key_cell = try textCell(key);
-            try builder.append(.text, -1, &key_cell);
+            var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+            try builder.append(.text, -1, key);
             try builder.append(types.dataTypeOf(value_type), -1, value);
+            try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
 
@@ -222,12 +222,13 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             const f = of(call);
             const Single = struct {
                 sink: @TypeOf(sink),
+                ctx: *const E.Context,
                 pairs: bool,
                 value_type: ast.Type,
                 fn row(raw: *anyopaque, cells: []const V.Cell) Error!bool {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     if (!self.pairs) return self.sink.row(self.sink.context, &cells[0]);
-                    const record = try pairRecord(cells[0].text.slice(), &cells[1], self.value_type);
+                    const record = try pairRecord(self.ctx, &cells[0], &cells[1], self.value_type);
                     return self.sink.row(self.sink.context, &record);
                 }
             };
@@ -236,7 +237,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 .composite => return compositeValues(ctx, call, f, sink),
                 else => {},
             }
-            var single: Single = .{ .sink = sink, .pairs = shape(f) == .key_value, .value_type = valueType(f) };
+            var single: Single = .{ .sink = sink, .ctx = ctx, .pairs = shape(f) == .key_value, .value_type = valueType(f) };
             return iterate(ctx, call, f, &single, Single.row);
         }
 
