@@ -460,6 +460,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Row locks of locking plans (B12 wave 7, ddl-compat); set by
             /// the Database with `views`.
             row_locker: ?RowLockHook = null,
+            /// Set while a DECLARE CURSOR's query runs: its rows' base rows
+            /// (runQuery, WHERE CURRENT OF).
+            cursor_carry: ?*CursorCarry = null,
             /// Helper lanes for large fact scans; kept across resets. Null
             /// runs every scan on the statement's thread.
             lanes: ?LaneHook = null,
@@ -18656,6 +18659,30 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         /// Runs the plan `root` and writes its rows into `result`.
+        /// The base rows a cursor's rows carry: `width` codes per row
+        /// (table index << 32 | version + 1; 0: none), written past the
+        /// first `width` entries. `width` 0: the query carries none (or
+        /// they do not fit).
+        pub const CursorCarry = struct {
+            codes: []u64,
+            width: usize = 0,
+            rows: usize = 0,
+            /// The plan the rows are of.
+            root: u16 = none,
+
+            fn take(self: *CursorCarry, p: *const B.Plan, root: u16, work: *const Work, list: List) void {
+                const width: usize = p.carry_count;
+                if (width == 0 or (@as(usize, list.count) + 1) * width > self.codes.len) return;
+                for (work.refs[list.start..][0..list.count], 1..) |offset, row| {
+                    for (work.cells[offset + p.width ..][0..width], self.codes[row * width ..][0..width]) |*cell, *code|
+                        code.* = if (cell.* == .integer) @as(u64, @bitCast(cell.integer)) + 1 else 0;
+                }
+                self.width = width;
+                self.rows = list.count;
+                self.root = root;
+            }
+        };
+
         pub fn runQuery(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
             var settled: Settled = .{};
             defer settled.restore(pool);
@@ -18674,6 +18701,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.holding = .none;
                 return error.RowCapacity;
             }
+            if (p.carry) if (work.cursor_carry) |carry| carry.take(p, root, work, list);
             result.clear(0);
             result.command = .select;
             result.setColumns(p.count);

@@ -96,7 +96,10 @@ pub fn Mvcc(comptime config: types.Config) type {
         /// `object_insert` / `object_delete`: catalog object entry `new` /
         /// `old` (catalog_objects.sig, B11 wave 3); an insert's `table` is 1
         /// when the version took a fresh OID.
-        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema };
+        /// `event_role`: the deferred trigger events of the row writes from
+        /// index `new` up to this entry were queued by role `old`
+        /// (ats_rolid); no data, never logged.
+        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role };
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices. It is 16 bits once tables or
@@ -251,7 +254,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                 if (self.fk_replica) self.writes[self.write_len].fk_replica = true;
                 self.write_len += 1;
                 switch (entry.kind) {
-                    .insert, .update, .delete => {},
+                    .insert, .update, .delete, .event_role => {},
                     else => self.structural = true,
                 }
             }
@@ -373,6 +376,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         db.catalog_objects.undoInsert(entry.new);
                     },
                     .object_delete => db.catalog_objects.undoDelete(entry.old),
+                    .event_role => {},
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.rollback(&.{pages.changeFromVersions(entry.old, entry.new)});
@@ -510,6 +514,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
+                    .event_role => {},
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.publish(&.{pages.changeFromVersions(entry.old, entry.new)}, csn);

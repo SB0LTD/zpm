@@ -1394,8 +1394,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
                     try self.advance();
                     try self.advance();
-                    // Its other forms (SET ACCESS METHOD, SET TABLESPACE,
-                    // ALL IN TABLESPACE, ...) stay outside the subset.
+                    // Its other forms (SET TABLESPACE, ALL IN TABLESPACE,
+                    // ...) stay outside the subset.
                     var out = self.alterView() catch |err| return if (err == error.Syntax) error.UnsupportedStatement else err;
                     out.view = false;
                     out.materialized = true;
@@ -2048,12 +2048,28 @@ pub fn Parser(comptime config: types.Config) type {
             } else if (try self.takeWord("SET")) {
                 if (try self.takeRaw("schema")) {
                     try self.pushAction(&out, .{ .set_schema = try self.identifier() });
+                } else if (self.tokens.dialect == .postgres and self.rawWord("access")) {
+                    // alter_table_cmds: a list of its own actions.
+                    while (true) {
+                        try self.pushAction(&out, .{ .set_access_method = try self.setAccessMethod() });
+                        if (!try self.takeSymbol(.comma)) break;
+                        try self.expectWord("SET");
+                    }
                 } else try self.pushAction(&out, .{ .view_options = try self.viewOptions(false) });
             } else if (try self.takeRaw("reset")) {
                 try self.pushAction(&out, .{ .view_options = try self.viewOptions(true) });
             } else return error.Syntax;
             try self.finish();
             return out;
+        }
+
+        /// ACCESS METHOD { name | DEFAULT } after SET (AT_SetAccessMethod;
+        /// null: DEFAULT).
+        fn setAccessMethod(self: *Self) Error!?ast.Ident {
+            try self.advance();
+            if (!try self.takeRaw("method")) return error.Syntax;
+            if (try self.takeWord("DEFAULT")) return null;
+            return try self.identifier();
         }
 
         /// `( name [= value] [, ...] )` of a view's options: check_option
@@ -2281,6 +2297,8 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.pushAction(&out, .{ .set_persistence = false });
                     } else if (try self.takeRaw("unlogged")) {
                         try self.pushAction(&out, .{ .set_persistence = true });
+                    } else if (self.tokens.dialect == .postgres and self.rawWord("access")) {
+                        try self.pushAction(&out, .{ .set_access_method = try self.setAccessMethod() });
                     } else if (self.isSymbol(.lparen)) {
                         const first = out.option_count;
                         try self.relOptionList(&out.options, &out.option_count, true);

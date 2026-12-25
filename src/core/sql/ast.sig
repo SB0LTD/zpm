@@ -2337,6 +2337,8 @@ pub fn Ast(comptime config: types.Config) type {
             not_of: void,
             table_options: struct { reset: bool, first: u8, count: u8 },
             cluster_on: Ident,
+            /// SET ACCESS METHOD name (null: DEFAULT).
+            set_access_method: ?Ident,
             without_cluster,
             replica_identity: struct { kind: u8, index: Ident = .{} },
             without_oids,

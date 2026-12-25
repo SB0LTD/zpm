@@ -1085,6 +1085,88 @@ fn round20Records() !void {
     try expect("SELECT what FROM rl", "INSERT null (1);UPDATE (1) (2);DELETE (2) null");
 }
 
+/// Round 20 (plpgsql lane), PostgreSQL 18.7: a FOR loop over a transition
+/// table (insert_conflict.sql), a stored query over one (triggers.sql), and
+/// deferred triggers run as the role that queued them.
+fn roundTwenty() !void {
+    reset();
+    try run("CREATE TABLE pc20 (a int PRIMARY KEY, b text) PARTITION BY LIST (a)");
+    try run("CREATE TABLE pc20_1 PARTITION OF pc20 FOR VALUES IN (0, 1)");
+    try run("CREATE TABLE pc20_2 PARTITION OF pc20 FOR VALUES IN (2)");
+    try run("CREATE TABLE log20 (n serial, what text)");
+    try run("CREATE FUNCTION loop20() RETURNS trigger LANGUAGE plpgsql AS $$DECLARE r record; BEGIN FOR r IN SELECT * FROM inserted LOOP INSERT INTO log20(what) VALUES ('a = ' || r.a || ', b = ' || r.b || ', c = ' || TG_OP); END LOOP; RETURN NULL; END$$");
+    try run("CREATE TRIGGER t20i AFTER INSERT ON pc20 REFERENCING NEW TABLE AS inserted FOR EACH STATEMENT EXECUTE FUNCTION loop20()");
+    try run("CREATE TRIGGER t20u AFTER UPDATE ON pc20 REFERENCING NEW TABLE AS inserted FOR EACH STATEMENT EXECUTE FUNCTION loop20()");
+    try run("INSERT INTO pc20 VALUES (0, 'zero')");
+    try run("INSERT INTO pc20 VALUES (0, 'cero'), (2, 'dos') ON CONFLICT (a) DO UPDATE SET b = excluded.b");
+    try expect("SELECT what FROM log20 WHERE what LIKE '%UPDATE' ORDER BY n", "a = 0, b = cero, c = UPDATE");
+    try expect("SELECT what FROM log20 WHERE what LIKE '%INSERT' ORDER BY what", "a = 0, b = zero, c = INSERT;a = 2, b = dos, c = INSERT");
+    // A data-modifying WITH entry fires its own statement triggers: BEFORE
+    // after the statement's, AFTER before the statement's when it reads the
+    // entry (triggers.sql's trig_ins_before_3 / trig_upd_after_3).
+    try run("CREATE TABLE wa20 (a int) PARTITION BY LIST (a)");
+    try run("CREATE TABLE wa20_1 PARTITION OF wa20 FOR VALUES IN (1)");
+    try run("CREATE TABLE wa20_2 PARTITION OF wa20 FOR VALUES IN (2)");
+    try run("CREATE TABLE wb20 (a int)");
+    try run("CREATE FUNCTION note20() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO log20(what) VALUES (TG_TABLE_NAME || ' ' || TG_WHEN || ' ' || TG_OP); RETURN NULL; END$$");
+    try run("CREATE TRIGGER wab BEFORE INSERT OR UPDATE ON wa20 FOR EACH STATEMENT EXECUTE FUNCTION note20()");
+    try run("CREATE TRIGGER waa AFTER INSERT OR UPDATE ON wa20 FOR EACH STATEMENT EXECUTE FUNCTION note20()");
+    try run("CREATE TRIGGER wbb BEFORE INSERT OR UPDATE ON wb20 FOR EACH STATEMENT EXECUTE FUNCTION note20()");
+    try run("CREATE TRIGGER wba AFTER INSERT OR UPDATE ON wb20 FOR EACH STATEMENT EXECUTE FUNCTION note20()");
+    try run("DELETE FROM log20");
+    try run("WITH ins (a) AS (INSERT INTO wb20 VALUES (1), (2) RETURNING a) INSERT INTO wa20 SELECT a FROM ins");
+    try expect("SELECT what FROM log20 ORDER BY n", "wa20 BEFORE INSERT;wb20 BEFORE INSERT;wb20 AFTER INSERT;wa20 AFTER INSERT");
+    try expect("SELECT a FROM wa20 ORDER BY a", "1;2");
+    try run("DELETE FROM log20");
+    try run("WITH upd AS (UPDATE wb20 SET a = a + 10) UPDATE wa20 SET a = a");
+    try expect("SELECT a FROM wb20 ORDER BY a", "11;12");
+    try expect("SELECT what FROM log20 ORDER BY n", "wa20 BEFORE UPDATE;wb20 BEFORE UPDATE;wa20 AFTER UPDATE;wb20 AFTER UPDATE");
+    // Once per table and event of the statement.
+    try run("DELETE FROM log20");
+    try run("WITH one AS (INSERT INTO wb20 VALUES (3)), two AS (INSERT INTO wb20 VALUES (4)) INSERT INTO wb20 VALUES (5)");
+    try expect("SELECT what FROM log20 ORDER BY n", "wb20 BEFORE INSERT;wb20 AFTER INSERT");
+    // recordDependencyOnExpr: no persistent object over one.
+    try run("CREATE TABLE mv20 (a int)");
+    try run("CREATE FUNCTION bogus20() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN CREATE MATERIALIZED VIEW mv20_bad AS SELECT * FROM new_table; RETURN NEW; END$$");
+    try run("CREATE TRIGGER t20m AFTER INSERT ON mv20 REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION bogus20()");
+    try rejects("INSERT INTO mv20 VALUES (42)", error.InvalidObjectDefinition, "SELECT count(*) FROM mv20", "0");
+    if (db.execute("INSERT INTO mv20 VALUES (42)", &other_slot)) |_| return error.InvalidStatementAccepted else |_|
+        try same(db.messages.text(.message), "transition table \"new_table\" cannot be referenced in a persistent object");
+    // AfterTriggerExecute: ats_rolid.
+    try run("CREATE ROLE caller20");
+    try run("CREATE ROLE owner20");
+    try run("CREATE TABLE who20 (id int, who text)");
+    try run("CREATE TABLE defer20 (id int)");
+    try run("GRANT INSERT ON defer20 TO public");
+    try run("GRANT INSERT ON who20 TO public");
+    try run("CREATE FUNCTION whoami20() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO who20 VALUES (NEW.id, current_user); RETURN NULL; END$$");
+    try run("CREATE CONSTRAINT TRIGGER whoami20 AFTER INSERT ON defer20 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION whoami20()");
+    const tx = try db.begin();
+    try statement(tx, "INSERT INTO defer20 VALUES (0)");
+    try statement(tx, "SET ROLE caller20");
+    try statement(tx, "INSERT INTO defer20 VALUES (1)");
+    try statement(tx, "RESET ROLE");
+    try statement(tx, "SET ROLE owner20");
+    try statement(tx, "INSERT INTO defer20 VALUES (2)");
+    try statement(tx, "SET CONSTRAINTS ALL IMMEDIATE");
+    try statement(tx, "RESET ROLE");
+    try same(try rows(tx, "SELECT id, who FROM who20 ORDER BY id"), "0|ramsql;1|caller20;2|owner20");
+    try same(try rows(tx, "SELECT current_user = session_user"), "t");
+    // The role marks are not logged: the record replays.
+    try commit(tx);
+    try sameState(&.{ "SELECT id, who FROM who20 ORDER BY id", "SELECT * FROM defer20 ORDER BY id", "SELECT * FROM pc20 ORDER BY a" });
+    // SECURITY DEFINER overrides the role that queued the event.
+    try run("ALTER FUNCTION whoami20() OWNER TO owner20");
+    try run("ALTER FUNCTION whoami20() SECURITY DEFINER");
+    const second = try db.begin();
+    try statement(second, "SET ROLE caller20");
+    try statement(second, "INSERT INTO defer20 VALUES (3)");
+    try statement(second, "RESET ROLE");
+    try statement(second, "SET CONSTRAINTS ALL IMMEDIATE");
+    try same(try rows(second, "SELECT who FROM who20 WHERE id = 3"), "owner20");
+    db.abort(second);
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -1104,5 +1186,6 @@ pub fn main() !void {
     try roundEighteen();
     try roundNineteen();
     try round20Records();
+    try roundTwenty();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

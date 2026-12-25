@@ -2196,6 +2196,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try w.byte(0);
                 }
             };
+            if (@hasField(@TypeOf(notice), "internal_position")) if (notice.internal_position != 0) {
+                try w.byte('p');
+                try w.number(@intCast(notice.internal_position));
+                try w.byte(0);
+                try optionalField(w, 'q', notice.internal_query);
+            };
             if (@hasField(@TypeOf(notice), "detail")) try optionalField(w, 'W', notice.context);
 
             try w.byte(0);
@@ -3432,6 +3438,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const close = try self.copyError(db, w, err);
                 return .{ .consumed = offset + n, .written = w.at, .close = close };
             };
+            if (comptime @hasDecl(DB, "copyReceived")) db.copyReceived(fed.used);
             self.copy.remaining -= fed.used;
             return .{ .consumed = offset + fed.used, .blocked = fed.blocked };
         }

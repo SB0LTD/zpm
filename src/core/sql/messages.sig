@@ -661,6 +661,10 @@ pub const Notice = struct {
     /// Raised once the statement's rows were produced (its AFTER
     /// triggers): COPY (query) TO sends it after the data.
     after_rows: bool = false,
+    /// A position (1-based, in characters) into the text of an internal
+    /// query (0: none), as an error's.
+    internal_position: u32 = 0,
+    internal_query: []const u8 = "",
 };
 
 

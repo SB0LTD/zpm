@@ -589,7 +589,7 @@ pub fn Sessions(comptime config: types.Config) type {
             /// cursor whose transaction committed has `committed` set.
             epoch: u32 = 0,
             slot: u16 = 0,
-            depth: usize = 0,
+            depth: u32 = 0,
             committed: bool = false,
             column_count: usize = 0,
             names: [config.columns]Name = @splat(.{}),
@@ -612,6 +612,12 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Cursors.rowids), or null.
             table: ?usize = null,
             table_oid: u32 = 0,
+            /// Rows of a family scan, or of a FOR UPDATE / SHARE query over
+            /// several FROM items: each keeps `carried` entries in
+            /// Cursors.rowids (table index << 48 | rowid; 0: no row), one
+            /// per FROM item WHERE CURRENT OF can reach, after one entry
+            /// per item with the topmost ancestor's OID of its table.
+            carried: u8 = 0,
             /// DECLARE ... FOR UPDATE / SHARE (WHERE CURRENT OF's 24000
             /// wording for another table).
             locking: bool = false,
@@ -711,12 +717,18 @@ pub fn Sessions(comptime config: types.Config) type {
                 return null;
             }
 
+            /// Entries of the rowid pool `cursor` holds.
+            fn rowidCount(cursor: *const Cursor) usize {
+                return if (cursor.carried == 0) cursor.count else (cursor.count + 1) * cursor.carried;
+            }
+
             /// Releases a cursor and compacts the shared row pool.
             pub fn close(self: *Cursors, index: usize) void {
                 const cursor = &self.slots[index];
                 if (!cursor.used) return;
                 const base = cursor.base;
                 const count = cursor.count;
+                const ids = rowidCount(cursor);
                 const cell_base = cursor.cell_base;
                 const cells = count * cursor.column_count;
                 const value_base = cursor.value_base;
@@ -725,9 +737,9 @@ pub fn Sessions(comptime config: types.Config) type {
                 while (self.slot_end != 0 and !self.slots[self.slot_end - 1].used) self.slot_end -= 1;
                 // A cursor without rows (an empty or streamed one) still
                 // owns its statement text in the value bytes.
-                if (count != 0) {
-                    std.mem.copyForwards(u64, self.rowids[base .. self.used_rows - count], self.rowids[base + count .. self.used_rows]);
-                    self.used_rows -= count;
+                if (ids != 0) {
+                    std.mem.copyForwards(u64, self.rowids[base .. self.used_rows - ids], self.rowids[base + ids .. self.used_rows]);
+                    self.used_rows -= ids;
                 }
                 if (cells != 0) {
                     std.mem.copyForwards(V.Cell, self.cells[cell_base .. self.used_cells - cells], self.cells[cell_base + cells .. self.used_cells]);
@@ -738,12 +750,12 @@ pub fn Sessions(comptime config: types.Config) type {
                     std.mem.copyForwards(u8, self.value_backing[value_base .. value_base + tail.len], tail);
                     self.value_used -= value_len;
                 }
-                if (count == 0 and value_len == 0) return;
+                if (ids == 0 and value_len == 0) return;
                 for (self.slots[0..self.slot_end]) |*other| if (other.used) {
                     // Rows and value bytes are each allocated in open
                     // order, but a cursor without rows shares its base
                     // with the next one: move each area on its own.
-                    if (count != 0 and other.base > base) other.base -= count;
+                    if (ids != 0 and other.base > base) other.base -= ids;
                     if (cells != 0 and other.cell_base > cell_base) other.cell_base -= cells;
                     if (value_len == 0 or other.value_base < value_base + value_len) continue;
                     for (self.cells[other.cell_base..][0 .. other.count * other.column_count]) |*cell| {

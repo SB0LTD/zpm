@@ -1229,6 +1229,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// transformExpr's EXPR_KIND_GENERATED_COLUMN refusals, with
             /// statement positions when the text is found in the statement.
             generation_check: bool = false,
+            /// The top block of a DECLARE CURSOR whose rows name their base
+            /// rows for WHERE CURRENT OF (carryCursorRows), or none.
+            cursor_query: u16 = none,
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
@@ -20176,6 +20179,10 @@ pub fn Binder(comptime config: types.Config) type {
             var nested = context.*;
             nested.nested_dml = true;
             nested.dml_ctes = local;
+            // The member a family UPDATE / DELETE / MERGE is bound for is
+            // the statement's target, not the entry's.
+            nested.family_target = null;
+            nested.merge_inserts = true;
             var bound: Bound = undefined;
             try bindStatement(&nested, &statement, &bound);
             const k = plans.dml_len;
@@ -20563,7 +20570,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) {
                 if (rowBound(&plansOf(context).items[@intCast(n.integer)])) return true;
             }
-            if (correlatedSublink(context, n.a) or correlatedSublink(context, n.c)) return true;
+            if (correlatedSublink(context, n.a)) return true;
+            // An inlined SQL function's body (bindInlineBody) reads its
+            // call's parameters only, never this level's row.
+            if (!(n.kind == .function and n.func == .routine) and correlatedSublink(context, n.c)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) if (correlatedSublink(context, item)) return true;
@@ -24786,6 +24796,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
             }
             if (q.lock.strength != .none) try bindLocking(context, q, &scope, id);
+            if (context.cursor_query != none and q == &context.pool.queries[context.cursor_query]) carryCursorRows(context, q, id);
             if (p.decor.count != 0) try decorOutputs(context, p, user_keys, &decor_inner);
             return id;
         }
@@ -24906,6 +24917,47 @@ pub fn Binder(comptime config: types.Config) type {
             if (count > lock_carry_capacity) return overList(context, "locked relations in one query block, twice the relations limit", lock_carry_capacity, error.StatementTooComplex);
             c.carry = true;
             c.carry_count = @intCast(count);
+        }
+
+        /// The most FROM items whose rows a cursor's rows name.
+        pub const cursor_carry_items = 8;
+
+        /// A cursor's rows carry the base rows WHERE CURRENT OF can reach
+        /// (execCurrentOf): those of the FROM items a locking clause locks,
+        /// or, without one, of its only item, a family or row-security
+        /// expansion of one table (search_plan_tree descends an Append),
+        /// unsorted. A plain table's cursor takes the simple path.
+        noinline fn carryCursorRows(context: *const Context, q: *const Ast.Select, id: u16) void {
+            const plans = plansOf(context);
+            var count: usize = 0;
+            if (q.lock.strength == .none) {
+                const p = &plans.items[id];
+                if (p.source_count != 1 or q.order_count != 0 or p.distinct != .none or p.key_count != 0 or p.grouping_sets != none or p.rollup or
+                    p.grouped or p.having != none or p.window_count != 0 or p.unnest_column != none or p.set_call_count != 0 or p.decor.count != 0) return;
+                const source = p.sources[0];
+                if (!source.expansion or source.plan == none) return;
+                carryLocks(context, source.plan, .key_share, true) catch return;
+                count = plans.items[source.plan].carry_count;
+                plans.items[id].carry_sources.set(0);
+            } else {
+                const p = &plans.items[id];
+                for (p.sources[0..p.source_count], 0..) |*source, index| {
+                    if (p.lock_strength[index] == .none) continue;
+                    if (source.table != null) {
+                        count += 1;
+                    } else if (source.expansion and source.plan != none and plans.items[source.plan].carry) {
+                        count += plans.items[source.plan].carry_count;
+                    } else continue;
+                    p.carry_sources.set(index);
+                }
+            }
+            const p = &plans.items[id];
+            if (count == 0 or count > cursor_carry_items) {
+                p.carry_sources = .empty;
+                return;
+            }
+            p.carry = true;
+            p.carry_count = @intCast(count);
         }
 
         /// Whether an outer join can NULL-extend FROM item `index`: the right
@@ -27661,7 +27713,7 @@ pub fn Binder(comptime config: types.Config) type {
             out.rewrite_source = context.source;
             for (context.pool.actionsOf(alter.actions)) |*action| {
                 if (materialized) switch (action.*) {
-                    .rename_table, .rename_column, .set_schema => {},
+                    .rename_table, .rename_column, .set_schema, .set_access_method => {},
                     else => return error.UnsupportedStatement,
                 };
             }
@@ -27727,6 +27779,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
                 },
+                // A materialized view's: bindSettings below.
+                .set_access_method => if (!materialized) return fail(context, error.WrongObjectType).message("ALTER action SET ACCESS METHOD cannot be performed on relation \"{s}\"", .{entry.name.slice()})
+                    .detail("This operation is not supported for views.", .{}).raise(),
                 // ATSimplePermissions (alter_table_type_to_string).
                 .set_not_null, .drop_not_null, .drop_column => {
                     const what: []const u8 = switch (action.*) {
@@ -27739,6 +27794,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => return error.WrongObjectType,
             };
+            if (materialized) try bindSettings(context, alter, entry, out);
             return;
         }
 
@@ -28191,6 +28247,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // REPLICA IDENTITY takes partitioned tables and never
                 // recurses (ATSimplePermissions ATT_PARTITIONED_TABLE).
                 .replica_identity => true,
+                // The method its later partitions take (no recursion).
+                .set_access_method => true,
                 .validate_constraint => |ident| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
@@ -28817,7 +28875,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .legacy_attribute_options => {},
                 // Relation settings: bindSettings after the column changes.
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
                 .add_constraint => |constraint_index| {
                     if (skipped_constraints != 0) {
                         skipped_constraints -= 1;
@@ -29544,7 +29602,7 @@ pub fn Binder(comptime config: types.Config) type {
             const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings, .of_type, .not_of => any = true,
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .set_access_method, .replica_identity, .column_settings, .of_type, .not_of => any = true,
                 .column_option => |*option| any = any or storageLetter(option.option) != null,
                 else => {},
             };
@@ -29569,7 +29627,24 @@ pub fn Binder(comptime config: types.Config) type {
                 try RS.putColumnSetting(list.slice(), position + 1, 's', null, &next);
                 list = next;
             }
+            var method_set = false;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                // ATPrepSetAccessMethod: the name (DEFAULT: heap, the only
+                // default_table_access_method; none for a partitioned
+                // table), resolved by the Database.
+                .set_access_method => |method| {
+                    if (method_set) return fail(context, error.Syntax).message("cannot have multiple SET ACCESS METHOD subcommands", .{}).raise();
+                    method_set = true;
+                    var name: V.Name = .{};
+                    var wanted: ?[]const u8 = if (entry.relkind == 'p') null else "heap";
+                    if (method) |ident| {
+                        name = toName(context, ident);
+                        wanted = name.slice();
+                    }
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), if (wanted == null) RS.access_method_key else RS.access_method_name_key, wanted, &next);
+                    list = next;
+                },
                 // ATExecSetStorage: attstorage (DEFAULT: the type's own).
                 .column_option => |*option| if (storageLetter(option.option)) |letter| {
                     const column_name = toName(context, option.column);
@@ -32456,6 +32531,13 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
+            // recordDependencyOnExpr: a stored query cannot read a firing
+            // trigger's transition table.
+            for (plans.items[0..plans.len]) |*item| if (item.series == .transition) {
+                const variables = context.variables.?;
+                const old = @mod(context.node(item.function).integer, 2) == 1;
+                return fail(context, error.InvalidObjectDefinition).message("transition table \"{s}\" cannot be referenced in a persistent object", .{if (old) variables.transition_old.slice() else variables.transition_new.slice()}).raise();
+            };
             // DefineQueryRewrite: check_usage_on_types over the query's
             // select list and WHERE (round 15, security lane).
             for (plan.targets[0..@min(plan.count, plan.targets.len)]) |target| try typeUsage(context, target, false, false);
