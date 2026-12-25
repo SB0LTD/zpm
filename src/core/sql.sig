@@ -4466,11 +4466,11 @@ pub fn Database(comptime config: Config) type {
         /// The routine search path of the statement being bound
         /// (routinePath; B11 wave 4).
         routine_path_items: [routine_path_capacity]u32 = @splat(0),
-        routine_path_len: usize = 0,
+        routine_path_len: u16 = 0,
         /// The binder's relation search path (routine path plus the
         /// session's temporary schema, B11 wave 5).
         relation_path_items: [relation_path_capacity]u32 = @splat(0),
-        relation_path_len: usize = 0,
+        relation_path_len: u16 = 0,
         /// The output row of the CALL being run (its cells at the start
         /// of the query workspace).
         call_returned: Returned = .{},
@@ -4508,7 +4508,7 @@ pub fn Database(comptime config: Config) type {
         /// top-level statement (a park then restarts the whole statement);
         /// the volatility of the routine body running now ('v', 's', 'i',
         /// or 0 for a statement).
-        nested_depth: usize = 0,
+        nested_depth: u16 = 0,
         nested_ran: bool = false,
         /// Tables the suspended statements scan (no row-slot compaction
         /// under them) and the tables the running statement scans.
@@ -4597,7 +4597,7 @@ pub fn Database(comptime config: Config) type {
         /// an action reaching one again is PostgreSQL's infinite recursion
         /// in rules (42P17).
         rule_active: [8]u64 = @splat(0),
-        rule_active_len: usize = 0,
+        rule_active_len: u16 = 0,
         /// ddl-dml (wave 4): the table an UPDATE / DELETE without ONLY
         /// named while its family's members run (familyMutation), and which
         /// written rows its RETURNING reads (an UPDATE that moved a row
@@ -4655,7 +4655,7 @@ pub fn Database(comptime config: Config) type {
         /// DROP ... CASCADE: `drop cascades to ...` lines of the objects the
         /// running statement removes besides its targets (sent as one
         /// NOTICE when it succeeds).
-        cascade_count: usize = 0,
+        cascade_count: u16 = 0,
         cascade_used: usize = 0,
         /// A multi-object DROP (dropList) collects its items' lines into
         /// the one NOTICE of the statement (reportDependentObjects): its
@@ -4666,7 +4666,7 @@ pub fn Database(comptime config: Config) type {
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
         temp_spaces: [config.temp_sessions]TempSpace = @splat(.{}),
-        pending_temp_namespaces: usize = 0,
+        pending_temp_namespaces: u16 = 0,
         /// One past the highest temporary-schema slot ever claimed (B12
         /// wave 7, per-statement cost): slots at and above it hold no
         /// schema and no claim, so every transaction end scans the claimed
@@ -6992,9 +6992,9 @@ pub fn Database(comptime config: Config) type {
             self.messageStorage();
             self.messages.positions = self.nested_depth == 0 and self.routine_depth == 0;
             self.messages.nested_base = @intFromPtr(source.ptr);
-            self.routine_path_len = self.routinePath(snap, &self.routine_path_items);
+            self.routine_path_len = @intCast(self.routinePath(snap, &self.routine_path_items));
             const catalog_rank = self.routineCatalogRank(snap);
-            self.relation_path_len = self.relationPath(snap, &self.relation_path_items);
+            self.relation_path_len = @intCast(self.relationPath(snap, &self.relation_path_items));
             const inlined = self.workspace.inline_count != 0 and source.ptr == &self.workspace.expansion and source.len == self.workspace.inline_source_len;
             return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
