@@ -110,6 +110,9 @@ pub const AddOptions = struct {
     folder: u64 = 0,
     /// Take the place of this document.
     replace: ?u64 = null,
+    /// Read and cut a known document again although it did not change, for
+    /// other `chunk` options.
+    force: bool = false,
 };
 
 pub const Entry = struct {
@@ -361,7 +364,7 @@ pub fn Base(comptime c: Config) type {
             _ = try extract.formatOfName(name);
             const st = sys.stat(full) catch |err| return if (err == error.NotFound) error.NoSuchFile else error.FileUnreadable;
             if (st.directory) return error.UnsupportedFormat;
-            if (self.entryOfPath(full)) |d| if (d.size == st.size and d.modified_ms == st.modified_ms and options.replace == null) {
+            if (self.entryOfPath(full)) |d| if (d.size == st.size and d.modified_ms == st.modified_ms and options.replace == null and !options.force) {
                 return .{ .kind = .unchanged, .id = d.id, .passages = d.count, .text_bytes = d.text_len };
             };
             if (st.size > b.file.len) return error.TooLarge;
@@ -383,6 +386,7 @@ pub fn Base(comptime c: Config) type {
             for (self.entries()) |*d| if (d.live and std.mem.eql(u8, &d.hash, &hash)) {
                 if (old == null) return .{ .kind = .duplicate, .id = d.id, .passages = d.count, .text_bytes = d.text_len };
                 if (old == d) {
+                    if (options.force) break;
                     // Only the date changed.
                     d.modified_ms = options.modified_ms;
                     d.size = bytes.len;

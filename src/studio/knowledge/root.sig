@@ -16,6 +16,8 @@ pub const chunk = @import("chunk.sig");
 pub const search = @import("search.sig");
 pub const base = @import("base.sig");
 pub const folders = @import("folders.sig");
+pub const catalog = @import("catalog.sig");
+pub const watch = @import("watch.sig");
 pub const chat_parts = @import("chat_parts.sig");
 pub const chat_export = @import("chat_export.sig");
 pub const chat_import = @import("chat_import.sig");
@@ -35,6 +37,8 @@ test {
     _ = search;
     _ = base;
     _ = folders;
+    _ = catalog;
+    _ = watch;
     _ = chat_parts;
     _ = chat_export;
     _ = chat_import;

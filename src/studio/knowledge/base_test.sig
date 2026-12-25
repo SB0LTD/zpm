@@ -270,3 +270,23 @@ test "base: linked folder" {
     try testing.expectEqual(@as(u32, 0), kb.status().documents);
     try testing.expect(sys.exists(temp.sub(&fb, "d\\one.txt")));
 }
+
+test "base: a known document cut again in another way" {
+    var temp: Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    const b = Mem.buffers();
+    const kb = &Mem.kb;
+    var pb: [sys.path_max]u8 = undefined;
+    try kb.open(temp.sub(&pb, "a.kb"), b);
+    defer kb.close();
+    try temp.write("long.txt", "The river is wide. It runs to the sea.\n\n" ** 40);
+    var fb: [sys.path_max]u8 = undefined;
+    const file = temp.sub(&fb, "long.txt");
+    const one = try kb.addFile(file, .{ .chunk = .{ .max = 1500 } }, b);
+    const two = try kb.addFile(file, .{ .chunk = .{ .max = 200, .min = 50, .overlap = 0 }, .force = true }, b);
+    try testing.expect(two.kind == .updated and two.id == one.id and two.passages > one.passages * 3);
+    try testing.expectEqual(@as(u32, 1), kb.status().documents);
+    try testing.expectEqual(two.passages, kb.status().passages);
+    _ = try expectFound(kb, "river", "long.txt");
+}

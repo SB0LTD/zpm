@@ -8,6 +8,7 @@ pub const lorebook = @import("lorebook.sig");
 pub const persona = @import("persona.sig");
 pub const group = @import("group.sig");
 pub const prompt = @import("prompt.sig");
+pub const library = @import("library.sig");
 
 test {
     _ = card;
@@ -17,4 +18,5 @@ test {
     _ = persona;
     _ = group;
     _ = prompt;
+    _ = library;
 }
