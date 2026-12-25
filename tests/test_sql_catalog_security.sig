@@ -2698,7 +2698,7 @@ fn blockFails(source: []const u8, message: []const u8) !void {
 }
 
 /// Longer texts than DB's.
-const Wide = sql.Database(.{ .tables = 2, .columns = 8, .rows_per_table = 8, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .relations = 8, .expr_nodes = 1024 });
+const Wide = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 64, .result_rows = 64, .work_rows = 128, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .relations = 16, .expr_nodes = 1024 });
 var wide_db: Wide = .{};
 
 fn objectAddressKinds() !void {
@@ -2807,6 +2807,177 @@ fn objectAddressKinds() !void {
     try sameState();
 }
 
+/// object_address.sql's objects and its whole "successful cases" query:
+/// every kind in one statement, its rows in the expected order.
+const address_objects = [_][]const u8{
+    "CREATE USER regress_addr_user",
+    "CREATE SCHEMA addr_nsp",
+    "SET search_path TO 'addr_nsp'",
+    "CREATE FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE SERVER addr_fserv FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE TEXT SEARCH DICTIONARY addr_ts_dict (template=simple)",
+    "CREATE TEXT SEARCH CONFIGURATION addr_ts_conf (copy=english)",
+    "CREATE TEXT SEARCH TEMPLATE addr_ts_temp (lexize=dsimple_lexize)",
+    "CREATE TEXT SEARCH PARSER addr_ts_prs (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype)",
+    "CREATE TABLE addr_nsp.gentable ( a serial primary key CONSTRAINT a_chk CHECK (a > 0), b text DEFAULT 'hello' )",
+    "CREATE TABLE addr_nsp.parttable ( a int PRIMARY KEY ) PARTITION BY RANGE (a)",
+    "CREATE VIEW addr_nsp.genview AS SELECT * from addr_nsp.gentable",
+    "CREATE MATERIALIZED VIEW addr_nsp.genmatview AS SELECT * FROM addr_nsp.gentable",
+    "CREATE TYPE addr_nsp.gencomptype AS (a int)",
+    "CREATE TYPE addr_nsp.genenum AS ENUM ('one', 'two')",
+    "CREATE FOREIGN TABLE addr_nsp.genftable (a int) SERVER addr_fserv",
+    "CREATE AGGREGATE addr_nsp.genaggr(int4) (sfunc = int4pl, stype = int4)",
+    "CREATE DOMAIN addr_nsp.gendomain AS int4 CONSTRAINT domconstr CHECK (value > 0)",
+    "CREATE FUNCTION addr_nsp.trig() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN END; $$",
+    "CREATE TRIGGER t BEFORE INSERT ON addr_nsp.gentable FOR EACH ROW EXECUTE PROCEDURE addr_nsp.trig()",
+    "CREATE POLICY genpol ON addr_nsp.gentable",
+    "CREATE PROCEDURE addr_nsp.proc(int4) LANGUAGE SQL AS $$ $$",
+    "CREATE SERVER \"integer\" FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE USER MAPPING FOR regress_addr_user SERVER \"integer\"",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE regress_addr_user IN SCHEMA public GRANT ALL ON TABLES TO regress_addr_user",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE regress_addr_user REVOKE DELETE ON TABLES FROM regress_addr_user",
+    "CREATE TRANSFORM FOR int LANGUAGE SQL ( FROM SQL WITH FUNCTION prsd_lextype(internal), TO SQL WITH FUNCTION int4recv(internal))",
+    "CREATE FUNCTION public.sql_func_with_transform(int) RETURNS int LANGUAGE sql AS 'select $1 + 1' TRANSFORM FOR TYPE int",
+    "CREATE PUBLICATION addr_pub FOR TABLE addr_nsp.gentable",
+    "CREATE PUBLICATION addr_pub_schema FOR TABLES IN SCHEMA addr_nsp",
+    "CREATE SUBSCRIPTION regress_addr_sub CONNECTION '' PUBLICATION bar WITH (connect = false, slot_name = NONE)",
+    "CREATE STATISTICS addr_nsp.gentable_stat ON a, b FROM addr_nsp.gentable",
+};
+const address_query =
+    \\WITH objects (type, name, args) AS (VALUES
+    \\    ('table', '{addr_nsp, gentable}'::text[], '{}'::text[]),
+    \\    ('table', '{addr_nsp, parttable}'::text[], '{}'::text[]),
+    \\    ('index', '{addr_nsp, gentable_pkey}', '{}'),
+    \\    ('index', '{addr_nsp, parttable_pkey}', '{}'),
+    \\    ('sequence', '{addr_nsp, gentable_a_seq}', '{}'),
+    \\    ('view', '{addr_nsp, genview}', '{}'),
+    \\    ('materialized view', '{addr_nsp, genmatview}', '{}'),
+    \\    ('foreign table', '{addr_nsp, genftable}', '{}'),
+    \\    ('table column', '{addr_nsp, gentable, b}', '{}'),
+    \\    ('foreign table column', '{addr_nsp, genftable, a}', '{}'),
+    \\    ('aggregate', '{addr_nsp, genaggr}', '{int4}'),
+    \\    ('function', '{pg_catalog, pg_identify_object}', '{pg_catalog.oid, pg_catalog.oid, int4}'),
+    \\    ('procedure', '{addr_nsp, proc}', '{int4}'),
+    \\    ('type', '{pg_catalog._int4}', '{}'),
+    \\    ('type', '{addr_nsp.gendomain}', '{}'),
+    \\    ('type', '{addr_nsp.gencomptype}', '{}'),
+    \\    ('type', '{addr_nsp.genenum}', '{}'),
+    \\    ('cast', '{int8}', '{int4}'),
+    \\    ('collation', '{default}', '{}'),
+    \\    ('table constraint', '{addr_nsp, gentable, a_chk}', '{}'),
+    \\    ('domain constraint', '{addr_nsp.gendomain}', '{domconstr}'),
+    \\    ('conversion', '{pg_catalog, koi8_r_to_mic}', '{}'),
+    \\    ('default value', '{addr_nsp, gentable, b}', '{}'),
+    \\    ('language', '{plpgsql}', '{}'),
+    \\    ('operator', '{+}', '{int4, int4}'),
+    \\    ('operator class', '{btree, int4_ops}', '{}'),
+    \\    ('operator family', '{btree, integer_ops}', '{}'),
+    \\    ('operator of access method', '{btree,integer_ops,1}', '{integer,integer}'),
+    \\    ('function of access method', '{btree,integer_ops,2}', '{integer,integer}'),
+    \\    ('rule', '{addr_nsp, genview, _RETURN}', '{}'),
+    \\    ('trigger', '{addr_nsp, gentable, t}', '{}'),
+    \\    ('schema', '{addr_nsp}', '{}'),
+    \\    ('text search parser', '{addr_ts_prs}', '{}'),
+    \\    ('text search dictionary', '{addr_ts_dict}', '{}'),
+    \\    ('text search template', '{addr_ts_temp}', '{}'),
+    \\    ('text search configuration', '{addr_ts_conf}', '{}'),
+    \\    ('role', '{regress_addr_user}', '{}'),
+    \\    ('foreign-data wrapper', '{addr_fdw}', '{}'),
+    \\    ('server', '{addr_fserv}', '{}'),
+    \\    ('user mapping', '{regress_addr_user}', '{integer}'),
+    \\    ('default acl', '{regress_addr_user,public}', '{r}'),
+    \\    ('default acl', '{regress_addr_user}', '{r}'),
+    \\    ('policy', '{addr_nsp, gentable, genpol}', '{}'),
+    \\    ('transform', '{int}', '{sql}'),
+    \\    ('access method', '{btree}', '{}'),
+    \\    ('publication', '{addr_pub}', '{}'),
+    \\    ('publication namespace', '{addr_nsp}', '{addr_pub_schema}'),
+    \\    ('publication relation', '{addr_nsp, gentable}', '{addr_pub}'),
+    \\    ('subscription', '{regress_addr_sub}', '{}'),
+    \\    ('statistics object', '{addr_nsp, gentable_stat}', '{}')
+    \\  )
+    \\SELECT (pg_identify_object(addr1.classid, addr1.objid, addr1.objsubid)).*,
+    \\        ROW(pg_identify_object(addr1.classid, addr1.objid, addr1.objsubid)) =
+    \\          ROW(pg_identify_object(addr2.classid, addr2.objid, addr2.objsubid)) AS roundtrip
+    \\FROM objects,
+    \\     pg_get_object_address(type, name, args) AS addr1,
+    \\     pg_identify_object_as_address(classid, objid, objsubid) AS ioa (typ, nms, args),
+    \\     pg_get_object_address(typ, nms, ioa.args) AS addr2
+    \\ORDER BY addr1.classid, addr1.objid, addr1.objsubid
+;
+const address_rows =
+    \\default acl|NULL|NULL|for role regress_addr_user in schema public on tables|t
+    \\default acl|NULL|NULL|for role regress_addr_user on tables|t
+    \\type|pg_catalog|_int4|integer[]|t
+    \\type|addr_nsp|gencomptype|addr_nsp.gencomptype|t
+    \\type|addr_nsp|genenum|addr_nsp.genenum|t
+    \\type|addr_nsp|gendomain|addr_nsp.gendomain|t
+    \\function|pg_catalog|NULL|pg_catalog.pg_identify_object(pg_catalog.oid,pg_catalog.oid,integer)|t
+    \\aggregate|addr_nsp|NULL|addr_nsp.genaggr(integer)|t
+    \\procedure|addr_nsp|NULL|addr_nsp.proc(integer)|t
+    \\sequence|addr_nsp|gentable_a_seq|addr_nsp.gentable_a_seq|t
+    \\table|addr_nsp|gentable|addr_nsp.gentable|t
+    \\table column|addr_nsp|gentable|addr_nsp.gentable.b|t
+    \\index|addr_nsp|gentable_pkey|addr_nsp.gentable_pkey|t
+    \\table|addr_nsp|parttable|addr_nsp.parttable|t
+    \\index|addr_nsp|parttable_pkey|addr_nsp.parttable_pkey|t
+    \\view|addr_nsp|genview|addr_nsp.genview|t
+    \\materialized view|addr_nsp|genmatview|addr_nsp.genmatview|t
+    \\foreign table|addr_nsp|genftable|addr_nsp.genftable|t
+    \\foreign table column|addr_nsp|genftable|addr_nsp.genftable.a|t
+    \\role|NULL|regress_addr_user|regress_addr_user|t
+    \\server|NULL|addr_fserv|addr_fserv|t
+    \\user mapping|NULL|NULL|regress_addr_user on server integer|t
+    \\foreign-data wrapper|NULL|addr_fdw|addr_fdw|t
+    \\access method|NULL|btree|btree|t
+    \\operator of access method|NULL|NULL|operator 1 (integer, integer) of pg_catalog.integer_ops USING btree|t
+    \\function of access method|NULL|NULL|function 2 (integer, integer) of pg_catalog.integer_ops USING btree|t
+    \\default value|NULL|NULL|for addr_nsp.gentable.b|t
+    \\cast|NULL|NULL|(bigint AS integer)|t
+    \\table constraint|addr_nsp|NULL|a_chk on addr_nsp.gentable|t
+    \\domain constraint|addr_nsp|NULL|domconstr on addr_nsp.gendomain|t
+    \\conversion|pg_catalog|koi8_r_to_mic|pg_catalog.koi8_r_to_mic|t
+    \\language|NULL|plpgsql|plpgsql|t
+    \\schema|NULL|addr_nsp|addr_nsp|t
+    \\operator class|pg_catalog|int4_ops|pg_catalog.int4_ops USING btree|t
+    \\operator|pg_catalog|NULL|pg_catalog.+(integer,integer)|t
+    \\rule|NULL|NULL|"_RETURN" on addr_nsp.genview|t
+    \\trigger|NULL|NULL|t on addr_nsp.gentable|t
+    \\operator family|pg_catalog|integer_ops|pg_catalog.integer_ops USING btree|t
+    \\policy|NULL|NULL|genpol on addr_nsp.gentable|t
+    \\statistics object|addr_nsp|gentable_stat|addr_nsp.gentable_stat|t
+    \\collation|pg_catalog|"default"|pg_catalog."default"|t
+    \\transform|NULL|NULL|for integer language sql|t
+    \\text search dictionary|addr_nsp|addr_ts_dict|addr_nsp.addr_ts_dict|t
+    \\text search parser|addr_nsp|addr_ts_prs|addr_nsp.addr_ts_prs|t
+    \\text search configuration|addr_nsp|addr_ts_conf|addr_nsp.addr_ts_conf|t
+    \\text search template|addr_nsp|addr_ts_temp|addr_nsp.addr_ts_temp|t
+    \\subscription|NULL|regress_addr_sub|regress_addr_sub|t
+    \\publication|NULL|addr_pub|addr_pub|t
+    \\publication relation|NULL|NULL|addr_nsp.gentable in publication addr_pub|t
+    \\publication namespace|NULL|NULL|addr_nsp in publication addr_pub_schema|t
+;
+
+fn objectAddressQuery() !void {
+    for (address_objects) |source| _ = try queryOn(&wide_db, source);
+    var wanted: [address_rows.len]u8 = address_rows.*;
+    std.mem.replaceScalar(u8, &wanted, '\n', ';');
+    try same(try queryOn(&wide_db, address_query), &wanted);
+    // A view's implicit rule by name, and what is not one.
+    const address = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_get_object_address('rule', ";
+    try same(try queryOn(&wide_db, address ++ "'{addr_nsp,genview,_RETURN}', '{}')"), "rule _RETURN on view genview");
+    try same(try queryOn(&wide_db, address ++ "'{addr_nsp,genmatview,_RETURN}', '{}')"), "rule _RETURN on materialized view genmatview");
+    var result: Wide.Result = .{};
+    for ([_][2][]const u8{ .{ "gentable,_RETURN", "rule \"_RETURN\" for relation \"addr_nsp.gentable\" does not exist" }, .{ "genview,nope", "rule \"nope\" for relation \"addr_nsp.genview\" does not exist" } }) |case| {
+        var source: [160]u8 = undefined;
+        const text = try std.fmt.bufPrint(&source, "SELECT pg_get_object_address('rule', '{{addr_nsp,{s}}}', '{{}}')", .{case[0]});
+        if (wide_db.execute(text, &result)) |_| return error.InvalidStatementAccepted else |err| {
+            try check(err == error.UndefinedObject);
+            try same(if (wide_db.errorReport(err)) |report| report.text(.message) else "", case[1]);
+        }
+    }
+}
+
 /// A row an UPDATE moves to another partition is checked against that
 /// partition's NOT NULL columns (ExecCrossPartitionUpdate inserts it).
 fn movedRowNotNull() !void {
@@ -2902,6 +3073,7 @@ pub fn main() !void {
     try eventObjectLists();
     try objectIdentities();
     try objectAddressKinds();
+    try objectAddressQuery();
     try movedRowNotNull();
     try viewPolicies();
     try objectDescriptions();

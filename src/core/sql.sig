@@ -29206,6 +29206,10 @@ pub fn Database(comptime config: Config) type {
                             table_oid = item.table_oid;
                             found_name = item.name.slice();
                         };
+                        if (table_oid == 0 and self.hasReturnRule(oid, snap)) {
+                            table_oid = oid;
+                            found_name = "_RETURN";
+                        }
                     } else {
                         for (&self.objects.triggers) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
                             table_oid = item.table_oid;
@@ -29595,6 +29599,10 @@ pub fn Database(comptime config: Config) type {
                             table_oid = item.table_oid;
                             found_name = item.name.slice();
                         };
+                        if (table_oid == 0 and self.hasReturnRule(oid, snap)) {
+                            table_oid = oid;
+                            found_name = "_RETURN";
+                        }
                     } else if (classoid == 2620) {
                         for (&self.objects.triggers) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
                             table_oid = item.table_oid;
@@ -30273,6 +30281,7 @@ pub fn Database(comptime config: Config) type {
                     for (&self.objects.rules) |*item| if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and is(item.name.slice(), object_name)) {
                         objid = item.oid;
                     };
+                    if (objid == 0 and is(object_name, "_RETURN") and self.hasReturnRule(table_oid, snap)) objid = table_oid;
                     classid = CO.class_rewrite;
                 } else if (is(object_type, "trigger")) {
                     for (&self.objects.triggers) |*item| if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and is(item.name.slice(), object_name)) {
@@ -64544,6 +64553,13 @@ pub fn Database(comptime config: Config) type {
                 if (level.parent == 0 or level.partition.bound == .none) return;
                 ancestor = self.visibleTableSlot(level.parent, snap) orelse return;
             }
+        }
+
+        /// The relation is a view or materialized view, whose implicit
+        /// _RETURN rule pg_rewrite shows at the relation's own OID.
+        fn hasReturnRule(self: *const Self, oid: u32, snap: Snapshot) bool {
+            const slot = self.visibleTableSlot(oid, snap) orelse return false;
+            return self.tables[slot].relkind == 'v' or self.tables[slot].relkind == 'm';
         }
 
         /// .pg_rewrite rows (split out of objectViewRows for the 4 MiB stack gate).
