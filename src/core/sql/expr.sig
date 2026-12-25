@@ -13,6 +13,7 @@ const polymorphic = @import("polymorphic.sig");
 const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
+const information_schema = @import("information_schema.sig");
 const ast = @import("ast.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
@@ -1586,10 +1587,35 @@ pub fn Eval(comptime config: types.Config) type {
         /// which sits under deep wide-cell call chains.
         noinline fn coerceToDomain(ctx: *const Context, n: *const ast.Node, converted: *const V.Cell) Error!void {
             if (ctx.session.domains != null and n.nominal != 0) return value_module.checkDomain(ctx.session, n.nominal, converted);
-            if (!n.boolean) return error.UnsupportedStatement;
+            if (!n.boolean) return informationSchemaCheck(ctx, @enumFromInt(n.integer), converted);
             if (converted.* == .null_value) {
                 if (n.domain_not_null) return error.NotNullViolation;
             } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
+        }
+
+        /// The CHECK of information_schema's own domains (setInformationDomain
+        /// in the binder): cardinal_number's VALUE >= 0 and yes_or_no's
+        /// VALUE IN ('YES', 'NO'); an array checks each element.
+        noinline fn informationSchemaCheck(ctx: *const Context, domain: information_schema.Domain, cell: *const V.Cell) Error!void {
+            const holds = switch (cell.*) {
+                .null_value => true,
+                .array => {
+                    var reader = V.Arrays.Reader.init(cell.array.slice());
+                    var element: V.Cell = undefined;
+                    while (reader.next(&element)) try informationSchemaCheck(ctx, domain, &element);
+                    return;
+                },
+                .integer => |number| domain != .number or number >= 0,
+                .text => |*text| domain != .yes_no or std.mem.eql(u8, text.slice(), "YES") or std.mem.eql(u8, text.slice(), "NO"),
+                else => return error.TypeMismatch,
+            };
+            if (holds) return;
+            const name = information_schema.domainName(domain);
+            const constraint = information_schema.domainConstraint(domain);
+            if (ctx.session.report) |report| _ = report.begin(error.CheckViolation)
+                .message("value for domain information_schema.{s} violates check constraint \"{s}\"", .{ name, constraint })
+                .schema("information_schema").datatype(name).constraint(constraint);
+            return error.CheckViolation;
         }
 
         /// Explicit or assignment cast of a value of type `from`.

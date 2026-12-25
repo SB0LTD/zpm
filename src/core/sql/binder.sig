@@ -22,6 +22,7 @@ const storage = @import("storage.sig");
 const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
+const information_schema = @import("information_schema.sig");
 const text_search_module = @import("text_search.sig");
 const text_search_dict = @import("text_search_dict.sig");
 const value = @import("value.sig");
@@ -12302,6 +12303,11 @@ pub fn Binder(comptime config: types.Config) type {
             // CoerceToDomain (domains lane): a domain's non-default
             // collation is the result's (implicit) unless the input's is
             // explicit, as parse_collate.c.
+            if (n.kind == .cast and n.domain_cast and n.nominal == 0 and !n.boolean and merged.state != .explicit and collation.collatable(n.ty)) {
+                // information_schema's character_data and yes_or_no.
+                n.collation = collation.c_oid;
+                n.collation_state = .implicit;
+            }
             if (n.kind == .cast and n.domain_cast and n.nominal != 0 and merged.state != .explicit and collation.collatable(n.ty)) {
                 const domain_collation = domainCollation(context, if (n.nominal_array) n.nominal - 1 else n.nominal);
                 if (domain_collation != 0) {
@@ -17269,11 +17275,46 @@ pub fn Binder(comptime config: types.Config) type {
         /// A cast to a domain inside an expression: the base type's cast
         /// with the domain's constraint; false for other user types.
         fn bindDomainCast(context: *const Context, n: *ast.Node) Error!bool {
+            if (try bindInformationDomain(context, n)) return true;
             if (context.dialect != .postgres or compositeCatalog(context) == null or n.name.len == 0) return false;
             const index = (try domainIndex(context, n)) orelse return false;
             try setDomainCast(context, n, index);
             return true;
         }
+
+        /// A cast to one of information_schema's own domains, which are not
+        /// user types: the base type's cast and typmod; those with a CHECK
+        /// or a collation keep CoerceToDomain (`integer` holds the domain,
+        /// `nominal` 0). false for any other name.
+        fn bindInformationDomain(context: *const Context, n: *ast.Node) Error!bool {
+            if (context.dialect != .postgres or n.name.len == 0) return false;
+            const name = toName(context, n.name);
+            const domain = information_schema.domainNamed(name.slice()) orelse return false;
+            if (n.qualifier.len == 0) {
+                // The search path's first schema with a type of that name.
+                if (!context.routine_path_known) return false;
+                const user_types = compositeCatalog(context);
+                for (context.relation_path orelse context.routine_path) |candidate| {
+                    if (candidate == information_schema_namespace) break;
+                    if (user_types) |objects| if (objects.userTypeNameTaken(candidate, name.slice(), context.snapshot)) return false;
+                    if (tableRowTypeIn(context, candidate, name.slice()) != null) return false;
+                } else return false;
+            } else if (!types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+            const base = information_schema.domainType(domain);
+            n.cast_type = if (n.star) types.arrayType(base) orelse return error.UnsupportedStatement else base;
+            n.typmod = information_schema.domainTypmod(domain);
+            n.domain_cast = information_schema.domainChecks(domain);
+            n.boolean = false;
+            n.nominal = 0;
+            n.nominal_array = false;
+            n.integer = @intFromEnum(domain);
+            return true;
+        }
+
+        const information_schema_namespace = blk: {
+            for (catalog.namespaces) |namespace| if (std.mem.eql(u8, namespace.name, "information_schema")) break :blk namespace.oid;
+            unreachable;
+        };
 
         /// A cast to an enum type (domains lane, B11 wave 6): enum_value with
         /// the type's OID as typmod (`[]`: its array type).
@@ -17428,6 +17469,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
             // `::name[]` binds in the expression (records lane).
             if (n.star) return null;
+            if (try bindInformationDomain(context, n)) return null;
             // Any statement that resolves composite types (a PREPARE body, a
             // routine's query) resolves the cast too: PostgreSQL's
             // typenameType does not depend on where the query is bound
