@@ -772,6 +772,16 @@ fn answersQueries() void {
     answersLines(d, "select t1.f1, s1.f1, t3.q2 from (values (1), (2)) t1(f1), lateral (select t1.f1 offset 0) s1 full join (values (2, 20), (3, 30)) t3(q1, q2) on s1.f1 = t3.q1 order by 1, 2 nulls last, 3", &.{ "1|1|NULL", "1|NULL|20", "1|NULL|30", "2|2|20", "2|NULL|30" });
     answersLines(d, "select a.x, s.y, b.z from (values (1), (2)) a(x) left join ((values (1), (2)) b(z) cross join lateral (select a.x * 10 + b.z) s(y)) on b.z >= a.x order by 1, 2", &.{ "1|11|1", "1|12|2", "2|22|2" });
     answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::int4 as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
+    // Casts to information_schema's own domains (information_schema.sql):
+    // the base type's conversion, then the domain's CHECK.
+    answersLines(d, "select 1::information_schema.cardinal_number, 'l'::information_schema.character_data, 'n'::information_schema.sql_identifier, 'YES'::information_schema.yes_or_no, null::information_schema.cardinal_number", &.{"1|l|n|YES|NULL"});
+    answersLines(d, "select x from (select f1::information_schema.cardinal_number + 1 as x from int4_tbl where f1 between 0 and 200000) s order by x", &.{ "1", "123457" });
+    answersLines(d, "select x from (select '{3,4}'::information_schema.cardinal_number[] as x) s", &.{"{3,4}"});
+    answersLines(d, "select tname from (select nspname::information_schema.sql_identifier as tname from pg_namespace) s where tname = 'pg_catalog'", &.{"pg_catalog"});
+    refuses(d, "select (-1)::information_schema.cardinal_number", "value for domain information_schema.cardinal_number violates check constraint \"cardinal_number_domain_check\"", "");
+    refuses(d, "select min(f1::information_schema.cardinal_number) from int4_tbl", "value for domain information_schema.cardinal_number violates check constraint \"cardinal_number_domain_check\"", "");
+    refuses(d, "select '{3,-4}'::information_schema.cardinal_number[]", "value for domain information_schema.cardinal_number violates check constraint \"cardinal_number_domain_check\"", "");
+    refuses(d, "select 'no'::information_schema.yes_or_no", "value for domain information_schema.yes_or_no violates check constraint \"yes_or_no_check\"", "");
     // join.sql: the same over a domain column (int4 = cardinal_number).
     answersLines(d, "select ss1.d1 from int4_tbl as t1 inner join int4_tbl as t2 on t1.f1 = t2.f1 inner join int8_tbl as i8 left join int4_tbl as i4 inner join (select 64::information_schema.cardinal_number as d1 from int4_tbl t3, lateral (select abs(t3.f1) + random()) ss0(x) where t3.f1 < 0) as ss1 on i4.f1 = ss1.d1 on i8.q1 = i4.f1 on t1.f1 = ss1.d1 where t1.f1 < i4.f1", &.{});
     refuses(d, "select * from int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss)", "table reference \"x\" is ambiguous", "");
