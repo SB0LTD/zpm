@@ -23606,7 +23606,7 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             const privileged = self.privilegedRole(snap);
             switch (comment.target) {
-                .table, .view, .materialized_view, .column => {
+                .table, .view, .materialized_view, .foreign_table, .column => {
                     const table_slot = self.objectTable(slot, source, comment.object, .access_share, snap) catch |err| switch (err) {
                         error.TableNotFound => {
                             // A composite type's attribute (relkind 'c';
@@ -23623,6 +23623,7 @@ pub fn Database(comptime config: Config) type {
                         .table => table.relkind == 'r' or table.relkind == 'p',
                         .view => table.relkind == 'v',
                         .materialized_view => table.relkind == 'm',
+                        .foreign_table => table.relkind == 'f',
                         else => true,
                     };
                     if (!kind_ok) return error.WrongObjectType;
@@ -23692,7 +23693,6 @@ pub fn Database(comptime config: Config) type {
                     key.grantee = CO.class_type;
                     key.target = object.oid;
                 },
-                .foreign_table => return error.TableNotFound,
                 .large_object => {
                     key.grantee = CO.class_large_object;
                     key.target = comment.large_object;
@@ -23954,6 +23954,12 @@ pub fn Database(comptime config: Config) type {
         fn foreignServerOf(self: *const Self, table: *const S.Table) u32 {
             if (table.relkind != 'f') return 0;
             return std.fmt.parseInt(u32, self.relSetting(table.oid, rel_settings.foreign_server_key) orelse return 0, 10) catch 0;
+        }
+
+        /// GetFdwRoutineByServerId: no wrapper here has a handler (55000).
+        fn foreignNoHandler(self: *Self, table: *const S.Table, snap: Snapshot) Error {
+            const server = self.relSetting(table.oid, rel_settings.foreign_server_key) orelse "";
+            return self.raiseWith(error.ObjectNotInPrerequisiteState).message("foreign-data wrapper \"{s}\" has no handler", .{self.catalog_objects.foreignWrapperName(server, snap)}).raise();
         }
 
         /// CreateForeignTable's USAGE on the server (its owner or a
@@ -25213,7 +25219,7 @@ pub fn Database(comptime config: Config) type {
         fn createStatistics(self: *Self, slot: u16, source: []const u8, spec: *const CO.Statistics, snap: Snapshot) Error!void {
             const table_slot = try self.objectTable(slot, source, spec.table, .share_update_exclusive, snap);
             const table = &self.tables[table_slot];
-            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm') return error.WrongObjectType;
+            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm' and table.relkind != 'f') return error.WrongObjectType;
             if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
             const namespace = try self.typeNamespace(source, spec.name, snap);
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
@@ -32931,7 +32937,7 @@ pub fn Database(comptime config: Config) type {
                             if (constraint.kind == .primary) continue;
                             try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
                         }
-                        if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
+                        if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'f') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
                         };
                         try self.constraintTriggerConstraintRows(sink, table, found.slot, snapshot);
@@ -42028,7 +42034,7 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", .{}).raise();
             }
             // CheckValidResultRel: no wrapper here has a handler.
-            if (table.relkind == 'f') return self.raiseWith(error.ObjectNotInPrerequisiteState).message("foreign-data wrapper \"{s}\" has no handler", .{self.catalog_objects.foreignWrapperName(self.relSetting(table.oid, rel_settings.foreign_server_key) orelse "", tx.copy_snap)}).raise();
+            if (table.relkind == 'f') return self.foreignNoHandler(table, tx.copy_snap);
             tx.copy_started = true;
             self.copyTriggers(slot, routine_catalog.tg_before) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
         }
@@ -45647,6 +45653,8 @@ pub fn Database(comptime config: Config) type {
                         const context = self.bindContext(source, .standard, snap);
                         const index = try B.resolveQualified(&context, item.schema, item.name);
                         const table = &self.tables[index];
+                        // analyze_rel asks a foreign table's wrapper.
+                        if (table.relkind == 'f' and spec.operation == .analyze) return self.foreignNoHandler(table, snap);
                         if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return error.WrongObjectType;
                         for (spec.columns[item.column_start..][0..item.column_count]) |column| {
                             const name = identName(source, column);

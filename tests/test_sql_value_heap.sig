@@ -718,6 +718,12 @@ fn foreignTables() !void {
     try logged("CREATE FOREIGN TABLE IF NOT EXISTS ft (a INT) SERVER fs");
     try both("SELECT c.relkind || ',' || s.srvname || ',' || f.ftoptions::text FROM pg_foreign_table f JOIN pg_class c ON c.oid = f.ftrelid JOIN pg_foreign_server s ON s.oid = f.ftserver", "f,fs,{\"delimiter=,\",\"be quoted=it's\"}", @src());
     try both("SELECT relfilenode::int + relam::int || coalesce(reloptions::text, '') FROM pg_class WHERE relname = 'ft'", "0", @src());
+    // What the catalogs show of one (stats_ext.sql, foreign_data.sql).
+    try logged("COMMENT ON FOREIGN TABLE ft IS 'remote'");
+    try logged("CREATE STATISTICS fst ON a, b FROM ft");
+    try both("SELECT obj_description('ft'::regclass) || ',' || (SELECT stxrelid::regclass::text FROM pg_statistic_ext) || ',' || (SELECT string_agg(conname || contype, ',') FROM pg_constraint WHERE conrelid = 'ft'::regclass)", "remote,ft,ft_a_not_nulln", @src());
+    try both("SELECT table_type || ',' || is_insertable_into || ',' || (SELECT count(*) FROM information_schema.columns WHERE table_name = 'ft') FROM information_schema.tables WHERE table_name = 'ft'", "FOREIGN,NO,2", @src());
+    try expectError(error.ObjectNotInPrerequisiteState, db.execute("ANALYZE ft", &result), @src());
     // GetFdwRoutineByServerId (55000), COPY FREEZE (0A000) and DROP TABLE.
     try expectError(error.ObjectNotInPrerequisiteState, db.execute("SELECT * FROM ft", &result), @src());
     try expectError(error.ObjectNotInPrerequisiteState, db.execute("INSERT INTO ft VALUES (1)", &result), @src());
