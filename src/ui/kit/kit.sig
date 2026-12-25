@@ -10,6 +10,7 @@ pub const text = @import("text.sig");
 pub const input = @import("input.sig");
 pub const unicode = @import("unicode.sig");
 pub const demo_page = @import("demo_page.sig");
+pub const widgets = @import("widgets/widgets.sig");
 
 test {
     _ = canvas;
@@ -23,4 +24,5 @@ test {
     _ = @import("raster.sig");
     _ = @import("face.sig");
     _ = @import("kit_test.sig");
+    _ = widgets;
 }
