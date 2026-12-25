@@ -45582,7 +45582,9 @@ pub fn Database(comptime config: Config) type {
         /// does not name each function's schema is left alone, for the
         /// caller's search path must not choose what the owner runs.
         noinline fn evaluateIndex(self: *Self, bound: usize, rows: usize, index: *const S.Index, options: EvaluateIndex, snap: Snapshot) Error!void {
-            if (self.dialect != .postgres or (index.expressions.len == 0 and index.predicate.len == 0)) return;
+            // An invalid index is not maintained: the one a failed CONCURRENTLY
+            // build leaves would only fail again (REINDEX builds it anew).
+            if (self.dialect != .postgres or index.invalid() or (index.expressions.len == 0 and index.predicate.len == 0)) return;
             const pool = self.workspace.pool();
             const mark = markPool(pool);
             defer resetPool(pool, mark);

@@ -2336,6 +2336,9 @@ fn round20Families() !void {
     try statement(tx, "CREATE TEMP TABLE tf (a int REFERENCES tp DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP");
     try statement(tx, "INSERT INTO tf VALUES (1)");
     try statement(tx, "INSERT INTO tp VALUES (1)");
+    // The store's COMMIT: deferred checks, then the ON COMMIT actions.
+    try db.deferredViolation(tx);
+    try db.preCommit(tx);
     try commit(tx);
     try expect("SELECT count(*) FROM pg_class WHERE relname IN ('tp', 'tf')", "0");
 }

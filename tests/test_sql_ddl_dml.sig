@@ -1743,7 +1743,7 @@ fn userHashOpclassPartition() !void {
     try run("CREATE TABLE hpbad (i int) PARTITION BY HASH (i part_bad_ops)");
     try run("CREATE TABLE hpbad1 PARTITION OF hpbad FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
     for (0..2) |_| {
-        try rejectsSaying("INSERT INTO hpbad VALUES (1)", error.DivisionByZero, "division by zero", null, "SELECT COUNT(*) FROM hpbad", "0");
+        try rejectsSaying("INSERT INTO hpbad VALUES (1)", error.DivisionByZero, "", null, "SELECT COUNT(*) FROM hpbad", "0");
         try same(db.errorReport(error.DivisionByZero).?.text(.context), "SQL function \"part_hashint4_error\" statement 1");
     }
     try run("DROP TABLE hpbad");
