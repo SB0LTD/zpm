@@ -20082,7 +20082,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// The expression after OFFSET at the level of a WITH query's body.
         fn recursiveOffset(context: *const Context, cte: *const Ast.Cte) ?usize {
             const source = context.source;
-            if (context.stored_source_start != 0) return null;
+            // A stored view's text has no place in the statement.
+            if (context.stored_source_start != 0 and cte.name.span.start >= context.stored_source_start) return null;
             var at = keywordAfter(source, identStart(cte.name), "as") orelse return null;
             var depth: usize = 0;
             while (at < source.len) : (at += 1) {
