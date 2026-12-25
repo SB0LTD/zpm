@@ -1617,6 +1617,43 @@ fn round21Rules() !void {
     try run("drop view r21_w2v");
     for ([_][]const u8{ "drop table r21_w1", "drop table r21_w2", "drop table r21_w4" }) |source| try run(source);
 
+    // The same over temporary tables and views, as with.sql has it.
+    try run("create temp table r21_t1 (i int generated always as identity)");
+    try run("create temp table r21_t2 (i int generated always as identity)");
+    try run("create temp view r21_t2v as select * from r21_t2");
+    try run("create temp table r21_t3 (i int generated always as identity)");
+    try run("create rule t3_ins as on insert to r21_t3 do instead with t1 as (insert into r21_t1 default values returning i) insert into r21_t2v default values returning i");
+    try run("create temp view r21_t3v as select * from r21_t3");
+    try expect("with t4 as (insert into r21_t1 default values returning i) insert into r21_t3v default values returning i", "1");
+    try expect("select (select count(*) from r21_t1), (select count(*) from r21_t2), (select count(*) from r21_t3)", "2|1|0");
+    try run("drop view r21_t3v");
+    try run("drop table r21_t3");
+    try run("drop view r21_t2v");
+    try run("drop table r21_t2");
+    try run("drop table r21_t1");
+
+    // An automatically updatable temporary view writes the temporary table,
+    // not a permanent one of the same name; the names in its WHERE too.
+    try run("create table r21_p (a int, b text)");
+    try run("create table r21_keep (a int)");
+    try run("insert into r21_p values (1, 'perm')");
+    try run("create view r21_pv as select * from public.r21_p");
+    try run("create temp table r21_p (a int, b text)");
+    try run("create temp table r21_keep (a int)");
+    try run("insert into r21_keep values (1), (2)");
+    try run("create temp view r21_tv as select a, b from r21_p where a in (select a from r21_keep) with check option");
+    try expect("insert into r21_tv values (1, 'one'), (2, 'two') returning a, b", "1|one;2|two");
+    try fails("insert into r21_tv values (3, 'three')", "new row violates check option for view \"r21_tv\"", null, null);
+    try expect("update r21_tv set b = b || '!' where a = 2 returning a, b", "2|two!");
+    try expect("delete from r21_tv where a = 1 returning a", "1");
+    try expect("merge into r21_tv v using (values (2, 'm')) s(a, b) on v.a = s.a when matched then update set b = s.b returning v.a, v.b", "2|m");
+    try expect("update r21_pv set b = 'p2' returning a, b", "1|p2");
+    try expect("select a, b from pg_temp.r21_p", "2|m");
+    try expect("select a, b from public.r21_p", "1|p2");
+    try run("drop view r21_tv");
+    try run("drop view r21_pv");
+    for ([_][]const u8{ "drop table pg_temp.r21_p", "drop table pg_temp.r21_keep", "drop table public.r21_p", "drop table public.r21_keep" }) |source| try run(source);
+
     // with.sql: the row the WITH entry wrote is not updated again.
     try run("create table r21_z (k int primary key, v text)");
     try run("insert into r21_z values (1, 'one'), (2, 'two')");
