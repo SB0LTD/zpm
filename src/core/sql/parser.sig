@@ -4752,8 +4752,10 @@ pub fn Parser(comptime config: types.Config) type {
                 } else {
                     const mysql_bigint = self.mode == .standard and self.tokens.dialect == .mysql and self.isWord("BIGINT");
                     const spec = try self.typeName();
-                    // regclass/regtype columns are outside the subset.
-                    if (spec.typmod < -1) return error.UnsupportedStatement;
+                    // A reg type (regclass, ...), int2vector or oidvector
+                    // column keeps its type in the typmod; arrays of those
+                    // stay outside the subset.
+                    if (spec.typmod < -1 and !types.markedColumn(types.dataTypeOf(spec.ty), spec.typmod)) return error.UnsupportedStatement;
                     // A column cannot have the void pseudo-type (42P16).
                     if (spec.ty == .void) return error.InvalidTableDefinition;
                     column.type_name = if (mysql_bigint and spec.ty == .int8 and try self.takeRaw("unsigned")) .mysql_bigint_unsigned else spec.ty;

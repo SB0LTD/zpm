@@ -827,7 +827,7 @@ pub fn domainValueType(comptime config: types.Config, ty: types.Type, typmod: i3
     const data_type = types.dataTypeOf(ty);
     if (types.typeOfData(data_type) != ty or ty == .unknown or ty == .void or ty == .mysql_bigint_unsigned) return false;
     if (types.pseudoColumn(ty, typmod)) return false;
-    return types.validTypeTypmod(config, data_type, typmod);
+    return types.validTypeTypmod(config, data_type, typmod) and !types.markedColumn(data_type, typmod);
 }
 
 /// Role attributes (pg_authid booleans).
@@ -1270,13 +1270,48 @@ pub const statistics_kinds = [_][]const u8{ "d", "f", "m" };
 const all_statistics_kinds: u32 = (1 << statistics_kinds.len) - 1;
 pub const statistics_columns = 8;
 pub const Statistics = struct {
-    name: Qualified,
+    /// has_name false: the name is chosen (ChooseExtendedStatisticName).
+    name: Qualified = .{},
+    has_name: bool = true,
     table: Qualified = .{},
+    /// A column name, or (expressions[i] not empty) an expression.
     columns: [statistics_columns]Ident = @splat(.{}),
+    expressions: [statistics_columns]Span = @splat(.{}),
+    /// Every listed element; more than statistics_columns is refused when
+    /// the statement runs (after the object checks, as PostgreSQL does).
     count: usize = 0,
-    flags: u32 = all_statistics_kinds,
+    flags: u32 = 0,
     if_not_exists: bool,
 };
+/// The NUL-separated expression texts of a statistics object.
+pub const StatisticsExpressions = struct {
+    bytes: []const u8,
+
+    pub fn next(self: *StatisticsExpressions) ?[]const u8 {
+        if (self.bytes.len == 0) return null;
+        var end: usize = 0;
+        while (end < self.bytes.len and self.bytes[end] != 0) end += 1;
+        const text = self.bytes[0..end];
+        self.bytes = self.bytes[@min(end + 1, self.bytes.len)..];
+        return text;
+    }
+
+    pub fn count(self: StatisticsExpressions) usize {
+        var rest = self;
+        var total: usize = 0;
+        while (rest.next()) |_| total += 1;
+        return total;
+    }
+};
+
+/// Logged expression texts: none empty, no more than the dimensions.
+fn statisticsExpressionsValid(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes[bytes.len - 1] == 0) return false;
+    var parts: StatisticsExpressions = .{ .bytes = bytes };
+    var total: usize = 0;
+    while (parts.next()) |part| : (total += 1) if (part.len == 0) return false;
+    return total <= statistics_columns;
+}
 pub const AlterStatistics = struct { name: Qualified, if_exists: bool, target: i32 };
 /// CREATE DOMAIN: `body` spans what follows the name (the main parser's
 /// parseDomainAt reads it; domains lane, B11 wave 6).
@@ -2747,10 +2782,10 @@ const Parser = struct {
 
     fn statistics(self: *Parser) Error!Statistics {
         const conditional = try self.ifNotExists();
-        if (self.word("on") or self.symbol(.lparen)) return error.UnsupportedStatement;
-        var out: Statistics = .{ .name = try self.qualified(), .if_not_exists = conditional };
+        if (self.symbol(.lparen)) return error.Syntax;
+        var out: Statistics = .{ .if_not_exists = conditional, .has_name = !self.word("on") };
+        if (out.has_name) out.name = try self.qualified() else if (conditional) return error.Syntax;
         if (try self.takeSymbol(.lparen)) {
-            out.flags = 0;
             while (true) {
                 const flag: u32 = if (try self.take("ndistinct")) 1 else if (try self.take("dependencies")) 2 else if (try self.take("mcv")) 4 else return error.Syntax;
                 out.flags |= flag;
@@ -2760,9 +2795,11 @@ const Parser = struct {
         }
         try self.expect("on");
         while (true) {
-            if (out.count == statistics_columns) return error.ProgramLimitExceeded;
-            if (self.symbol(.lparen)) return error.UnsupportedStatement;
-            out.columns[out.count] = try self.ident();
+            const element = try self.statisticsElement();
+            if (out.count < statistics_columns) {
+                out.columns[out.count] = element.column;
+                out.expressions[out.count] = element.expression;
+            }
             out.count += 1;
             if (!try self.takeSymbol(.comma)) break;
         }
@@ -2771,6 +2808,43 @@ const Parser = struct {
         if (!self.atEnd()) return error.UnsupportedStatement;
         try self.finish();
         return out;
+    }
+
+    /// stats_param: a column name, a function call or `(expression)`.
+    fn statisticsElement(self: *Parser) Error!struct { column: Ident = .{}, expression: Span = .{} } {
+        const start = self.current.start - self.current.prefix;
+        if (!self.symbol(.lparen)) {
+            // coalesce(...) and the like are calls by a reserved word.
+            if (self.current.kind == .word and lexer.reserved(self.current.keyword)) {
+                try self.advance();
+                if (!self.symbol(.lparen)) return error.Syntax;
+            } else {
+                const column = try self.ident();
+                const qualified_name = try self.takeSymbol(.dot);
+                if (qualified_name) _ = try self.ident();
+                if (!self.symbol(.lparen)) return if (qualified_name) error.Syntax else .{ .column = column };
+            }
+            const end = try self.balanced();
+            return .{ .expression = .{ .start = start, .len = end - start } };
+        }
+        const inner = self.current.end;
+        const end = try self.balanced() - 1;
+        if (end <= inner) return error.Syntax;
+        return .{ .expression = .{ .start = inner, .len = end - inner } };
+    }
+
+    /// Skips a parenthesized group; the offset past its `)`.
+    fn balanced(self: *Parser) Error!usize {
+        var depth: usize = 0;
+        while (true) {
+            if (self.atEnd()) return error.Syntax;
+            if (self.symbol(.lparen)) depth += 1;
+            const closing = self.symbol(.rparen);
+            if (closing) depth -= 1;
+            const end = self.current.end;
+            try self.advance();
+            if (closing and depth == 0) return end;
+        }
     }
 
     fn alterStatistics(self: *Parser) Error!AlterStatistics {
@@ -4038,6 +4112,15 @@ pub fn Objects(comptime config: types.Config) type {
                 return .{ .bytes = self.text[self.split..self.text_len], .version = self.enum_version, .type_oid = self.oid };
             }
 
+            /// A statistics object's column numbers and expression texts.
+            pub fn statisticsColumns(self: *const Object) []const u8 {
+                return self.text[0..self.split];
+            }
+
+            pub fn statisticsExpressions(self: *const Object) StatisticsExpressions {
+                return .{ .bytes = self.text[self.split..self.text_len] };
+            }
+
             pub fn compositeFields(self: *const Object) CompositeFields {
                 return .{ .bytes = self.text[self.split..self.text_len] };
             }
@@ -4908,8 +4991,12 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .tablespace => has_name and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.owner != 0 and settingEntriesValid(o.textSlice()),
                 .access_method => has_name and (o.flags == 't' or o.flags == 'i') and o.grantee != 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner == 0,
-                .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
-                    o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
+                // Column numbers (stxkeys) up to split, then the expressions
+                // (stxexprs), NUL-separated. Only a single expression has
+                // no kind of its own.
+                .statistics => has_name and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    o.owner != 0 and o.split <= statistics_columns and
+                    if (o.split == o.text_len) o.flags != 0 and o.split >= 2 else (o.flags != 0 or o.split == 0) and statisticsExpressionsValid(o.text[o.split..o.text_len]),
                 // A table's column list (prattrs): two-byte attnums.
                 .publication_table => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split == o.text_len and o.text_len % 2 == 0 and o.text_len <= 2 * publication_column_capacity,
@@ -5013,7 +5100,8 @@ pub fn Objects(comptime config: types.Config) type {
                 const array_name = if (o.split == 0) o.textSlice() else o.arrayName();
                 for (array_name) |byte| if (byte == 0) return error.InvalidChangeRecord;
             } else if (o.kind == .statistics) {
-                for (o.textSlice()[1..], o.textSlice()[0..o.text_len - 1]) |next, prior| {
+                const columns = o.statisticsColumns();
+                for (columns[@min(1, columns.len)..], columns[0..columns.len -| 1]) |next, prior| {
                     if (next <= prior) return error.InvalidChangeRecord;
                 }
             }
@@ -5223,7 +5311,7 @@ pub fn Objects(comptime config: types.Config) type {
                     out.acl_flags = o.flags;
                     out.acl_options = o.grant_flags;
                 }
-                if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
+                if (o.kind == .statistics) out.last_statistics_column = if (o.split != 0) o.text[o.split - 1] else 0;
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
                 // A composite type's attribute count (its attribute comments).
                 if (o.kind == .composite_type) out.acl_columns = o.composite_field_count;

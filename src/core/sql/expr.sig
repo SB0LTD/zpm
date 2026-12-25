@@ -3422,6 +3422,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .catalog_tableoid => {
                     // A single-table row (columnRef) or a joined tuple.
                     const owner = columnOwner(ctx, n);
+                    // A generated column's row is the one being written.
                     const present = (owner.row != null and n.relation == 0) or owner.tuple[n.relation] != null;
                     if (present and n.level == 0 and n.relation == 1 and ctx.old_tableoid != 0) return .{ .integer = ctx.old_tableoid };
                     if (present and n.level == 0 and ctx.row_tableoid != 0) return .{ .integer = ctx.row_tableoid };

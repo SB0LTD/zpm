@@ -10288,7 +10288,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn simplifyGenerated(context: *const Context, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
-            if (n.kind == .column) return;
+            if (n.kind == .column or n.kind == .catalog_tableoid) return;
             if (n.kind == .case_expr) {
                 try simplifyGenerated(context, n.a);
                 const known = n.a == none or generatedConstant(context, n.a);
@@ -13924,7 +13924,13 @@ pub fn Binder(comptime config: types.Config) type {
             if (types.recordArray(target)) return convert(context, id, target, column.typmod, .assignment);
             if (types.enumType(target)) return convert(context, id, target, column.typmod, .assignment);
             const ty = context.node(id).ty;
+            if (target == .oid and column.typmod < -1) {
+                const kind = ast.regKind(column.typmod);
+                if (kind != .none and (ty == .unknown or ty == .text or ty == .name or ty == .varchar)) return regAssignment(context, id, kind);
+            }
             if (ty == .unknown) {
+                // int2vectorin / oidvectorin read the literal.
+                if (vectorTypmod(column.typmod) and types.isArray(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
                 // A user base type's input routine is its typmod's (the
                 // type OID): the literal reads through it.
@@ -13952,6 +13958,26 @@ pub fn Binder(comptime config: types.Config) type {
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// A string assigned to a reg type column: read by the type's input
+        /// function, in place (a list holding `id` keeps it).
+        fn regAssignment(context: *const Context, id: u16, reg: ast.Reg) Error!u16 {
+            if (context.node(id).kind == .null_literal) {
+                try coerce(context, id, .oid);
+                return id;
+            }
+            if (context.node(id).ty == .varchar) {
+                const text = try convert(context, id, .text, -1, .assignment);
+                if (text != id) return regArgument(context, text, reg);
+            }
+            const inner = try context.pool.add(context.node(id).*);
+            const next = context.node(id).next;
+            const call = try regArgument(context, inner, reg);
+            context.node(id).* = context.node(call).*;
+            context.node(id).next = next;
+            try context.pool.raise(id, inner);
+            return id;
         }
 
         /// transformAssignedExpr's 42804 when no assignment cast exists:
@@ -14530,6 +14556,93 @@ pub fn Binder(comptime config: types.Config) type {
             if (collation.collatable(ty)) return;
             var buffer: [64]u8 = undefined;
             return fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{typeNameText(ty, &buffer)}).raise();
+        }
+
+        /// One expression of CREATE STATISTICS (transformStatsStmt, then
+        /// CreateStatistics' checks), bound in place in the statement:
+        /// the column a bare reference names, or null with the text to
+        /// store appended to `out`. `several`: the statement lists more
+        /// than one element.
+        pub fn bindStatisticsExpression(context: *const Context, span: ast.Span, table: usize, several: bool, id_out: *u16, out: *V.Text) Error!?usize {
+            const entry = &context.tables[table];
+            const first_node = context.pool.len;
+            const id = try P.parseExpressionAt(context.source, span.start, span.start + span.len, context.pool);
+            try statisticsCalls(context, id);
+            const system = checkSystemColumn(context, id, entry) != null;
+            if (system) return fail(context, error.UnsupportedStatement).message("statistics creation on system columns is not supported", .{}).raise();
+            var seen: [config.columns]bool = @splat(false);
+            referencedColumns(context, id, entry.columns[0..entry.column_count], &seen);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
+            for (context.pool.nodes[first_node..context.pool.len]) |*n| {
+                if (n.kind == .catalog_tableoid) return fail(context, error.UnsupportedStatement).message("statistics creation on system columns is not supported", .{}).raise();
+            }
+            for (entry.columns[0..entry.column_count], 0..) |*column, position| {
+                if (seen[position] and column.virtual) return virtualStatistics(context);
+            }
+            const n = context.node(id);
+            if (n.kind == .column and n.level == 0 and n.relation == 0) {
+                try statisticsColumn(context, table, n.column);
+                return n.column;
+            }
+            if (several) sortableType(n.ty) catch return fail(context, error.UnsupportedStatement)
+                .message("expression cannot be used in multivariate statistics because its type {s} has no default btree operator class", .{valueTypeName(context, n.ty, n.typmod)}).raise();
+            id_out.* = id;
+            if (out.len != 0) try appendText(out, "\x00");
+            try qualifiedCalls(context, context.source, span, first_node, out);
+            return null;
+        }
+
+        /// CreateStatistics' checks of a listed column.
+        pub fn statisticsColumn(context: *const Context, table: usize, position: usize) Error!void {
+            const column = &context.tables[table].columns[position];
+            if (column.virtual) return virtualStatistics(context);
+            const ty = types.typeOfData(column.data_type);
+            sortableType(ty) catch return fail(context, error.UnsupportedStatement)
+                .message("column \"{s}\" cannot be used in statistics because its type {s} has no default btree operator class", .{ column.name.slice(), valueTypeName(context, ty, column.typmod) }).raise();
+        }
+
+        fn virtualStatistics(context: *const Context) Error {
+            return fail(context, error.UnsupportedStatement).message("statistics creation on virtual generated columns is not supported", .{}).raise();
+        }
+
+        /// Whether two bound statistics expressions are equal.
+        pub fn sameStatisticsExpression(context: *const Context, a: u16, b: u16) bool {
+            return sameIndexExpr(context, a, b, 0);
+        }
+
+        /// EXPR_KIND_STATS_EXPRESSION's placement errors, at the call.
+        fn statisticsCalls(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in statistics expression", .{}).raise(),
+                else => {},
+            }
+            try statisticsCalls(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try statisticsCalls(context, item);
+            } else try statisticsCalls(context, n.b);
+            try statisticsCalls(context, n.c);
+            if ((n.kind != .aggregate and n.kind != .function) or n.name.len == 0) return;
+            const name = toName(context, n.name);
+            if (n.window != none) return failAt(context, error.WindowingError, callStart(n)).message("window functions are not allowed in statistics expressions", .{}).raise();
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return failAt(context, error.GroupingError, callStart(n)).message("aggregate functions are not allowed in statistics expressions", .{}).raise();
+            if (setReturningName(name.slice()))
+                return failAt(context, error.UnsupportedStatement, callStart(n)).message("set-returning functions are not allowed in statistics expressions", .{}).raise();
+        }
+
+        /// The columns (of `columns`, by name) stored expression `text`
+        /// names.
+        pub fn expressionColumns(context: *const Context, text: []const u8, columns: []const V.Column) Error![config.columns]bool {
+            return textColumns(context, text, columns);
+        }
+
+        /// Stored expression `text` with column `from` renamed.
+        pub fn renamedExpression(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            return renameReferences(text, from, to);
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -18015,9 +18128,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
-                // A regclass (regtype, ...) output column of a FROM item
+                // A regclass (regtype, ...) column of a table or FROM item
                 // keeps printing names.
-                if (n.ty == .oid and rel.table == null and rel.view == null) n.reg = ast.regKind(n.typmod);
+                if (n.ty == .oid and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);

@@ -4165,6 +4165,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn writeVersion(db: anytype, table: *S.Table, slot: u32, older: u32, row: *const V.Row, csn: u64) Error!u32 {
             try S.ensureVersions(table, 1, csn);
             try S.admitVersion(table, &row.cells);
+            S.noteVirtualNulls(table, &row.cells);
             const cells = try ownedReplayRow(db, row);
             const version = S.createVersion(table, .{ .row = slot, .xmin = .{ .epoch = db.epoch }, .cid = db.cid, .csn = csn, .older = older }, cells);
             S.indexKey(table, version);

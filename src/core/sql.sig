@@ -1826,7 +1826,7 @@ pub fn Database(comptime config: Config) type {
             writer.writeAll("SELECT ") catch return error.TextCapacity;
             for (view.columns[0..view.column_count], 0..) |*column, position| {
                 if (column.domain != 0 or column.typmod > 0) return error.InvalidObjectDefinition;
-                const type_name = types.regtypeName(types.typeOid(column.data_type)) orelse return error.InvalidObjectDefinition;
+                const type_name = types.regtypeName(types.columnTypeOid(column.data_type, column.typmod)) orelse return error.InvalidObjectDefinition;
                 if (position != 0) writer.writeAll(", ") catch return error.TextCapacity;
                 writer.print("CAST(NULL AS {s}) AS \"", .{type_name}) catch return error.TextCapacity;
                 for (column.name.slice()) |byte| {
@@ -2157,14 +2157,15 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn appendFamily(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, root: usize, snap: Snapshot, scope: ?*const PruneScope) Error!u16 {
+        fn appendFamily(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, root: usize, snap: Snapshot, scope: ?*const PruneScope, only: bool) Error!u16 {
             if (length.* == 0) {
                 if (source.len > workspace.expansion.len) return error.TextCapacity;
                 @memcpy(workspace.expansion[0..source.len], source);
                 length.* = source.len;
             }
             var members: [config.tables]usize = undefined;
-            const count = db.familyMembers(root, snap, &members);
+            var count: usize = 1;
+            if (only) members[0] = root else count = db.familyMembers(root, snap, &members);
             var text: Expansion = .{ .buffer = &workspace.expansion, .len = length.* };
             try text.add(" ");
             const start = text.len;
@@ -2194,14 +2195,14 @@ pub fn Database(comptime config: Config) type {
                     // the relation the query names, whatever the child's
                     // own is (expand_virtual_generated_columns). Its type
                     // is a built-in one (CheckAttributeType).
-                    if (column.virtual and slot != root and !sameGeneration(column, member)) {
+                    if (column.virtual and (member.view_flags & S.virtual_errors != 0 or (slot != root and !sameGeneration(column, member)))) {
                         expanded = true;
                         try text.add("CAST((");
                         try text.add(column.expression.slice());
                         try text.add(") AS ");
                         var type_bytes: [128]u8 = undefined;
                         var type_name: ruleutils_module.Out = .{ .buf = &type_bytes };
-                        ruleutils_module.formatType(types.typeOid(column.data_type), column.typmod, &type_name) catch return error.UnsupportedStatement;
+                        ruleutils_module.formatType(types.columnTypeOid(column.data_type, column.typmod), @max(column.typmod, -1), &type_name) catch return error.UnsupportedStatement;
                         try text.add(type_bytes[0..type_name.len]);
                         try text.add(") AS ");
                     }
@@ -2222,7 +2223,21 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             length.* = text.len;
-            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
+            const first_query = workspace.pool().query_len;
+            const query = try P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
+            // The members themselves are read as they are.
+            for (workspace.pool().queries[first_query..workspace.pool().query_len]) |*branch| {
+                for (branch.items[0..branch.item_count]) |*item| item.family = true;
+            }
+            return query;
+        }
+
+        /// Whether reads of table `slot` compute its virtual columns
+        /// (S.virtual_errors).
+        fn computesVirtual(table: *const S.Table) bool {
+            if (table.view_flags & S.virtual_errors == 0 or table.relkind != 'r') return false;
+            for (table.columns[0..table.column_count]) |*column| if (column.virtual) return true;
+            return false;
         }
 
         /// Whether `member`'s column of the same name is the virtual
@@ -2574,14 +2589,16 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     if (found.kind != 'v') {
-                        if (item.only or found.kind == 'S') continue;
+                        if (found.kind == 'S') continue;
                         const table = &tables[found.slot];
-                        if (table.relkind != 'p' and !db.hasChildren(table.oid, snap)) continue;
+                        const computed = !item.family and computesVirtual(table);
+                        if (item.only and !computed) continue;
+                        if (table.relkind != 'p' and !computed and !db.hasChildren(table.oid, snap)) continue;
                         // Partition pruning by the block's WHERE, for
                         // statements that run the query.
                         const scope: PruneScope = .{ .text = text, .nodes = pool.nodes[0..pool.len], .where = q.where, .item = item, .single = q.item_count == 1 };
                         const prunes = executes_query and table.relkind == 'p' and q.where != ast.none and item.column_aliases == ast.none;
-                        item.query = try appendFamily(db, workspace, &length, source, found.slot, snap, if (prunes) &scope else null);
+                        item.query = try appendFamily(db, workspace, &length, source, found.slot, snap, if (prunes) &scope else null, item.only);
                         item.view = true;
                         item.family = true;
                         if (item.alias == null) item.alias = item.name;
@@ -11430,7 +11447,11 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn remapStatistics(self: *Self, slot: u16, oid: u32, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
+        /// The statistics objects of an altered table: their column
+        /// numbers follow the columns, their expressions a renamed one's
+        /// name; one that loses a column it uses is dropped.
+        fn remapStatistics(self: *Self, slot: u16, before: *const S.Table, after: *const S.Table, sources: []const S.ColumnNumber, snap: Snapshot) Error!void {
+            const oid = before.oid;
             var latest = snap;
             latest.csn = self.csn;
             for (0..self.catalog_objects.items.len) |index| {
@@ -11444,21 +11465,48 @@ pub fn Database(comptime config: Config) type {
                 for (sources, 0..) |old, position| {
                     // Statistics keep byte column numbers (CREATE STATISTICS
                     // refuses columns past 255): one moving past them drops.
-                    if (old > 0xff or position > 0xff or std.mem.indexOfScalar(u8, o.textSlice(), @intCast(old)) == null) continue;
+                    if (old > 0xff or position > 0xff or std.mem.indexOfScalar(u8, o.statisticsColumns(), @intCast(old)) == null) continue;
                     cols[count] = @intCast(position);
                     count += 1;
                 }
-                const retained = count == o.text_len;
-                if (retained and types.same(o.textSlice(), cols[0..count])) continue;
+                var expressions: V.Text = .{};
+                const retained = count == o.split and try self.remapStatisticsExpressions(o, before, after, sources, &expressions, snap);
+                if (retained and std.mem.eql(u8, o.statisticsColumns(), cols[0..count]) and std.mem.eql(u8, o.text[o.split..o.text_len], expressions.slice())) continue;
                 if (!retained) try self.dropStatisticsComment(slot, o.oid, snap);
                 try self.reserveWrites(slot, if (retained) 2 else 1);
                 var next = o.*;
                 self.objectDelete(slot, index, snap);
                 if (retained) {
-                    try next.setText(cols[0..count], "");
+                    try next.setText(cols[0..count], expressions.slice());
                     _ = try self.objectInsert(slot, &next, false, snap);
                 }
             }
+        }
+
+        /// The expressions of statistics object `o` over the altered table;
+        /// false when a column one of them reads is gone.
+        fn remapStatisticsExpressions(self: *Self, o: *const O.Object, before: *const S.Table, after: *const S.Table, sources: []const S.ColumnNumber, out: *V.Text, snap: Snapshot) Error!bool {
+            var parts = o.statisticsExpressions();
+            const context = self.bindContext("", .standard, snap);
+            while (parts.next()) |part| {
+                const used = try B.expressionColumns(&context, part, before.columns[0..before.column_count]);
+                var text: V.Text = .{ .len = part.len };
+                @memcpy(text.bytes[0..part.len], part);
+                for (before.columns[0..before.column_count], 0..) |*column, old| {
+                    if (!used[old]) continue;
+                    const position = std.mem.indexOfScalar(S.ColumnNumber, sources, @intCast(old)) orelse return false;
+                    const name = &after.columns[position].name;
+                    if (!types.same(column.name.slice(), name.slice())) text = try B.renamedExpression(text.slice(), column.name.slice(), name.slice());
+                }
+                if (out.len + text.len + 1 > config.text_bytes) return error.TextCapacity;
+                if (out.len != 0) {
+                    out.bytes[out.len] = 0;
+                    out.len += 1;
+                }
+                @memcpy(out.bytes[out.len..][0..text.len], text.slice());
+                out.len += text.len;
+            }
+            return true;
         }
 
         /// A table, view or materialized view named by a catalog-object
@@ -13991,7 +14039,7 @@ pub fn Database(comptime config: Config) type {
                 return .{ .name = "", .oid = oid, .typmod = -1 };
             }
             const data_type = types.dataTypeOf(field.spec.ty);
-            if (!types.validTypeTypmod(config, data_type, field.spec.typmod)) return error.UnsupportedStatement;
+            if (!types.validTypeTypmod(config, data_type, field.spec.typmod) or types.markedColumn(data_type, field.spec.typmod)) return error.UnsupportedStatement;
             return .{ .name = "", .oid = types.typeOid(data_type), .typmod = field.spec.typmod };
         }
 
@@ -23998,7 +24046,7 @@ pub fn Database(comptime config: Config) type {
                 var columns: [CO.statistics_columns]u8 = undefined;
                 var names: [CO.statistics_columns * (config.name_bytes + 1)]u8 = undefined;
                 var writer: ContextWriter = .{ .out = &names };
-                const complete = for (object.textSlice(), 0..) |column, at| {
+                const complete = for (object.statisticsColumns(), 0..) |column, at| {
                     const name = source.columns[column].name.slice();
                     columns[at] = for (table.columns[0..table.column_count], 0..) |*candidate, position| {
                         if (position <= 0xff and types.same(candidate.name.slice(), name)) break @intCast(position);
@@ -24007,19 +24055,19 @@ pub fn Database(comptime config: Config) type {
                     writer.add(name);
                 } else true;
                 if (!complete) continue;
-                const count = object.textSlice().len;
+                const count = object.statisticsColumns().len;
                 std.mem.sort(u8, columns[0..count], {}, std.sort.asc(u8));
-                try next.setText(columns[0..count], "");
-                var pass: usize = 0;
-                while (true) : (pass += 1) {
-                    var label: [24]u8 = undefined;
-                    const suffix = if (pass == 0) "stat" else std.fmt.bufPrint(&label, "stat{d}", .{pass}) catch unreachable;
-                    try next.setName(B.objectName(table.name.slice(), names[0..writer.len], suffix).slice());
-                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
-                    var own = snap;
-                    own.cid +%= 1;
-                    if (self.catalog_objects.byName(.statistics, table.namespace, next.name.slice(), own) == null) break;
+                // The expressions name the same columns in the new table.
+                try next.setText(columns[0..count], object.text[object.split..object.text_len]);
+                var expressions = object.statisticsExpressions();
+                var listed = count;
+                while (expressions.next()) |_| : (listed += 1) {
+                    if (listed != 0) writer.add("_");
+                    writer.add("expr");
                 }
+                var own = snap;
+                own.cid +%= 1;
+                try self.chooseStatisticsName(slot, &next, table.name.slice(), names[0..writer.len], snap, own);
                 try self.reserveWrites(slot, 1);
                 const created = self.catalog_objects.items[try self.objectInsert(slot, &next, true, snap)].oid;
                 if (!comments) continue;
@@ -25119,9 +25167,11 @@ pub fn Database(comptime config: Config) type {
         fn createStatistics(self: *Self, slot: u16, source: []const u8, spec: *const CO.Statistics, snap: Snapshot) Error!void {
             const table_slot = try self.objectTable(slot, source, spec.table, .share_update_exclusive, snap);
             const table = &self.tables[table_slot];
-            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm') return error.WrongObjectType;
-            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
-            const namespace = try self.typeNamespace(source, spec.name, snap);
+            if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'm')
+                return self.raiseWith(error.WrongObjectType).message("cannot define statistics for relation \"{s}\"", .{table.name.slice()})
+                    .detail("This operation is not supported for {s}.", .{if (table.relkind == 'v') "views" else "this relation kind"}).raise();
+            try self.needOwner(table_slot, snap);
+            const namespace = if (spec.has_name) try self.typeNamespace(source, spec.name, snap) else table.namespace;
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             for (&self.schemas) |*schema| {
                 if (schema.live and schema.oid == namespace and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
@@ -25129,25 +25179,67 @@ pub fn Database(comptime config: Config) type {
             var latest = snap;
             latest.csn = self.csn;
             if (!self.catalog_objects.ownsTable(self.session.role, table.oid, latest)) return error.SerializationFailure;
-            if (try self.typeNamespace(source, spec.name, latest) != namespace) return error.SerializationFailure;
+            if (spec.has_name and try self.typeNamespace(source, spec.name, latest) != namespace) return error.SerializationFailure;
             var object: O.Object = .{ .kind = .statistics, .target = namespace, .grantee = table.oid, .sub = -1, .owner = self.session.role, .flags = spec.flags };
-            try object.setName(objectName(source, spec.name.name).slice());
-            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
-            if (self.catalog_objects.byName(.statistics, namespace, object.name.slice(), latest) != null) {
-                if (spec.if_not_exists) return;
-                return error.DuplicateObject;
+            const elements = @min(spec.count, CO.statistics_columns);
+            if (spec.has_name) {
+                try object.setName(objectName(source, spec.name.name).slice());
+                if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+                if (self.catalog_objects.byName(.statistics, namespace, object.name.slice(), latest) != null) {
+                    if (spec.if_not_exists) {
+                        self.notice(.notice).state("42710").message("statistics object \"{s}\" already exists, skipping", .{object.name.slice()}).send();
+                        return;
+                    }
+                    return self.raiseWith(error.DuplicateObject).message("statistics object \"{s}\" already exists", .{object.name.slice()}).raise();
+                }
+            } else {
+                // ChooseExtendedStatisticNameAddition: the listed columns'
+                // names, `expr` for an expression.
+                var names: [CO.statistics_columns * (config.name_bytes + 1)]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &names };
+                for (spec.columns[0..elements], spec.expressions[0..elements], 0..) |column, expression, at| {
+                    if (at != 0) writer.add("_");
+                    writer.add(if (expression.len != 0) "expr" else objectName(source, column).slice());
+                }
+                try self.chooseStatisticsName(slot, &object, table.name.slice(), names[0..writer.len], snap, latest);
             }
-            if (spec.count < 2) return error.InvalidObjectDefinition;
+            if (spec.count > CO.statistics_columns) return self.raiseWith(error.ProgramLimitExceeded).message("cannot have more than {d} columns in statistics", .{CO.statistics_columns}).raise();
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const context = self.bindContext(source, .standard, latest);
             var chosen: [config.columns]bool = @splat(false);
-            for (spec.columns[0..spec.count]) |column| {
-                const name = objectName(source, column);
-                for (table.columns[0..table.column_count], 0..) |*definition, position| {
-                    if (!types.same(definition.name.slice(), name.slice())) continue;
-                    if (chosen[position]) return error.DuplicateColumn;
-                    chosen[position] = true;
-                    break;
-                } else return error.ColumnNotFound;
+            var duplicate = false;
+            var expressions: V.Text = .{};
+            var roots: [CO.statistics_columns]u16 = undefined;
+            var expression_count: usize = 0;
+            for (spec.columns[0..elements], spec.expressions[0..elements]) |column, expression| {
+                const position = if (expression.len != 0) (try B.bindStatisticsExpression(&context, .{ .start = @intCast(expression.start), .len = @intCast(expression.len) }, table_slot, elements > 1, &roots[expression_count], &expressions)) orelse {
+                    expression_count += 1;
+                    continue;
+                } else named: {
+                    const name = objectName(source, column);
+                    for (table.columns[0..table.column_count], 0..) |*definition, position| {
+                        if (!types.same(definition.name.slice(), name.slice())) continue;
+                        try B.statisticsColumn(&context, table_slot, position);
+                        break :named position;
+                    }
+                    for (B.system_column_names ++ [_][]const u8{"tableoid"}) |system| if (types.same(name.slice(), system))
+                        return self.raiseWith(error.UnsupportedStatement).message("statistics creation on system columns is not supported", .{}).raise();
+                    return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" does not exist", .{name.slice()}).raise();
+                };
+                duplicate = duplicate or chosen[position];
+                chosen[position] = true;
             }
+            if (elements == 1 and expression_count == 1 and spec.flags != 0)
+                return self.raiseWith(error.UnsupportedStatement).message("when building statistics on a single expression, statistics kinds may not be specified", .{}).raise();
+            // Every kind by default, with more than one element.
+            if (spec.flags == 0 and elements >= 2) object.flags = (1 << CO.statistics_kinds.len) - 1;
+            if (elements < 2 and expression_count != 1) return self.raiseWith(error.InvalidObjectDefinition).message("extended statistics require at least 2 columns", .{}).raise();
+            if (duplicate) return self.raiseWith(error.DuplicateColumn).message("duplicate column name in statistics definition", .{}).raise();
+            for (roots[0..expression_count], 0..) |root, at| for (roots[0..at]) |earlier| {
+                if (B.sameStatisticsExpression(&context, root, earlier)) return self.raiseWith(error.DuplicateColumn).message("duplicate expression in statistics definition", .{}).raise();
+            };
             var columns: [CO.statistics_columns]u8 = undefined;
             var count: usize = 0;
             for (chosen, 0..) |include, position| {
@@ -25157,10 +25249,26 @@ pub fn Database(comptime config: Config) type {
                 columns[count] = @intCast(position);
                 count += 1;
             }
-            try object.setText(columns[0..count], "");
+            // The log checks a statistics object against its table's
+            // columns; a constant over a table without any is refused.
+            if (table.column_count == 0) return error.UnsupportedStatement;
+            try object.setText(columns[0..count], expressions.slice());
             if (self.catalog_objects.pendingReference(object.owner, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 1);
             _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// ChooseExtendedStatisticName: `table_addition_stat`, numbered
+        /// until free in the object's schema at `seen`.
+        fn chooseStatisticsName(self: *Self, slot: u16, object: *O.Object, table_name: []const u8, addition: []const u8, snap: Snapshot, seen: Snapshot) Error!void {
+            var pass: usize = 0;
+            while (true) : (pass += 1) {
+                var label: [24]u8 = undefined;
+                const suffix = if (pass == 0) "stat" else std.fmt.bufPrint(&label, "stat{d}", .{pass}) catch unreachable;
+                try object.setName(B.objectName(table_name, addition, suffix).slice());
+                if (self.catalog_objects.pendingConflict(object, snap)) |other| return self.objectPark(slot, other);
+                if (self.catalog_objects.byName(.statistics, object.target, object.name.slice(), seen) == null) return;
+            }
         }
 
         fn findStatistics(self: *Self, slot: u16, source: []const u8, name: CO.Qualified, conditional: bool, snap: Snapshot) Error!?usize {
@@ -29058,22 +29166,23 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgStatisticExt(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .statistics and O.visible(o, snapshot)) {
-                var buffer: [4 * CO.statistics_columns]u8 = undefined;
-                var keys: CatalogTextWriter = .{ .out = &buffer };
-                for (o.textSlice(), 0..) |column, index| {
-                    if (index != 0) keys.add(" ");
-                    var digits: [3]u8 = undefined;
-                    keys.add(std.fmt.bufPrint(&digits, "{d}", .{@as(usize, column) + 1}) catch unreachable);
-                }
+                var numbers: [CO.statistics_columns]i64 = undefined;
+                const columns = o.statisticsColumns();
+                for (columns, 0..) |column, index| numbers[index] = @as(i64, column) + 1;
+                var keys: Text = .{};
+                const expressions = o.split != o.text_len;
+                var reference: [48]u8 = undefined;
                 var kinds: Text = .{};
                 var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
-                shape.dims[0] = @popCount(o.flags);
+                shape.dims[0] = @popCount(o.flags) + @as(u32, @intFromBool(expressions));
                 var writer = try V.Arrays.Writer.begin(&kinds, &shape);
                 for (CO.statistics_kinds, 0..) |kind, index| {
                     if (o.flags & (@as(u32, 1) << @as(u5, @intCast(index))) != 0) try writer.append(&nameCell(kind));
                 }
+                if (expressions) try writer.append(&nameCell("e"));
                 try sink.add(&.{ intCell(o.oid), intCell(o.grantee), nameCell(o.name.slice()), intCell(o.target), intCell(o.owner),
-                    if (o.sub == -1) .null_value else intCell(o.sub), try objectTextCell(keys.slice()), .{ .array = kinds }, .null_value });
+                    if (o.sub == -1) .null_value else intCell(o.sub), try vectorCell(.smallint, numbers[0..columns.len], &keys), .{ .array = kinds },
+                    if (expressions) try E.textCell(nodeTreeReference(&reference, "STXEXPRS :oid", o.oid)) else .null_value });
             };
         }
 
@@ -31718,10 +31827,11 @@ pub fn Database(comptime config: Config) type {
             const record_array = types.elementData(data_type) == .record;
             const enum_column = data_type == .enum_value or types.elementData(data_type) == .enum_value;
             const range_column = types.userRangeValue(types.elementData(data_type) orelse data_type) or types.userBaseType(types.typeOfData(data_type));
-            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (types.userBaseType(types.typeOfData(data_type))) types.userBaseOid(data_type, typmod) else if (range_column) types.userRangeOid(data_type, typmod) else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
+            const marked = types.markedTypeOid(data_type, typmod);
+            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (types.userBaseType(types.typeOfData(data_type))) types.userBaseOid(data_type, typmod) else if (range_column) types.userRangeOid(data_type, typmod) else if (marked != 0) marked else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
                 @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
             else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column) -1 else typmod;
+            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column or typmod < -1) -1 else typmod;
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{
@@ -33561,12 +33671,13 @@ pub fn Database(comptime config: Config) type {
             return std.fmt.bufPrint(out, "{{{s} {d}}}", .{ kind, id }) catch unreachable;
         }
 
-        const NodeTreeRef = struct { kind: enum { default, check, index, predicate }, id: u32 };
+        const NodeTreeRef = struct { kind: enum { default, check, index, predicate, statistics }, id: u32 };
 
         fn parseNodeTreeReference(text: []const u8) ?NodeTreeRef {
             const kinds = [_]struct { prefix: []const u8, kind: @FieldType(NodeTreeRef, "kind") }{
                 .{ .prefix = "{DEFAULT :adnum ", .kind = .default }, .{ .prefix = "{CHECK :conoid ", .kind = .check },
                 .{ .prefix = "{INDEXPRS :indexrelid ", .kind = .index }, .{ .prefix = "{INDPRED :indexrelid ", .kind = .predicate },
+                .{ .prefix = "{STXEXPRS :oid ", .kind = .statistics },
             };
             for (kinds) |candidate| {
                 if (!std.mem.startsWith(u8, text, candidate.prefix) or text.len < candidate.prefix.len + 2 or text[text.len - 1] != '}') continue;
@@ -33586,8 +33697,8 @@ pub fn Database(comptime config: Config) type {
                     if (column.default_kind != .default and column.default_kind != .generated) return null;
                     const pool = scope.pool;
                     if (try self.sequenceDefaultText(scope, column, out)) |length| return length;
-                    const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
-                    if (try self.deparseExpression(scope, table, column.expression.slice(), top, column.typmod, false, pretty, out)) |length| return length;
+                    const top: u32 = if (column.data_type == .record) 0 else types.columnTypeOid(column.data_type, column.typmod);
+                    if (try self.deparseExpression(scope, table, column.expression.slice(), top, @max(column.typmod, -1), false, pretty, out)) |length| return length;
                     const cell = expressionTextWithPool(pool, column);
                     text.add(cell.text.slice());
                 },
@@ -33601,6 +33712,14 @@ pub fn Database(comptime config: Config) type {
                         }
                         break;
                     } else return null;
+                },
+                .statistics => {
+                    const index = self.catalog_objects.byOid(.statistics, reference.id, scope.snap) orelse return null;
+                    var expressions = self.catalog_objects.items[index].statisticsExpressions();
+                    while (expressions.next()) |expression| {
+                        if (text.len != 0) text.add(", ");
+                        if (!self.writeDeparsed(scope, &text, table, expression, 0, false, pretty)) text.add(expression);
+                    }
                 },
                 .index, .predicate => {
                     var entries = IndexEntries.init(table);
@@ -33952,12 +34071,26 @@ pub fn Database(comptime config: Config) type {
             const slot = self.visibleTableSlot(object.grantee, self.seq_snap) orelse return null;
             const table = &self.tables[slot];
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
-            for (object.textSlice(), 0..) |column, position| {
+            self.writeStatisticsElements(object, table, self.seq_snap, &text);
+            if (text.shortened) return error.TextCapacity;
+            return text.len;
+        }
+
+        /// The columns, then the expressions (parenthesized unless a
+        /// function call), as pg_get_statisticsobj_worker lists them.
+        fn writeStatisticsElements(self: *const Self, object: *const O.Object, table: *const S.Table, snap: Snapshot, text: *CatalogTextWriter) void {
+            for (object.statisticsColumns(), 0..) |column, position| {
                 if (position != 0) text.add(", ");
                 text.ident(table.columns[column].name.slice());
             }
-            if (text.shortened) return error.TextCapacity;
-            return text.len;
+            var scope = self.writerScope();
+            scope.snap = snap;
+            var expressions = object.statisticsExpressions();
+            var listed = object.statisticsColumns().len;
+            while (expressions.next()) |expression| : (listed += 1) {
+                if (listed != 0) text.add(", ");
+                self.writeIndexExpression(&scope, table, expression, true, text);
+            }
         }
 
         /// pg_get_statisticsobjdef_worker: `CREATE STATISTICS schema.name
@@ -33974,7 +34107,7 @@ pub fn Database(comptime config: Config) type {
             text.add(".");
             text.ident(object.name.slice());
             const all: u32 = (1 << CO.statistics_kinds.len) - 1;
-            if (object.flags & all != all and object.textSlice().len > 1) {
+            if (object.flags & all != all and object.statisticsColumns().len + object.statisticsExpressions().count() > 1) {
                 const names = [_][]const u8{ "ndistinct", "dependencies", "mcv" };
                 text.add(" (");
                 var first = true;
@@ -33987,10 +34120,7 @@ pub fn Database(comptime config: Config) type {
                 text.add(")");
             }
             text.add(" ON ");
-            for (object.textSlice(), 0..) |column, position| {
-                if (position != 0) text.add(", ");
-                text.ident(table.columns[column].name.slice());
-            }
+            self.writeStatisticsElements(object, table, snap, &text);
             text.add(" FROM ");
             text.ident(self.namespaceNameOrTemp(table.namespace));
             text.add(".");
@@ -34362,7 +34492,7 @@ pub fn Database(comptime config: Config) type {
                 print = rename.column_name;
             };
             if (column.data_type == .record) return .{ .name = column.name.slice(), .print = print };
-            return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .print = print };
+            return .{ .name = column.name.slice(), .oid = types.columnTypeOid(column.data_type, column.typmod), .typmod = @max(column.typmod, -1), .print = print };
         }
 
         /// A user function a deparsed FROM item calls: the routine of
@@ -34662,8 +34792,8 @@ pub fn Database(comptime config: Config) type {
                 text.len = length;
                 return .{ .text = text };
             }
-            const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
-            if (self.deparseExpression(scope, table, column.expression.slice(), top, column.typmod, false, false, &text.bytes) catch null) |length| {
+            const top: u32 = if (column.data_type == .record) 0 else types.columnTypeOid(column.data_type, column.typmod);
+            if (self.deparseExpression(scope, table, column.expression.slice(), top, @max(column.typmod, -1), false, false, &text.bytes) catch null) |length| {
                 text.len = length;
                 return .{ .text = text };
             }
@@ -37259,7 +37389,7 @@ pub fn Database(comptime config: Config) type {
             try self.remapColumnComments(slot, source.oid, alter.sources[0..alter.count], snap);
             try self.dropPartComments(slot, source, copy, snap);
             try self.remapColumnAcls(slot, source.oid, alter.sources[0..alter.count], snap);
-            try self.remapStatistics(slot, source.oid, alter.sources[0..alter.count], snap);
+            try self.remapStatistics(slot, source, copy, alter.sources[0..alter.count], snap);
             if (rewriting) {
                 // A rewritten single-column primary key stays unique (23505).
                 if (copy.primary_column) |column| if (rewritten[column]) {
@@ -37814,7 +37944,7 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or !routine.stamp.visible(snap)) continue;
                 const same = if (routine.out_count == 0) routine.return_oid == row_type else routine.rowtype and routine.out_count == table.column_count and (for (table.columns[0..table.column_count], 0..) |*column, index| {
-                    if (!types.same(routine.out_names[index].slice(), column.name.slice()) or routine.out_oids[index] != types.typeOid(column.data_type)) break false;
+                    if (!types.same(routine.out_names[index].slice(), column.name.slice()) or routine.out_oids[index] != types.columnTypeOid(column.data_type, column.typmod)) break false;
                 } else true);
                 if (!same) continue;
                 if (into.row_routine_count == into.row_routines.len) return;
@@ -38087,7 +38217,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const done = tx.progress;
             var ctx = self.evalContext(source);
-            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
+            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks, .reads_row = insert.returning.count != 0 };
             var position: usize = 0;
             var queries: X.StatementQueries = .{};
             if (insert.plan != ast.none) {
@@ -38541,13 +38671,21 @@ pub fn Database(comptime config: Config) type {
                 if (column.default_kind != .generated) continue;
                 const same = for (source.columns[0..source.column_count]) |*other| {
                     if (!types.same(other.name.slice(), column.name.slice())) continue;
-                    break other.default_kind == .generated and types.same(other.expression.slice(), column.expression.slice());
+                    break other.default_kind == .generated and types.same(other.expression.slice(), column.expression.slice()) and
+                        // tableoid is the partition's own.
+                        !readsTableOid(column.expression.slice());
                 } else false;
                 if (same) continue;
                 flags[position] = true;
                 any = true;
             }
             return if (any) flags else null;
+        }
+
+        /// Whether a generation expression may name tableoid (a match in a
+        /// string only costs the column's evaluation again).
+        fn readsTableOid(text: []const u8) bool {
+            return std.ascii.indexOfIgnoreCase(text, "tableoid") != null;
         }
 
         /// Computes the flagged generated columns of `leaf_index` over a
@@ -42210,7 +42348,7 @@ pub fn Database(comptime config: Config) type {
                         field = null_text;
                     } else if (field != null and bound.force_null[position] and std.mem.eql(u8, field.?, null_text)) field = null;
                 }
-                const cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
+                const cell: Cell = if (field) |text| Io.parseColumn(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
                     if (options.on_error_ignore and messages.softInputState(err) != null) return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
                     // varchar(n) / char(n) lengths name the typmod (an array's
                     // element type's too).
@@ -42704,7 +42842,7 @@ pub fn Database(comptime config: Config) type {
                 if (when.condition != ast.none and !try X.keep(ctx, when.condition, &nulls)) continue;
                 if (when.action != .insert) return;
                 const insert: B.Insert = .{ .table = merge.table, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
-                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
                 const written = self.txs[slot].write_len;
                 const affected = try self.insertOne(slot, ctx, &insert, &when.values, derived, snap);
                 self.txs[slot].progress_affected += affected;
@@ -43076,7 +43214,7 @@ pub fn Database(comptime config: Config) type {
         fn updateOneWith(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, row: u32, old: u32, old_cells: *const E.Row, computed: ?*const E.Row, snap: Snapshot) Error!bool {
             const tx = &self.txs[slot];
             const table = &self.tables[update.table];
-            const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
+            const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks, .reads_row = update.returning.count != 0 };
             const hooked = self.rowHooks(update.table, routine_catalog.tg_update, '2', snap);
             // Through a partitioned table the partition decides first: a
             // moved row meets its destination's CHECKs, not these (ddl-dml).
@@ -49450,7 +49588,7 @@ pub fn Database(comptime config: Config) type {
                 if (!types.same(column.name.slice(), user.name.slice())) continue;
                 if (column.domain != 0 or column.data_type == .record) return error.UnsupportedStatement;
                 self.notice(.notice).message("type reference {s}.{s}%TYPE converted to {s}", .{ shown, user.name.slice(), types.sqlTypeName(column.data_type) }).send();
-                return types.typeOid(column.data_type);
+                return types.columnTypeOid(column.data_type, column.typmod);
             }
             return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ user.name.slice(), table_name.name.slice() }).raise();
         }
@@ -49757,13 +49895,13 @@ pub fn Database(comptime config: Config) type {
             for (definition.args[0..definition.arg_count]) |arg| if (R.outputMode(arg.mode)) return error.InvalidFunctionDefinition;
             if (definition.arg_count + table.column_count > config.routine_args) return error.ColumnCapacity;
             for (table.columns[0..table.column_count]) |*column| {
-                definition.args[definition.arg_count] = .{ .mode = 't', .name = column.name, .oid = types.typeOid(column.data_type), .typmod = column.typmod };
+                definition.args[definition.arg_count] = .{ .mode = 't', .name = column.name, .oid = types.columnTypeOid(column.data_type, column.typmod), .typmod = @max(column.typmod, -1) };
                 definition.arg_count += 1;
             }
             definition.rowtype = true;
             if (table.column_count == 1) {
-                definition.return_oid = types.typeOid(table.columns[0].data_type);
-                definition.return_typmod = table.columns[0].typmod;
+                definition.return_oid = types.columnTypeOid(table.columns[0].data_type, table.columns[0].typmod);
+                definition.return_typmod = @max(table.columns[0].typmod, -1);
             } else {
                 definition.return_oid = tg.record_oid;
                 definition.return_typmod = -1;
@@ -55443,7 +55581,7 @@ pub fn Database(comptime config: Config) type {
         fn insertRuleActions(self: *Self, source: []const u8, insert: *const B.Insert, snap: Snapshot, returning: ?RuleReturn) Error!usize {
             const table = &self.tables[insert.table];
             var ctx = self.evalContext(source);
-            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
+            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks, .reads_row = insert.returning.count != 0 };
             var count: RuleCount = .{};
             var queries: X.StatementQueries = .{};
             if (insert.plan != ast.none) {
@@ -55951,7 +56089,7 @@ pub fn Database(comptime config: Config) type {
                 if (when.condition != ast.none and !try X.keep(ctx, when.condition, view_row)) continue;
                 const event = mergeEvent(when.action) orelse return false;
                 const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
-                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
                 switch (when.action) {
                     .insert => {
                         var cells: E.Row = undefined;
@@ -56151,7 +56289,7 @@ pub fn Database(comptime config: Config) type {
             if (insert.conflict.action != .none or insert.replace) return error.UnsupportedStatement;
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
-            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
+            const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks, .reads_row = insert.returning.count != 0 };
             const capacity = self.routine_result.?.cells.len;
             var affected: usize = 0;
             // Sub-selects in VALUES, defaults and RETURNING (viewUpdate's).
@@ -56206,7 +56344,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn viewUpdate(self: *Self, source: []const u8, update: *const B.Update, view: usize, rows: X.List, snap: Snapshot, staged: *ViewStaging, plan: ViewPlan, count: *RuleCount) Error!usize {
             const table = &self.tables[view];
             var ctx = self.evalContext(source);
-            const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks };
+            const derived: D.Derived = .{ .defaults = &update.defaults, .generated = &update.generated, .checks = &update.checks, .reads_row = update.returning.count != 0 };
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
             // Sub-selects in WHERE / SET run as updateRows' do (the view's
             // rows stay below the floors viewRowList raised).

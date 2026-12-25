@@ -1179,7 +1179,7 @@ pub fn Rows(comptime config: types.Config) type {
                     const shape_udt = if (composite_array == null) column.udt else null;
                     const user_defined = if (shape_udt) |known| known.user_defined and types.elementData(data_type) == null else composite != null;
                     const udt_schema = if (shape_udt) |known| known.schema else if (composite) |known| known.schema else if (composite_array) |known| known.schema else "pg_catalog";
-                    const udt = if (shape_udt) |known| known.name else if (composite) |known| known.name else if (composite_array) |known| known.name else udtName(data_type);
+                    const udt = if (shape_udt) |known| known.name else if (composite) |known| known.name else if (composite_array) |known| known.name else if (types.markedTypeOid(data_type, typmod) != 0) (types.regtypeName(types.markedTypeOid(data_type, typmod)) orelse udtName(data_type)) else udtName(data_type);
                     const facts = !user_defined;
                     var identity_cells: [5]Cell = @splat(.null_value);
                     var cycle: Cell = try yesNo(false);
@@ -1192,7 +1192,7 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.catalogName(),                         try self.text(schema),
                         try self.text(table),                           try self.text(column.name),
                         int(@intCast(column.position)),                 if (column.is_generated) .null_value else column.default,
-                        try yesNo(!column.not_null),                        try static(if (user_defined) "USER-DEFINED" else dataTypeName(data_type)),
+                        try yesNo(!column.not_null),                        try static(if (user_defined) "USER-DEFINED" else if (data_type == .oid) udt else dataTypeName(data_type)),
                         optionalInt(if (facts) charMaxLength(data_type, typmod) else null),  optionalInt(if (facts) charOctetLength(data_type, typmod) else null),
                         optionalInt(if (facts) numericPrecision(data_type, typmod) else null), optionalInt(if (facts) numericRadix(data_type) else null),
                         optionalInt(if (facts) numericScale(data_type, typmod) else null),   optionalInt(if (facts) datetimePrecision(data_type, typmod) else null),

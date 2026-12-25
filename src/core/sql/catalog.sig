@@ -1495,7 +1495,7 @@ const pg_shdepend_columns = [_]ViewColumn{
 };
 const pg_statistic_ext_columns = [_]ViewColumn{
     col("oid", .oid), col("stxrelid", .oid), col("stxname", .name), col("stxnamespace", .oid),
-    col("stxowner", .oid), col("stxstattarget", .int2), col("stxkeys", .text), col("stxkind", text_array), col("stxexprs", .text),
+    col("stxowner", .oid), col("stxstattarget", .int2), int2vector("stxkeys"), col("stxkind", text_array), nodeTree("stxexprs"),
 };
 const pg_attrdef_columns = [_]ViewColumn{ col("oid", .oid), col("adrelid", .oid), col("adnum", .int2), nodeTree("adbin") };
 const pg_sequence_columns = [_]ViewColumn{ col("seqrelid", .oid), col("seqtypid", .oid), col("seqstart", .int8), col("seqincrement", .int8), col("seqmax", .int8), col("seqmin", .int8), col("seqcache", .int8), col("seqcycle", .boolean) };
