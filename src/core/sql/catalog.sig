@@ -1217,6 +1217,7 @@ const psql_described_callbacks = [_]BuiltinCallback{
     .{ .oid = 1035, .name = "aclinsert", .args = &.{ 1034, 1033 }, .result = 1034 },
     .{ .oid = 1036, .name = "aclremove", .args = &.{ 1034, 1033 }, .result = 1034 },
     .{ .oid = 1037, .name = "aclcontains", .args = &.{ 1034, 1033 }, .result = 16 },
+    .{ .oid = 1686, .name = "pg_get_keywords", .args = &.{}, .outs = &.{ 25, 18, 16, 25, 25 }, .names = &.{ "word", "catcode", "barelabel", "catdesc", "baredesc" }, .result = 2249, .volatility = 's', .retset = true },
     .{ .oid = 1689, .name = "aclexplode", .args = &.{1034}, .outs = &.{ 26, 26, 25, 16 }, .names = &.{ "acl", "grantor", "grantee", "privilege_type", "is_grantable" }, .result = 2249, .volatility = 's', .retset = true },
     .{ .oid = 2250, .name = "has_database_privilege", .args = &.{ 19, 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_name" },
     .{ .oid = 2251, .name = "has_database_privilege", .args = &.{ 19, 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_id" },

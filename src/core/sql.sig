@@ -7157,7 +7157,7 @@ pub fn Database(comptime config: Config) type {
                 // EXPLAIN ANALYZE would run the write through the view;
                 // plain EXPLAIN plans it below (the rewritten statement on
                 // the base relation, or the view's INSTEAD OF triggers).
-                if (explain) |options| if (options.analyze or options.json) return error.UnsupportedStatement;
+                if (explain) |options| if (options.analyze) return error.UnsupportedStatement;
                 if (parsed.* == .merge) {
                     // matchLocks: non-SELECT rules refuse MERGE.
                     if (self.anyRule(view, snap)) return self.mergeRules(view);
@@ -7203,8 +7203,8 @@ pub fn Database(comptime config: Config) type {
                     if (explain) |options| {
                         // INSTEAD OF triggers: the write runs on the view
                         // itself. INSTEAD rules replace it with their
-                        // actions (not planned here).
-                        if (instead_rules) return error.UnsupportedStatement;
+                        // actions.
+                        if (instead_rules) return self.explainViewRules(slot, original, original, &statement_copy, view, null, snap, result, mode, options);
                         if (triggers) return self.explainViewTarget(slot, view, parsed, result, options);
                     } else if (triggers or instead_rules) return self.viewModify(slot, original, parsed, snap, mode, view, false);
                     // Only ALSO rules: the view is still updated automatically
@@ -7227,8 +7227,9 @@ pub fn Database(comptime config: Config) type {
                 // rules carry it out (RewriteQuery recursing into it).
                 if (below) |inner| {
                     if (explain) |options| {
-                        // INSTEAD rules replace it with their actions (not planned here).
-                        if (self.ruleKind(inner, ruleEventOf(eventOf(parsed)), snap) != .none) return error.UnsupportedStatement;
+                        // INSTEAD rules replace it with their actions.
+                        if (parsed.* != .merge and self.ruleKind(inner, ruleEventOf(eventOf(parsed)), snap) != .none)
+                            return self.explainViewRules(slot, original, text, &statement_copy, inner, view_owner, snap, result, mode, options);
                         return self.explainViewTarget(slot, inner, &statement_copy, result, options);
                     }
                     try self.viewModifyBelow(slot, original, parsed, snap, mode, .{ .view = view, .inner = inner, .role = view_owner.? });
@@ -7252,8 +7253,8 @@ pub fn Database(comptime config: Config) type {
             // EXPLAIN ANALYZE runs one bound statement: a family's members
             // are not expanded under it.
             if (explain != null and explain.?.analyze and view_owner == null and (try self.familyRoot(&statement_copy, original, mode, snap)) != null) return error.UnsupportedStatement;
-            if (explain != null and view_owner == null and statement_copy != .merge) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root|
-                return self.explainFamily(slot, original, root, snap, result, mode, explain.?);
+            if (explain != null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root|
+                return self.explainFamily(slot, original, root, snap, result, mode, explain.?, null);
             if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
                 if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, null);
                 return self.familyMutation(slot, original, root, snap, result, mode, null);
@@ -7261,11 +7262,12 @@ pub fn Database(comptime config: Config) type {
             // Through an automatically updatable view onto a family: every
             // member binds the statement rewritten again (rewriteTargetView
             // per member), the base checked as the view's owner.
-            if (explain == null and also_after == null) if (view_owner) |owner| if (statement_copy != .insert) {
+            if (also_after == null) if (view_owner) |owner| if (statement_copy != .insert) {
                 if (try self.familyRoot(&statement_copy, text, mode, snap)) |root| {
                     const view = self.dmlView(original, parsed, snap).?;
                     restoreBounds(&self.workspace.query, work_bounds);
                     const through: FamilyView = .{ .view = view, .slot = slot, .top_cells = work_bounds.top_cells, .owner = owner };
+                    if (explain) |options| return self.explainFamily(slot, original, root, snap, result, mode, options, through);
                     if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, through);
                     return self.familyMutation(slot, original, root, snap, result, mode, through);
                 }
@@ -8159,56 +8161,34 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// EXPLAIN (without ANALYZE) of an UPDATE / DELETE through an
-        /// inheritance parent or a partitioned table: the statement binds
-        /// and is checked as familyMutation runs it, and the plan names the
-        /// ModifyTable on the root with one result relation per member the
-        /// statement is run on (PostgreSQL's "Update on t1 t1_1" lines).
-        noinline fn explainFamily(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+        /// EXPLAIN (without ANALYZE) of an UPDATE / DELETE / MERGE through
+        /// an inheritance parent or a partitioned table (`through`: or
+        /// through an automatically updatable view on one): the statement
+        /// binds and is checked as familyMutation / familyMerge runs it, and
+        /// the plan names the ModifyTable on the root with one result
+        /// relation per member the statement is run on.
+        noinline fn explainFamily(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain, through: ?FamilyView) Error!void {
             if (result.cells.len == 0) return error.RowCapacity;
-            var members: [config.tables]usize = undefined;
-            const count = self.familyMembers(root, snap, &members);
             self.family_root = root;
             defer self.family_root = null;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            _ = try self.bindFamily(original, mode, root, snap, &bound, null);
-            const is_update = bound == .update;
-            if (!is_update and bound != .delete) return error.UnsupportedStatement;
-            try self.checkPrivileges(&bound, snap);
+            _ = try self.bindFamily(original, mode, root, snap, &bound, through);
+            {
+                const role = self.session.role;
+                defer self.session.role = role;
+                if (through) |view| self.session.role = view.owner;
+                try self.checkPrivileges(&bound, snap);
+            }
             self.workspace.security_check = ast.none;
             try self.lockTable(slot, root, .row_exclusive);
-            result.clear(0);
-            result.command = .explain;
-            result.setColumns(1);
-            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
-            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
-            result.column_names[0] = name;
+            explainHeader(result);
             result.column_types[0] = .text;
-            result.column_typmods[0] = -1;
             var lines: ExplainLines = .{ .result = result, .costs = options.costs };
-            const verb = if (is_update) "Update on " else "Delete on ";
-            const root_name = self.tables[root].name.slice();
-            var buffer: [48 + 2 * config.name_bytes]u8 = undefined;
-            var writer: CatalogTextWriter = .{ .out = &buffer };
-            writer.add(verb);
-            writer.add(root_name);
-            try lines.line(0, false, writer.slice(), liveRows(&self.tables[root]), 0);
-            var leaf: usize = 0;
-            for (members[0..count]) |member| {
-                if (self.tables[member].relkind == 'p') continue;
-                leaf += 1;
-                var digits: [20]u8 = undefined;
-                writer = .{ .out = &buffer };
-                writer.add(verb);
-                writer.add(self.tables[member].name.slice());
-                writer.add(" ");
-                writer.add(root_name);
-                writer.add("_");
-                writer.add(std.fmt.bufPrint(&digits, "{d}", .{leaf}) catch "");
-                try lines.property(0, writer.slice());
-            }
+            try self.explainModify(&bound, false, snap, &lines);
+            if (options.summary orelse false) try explainPlanning(&lines);
+            try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
         }
 
@@ -8615,17 +8595,18 @@ pub fn Database(comptime config: Config) type {
 
         const explain_column = "QUERY PLAN";
 
-        fn validateExplain(self: *const Self, bound: *const B.Bound) Error!void {
-            if (self.dialect != .postgres) return error.UnsupportedStatement;
-            if (config.name_bytes < explain_column.len) return error.NameCapacity;
+        /// FORMAT JSON of one plan node: the executor's own operation, with
+        /// the rows ANALYZE counted. Any other plan is a tree.
+        fn explainSingle(self: *const Self, bound: *const B.Bound, options: P.Explain) bool {
+            if (!options.json or options.tree) return false;
             switch (bound.*) {
-                .select => {},
+                .select => return true,
                 .query => |root| {
                     const plans = &self.workspace.plans;
                     const plan = &plans.items[root];
-                    if (plans.dml_len != 0 or plan.grouped or plan.window_count != 0) return error.UnsupportedStatement;
+                    return plans.dml_len == 0 and !plan.grouped and plan.window_count == 0;
                 },
-                else => return error.UnsupportedStatement,
+                else => return false,
             }
         }
 
@@ -8641,8 +8622,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain, create_block: u16) Error!void {
-            if (!options.json) return self.explainText(slot, source, bound, snap, result, options, create_block);
-            try self.validateExplain(bound);
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            if (!self.explainSingle(bound, options)) return self.explainText(slot, source, bound, snap, result, options, create_block);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
             const actual_loops = ",\"Actual Loops\":1";
@@ -8796,18 +8777,12 @@ pub fn Database(comptime config: Config) type {
                 else => return error.UnsupportedStatement,
             }
             const finished = if (self.session.clock) |clock| clock() else null;
-            result.clear(0);
-            result.command = .explain;
-            result.setColumns(1);
-            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
-            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
-            result.column_names[0] = name;
+            explainHeader(result);
             result.column_types[0] = .text;
-            result.column_typmods[0] = -1;
             var lines: ExplainLines = .{ .result = result, .costs = options.costs };
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
-                .insert, .update, .delete, .merge => try self.explainModify(bound, &lines),
+                .insert, .update, .delete, .merge => try self.explainModify(bound, true, snap, &lines),
                 .query, .create_table => {
                     const root = if (bound.* == .query) bound.query else create_root;
                     // PostgreSQL's plan choice (explain_plan.sig); a statement
@@ -8820,8 +8795,14 @@ pub fn Database(comptime config: Config) type {
                         },
                     };
                 },
-                // Nothing to plan: an empty QUERY PLAN.
-                .noop => {
+                // Nothing to plan: an empty QUERY PLAN (ExplainDummyGroup
+                // under FORMAT JSON).
+                .noop => |tag| {
+                    if (options.json) {
+                        explainHeader(result);
+                        result.rowMut(0)[0] = nameCell(if (tag == .create_materialized_view) "[\"CREATE MATERIALIZED VIEW\"]" else "[\"CREATE TABLE AS\"]");
+                        result.row_count = 1;
+                    }
                     self.outcome = .{ .command = .explain, .noop = true };
                     return;
                 },
@@ -8838,8 +8819,7 @@ pub fn Database(comptime config: Config) type {
                 result.rowMut(0)[0] = nameCell(writer.slice());
             }
             if (options.summary orelse options.analyze) {
-                try lines.property(0, "Planning Time: 0.000 ms");
-                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
+                try explainPlanning(&lines);
                 if (options.analyze) {
                     var buffer: [64]u8 = undefined;
                     const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
@@ -8848,6 +8828,7 @@ pub fn Database(comptime config: Config) type {
                     result.rowMut(result.row_count - 1)[0] = nameCell(text);
                 }
             }
+            try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
         }
 
@@ -8861,27 +8842,504 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// The plan of a data-modifying statement as the engine runs it: one
-        /// ModifyTable node on the target ("Insert on t", PostgreSQL's
-        /// node names) with an INSERT's ON CONFLICT action.
-        fn explainModify(self: *Self, bound: *const B.Bound, lines: *ExplainLines) Error!void {
-            const table = &self.tables[dmlExplainTable(bound)];
-            const verb = switch (bound.*) {
-                .insert => "Insert on ",
-                .update => "Update on ",
-                .delete => "Delete on ",
+        /// The plan of a data-modifying statement as the engine runs it: a
+        /// ModifyTable node on the target ("Insert on t", PostgreSQL's node
+        /// names) with an INSERT's ON CONFLICT action, or the queries the
+        /// target's rules put in its place, refused as running it would be.
+        /// `only`: the members of the target's family are left out.
+        fn explainModify(self: *Self, bound: *const B.Bound, only: bool, snap: Snapshot, lines: *ExplainLines) Error!void {
+            const table_index = dmlExplainTable(bound);
+            const event: u8, const conflict: ast.ConflictAction, const returning: bool = switch (bound.*) {
+                .insert => |*insert| .{ tg.tg_insert, insert.conflict.action, insert.returning.count != 0 },
+                .update => |*update| .{ tg.tg_update, .none, update.returning.count != 0 },
+                .delete => |*delete| .{ tg.tg_delete, .none, delete.returning.count != 0 },
+                else => {
+                    if (self.anyRule(table_index, snap)) return self.mergeRules(table_index);
+                    return self.explainTarget(table_index, 0, only, .none, snap, lines);
+                },
+            };
+            if (conflict != .none and (self.anyRuleFor(table_index, tg.tg_insert, snap) or (conflict == .update and self.anyRuleFor(table_index, tg.tg_update, snap))))
+                return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
+            _ = try self.insteadNothing(table_index, ruleEventOf(event), returning, snap);
+            try self.explainWrites(table_index, event, only, conflict, snap, lines);
+        }
+
+        /// SUMMARY's planning line, at the margin.
+        fn explainPlanning(lines: *ExplainLines) Error!void {
+            try lines.property(0, "");
+            lines.result.rowMut(lines.result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
+        }
+
+        /// FORMAT JSON of a plan the engine printed as text lines: the same
+        /// nodes, properties and estimates under ExplainPrintPlan's keys
+        /// ("Node Type", "Relation Name", "Plans", ...), one array element
+        /// per query. The document replaces the lines.
+        const PlanDocument = struct {
+            out: []u8,
+            len: usize = 0,
+            full: bool = false,
+            /// Open nodes: each one's arrow column and whether its "Plans"
+            /// array is open. A plan line holds at most 128 bytes, so deeper
+            /// nodes never print their arrow.
+            columns: [48]i32 = undefined,
+            listing: [48]bool = undefined,
+            depth: usize = 0,
+            /// "Subplan Name" of the next node (InitPlan 1, CTE x).
+            caption: []const u8 = "",
+            targets: usize = 0,
+
+            fn raw(self: *PlanDocument, text: []const u8) void {
+                if (self.full or text.len > self.out.len - self.len) {
+                    self.full = true;
+                    return;
+                }
+                @memcpy(self.out[self.len..][0..text.len], text);
+                self.len += text.len;
+            }
+
+            fn string(self: *PlanDocument, text: []const u8) void {
+                self.raw("\"");
+                for (text) |byte| switch (byte) {
+                    '"' => self.raw("\\\""),
+                    '\\' => self.raw("\\\\"),
+                    '\n' => self.raw("\\n"),
+                    '\r' => self.raw("\\r"),
+                    '\t' => self.raw("\\t"),
+                    0...8, 11, 12, 14...31 => {
+                        const digits = "0123456789abcdef";
+                        self.raw(&.{ '\\', 'u', '0', '0', digits[byte >> 4], digits[byte & 15] });
+                    },
+                    else => self.raw(&.{byte}),
+                };
+                self.raw("\"");
+            }
+
+            /// `"key":` after a comma (every key but an object's first).
+            fn key(self: *PlanDocument, label: []const u8) void {
+                self.raw(",");
+                self.string(label);
+                self.raw(":");
+            }
+
+            fn closeTargets(self: *PlanDocument) void {
+                if (self.targets != 0) self.raw("]");
+                self.targets = 0;
+            }
+
+            fn closeList(self: *PlanDocument) void {
+                self.closeTargets();
+                if (self.depth != 0 and self.listing[self.depth - 1]) {
+                    self.listing[self.depth - 1] = false;
+                    self.raw("]");
+                }
+            }
+
+            /// Closes the nodes a line at `column` is not inside of.
+            fn closeTo(self: *PlanDocument, column: i32) void {
+                while (self.depth != 0 and self.columns[self.depth - 1] + 6 > column) {
+                    self.closeList();
+                    self.raw("}");
+                    self.depth -= 1;
+                }
+            }
+
+            /// The identifier (quoted or not) `text` starts with.
+            fn ident(text: []const u8) usize {
+                if (text.len == 0 or text[0] != '"') return std.mem.indexOfAny(u8, text, ". ") orelse text.len;
+                var at: usize = 1;
+                while (at < text.len) : (at += 1) {
+                    if (text[at] != '"') continue;
+                    if (at + 1 < text.len and text[at + 1] == '"') at += 1 else return at + 1;
+                }
+                return text.len;
+            }
+
+            fn name(self: *PlanDocument, text: []const u8) void {
+                self.string(if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') text[1 .. text.len - 1] else text);
+            }
+
+            /// `[schema.]relation [alias]` under `label`.
+            fn relation(self: *PlanDocument, label: []const u8, text: []const u8) void {
+                var rest = text;
+                var end = ident(rest);
+                if (end < rest.len and rest[end] == '.') {
+                    const schema = rest[0..end];
+                    rest = rest[end + 1 ..];
+                    end = ident(rest);
+                    self.string(label);
+                    self.raw(":");
+                    self.name(rest[0..end]);
+                    self.key("Schema");
+                    self.name(schema);
+                } else {
+                    self.string(label);
+                    self.raw(":");
+                    self.name(rest[0..end]);
+                }
+                self.key("Alias");
+                self.name(if (end + 1 < rest.len) rest[end + 1 ..] else rest[0..end]);
+            }
+
+            /// A number between `before` and the next space or `)`.
+            fn figure(self: *PlanDocument, text: []const u8, before: []const u8, label: []const u8) void {
+                const start = (std.mem.indexOf(u8, text, before) orelse return) + before.len;
+                var end = start;
+                while (end < text.len and (std.ascii.isDigit(text[end]) or (text[end] == '.' and end + 1 < text.len and text[end + 1] != '.'))) end += 1;
+                if (end == start) return;
+                self.key(label);
+                self.raw(text[start..end]);
+            }
+
+            fn node(self: *PlanDocument, column: i32, line: []const u8) void {
+                if (self.depth != 0) {
+                    if (!self.listing[self.depth - 1]) {
+                        self.closeTargets();
+                        self.key("Plans");
+                        self.raw("[");
+                        self.listing[self.depth - 1] = true;
+                    } else self.raw(",");
+                }
+                if (self.depth == self.columns.len) {
+                    self.full = true;
+                    return;
+                }
+                self.columns[self.depth] = column;
+                self.listing[self.depth] = false;
+                self.depth += 1;
+                const costs = std.mem.indexOf(u8, line, "  (cost=") orelse line.len;
+                const actual = std.mem.indexOf(u8, line, " (actual time=") orelse line.len;
+                const label = line[0..@min(costs, actual)];
+                self.raw("{\"Node Type\":");
+                const modify = for ([_][]const u8{ "Insert", "Update", "Delete", "Merge" }) |verb| {
+                    if (std.mem.startsWith(u8, label, verb) and std.mem.startsWith(u8, label[verb.len..], " on ")) break verb;
+                } else null;
+                if (modify) |verb| {
+                    self.string("ModifyTable");
+                    self.key("Operation");
+                    self.string(verb);
+                    self.raw(",");
+                    self.relation("Relation Name", label[verb.len + 4 ..]);
+                } else if (std.mem.indexOf(u8, label, " on ")) |on| {
+                    const using = std.mem.indexOf(u8, label[0..on], " using ");
+                    const kind = label[0 .. using orelse on];
+                    self.string(kind);
+                    if (using) |at| {
+                        self.key("Index Name");
+                        self.name(label[at + 7 .. on]);
+                    }
+                    self.raw(",");
+                    self.relation(if (std.mem.eql(u8, kind, "CTE Scan")) "CTE Name" else if (std.mem.eql(u8, kind, "Function Scan")) "Function Name" else if (std.mem.eql(u8, kind, "Table Function Scan")) "Table Function Name" else if (std.mem.eql(u8, kind, "Bitmap Index Scan")) "Index Name" else "Relation Name", label[on + 4 ..]);
+                } else self.string(label);
+                if (self.caption.len != 0) {
+                    self.key("Subplan Name");
+                    self.string(self.caption);
+                    self.caption = "";
+                }
+                if (costs < line.len) {
+                    const estimate = line[costs..];
+                    self.figure(estimate, "(cost=", "Startup Cost");
+                    self.figure(estimate, "..", "Total Cost");
+                    self.figure(estimate, " rows=", "Plan Rows");
+                    self.figure(estimate, " width=", "Plan Width");
+                }
+                if (actual < line.len) {
+                    const measured = line[actual..];
+                    self.figure(measured, "time=", "Actual Startup Time");
+                    self.figure(measured, "..", "Actual Total Time");
+                    self.figure(measured, " rows=", "Actual Rows");
+                    self.figure(measured, " loops=", "Actual Loops");
+                }
+            }
+
+            /// A list property's items: split at top-level commas.
+            fn list(self: *PlanDocument, text: []const u8) void {
+                self.raw("[");
+                var start: usize = 0;
+                var nested: usize = 0;
+                var quote: u8 = 0;
+                for (text, 0..) |byte, at| {
+                    if (quote != 0) {
+                        if (byte == quote) quote = 0;
+                    } else switch (byte) {
+                        '"', '\'' => quote = byte,
+                        '(', '[' => nested += 1,
+                        ')', ']' => nested -|= 1,
+                        ',' => if (nested == 0) {
+                            self.string(std.mem.trim(u8, text[start..at], " "));
+                            self.raw(",");
+                            start = at + 1;
+                        },
+                        else => {},
+                    }
+                }
+                self.string(std.mem.trim(u8, text[start..], " "));
+                self.raw("]");
+            }
+
+            fn property(self: *PlanDocument, text: []const u8) void {
+                for ([_][]const u8{ "InitPlan ", "SubPlan ", "CTE " }) |prefix| if (std.mem.startsWith(u8, text, prefix)) {
+                    self.caption = text;
+                    return;
+                };
+                const colon = std.mem.indexOf(u8, text, ": ") orelse {
+                    // "Update on t1 t1_1": one of a family's result relations.
+                    const on = std.mem.indexOf(u8, text, " on ") orelse return;
+                    if (self.targets == 0) {
+                        self.closeList();
+                        self.key("Target Tables");
+                        self.raw("[");
+                    } else self.raw(",");
+                    self.targets += 1;
+                    self.raw("{");
+                    self.relation("Relation Name", text[on + 4 ..]);
+                    self.raw("}");
+                    return;
+                };
+                self.closeList();
+                self.key(text[0..colon]);
+                for ([_][]const u8{ "Output", "Sort Key", "Presorted Key", "Group Key", "Hash Key", "Conflict Arbiter Indexes" }) |listed| {
+                    if (std.mem.eql(u8, text[0..colon], listed)) return self.list(text[colon + 2 ..]);
+                }
+                self.string(text[colon + 2 ..]);
+            }
+
+            fn render(self: *PlanDocument, result: *const Result) void {
+                self.raw("[");
+                // Inside a query's object, its plan or the keys after it.
+                var open = false;
+                var first = true;
+                for (0..result.row_count) |index| {
+                    const line = result.row(index)[0].text.slice();
+                    var column: usize = 0;
+                    while (column < line.len and line[column] == ' ') column += 1;
+                    const text = line[column..];
+                    if (text.len == 0) {
+                        // The line between two queries' plans.
+                        self.closeTo(-8);
+                        if (open) self.raw("}");
+                        open = false;
+                        continue;
+                    }
+                    if (open and column == 0) {
+                        self.closeTo(-8);
+                        const colon = std.mem.indexOf(u8, text, ": ") orelse continue;
+                        self.key(text[0..colon]);
+                        self.raw(std.mem.trimEnd(u8, text[colon + 2 ..], " ms"));
+                        continue;
+                    }
+                    if (!open) {
+                        if (!first) self.raw(",");
+                        first = false;
+                        // A rule's utility action, or no query at all.
+                        if (std.mem.eql(u8, text, "NOTIFY") or std.mem.eql(u8, text, "Query rewrites to nothing")) {
+                            self.string(text);
+                            continue;
+                        }
+                        self.raw("{\"Plan\":");
+                        open = true;
+                        self.node(-4, text);
+                        continue;
+                    }
+                    self.closeTo(@intCast(column));
+                    if (std.mem.startsWith(u8, text, "->  ")) self.node(@intCast(column), text[4..]) else self.property(text);
+                }
+                self.closeTo(-8);
+                if (open) self.raw("}");
+                self.raw("]");
+            }
+        };
+
+        /// Turns the plan lines in `result` into one JSON value under
+        /// FORMAT JSON; a document longer than a cell goes to the
+        /// statement's value region.
+        noinline fn explainDocument(self: *Self, result: *Result, options: P.Explain) Error!void {
+            if (!options.json) return;
+            var buffer: [config.text_bytes]u8 = undefined;
+            var document: PlanDocument = .{ .out = &buffer };
+            document.render(result);
+            var cell = nameCell(document.out[0..document.len]);
+            if (document.full) {
+                if (self.session.max_value_bytes == 0) return error.TextCapacity;
+                const region = self.session.value_bytes orelse return error.TextCapacity;
+                const room = region.available();
+                document = .{ .out = room[0..@min(room.len, self.session.max_value_bytes)] };
+                document.render(result);
+                if (document.full) return error.TextCapacity;
+                region.used += document.len;
+                cell = .{ .text = V.Text.fromValueBytes(document.out[0..document.len]) };
+            }
+            explainHeader(result);
+            result.rowMut(0)[0] = cell;
+            result.row_count = 1;
+        }
+
+        /// The ModifyTable node of a write on `table_index` (its family's
+        /// members under it, unless ONLY), or of the queries its rules make
+        /// of it (RewriteQuery): an INSERT itself before its rules' actions,
+        /// an UPDATE / DELETE after them, neither under an unconditional
+        /// DO INSTEAD; ExplainQuery leaves a blank line between two plans.
+        fn explainWrite(self: *Self, table_index: usize, event: u8, only: bool, conflict: ast.ConflictAction, snap: Snapshot, lines: *ExplainLines) Error!void {
+            const rule_event = ruleEventOf(event);
+            const kind = self.ruleKind(table_index, rule_event, snap);
+            var list: [config.rules]RC.RuleIndex = undefined;
+            const rules = self.ruleActionList(table_index, rule_event, snap, &list);
+            if (event == tg.tg_insert and kind != .everything) try self.explainTarget(table_index, event, only, conflict, snap, lines);
+            if (rules != 0) {
+                const entered = try self.ruleEnter(table_index, rule_event, snap);
+                defer if (entered) self.ruleLeave();
+                for (list[0..rules]) |position| {
+                    var action_copy: RC.Text = self.objects.rules[position].action;
+                    const action = action_copy.slice();
+                    var statements: R.Statements = .{ .source = action };
+                    while (try statements.next()) |span| try self.explainRuleAction(action[span.start..span.end], snap, lines);
+                }
+            }
+            if (event != tg.tg_insert and kind != .everything) try self.explainTarget(table_index, event, only, conflict, snap, lines);
+        }
+
+        /// The plan of one rule action statement.
+        noinline fn explainRuleAction(self: *Self, text: []const u8, snap: Snapshot, lines: *ExplainLines) Error!void {
+            try stack_guard.check();
+            if (types.keyword(R.firstWordOf(text), "notify")) {
+                try separatePlans(lines);
+                return lines.line(0, false, "NOTIFY", null, 0);
+            }
+            var parsed: A.Statement = undefined;
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect }, &parsed);
+            const schema: ?ast.Ident, const relation: ast.Ident, const only: bool, const event: u8 = switch (parsed) {
+                .insert => |*insert| .{ insert.schema, insert.table, false, tg.tg_insert },
+                .update => |*update| .{ update.schema, update.table, update.only, tg.tg_update },
+                .delete => |*delete| .{ delete.schema, delete.table, delete.only, tg.tg_delete },
+                // A SELECT action runs once per row of the rewritten
+                // statement; it has no plan of its own to print.
+                else => return error.UnsupportedStatement,
+            };
+            const conflict: ast.ConflictAction = if (parsed == .insert and parsed.insert.conflict != null) parsed.insert.conflict.?.action else .none;
+            if (self.dmlView(text, &parsed, snap)) |view| {
+                if (self.insteadTriggers(view, event, snap) or self.ruleKind(view, ruleEventOf(event), snap) != .none)
+                    return self.explainWrite(view, event, true, conflict, snap, lines);
+                // An automatically updatable view: its base relation.
+                const work = &self.workspace.query;
+                const bounds = viewBounds(work);
+                defer restoreBounds(work, bounds);
+                var role: ?u32 = null;
+                var below: ?usize = null;
+                const rewritten = try self.rewriteViewTarget(@intCast(snap.slot), text, &parsed, view, snap, &role, &below);
+                if (below) |inner| return self.explainWrite(inner, event, true, conflict, snap, lines);
+                const base = switch (parsed) {
+                    .insert => |*insert| .{ insert.schema, insert.table, false },
+                    .update => |*update| .{ update.schema, update.table, update.only },
+                    .delete => |*delete| .{ delete.schema, delete.table, delete.only },
+                    else => return error.UnsupportedStatement,
+                };
+                const context = self.bindContext(rewritten, .standard, snap);
+                return self.explainWrite(try B.resolveQualified(&context, base[0], base[1]), event, base[2], conflict, snap, lines);
+            }
+            const context = self.bindContext(text, .standard, snap);
+            return self.explainWrite(try B.resolveQualified(&context, schema, relation), event, only, conflict, snap, lines);
+        }
+
+        fn separatePlans(lines: *ExplainLines) Error!void {
+            if (lines.result.row_count == 0) return;
+            if (lines.result.row_count == lines.result.rowCapacity()) return error.RowCapacity;
+            lines.result.rowMut(lines.result.row_count)[0] = nameCell("");
+            lines.result.row_count += 1;
+        }
+
+        /// One ModifyTable node: the target and, for a write through an
+        /// inheritance parent or a partitioned table, a result relation per
+        /// member it runs on (PostgreSQL's "Update on t1 t1_1" lines).
+        fn explainTarget(self: *Self, table_index: usize, event: u8, only: bool, conflict: ast.ConflictAction, snap: Snapshot, lines: *ExplainLines) Error!void {
+            const verb = switch (event) {
+                tg.tg_insert => "Insert on ",
+                tg.tg_update => "Update on ",
+                tg.tg_delete => "Delete on ",
                 else => "Merge on ",
             };
-            var buffer: [16 + config.name_bytes]u8 = undefined;
+            const table = &self.tables[table_index];
+            try separatePlans(lines);
+            var buffer: [48 + 2 * config.name_bytes]u8 = undefined;
             var writer: CatalogTextWriter = .{ .out = &buffer };
             writer.add(verb);
             writer.add(table.name.slice());
-            try lines.line(0, false, writer.slice(), liveRows(table), 0);
-            if (bound.* == .insert) switch (bound.insert.conflict.action) {
+            try lines.line(0, false, writer.slice(), if (table.relkind == 'v') 0 else liveRows(table), 0);
+            switch (conflict) {
                 .none => {},
                 .nothing => try lines.property(0, "Conflict Resolution: NOTHING"),
                 .update => try lines.property(0, "Conflict Resolution: UPDATE"),
+            }
+            if (event == tg.tg_insert or only) return;
+            if (table.relkind != 'p' and (table.relkind != 'r' or !self.hasChildren(table.oid, snap))) return;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(table_index, snap, &members);
+            var leaf: usize = 0;
+            for (members[0..count]) |member| {
+                if (self.tables[member].relkind == 'p') continue;
+                leaf += 1;
+                var digits: [20]u8 = undefined;
+                writer = .{ .out = &buffer };
+                writer.add(verb);
+                writer.add(self.tables[member].name.slice());
+                writer.add(" ");
+                writer.add(table.name.slice());
+                writer.add("_");
+                writer.add(std.fmt.bufPrint(&digits, "{d}", .{leaf}) catch "");
+                try lines.property(0, writer.slice());
+            }
+        }
+
+        /// The plans of a write: "Query rewrites to nothing" when its rules
+        /// leave no query.
+        fn explainWrites(self: *Self, table_index: usize, event: u8, only: bool, conflict: ast.ConflictAction, snap: Snapshot, lines: *ExplainLines) Error!void {
+            try self.explainWrite(table_index, event, only, conflict, snap, lines);
+            if (lines.result.row_count == 0) try lines.line(0, false, "Query rewrites to nothing", null, 0);
+        }
+
+        /// EXPLAIN of an INSERT / UPDATE / DELETE on a view with INSTEAD
+        /// rules: the statement binds over the view and is checked as
+        /// viewModifyAt runs it (`role`: the owner of the view above, when
+        /// the statement was rewritten onto this one), and the plans are
+        /// those of the queries the rules put in its place.
+        noinline fn explainViewRules(self: *Self, slot: u16, original: []const u8, text: []const u8, parsed: *A.Statement, view: usize, role: ?u32, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+            if (result.cells.len == 0) return error.RowCapacity;
+            const event = eventOf(parsed);
+            const rule_event = ruleEventOf(event);
+            try self.lockTable(slot, view, .row_exclusive);
+            if (!self.insteadTriggers(view, event, snap) and self.ruleKind(view, rule_event, snap) != .everything) {
+                self.error_detail = "Views with conditional DO INSTEAD rules are not automatically updatable.";
+                return self.viewNotUpdatable(error.ObjectNotInPrerequisiteState, view, viewAction(event));
+            }
+            if (parsed.* == .insert and parsed.insert.conflict != null)
+                return self.raiseWith(error.UnsupportedStatement).message("INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", .{}).raise();
+            const returning = switch (parsed.*) {
+                .insert => |*insert| insert.returning.targets.len,
+                .update => |*update| update.returning.targets.len,
+                .delete => |*delete| delete.returning.targets.len,
+                else => 0,
             };
+            _ = try self.insteadNothing(view, rule_event, returning != 0, snap);
+            {
+                const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
+                var context = self.bindContext(source, mode, snap);
+                context.stored_source_start = original.len;
+                context.view_target = true;
+                context.describe_only = true;
+                const ddl_mark = self.ddl.len;
+                defer self.ddl.len = ddl_mark;
+                var bound: B.Bound = undefined;
+                try B.bindInto(&context, parsed, &bound);
+                const invoker = self.session.role;
+                defer self.session.role = invoker;
+                if (role) |owner| self.session.role = owner;
+                try self.checkPrivileges(&bound, snap);
+            }
+            explainHeader(result);
+            result.column_types[0] = .text;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            try self.explainWrites(view, event, true, .none, snap, &lines);
+            if (options.summary orelse false) try explainPlanning(&lines);
+            try self.explainDocument(result, options);
+            self.outcome = .{ .command = .explain, .noop = true };
         }
 
         /// EXPLAIN of a write a view's INSTEAD OF triggers carry out (or a
@@ -8896,24 +9354,16 @@ pub fn Database(comptime config: Config) type {
                 .delete => "Delete on ",
                 else => "Merge on ",
             };
-            result.clear(0);
-            result.command = .explain;
-            result.setColumns(1);
-            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
-            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
-            result.column_names[0] = name;
+            explainHeader(result);
             result.column_types[0] = .text;
-            result.column_typmods[0] = -1;
             var lines: ExplainLines = .{ .result = result, .costs = options.costs };
             var buffer: [16 + config.name_bytes]u8 = undefined;
             var writer: CatalogTextWriter = .{ .out = &buffer };
             writer.add(verb);
             writer.add(self.tables[view].name.slice());
             try lines.line(0, false, writer.slice(), 0, 0);
-            if (options.summary orelse false) {
-                try lines.property(0, "Planning Time: 0.000 ms");
-                result.rowMut(result.row_count - 1)[0] = nameCell("Planning Time: 0.000 ms");
-            }
+            if (options.summary orelse false) try explainPlanning(&lines);
+            try self.explainDocument(result, options);
             self.outcome = .{ .command = .explain, .noop = true };
         }
 
@@ -34263,7 +34713,9 @@ pub fn Database(comptime config: Config) type {
             // one, and attaching it later keeps that.
             const no_inherit = switch (kind) {
                 .check => constraint != null and constraint.?.no_inherit,
-                .primary, .unique, .exclusion => key_parent == null,
+                // A partition's own constraint older than the parent's was
+                // attached to it.
+                .primary, .unique, .exclusion => key_parent == null or oid < key_parent.?.constraint,
                 .foreign => clone_parent == 0 and table.partition.bound == .none and table.relkind != 'p',
             };
             try sink.add(&.{
@@ -38144,6 +38596,7 @@ pub fn Database(comptime config: Config) type {
             var row_usage: B.ColumnUsage = .{ .table = alter.table };
             if (changes) self.rowTypeRoutines(source, &row_usage, snap);
             const row_routine = row_usage.row_routine_count != 0;
+            var last_rule: u32 = 0;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
@@ -38178,8 +38631,126 @@ pub fn Database(comptime config: Config) type {
                 if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
                     .detail("{f} depends on column {s} of {f}", .{ self.relationLabel(view), column_name, self.relationLabel(source) })
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                // reportDependentObjects names the dependents as they were
+                // created: a rule made before this view comes first.
+                try self.alterRuleCheck(slot, alter, &kept, &retyped, &last_rule, view.oid, snap);
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+            if (changes) try self.alterRuleCheck(slot, alter, &kept, &retyped, &last_rule, std.math.maxInt(u32), snap);
+        }
+
+        /// Rules older than OID `before` whose qualification or actions use
+        /// a column of `alter.table` this ALTER drops or retypes, with
+        /// alterViewCheck's outcomes: a rule depends on every column its
+        /// queries read or set (recordDependencyOnExpr over ev_action and
+        /// ev_qual), and CASCADE drops the rule alone.
+        noinline fn alterRuleCheck(self: *Self, slot: u16, alter: *const B.AlterTable, kept: *const [config.columns]bool, retyped: *const [config.columns]bool, last: *u32, before: u32, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            // The next rule by OID each time (`last`: the one checked before,
+            // which the statement's snapshot still sees when dropped): a
+            // dropped view takes its own rules along.
+            while (true) {
+                var next: ?usize = null;
+                for (self.objects.rules[0..self.objects.rules_end], 0..) |*rule, position| {
+                    if (!rule.live or !rule.stamp.visible(snap) or rule.oid <= last.* or rule.oid >= before) continue;
+                    if (next == null or rule.oid < self.objects.rules[next.?].oid) next = position;
+                }
+                const position = next orelse return;
+                const rule = &self.objects.rules[position];
+                last.* = rule.oid;
+                const owner = self.visibleTableSlot(rule.table_oid, snap) orelse continue;
+                if (self.tables[owner].pending_drop) continue;
+                var reads: B.ColumnUsage = .{ .table = alter.table };
+                try self.ruleColumnUsage(slot, position, owner, &reads, snap);
+                var dropped: ?usize = null;
+                for (0..source.column_count) |column| {
+                    if (!reads.used[column]) continue;
+                    if (retyped[column]) return self.raiseWith(error.UnsupportedStatement).message("cannot alter type of a column used by a view or rule", .{})
+                        .detail("rule {s} on {f} depends on column \"{s}\"", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]), source.columns[column].name.slice() }).raise();
+                    if (!kept[column] and dropped == null) dropped = column;
+                }
+                const column = dropped orelse continue;
+                const column_name = source.columns[column].name.slice();
+                if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
+                    .detail("rule {s} on {f} depends on column {s} of {f}", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]), column_name, self.relationLabel(source) })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("rule {s} on {f}", .{ rule.name.slice(), self.relationLabel(&self.tables[owner]) });
+                try self.dropObjectGone(slot, .rule, position, snap);
+            }
+        }
+
+        /// The columns of `usage.table` rule `position` (on table `owner`)
+        /// reads or sets.
+        fn ruleColumnUsage(self: *Self, slot: u16, position: usize, owner: usize, reads: *B.ColumnUsage, snap: Snapshot) Error!void {
+            const rule = &self.objects.rules[position];
+            const source = &self.tables[reads.table];
+            const depends = owner == reads.table or mentionsWord(rule.action.slice(), source.name.slice()) or mentionsWord(rule.where.slice(), source.name.slice());
+            if (!depends) return;
+            var where_buffer: [config.routine_bytes + 8]u8 = undefined;
+            if (rule.where.len != 0) {
+                const where = std.fmt.bufPrint(&where_buffer, "SELECT {s}", .{rule.where.slice()}) catch return error.TextCapacity;
+                try self.ruleTextUsage(slot, where, owner, reads, snap);
+            }
+            var action_copy: RC.Text = rule.action;
+            const action = action_copy.slice();
+            var statements: R.Statements = .{ .source = action };
+            while (try statements.next()) |span| try self.ruleTextUsage(slot, action[span.start..span.end], owner, reads, snap);
+        }
+
+        /// One query of a rule: its bound column references, the columns
+        /// its write assigns, and NEW / OLD of the rule's own table. A text
+        /// that no longer binds (its relations changed since) names only
+        /// the latter.
+        noinline fn ruleTextUsage(self: *Self, slot: u16, text: []const u8, owner: usize, reads: *B.ColumnUsage, snap: Snapshot) Error!void {
+            const mark = try self.nestedEnter(slot);
+            defer self.nestedLeave(slot, mark);
+            const pool = self.workspace.pool();
+            var parsed: A.Statement = undefined;
+            P.parseInto(text, pool, .{ .mode = .standard, .dialect = self.dialect }, &parsed) catch return;
+            if (owner == reads.table) for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind != .column) continue;
+                const table = &self.tables[owner];
+                // NEW / OLD alone or with a star: the whole row.
+                const whole = n.star or n.qualifier.len == 0;
+                const row = identName(text, if (n.qualifier.len == 0) n.name else n.qualifier);
+                if (!types.same(row.slice(), "new") and !types.same(row.slice(), "old")) continue;
+                const name = identName(text, n.name);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (whole or std.mem.eql(u8, column.name.slice(), name.slice())) reads.used[index] = true;
+                }
+            };
+            const expanded = expandRelations(self, &self.workspace, text, snap, &parsed, CO.bootstrap_role, &self.session) catch return;
+            if (parsed == .select) {
+                const top = parsed.select;
+                parsed = .{ .query = top };
+                pool.complex = true;
+            }
+            var frame: R.Frame = .{};
+            frame.variables.record_table = &self.tables[owner];
+            frame.variables.node_low = 0;
+            frame.variables.node_high = pool.len;
+            var context = self.bindContext(expanded, .standard, snap);
+            context.stored_source_start = text.len;
+            context.column_usage = reads;
+            context.variables = &frame.variables;
+            context.view_target = true;
+            context.describe_only = true;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            B.bindInto(&context, &parsed, &bound) catch return;
+            switch (bound) {
+                .insert => |*insert| if (insert.table == reads.table) {
+                    for (insert.mapping[0..insert.count]) |column| reads.used[column] = true;
+                    for (insert.values, 0..) |value, column| if (value != ast.none) {
+                        reads.used[column] = true;
+                    };
+                },
+                .update => |*update| if (update.table == reads.table) for (update.values, 0..) |value, column| if (value != ast.none) {
+                    reads.used[column] = true;
+                },
+                else => {},
             }
         }
 
@@ -46203,7 +46774,7 @@ pub fn Database(comptime config: Config) type {
                         },
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
-                            const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
+                            const namespace = (try self.tempQualifier(name.slice())) orelse namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             // The owner, or a role with pg_maintain's privileges.
                             if (!self.ownsNamespace(namespace, snap) and !self.catalog_objects.memberOf(self.session.role, CO.role_pg_maintain, true, snap))
@@ -47822,8 +48393,7 @@ pub fn Database(comptime config: Config) type {
 
         /// EXPLAIN EXECUTE (ExplainExecuteQuery): the prepared query is
         /// explained (with ANALYZE, run) as EXPLAIN of its text would be,
-        /// its parameters the arguments' values. EXPLAIN of anything but a
-        /// query is not supported here, as at the top level.
+        /// its parameters the arguments' values.
         fn explainPrepared(self: *Self, slot: u16, source: []const u8, command: anytype, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
             const state = self.sessionState();
             var params: B.Parameters = .{};
@@ -47832,16 +48402,18 @@ pub fn Database(comptime config: Config) type {
             var inner: A.Statement = undefined;
             try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
             switch (inner) {
-                .select, .query => {},
+                .select, .query, .insert, .update, .delete, .merge => {},
                 else => return error.UnsupportedStatement,
             }
+            var described = options;
+            described.tree = true;
             self.active_params = &params;
             self.session.params = @ptrCast(&self.param_values);
             defer {
                 self.active_params = null;
                 self.session.params = null;
             }
-            self.body(slot, text, &inner, snap, result, .{ .mode = mode, .explain = options }) catch |err| {
+            self.body(slot, text, &inner, snap, result, .{ .mode = mode, .explain = described }) catch |err| {
                 self.messages.position = 0;
                 return err;
             };
@@ -59020,6 +59592,9 @@ pub fn Database(comptime config: Config) type {
                 try pool.pushName(&columns, try self.viewTargetColumn(current, view, shape, ident, .insert), 0);
             }
             conflict.columns = columns;
+            for (pool.nodeListOf(conflict.limits)) |id| if (pool.nodes[id].a == ast.none) {
+                pool.nodes[id].name = try self.viewTargetColumn(current, view, shape, pool.nodes[id].name, .insert);
+            };
             for (pool.nodeListOf(conflict.expressions)) |id| {
                 try self.substituteExcluded(current, view, shape, id);
                 try self.substituteView(text, view, shape, names, id);
@@ -59564,6 +60139,10 @@ pub fn Database(comptime config: Config) type {
             defer self.routineContextLeave();
             if (retset) {
                 _ = self.returnQueryRows(frame, text, sink, columns, false) catch |err| {
+                    // inline_set_returning_function: a body it can inline
+                    // is checked against the call's column list there.
+                    const called = &self.objects.routines[routine];
+                    if (err == error.InvalidFunctionDefinition and !called.strict and inlineBody(called) != null) self.context_items[self.context_len - 1].kind = .sql_inlining;
                     self.routineContextCapture(err);
                     return err;
                 };
@@ -61690,14 +62269,16 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, .standard, snap);
             context.stored_source_start = source.len;
             context.describe_only=true;
+            // EXPLAIN of a write on a view: only its parameters' types.
+            context.view_target = top.explain != null;
             if (parsed.* == .select) context.user_type_catalog = &self.catalog_objects;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (top.explain != null) {
-                try self.validateExplain(&bound);
                 explainHeader(result);
+                if (!top.explain.?.json) result.column_types[0] = .text;
                 return;
             }
             result.clear(0);

@@ -1373,6 +1373,180 @@ fn round20Views() !void {
     try expect("select (select * from localtimestamp(3)) = localtimestamp(3), (select * from CURRENT_CATALOG) = current_database()", "t|t");
 }
 
+/// Round 21 (query lane): ON CONFLICT inference by operator class and
+/// collation (insert_conflict.sql).
+fn round21Arbiters() !void {
+    try run("CREATE TABLE ic21 (key int4, fruit text)");
+    try run("CREATE VIEW icv21 AS SELECT * FROM ic21");
+    try run("CREATE UNIQUE INDEX op21 ON ic21 (key, fruit text_pattern_ops)");
+    try run("CREATE UNIQUE INDEX coll21 ON ic21 (key, fruit COLLATE \"C\")");
+    try run("CREATE UNIQUE INDEX both21 ON ic21 (key, fruit COLLATE \"C\" text_pattern_ops)");
+    try run("CREATE UNIQUE INDEX expr21 ON ic21 (key, lower(fruit) COLLATE \"C\" text_pattern_ops)");
+    const missing = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (key) DO NOTHING", missing, null, null);
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (fruit) DO NOTHING", missing, null, null);
+    inline for (.{
+        "(key, fruit)",                                   "(fruit, key, fruit, key)",
+        "(lower(fruit), key, lower(fruit), key)",         "(key, fruit text_pattern_ops)",
+        "(key, fruit COLLATE \"C\")",                     "(fruit COLLATE \"C\" text_pattern_ops, key)",
+        "(lower(fruit) COLLATE \"C\", key, key)",         "(fruit, key, fruit text_pattern_ops, key)",
+        "(lower(fruit) COLLATE \"C\" text_pattern_ops, key, key)",
+    }) |target| {
+        inline for (.{ "ic21", "icv21" }) |relation|
+            try expect("EXPLAIN (COSTS OFF) INSERT INTO " ++ relation ++ " VALUES (0, 'Crowberry') ON CONFLICT " ++ target ++ " DO NOTHING", "Insert on ic21;  Conflict Resolution: NOTHING");
+    }
+    try expect("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (key, fruit) DO UPDATE SET fruit = excluded.fruit WHERE EXISTS (SELECT 1 FROM ic21 ii WHERE ii.key = excluded.key)", "Insert on ic21;  Conflict Resolution: UPDATE");
+    try run("DROP INDEX op21, coll21, both21, expr21");
+    // An attribute's operator class and collation match one index column.
+    try run("CREATE UNIQUE INDEX cross21 ON ic21 (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops)");
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) text_pattern_ops, upper(fruit) COLLATE \"C\") DO NOTHING", missing, null, null);
+    try fails("INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) text_pattern_ops, upper(fruit) COLLATE \"C\") DO NOTHING", missing, null, null);
+    try run("INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops) DO NOTHING");
+    try run("INSERT INTO ic21 VALUES (1, 'CROWBERRY') ON CONFLICT (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops) DO NOTHING");
+    try expect("SELECT * FROM ic21", "0|Crowberry");
+    try run("DROP INDEX cross21");
+    try run("CREATE UNIQUE INDEX key21 ON ic21 (key)");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) INSERT INTO ic21 VALUES (0, 'Bilberry') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE ic21.fruit != 'Lime' RETURNING *", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Insert\",\"Relation Name\":\"ic21\",\"Alias\":\"ic21\",\"Conflict Resolution\":\"UPDATE\"}}]");
+    try run("DROP TABLE ic21 CASCADE");
+}
+
+/// EXPLAIN names the statements that run: rules, families through views,
+/// MERGE families, prepared writes; nothing is executed.
+fn round21Explain() !void {
+    try run("CREATE TABLE b21 (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO b21 VALUES (1, 'x'), (2, 'y')");
+    try run("CREATE VIEW v21 AS SELECT * FROM b21 WHERE a > 0 OFFSET 0");
+    try run("CREATE RULE v21_i AS ON INSERT TO v21 DO INSTEAD INSERT INTO b21 VALUES (NEW.a, NEW.b) RETURNING *");
+    try run("CREATE RULE v21_u AS ON UPDATE TO v21 DO INSTEAD UPDATE b21 SET b = NEW.b WHERE a = OLD.a RETURNING NEW.*");
+    try run("CREATE RULE v21_d AS ON DELETE TO v21 DO INSTEAD DELETE FROM b21 WHERE a = OLD.a RETURNING OLD.*");
+    try run("CREATE VIEW w21 AS SELECT a, b AS bb FROM v21");
+    inline for (.{ "v21", "w21" }) |view| {
+        try expect("EXPLAIN (COSTS OFF) INSERT INTO " ++ view ++ " VALUES (3, 'z')", "Insert on b21");
+        try expect("EXPLAIN (COSTS OFF) UPDATE " ++ view ++ " SET a = 3 WHERE a = 2", "Update on b21");
+        try expect("EXPLAIN (COSTS OFF) DELETE FROM " ++ view ++ " WHERE a = 2", "Delete on b21");
+    }
+    try expect("SELECT * FROM b21 ORDER BY a", "1|x;2|y");
+    try run("DROP TABLE b21 CASCADE");
+    // Rules on a table: INSTEAD NOTHING, and an ALSO action's own plan.
+    try run("CREATE TABLE n21 (a int, b int)");
+    try run("CREATE TABLE l21 (t text)");
+    try run("CREATE RULE n21_i AS ON INSERT TO n21 DO INSTEAD NOTHING");
+    try run("CREATE RULE n21_u AS ON UPDATE TO n21 DO ALSO INSERT INTO l21 VALUES ('u')");
+    try expect("EXPLAIN (COSTS OFF) INSERT INTO n21 VALUES (1, 2)", "Query rewrites to nothing");
+    try expect("EXPLAIN (COSTS OFF) UPDATE n21 SET b = 6", "Insert on l21;;Update on n21");
+    try expect("SELECT count(*) FROM l21", "0");
+    try run("DROP TABLE n21, l21");
+    // An inherited target, directly and through ONLY, below a view.
+    try run("CREATE TABLE p21 (a int)");
+    try run("CREATE TABLE c21 () INHERITS (p21)");
+    try run("CREATE TABLE o21 (id int)");
+    try run("CREATE VIEW vp21 AS SELECT * FROM p21");
+    try run("CREATE VIEW vo21 AS SELECT * FROM ONLY p21");
+    try expect("EXPLAIN (COSTS OFF) UPDATE vp21 SET a = a + 1 FROM o21 WHERE a = id", "Update on p21;  Update on p21 p21_1;  Update on c21 p21_2");
+    try expect("EXPLAIN (COSTS OFF) UPDATE vo21 SET a = 1", "Update on p21");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM vp21", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Delete\",\"Relation Name\":\"p21\",\"Alias\":\"p21\",\"Target Tables\":[{\"Relation Name\":\"p21\",\"Alias\":\"p21_1\"},{\"Relation Name\":\"c21\",\"Alias\":\"p21_2\"}]}}]");
+    try run("DROP TABLE p21 CASCADE");
+    try run("CREATE TABLE m21 (tid int PRIMARY KEY) PARTITION BY LIST (tid)");
+    try run("CREATE TABLE m21p PARTITION OF m21 DEFAULT");
+    try expect("EXPLAIN (VERBOSE, COSTS OFF) MERGE INTO m21 t USING o21 s ON t.tid = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)", "Merge on m21;  Merge on m21p m21_1");
+    try run("DROP TABLE m21p");
+    try expect("EXPLAIN (VERBOSE, COSTS OFF) MERGE INTO m21 t USING o21 s ON t.tid = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)", "Merge on m21");
+    try run("DROP TABLE m21");
+    // EXECUTE of a write; FORMAT JSON of more than one node.
+    try run("INSERT INTO o21 VALUES (1), (2)");
+    try run("PREPARE i21(int) AS INSERT INTO o21 VALUES ($1)");
+    try run("PREPARE d21 AS DELETE FROM o21 WHERE id = 1");
+    try expect("EXPLAIN (COSTS OFF) EXECUTE i21(3)", "Insert on o21");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) EXECUTE d21", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Delete\",\"Relation Name\":\"o21\",\"Alias\":\"o21\"}}]");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) SELECT count(*) FROM o21", "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"o21\",\"Alias\":\"o21\"}]}}]");
+    try expect("SELECT * FROM o21 ORDER BY 1", "1;2");
+    // ANALYZE runs the write.
+    try run("EXPLAIN (ANALYZE, FORMAT JSON) DELETE FROM o21 WHERE id = 1");
+    try expect("SELECT * FROM o21", "2");
+    try run("INSERT INTO o21 VALUES (1)");
+    try run("DEALLOCATE i21");
+    try run("DEALLOCATE d21");
+    // A joined group that starts a wider group (join.sql).
+    try run("INSERT INTO o21 VALUES (3)");
+    try expect("SELECT t1.id, t2.id, t3.id, t5.id FROM o21 t1 LEFT JOIN (o21 t2 LEFT JOIN o21 t3 ON t2.id = t3.id) LEFT JOIN o21 t5 ON t2.id = t5.id + 1 ON t2.id = 2 ORDER BY 1", "1|2|2|1;2|2|2|1;3|2|2|1");
+    try run("DROP TABLE o21");
+}
+
+/// A window function's argument or ORDER BY read from an outer block
+/// (window.sql's run-condition cases).
+fn round21Windows() !void {
+    try run("CREATE TABLE e21 (empno int, salary int)");
+    try run("INSERT INTO e21 VALUES (1, 10), (2, 20), (3, 30)");
+    try expect("SELECT 1 FROM (SELECT ntile(e2.salary) OVER (PARTITION BY e1.empno) AS c FROM e21 e1, e21 e2 WHERE e1.empno = e2.empno) s WHERE s.c = 1", "1;1;1");
+    try expect("SELECT 1 FROM (SELECT ntile(s1.x) OVER () AS c FROM (SELECT (SELECT 1) AS x) AS s1) s WHERE s.c = 1", "1");
+    try expect("SELECT * FROM (SELECT empno, salary, count(random()) OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "3|30|1");
+    try expect("SELECT * FROM (SELECT empno, salary, count((SELECT 1)) OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "3|30|1");
+    try expect("SELECT count(*) FROM (SELECT empno, row_number() OVER (ORDER BY random()) c FROM e21) emp WHERE c < 3", "2");
+    inline for (.{ "random()", "(SELECT 1)" }) |argument| {
+        try expect("EXPLAIN (COSTS OFF) SELECT * FROM (SELECT empno, salary, count(" ++ argument ++ ") OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "Subquery Scan on emp;  Filter: (emp.c = 1);  ->  WindowAgg;        ->  Sort;              Sort Key: e21_1.empno DESC;              ->  Seq Scan on e21 e21_1");
+    }
+    try run("DROP TABLE e21");
+}
+
+/// Rules depend on the columns their queries read or set
+/// (returning.sql's DROP COLUMN ... CASCADE).
+fn round21RuleColumns() !void {
+    try run("CREATE TABLE f21 (f1 int, f2 text, f3 int DEFAULT 42, f4 int8 DEFAULT 99)");
+    try run("CREATE VIEW vo21 AS SELECT f1, f2 FROM f21");
+    try run("CREATE RULE vo21_i AS ON INSERT TO vo21 DO INSTEAD INSERT INTO f21 VALUES (new.*, 57)");
+    try run("CREATE VIEW j21 AS SELECT * FROM f21");
+    try run("CREATE RULE f21_d AS ON DELETE TO f21 DO INSTEAD UPDATE f21 SET f2 = f2 || ' (deleted)', f3 = -1 WHERE f1 = OLD.f1 RETURNING *");
+    try fails("ALTER TABLE f21 DROP COLUMN f3", "cannot drop column f3 of table f21 because other objects depend on it", null, "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("ALTER TABLE f21 DROP COLUMN f3 CASCADE");
+    try same(db.notice_record.text(.message), "drop cascades to 3 other objects");
+    try same(db.notice_record.text(.detail), "drop cascades to rule vo21_i on view vo21\ndrop cascades to view j21\ndrop cascades to rule f21_d on table f21");
+    try expect("SELECT count(*) FROM pg_rules WHERE rulename IN ('vo21_i', 'f21_d')", "0");
+    try run("INSERT INTO f21 VALUES (1, 'one')");
+    try expect("DELETE FROM f21 RETURNING *", "1|one|99");
+    try expect("SELECT * FROM vo21", "");
+    try run("DROP TABLE f21 CASCADE");
+    // The rule's own table: NEW / OLD in the qualification.
+    try run("CREATE TABLE q21 (a int, b int)");
+    try run("CREATE TABLE s21 (t text)");
+    try run("CREATE RULE q21_u AS ON UPDATE TO q21 WHERE new.b > 5 DO ALSO INSERT INTO s21 VALUES ('x')");
+    try fails("ALTER TABLE q21 ALTER COLUMN b TYPE int8", "cannot alter type of a column used by a view or rule", "rule q21_u on table q21 depends on column \"b\"", null);
+    try fails("ALTER TABLE q21 DROP COLUMN b", "cannot drop column b of table q21 because other objects depend on it", "rule q21_u on table q21 depends on column b of table q21", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("ALTER TABLE q21 DROP COLUMN a");
+    try run("UPDATE q21 SET b = 6");
+    try run("ALTER TABLE q21 DROP COLUMN b CASCADE");
+    try expect("SELECT count(*) FROM pg_rules WHERE rulename = 'q21_u'", "0");
+    try run("DROP TABLE q21, s21");
+}
+
+fn round21Catalog() !void {
+    // WITH queries are visible inside RETURNING's subqueries.
+    try run("CREATE TABLE r21 (a int, b text)");
+    try expect("WITH c AS (SELECT 7 AS n) INSERT INTO r21 VALUES (1, 'z') RETURNING b, (SELECT n FROM c)", "z|7");
+    try expect("WITH c AS (SELECT 7 AS n) UPDATE r21 SET b = 'y' RETURNING b, (SELECT max(n) FROM c)", "y|7");
+    try expect("WITH c AS (SELECT 7 AS n) DELETE FROM r21 RETURNING b, (SELECT n + a FROM c)", "y|8");
+    try run("DROP TABLE r21");
+    // kwlist.h through pg_get_keywords().
+    try expect("SELECT count(*) FROM pg_get_keywords()", "494");
+    try expect("SELECT * FROM pg_get_keywords() WHERE word IN ('abort', 'as', 'between', 'select') ORDER BY 1", "abort|U|t|unreserved|can be bare label;as|R|f|reserved|requires AS;between|C|t|unreserved (cannot be function or type name)|can be bare label;select|R|t|reserved|can be bare label");
+    // index_constraint_create: a key made on its own stays connoinherit when
+    // the parent's key adopts it; one made for the parent's is not.
+    try run("CREATE TABLE k21 (i int) PARTITION BY HASH (i)");
+    try run("CREATE TABLE k21a PARTITION OF k21 FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("CREATE TABLE k21b PARTITION OF k21 FOR VALUES WITH (MODULUS 2, REMAINDER 1)");
+    try run("ALTER TABLE k21a ADD PRIMARY KEY (i)");
+    try run("ALTER TABLE k21 ADD PRIMARY KEY (i)");
+    try expect("SELECT conname, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'p' AND conname LIKE 'k21%' ORDER BY 1", "k21_pkey|t|0|t;k21a_pkey|f|1|t;k21b_pkey|f|1|f");
+    try run("DROP TABLE k21");
+    // An inlined set-returning function's result type error.
+    try run("CREATE FUNCTION s21(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql IMMUTABLE");
+    try expect("SELECT * FROM s21(ARRAY['one', 'two']) AS t(f1 int, f2 text)", "1|one;2|two");
+    try fails("SELECT * FROM s21(ARRAY['one', 'two']) AS t(f1 point, f2 text)", "return type mismatch in function declared to return record", "Final statement returns integer instead of point at column 1.", null);
+    try same(db.messages.text(.context), "SQL function \"s21\" during inlining");
+    try run("DROP FUNCTION s21(anyarray)");
+    // REINDEX SCHEMA of the session's own temporary schema.
+    try fails("REINDEX SCHEMA nope21", "schema \"nope21\" does not exist", null, null);
+}
+
 pub fn main() !void {
     try round20Views();
     try round19RuleReturning();
@@ -1403,5 +1577,10 @@ pub fn main() !void {
     try mergePartialTriggers();
     try round17Views();
     try round18Views();
+    try round21Arbiters();
+    try round21Explain();
+    try round21Windows();
+    try round21RuleColumns();
+    try round21Catalog();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

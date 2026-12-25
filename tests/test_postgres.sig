@@ -2869,6 +2869,41 @@ fn functionCallRecovery() !void {
     try tags(try query(session, db, "SELECT 1"), "TDCZ");
 }
 
+/// exec_parse_message analyses the statement: PQprepare's Parse, with its
+/// Sync behind it, fails for one that does not parse or bind. In a pipeline
+/// the Describe or Bind that follows reports the error.
+fn preparedAnalysis() !void {
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{};
+    const s = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    s.* = .{};
+    try startup(s, db);
+    const cases = [_]struct { source: []const u8, code: []const u8 }{
+        .{ .source = "SELECT 1 + ", .code = "42601" },
+        .{ .source = "SELECT 4 AS ", .code = "42601" },
+        .{ .source = "SELECT * FROM absent", .code = "42P01" },
+        .{ .source = "SELECT 1", .code = "" },
+        .{ .source = "BEGIN", .code = "" },
+    };
+    for (cases) |case| {
+        const p = &struct { var static_fixture: Packet = undefined; }.static_fixture;
+        p.* = Packet.init('P');
+        p.string("");
+        p.string(case.source);
+        p.number16(0);
+        const length = p.slice().len;
+        p.append(&.{ 'S', 0, 0, 0, 4 });
+        const reply = try s.handle(db, p.bytes[0..p.len], &output);
+        try check(reply.consumed == length and !reply.close);
+        packets += 1;
+        if (case.code.len == 0) try tags(output[0..reply.written], "1") else try state(output[0..reply.written], case.code);
+        try sync(s, db);
+    }
+    try tags(try parse(s, db, "", "SELECT 1 + ", &.{}), "1");
+    try state(try describe(s, db, 'S', ""), "42601");
+    try sync(s, db);
+}
+
 pub fn main(init: std.process.Init) !void {
     try functionCallFrames();
     try functionCallRecovery();
@@ -2901,6 +2936,7 @@ pub fn main(init: std.process.Init) !void {
     try negativeCounts();
     try errorStates();
     try statementLifecycle();
+    try preparedAnalysis();
     try malformed();
     try authenticationContracts();
     try channelBindingContracts();
