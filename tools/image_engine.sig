@@ -168,6 +168,12 @@ const Static = struct {
     var line: gen.pipeline.Pipeline = undefined;
     var source: [limits.max_pixels * 3]f32 = undefined;
     var mask: [limits.max_pixels]u8 = undefined;
+    /// The picture that is worked on, as it came.
+    var whole: [limits.max_pixels * 3]u8 = undefined;
+    var whole_mask: [limits.max_pixels]u8 = undefined;
+    var far: [limits.max_pixels]u16 = undefined;
+    var options: Options = undefined;
+    var option_words: [4096]u8 = undefined;
     var rgba: [limits.max_pixels * 4]u8 = undefined;
     var file: [png.maxSize(limits.max_pixels / limits.min_side, limits.min_side) + limits.max_side * 8]u8 = undefined;
     var message: [320]u8 = undefined;
@@ -243,7 +249,17 @@ fn ready(job: *Job, which: usize) !void {
 
 // ── Pictures in ─────────────────────────────────────────────────────────────
 
-const Size = struct { wide: u32, high: u32 };
+const Size = struct {
+    wide: u32,
+    high: u32,
+
+    fn count(s: Size) usize {
+        return @as(usize, s.wide) * s.high;
+    }
+    fn is(s: Size, o: Size) bool {
+        return s.wide == o.wide and s.high == o.high;
+    }
+};
 
 /// The picture in `path` as RGB of the wanted size: its middle, in the
 /// wanted shape. With `like`, the picture must have exactly this size.
@@ -283,6 +299,64 @@ fn open(job: *const Job, path: []const u8, comptime what: []const u8, like: ?Siz
 
 // ── Runs ────────────────────────────────────────────────────────────────────
 
+/// The manifest's own options.
+const Options = struct {
+    shift: f64 = 3,
+    sampler: []const u8 = "",
+    schedule: []const u8 = "",
+    variation: f64 = 0,
+    variation_seed: f64 = 0,
+    /// `create`: made this much larger in a second pass.
+    larger: f64 = 1,
+    /// How much of the enlarged picture is drawn anew.
+    redraw: f64 = 0.4,
+    /// `inpaint`: only the marked place, enlarged.
+    closer: bool = false,
+};
+/// Whether every member of an object without inner ones is an option; the
+/// parser passes over others.
+fn known(object: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, object, i, '"')) |start| {
+        var end = start + 1;
+        while (end < object.len and object[end] != '"') end += if (object[end] == '\\') 2 else 1;
+        if (end >= object.len) return false;
+        i = end + 1;
+        while (i < object.len and std.ascii.isWhitespace(object[i])) i += 1;
+        if (i == object.len or object[i] != ':') continue;
+        for (std.meta.fieldNames(Options)) |name| {
+            if (std.mem.eql(u8, name, object[start + 1 .. end])) break;
+        } else return false;
+    }
+    return true;
+}
+const samplers = [_]struct { []const u8, limits.Sampler }{ .{ "Euler", .euler }, .{ "Euler a", .euler_a }, .{ "DPM++ 2M", .dpm_2m } };
+const spreads = [_]struct { []const u8, gen.schedule.Plan.Spread }{ .{ "Even", .even }, .{ "More at both ends", .ends } };
+
+/// The first is the usual one.
+fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
+    if (name.len == 0) return list[0][1];
+    for (list) |x| if (std.mem.eql(u8, x[0], name)) return x[1];
+    return null;
+}
+
+const Rect = struct { x: u32, y: u32, wide: u32, high: u32 };
+
+/// What is to be done, after all has been looked at.
+const Work = struct {
+    /// What the model paints.
+    size: Size,
+    wish: limits.Wish,
+    /// A second pass on an enlarged picture.
+    larger: ?Size = null,
+    redraw: f32 = 0,
+    /// The part of the painted picture that is the result; null: all.
+    cut: ?Rect = null,
+    /// The part of `Static.whole` that is worked on.
+    close: ?Rect = null,
+    whole: Size = .{ .wide = 0, .high = 0 },
+};
+
 fn work(job: *Job) !void {
     const r = job.run;
     const which = for (Static.manifest.models.slice(), 0..) |*m, i| {
@@ -294,49 +368,78 @@ fn work(job: *Job) !void {
     if (std.mem.trim(u8, r.negative, " \r\n\t").len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
     if (r.guidance) |g| if (g != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");
     if (r.references.n != 0) return job.refuse(.unsupported_option, "This model does not take further pictures.");
-    if (r.options.json.len != 0 and !std.mem.eql(u8, r.options.json, "{}")) return job.refuse(.unsupported_option, "This model has no further options.");
-    const steps = if (r.steps == 0) limits.usual_steps else r.steps;
-    if (steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model takes at most {d} steps.", .{limits.max_steps}));
+    const o = &Static.options;
+    o.* = .{};
+    if (r.options.json.len != 0) {
+        var room: media.Room = .{ .buf = &Static.option_words };
+        media.shape.parse(Options, o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
+        if (!known(r.options.json)) return job.refuse(.unsupported_option, "This model does not have one of the settings that were sent.");
+    }
+    var wish: limits.Wish = .{ .wide = 0, .high = 0, .variation_seed = 0 };
+    if (!(o.shift >= 1 and o.shift <= 12)) return job.refuse(.unsupported_option, "The shift lies between 1 and 12.");
+    if (!(o.variation >= 0 and o.variation <= 1)) return job.refuse(.unsupported_option, "The variation lies between 0 and 1.");
+    if (!(o.variation_seed >= 0 and o.variation_seed <= 0x1p53)) return job.refuse(.unsupported_option, "The variation's seed is a whole number.");
+    if (!(o.larger >= 1 and o.larger <= 4)) return job.refuse(.unsupported_option, "The picture can be made 1 to 4 times as large.");
+    if (!(o.redraw > 0 and o.redraw <= 1)) return job.refuse(.unsupported_option, "How much is drawn anew lies above 0 and is at most 1.");
+    if (o.larger != 1 and r.workflow != .create) return job.refuse(.unsupported_option, "The second pass that makes a picture larger is only for new pictures.");
+    if (o.closer and r.workflow != .inpaint) return job.refuse(.unsupported_option, "Working on the marked place alone needs a marked place.");
+    wish.variation = @floatCast(o.variation);
+    wish.variation_seed = @intFromFloat(o.variation_seed);
+    wish.sampler = choice(samplers, o.sampler) orelse return job.refuse(.unsupported_option, "The model has no such sampler.");
+    wish.plan = .{ .steps = if (r.steps == 0) limits.usual_steps else r.steps, .shift = @floatCast(o.shift), .spread = choice(spreads, o.schedule) orelse return job.refuse(.unsupported_option, "The model has no such schedule.") };
+    if (wish.plan.steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model takes at most {d} steps.", .{limits.max_steps}));
     if (r.count == 0 or r.count > max_count) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This engine makes 1 to {d} pictures at a time.", .{max_count}));
-    if (std.mem.trim(u8, r.prompt, " \r\n\t").len == 0 and r.workflow != .transform) return job.refuse(.input_invalid, "There are no words that say what to make.");
+    if (std.mem.trim(u8, r.prompt, " \r\n\t").len == 0 and (r.workflow == .create or r.workflow == .inpaint)) return job.refuse(.input_invalid, "There are no words that say what to make.");
     if (r.prompt.len > gen.text.max_prompt / 2) return job.refuse(.input_too_large, "The text is too long for a picture.");
-    var size: Size = .{ .wide = if (r.width == 0) 1024 else r.width, .high = if (r.height == 0) 1024 else r.height };
-    var strength: f32 = 1;
     if (r.workflow != .create) {
         if (r.source.len == 0) return job.refuse(.input_invalid, "There is no picture to start from.");
-        const s = r.strength orelse if (r.workflow == .inpaint) 1 else m.strength;
+        const s = r.strength orelse if (r.workflow == .transform) m.strength else 1;
         if (!(s > 0 and s <= 1)) return job.refuse(.unsupported_option, "The strength lies above 0 and is at most 1.");
-        strength = @floatCast(s);
+        wish.strength = @floatCast(s);
+        wish.source = &Static.source;
     }
-    var before: Size = undefined;
-    if (r.workflow == .inpaint) {
-        if (r.mask.len == 0) return job.refuse(.input_invalid, "The place to change is not marked.");
-        before = try open(job, r.source, "The picture", null, null, &.{}, null);
-        _ = try open(job, r.mask, "The mask", before, null, &.{}, null);
-        // The nearest size the model can make.
-        size = .{ .wide = (before.wide + limits.grid / 2) / limits.grid * limits.grid, .high = (before.high + limits.grid / 2) / limits.grid * limits.grid };
-        if (!limits.sizeFits(size.wide, size.high)) return job.refuse(if (@min(size.wide, size.high) < limits.min_side) .input_invalid else .input_too_large, "The picture's size is not one this model can work on. Resize it first.");
-    }
-    if (!limits.sizeFits(size.wide, size.high)) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model makes pictures with sides of {d} to {d} pixels in steps of {d}, and at most {d} pixels in all.", .{ limits.min_side, limits.max_side, limits.grid, limits.max_pixels }));
-    const count = @as(usize, size.wide) * size.high;
+    if (r.workflow == .inpaint and r.mask.len == 0) return job.refuse(.input_invalid, "The place to change is not marked.");
     var cropped = false;
-    if (r.workflow != .create) {
-        _ = try open(job, r.source, "The picture", null, size, Static.rgba[0 .. count * 3], &cropped);
-        for (Static.source[0 .. count * 3], Static.rgba[0 .. count * 3]) |*x, b| x.* = @as(f32, @floatFromInt(b)) / 127.5 - 1;
+    var todo: Work = .{ .size = .{ .wide = if (r.width == 0) 1024 else r.width, .high = if (r.height == 0) 1024 else r.height }, .wish = wish, .redraw = @floatCast(o.redraw) };
+    switch (r.workflow) {
+        .create, .transform => {
+            const most = @min(limits.max_pixels, if (m.max_pixels == 0) limits.usual_pixels else m.max_pixels);
+            if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > most) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model makes pictures with sides of {d} to {d} pixels in steps of {d}, and at most {d} pixels in all.", .{ limits.min_side, limits.max_side, limits.grid, most }) catch unreachable);
+            if (r.workflow == .create and o.larger > 1) {
+                todo.larger = try enlarged(job, todo.size, o.larger);
+            }
+            if (r.workflow == .transform) {
+                _ = try open(job, r.source, "The picture", null, todo.size, Static.rgba[0 .. todo.size.count() * 3], &cropped);
+                floats(Static.rgba[0 .. todo.size.count() * 3], &Static.source);
+            }
+        },
+        .upscale => {
+            const from = try open(job, r.source, "The picture", null, null, &.{}, null);
+            const s = r.scale orelse 2;
+            if (!(s >= 1 and s <= 8)) return job.refuse(.unsupported_option, "A picture can be made 1 to 8 times as large.");
+            todo.size = try enlarged(job, from, s);
+            // Its whole, so its shape may give way by some pixels.
+            _ = try open(job, r.source, "The picture", null, todo.size, Static.rgba[0 .. todo.size.count() * 3], null);
+            floats(Static.rgba[0 .. todo.size.count() * 3], &Static.source);
+            todo.wish.first = redrawn(todo.redraw);
+            todo.wish.parts = true;
+            todo.wish.light = true;
+        },
+        .inpaint, .extend => {
+            const own = try open(job, r.source, "The picture", null, null, &.{}, null);
+            if (own.count() > limits.max_pixels or own.wide > 1 << 14 or own.high > 1 << 14) return job.refuse(.input_too_large, "The picture is larger than this model can work on. Make it smaller first.");
+            todo.whole = own;
+            _ = try open(job, r.source, "The picture", null, own, Static.whole[0 .. own.count() * 3], null);
+            if (r.workflow == .extend) try extension(job, &todo) else try marked(job, &todo, o.closer);
+            todo.wish.mask = &Static.mask;
+        },
+        else => unreachable,
     }
-    if (r.workflow == .inpaint) {
-        _ = try open(job, r.mask, "The mask", before, size, Static.rgba[0 .. count * 3], null);
-        var any = false;
-        for (Static.mask[0..count], 0..) |*x, i| {
-            const c = Static.rgba[i * 3 ..][0..3];
-            x.* = if (@as(u32, c[0]) + c[1] + c[2] >= 3 * 128) 255 else 0;
-            any = any or x.* != 0;
-        }
-        if (!any) return job.refuse(.input_invalid, "The place to change is not marked.");
-    }
+    todo.wish.wide = todo.size.wide;
+    todo.wish.high = todo.size.high;
     try ready(job, which);
     if (cropped) try say(.{ .note = .{ .id = r.id, .text = "The picture had another shape: its edges were left out." } });
-    make(job, size, steps, strength) catch |err| switch (err) {
+    make(job, &todo) catch |err| switch (err) {
         error.OutOfMemory => {
             loaded.drop();
             return job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for this size.");
@@ -355,7 +458,110 @@ fn work(job: *Job) !void {
     };
 }
 
-fn make(job: *Job, size: Size, steps: u32, strength: f32) !void {
+fn floats(from: []const u8, to: []f32) void {
+    for (from, to[0..from.len]) |b, *x| x.* = @as(f32, @floatFromInt(b)) / 127.5 - 1;
+}
+fn onGrid(x: u32) u32 {
+    return @max(limits.min_side, (x + limits.grid - 1) / limits.grid * limits.grid);
+}
+/// Noise that hides what an enlarged picture lacks, by how much of it is to
+/// be drawn anew.
+fn redrawn(share: f32) f32 {
+    return 0.25 + 0.7 * share;
+}
+
+fn enlarged(job: *Job, from: Size, times: f64) !Size {
+    var to: [2]f64 = undefined;
+    for (&to, [_]u32{ from.wide, from.high }) |*x, side| x.* = @round(@as(f64, @floatFromInt(side)) * times / limits.grid) * limits.grid;
+    if (to[0] > limits.max_side or to[1] > limits.max_side) return job.refuse(.input_too_large, std.fmt.bufPrint(&Static.message, "The result would have {d:.0} x {d:.0} pixels, and this model makes at most {d} on a side. Choose a smaller factor.", .{ to[0], to[1], limits.max_side }) catch unreachable);
+    if (to[0] < limits.min_side or to[1] < limits.min_side) return job.refuse(.input_invalid, std.fmt.comptimePrint("The result would be too small for this model: it needs at least {d} pixels on a side.", .{limits.min_side}));
+    return .{ .wide = @intFromFloat(to[0]), .high = @intFromFloat(to[1]) };
+}
+
+/// The picture with room around it, and what is new marked as to be changed.
+fn extension(job: *Job, todo: *Work) !void {
+    const r = job.run;
+    const own = todo.whole;
+    inline for (.{ r.left, r.top, r.right, r.bottom }) |x| if (x > limits.max_side) return job.refuse(.input_too_large, "The result would be larger than this model can make.");
+    if (r.left + r.top + r.right + r.bottom == 0) return job.refuse(.input_invalid, "There is no side to extend.");
+    const end: Size = .{ .wide = own.wide + r.left + r.right, .high = own.high + r.top + r.bottom };
+    todo.size = .{ .wide = onGrid(end.wide), .high = onGrid(end.high) };
+    if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > limits.usual_pixels) return job.refuse(.input_too_large, "The result would be larger than this model can make.");
+    todo.cut = .{ .x = 0, .y = 0, .wide = end.wide, .high = end.high };
+    for (0..todo.size.high) |y| for (0..todo.size.wide) |x| {
+        const inside = x >= r.left and x < r.left + own.wide and y >= r.top and y < r.top + own.high;
+        const i = y * todo.size.wide + x;
+        Static.mask[i] = if (inside or x >= end.wide or y >= end.high) 0 else 255;
+        const from = (@min(y -| r.top, own.high - 1) * @as(usize, own.wide) + @min(x -| r.left, own.wide - 1)) * 3;
+        floats(Static.whole[from..][0..3], Static.source[i * 3 ..][0..3]);
+    };
+}
+
+fn marked(job: *Job, todo: *Work, closer: bool) !void {
+    const own = todo.whole;
+    _ = try open(job, job.run.mask, "The mask", own, own, Static.rgba[0 .. own.count() * 3], null);
+    var low: [2]u32 = .{ own.wide, own.high };
+    var high: [2]u32 = .{ 0, 0 };
+    for (0..own.high) |y| for (0..own.wide) |x| {
+        const c = Static.rgba[(y * own.wide + x) * 3 ..][0..3];
+        const on = @as(u32, c[0]) + c[1] + c[2] >= 3 * 128;
+        Static.whole_mask[y * own.wide + x] = if (on) 255 else 0;
+        if (on) for ([_]usize{ x, y }, 0..) |v, k| {
+            low[k] = @min(low[k], @as(u32, @intCast(v)));
+            high[k] = @max(high[k], @as(u32, @intCast(v)) + 1);
+        };
+    };
+    if (high[0] == 0) return job.refuse(.input_invalid, "The place to change is not marked.");
+    if (closer) enlarge: {
+        // The place and as much around it as shows where it belongs.
+        const around = @max(64, @max(high[0] - low[0], high[1] - low[1]));
+        const x = low[0] -| around;
+        const y = low[1] -| around;
+        const box: Rect = .{ .x = x, .y = y, .wide = @min(own.wide, high[0] + around) - x, .high = @min(own.high, high[1] + around) - y };
+        const grown = std.math.clamp(@sqrt(1024 * 1024 / (@as(f64, @floatFromInt(box.wide)) * @as(f64, @floatFromInt(box.high)))), 1, 4);
+        // A large place gains nothing, and all of the picture tells more.
+        if (grown < 1.5 and own.count() <= limits.usual_pixels) break :enlarge;
+        var side: [2]u32 = undefined;
+        for (&side, [_]u32{ box.wide, box.high }) |*to, from| to.* = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(from)) * grown / limits.grid) * limits.grid, limits.min_side, limits.max_side));
+        todo.size = .{ .wide = side[0], .high = side[1] };
+        todo.close = box;
+        // The soft edge is as wide in the picture as without.
+        todo.wish.join.soft = @intFromFloat(@round(@as(f64, @floatFromInt(todo.wish.join.soft)) * grown));
+        const n = @as(usize, box.wide) * box.high;
+        for (0..box.high) |v| @memcpy(Static.rgba[v * box.wide * 3 ..][0 .. box.wide * 3], Static.whole[((box.y + v) * own.wide + box.x) * 3 ..][0 .. box.wide * 3]);
+        const big = Static.file[0 .. todo.size.count() * 3];
+        try scale(job, Static.rgba[0 .. n * 3], .{ .wide = box.wide, .high = box.high }, big, todo.size);
+        floats(big, &Static.source);
+        for (0..todo.size.high) |v| for (0..todo.size.wide) |u| {
+            Static.mask[v * todo.size.wide + u] = Static.whole_mask[(box.y + v * box.high / todo.size.high) * own.wide + box.x + u * box.wide / todo.size.wide];
+        };
+        return;
+    }
+    todo.size = .{ .wide = onGrid(own.wide), .high = onGrid(own.high) };
+    if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > limits.usual_pixels) return job.refuse(.input_too_large, "The picture is larger than this model can work on as a whole. Make it smaller first, or work on the marked place alone.");
+    todo.cut = .{ .x = 0, .y = 0, .wide = own.wide, .high = own.high };
+    for (0..todo.size.high) |y| for (0..todo.size.wide) |x| {
+        const from = @min(y, own.high - 1) * @as(usize, own.wide) + @min(x, own.wide - 1);
+        const i = y * todo.size.wide + x;
+        floats(Static.whole[from * 3 ..][0..3], Static.source[i * 3 ..][0..3]);
+        Static.mask[i] = if (x < own.wide and y < own.high) Static.whole_mask[from] else 0;
+    };
+}
+
+fn scale(job: *const Job, in: []const u8, from: Size, out: []u8, to: Size) !void {
+    if (from.is(to)) return @memcpy(out, in);
+    const memory = System.take(bicubic.workBytes(from.wide, from.high, to.wide, to.high)) catch return job.refuse(.out_of_memory, "There is not enough memory to change the size of the picture.");
+    defer System.give(memory);
+    try bicubic.resize(in, from.wide, from.high, out, to.wide, to.high, @alignCast(memory));
+}
+
+/// The colours of RGBA pixels, moved together at the front.
+fn threes(count: usize) []u8 {
+    for (0..count) |i| Static.rgba[i * 3 ..][0..3].* = Static.rgba[i * 4 ..][0..3].*;
+    return Static.rgba[0 .. count * 3];
+}
+
+fn make(job: *Job, todo: *const Work) !void {
     const r = job.run;
     const line = &Static.line;
     line.d.stop = .{ .context = job, .requested = &Job.stop };
@@ -368,47 +574,108 @@ fn make(job: *Job, size: Size, steps: u32, strength: f32) !void {
     };
     std.debug.print("image_engine: read {d} tokens in {d} ms\n", .{ line.id_count, (now() - read_from) / std.time.ns_per_ms });
     if (cut) try say(.{ .note = .{ .id = r.id, .text = "The text is longer than the model reads: its end was left out." } });
-    var path: [2048]u8 = undefined;
     for (0..r.count) |i| {
         const item: u32 = @intCast(i + 1);
-        const seed = r.seed +% i;
-        const from = now();
-        try line.begin(.{
-            .wide = size.wide,
-            .high = size.high,
-            .steps = steps,
-            .seed = seed,
-            .source = if (r.workflow == .create) null else &Static.source,
-            .strength = strength,
-            .mask = if (r.workflow == .inpaint) &Static.mask else null,
-        });
-        const all = line.steps();
-        try job.progress("making", 0, all, item);
-        for (0..all) |s| {
-            const start = now();
-            const before = .{ line.d.waited, line.d.copied };
-            try line.step(s);
-            const whole = now() - start;
-            const card_ns = line.d.waited - before[0];
-            const copy_ns = line.d.copied - before[1];
-            std.debug.print("image_engine: step {d}: {d} ms; waited for the card {d}, copied {d}, processor {d}\n", .{ s + 1, whole / std.time.ns_per_ms, card_ns / std.time.ns_per_ms, copy_ns / std.time.ns_per_ms, (whole -| card_ns -| copy_ns) / std.time.ns_per_ms });
-            try job.progress("making", s + 1, all, item);
-            if (r.preview and s + 1 < all) {
-                const g = line.glance(s, &Static.rgba);
-                const name = std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>2}.png", .{ r.out, item, s + 1 }) catch return job.refuse(.internal, "The folder's name is too long.");
-                try save(job, name, g.wide, g.high);
-                try say(.{ .preview = .{ .id = r.id, .item = item, .path = name } });
-            }
+        var wish = todo.wish;
+        wish.seed = r.seed +% i;
+        var drawn: Drawn = .{ .item = item };
+        if (todo.larger) |_| {
+            var room: [gen.schedule.max_steps + 1]f32 = undefined;
+            drawn.all = wish.plan.from(redrawn(todo.redraw), &room).len - 1;
         }
-        const made = now();
-        job.told_ns = 0;
-        try job.progress("decoding", 0, 0, item);
-        try line.finish(&Static.rgba);
+        try draw(job, wish, &drawn);
+        var size = todo.size;
+        if (todo.larger) |to| {
+            const big = Static.file[0 .. to.count() * 3];
+            try scale(job, threes(size.count()), size, big, to);
+            floats(big, &Static.source);
+            wish.wide = to.wide;
+            wish.high = to.high;
+            wish.source = &Static.source;
+            wish.first = redrawn(todo.redraw);
+            wish.parts = true;
+            wish.light = true;
+            drawn.all = 0;
+            try draw(job, wish, &drawn);
+            size = to;
+        }
+        if (todo.cut) |c| {
+            for (0..c.high) |y| std.mem.copyForwards(u8, Static.rgba[y * c.wide * 4 ..][0 .. c.wide * 4], Static.rgba[((c.y + y) * size.wide + c.x) * 4 ..][0 .. c.wide * 4]);
+            size = .{ .wide = c.wide, .high = c.high };
+        }
+        if (todo.close) |box| {
+            try putBack(job, todo, box);
+            size = todo.whole;
+        }
+        var path: [2048]u8 = undefined;
         const name = std.fmt.bufPrint(&path, "{s}\\{d}.png", .{ r.out, item }) catch return job.refuse(.internal, "The folder's name is too long.");
         try save(job, name, size.wide, size.high);
-        std.debug.print("image_engine: {d}x{d}, {d} steps in {d} ms, decoded in {d} ms, at most {d} MB\n", .{ size.wide, size.high, all, (made - from) / std.time.ns_per_ms, (now() - made) / std.time.ns_per_ms, line.d.peak >> 20 });
-        try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = name, .seed = seed } });
+        try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = name, .seed = wish.seed } });
     }
+}
+
+/// The place that was worked on enlarged, back in the picture. It goes over
+/// into what was there within the soft edge.
+fn putBack(job: *const Job, todo: *const Work, box: Rect) !void {
+    const own = todo.whole;
+    const small = Static.file[0 .. @as(usize, box.wide) * box.high * 3];
+    try scale(job, threes(todo.size.count()), todo.size, small, .{ .wide = box.wide, .high = box.high });
+    const far = Static.far[0..own.count()];
+    for (far, Static.whole_mask[0..own.count()]) |*f, x| f.* = if (x != 0) 0 else 60000;
+    limits.distances(far, own.wide);
+    const edge = @as(f32, @floatFromInt(todo.wish.join.soft * gen.vae.factor * box.wide)) / @as(f32, @floatFromInt(todo.size.wide));
+    for (0..own.high) |y| for (0..own.wide) |x| {
+        const i = y * own.wide + x;
+        var c = Static.whole[i * 3 ..][0..3].*;
+        const share = 1 - limits.smooth(@as(f32, @floatFromInt(far[i])) / 3 / edge);
+        if (share > 0 and x >= box.x and x < box.x + box.wide and y >= box.y and y < box.y + box.high) {
+            for (&c, small[((y - box.y) * box.wide + x - box.x) * 3 ..][0..3]) |*was, new| was.* = @intFromFloat(@round(@as(f32, @floatFromInt(was.*)) * (1 - share) + @as(f32, @floatFromInt(new)) * share));
+        }
+        Static.rgba[i * 4 ..][0..4].* = .{ c[0], c[1], c[2], 255 };
+    };
+}
+
+const Drawn = struct {
+    item: u32,
+    /// Steps done, and how many follow after this pass.
+    done: usize = 0,
+    all: usize = 0,
+};
+
+/// One pass of the model; the picture is in `Static.rgba`.
+fn draw(job: *Job, wish: limits.Wish, drawn: *Drawn) !void {
+    const r = job.run;
+    const line = &Static.line;
+    const item = drawn.item;
+    const from = now();
+    // A large picture takes a moment to read.
+    if (drawn.done == 0) try job.progress("making", 0, 0, item);
+    try line.begin(wish);
+    const own = line.steps();
+    const all = drawn.done + own + drawn.all;
+    var path: [2048]u8 = undefined;
+    for (0..own) |s| {
+        const start = now();
+        const before = .{ line.d.waited, line.d.copied };
+        try line.step(s);
+        drawn.done += 1;
+        const whole = now() - start;
+        const card_ns = line.d.waited - before[0];
+        const copy_ns = line.d.copied - before[1];
+        std.debug.print("image_engine: step {d}: {d} ms; waited for the card {d}, copied {d}, processor {d}\n", .{ drawn.done, whole / std.time.ns_per_ms, card_ns / std.time.ns_per_ms, copy_ns / std.time.ns_per_ms, (whole -| card_ns -| copy_ns) / std.time.ns_per_ms });
+        try job.progress("making", drawn.done, all, item);
+        if (r.preview and drawn.done < all) {
+            const g = line.glance(&Static.rgba);
+            const name = std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>2}.png", .{ r.out, item, drawn.done }) catch return job.refuse(.internal, "The folder's name is too long.");
+            try save(job, name, g.wide, g.high);
+            try say(.{ .preview = .{ .id = r.id, .item = item, .path = name } });
+        }
+    }
+    const made = now();
+    job.told_ns = 0;
+    try job.progress(if (drawn.all == 0) "decoding" else "enlarging", 0, 0, item);
+    try line.finish(&Static.rgba);
+    std.debug.print("image_engine: {d}x{d}, {d} steps in {d} ms, decoded in {d} ms, at most {d} MB\n", .{ wish.wide, wish.high, own, (made - from) / std.time.ns_per_ms, (now() - made) / std.time.ns_per_ms, line.d.peak >> 20 });
 }
 
 fn save(job: *const Job, path: []const u8, wide: usize, high: usize) !void {
