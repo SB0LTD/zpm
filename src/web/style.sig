@@ -666,6 +666,10 @@ pub const Ctx = struct {
     parent: *const Style = &initial,
     current: Color = black,
     dark: bool = false,
+    /// Letters are so much larger than the page wants them, and the pixel
+    /// of the moment with them.
+    letters: f32 = 1,
+    unit: f32 = 1,
 };
 
 /// Whether a declaration makes sense, for @supports and CSS.supports().
@@ -792,11 +796,11 @@ fn dim(s: []const u8, c: *Ctx) ?Len {
     if (u.len == 0) return .{ .kind = .number, .px = x };
     if (u[0] == '%') return if (u.len == 1) .{ .pct = x } else null;
     const units = [_]struct { []const u8, f32 }{
-        .{ "px", 1 },                     .{ "em", c.em },        .{ "rem", c.rem },      .{ "vw", c.vw / 100 },  .{ "vh", c.vh / 100 },
+        .{ "px", c.unit },                .{ "em", c.em },        .{ "rem", c.rem },      .{ "vw", c.vw / 100 },  .{ "vh", c.vh / 100 },
         .{ "dvh", c.vh / 100 },           .{ "svh", c.vh / 100 }, .{ "lvh", c.vh / 100 }, .{ "dvw", c.vw / 100 }, .{ "svw", c.vw / 100 },
         .{ "vmin", @min(c.vw, c.vh) / 100 }, .{ "vmax", @max(c.vw, c.vh) / 100 },        .{ "ch", c.ch },        .{ "ex", c.em * 0.5 },
-        .{ "pt", 4.0 / 3.0 },             .{ "pc", 16 },          .{ "in", 96 },          .{ "cm", 96.0 / 2.54 },   .{ "mm", 96.0 / 25.4 },
-        .{ "lh", c.lh },                  .{ "q", 96.0 / 101.6 },   .{ "vi", c.vw / 100 },  .{ "vb", c.vh / 100 },  .{ "cqw", c.vw / 100 },
+        .{ "pt", c.unit * 4.0 / 3.0 },    .{ "pc", c.unit * 16 }, .{ "in", c.unit * 96 }, .{ "cm", c.unit * 96.0 / 2.54 }, .{ "mm", c.unit * 96.0 / 25.4 },
+        .{ "lh", c.lh },                  .{ "q", c.unit * 96.0 / 101.6 },   .{ "vi", c.vw / 100 },  .{ "vb", c.vh / 100 },  .{ "cqw", c.vw / 100 },
         .{ "cqi", c.vw / 100 },           .{ "cqh", c.vh / 100 }, .{ "lvw", c.vw / 100 }, .{ "rlh", c.rem * 1.2 },
     };
     for (units) |q| if (is(u, q[0])) return .{ .px = x * q[1] };
@@ -934,6 +938,7 @@ fn size(s: []const u8, c: *Ctx) ?Len {
 
 pub fn color(s0: []const u8, c: *const Ctx) ?Color {
     const s = trim(s0);
+    if (css.tooNested(s)) return null;
     if (is(s, "currentcolor")) return c.current;
     const f = call(s) orelse {
         const system = [_]struct { []const u8, u32, u32 }{ .{ "canvas", 0xFFFFFF, 0x121212 }, .{ "canvastext", 0, 0xFFFFFF }, .{ "linktext", 0x0000EE, 0x9E9EFF }, .{ "buttonface", 0xEFEFEF, 0x6B6B6B }, .{ "buttontext", 0, 0xFFFFFF }, .{ "field", 0xFFFFFF, 0x3B3B3B }, .{ "fieldtext", 0, 0xFFFFFF }, .{ "graytext", 0x808080, 0x808080 }, .{ "highlight", 0x3390FF, 0x3390FF }, .{ "highlighttext", 0xFFFFFF, 0xFFFFFF }, .{ "accentcolor", 0x0075FF, 0x0075FF }, .{ "buttonborder", 0x767676, 0x858585 } };
@@ -1635,7 +1640,7 @@ const TrackList = struct {
     names: [64]Name = undefined,
     n_names: usize = 0,
     out: Tracks = .{},
-    fn read(l: *TrackList, s: []const u8, c: *Ctx) bool {
+    fn read(l: *TrackList, s: []const u8, c: *Ctx, again: bool) bool {
         var w = words(s);
         while (w.next()) |x| {
             if (x[0] == '[') {
@@ -1647,19 +1652,20 @@ const TrackList = struct {
                 continue;
             }
             if (call(x)) |f| if (is(f.name, "repeat")) {
+                if (again) return false; // (not in each other, says the standard)
                 const e = findAny(f.args, 0, ",");
                 if (e >= f.args.len) return false;
                 const many = trim(f.args[0..e]);
                 const what = trim(f.args[e + 1 ..]);
                 if (is(many, "auto-fill") or is(many, "auto-fit")) {
                     const from = l.n;
-                    if (!l.read(what, c)) return false;
+                    if (!l.read(what, c, true)) return false;
                     l.out.auto_at = @intCast(from);
                     l.out.auto_n = @intCast(l.n - from);
                     l.out.auto_fit = is(many, "auto-fit");
                 } else {
                     const k: usize = @intFromFloat(std.math.clamp(number(many) orelse return false, 1, 128));
-                    for (0..k) |_| if (!l.read(what, c)) return false;
+                    for (0..k) |_| if (!l.read(what, c, true)) return false;
                 }
                 continue;
             };
@@ -1673,7 +1679,7 @@ const TrackList = struct {
 fn tracks(s: []const u8, c: *Ctx) error{OutOfMemory}!?Tracks {
     if (is(s, "none")) return Tracks{};
     var l = TrackList{};
-    if (!l.read(s, c)) return null;
+    if (!l.read(s, c, false)) return null;
     const t = try c.a.alloc(Track, l.n);
     @memcpy(t, l.t[0..l.n]);
     const m = try c.a.alloc(Name, l.n_names);
@@ -1742,7 +1748,9 @@ fn clipPath(s: []const u8, c: *Ctx) error{OutOfMemory}!?Clip {
 }
 fn fontSize(s: []const u8, c: *Ctx) ?f32 {
     const p = c.parent.size;
-    if (word(f32, s, .{ .{ "xx-small", 9 }, .{ "x-small", 10 }, .{ "small", 13 }, .{ "medium", 16 }, .{ "large", 18 }, .{ "x-large", 24 }, .{ "xx-large", 32 }, .{ "xxx-large", 48 } })) |x| return x;
+    if (word(f32, s, .{ .{ "xx-small", 9 }, .{ "x-small", 10 }, .{ "small", 13 }, .{ "medium", 16 }, .{ "large", 18 }, .{ "x-large", 24 }, .{ "xx-large", 32 }, .{ "xxx-large", 48 } })) |x| return x * c.letters;
+    c.unit = c.letters;
+    defer c.unit = 1;
     if (is(s, "smaller")) return p / 1.2;
     if (is(s, "larger")) return p * 1.2;
     const l = length(s, c) orelse return null;
@@ -1751,6 +1759,8 @@ fn fontSize(s: []const u8, c: *Ctx) ?f32 {
 }
 fn lineHeight(s: []const u8, c: *Ctx) ?Len {
     if (is(s, "normal")) return .{ .kind = .normal };
+    c.unit = c.letters;
+    defer c.unit = 1;
     const l = dim(s, c) orelse return null;
     if (l.kind == .number) return l;
     return .{ .px = l.or0(c.em) };
@@ -1767,7 +1777,7 @@ fn weight(s: []const u8, c: *Ctx) ?f32 {
 fn font(o: *Style, s: []const u8, c: *Ctx) bool {
     if (word(bool, s, .{ .{ "caption", true }, .{ "menu", true }, .{ "icon", true }, .{ "message-box", true }, .{ "small-caption", true }, .{ "status-bar", true } }) != null) {
         o.family = "system-ui";
-        o.size = 13.333;
+        o.size = 13.333 * c.letters;
         return true;
     }
     var w = words(s);
@@ -1809,6 +1819,7 @@ pub fn displayOf(s: []const u8) ?Display {
 
 /// Puts a value into the style; false when it makes no sense there.
 pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool {
+    if (css.tooNested(v)) return false;
     // Words that every property knows
     const how = word(u8, v, .{ .{ "inherit", 1 }, .{ "initial", 2 }, .{ "unset", 3 }, .{ "revert", 3 }, .{ "revert-layer", 3 } }) orelse 0;
     if (how > 0) {

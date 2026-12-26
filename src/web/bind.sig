@@ -438,9 +438,15 @@ pub fn order(a: *Node, b: *Node) i32 {
         p = p.parent orelse return -1;
         q = q.parent orelse return 1;
     }
-    x = p;
-    while (x) |y| : (x = y.next) if (y == q) return -1;
-    return 1;
+    const p0 = p;
+    const q0 = q;
+    // From both at once: it takes as long as they are apart.
+    while (true) {
+        p = p.next orelse return 1;
+        if (p == q0) return -1;
+        q = q.next orelse return -1;
+        if (q == p0) return 1;
+    }
 }
 
 // ── Objects that follow the page ────────────────────────────────────────────
@@ -928,6 +934,10 @@ pub fn imageThere(vm: *Vm, _: Value, _: []const Value) Error!Value {
     return Value.undef;
 }
 /// A module that import() asked for has run.
+pub fn moduleFailed(vm: *Vm, _: Value, a: []const Value) Error!Value {
+    Page.of(vm).report(arg(a, 0));
+    return Value.undef;
+}
 pub fn imported(vm: *Vm, _: Value, _: []const Value) Error!Value {
     const d = &vm.callee.d.native;
     const f = d.data2;
@@ -1514,6 +1524,21 @@ const Do = struct {
     /// What the outside kept of localStorage (0) or sessionStorage (1).
     pub fn given(vm: *Vm, _: Value, a: []const Value) Error!Value {
         return vm.str(Page.of(vm).given[if (arg(a, 0).truthy()) 1 else 0]);
+    }
+    pub fn cookies(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        return vm.str(Page.of(vm).jar);
+    }
+    pub fn cookie(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        if (p.site.len > 0) p.out.cookie(p.out.ctx, p.site, try argText(vm, a, 0));
+        return Value.undef;
+    }
+    pub fn print(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        const p = Page.of(vm);
+        p.out.print(p.out.ctx);
+        return Value.undef;
     }
     pub fn keep(vm: *Vm, _: Value, a: []const Value) Error!Value {
         const p = Page.of(vm);

@@ -69,3 +69,13 @@ a.b
 --- what spans all columns lies between them
 <style>body{margin:0}#p{columns:2;column-gap:20px;width:220px;column-rule:2px solid red}#p div{height:10px}#s{column-span:all}</style><div id=p><div id=a></div><div id=b></div><div id=s></div><div id=c></div><div id=d></div></div><script>console.log([a,b,s,c,d].map(n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join(' '),p.offsetHeight)</script>
 = 0,0,100 120,0,100 0,10,220 0,20,100 120,20,100 30
+--- rules, selectors and colours nested without end are passed over
+<style>p{width:8px}</style><p id=p></p><script>const n=3e4;for(const [a,b,c] of [[':is(','p',')'],['p:not(','i',')'],['@media all{','p{width:1px}','}'],['p{&{','width:1px','}}']]){const s=document.createElement('style');s.textContent=a.repeat(n)+b+c.repeat(n)+(a.endsWith('(')?'{width:1px}':'');document.head.append(s)}
+p.style.color='color-mix(in srgb,'.repeat(n)+'red,blue)'.repeat(n);p.style.display='grid';p.style.gridTemplateColumns='repeat(9,'.repeat(n)+'1px'+')'.repeat(n);console.log(p.offsetWidth,CSS.supports('(not '.repeat(n)+'(color:red)'+')'.repeat(n))!==undefined)</script>
+= 8 true
+--- a selector looks everywhere it must, and no further
+<style>.a .b>.c u{display:block;width:7px}.zz u{width:9px!important}b ~ .c u{width:9px!important}</style><div class=a><div class=b><p></p><i></i><div class=c><p></p><u id=u></u></div></div></div><script>console.log(['.a > .b p ~ .c > p + u','.a i + p ~ u','.b > i ~ .c u','.a .a u','div div div > u','div div div div > u',':not(.a .c) > u'].map(s=>+u.matches(s)).join(''),u.offsetWidth)</script>
+= 1010100 7
+--- a large shadow with round corners
+<button style="border-radius:3px;box-shadow:0 0 9999px 9999px red">x</button><script>requestAnimationFrame(()=>console.log('drawn'))</script>
+= drawn

@@ -44,6 +44,7 @@ pub const Font = struct {
             if (rec + 16 > data.len) return null;
             const tag = data[rec..][0..4];
             const off = f.u32at(rec + 8);
+            if (off > data.len) continue; // (a table outside the file is no table)
             if (std.mem.eql(u8, tag, "head")) head = off;
             if (std.mem.eql(u8, tag, "hhea")) hhea = off;
             if (std.mem.eql(u8, tag, "maxp")) maxp = off;
@@ -68,7 +69,7 @@ pub const Font = struct {
         while (i < nsub) : (i += 1) {
             const platform = f.u16at(cmap + 4 + 8 * i);
             const encoding = f.u16at(cmap + 6 + 8 * i);
-            const off = cmap + f.u32at(cmap + 8 + 8 * i);
+            const off = cmap +| f.u32at(cmap + 8 + 8 * i);
             const format = f.u16at(off);
             const unicode = platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10));
             if (!unicode) continue;
@@ -88,20 +89,22 @@ pub const Font = struct {
         return if (off < f.data.len) f.data[off] else 0;
     }
     inline fn u16at(f: *const Font, off: u32) u16 {
-        if (off + 2 > f.data.len) return 0;
+        if (@as(usize, off) + 2 > f.data.len) return 0;
         return std.mem.readInt(u16, f.data[off..][0..2], .big);
     }
     inline fn i16at(f: *const Font, off: u32) i16 {
         return @bitCast(f.u16at(off));
     }
     inline fn u32at(f: *const Font, off: u32) u32 {
-        if (off + 4 > f.data.len) return 0;
+        if (@as(usize, off) + 4 > f.data.len) return 0;
         return std.mem.readInt(u32, f.data[off..][0..4], .big);
     }
 
     pub fn glyphIndex(f: *const Font, cp: u32) u16 {
         if (f.cmap_format == 12) {
-            const ngroups = f.u32at(f.cmap_sub + 12);
+            // No more groups than the file has room for: a damaged count would lead past u32.
+            const room: u32 = @intCast((f.data.len -| f.cmap_sub) / 12);
+            const ngroups = @min(f.u32at(f.cmap_sub + 12), room);
             var lo: u32 = 0;
             var hi: u32 = ngroups;
             while (lo < hi) {
@@ -109,7 +112,7 @@ pub const Font = struct {
                 const g = f.cmap_sub + 16 + mid * 12;
                 const start = f.u32at(g);
                 const end = f.u32at(g + 4);
-                if (cp < start) hi = mid else if (cp > end) lo = mid + 1 else return @truncate(f.u32at(g + 8) + (cp - start));
+                if (cp < start) hi = mid else if (cp > end) lo = mid + 1 else return @truncate(f.u32at(g + 8) +% (cp - start));
             }
             return 0;
         }
@@ -131,7 +134,7 @@ pub const Font = struct {
             if (range == 0) return @truncate((cp + delta) & 0xffff);
             const addr = ranges + 2 * i + range + 2 * (cp - start);
             const g = f.u16at(addr);
-            return if (g == 0) 0 else @truncate((g + delta) & 0xffff);
+            return if (g == 0) 0 else g +% delta; // modulo 65536, as the format says
         }
         return 0;
     }
@@ -147,7 +150,7 @@ pub const Font = struct {
         const a = if (f.loca_long) f.u32at(f.loca + 4 * g) else @as(u32, f.u16at(f.loca + 2 * g)) * 2;
         const b = if (f.loca_long) f.u32at(f.loca + 4 * g + 4) else @as(u32, f.u16at(f.loca + 2 * g + 2)) * 2;
         if (b <= a) return null;
-        return .{ f.glyf + a, f.glyf + b };
+        return if (@as(usize, f.glyf) + b > f.data.len) null else .{ f.glyf + a, f.glyf + b };
     }
 
     /// Glyph bounding box in font units (xmin, ymin, xmax, ymax), null if empty.
@@ -222,8 +225,8 @@ pub const Font = struct {
                 dy = @floatFromInt(f.i16at(p + 2));
                 p += 4;
             } else {
-                dx = @floatFromInt(@as(i8, @bitCast(f.data[p])));
-                dy = @floatFromInt(@as(i8, @bitCast(f.data[p + 1])));
+                dx = @floatFromInt(@as(i8, @bitCast(f.u8at(p))));
+                dy = @floatFromInt(@as(i8, @bitCast(f.u8at(p + 1))));
                 p += 2;
             }
             var m = @TypeOf(xf){};
@@ -262,7 +265,7 @@ pub const Font = struct {
         var i: u32 = 0;
         while (i < nfeat) : (i += 1) {
             const rec = features + 2 + 6 * i;
-            if (!std.mem.eql(u8, f.data[rec..][0..4], "kern")) continue;
+            if (f.u32at(rec) != 0x6b65726e) continue; // kern
             const feat = features + f.u16at(rec + 4);
             const n = f.u16at(feat + 2);
             var k: u32 = 0;
@@ -347,7 +350,8 @@ pub const Font = struct {
                 var sub = lookup + f.u16at(lookup + 6 + 2 * s);
                 if (ltype == 9) { // Extension
                     ltype = f.u16at(sub + 2);
-                    sub = sub + f.u32at(sub + 4);
+                    sub = sub +| f.u32at(sub + 4);
+                    if (sub >= f.data.len) continue;
                 }
                 if (ltype != 2) continue;
                 const format = f.u16at(sub);
@@ -374,7 +378,8 @@ pub const Font = struct {
                     const c1 = f.classOf(cd1, left);
                     const c2 = f.classOf(cd2, right);
                     const rec_size = valueSize(vf1) + valueSize(vf2);
-                    const rec = sub + 16 + (@as(u32, c1) * n2 + c2) * rec_size;
+                    const rec = sub +| 16 +| (@as(u32, c1) * n2 + c2) *| rec_size;
+                    if (rec >= f.data.len) continue;
                     const v = f.xAdvance(rec, vf1);
                     if (v != 0) return v;
                 }

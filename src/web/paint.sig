@@ -58,6 +58,8 @@ pub const Paint = struct {
     focus: ?*const dom.Node = null,
     caret_on: bool = true,
     dark: bool = false,
+    /// Printing: no scrollbars.
+    paper: bool = false,
     selection: Color = .{ 0.2, 0.55, 1, 0.45 },
     drawing: ?*const fn (p: *Paint, b: *Box, r: Rect) Oom!void = null,
     /// The picture behind an address, for backgrounds.
@@ -1193,6 +1195,26 @@ pub const Paint = struct {
         const side = @ceil(big + ext) + 1;
         const w = @min(t.w(), side * 2 + 1);
         const h = @min(t.h(), side * 2 + 1);
+        const wide: f32 = @floatFromInt(area.x1 - area.x0);
+        const high: f32 = @floatFromInt(area.y1 - area.y0);
+        if ((w + 2 * ext) * (h + 2 * ext) > (wide + 2 * ext) * (high + 2 * ext)) {
+            // Large corners make even that one large: only what is seen, then.
+            const e: i32 = @intFromFloat(ext);
+            const all = IRect{ .x1 = area.x1 - area.x0 + 2 * e, .y1 = area.y1 - area.y0 + 2 * e };
+            const o = try p.newMask(all);
+            const was = p.m;
+            p.m = Mat.translate(@floatFromInt(e - area.x0), @floatFromInt(e - area.y0)).mul(was);
+            var ras = v.Raster.init(p.text.edges);
+            p.roundRect(&ras, r, rad, false);
+            p.m = was;
+            var mw = v.MaskWriter{ .mask = o };
+            ras.fill(.nonzero, all, p.text.acc, &mw);
+            try p.blurMask(o, all, sigma);
+            const n: usize = @intCast(area.x1 - area.x0);
+            var y = area.y0;
+            while (y < area.y1) : (y += 1) @memcpy(maskRow(m, y)[@intCast(area.x0)..][0..n], maskRow(o, y - area.y0 + e)[@intCast(e)..][0..n]);
+            return;
+        }
         const small = IRect{ .x1 = @intFromFloat(@ceil(w + 2 * ext)), .y1 = @intFromFloat(@ceil(h + 2 * ext)) };
         const q = try p.newMask(small);
         const keep = p.m;
@@ -1544,7 +1566,10 @@ pub const Paint = struct {
         };
         for (q.lines, 0..) |*ln, li| {
             const near = oy + ln.y - 60 < seen.y1 and oy + ln.y + ln.h + 60 > seen.y0;
-            if (p.probe == null and !hidden and near and q.sel[0] < q.sel[1]) p.marks(q, ln, ox, oy, reg);
+            if (p.probe == null and !hidden and near) {
+                for (q.finds) |f| p.marks(q, ln, f, if (f[0] == q.found[0] and q.found[1] > 0) .{ 1, 0.5, 0.05, 0.65 } else .{ 1, 0.85, 0.1, 0.45 }, ox, oy, reg);
+                if (q.sel[0] < q.sel[1]) p.marks(q, ln, q.sel, null, ox, oy, reg);
+            }
             for (q.frags[ln.frag..][0..ln.n]) |f| {
                 const r = &q.runs[f.run];
                 if (r.kind == .atom) {
@@ -1611,19 +1636,19 @@ pub const Paint = struct {
             .bottom => -(ln.y + ln.h - ln.base - fr.desc),
         };
     }
-    /// The marked part of a line.
-    fn marks(p: *Paint, q: *const lines.Para, ln: *const lines.Line, ox: f32, oy: f32, reg: Region) void {
+    /// The marked part of a line; no color: as the page has it for what is selected.
+    fn marks(p: *Paint, q: *const lines.Para, ln: *const lines.Line, range: [2]u32, color: ?Color, ox: f32, oy: f32, reg: Region) void {
         for (q.frags[ln.frag..][0..ln.n]) |f| {
             if (f.dots) continue;
-            const a = @max(f.from, q.sel[0]);
-            const z = @min(f.to, q.sel[1]);
+            const a = @max(f.from, range[0]);
+            const z = @min(f.to, range[1]);
             if (a >= z) continue;
             const s = q.frames[q.runs[f.run].frame].style;
             var x0: f32 = 0;
             for (f.from..a) |k| x0 += q.adv(ln, k);
             var w: f32 = 0;
             for (a..z) |k| w += q.adv(ln, k);
-            const c = if (s.selection) |e| (if (e.background[3] > 0) e.background else p.selection) else p.selection;
+            const c = color orelse if (s.selection) |e| (if (e.background[3] > 0) e.background else p.selection) else p.selection;
             p.fillRect(.{ .x = ox + if (f.rtl) f.x + f.w - x0 - w else f.x + x0, .y = oy + ln.y, .w = w, .h = ln.h }, c, reg);
         }
     }
@@ -2140,6 +2165,7 @@ pub const Paint = struct {
         return .{ .{ .x = r.x, .y = y, .w = len, .h = thick }, .{ .x = r.x + (if (at_ < 0) len - k - d else d) + 1, .y = y + 2, .w = k - 2, .h = thick - 4 } };
     }
     fn bars(p: *Paint) Oom!void {
+        if (p.paper) return;
         for (p.scrollers.slice()) |b| for ([_]u1{ 0, 1 }) |axis| {
             // (inside of a box that is moved they are left out)
             var u: ?*Box = b;

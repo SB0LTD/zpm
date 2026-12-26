@@ -253,7 +253,8 @@ pub const Vm = struct {
     /// To be called at the bottom of the stack that scripts will run on.
     pub fn enter(vm: *Vm) void {
         const here = @frameAddress();
-        vm.stack_top = here + 4096;
+        // Values may also lie in frames above, of those who called.
+        vm.stack_top = if (builtin.os.tag == .windows) @intFromPtr(std.os.windows.teb().NtTib.StackBase) else here + 4096;
         vm.stack_low = here -| vm.native_stack;
     }
 
@@ -975,6 +976,7 @@ pub const Vm = struct {
                     return @as(NativeFn, @ptrCast(@alignCast(o.d.native.f)))(vm, this, args);
                 },
                 .bound => {
+                    try vm.deep();
                     const b = &o.d.bound;
                     if (b.n == 0) return vm.call(b.target, b.this, args);
                     const all = try vm.arrayOf(b.args.?[0..b.n]);
@@ -1009,6 +1011,7 @@ pub const Vm = struct {
                     return r;
                 },
                 .bound => {
+                    try vm.deep();
                     const b = &o.d.bound;
                     const all = try vm.arrayOf(if (b.n > 0) b.args.?[0..b.n] else &.{});
                     for (args) |x| try object.append(vm, all, x);

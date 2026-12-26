@@ -16,9 +16,12 @@ pub const Mods = page.Mods;
 pub const Cursor = @import("style.sig").Cursor;
 pub const Font = @import("text.sig").Font;
 pub const things = @import("things.sig");
+pub const search = @import("search.sig");
+pub const Paper = @import("pdf.sig").Paper;
 pub const Prop = @import("props.sig").Prop;
 
 test {
     _ = @import("tests.sig");
     _ = @import("page_tests.sig");
+    _ = @import("pdf.sig");
 }

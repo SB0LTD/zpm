@@ -77,8 +77,9 @@ pub const Down = union(enum(u8)) {
     /// Handles are ones that the page's process got when it was made.
     hello: struct { version: u32 = version, pixels: u64, half: u64, memory: u64, script_ms: u32, w: f32, h: f32, dpr: f32, dark: bool, still: bool },
     font: struct { family: []const u8, weight: f32, italic: bool, index: u32, role: Role, handle: u64, size: u64 },
-    /// `kept`, `session`: what `Up.keep` gave last for the site of the address.
-    load: struct { source: []const u8, address: []const u8, kept: []const u8 = "", session: []const u8 = "" },
+    /// `cookies`: "a=b; c=d", those for the address that scripts may see
+    /// (not HttpOnly). `kept`, `session`: what `Up.keep` gave last for the site of the address.
+    load: struct { source: []const u8, address: []const u8, kept: []const u8 = "", session: []const u8 = "", cookies: []const u8 = "" },
     size: struct { w: f32, h: f32, dpr: f32 },
     theme: struct { dark: bool, still: bool },
     /// Whether anybody sees it; hidden pages draw nothing.
@@ -117,6 +118,16 @@ pub const Down = union(enum(u8)) {
     /// Before a 2 each of them comes as `file`, with `last` false. The page
     /// answers with `Up.drag`.
     drag: struct { what: u8, x: f32, y: f32, mods: Mods = .{} },
+    /// Looks for words and marks them; `Up.found` answers. step: 0 from what
+    /// is shown now on, 1 the next, 2 the one before. No words: the end.
+    find: struct { words: []const u8, step: u8 = 0 },
+    /// Letters so many times as large; everything else stays as it is. (For
+    /// all of the page larger: `size` with less width and height and more dpr.)
+    letters: struct { k: f32 },
+    /// Wants the page as a PDF; `Up.pdf` answers. In pixels, 96 an inch.
+    print: struct { w: f32 = 794, h: f32 = 1123, margin: f32 = 38 },
+    /// The cookies of the page are others now; as in `load`.
+    cookies: struct { words: []const u8 },
 };
 
 /// From the page to the app.
@@ -150,6 +161,15 @@ pub const Up = union(enum(u8)) {
     keep: struct { site: []const u8, session: bool, stored: []const u8 },
     /// Whether the page would take the files, or took them.
     drag: struct { takes: bool },
+    /// at: 1 is the first; 0: there is none.
+    found: struct { at: u32, count: u32 },
+    /// Empty: it could not be made. Its pages are pictures.
+    pdf: struct { bytes: []const u8 },
+    /// A script called window.print().
+    print: struct {},
+    /// A script set document.cookie to these words ("a=b; path=/; ...").
+    /// The app keeps the jar and sees what is allowed.
+    cookie: struct { site: []const u8, words: []const u8 },
 };
 
 /// Reads `Up.things.items`.
@@ -423,6 +443,7 @@ test "frames" {
         .{ .stop = .{} },
         .{ .copied = .{ .id = 3, .yes = true } },
         .{ .drag = .{ .what = 2, .x = 1, .y = 2 } },
+        .{ .find = .{ .words = "x", .step = 1 } },
         .{ .act = .{ .id = 4, .n = 7, .how = .set, .words = "Ann" } },
         .{ .font = .{ .family = "arial", .weight = 700, .italic = true, .index = 0, .role = .emoji, .handle = 0x1234, .size = 9 } },
     };

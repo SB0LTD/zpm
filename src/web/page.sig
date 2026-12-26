@@ -21,6 +21,8 @@ const forms = @import("forms.sig");
 const url = @import("url.sig");
 const gif = @import("gif.sig");
 const woff = @import("woff.sig");
+const search = @import("search.sig");
+const pdf = @import("pdf.sig");
 const bind = @import("bind.sig");
 const drawing = @import("drawing.sig");
 pub const Media = @import("media.sig").Media;
@@ -57,6 +59,10 @@ pub const Outside = struct {
     /// What a site stored, all of it: to be given back with `restore`.
     /// `session`: only for as long as the tab is there.
     keep: *const fn (ctx: ?*anyopaque, site: []const u8, session: bool, stored: []const u8) void,
+    /// A script set document.cookie; the words as they are.
+    cookie: *const fn (ctx: ?*anyopaque, site: []const u8, words: []const u8) void,
+    /// A script wants the page printed.
+    print: *const fn (ctx: ?*anyopaque) void,
     /// Milliseconds: since 1970, and of a clock that only goes on.
     wall: *const fn (ctx: ?*anyopaque) f64,
     mono: *const fn (ctx: ?*anyopaque) f64,
@@ -73,10 +79,12 @@ pub const Options = struct {
     dpr: f32 = 1,
     dark: bool = false,
     still: bool = false,
+    /// How large letters are; everything else stays.
+    letters: f32 = 1,
 };
 
 /// Functions of web.js that the engine calls.
-pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, toHash };
+pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, cookies, toHash };
 
 const Timer = struct { id: u32, due: f64, every: f64, f: Value, depth: u8 };
 const Raf = struct { id: u32, f: Value };
@@ -152,6 +160,8 @@ pub const Page = struct {
     site: []const u8 = "",
     /// Storage of the site and of the tab, for the start of a page.
     given: [2][]const u8 = @splat(""),
+    /// The cookies that scripts may see, for the start of a page: "a=b; c=d".
+    jar: []const u8 = "",
     /// When it goes outside.
     keep_at: [2]f64 = @splat(std.math.inf(f64)),
     custom: bool = false,
@@ -193,6 +203,12 @@ pub const Page = struct {
     moved_under: bool = false,
     born: f64 = 0,
     eat_up: bool = false,
+    /// Words that are looked for (search.sig), and which of them is shown.
+    seek: [200]u32 = @splat(0),
+    seek_n: u32 = 0,
+    seek_at: u32 = 0,
+    seek_shown: bool = false,
+    printing: bool = false,
     typing: bool = false,
     last_typed: f64 = 0,
 
@@ -248,6 +264,18 @@ pub const Page = struct {
     pub fn restore(p: *Page, site: []const u8, session: []const u8) void {
         p.given = .{ site, session };
     }
+    /// The cookies of the page's address, for the page that `load` begins
+    /// next: they must stay where they are until then.
+    pub fn bringCookies(p: *Page, words: []const u8) void {
+        p.jar = words;
+    }
+    /// They are others now.
+    pub fn newCookies(p: *Page, words: []const u8) void {
+        p.vm.enter();
+        p.begin();
+        defer p.end();
+        _ = p.call(.cookies, &.{p.vm.str(words) catch |e| return p.fail(e)});
+    }
     /// Gives changed storage to the outside. Not for every change: a script
     /// may store a hundred things in a row.
     /// `staying`: the next page is of the same site and begins with it.
@@ -284,14 +312,14 @@ pub const Page = struct {
             for ([_]*Arena{ &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
             // Fonts, the glyphs made from them and the regions stay.
             const n_fonts = p.own_fonts;
-            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given };
+            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar };
             inline for (@typeInfo(Page).@"struct".field_names) |f| {
                 if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "parser_space")) continue;
                 resetField(p, f);
             }
             p.opt = o;
             p.out = out;
-            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given = keep;
+            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar = keep;
             p.mem.reset();
             if (same) for (&p.given) |*g| {
                 g.* = try p.mem.dupe(g.*);
@@ -308,6 +336,7 @@ pub const Page = struct {
         p.base = p.url;
         p.site = try p.siteOf(p.url);
         defer p.given = @splat("");
+        defer p.jar = "";
         p.vm.heap.hold += 1;
         bind.install(p) catch |e| {
             p.vm.heap.hold -= 1;
@@ -1549,11 +1578,20 @@ pub const Page = struct {
                 },
                 .ready => {
                     p.scripts.items[k].state = .failed;
-                    _ = p.startModule(s.mod) catch |e| p.fail(e);
+                    p.watchModule(p.startModule(s.mod)) catch |e| p.fail(e);
                     if (s.node.has("src")) p.simple(s.node, "load", false);
                 },
             }
         }
+    }
+    /// What a module script throws is an error of the page like any other.
+    fn watchModule(p: *Page, done: Error!Value) Error!void {
+        const o = (try done).asObj();
+        const d = &o.d.promise;
+        if (d.state == 2 and d.handled == 0) {
+            d.handled = 1;
+            p.report(d.result);
+        } else if (d.state == 0) try js.promise.subscribe(&p.vm, o, Value.undef, Value.obj(try p.vm.native("", bind.moduleFailed, 1)), Value.undef);
     }
     fn finishImport(p: *Page, promise_: *Object, i: u32) Error!void {
         const vm = &p.vm;
@@ -1771,7 +1809,7 @@ pub const Page = struct {
     // ── Frames ──────────────────────────────────────────────────────────────
 
     fn media(p: *Page) void {
-        p.cas.media = .{ .w = p.opt.w, .h = p.opt.h, .dpr = p.opt.dpr, .dark = p.opt.dark, .still = p.opt.still };
+        p.cas.media = .{ .w = p.opt.w, .h = p.opt.h, .dpr = p.opt.dpr, .dark = p.opt.dark and !p.printing, .still = p.opt.still, .print = p.printing, .letters = p.opt.letters };
     }
     /// Styles and places as the document is now.
     pub fn flush(p: *Page) Error!void {
@@ -1879,6 +1917,7 @@ pub const Page = struct {
         p.paint.dpr = p.opt.dpr;
         p.paint.dark = false;
         p.showMarks();
+        search.mark(p);
         p.paint.root = r;
         p.paint.run(c, c.bounds()) catch p.say(.warn, "The page is too large to be painted.");
         p.overlay() catch {};
@@ -1927,6 +1966,15 @@ pub const Page = struct {
         p.popup = null;
         p.doc.soil(.style);
         _ = p.call(.resized, &.{});
+    }
+    /// Letters `k` times as large as the page wants them.
+    pub fn letters(p: *Page, k: f32) void {
+        const x = if (k > 0.1 and k < 10) k else 1;
+        if (x == p.opt.letters) return;
+        p.opt.letters = x;
+        p.media();
+        p.popup = null;
+        p.doc.soil(.style);
     }
     pub fn theme(p: *Page, dark: bool, still: bool) void {
         p.opt.dark = dark;
@@ -2001,7 +2049,7 @@ pub const Page = struct {
         var r = p.rectOf(n) orelse return;
         p.intoRect(n.parent, &r, how, soft);
     }
-    fn intoRect(p: *Page, from: ?*Node, r: *boxes.Rect, how: [2]u8, soft: bool) void {
+    pub fn intoRect(p: *Page, from: ?*Node, r: *boxes.Rect, how: [2]u8, soft: bool) void {
         var u = from;
         while (true) {
             const n = u orelse break;
@@ -2835,7 +2883,10 @@ pub const Page = struct {
         const edit_ = if (p.cas.state.focus) |f| editRoot(f) else null;
         const bare = e[0].n == e[1].n and e[0].at == e[1].at;
         if (bare and edit_ == null) return;
-        const Ctx = struct { e: [2]Spot, caret: ?Spot, in: bool = false, done: bool = false };
+        const Ctx = struct { e: [2]Spot, caret: ?Spot };
+        // (asked once for all, not for each run how it lies to the ends)
+        if (!bare) p.markBetween(e, true);
+        defer if (!bare) p.markBetween(e, false);
         var c = Ctx{ .e = e, .caret = if (edit_ != null and p.has_focus and bare) e[1] else null };
         const walk = struct {
             fn f(x: *Ctx, b: *Box) void {
@@ -2854,10 +2905,9 @@ pub const Page = struct {
                                 break;
                             };
                         };
-                        var from: u32 = 0;
-                        var to: u32 = std.math.maxInt(u32);
-                        if (n == x.e[0].n) from = x.e[0].at else if (bind.order(n, x.e[0].n.?) < 0) continue;
-                        if (n == x.e[1].n) to = x.e[1].at else if (bind.order(n, x.e[1].n.?) > 0) continue;
+                        if (!n.is.marked) continue;
+                        const from: u32 = if (n == x.e[0].n) x.e[0].at else 0;
+                        const to: u32 = if (n == x.e[1].n) x.e[1].at else std.math.maxInt(u32);
                         for (r.from..r.to) |i| if (q.chars[i].src >= from and q.chars[i].src < to) {
                             if (lo == null) lo = @intCast(i);
                             hi = @intCast(i + 1);
@@ -2874,6 +2924,13 @@ pub const Page = struct {
             }
         }.f;
         walk(&c, p.root orelse return);
+    }
+    fn markBetween(p: *Page, e: [2]Spot, on: bool) void {
+        var n = e[0].n;
+        while (n) |x| : (n = x.afterSeen(p.doc.node)) {
+            x.is.marked = on;
+            if (x == e[1].n) break;
+        }
     }
     /// The words that are marked, blocks on lines of their own.
     pub fn markedText(p: *Page) []const u8 {
@@ -3477,6 +3534,103 @@ pub const Page = struct {
         p.begin();
         defer p.end();
         p.chosenIn(n, list) catch |e| p.fail(e);
+    }
+    /// The page on paper, as a PDF in `a`; null: it could not be made, and
+    /// the console says why.
+    pub fn print(p: *Page, paper: pdf.Paper, a: *Arena) ?[]const u8 {
+        p.vm.enter();
+        p.now = p.out.mono(p.out.ctx);
+        p.simple(null, "beforeprint", false);
+        const was = .{ p.opt, p.scroll, p.scrolled, p.paint.canvas };
+        p.opt.w = @max(50, paper.w - 2 * paper.margin);
+        p.opt.h = @max(50, paper.h - 2 * paper.margin);
+        p.opt.dpr = std.math.clamp(paper.dpr, 0.5, 4);
+        p.printing = true;
+        p.paint.paper = true;
+        p.popup = null;
+        p.media();
+        p.doc.soil(.style);
+        const b = p.sheetsOf(paper, a);
+        p.opt, p.scroll, p.scrolled, p.paint.canvas = was;
+        p.printing = false;
+        p.paint.paper = false;
+        p.media();
+        p.doc.soil(.style);
+        p.simple(null, "afterprint", false);
+        return b catch |e| {
+            if (e == error.TooLarge) p.say(.warn, "The page is too large to be printed.") else p.fail(@errorCast(e));
+            return null;
+        };
+    }
+    fn sheetsOf(p: *Page, paper: pdf.Paper, a: *Arena) (Error || error{TooLarge})![]const u8 {
+        p.scroll = .{ 0, 0 };
+        try p.flush();
+        // What is wider than the paper is made smaller, to the half at most.
+        if (p.root) |r| if (r.sw > p.opt.w + 1) {
+            const k = @min(2, r.sw / p.opt.w);
+            p.opt.w *= k;
+            p.opt.h *= k;
+            p.opt.dpr /= k;
+            p.media();
+            p.doc.soil(.style);
+            try p.flush();
+        };
+        const r = p.root orelse return error.TooLarge;
+        const w: u32 = @intFromFloat(@round(p.opt.w * p.opt.dpr));
+        const h: u32 = @intFromFloat(@round(p.opt.h * p.opt.dpr));
+        const px = a.alloc(u8, @as(usize, w) * h * 4) catch return error.TooLarge;
+        var out = pdf.Writer.init(a, paper) catch return error.TooLarge;
+        const tall = @max(1, r.sh);
+        var y: f32 = 0;
+        while (y < tall - 0.5) {
+            if (out.pages == pdf.most_pages or out.b.len > 200 << 20) return error.TooLarge;
+            const end_ = if (y + p.opt.h >= tall) tall else p.cutBefore(r, y, y + p.opt.h);
+            p.scroll = .{ 0, y };
+            p.unsettled = true;
+            try p.flush();
+            @memset(px, 255);
+            p.paint_mem.reset();
+            p.paint.dpr = p.opt.dpr;
+            p.paint.dark = false;
+            p.paint.root = r;
+            const rows: u32 = std.math.clamp(@as(u32, @intFromFloat(@round((end_ - y) * p.opt.dpr))), 1, h);
+            p.paint.run(v.Canvas.init(px, w, h, @as(usize, w) * 4), .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(rows) }) catch return error.TooLarge;
+            out.page(px, w, rows) catch return error.TooLarge;
+            y = end_;
+        }
+        return out.end() catch error.TooLarge;
+    }
+    /// The best place for the end of a sheet: no line and no picture is cut
+    /// unless it is larger than the sheet.
+    fn cutBefore(p: *Page, r: *Box, from: f32, bottom: f32) f32 {
+        const Cut = struct {
+            off: f32,
+            top: f32,
+            at: f32,
+            fn over(c: *@This(), a: f32, z: f32) void {
+                if (a < c.at - 0.5 and z > c.at + 0.5 and a > c.top + 1) c.at = a;
+            }
+            fn walk(c: *@This(), b: *Box) void {
+                const y = b.ay + c.off;
+                const one = switch (b.kind) {
+                    .replaced, .field, .row => true,
+                    else => b.style.whole,
+                };
+                if (one and b.kind != .inline_) c.over(y, y + b.h);
+                if (b.kind == .field) return;
+                if (b.lined) if (b.para) |q| for (q.lines) |l| c.over(y + l.y, y + l.y + l.h);
+                var k = b.first;
+                while (k) |x| : (k = x.next) if (x.kind != .text and x.kind != .br) c.walk(x);
+            }
+        };
+        var c = Cut{ .off = p.paint.scroll[1], .top = from, .at = bottom };
+        // A cut that moved up may go through something else.
+        for (0..20) |_| {
+            const was = c.at;
+            c.walk(r);
+            if (c.at == was) break;
+        }
+        return if (c.at > from + 1) c.at else bottom;
     }
     /// Whether the words of `copy` with this id were taken.
     pub fn copied(p: *Page, id: u32, yes: bool) void {

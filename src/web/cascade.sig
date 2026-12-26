@@ -90,7 +90,7 @@ pub const Cascade = struct {
         c.sheets.check(c.media);
         for (c.running[0..c.n_running]) |*r| r.seen = false;
         const base = &(try a.alloc(Style, 1))[0];
-        base.* = .{ .display = .block };
+        base.* = .{ .display = .block, .size = 16 * c.media.letters };
         // Values of @property before anyone sets them
         const reg = c.sheets.registered.slice();
         if (reg.len > 0) {
@@ -105,7 +105,7 @@ pub const Cascade = struct {
             base.vars = v;
         }
         c.root = null;
-        c.rem = 16;
+        c.rem = 16 * c.media.letters;
         var n = c.doc.node.first;
         c.too_deep = false;
         c.tree = null;
@@ -164,10 +164,11 @@ pub const Cascade = struct {
 
     // ── One element ─────────────────────────────────────────────────────────
 
-    const Look = struct { c: *Cascade, n: *Node, el: css.PseudoEl, others: std.enums.EnumSet(css.PseudoEl) = .empty };
+    const Look = struct { c: *Cascade, n: *Node, el: css.PseudoEl, others: std.enums.EnumSet(css.PseudoEl) = .empty, above: css.Names };
     fn take(l: *Look, s: *const css.Selector) Error!void {
         const c = l.c;
         if (s.el != l.el and (l.el != .none or l.others.contains(s.el))) return;
+        if (!css.Css.mayFit(s, &l.above)) return;
         const r = c.sheets.rules.items[s.rule - 1];
         if (!c.sheets.holds(r.cond)) return;
         if (r.origin != .ua and r.tree != c.tree and !s.far) return;
@@ -184,7 +185,7 @@ pub const Cascade = struct {
     }
     fn gather(c: *Cascade, n: *Node, el: css.PseudoEl) Error!std.enums.EnumSet(css.PseudoEl) {
         c.n_matches = 0;
-        var l = Look{ .c = c, .n = n, .el = el };
+        var l = Look{ .c = c, .n = n, .el = el, .above = css.Css.namesAbove(n) };
         try c.sheets.candidates(n, &l, take);
         c.state.tree = null;
         std.mem.sort(Match, c.matches[0..c.n_matches], {}, struct {
@@ -246,7 +247,7 @@ pub const Cascade = struct {
     fn build(c: *Cascade, s: *Style, n: ?*Node, parent: *const Style, own: []const u8) Error!void {
         const a = c.mem();
         const list = c.matches[0..c.n_matches];
-        var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = parent, .current = s.color, .dark = c.media.dark };
+        var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = parent, .current = s.color, .dark = c.media.dark, .letters = c.media.letters };
         // 1. Custom properties
         var vars: [256]st.Var = undefined;
         var n_vars: usize = 0;
@@ -541,7 +542,7 @@ pub const Cascade = struct {
             r.frames = frames;
             r.to = s;
             r.styles = try a.alloc(Style, frames.len);
-            var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = s, .current = s.color, .lh = s.lineOf() orelse s.size * 1.2 };
+            var cx = st.Ctx{ .a = a, .em = s.size, .rem = c.rem, .vw = c.media.w, .vh = c.media.h, .parent = s, .current = s.color, .lh = s.lineOf() orelse s.size * 1.2, .letters = c.media.letters };
             for (frames, r.styles) |f, *q| {
                 q.* = s.*;
                 for (c.sheets.decls.items[f.decls..][0..f.n]) |d| {

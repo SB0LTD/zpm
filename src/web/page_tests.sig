@@ -4,6 +4,7 @@ const page = @import("page.sig");
 const st = @import("style.sig");
 const woff = @import("woff.sig");
 const v = @import("vector");
+const js = @import("js");
 
 const Out = struct {
     var b: [20000]u8 = undefined;
@@ -14,7 +15,19 @@ const Out = struct {
         n += s.len;
     }
     fn title(_: ?*anyopaque, _: []const u8) void {}
-    fn go(_: ?*anyopaque, _: []const u8, _: page.Go, _: []const u8) void {}
+    fn go(_: ?*anyopaque, to: []const u8, how: page.Go, _: []const u8) void {
+        if (how != .new) return;
+        const s = std.fmt.bufPrint(b[n..], "go {s} {s}\n", .{ @tagName(how), to }) catch return;
+        n += s.len;
+    }
+    fn cookie(_: ?*anyopaque, site: []const u8, words: []const u8) void {
+        const s = std.fmt.bufPrint(b[n..], "cookie {s} {s}\n", .{ site, words }) catch return;
+        n += s.len;
+    }
+    fn print(_: ?*anyopaque) void {
+        const s = std.fmt.bufPrint(b[n..], "print\n", .{}) catch return;
+        n += s.len;
+    }
     var asked: u32 = 0;
     fn fetch(_: ?*anyopaque, r: page.Request) void {
         asked = r.id;
@@ -50,7 +63,7 @@ const Out = struct {
     fn stopping(_: ?*anyopaque) bool {
         return false;
     }
-    const all = page.Outside{ .console = console, .title = title, .go = go, .fetch = fetch, .cancel = cancel, .cursor = cursor, .dialog = dialog, .copy = copy, .download = download, .pick = pick, .keep = keep, .wall = time, .mono = time, .random = random, .offset = offset, .stopping = stopping };
+    const all = page.Outside{ .console = console, .title = title, .go = go, .fetch = fetch, .cancel = cancel, .cursor = cursor, .dialog = dialog, .copy = copy, .download = download, .pick = pick, .keep = keep, .cookie = cookie, .print = print, .wall = time, .mono = time, .random = random, .offset = offset, .stopping = stopping };
 };
 var one: page.Page = undefined;
 var px: [400 * 300 * 4]u8 = undefined;
@@ -185,6 +198,66 @@ test "files from outside" {
     try std.testing.expect(one.drag(.drop, 10, 110, .{}, &files));
     turn();
     try said("= field n.txt\n");
+}
+const search = @import("search.sig");
+test "words are found across elements and lines, and only what is shown" {
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load("<p>Fi<b>nd</b> me</p><p style='visibility:hidden'>find me</p><p style='display:none'>find me</p><div style='height:2000px'></div><p>FIND&nbsp;me \u{c9}t\u{e9}</p><input value='find me'>", "https://page.test/");
+    turn();
+    const F = search.Found;
+    try std.testing.expectEqual(F{ .at = 1, .count = 3 }, search.find(&one, "find me", .first));
+    try std.testing.expectEqual(@as(f32, 0), one.scroll[1]);
+    try std.testing.expectEqual(F{ .at = 2, .count = 3 }, search.find(&one, "find me", .next));
+    try std.testing.expect(one.scroll[1] > 1000);
+    turn();
+    try std.testing.expectEqual(F{ .at = 1, .count = 3 }, search.find(&one, "find me", .back));
+    try std.testing.expectEqual(F{ .at = 3, .count = 3 }, search.find(&one, "find me", .back));
+    try std.testing.expectEqual(F{ .at = 1, .count = 1 }, search.find(&one, "\u{e9}T\u{c9}", .first));
+    try std.testing.expectEqual(F{}, search.find(&one, "not there", .first));
+    try std.testing.expectEqual(F{}, search.find(&one, "", .first));
+}
+test "a link under the middle button, cookies, print()" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    one.bringCookies("a=1; b=x=y");
+    try one.load(
+        \\<style>body{margin:0}a{display:block;height:20px}</style><a href="/two"></a><a href="/no" onauxclick="event.preventDefault()"></a>
+        \\<script>console.log(document.cookie);document.cookie='c=3; path=/';document.cookie='a=; max-age=0';document.cookie='h=1; HttpOnly';console.log(document.cookie);print()</script>
+    , "https://page.test/");
+    turn();
+    try said("= a=1; b=x=y\ncookie https://page.test c=3; path=/\ncookie https://page.test a=; max-age=0\n= b=x=y; c=3\nprint\n");
+    for ([_]f32{ 10, 30 }) |y| {
+        one.mouseDown(5, y, 1, 1, .{});
+        one.mouseUp(5, y, 1, 1, .{});
+    }
+    try said("go new https://page.test/two\n");
+    one.newCookies("z=9");
+    one.evaluate("console.log(document.cookie)");
+    try said("= z=9\n");
+}
+test "larger letters, and the page on paper" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<style>body{margin:0}#a{font-size:10px;width:50px}#b{font-size:2em}#c{height:150px}#d{height:100px;break-inside:avoid}@media print{#c{height:120px}}</style>
+        \\<div id=a><div id=b></div></div><div id=c></div><div id=d></div>
+        \\<script>const say=()=>{const s=n=>getComputedStyle(n).fontSize;console.log(s(a),s(b),s(document.body),a.offsetWidth,c.offsetHeight)};onbeforeprint=()=>console.log('before');onafterprint=()=>console.log('after');say()</script>
+    , "https://page.test/");
+    turn();
+    one.letters(1.5);
+    one.evaluate("say()");
+    try said("= 10px 20px 16px 50 150\n= 15px 30px 24px 50 150\n");
+    var a = js.heap.Arena{ .region = try js.heap.Region.reserve(256 << 20) };
+    defer a.region.release();
+    // 180 high: 120 and 100, which is not cut
+    const b = one.print(.{ .w = 200, .h = 200, .margin = 10, .dpr = 1 }, &a) orelse return error.NoPdf;
+    try std.testing.expect(std.mem.indexOf(u8, b, "/Count 2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, b, "/Width 180 /Height 120 ") != null and std.mem.indexOf(u8, b, "/Width 180 /Height 100 ") != null);
+    one.evaluate("say()");
+    try said("= before\n= after\n= 15px 30px 24px 50 150\n");
 }
 test "codes, and an end to the words" {
     try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);

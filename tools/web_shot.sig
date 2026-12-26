@@ -36,6 +36,8 @@ const Out = struct {
     }
     fn copy(_: ?*anyopaque, _: u32, _: []const u8) void {}
     fn keep(_: ?*anyopaque, _: []const u8, _: bool, _: []const u8) void {}
+    fn cookie(_: ?*anyopaque, _: []const u8, _: []const u8) void {}
+    fn print(_: ?*anyopaque) void {}
     fn download(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8) void {}
     fn pick(_: ?*anyopaque, _: bool, _: []const u8) void {}
     fn wall(_: ?*anyopaque) f64 {
@@ -73,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
     const px = try a.alloc(u8, @as(usize, w) * h * 4);
     @memset(px, 255);
     const canvas = web.vector.Canvas.init(px, w, h, @as(usize, w) * 4);
-    try page.init(.{ .w = @floatFromInt(w), .h = @floatFromInt(h), .still = true, .script_ms = 1e9 }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .keep = Out.keep, .download = Out.download, .pick = Out.pick, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping });
+    try page.init(.{ .w = @floatFromInt(w), .h = @floatFromInt(h), .still = true, .script_ms = 1e9 }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .download = Out.download, .pick = Out.pick, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping });
     for (fonts) |f| {
         var b: [200]u8 = undefined;
         const bytes = read(std.fmt.bufPrint(&b, "C:/Windows/Fonts/{s}", .{f.file}) catch continue) catch continue;

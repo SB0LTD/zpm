@@ -264,7 +264,7 @@ pub const Parser = struct {
     }
     fn enter(p: *P) Error!void {
         p.depth += 1;
-        if (p.depth > 1500) return p.l.fail(p.t.start, "Too much nesting", .{});
+        if (p.depth > 1500 or @frameAddress() < p.vm.stack_low) return p.l.fail(p.t.start, "Too much nesting", .{});
     }
     fn atom(p: *P, s: []const u8) Error!*String {
         return strings.atom(p.vm, s);

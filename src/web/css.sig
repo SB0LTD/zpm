@@ -35,7 +35,22 @@ pub const Rule = struct {
 pub const PseudoEl = enum(u8) { none, before, after, placeholder, marker, selection, backdrop, first_line, first_letter, file_button, scrollbar, thumb, track, range_thumb, range_track, progress_bar, progress_value, unknown };
 pub const Selector = struct { parts: u32, n: u32, spec: u32, el: PseudoEl = .none, rule: u32 = 0, next: u32 = NONE,
     /// Reaches over the edge of a shadow tree: :host, ::slotted(), ::part().
-    far: bool = false };
+    far: bool = false,
+    /// Names that must stand above the element, as places in a `Names`.
+    up: [4]u8 = @splat(0), n_up: u8 = 0 };
+/// Which names stand above an element: a place for each, some shared.
+pub const Names = [4]u64;
+fn placeOf(s: *const String) u8 {
+    return @truncate((@intFromPtr(s) >> 4) *% 0x9E37_79B1 >> 16);
+}
+/// Rules inside rules, selectors inside selectors and brackets inside
+/// brackets go this deep; what lies deeper is not valid.
+const max_blocks = 32;
+const max_lists = 16;
+pub const max_brackets = 32;
+/// Of the question whether an element fits a selector.
+threadlocal var asked: u32 = 0;
+threadlocal var steps: u32 = 0;
 /// How a part hangs on the one to its left.
 pub const Comb = enum(u8) { none, inside, child, next, later };
 const Part = struct { from: u32, n: u32, comb: Comb };
@@ -127,6 +142,8 @@ pub const Media = struct {
     dark: bool = false,
     still: bool = false, // prefers-reduced-motion
     print: bool = false,
+    /// How large letters are.
+    letters: f32 = 1,
 };
 
 pub const Css = struct {
@@ -156,6 +173,8 @@ pub const Css = struct {
     origin: Origin = .ua,
     /// Pseudo-elements that some rule names.
     used: std.enums.EnumSet(PseudoEl) = .empty,
+    /// Lists of selectors that are being read, one in the other.
+    lists: u8 = 0,
 
     pub fn init(c: *Css, vm: *js.Vm) error{OutOfMemory}!void {
         c.* = .{ .vm = vm };
@@ -178,7 +197,7 @@ pub const Css = struct {
 
     // ── Sheets ──────────────────────────────────────────────────────────────
 
-    const Ctx = struct { cond: u32 = NONE, layer: u32 = NONE, parent: ?[2]u32 = null };
+    const Ctx = struct { cond: u32 = NONE, layer: u32 = NONE, parent: ?[2]u32 = null, level: u8 = 0 };
 
     pub fn add(c: *Css, src: []const u8, origin: Origin) Error!void {
         c.origin = origin;
@@ -219,6 +238,7 @@ pub const Css = struct {
 
     /// Rules (and, inside a rule, declarations) one after another.
     fn block(c: *Css, s: []const u8, ctx: Ctx) Error!void {
+        if (ctx.level == max_blocks) return;
         var i: usize = 0;
         // Declarations between nested rules, taken together.
         var decls = c.decls.n;
@@ -292,7 +312,6 @@ pub const Css = struct {
         var key: ?*String = null;
         var rank: u8 = 0;
         const l = c.simples.items[last.from..][0..last.n];
-        x.far = c.reaches(l);
         if (!x.far) for (l) |q| {
             const k2: u8 = switch (q.op) {
                 .id => 3,
@@ -312,10 +331,7 @@ pub const Css = struct {
     fn reaches(c: *const Css, l: []const Simple) bool {
         for (l) |q| switch (q.op) {
             .host, .host_context, .slotted, .part => return true,
-            .is => for (c.sels.items[q.sel..][0..q.n_sel]) |s| {
-                const p = c.parts.items[s.parts];
-                if (s.n > 0 and c.reaches(c.simples.items[p.from..][0..p.n])) return true;
-            },
+            .is => for (c.sels.items[q.sel..][0..q.n_sel]) |s| if (s.far) return true,
             else => {},
         };
         return false;
@@ -327,6 +343,7 @@ pub const Css = struct {
     fn rule(c: *Css, head: []const u8, inner: []const u8, ctx: Ctx) Error!void {
         const list = try c.selectors(head, ctx.parent) orelse return;
         var k = ctx;
+        k.level += 1;
         k.parent = list;
         try c.block(inner, k);
     }
@@ -361,6 +378,7 @@ pub const Css = struct {
         const name = word(head);
         const rest = trim(head[name.len..]);
         var k = ctx;
+        k.level += 1;
         if (is(name, "@media") or is(name, "@supports") or is(name, "@container")) {
             const kind: CondKind = if (is(name, "@media")) .media else if (is(name, "@supports")) .supports else .container;
             k.cond = try c.conds.add(&c.a, .{ .parent = ctx.cond, .kind = kind, .text = rest });
@@ -446,7 +464,7 @@ pub const Css = struct {
                 .media => mediaList(x.text, m),
                 .supports => supports(x.text),
                 // Asked of the window, not of the container; said in the notes.
-                .container => mediaCond(containerQuery(x.text), m),
+                .container => mediaCond(containerQuery(x.text), m, 0),
                 .never => false,
             };
         }
@@ -459,6 +477,9 @@ pub const Css = struct {
 
     /// A list of selectors as [first, count]; null when one is wrong.
     pub fn selectors(c: *Css, s: []const u8, parent: ?[2]u32) Error!?[2]u32 {
+        if (c.lists == max_lists) return null;
+        c.lists += 1;
+        defer c.lists -= 1;
         var tmp: [128]Selector = undefined;
         var n: usize = 0;
         var i: usize = 0;
@@ -489,7 +510,7 @@ pub const Css = struct {
             const lead = s[0] == '>' or s[0] == '+' or s[0] == '~';
             if (lead or findAny(s, 0, "&") >= s.len) {
                 const f = c.simples.n;
-                spec += c.maxSpec(parent.?);
+                spec +|= c.maxSpec(parent.?);
                 _ = try c.simples.add(&c.a, .{ .op = .is, .sel = parent.?[0], .n_sel = parent.?[1] });
                 parts[0] = .{ .from = f, .n = 1, .comb = .none };
                 n = 1;
@@ -536,7 +557,7 @@ pub const Css = struct {
                         i += 1;
                         if (parent) |p| {
                             list[k] = .{ .op = .is, .sel = p[0], .n_sel = p[1] };
-                            spec += c.maxSpec(p);
+                            spec +|= c.maxSpec(p);
                         } else list[k] = .{ .op = .scope };
                         k += 1;
                     },
@@ -546,13 +567,13 @@ pub const Css = struct {
                         const w = ident(s, &i, &b) orelse return null;
                         list[k] = .{ .op = if (q == '#') .id else .class, .name = try c.atom(w) };
                         k += 1;
-                        spec += if (q == '#') 0x10000 else 0x100;
+                        spec +|= if (q == '#') 0x10000 else 0x100;
                     },
                     '[' => {
                         const e = closing(s, i);
                         list[k] = try c.attribute(s[i + 1 .. e]) orelse return null;
                         k += 1;
-                        spec += 0x100;
+                        spec +|= 0x100;
                         i = @min(s.len, e + 1);
                     },
                     ':' => {
@@ -569,7 +590,7 @@ pub const Css = struct {
                         }
                         if (pseudoEl(w, double)) |x| {
                             el = x;
-                            spec += 1;
+                            spec +|= 1;
                             continue;
                         }
                         if (double and !is(w, "slotted") and !is(w, "part")) return null;
@@ -587,7 +608,7 @@ pub const Css = struct {
                         if (!known) w = std.ascii.lowerString(&lb, w);
                         list[k] = .{ .op = .tag, .name = try c.atom(w) };
                         k += 1;
-                        spec += 1;
+                        spec +|= 1;
                     },
                 }
             }
@@ -606,7 +627,18 @@ pub const Css = struct {
             k -= 1;
             _ = try c.parts.add(&c.a, parts[k]);
         }
-        return .{ .parts = from_, .n = @intCast(n), .spec = spec, .el = el };
+        var r = Selector{ .parts = from_, .n = @intCast(n), .spec = spec, .el = el };
+        const last = parts[n - 1];
+        r.far = c.reaches(c.simples.items[last.from..][0..last.n]);
+        for ([_]bool{ false, true }) |tags| for (1..n) |j| {
+            if (parts[j].comb != .child and parts[j].comb != .inside) continue;
+            for (c.simples.items[parts[j - 1].from..][0..parts[j - 1].n]) |q| {
+                if (r.n_up == r.up.len or q.op != .tag and q.op != .class and q.op != .id or (q.op == .tag) != tags) continue;
+                r.up[r.n_up] = placeOf(q.name.?);
+                r.n_up += 1;
+            }
+        };
+        return r;
     }
     fn maxSpec(c: *const Css, l: [2]u32) u32 {
         var m: u32 = 0;
@@ -651,16 +683,16 @@ pub const Css = struct {
             // Wrong ones in :is() are passed over, one by one.
             const has = is(w, "has");
             const l = try c.selectors(a, if (has) null else parent) orelse return if (is(w, "is") or is(w, "where")) Simple{ .op = .never } else null;
-            if (!is(w, "where")) spec.* += c.maxSpec(l);
+            if (!is(w, "where")) spec.* +|= c.maxSpec(l);
             return .{ .op = if (is(w, "not")) .not else if (has) .has else .is, .sel = l[0], .n_sel = l[1] };
         }
-        spec.* += 0x100;
+        spec.* +|= 0x100;
         if (is(w, "part")) return .{ .op = .part, .v = a };
         if (is(w, "host") or is(w, "host-context") or is(w, "slotted")) {
             const op: Op = if (is(w, "host")) .host else if (is(w, "slotted")) .slotted else .host_context;
             if (a.len == 0) return if (op == .host) Simple{ .op = .host } else null;
             const l = try c.selectors(a, null) orelse return null;
-            spec.* += c.maxSpec(l);
+            spec.* +|= c.maxSpec(l);
             return .{ .op = op, .sel = l[0], .n_sel = l[1] };
         }
         const nth = [_]struct { []const u8, Op }{ .{ "nth-child", .nth_child }, .{ "nth-last-child", .nth_last_child }, .{ "nth-of-type", .nth_of_type }, .{ "nth-last-of-type", .nth_last_of_type } };
@@ -703,24 +735,54 @@ pub const Css = struct {
         return false;
     }
     pub fn matches(c: *const Css, s: Selector, n: *Node, st: *const State) bool {
-        if (s.n == 0) return false;
-        return c.from(c.parts.items[s.parts..][0..s.n], n, st);
+        if (s.n == 0 or asked == 200) return false;
+        if (asked == 0) steps = 0;
+        asked += 1;
+        defer asked -= 1;
+        return c.from(c.parts.items[s.parts..][0..s.n], n, st) == .yes;
     }
-    fn from(c: *const Css, parts: []const Part, n0: *Node, st: *const State) bool {
+    /// The names of all that n stands in.
+    pub fn namesAbove(n: *Node) Names {
+        var r: Names = @splat(0);
+        var u = n.parent;
+        while (u) |x| : (u = if (x.is.shadow) x.content else x.parent) {
+            if (x.kind != .element) continue;
+            mark(&r, x.name.?);
+            if (x.id) |s| mark(&r, s);
+            for (x.classList()) |s| mark(&r, s);
+        }
+        return r;
+    }
+    fn mark(r: *Names, s: *const String) void {
+        const k = placeOf(s);
+        r[k >> 6] |= @as(u64, 1) << @as(u6, @truncate(k));
+    }
+    /// False: a name that the selector wants above is not there.
+    pub fn mayFit(s: *const Selector, above: *const Names) bool {
+        if (s.far) return true;
+        for (s.up[0..s.n_up]) |k| if (above[k >> 6] >> @as(u6, @truncate(k)) & 1 == 0) return false;
+        return true;
+    }
+    /// Why an element does not fit tells which others need not be asked:
+    /// `brothers`: none before it either, `never`: nothing above it either.
+    const Fit = enum { yes, no, brothers, never };
+    fn from(c: *const Css, parts: []const Part, n0: *Node, st: *const State) Fit {
+        steps += 1;
+        if (steps > 1_000_000) return .never;
         const p = parts[0];
         const l = c.simples.items[p.from..][0..p.n];
         var n = n0;
         // The rest of the part is about the slot, or the element with the tree.
         for (l) |*q| switch (q.op) {
             .slotted => {
-                if (!c.matchesAny(.{ q.sel, q.n_sel }, n, st)) return false;
-                n = n.slotOf() orelse return false;
-                if (n.root() != st.tree) return false;
+                if (!c.matchesAny(.{ q.sel, q.n_sel }, n, st)) return .no;
+                n = n.slotOf() orelse return .no;
+                if (n.root() != st.tree) return .no;
             },
             .part => {
-                if (!attrFits(attrOf(n, "part") orelse return false, q.v, '~', false)) return false;
+                if (!attrFits(attrOf(n, "part") orelse return .no, q.v, '~', false)) return .no;
                 const r = n.root();
-                if (!r.is.shadow) return false;
+                if (!r.is.shadow) return .no;
                 n = r.content.?;
             },
             else => {},
@@ -729,27 +791,30 @@ pub const Css = struct {
             // (from inside, the element is there for :host alone)
             for (l) |q| {
                 if (q.op == .host or q.op == .host_context or q.op == .is) break;
-            } else return false;
+            } else return .no;
         }
-        for (l) |*q| if (!c.one(q, n, st)) return false;
-        if (parts.len == 1) return true;
+        for (l) |*q| if (!c.one(q, n, st)) return .no;
+        if (parts.len == 1) return .yes;
         const rest = parts[1..];
         switch (p.comb) {
-            .none => return false,
-            .child => {
-                const u = parentEl(n, st) orelse return false;
-                return c.from(rest, u, st);
-            },
+            .none => return .no,
+            .child => return c.from(rest, parentEl(n, st) orelse return .never, st),
             .inside => {
                 var u = parentEl(n, st);
-                while (u) |x| : (u = parentEl(x, st)) if (c.from(rest, x, st)) return true;
-                return false;
+                while (u) |x| : (u = parentEl(x, st)) {
+                    const r = c.from(rest, x, st);
+                    if (r == .yes or r == .never) return r;
+                }
+                return .never;
             },
-            .next => return if (n.prevEl()) |x| c.from(rest, x, st) else false,
+            .next => return c.from(rest, n.prevEl() orelse return .brothers, st),
             .later => {
                 var u = n.prevEl();
-                while (u) |x| : (u = x.prevEl()) if (c.from(rest, x, st)) return true;
-                return false;
+                while (u) |x| : (u = x.prevEl()) {
+                    const r = c.from(rest, x, st);
+                    if (r != .no) return r;
+                }
+                return .brothers;
             },
         }
     }
@@ -773,13 +838,7 @@ pub const Css = struct {
             .class => for (n.classList()) |x| {
                 if (x == q.name) break true;
             } else false,
-            .attr => {
-                const v = (n.attrAtom(q.name.?) orelse return false).chars();
-                if (q.how == 0) return true;
-                var b: [2048]u8 = undefined;
-                const t = js.strings.toUtf8(v, &b);
-                return attrFits(t, q.v, q.how, q.ci);
-            },
+            .attr => hasAttr(q, n),
             .is => c.matchesAny(.{ q.sel, q.n_sel }, n, st),
             .not => !c.matchesAny(.{ q.sel, q.n_sel }, n, st),
             .has => c.hasInside(q, n, st),
@@ -861,6 +920,13 @@ pub const Css = struct {
             },
             .never => false,
         };
+    }
+    /// (apart, so that the frames of nested questions stay small)
+    noinline fn hasAttr(q: *const Simple, n: *const Node) bool {
+        const v = (n.attrAtom(q.name.?) orelse return false).chars();
+        if (q.how == 0) return true;
+        var b: [2048]u8 = undefined;
+        return attrFits(js.strings.toUtf8(v, &b), q.v, q.how, q.ci);
     }
     fn outside(c: *const Css, q: *const Simple, n: *Node, st0: *const State) bool {
         var st = st0.*;
@@ -1003,7 +1069,7 @@ pub fn mediaList(s: []const u8, m: Media) bool {
     var i: usize = 0;
     while (i <= s.len) {
         const e = findAny(s, i, ",");
-        if (mediaCond(trim(s[i..e]), m)) return true;
+        if (mediaCond(trim(s[i..e]), m, 0)) return true;
         i = e + 1;
     }
     return false;
@@ -1013,7 +1079,8 @@ fn containerQuery(s: []const u8) []const u8 {
     const at = std.mem.indexOfScalar(u8, s, '(') orelse return s;
     return s[at..];
 }
-fn mediaCond(s0: []const u8, m: Media) bool {
+fn mediaCond(s0: []const u8, m: Media, depth: u32) bool {
+    if (depth == max_brackets) return false;
     var s = trim(s0);
     var not = false;
     if (startsWord(s, "not")) {
@@ -1031,7 +1098,7 @@ fn mediaCond(s0: []const u8, m: Media) bool {
         if (s[i] == '(') {
             const e = closing(s, i);
             const in = trim(s[i + 1 .. e]);
-            v = if (in.len > 0 and (in[0] == '(' or startsWord(in, "not"))) mediaCond(in, m) else feature(in, m);
+            v = if (in.len > 0 and (in[0] == '(' or startsWord(in, "not"))) mediaCond(in, m, depth + 1) else feature(in, m);
             i = @min(s.len, e + 1);
         } else {
             const w = word(s[i..]);
@@ -1046,7 +1113,7 @@ fn mediaCond(s0: []const u8, m: Media) bool {
                 i = skip(s, i);
                 if (i < s.len and s[i] == '(') {
                     const e = closing(s, i);
-                    v = !mediaCond(s[i .. @min(s.len, e + 1)], m);
+                    v = !mediaCond(s[i .. @min(s.len, e + 1)], m, depth + 1);
                     i = @min(s.len, e + 1);
                 }
             } else v = is(w, "all") or (is(w, "screen") and !m.print) or (is(w, "print") and m.print);
@@ -1122,9 +1189,13 @@ fn length(s: []const u8, m: Media) ?f32 {
     if (u[0] == '/') return v / @as(f32, @floatCast((js.strings.decimalPrefix(trim(u[1..])) orelse return null).x));
     return null;
 }
-pub fn supports(s0: []const u8) bool {
+pub fn supports(s: []const u8) bool {
+    return supported(s, 0);
+}
+fn supported(s0: []const u8, depth: u32) bool {
+    if (depth == max_brackets) return false;
     const s = trim(s0);
-    if (startsWord(s, "not")) return !supports(s[3..]);
+    if (startsWord(s, "not")) return !supported(s[3..], depth + 1);
     var i: usize = 0;
     var r = true;
     var any = false;
@@ -1136,7 +1207,7 @@ pub fn supports(s0: []const u8) bool {
         if (s[i] == '(') {
             const e = closing(s, i);
             const in = trim(s[i + 1 .. e]);
-            v = if (in.len > 0 and (in[0] == '(' or startsWord(in, "not"))) supports(in) else if (split(in)) |d| (if (toDecl(d)) |x| @import("style.sig").understood(x) else false) else false;
+            v = if (in.len > 0 and (in[0] == '(' or startsWord(in, "not"))) supported(in, depth + 1) else if (split(in)) |d| (if (toDecl(d)) |x| @import("style.sig").understood(x) else false) else false;
             i = @min(s.len, e + 1);
         } else {
             const w = word(s[i..]);
@@ -1253,6 +1324,29 @@ pub fn closing(s: []const u8, in0: usize) usize {
         i += 1;
     }
     return s.len;
+}
+/// Whether a value has more brackets in each other than anything reads.
+pub fn tooNested(s: []const u8) bool {
+    if (s.len <= 4 * max_brackets) return false;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        switch (s[i]) {
+            '"', '\'' => {
+                i = stringEnd(s, i);
+                continue;
+            },
+            '\\' => i += 1,
+            '(', '[', '{' => {
+                depth += 1;
+                if (depth > max_brackets) return true;
+            },
+            ')', ']', '}' => depth -|= 1,
+            else => {},
+        }
+        i += 1;
+    }
+    return false;
 }
 /// The first of `chars` outside strings and brackets.
 pub fn findAny(s: []const u8, in0: usize, chars: []const u8) usize {

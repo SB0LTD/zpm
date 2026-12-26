@@ -345,6 +345,10 @@ pub const Client = struct {
     pub fn copied(c: *Client, id: u32, yes: bool) void {
         _ = c.send(.{ .copied = .{ .id = id, .yes = yes } });
     }
+    /// step: 0 from what is shown now on, 1 the next, 2 the one before.
+    pub fn find(c: *Client, words: []const u8, step: u8) void {
+        _ = c.send(.{ .find = .{ .words = words, .step = step } });
+    }
     pub fn resize(c: *Client, w: f32, h: f32, dpr: f32) void {
         _ = c.send(.{ .size = .{ .w = w, .h = h, .dpr = dpr } });
     }

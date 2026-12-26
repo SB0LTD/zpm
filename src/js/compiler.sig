@@ -100,6 +100,8 @@ pub const Compiler = struct {
     completion: u32 = NONE,
     n_slots: u32 = 0,
     codes: []?*Code = &.{},
+    /// Terms that wait for the ones before them.
+    row: heap.List(u32) = .{},
     /// Slots of a loop's variables that closures hold.
     const C = @This();
 
@@ -1092,6 +1094,7 @@ pub const Compiler = struct {
     pub fn expr(c: *C, i: u32) Error!void {
         const p = c.p;
         const n = p.node(i).*;
+        if (@frameAddress() < c.vm.stack_low) return p.l.fail(n.pos, "Too much nesting", .{});
         switch (n.k) {
             .value => try c.value(n.v),
             .ident => try c.load(i),
@@ -1195,10 +1198,18 @@ pub const Compiler = struct {
             },
             .update => try c.update(i, n),
             .binary => {
-                try c.expr(n.a);
-                try c.expr(n.b);
-                try c.at(n.pos, n.end - n.pos);
-                try c.op(binOp(n.op));
+                // A row of terms hangs down on the left, and may be long.
+                const from = c.row.n;
+                var j = i;
+                while (p.node(j).k == .binary) : (j = p.node(j).a) _ = try c.row.add(c.a, j);
+                try c.expr(j);
+                while (c.row.n > from) {
+                    c.row.n -= 1;
+                    const m = p.node(c.row.items[c.row.n]).*;
+                    try c.expr(m.b);
+                    try c.at(m.pos, m.end - m.pos);
+                    try c.op(binOp(m.op));
+                }
             },
             .private_in => {
                 try c.expr(n.b);

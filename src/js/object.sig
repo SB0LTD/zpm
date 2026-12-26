@@ -660,6 +660,7 @@ fn fieldOf(vm: *Vm, d: *Object, name: []const u8) Error!?Value {
 
 const Parts = struct { target: *Object, handler: Value };
 pub fn proxyParts(vm: *Vm, o: *Object) Error!Parts {
+    try vm.deep(); // (a proxy may stand for a proxy, and so on)
     const p = o.d.proxy;
     if (!p.handler.isObject()) return vm.throw(.TypeError, "Cannot perform an operation on a proxy that has been revoked", .{});
     return .{ .target = p.target.asObj(), .handler = p.handler };

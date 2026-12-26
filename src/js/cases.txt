@@ -183,3 +183,7 @@ function Pt(x) { this.x = x; if (x == 2) return { x: "other" }; } Pt.prototype.g
 = function211
 /^\ud83d\ude00$/u.test("\u{1f600}") + " " + " a ".trimLeft() + "|" + " a ".trimRight() + "|" + (String.prototype.trimRight === String.prototype.trimEnd)
 = true a | a|true
+let p = {}; for (let i = 0; i < 1e5; i++) p = new Proxy(p, {}); let q = () => 1; for (let i = 0; i < 1e5; i++) q = q.bind(0); let r = []; for (const f of [() => p.x, () => q()]) try { r.push(f()) } catch (e) { r.push(e.name) } r.every(x => x === "RangeError" || x === 1 || x === undefined) + " " + new Function("return " + "1+".repeat(20000) + "1")()
+= true 20001
+let s = "", t = ""; for (let i = 0; i < 1e5; i++) { s = "ab" + s; t = t + "cd"; } const u = s + t; u.length + u.slice(199998, 200003)
+= 400000abcdc

@@ -181,35 +181,43 @@ pub fn flat(vm: *Vm, s: *String) Error!*String {
     if (!s.flags.rope) return s;
     if (s.right == null) return s.left.?;
     const out = try alloc(vm, s.len, s.flags.wide);
-    // From the right end, along the left spine, without recursion; the
-    // right sides wait on a small stack, deeper ones are flattened first.
-    var stack: [64]*String = undefined;
-    var n: usize = 1;
-    stack[0] = s;
+    // The longer side waits while the shorter one is written, so no more
+    // wait than the length has bits.
+    var waiting: [40]struct { s: *String, end: usize } = undefined;
+    var n: usize = 0;
+    var x = s;
     var end: usize = s.len;
-    while (n > 0) {
-        n -= 1;
-        var x = stack[n];
-        while (x.flags.rope and x.right != null) {
-            if (n + 1 >= stack.len) {
-                x = try flat(vm, x);
-                break;
+    while (true) {
+        if (x.flags.rope and x.right != null) {
+            const l = x.left.?;
+            const r = x.right.?;
+            const middle = end - r.len;
+            if (l.len > r.len) {
+                waiting[n] = .{ .s = l, .end = middle };
+                x = r;
+            } else {
+                waiting[n] = .{ .s = r, .end = end };
+                x = l;
+                end = middle;
             }
-            stack[n] = x.left.?;
             n += 1;
-            x = x.right.?;
+            continue;
         }
         const c = x.chars();
-        end -= c.len();
+        const at = end - c.len();
         if (s.flags.wide) {
-            const u = units(out)[end..][0..c.len()];
+            const u = units(out)[at..][0..c.len()];
             switch (c) {
                 .a => |b| for (u, b) |*q, v| {
                     q.* = v;
                 },
                 .w => |w| @memcpy(u, w),
             }
-        } else @memcpy(bytes(out)[end..][0..c.len()], c.a);
+        } else @memcpy(bytes(out)[at..][0..c.len()], c.a);
+        if (n == 0) break;
+        n -= 1;
+        x = waiting[n].s;
+        end = waiting[n].end;
     }
     s.left = out;
     s.right = null;

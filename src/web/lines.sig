@@ -76,6 +76,9 @@ pub const Para = struct {
     /// Marked characters, and the caret in a field.
     sel: [2]u32 = .{ 0, 0 },
     caret: ?u32 = null,
+    /// What a search found in it, and the one it stands at.
+    finds: [][2]u32 = &.{},
+    found: [2]u32 = .{ 0, 0 },
 
     pub fn adv(p: *const Para, l: *const Line, k: usize) f32 {
         const c = p.chars[k];

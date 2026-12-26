@@ -150,7 +150,7 @@ const handler = (t, type) => {
   const h = t[H]?.get(type);
   if (h !== undefined) return h;
   let el = t;
-  if (t === window) { el = document.body; if (!el || !/^(load|resize|scroll|hashchange|popstate|message|storage|error|blur|focus|online|offline|beforeunload|unload|pagehide|pageshow)$/.test(type)) return null; }
+  if (t === window) { el = document.body; if (!el || !/^(load|resize|scroll|hashchange|popstate|message|storage|error|blur|focus|online|offline|beforeunload|unload|pagehide|pageshow|beforeprint|afterprint)$/.test(type)) return null; }
   else if (!(t instanceof Element) || (t === document.body && /^(load|resize|blur|focus|error|scroll)$/.test(type))) return null;
   const src = $.attr(el, "on" + type);
   if (src === null) return null;
@@ -826,7 +826,7 @@ def(SVGGraphicsElement.prototype, { getComputedTextLength() { return $.bbox(this
 class MathMLElement extends Element { get style() { return $.style(this); } }
 
 // ── on… ──
-const on = "abort animationcancel animationend animationiteration animationstart beforeinput blur cancel canplay change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend select selectionchange submit timeupdate toggle touchcancel touchend touchmove touchstart transitionend transitionrun transitionstart volumechange waiting wheel".split(" ");
+const on = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend select selectionchange submit timeupdate toggle touchcancel touchend touchmove touchstart transitionend transitionrun transitionstart volumechange waiting wheel".split(" ");
 const handlers = (o, l) => { for (const t of l) Object.defineProperty(o, "on" + t, { get() { return handler(this ?? window, t); }, set(f) { setHandler(this ?? window, t, f); }, configurable: true, enumerable: true }); };
 handlers(Element.prototype, on);
 handlers(ShadowRoot.prototype, on);
@@ -901,7 +901,10 @@ class Animation extends EventTarget {
 handlers(Animation.prototype, ["finish", "cancel"]);
 
 // ── The document ──
+// The app has the jar; this is what scripts may see of it.
 const cookies = new Map();
+const readCookies = (s) => { cookies.clear(); for (const p of s.split(";")) { const t = p.trim(), i = t.indexOf("="); if (t) cookies.set(i < 0 ? "" : t.slice(0, i), t.slice(i + 1)); } };
+readCookies($.cookies());
 class Document extends Node {
   constructor() { return new DOMParser().parseFromString("", "text/html"); }
   get documentElement() { return this.firstElementChild; } get scrollingElement() { return this.documentElement; }
@@ -926,8 +929,8 @@ class Document extends Node {
   get location() { return location; } set location(v) { location.href = v; }
   get defaultView() { return window; } get doctype() { const n = this.firstChild; return n?.nodeType === 10 ? n : null; } get implementation() { return { createHTMLDocument: (t = "") => new DOMParser().parseFromString(`<title>${t}</title>`, "text/html"), hasFeature: () => true }; }
   get hidden() { return false; } get visibilityState() { return "visible"; } get fullscreenElement() { return null; } get fullscreenEnabled() { return false; } get pointerLockElement() { return null; }
-  get cookie() { return [...cookies].map(([k, v]) => `${k}=${v}`).join("; "); }
-  set cookie(s) { const [p, ...o] = str(s).split(";"), i = p.indexOf("="), k = i < 0 ? "" : p.slice(0, i).trim(), v = p.slice(i + 1).trim(); const gone = o.some((x) => { const [a, b] = x.split("="); return /^\s*max-age$/i.test(a) ? +b <= 0 : /^\s*expires$/i.test(a) && Date.parse(b) <= Date.now(); }); gone ? cookies.delete(k) : cookies.set(k, v); }
+  get cookie() { return [...cookies].map(([k, v]) => (k ? `${k}=${v}` : v)).join("; "); }
+  set cookie(s) { s = str(s); if (/;\s*httponly\s*(;|$)/i.test(s)) return; $.cookie(s); const [p, ...o] = s.split(";"), i = p.indexOf("="), k = i < 0 ? "" : p.slice(0, i).trim(), v = p.slice(i + 1).trim(); const gone = o.some((x) => { const [a, b] = x.split("="); return /^\s*max-age$/i.test(a) ? +b <= 0 : /^\s*expires$/i.test(a) && Date.parse(b) <= Date.now(); }); gone ? cookies.delete(k) : cookies.set(k, v); }
   get forms() { return $.list(HTMLCollection.prototype, this, 2, "form"); } get images() { return $.list(HTMLCollection.prototype, this, 2, "img"); } get scripts() { return $.list(HTMLCollection.prototype, this, 2, "script"); }
   get links() { return $.fixed(HTMLCollection.prototype, $.all(this, "a[href],area[href]")); } get all() { return $.list(HTMLCollection.prototype, this, 2, "*"); }
   get currentScript() { return $.script(); }
@@ -1501,7 +1504,7 @@ Object.defineProperty(ShadowRoot.prototype, "innerHTML", Object.getOwnPropertyDe
 // ── The window ──
 class Window extends EventTarget {}
 Object.setPrototypeOf(window, Window.prototype);
-handlers(window, [...on, "hashchange", "popstate", "message", "storage", "online", "offline", "beforeunload", "unload", "pagehide", "pageshow", "unhandledrejection", "rejectionhandled"]);
+handlers(window, [...on, "beforeprint", "afterprint", "hashchange", "popstate", "message", "storage", "online", "offline", "beforeunload", "unload", "pagehide", "pageshow", "unhandledrejection", "rejectionhandled"]);
 const start = $.now();
 const performance = { now: () => $.now() - start, get timeOrigin() { return Date.now() - this.now(); }, timing: { navigationStart: Date.now() }, mark(name) { const m = { name, entryType: "mark", startTime: this.now(), duration: 0 }; perf.push(m); return m; }, measure(name, a, b) { const t = (k, d) => perf.findLast((x) => x.name === k)?.startTime ?? d, s = t(a, 0), m = { name, entryType: "measure", startTime: s, duration: t(b, this.now()) - s }; perf.push(m); return m; }, getEntriesByName: (n) => perf.filter((x) => x.name === n), getEntriesByType: (t) => perf.filter((x) => x.entryType === t), getEntries: () => perf.slice(), clearMarks() { perf.length = 0; }, clearMeasures() { perf.length = 0; }, memory: { usedJSHeapSize: 0, totalJSHeapSize: 0, jsHeapSizeLimit: 0 }, toJSON() { return {}; } };
 const perf = [];
@@ -1552,7 +1555,7 @@ show({
   setTimeout: (f, ms, ...a) => timer(f, ms, a, false), setInterval: (f, ms, ...a) => timer(f, ms, a, true), clearTimeout: (i) => $.untimer(i), clearInterval: (i) => $.untimer(i), setImmediate: (f, ...a) => timer(f, 0, a, false),
   requestAnimationFrame: (f) => $.raf(f), cancelAnimationFrame: (i) => $.unraf(i), requestIdleCallback: (f) => timer(() => f({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false), cancelIdleCallback: (i) => $.untimer(i),
   queueMicrotask: (f) => { Promise.resolve().then(() => { try { f(); } catch (e) { report(e); } }); }, reportError: report,
-  alert: (m = "") => { $.dialog(0, str(m), ""); }, confirm: (m = "") => $.dialog(1, str(m), "") !== null, prompt: (m = "", d = "") => $.dialog(2, str(m), str(d)), print: () => { missing("Printing"); },
+  alert: (m = "") => { $.dialog(0, str(m), ""); }, confirm: (m = "") => $.dialog(1, str(m), "") !== null, prompt: (m = "", d = "") => $.dialog(2, str(m), str(d)), print: () => { $.print(); },
   getComputedStyle: (n, p) => { if (!(n instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."); return $.computed(n, p ? str(p) : ""); },
   matchMedia: (q) => { const m = new MediaQueryList(str(q)); queries.push(m); return m; }, getSelection: () => selection,
   scrollTo: (x, y) => (typeof x === "object" ? $.scrollTo(null, x.left, x.top, x.behavior === "smooth") : $.scrollTo(null, +x || 0, +y || 0, false)), scroll: (x, y) => window.scrollTo(x, y),
@@ -1622,7 +1625,16 @@ return {
       if (drag) { const { from, ok, over } = drag; if (ok && over?.isConnected) dragging("drop", over, o); else drag.data.dropEffect = "none"; if (from.isConnected) dragging("dragend", from, o, false); drag = null; $.dragging(null); return false; }
       return pair(n, "up", o);
     }
-    if (what === 3) return fire(n, PointerEvent, button ? "auxclick" : "click", o);
+    if (what === 3) {
+      const ok = fire(n, PointerEvent, button ? "auxclick" : "click", o);
+      // The middle button opens a link beside this page.
+      if (ok && button === 1) {
+        let a = n;
+        while (a && !(a instanceof Element && /^(a|area)$/.test($.tag(a)) && a.hasAttribute("href"))) a = $.above(a);
+        if (a && !/^\s*(javascript:|#?\s*$)/i.test(a.getAttribute("href"))) $.go($.join(a.getAttribute("href")) ?? "", 1);
+      }
+      return ok;
+    }
     return fire(n, MouseEvent, what === 4 ? "dblclick" : "contextmenu", o);
   },
   wheel(n, x, y, dx, dy, m) { return fire(n, WheelEvent, "wheel", at2(x, y, m, { deltaX: dx, deltaY: dy })); },
@@ -1662,7 +1674,7 @@ return {
   files(n, l) { n.files = $.fixed(FileList.prototype, l.map(([name, type, b]) => new File([b], name, { type }))); changed(n); },
   paste(n, text) { const d = new DataTransfer(); d.setData("text", text); return fire(n, events.ClipboardEvent, "paste", { bubbles: true, cancelable: true, clipboardData: d }); },
   copied(id, yes) { const f = clips.get(id); clips.delete(id); f?.(yes); },
-  stored: (which) => stores[which](),
+  stored: (which) => stores[which](), cookies: readCookies,
   copy(n, cut) { const d = new DataTransfer(); return fire(n, events.ClipboardEvent, cut ? "cut" : "copy", { bubbles: true, cancelable: true, clipboardData: d }) ? null : d.getData("text"); },
 };
 })

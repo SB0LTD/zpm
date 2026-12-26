@@ -100,7 +100,9 @@ pub const Node = extern struct {
         mismatch: bool = false,
         refused: bool = false,
         open: bool = false,
-        _: u18 = 0,
+        /// Between the ends of what is marked, while that is being shown.
+        marked: bool = false,
+        _: u17 = 0,
     };
 
     pub fn from(v: Value) ?*Node {

@@ -114,6 +114,12 @@ const Out = struct {
     fn keep(_: ?*anyopaque, site: []const u8, session: bool, stored: []const u8) void {
         tell(.{ .keep = .{ .site = site, .session = session, .stored = stored } });
     }
+    fn cookie(_: ?*anyopaque, site: []const u8, w: []const u8) void {
+        tell(.{ .cookie = .{ .site = site, .words = w } });
+    }
+    fn print(_: ?*anyopaque) void {
+        tell(.{ .print = .{} });
+    }
     fn download(_: ?*anyopaque, name: []const u8, mime: []const u8, bytes: []const u8) void {
         tell(.{ .download = .{ .name = name, .mime = mime, .bytes = bytes } });
     }
@@ -201,6 +207,7 @@ fn handle(m: wire.Down) void {
         .hello, .font, .reply => {},
         .load => |x| {
             page.restore(x.kept, x.session);
+            page.bringCookies(x.cookies);
             page.load(x.source, x.address) catch |e| switch (e) {
                 error.OutOfMemory => fail(3),
                 error.Broken => {},
@@ -242,6 +249,13 @@ fn handle(m: wire.Down) void {
             page.chosen(picked[0..n_picked]);
             forget();
         },
+        .find => |x| {
+            const f = web.search.find(&page, x.words, if (x.step < 3) @enumFromInt(x.step) else .next);
+            tell(.{ .found = .{ .at = f.at, .count = f.count } });
+        },
+        .letters => |x| page.letters(x.k),
+        .cookies => |x| page.newCookies(x.words),
+        .print => |x| printed(.{ .w = x.w, .h = x.h, .margin = x.margin }),
         .copied => |x| page.copied(x.id, x.yes),
         .drag => |x| if (x.what < 3) {
             tell(.{ .drag = .{ .takes = page.drag(@enumFromInt(x.what), x.x, x.y, mods(x.mods), picked[0..n_picked]) } });
@@ -265,6 +279,12 @@ fn handle(m: wire.Down) void {
             tell(.{ .did = .{ .id = x.id, .why = same(wire.Why, d.why), .by = d.by } });
         },
     }
+}
+fn printed(paper: web.Paper) void {
+    var a = web.js.heap.Arena{ .region = web.js.heap.Region.reserve(1 << 30) catch return tell(.{ .pdf = .{ .bytes = "" } }) };
+    defer a.region.release();
+    const sane = paper.w >= 100 and paper.h >= 100 and paper.w <= 5000 and paper.h <= 5000 and paper.margin >= 0 and paper.margin * 4 < @min(paper.w, paper.h);
+    tell(.{ .pdf = .{ .bytes = page.print(if (sane) paper else .{}, &a) orelse "" } });
 }
 fn forget() void {
     for (picked[0..n_picked]) |f| _ = wire.VirtualFree(@constCast(f[0].ptr), 0, 0x8000);
@@ -322,7 +342,7 @@ pub fn main() void {
     const h = m.hello;
     half = @intCast(h.half);
     pixels = wire.MapViewOfFile(@ptrFromInt(@as(usize, @intCast(h.pixels))), 2, 0, 0, 0) orelse fail(2);
-    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping }) catch fail(3);
+    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping }) catch fail(3);
     _ = wire.CreateThread(null, 1 << 20, reader, null, 0, null) orelse fail(3);
 
     // Fonts come before the first page.
