@@ -2530,8 +2530,19 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.sourceRowsBody(source, outer, synchronize_scan, source_index, predicate) catch |err| self.heldBy(.rows, err);
             }
 
+            /// A table's rows in the order of the versions the snapshot
+            /// sees (binder Source.versioned): the scan's rows, sorted.
+            noinline fn versionedRows(self: *Query, source: *const B.Source, outer: ?*const E.Context) Error!List {
+                var plain = source.*;
+                plain.versioned = false;
+                const list = try self.sourceRowsBody(&plain, outer, false, 0, none);
+                std.sort.heap(u32, self.work.refs[list.start..][0..list.count], {}, std.sort.asc(u32));
+                return list;
+            }
+
             fn sourceRowsBody(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
                 if (source.sample_method != 0) return self.sampledRows(source, outer);
+                if (source.versioned) return self.versionedRows(source, outer);
                 if (source.table) |index| {
                     const table = &self.tables[index];
                     if (source.key != none) {

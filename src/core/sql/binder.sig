@@ -2072,6 +2072,16 @@ pub fn Binder(comptime config: types.Config) type {
             /// A partitioned or inheritance family (FromItem.family): EXPLAIN
             /// plans it as an appendrel of its member tables.
             family: bool = false,
+            /// A security-barrier view or a row-security expansion: a qual
+            /// from outside that may leak runs after the quals inside.
+            barrier: bool = false,
+            /// The block's WHERE holds this item's policies
+            /// (FromItem.policed).
+            policed: bool = false,
+            /// The block's WHERE calls a user function, which sees the
+            /// order of the rows: they are read as PostgreSQL's heap holds
+            /// them, an updated row at its new version (placeQuals).
+            versioned: bool = false,
         };
 
         pub const Window=struct {
@@ -25148,6 +25158,413 @@ pub fn Binder(comptime config: types.Config) type {
             while (item != none) : (item = context.node(item).next) toInner(context, child, item);
         }
 
+        // ---- quals that call user functions (createplan.c, order lane) -----
+
+        /// WHERE conjuncts with their security levels (RestrictInfo's
+        /// security_level): a conjunct of a higher level runs only on rows
+        /// every conjunct of the lower ones kept.
+        const Quals = struct {
+            ids: [index_conjuncts]u16 = undefined,
+            levels: [index_conjuncts]u8 = undefined,
+            count: usize = 0,
+            top: u8 = 0,
+
+            fn add(self: *Quals, id: u16, level: u8) bool {
+                if (self.count == self.ids.len) return false;
+                self.ids[self.count] = id;
+                self.levels[self.count] = level;
+                self.count += 1;
+                self.top = @max(self.top, level);
+                return true;
+            }
+
+            /// The conjuncts of `root` in written order. An AND whose
+            /// `symmetric` is set starts a new level at its right side.
+            fn read(self: *Quals, context: *const Context, root: u16) bool {
+                if (root == none) return true;
+                const n = context.node(root);
+                if (n.kind != .and_op) return self.add(root, self.top);
+                if (!self.read(context, n.a)) return false;
+                if (n.symmetric) self.top += 1;
+                return self.read(context, n.b);
+            }
+
+            fn drop(self: *Quals, index: usize) void {
+                std.mem.copyForwards(u16, self.ids[index .. self.count - 1], self.ids[index + 1 .. self.count]);
+                std.mem.copyForwards(u8, self.levels[index .. self.count - 1], self.levels[index + 1 .. self.count]);
+                self.count -= 1;
+            }
+
+            /// order_qual_clauses: by level, then by cost, else as written.
+            /// A cheap conjunct that leaks nothing runs at the lowest level.
+            fn sort(self: *Quals, context: *const Context) void {
+                var costs: [index_conjuncts]f64 = undefined;
+                for (self.ids[0..self.count], self.levels[0..self.count], costs[0..self.count]) |id, *level, *cost| {
+                    cost.* = qualCost(context, id);
+                    if (level.* != 0 and cost.* < 10 and !leaks(context, id)) level.* = 0;
+                }
+                for (1..@max(self.count, 1)) |at| {
+                    const id = self.ids[at];
+                    const level = self.levels[at];
+                    const cost = costs[at];
+                    var to = at;
+                    while (to > 0 and (self.levels[to - 1] > level or (self.levels[to - 1] == level and costs[to - 1] > cost))) : (to -= 1) {
+                        self.ids[to] = self.ids[to - 1];
+                        self.levels[to] = self.levels[to - 1];
+                        costs[to] = costs[to - 1];
+                    }
+                    self.ids[to] = id;
+                    self.levels[to] = level;
+                    costs[to] = cost;
+                }
+            }
+
+            /// The conjuncts as one WHERE. `distinct` on its ANDs says
+            /// that a NULL ends the row as FALSE does (ExecQual).
+            fn write(self: *const Quals, context: *const Context) Error!u16 {
+                if (self.count == 0) return none;
+                var root = self.ids[0];
+                for (1..self.count) |at| root = try context.pool.add(.{ .kind = .and_op, .a = root, .b = self.ids[at], .ty = .boolean, .distinct = true, .symmetric = self.levels[at] > self.levels[at - 1] });
+                return root;
+            }
+        };
+
+        /// cost_qual_eval's per-tuple cost in units of cpu_operator_cost: a
+        /// user function's COST, 1 for any other function or operator.
+        fn qualCost(context: *const Context, id: u16) f64 {
+            if (id == none) return 0;
+            const n = context.node(id);
+            var cost: f64 = switch (n.kind) {
+                .binary, .unary, .like, .nullif, .at_zone => 1,
+                .between => 2,
+                .cast => if (n.implicit_coercion or value.stringType(context.node(n.a).ty)) 0 else 1,
+                .function => blk: {
+                    if (n.func != .routine) break :blk 1;
+                    const routines = context.routines orelse break :blk 100;
+                    if (n.integer < 0 or n.integer >= routines.routines.len) break :blk 100;
+                    break :blk routines.routines[@intCast(n.integer)].procost();
+                },
+                // A SubPlan runs for the row; an initplan's result is read.
+                .exists_subquery, .in_subquery => 1000,
+                .scalar_subquery => blk: {
+                    const plans = context.plans orelse break :blk 1000;
+                    if (n.integer < 0 or n.integer >= plans.len) break :blk 1000;
+                    break :blk if (rowBound(&plans.items[@intCast(n.integer)])) 1000 else 0;
+                },
+                else => 0,
+            };
+            cost += qualCost(context, n.a) + qualCost(context, n.c);
+            if (!listOwner(n.kind)) return cost + qualCost(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                cost += qualCost(context, item);
+                if (n.kind == .in_list) cost += 0.5;
+            }
+            return cost;
+        }
+
+        /// contain_leaked_vars: a column reaches a function or operator
+        /// that is not known to be leakproof.
+        fn leaks(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            const proof = switch (n.kind) {
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param, .column, .catalog_tableoid, .and_op, .or_op, .not_op, .test_op, .case_expr, .when_arm, .coalesce => true,
+                .binary => switch (n.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => leakproofType(context.node(n.a).ty) and leakproofType(context.node(n.b).ty),
+                    else => false,
+                },
+                .between, .in_list => leakproofType(context.node(n.a).ty),
+                .cast => value.stringType(n.ty) and value.stringType(context.node(n.a).ty) and n.typmod < 0,
+                .function => switch (n.func) {
+                    .current_user, .session_user => true,
+                    .routine => blk: {
+                        const routines = context.routines orelse break :blk false;
+                        if (n.integer < 0 or n.integer >= routines.routines.len) break :blk false;
+                        break :blk routines.routines[@intCast(n.integer)].leakproof;
+                    },
+                    else => false,
+                },
+                else => false,
+            };
+            if (!proof) return readsColumn(context, id);
+            if (leaks(context, n.a) or leaks(context, n.c)) return true;
+            if (!listOwner(n.kind)) return leaks(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (leaks(context, item)) return true;
+            return false;
+        }
+
+        /// Types whose comparison functions pg_proc.dat marks leakproof.
+        fn leakproofType(ty: ast.Type) bool {
+            return switch (ty) {
+                .boolean, .int2, .int4, .int8, .oid, .float4, .float8, .date, .time, .timestamp, .timestamptz, .uuid, .bytea, .unknown => true,
+                else => value.stringType(ty),
+            };
+        }
+
+        /// A column of any level, or a subquery (which may read one).
+        fn readsColumn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                else => {},
+            }
+            if (readsColumn(context, n.a) or readsColumn(context, n.c)) return true;
+            if (!listOwner(n.kind)) return readsColumn(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsColumn(context, item)) return true;
+            return false;
+        }
+
+        /// A subquery, or a function whose value may differ from call to
+        /// call.
+        fn varies(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                .function => if (if (n.func == .routine) volatileRoutine(context, n) else !ast.canRepeatFunction(n.func)) return true,
+                else => {},
+            }
+            if (varies(context, n.a) or varies(context, n.c)) return true;
+            if (!listOwner(n.kind)) return varies(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (varies(context, item)) return true;
+            return false;
+        }
+
+        /// Whether conjunct `id` reads columns of FROM item `k` only, and
+        /// nothing that ties it to its block.
+        fn itemQual(context: *const Context, id: u16, k: usize, read: *bool) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => {
+                    read.* = true;
+                    return n.level == 0 and n.relation == k and n.column != table_oid_column;
+                },
+                .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery, .aggregate, .values_row, .default_value => return false,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!itemQual(context, n.a, k, read) or !itemQual(context, n.c, k, read)) return false;
+            if (!listOwner(n.kind)) return itemQual(context, n.b, k, read);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!itemQual(context, item, k, read)) return false;
+            return true;
+        }
+
+        /// Whether every row filter may go into block `child`
+        /// (subquery_is_pushdown_safe, and is_simple_subquery's cases).
+        fn takesQuals(child: *const Plan) bool {
+            return !(child.set_op != .none or child.values != none or child.function != none or child.dml != no_dml or child.rollup or
+                child.grouping_sets != none or child.window_count != 0 or child.distinct != .none or child.limit_expr != none or
+                child.offset_expr != none or child.with_ties or child.limit != 0xffffffffffffffff or child.offset != 0 or
+                child.locking or child.carry or child.decor.count != 0 or child.range.term != none or child.source_count == 0);
+        }
+
+        /// qual_is_pushdown_safe for the columns of `child` that conjunct
+        /// `id` reads: not volatile, set-returning or an aggregate's.
+        fn outputsTaken(context: *const Context, child: *const Plan, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                if (n.column >= child.count) return false;
+                const target = child.targets[n.column];
+                return target != none and context.node(target).ty == n.ty and setCallIn(context, target) == none and outputSettled(context, child, target);
+            }
+            if (!outputsTaken(context, child, n.a) or !outputsTaken(context, child, n.c)) return false;
+            if (!listOwner(n.kind)) return outputsTaken(context, child, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!outputsTaken(context, child, item)) return false;
+            return true;
+        }
+
+        fn outputSettled(context: *const Context, child: *const Plan, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => if (n.relation == group_relation and n.level == 0) {
+                    if (n.column >= child.key_count) return false;
+                    return !varies(context, child.keys[n.column]);
+                },
+                .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery, .aggregate => return false,
+                .function => if (if (n.func == .routine) volatileRoutine(context, n) else !ast.canRepeatFunction(n.func)) return false,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!outputSettled(context, child, n.a) or !outputSettled(context, child, n.c)) return false;
+            if (!listOwner(n.kind)) return outputSettled(context, child, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!outputSettled(context, child, item)) return false;
+            return true;
+        }
+
+        /// Replaces the columns of conjunct `id` by the expressions `child`
+        /// outputs there, and a grouped row's key by the key itself.
+        fn takeOutputs(context: *const Context, child: *const Plan, id: u16, grouped: bool) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                if (grouped and (n.relation != group_relation or n.level != 0)) return;
+                const copy = try cloneTree(context, if (grouped) child.keys[n.column] else child.targets[n.column]);
+                const next = n.next;
+                n.* = context.node(copy).*;
+                n.next = next;
+                if (!grouped and child.grouped) try takeOutputs(context, child, id, true);
+                return;
+            }
+            try takeOutputs(context, child, n.a, grouped);
+            try takeOutputs(context, child, n.c, grouped);
+            if (!listOwner(n.kind)) return takeOutputs(context, child, n.b, grouped);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) try takeOutputs(context, child, item, grouped);
+        }
+
+        fn renumberItem(context: *const Context, id: u16) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) n.relation = 0;
+            renumberItem(context, n.a);
+            renumberItem(context, n.c);
+            if (!listOwner(n.kind)) return renumberItem(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) renumberItem(context, item);
+        }
+
+        /// Whether the statement names a system column: an item read
+        /// through a block of its own has none.
+        fn systemColumns(context: *const Context) bool {
+            for (context.pool.nodes[0..context.pool.len]) |*n| {
+                if (n.kind == .catalog_tableoid or (n.kind == .column and n.column == table_oid_column)) return true;
+            }
+            return false;
+        }
+
+        /// Puts the WHERE conjuncts of block `id` where PostgreSQL
+        /// evaluates them once one of them calls a user function, whose
+        /// calls show: at the scan of the one FROM item they read, inside
+        /// that item's subquery when its rows allow it (a view, a
+        /// row-security expansion), and there by security level and cost.
+        /// `above`: conjuncts of the enclosing block, already over this
+        /// block's items, whose levels count from its own highest. Blocks
+        /// whose WHERE calls no user function keep the plan they have.
+        fn placeQuals(context: *const Context, id: u16, above: ?*const Quals) Error!void {
+            const plans = plansOf(context);
+            const p = &plans.items[id];
+            var quals: Quals = .{};
+            if (!quals.read(context, p.where)) return if (above) |more| appendQuals(context, p, more);
+            if (above) |more| {
+                // The policies a lone item took as this WHERE
+                // (Database.expandBlocks) are the level below.
+                const base = quals.top + @intFromBool(quals.top == 0 and p.source_count == 1 and p.sources[0].policed);
+                if (quals.count + more.count > quals.ids.len) return appendQuals(context, p, more);
+                for (more.ids[0..more.count], more.levels[0..more.count]) |qual, level| _ = quals.add(qual, base + level);
+            }
+            var movable = !p.general_join;
+            for (p.sources[0..p.source_count]) |*source| switch (source.join) {
+                .first, .inner, .cross => {},
+                else => movable = false,
+            };
+            if (movable) for (0..p.source_count) |k| try placeItem(context, p, k, &quals);
+            quals.sort(context);
+            p.where = try quals.write(context);
+            if (p.source_count == 1 and p.sources[0].table != null) p.sources[0].versioned = callsRoutine(context.pool, p.where);
+        }
+
+        /// WHERE and `more` after it: no room to order them.
+        fn appendQuals(context: *const Context, p: *Plan, more: *const Quals) Error!void {
+            for (more.ids[0..more.count]) |qual| {
+                p.where = if (p.where == none) qual else try context.pool.add(.{ .kind = .and_op, .a = p.where, .b = qual, .ty = .boolean, .distinct = true, .symmetric = true });
+            }
+        }
+
+        /// Moves the conjuncts over FROM item `k` alone out of `quals`.
+        noinline fn placeItem(context: *const Context, p: *Plan, k: usize, quals: *Quals) Error!void {
+            const plans = plansOf(context);
+            const source = &p.sources[k];
+            const alone = p.source_count == 1;
+            if (source.lateral or source.sample_method != 0 or source.cte != no_cte or source.view != null) return;
+            if (source.table != null and alone) return;
+            var routine = alone;
+            var chosen: [index_conjuncts]bool = @splat(false);
+            // A conjunct stays when one of a lower level does, unless it
+            // leaks nothing.
+            var floor: u8 = 0xff;
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                var read = false;
+                chosen[index] = itemQual(context, qual, k, &read) and (read or alone);
+                if (!chosen[index]) floor = @min(floor, level);
+            }
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                if (!chosen[index]) continue;
+                if (level > floor and leaks(context, qual)) chosen[index] = false else routine = routine or callsRoutine(context.pool, qual);
+            }
+            if (!routine) return;
+            if (source.plan != none and takesQuals(&plans.items[source.plan])) {
+                const child = &plans.items[source.plan];
+                const steady = child.grouped or child.set_call_count != 0 or child.unnest_column != none;
+                floor = 0xff;
+                for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                    if (!chosen[index]) continue;
+                    if (!outputsTaken(context, child, qual) or (steady and (varies(context, qual) or !readsColumn(context, qual)))) floor = @min(floor, level);
+                }
+                var inner: Quals = .{};
+                var index: usize = 0;
+                while (index < quals.count) {
+                    const qual = quals.ids[index];
+                    const level = quals.levels[index];
+                    if (!chosen[index] or !outputsTaken(context, child, qual) or (steady and (varies(context, qual) or !readsColumn(context, qual))) or
+                        (level > floor and leaks(context, qual)))
+                    {
+                        index += 1;
+                        continue;
+                    }
+                    _ = inner.add(qual, level + @intFromBool(source.barrier));
+                    quals.drop(index);
+                    std.mem.copyForwards(bool, chosen[index .. chosen.len - 1], chosen[index + 1 ..]);
+                }
+                if (inner.count != 0) {
+                    for (inner.ids[0..inner.count]) |qual| try takeOutputs(context, child, qual, false);
+                    try placeQuals(context, source.plan, &inner);
+                }
+            }
+            if (alone) return;
+            routine = false;
+            for (quals.ids[0..quals.count], 0..) |qual, index| routine = routine or (chosen[index] and callsRoutine(context.pool, qual));
+            if (!routine or plans.len + 2 > config.subqueries or systemColumns(context)) return;
+            // The item as a block of its own that keeps the rows its
+            // conjuncts keep: the join reads those.
+            const wrapper = try newPlan(context);
+            const w = &plans.items[wrapper];
+            w.sources[0] = .{ .table = source.table, .plan = source.plan, .key = source.key, .expansion = source.expansion, .family = source.family, .barrier = source.barrier };
+            w.source_count = 1;
+            var scope: Scope = .{};
+            scope.rel_count = 1;
+            scope.rels[0] = .{ .table = source.table, .plan = source.plan, .privilege_exempt = true };
+            const width = relationWidth(context, &scope.rels[0]);
+            try roomColumns(context, w, width);
+            var unread = context.*;
+            unread.column_usage = null;
+            for (0..width) |column| try addTarget(context, w, try columnNode(&unread, &scope, 0, column), literalName(relationColumnName(context, &scope.rels[0], column)));
+            w.width = w.count;
+            var kept: Quals = .{};
+            var at: usize = 0;
+            for (0..quals.count) |index| {
+                if (chosen[index]) {
+                    renumberItem(context, quals.ids[at]);
+                    _ = kept.add(quals.ids[at], quals.levels[at]);
+                    quals.drop(at);
+                } else at += 1;
+            }
+            source.* = .{ .plan = wrapper, .join = source.join, .on = source.on };
+            p.sources[0].reverse = none;
+            p.sources[0].fold = none;
+            try placeQuals(context, wrapper, &kept);
+        }
+
         // ---- shared sublink blocks (planner lane) --------------------------
 
         /// An expression whose value is the same wherever the statement
@@ -25702,6 +26119,8 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk child_plan.count != 0 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid");
                     };
                     source.family = item.family;
+                    source.barrier = item.secured_table != none or
+                        (item.view_table != none and context.tables[item.view_table].view_flags & S.view_barrier_on != 0);
                     if (item.secured_table != none) {
                         // tableoid through a row-security expansion: a
                         // family's hidden last column (secureItem), else
@@ -25769,6 +26188,7 @@ pub fn Binder(comptime config: types.Config) type {
                         rel.table = table;
                         rel.name = context.tables[table].name;
                         source.table = table;
+                        source.policed = item.policed;
                         // tableoid of a plain table: its own OID (as a
                         // family member's, FromItem.family).
                         rel.catalog_oid = context.tables[table].oid;
@@ -25957,6 +26377,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.planned_checked=true;p.planned_error=pending;
             }
+            // EXPLAIN reads the block as it was written.
+            if (!context.describe_only and !context.explain_plan and q.lock.strength == .none and context.cursor_query == none and
+                callsRoutine(context.pool, p.where)) try placeQuals(context, id, null);
             var decor_inner: [decor_capacity]u16 = undefined;
             const user_keys = p.key_count;
             try decorrelate(context, q, p, sublink, saw, &decor_inner);

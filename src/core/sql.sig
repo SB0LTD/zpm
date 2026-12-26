@@ -2584,6 +2584,7 @@ pub fn Database(comptime config: Config) type {
                                     policy_parents[introduced] = @intCast(block);
                                     block_roles[introduced] = item_role;
                                 }
+                                item.policed = true;
                                 q.where = if (q.where == ast.none) secured else try pool.add(.{ .kind = .and_op, .a = q.where, .b = secured });
                                 merged_bytes += length - merge_base;
                                 continue;
