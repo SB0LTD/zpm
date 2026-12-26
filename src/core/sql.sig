@@ -67762,7 +67762,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Mvcc.abortSlice: undo an object creation or deletion mark.
-        pub fn undoObject(self: *Self, creation: bool, class_value: u32, index: u8) void {
+        pub fn undoObject(self: *Self, creation: bool, class_value: u32, index: usize) void {
             const class: tg.Class = @enumFromInt(class_value);
             const stamp = self.objects.stampOf(class, index);
             if (creation) {

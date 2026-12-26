@@ -1997,7 +1997,7 @@ pub fn Catalog(comptime config: types.Config) type {
                         // through a domain or binary coercion (CreateCast
                         // checked it on the primary).
                         if (function.arg_oids[0] != item.source and !userTypeOid(item.source)) return error.ChangeRecordConflict;
-                        if (function.return_oid != item.target and !userTypeOid(function.return_oid)) return error.ChangeRecordConflict;
+                        if (function.return_oid != item.target and !userTypeOid(item.target) and !userTypeOid(function.return_oid)) return error.ChangeRecordConflict;
                     }
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .cast and object.arg_oids[0] == item.source and object.arg_oids[1] == item.target) return error.ChangeRecordConflict;

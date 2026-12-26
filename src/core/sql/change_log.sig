@@ -2999,7 +2999,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;
                 index.include_count = @intCast(include_count);
-                if (method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
+                // amcaninclude: gist and spgist take INCLUDE columns (binder).
+                if (method != 0 and method != @intFromEnum(index_catalog.Method.gist) and method != @intFromEnum(index_catalog.Method.spgist) and index.include_count != 0) return error.InvalidChangeRecord;
                 for (index.includes[0..include_count]) |*include| {
                     const column = try reader.number(wide);
                     if (column >= out.count) return error.InvalidChangeRecord;
@@ -3382,6 +3383,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // A jsonpath that is not its own canonical text is corrupt
                 // bytes (InvalidChangeRecord); other mismatches conflict.
                 // Out-of-line values (tag 51) go to the value heap.
+                // A NOT VALID not-null constraint keeps the NULLs from before
+                // it (a rewrite's rows, a checkpoint's); the primary checks
+                // new ones.
+                if (row.cells[index] == .null_value and table.columns[index].not_null_state.invalid) continue;
                 V.validateValue(&table.columns[index], &row.cells[index]) catch |err| return if (err == error.InvalidTextRepresentation) error.InvalidChangeRecord else error.ChangeRecordConflict;
                 if (table.primary == index) key_offset.* = value.offset;
             }
@@ -3716,8 +3721,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // ALTER VIEW SET SCHEMA (B11 wave 6): a view may move to
                         // another live schema where its name is free.
                         // ALTER TABLE SET SCHEMA of a plain table (round 16,
-                        // ddl lane) the same way.
-                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r' or vt.relkind == 'f') and definition.extras.relkind == vt.relkind) {
+                        // ddl lane) the same way, and every other kind (round 22).
+                        if (definition.namespace != vt.namespace and definition.extras.relkind == vt.relkind) {
                             if (!knownNamespace(scratch, definition.namespace) or nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
                             vt.namespace = definition.namespace;
                         }
@@ -3778,11 +3783,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 // a child or partition keeping its parent may take one (round 7);
                                 // so may a partitioned table (DefineIndex; round 14).
                                 (base.relkind != 'r' and base.relkind != 'p') or (base.parent != 0 and base.parent != definition.extras.parent) or
-                                definition.extras.index_count != vt.index_count or
+                                definition.extras.index_count > vt.index_count or
                                 !types.same(definition.name.slice(), vt.name.slice()) or
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;
-                            for (definition.extras.indexes[0..vt.index_count], vt.index_oids[0..vt.index_count]) |*new, old| {
-                                if (new.oid != old) return error.ChangeRecordConflict;
+                            // The table's indexes stay, in order, but the one
+                            // PRIMARY KEY USING INDEX made the key's.
+                            var held: usize = 0;
+                            for (definition.extras.indexes[0..definition.extras.index_count]) |*new| {
+                                while (held < vt.index_count and vt.index_oids[held] != new.oid) held += 1;
+                                if (held == vt.index_count) return error.ChangeRecordConflict;
+                                held += 1;
                             }
                             // The key is the only index-backed constraint the
                             // ALTER adds (CHECK and FOREIGN KEY may go with it,
@@ -3880,8 +3890,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const option = try reader.int(u8);
                         const flags = try reader.int(u8);
                         // Bits 1 / 4: security_barrier / security_invoker set,
-                        // 2 / 8: their value true (only when set).
-                        if (option > 2 or flags == 0 or flags & ~@as(u8, 15) != 0 or (flags & 2 != 0 and flags & 1 == 0) or (flags & 8 != 0 and flags & 4 == 0)) return error.InvalidChangeRecord;
+                        // 2 / 8: their value true (only when set); 16: their order.
+                        if (option > 2 or flags == 0 or flags & ~@as(u8, 15 | S.view_invoker_first) != 0 or (flags & 2 != 0 and flags & 1 == 0) or (flags & 8 != 0 and flags & 4 == 0)) return error.InvalidChangeRecord;
                     },
                     @intFromEnum(Op.truncate) => {
                         // Every database row and every row created so far by
@@ -4426,7 +4436,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             table.primary_constraint_oid = definition.primary_constraint_oid;
             table.primary_index_oid = definition.primary_index_oid;
             // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
-            if (table.relkind == 'v' or table.relkind == 'r' or table.relkind == 'f') table.namespace = definition.namespace;
+            table.namespace = definition.namespace;
             db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
             S.rebuildCommitted(table, csn);
             try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);

@@ -62,9 +62,11 @@ const narrow_workload = [_][]const u8{
 /// round 2 (multi-column keys, kinds, hash bounds; flagged 0x80 so the
 /// older single-key layout still decodes). Round 11: SERIAL / identity
 /// sequences take their OIDs before their table's (PostgreSQL's order), so
-/// s1.ser's records carry other OID values in the same bytes.
-const narrow_hash: u64 = 0x8cf61d30a5e6b6e5;
-const narrow_bytes: usize = 2884;
+/// s1.ser's records carry other OID values in the same bytes. Round 22:
+/// p's ALTERs also log its row type's history (row_history), and a rewrite
+/// its file number; every other record is unchanged.
+const narrow_hash: u64 = 0xe425ed7d4ee5db52;
+const narrow_bytes: usize = 3119;
 
 var narrow_primary: Narrow = .{};
 var narrow_replica: Narrow = .{};

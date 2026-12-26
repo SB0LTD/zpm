@@ -476,7 +476,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .drop_schema => db.schemas[entry.table].pending_drop = false,
                     .rename_schema => if (comptime @hasDecl(@TypeOf(db.*), "undoSchemaRename")) db.undoSchemaRename(entry.table, entry.old, entry.new),
-                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, @intCast(entry.table)),
+                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, entry.table),
                     .object_insert => {
                         const object = &db.catalog_objects.items[entry.new];
                         // `table` 1: this version took a fresh OID.
