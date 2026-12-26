@@ -33962,7 +33962,7 @@ pub fn Database(comptime config: Config) type {
                 boolCell(metadata.not_null), boolCell(false), .{ .pg_internal_char = metadata.identity },
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
-                .{ .pg_internal_char = info.alignment }, if (metadata.statistics) |target| intCell(target) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
+                .{ .pg_internal_char = info.alignment }, if (metadata.statistics) |statistics| intCell(statistics) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
                 boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
@@ -40903,14 +40903,14 @@ pub fn Database(comptime config: Config) type {
                 if (kept[position]) continue;
                 const column = &source.columns[position];
                 const info = types.typeInfo(column.data_type);
-                const storage = self.columnStorageSetting(source.oid, position + 1);
+                const letter = self.columnStorageSetting(source.oid, position + 1);
                 const local = attributeIsLocal(source, column);
                 const parents = self.inheritedColumnCount(source, column.name.slice(), snap);
                 try list.add(.{
                     .number = @intCast(number),
                     .len = @intCast(info.len),
                     .alignment = info.alignment,
-                    .storage = if (storage != 0) storage else types.typeStorage(column.data_type),
+                    .storage = if (letter != 0) letter else types.typeStorage(column.data_type),
                     .typmod = attributeTypmod(column.data_type, column.typmod, column.domain != 0),
                     .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
                     .local = local,
@@ -46689,6 +46689,9 @@ pub fn Database(comptime config: Config) type {
                 const version = rewriteVersion(table, row, slot, epoch, cid) orelse continue;
                 try C.encodeRewriteRow(writer, table.rows[row].rowid, S.versionValues(table, version, &row_scratch));
             }
+            // Replay of the definition starts without settings, as an ALTER
+            // that rewrites nothing does (encodeAlter).
+            try C.encodeViewOptions(writer, table, self.rel_options.find(table.oid));
         }
 
         /// The version of row `row` a rewrite at command `cid` of the

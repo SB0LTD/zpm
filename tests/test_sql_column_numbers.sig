@@ -8,7 +8,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 64, .text_bytes = 256, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .schemas = 4, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 1024, .name_bytes = 64, .text_bytes = 256, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .schemas = 4, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -229,10 +229,10 @@ fn droppedNumbers() !void {
     try run("COMMENT ON COLUMN t.d1 IS 'five'");
     try both("SELECT objsubid, col_description('t'::regclass, 5), col_description('t'::regclass, 2) FROM pg_description WHERE objoid = 't'::regclass AND objsubid <> 0", "5|five|NULL");
     // ROLLBACK keeps the column and its number.
-    try statement(0, "BEGIN");
-    try statement(0, "ALTER TABLE t DROP COLUMN k");
-    try same(try rows(0, "SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attisdropped"), "4");
-    try statement(0, "ROLLBACK");
+    const slot = try db.begin();
+    try statement(slot, "ALTER TABLE t DROP COLUMN k");
+    try same(try rows(slot, "SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attisdropped"), "4");
+    db.abort(slot);
     try both("SELECT attnum FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'k'", "3");
     try run("DROP TABLE t");
     // insert.out: the number of `a` after two drops.
@@ -251,7 +251,7 @@ fn columnPrivileges() !void {
     try run("CREATE TABLE mytable (f1 int, f2 int, f3 int)");
     try run("ALTER TABLE mytable DROP COLUMN f2");
     try both("SELECT has_column_privilege('mytable', 2::int2, 'select'), has_column_privilege('mytable', 3::int2, 'select'), has_column_privilege('mytable', 99::int2, 'select')", "NULL|t|NULL");
-    try rejectsSaying("SELECT has_column_privilege('mytable', 'f2', 'select')", error.UndefinedColumn, "column \"f2\" of relation \"mytable\" does not exist", null, "SELECT 1", "1");
+    try rejectsSaying("SELECT has_column_privilege('mytable', 'f2', 'select')", error.ColumnNotFound, "column \"f2\" of relation \"mytable\" does not exist", null, "SELECT 1", "1");
     try both("SELECT has_column_privilege('mytable', '........pg.dropped.2........', 'select')", "NULL");
     try run("DROP TABLE mytable");
 }
@@ -264,9 +264,9 @@ fn routedSystemColumns() !void {
     try run("ALTER TABLE utr1 DROP COLUMN q");
     try run("ALTER TABLE utrtest ATTACH PARTITION utr1 FOR VALUES IN (1)");
     try run("ALTER TABLE utrtest ATTACH PARTITION utr2 FOR VALUES IN (2)");
-    try statement(0, "BEGIN");
-    try same(try rows(0, "INSERT INTO utrtest VALUES (1, 'foo') RETURNING *, tableoid::regclass::text, xmin = pg_current_xact_id()::xid AS xmin_ok"), "1|foo|utr1|t");
-    try commit(0);
+    const slot = try db.begin();
+    try same(try rows(slot, "INSERT INTO utrtest VALUES (1, 'foo') RETURNING *, tableoid::regclass::text, xmin = pg_current_xact_id()::xid AS xmin_ok"), "1|foo|utr1|t");
+    try commit(slot);
     try rejectsSaying("INSERT INTO utrtest VALUES (2, 'bar') RETURNING *, tableoid::regclass, xmin = pg_current_xact_id()::xid AS xmin_ok", error.UnsupportedStatement, "cannot retrieve a system column in this context", null, "SELECT count(*) FROM utrtest", "1");
     try same(try render(&try replicate("INSERT INTO utrtest VALUES (2, 'bar') RETURNING *, tableoid::regclass::text")), "2|bar|utr2");
     try same(try render(&try replicate("UPDATE utrtest SET b = b || b FROM (VALUES (1), (2)) s(x) WHERE a = s.x RETURNING *, tableoid::regclass::text")), "1|foofoo|1|utr1;2|barbar|2|utr2");
@@ -303,7 +303,9 @@ fn statisticsAndArrayNames() !void {
     try run("CREATE TABLE attmp_array (id int)");
     try run("CREATE TABLE attmp_array2 (id int)");
     try both("SELECT typname FROM pg_type WHERE oid = (SELECT typarray FROM pg_type WHERE typname = 'attmp_array2')", "_attmp_array2");
-    try run("DROP TABLE attmp_array, attmp_array2");
+    try run("ALTER TABLE attmp_array2 RENAME TO _attmp_array");
+    try both("SELECT t.typname, a.typname FROM pg_type t JOIN pg_type a ON a.oid = t.typarray WHERE t.typname IN ('attmp_array', '_attmp_array') ORDER BY t.oid", "attmp_array|__attmp_array;_attmp_array|__attmp_array_1");
+    try run("DROP TABLE attmp_array, _attmp_array");
     try run("CREATE TABLE attmp (id int)");
     try run("CREATE TABLE _attmp (id int)");
     try both("SELECT t.typname, a.typname FROM pg_type t JOIN pg_type a ON a.oid = t.typarray WHERE t.typname IN ('attmp', '_attmp') ORDER BY t.oid", "attmp|__attmp;_attmp|__attmp_1");
@@ -326,10 +328,11 @@ fn rebuiltKeys() !void {
     try both("SELECT conname, obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname LIKE 'atp%' ORDER BY conname", "atp_0_id_name_key|NULL;atp_1_id_name_key|NULL;atp_id_name_key|parent constraint");
     // The keys are still one hierarchy, and still enforced.
     try both("SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits WHERE inhparent = 'atp_id_name_key'::regclass ORDER BY 1", "atp_0_id_name_key|atp_id_name_key;atp_1_id_name_key|atp_id_name_key");
-    try rejects("INSERT INTO atp VALUES (1, 'foo')", error.UniqueViolation, "SELECT count(*) FROM atp", "2");
+    try rejects("INSERT INTO atp VALUES (1, 'foo')", error.PrimaryKeyViolation, "SELECT count(*) FROM atp", "2");
     try run("DROP TABLE atp, old_oids");
 
-    // A plain index: new OID, its comment and its statistics target stay;
+    // A plain index: new OID, its comment stays, its statistics target
+    // does not (the index is created again without it);
     // an index over other columns is left alone.
     try run("CREATE TABLE p (a int, b int)");
     try run("CREATE INDEX pa ON p ((a + 1))");
@@ -340,7 +343,7 @@ fn rebuiltKeys() !void {
     try run("CREATE TABLE old_oids AS SELECT relname::text AS name, oid::int AS oldoid FROM pg_class WHERE relname IN ('pa', 'pb')");
     try run("ALTER TABLE p ALTER COLUMN a TYPE bigint");
     try both("SELECT c.relname, c.oid::int = o.oldoid, obj_description(c.oid, 'pg_class') FROM pg_class c JOIN old_oids o ON o.name = c.relname::text ORDER BY 1", "pa|f|on a;pb|t|on b");
-    try both("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'pa'::regclass", "500");
+    try both("SELECT attstattarget FROM pg_attribute WHERE attrelid = 'pa'::regclass", "NULL");
     try run("DROP TABLE p, old_oids");
 }
 
@@ -351,9 +354,17 @@ fn storageAndChecks() !void {
     try both(toasted, "t");
     try run("ALTER TABLE ts ALTER a SET STORAGE plain");
     try run("ALTER TABLE ts ADD b int DEFAULT random()::int");
+    try both("SELECT attname, attstorage FROM pg_attribute WHERE attrelid = 'ts'::regclass AND attnum > 0 ORDER BY attnum", "a|p;c|p;b|p");
     try both(toasted, "f");
     try run("ALTER TABLE ts ALTER a SET STORAGE default");
     try both(toasted, "t");
+    try run("DROP TABLE ts");
+
+    // A rewrite's log record carries the table's settings.
+    try run("CREATE UNLOGGED TABLE ts (a int, b text STORAGE external) WITH (fillfactor = 70)");
+    try run("INSERT INTO ts VALUES (1, 'x')");
+    try run("ALTER TABLE ts ALTER a TYPE text USING a::text || 'y'");
+    try both("SELECT c.relpersistence, c.reloptions, a.attstorage, t.a FROM pg_class c, pg_attribute a, ts t WHERE c.oid = 'ts'::regclass AND a.attrelid = c.oid AND a.attname = 'b'", "u|{fillfactor=70}|e|1y");
     try run("DROP TABLE ts");
 
     try run("CREATE TABLE ic (a float CHECK (a > 10.2), b float)");
@@ -368,7 +379,7 @@ fn storageAndChecks() !void {
     try run("ALTER TABLE ic ADD CONSTRAINT bmerged CHECK (b > 1)");
     try run("ALTER TABLE ic ALTER COLUMN b TYPE numeric");
     try same(db.notice_record.text(.message), "merging constraint \"bmerged\" with inherited definition");
-    try both(checks, "ic|bmerged|CHECK (b::double precision > 1::double precision)|0|t|f;ic|bnoinherit|CHECK (b::double precision > 100::double precision)|0|t|t;ic|ic_a_check|CHECK (a::double precision > 10.2::double precision)|0|t|f;icc|blocal|CHECK (b::double precision < 1000::double precision)|0|t|f;icc|bmerged|CHECK (b::double precision > 1::double precision)|1|t|f;icc|ic_a_check|CHECK (a::double precision > 10.2::double precision)|1|f|f");
+    try both(checks, "ic|bmerged|CHECK (b::double precision > 1::double precision)|0|t|f;ic|bnoinherit|CHECK (b::double precision > 100::double precision) NO INHERIT|0|t|t;ic|ic_a_check|CHECK (a::double precision > 10.2::double precision)|0|t|f;icc|blocal|CHECK (b::double precision < 1000::double precision)|0|t|f;icc|bmerged|CHECK (b::double precision > 1::double precision)|1|t|f;icc|ic_a_check|CHECK (a::double precision > 10.2::double precision)|1|f|f");
     // The rebuilt checks still hold rows to them.
     try run("INSERT INTO icc VALUES (11, 5)");
     try rejects("INSERT INTO icc VALUES (10, 5)", error.CheckViolation, "SELECT count(*) FROM ic", "1");

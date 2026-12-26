@@ -874,7 +874,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         /// Op 115 after a view definition with a check option.
-        fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
+        pub fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             // security_barrier / security_invoker (B11 wave 6): op 125 carries
             // every option; views without them keep op 115 byte for byte.
             if (table.relkind == 'v' and table.view_flags != 0) {
