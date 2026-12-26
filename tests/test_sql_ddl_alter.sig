@@ -2372,7 +2372,8 @@ fn detachedChecks() !void {
     try run("CREATE TABLE dl1 PARTITION OF dl FOR VALUES IN ('red') PARTITION BY RANGE (b)");
     try run("CREATE TABLE dl11 PARTITION OF dl1 FOR VALUES FROM (0) TO (10)");
     try run("ALTER TABLE dl DETACH PARTITION dl1 CONCURRENTLY");
-    try expect(checks, "dl1|dl1_c_check|CHECK (c IS NOT NULL AND c = 'red'::dcolor)|t;dl11|dl1_c_check|CHECK (c IS NOT NULL AND c = 'red'::dcolor)|t");
+    // (The expression printer has no enum values: the stored text shows.)
+    try expect(checks, "dl1|dl1_c_check|CHECK (((c IS NOT NULL) AND (c = 'red'::dcolor)))|t;dl11|dl1_c_check|CHECK (((c IS NOT NULL) AND (c = 'red'::dcolor)))|t");
     try expect("SELECT conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'dl11'::regclass AND contype = 'c'", "f|1");
     try rejects("INSERT INTO dl1 VALUES ('blue', 1)", error.CheckViolation, "SELECT count(*) FROM dl1", "0");
     // A hash partition: none, it would name the partitioned table (bugs
@@ -2463,6 +2464,13 @@ fn alterLocks() !void {
     try parks(refill, "ALTER TABLE la SET (fillfactor = 20)");
     db.abort(refill);
     db.abort(reader);
+    // Reading system columns locks the table as any read does.
+    for ([_][]const u8{ "SELECT ctid FROM la", "SELECT a.ctid FROM la a JOIN la b ON a.ctid = b.ctid", "SELECT (SELECT count(xmin) FROM la)" }) |read| {
+        const system = try db.begin();
+        _ = try rows(system, read);
+        try same(try rows(system, held), "la|AccessShareLock");
+        db.abort(system);
+    }
     const distinct = try db.begin();
     try statement(distinct, "ALTER TABLE la ALTER COLUMN f2 SET (n_distinct = 1)");
     try same(try rows(distinct, held), "la|ShareUpdateExclusiveLock");

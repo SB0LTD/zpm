@@ -36358,7 +36358,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty = types.typeOfData(column.data_type);
                     if (element.opclass == null) {
                         const class = if (out.strategy == .hash) IC.hashClass(column.data_type) else IC.btreeClass(column.data_type);
-                        if (class == 0) {
+                        // enum_ops, over any enum type (hash: no enum hash here).
+                        if (class == 0 and (column.data_type != .enum_value or out.strategy == .hash)) {
                             var buffer: [64]u8 = undefined;
                             return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"{s}\"", .{ typeNameText(ty, &buffer), method })
                                 .hint("You must specify a {s} operator class or define a default {s} operator class for the data type.", .{ method, method }).raise();

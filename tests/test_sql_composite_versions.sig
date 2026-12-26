@@ -104,15 +104,30 @@ fn failsOn(target: *DB, source: []const u8, state: []const u8, message: []const 
     var result: DB.Result = .{};
     result.bindValueMemory(&query_values);
     target.messages.reset();
-    const failed = blk: {
-        target.execute(source, &result) catch break :blk true;
-        _ = render(target, &result) catch break :blk true;
-        break :blk false;
+    const raised: []const u8 = blk: {
+        target.execute(source, &result) catch |err| break :blk @errorName(err);
+        _ = render(target, &result) catch |err| break :blk @errorName(err);
+        break :blk "";
     };
+    const before = failures;
+    defer if (failures != before) std.debug.print("  raised {s}\n", .{raised});
+    const failed = raised.len != 0;
     if (!failed) std.debug.print("accepted: {s}\n", .{source});
     try check(failed);
     try same(source, target.messages.text(.message), message);
-    if (state.len != 0) try same(source, target.messages.sqlstate() orelse "", state);
+    if (state.len != 0) try same(source, target.messages.sqlstate() orelse namedState(raised), state);
+}
+
+/// The SQLSTATE the wire layer gives an error that carries none
+/// (postgres.sig), for the errors raised here.
+fn namedState(name: []const u8) []const u8 {
+    const states = [_][2][]const u8{
+        .{ "InvalidTextRepresentation", "22P02" }, .{ "CheckViolation", "23514" },         .{ "DataException", "22000" },
+        .{ "UnsupportedStatement", "0A000" },      .{ "InvalidTableDefinition", "42P16" }, .{ "DependentObjects", "2BP01" },
+        .{ "TypeMismatch", "42804" },
+    };
+    for (states) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+    return "";
 }
 
 fn fails(source: []const u8, state: []const u8, message: []const u8) !void {

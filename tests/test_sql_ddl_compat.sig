@@ -538,7 +538,7 @@ fn columnStatistics() !void {
     try expect("SELECT analyze_count, n_tup_ins FROM pg_stat_user_tables WHERE relname = 'ixs'", "1|3");
     // Undone, the column has its statistics again.
     const undone = try db.begin();
-    _ = try run(undone, "ALTER TABLE ixs ALTER c1 TYPE text");
+    _ = try run(undone, "ALTER TABLE ixs ALTER c1 TYPE bigint");
     try expectOn(undone, kept_rows, "");
     db.abort(undone);
     try expect(kept_rows, "ixs|c1;ixs_expr|NULL");

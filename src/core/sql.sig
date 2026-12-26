@@ -4333,6 +4333,7 @@ pub fn Database(comptime config: Config) type {
                 };
                 for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for(block.sources[0..block.source_count]) |*item| if(item.table) |table| locks.markShadowShare(table,slot);
+                    if(heapTable(self.workspace.pool(),block)) |table| locks.markShadowShare(table,slot);
                 }
             }
 
@@ -18870,7 +18871,7 @@ pub fn Database(comptime config: Config) type {
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
-                if (object.kind != .domain and object.kind != .enum_type and object.kind != .composite_type and object.kind != .base_type) continue;
+                if (!CO.userType(object.kind)) continue;
                 if (routineNamesType(routine, object.oid) or routineNamesType(routine, object.oid +% 1)) return true;
             }
             return false;
@@ -48635,6 +48636,14 @@ pub fn Database(comptime config: Config) type {
             return self.active(slot) and self.txs[slot].copy_table != null;
         }
 
+        /// The table whose rows and system columns a heap_rows block gives:
+        /// the block reading it has no table of its own.
+        fn heapTable(pool: *const A.Pool, plan: *const B.Plan) ?usize {
+            if (plan.series != .heap_rows) return null;
+            const at = pool.nodes[plan.function].integer;
+            return if (at < 0) null else @intCast(at);
+        }
+
         /// AccessShare on every table a statement's plans read (INSERT ...
         /// SELECT, UPDATE FROM, DELETE USING, subqueries), after the target's
         /// RowExclusive and before any row is touched (STO-11): concurrent
@@ -48643,6 +48652,7 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
+                if (heapTable(self.workspace.pool(), plan)) |table| try self.lockTable(slot, table, .access_share);
             }
             // A plain cursor's rows name their base rows without locks.
             if (!plansLock(plans)) return;
@@ -56486,8 +56496,8 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
-        /// The type a routine signature's user type name denotes: a domain
-        /// or enum type (B11 wave 6, domain-routines lane) of the search
+        /// The type a routine signature's user type name denotes: a domain,
+        /// enum, base, range or multirange type of the search
         /// path's first schema with a user type or row type of that name,
         /// else a composite or row type (compositeOidFor). `depended`: a
         /// type another transaction is dropping is 40001.
@@ -56498,7 +56508,7 @@ pub fn Database(comptime config: Config) type {
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
                     for (&self.catalog_objects.items) |*object| {
-                        if ((object.kind != .domain and object.kind != .enum_type and object.kind != .base_type) or object.target != namespace or !O.visible(object, snap)) continue;
+                        if (object.kind == .composite_type or !CO.userType(object.kind) or object.target != namespace or !O.visible(object, snap)) continue;
                         // `_name` spells the array type.
                         const element = types.same(object.name.slice(), name);
                         if (!element and !types.same(object.arrayName(), name)) continue;
@@ -67219,6 +67229,7 @@ pub fn Database(comptime config: Config) type {
             if (plans.dml_len != 0) return error.UnsupportedStatement;
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
+                if (heapTable(self.workspace.pool(), plan)) |table| try self.lockTable(slot, table, .access_share);
             }
             defer {
                 self.workspace.query.pinned_cells = 0;

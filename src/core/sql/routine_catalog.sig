@@ -1023,7 +1023,7 @@ pub fn Catalog(comptime config: types.Config) type {
                 param.value = null;
                 if (!userTypeOid(param.oid)) continue;
                 const typed = routine_types.resolve(items, param.oid, param.typmod) orelse continue;
-                if (typed.scalarUser()) param.value = typed;
+                if (typed.scalarUser() or types.userRangeType(typed.ty)) param.value = typed;
             }
         }
 
@@ -1228,6 +1228,14 @@ pub fn Catalog(comptime config: types.Config) type {
                         return arg.ty == typed.ty and (arg.typmod == typed.typmod or (typed.ty == .record and arg.typmod <= 0));
                     if (arg.ty == typed.ty) return true;
                     return value_module.castable(arg.ty, typed.ty, .implicit);
+                },
+                // A user range or multirange type (or an array of one) takes
+                // itself: its value type names the subtype, its typmod the
+                // range type where the value knows it.
+                .builtin => {
+                    if (arg.ty != typed.ty or (arg.typmod > 0 and arg.typmod != typed.typmod)) return false;
+                    exact.* += 2;
+                    return true;
                 },
                 else => return false,
             }

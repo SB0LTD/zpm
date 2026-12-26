@@ -6000,6 +6000,16 @@ pub fn Objects(comptime config: types.Config) type {
                 return self.liveOid(.range_type, oid);
             }
 
+            /// A live range or multirange type, or one's array type: what a
+            /// routine signature may name.
+            pub fn rangeTypeLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.range_type, oid) or self.liveOid(.multirange_type, oid) or self.rangeArrayLive(oid);
+            }
+
+            pub fn rangeArrayLive(self: *const Overlay, oid: u32) bool {
+                return oid > first_oid and (self.liveOid(.range_type, oid - 1) or self.liveOid(.multirange_type, oid - 1));
+            }
+
             pub fn userTypeNameTaken(self: *const Overlay, namespace: u32, name: []const u8) bool {
                 for (&self.items) |*v| if (v.live and userType(v.kind) and v.target == namespace) {
                     if (types.same(v.name.slice(), name) or (v.array_name.len != 0 and types.same(v.array_name.slice(), name))) return true;
