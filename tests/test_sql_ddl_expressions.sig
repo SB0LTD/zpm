@@ -197,6 +197,52 @@ fn statisticsExpressions() !void {
     try both("SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = 'test_like_6'::regclass", "0");
 }
 
+/// pg_statistic_ext_data (round 22, limits lane): alter_column_type.sql's
+/// query, and the rows BuildRelationExtStatistics stores. (A replica has
+/// no rows until its own ANALYZE, as in pg_statistic.)
+fn extendedStatisticsData() !void {
+    reset();
+    try run("CREATE TYPE atcomp AS (a bytea)");
+    try run("CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN ROW(convert_to($1::text, 'UTF8')); END $$");
+    try run("CREATE TABLE atref (c int, d int)");
+    try run("CREATE STATISTICS atstat (mcv) ON atfunc(c), d FROM atref");
+    try run("INSERT INTO atref SELECT i % 2, i FROM generate_series(1, 4) i");
+    // No row before ANALYZE.
+    try expect("SELECT count(*) FROM pg_statistic_ext_data", "0");
+    try run("ANALYZE atref");
+    try expect("SELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass", "t");
+    try expect("SELECT stxdinherit, array_length(stxdexpr, 1) FROM pg_statistic_ext_data", "f|1");
+    // Two values in two of four rows each: the most common ones.
+    try expect("SELECT stxdexpr::text LIKE '%{0.5,0.5}%' FROM pg_statistic_ext_data", "t");
+    // The multivariate kinds are not computed; one the object lacks is NULL.
+    try expect("SELECT stxdndistinct IS NULL, stxddependencies IS NULL FROM pg_statistic_ext_data", "t|t");
+    var refused: DB.Result = .{};
+    try same(if (db.execute("SELECT stxdmcv FROM pg_statistic_ext_data", &refused)) "read" else |err| @errorName(err), "UnsupportedStatement");
+    // A target of 0 builds nothing.
+    try run("ALTER STATISTICS atstat SET STATISTICS 0");
+    try expect("SELECT count(*) FROM pg_statistic_ext_data", "0");
+    try run("DROP TABLE atref");
+    // The whole pg_statistic row of an expression.
+    try run("CREATE TABLE p (a int, b int)");
+    try run("CREATE STATISTICS ps ON (a + b) FROM p");
+    try run("INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)");
+    try run("ANALYZE p");
+    try expect("SELECT stxdexpr::text FROM pg_statistic_ext_data", "{\"(0,0,f,0,4,-1,2,3,0,0,0,97,97,0,0,0,0,0,0,0,0,,{1},,,,\\\"{2,4,6}\\\",,,,)\"}");
+    // An inheritance parent has a row over its family too; a child's
+    // columns are found by name.
+    try run("CREATE TABLE c1 (b int, x text, a int)");
+    try run("ALTER TABLE c1 INHERIT p");
+    try run("INSERT INTO c1 (a, b) VALUES (10, 5), (NULL, 1)");
+    try run("ANALYZE p");
+    try expect("SELECT stxdinherit, stxdexpr::text LIKE '%{2,4,6}%', stxdexpr::text LIKE '%{2,4,6,15}%', stxdexpr::text LIKE '{\"(0,0,f,0.2,%' FROM pg_statistic_ext_data ORDER BY 1", "f|t|f|f;t|f|t|t");
+    // The wire's types: pg_ndistinct, pg_dependencies, pg_mcv_list and
+    // pg_statistic[].
+    var described: DB.Result = .{};
+    try db.execute("SELECT stxdndistinct, stxddependencies, stxdmcv, stxdexpr FROM pg_statistic_ext_data LIMIT 0", &described);
+    for ([_]u32{ 3361, 3402, 5017, 10028 }, 0..) |oid, column| try check(described.nominalColumnType(column).?.oid == oid);
+    try expect("SELECT 'pg_statistic_ext_data'::regclass::oid", "3429");
+}
+
 fn statisticsErrors() !void {
     reset();
     try run("CREATE TABLE ext_stats_test (x text, y int, z int)");
@@ -454,6 +500,7 @@ fn ownOutcome() !void {
 
 pub fn main() !void {
     try statisticsExpressions();
+    try extendedStatisticsData();
     try statisticsErrors();
     try typeUses();
     try regColumns();

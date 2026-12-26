@@ -14913,6 +14913,17 @@ pub fn Binder(comptime config: types.Config) type {
             return renameReferences(session, text, from, to);
         }
 
+        /// Expression `text` of a statistics object bound against table slot
+        /// `table`; null when it calls a function that is not immutable.
+        pub fn bindStatisticsText(context: *const Context, text: []const u8, table: usize) Error!?u16 {
+            var sub = context.*;
+            sub.source = text;
+            const id = try P.parseExpression(text, context.pool);
+            const scope = tableScope(&sub, table);
+            try typeExpr(&sub, &scope, id);
+            return if (immutableExpression(&sub, id, false)) id else null;
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;

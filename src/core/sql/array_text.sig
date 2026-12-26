@@ -137,7 +137,22 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                     out.len += (try Io.format(&cell, false, session, buffer[out.len..])).len;
                     continue;
                 }
-                const text = if (cell == .text) cell.text.slice() else try Io.format(&cell, false, session, &element);
+                const text = if (cell == .text) cell.text.slice() else Io.format(&cell, false, session, &element) catch |err| blk: {
+                    // Longer than `element` (a record of long values): its
+                    // text waits at the end of the output, which is not
+                    // written over while it is quoted below.
+                    if (err != error.TextCapacity or buffer.len - out.len <= element.len) return err;
+                    const rendered = try Io.format(&cell, false, session, buffer[out.len..]);
+                    const tail = buffer[buffer.len - rendered.len ..];
+                    var at = rendered.len;
+                    while (at > 0) {
+                        at -= 1;
+                        tail[at] = rendered[at];
+                    }
+                    out.buffer = buffer[0 .. buffer.len - tail.len];
+                    break :blk tail;
+                };
+                defer out.buffer = buffer;
                 if (!needsQuote(text)) {
                     try out.bytes(text);
                     continue;

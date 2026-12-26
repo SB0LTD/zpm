@@ -517,6 +517,14 @@ fn columnStatistics() !void {
     // catalogs are analyzed from the start (initdb).
     try expect("SELECT DISTINCT array_ndims(histogram_bounds) FROM pg_stats WHERE histogram_bounds IS NOT NULL", "1");
     try fails("SELECT max(histogram_bounds) FROM pg_stats WHERE tablename = 'pg_am'", error.TypeMismatch, "cannot compare arrays of different element types");
+    // pg_statistic_ext_data (round 22): stxdexpr's rows and their arrays
+    // outgrow a cell.
+    try exec("CREATE STATISTICS cs_expr ON (repeat(y, 100)), (x + z), (NULLIF(x, x)) FROM cs");
+    try exec("ANALYZE cs");
+    try expect("SELECT length(stxdexpr::text) > 1200, stxdexpr::text LIKE '%txt3txt3%', array_length(stxdexpr, 1), stxdexpr[3]::text FROM pg_statistic_ext s JOIN pg_statistic_ext_data d ON s.oid = d.stxoid WHERE s.stxname = 'cs_expr'",
+        "t|t|3|(0,0,f,1,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,,,,,,,,,,)");
+    // A record's text longer than a cell, in an array's.
+    try expect("SELECT length(ARRAY[ROW(repeat('ab', 3000), 1), ROW('a,\"b', 2)]::text), right(ARRAY[ROW(repeat('ab', 3000), 1), ROW('a,\"b', 2)]::text, 25)", "6026|ab,1)\",\"(\\\"a,\\\"\\\"b\\\",2)\"}");
     // Every row of the view prints.
     try expect("SELECT count(*) > 100, count(*) FILTER (WHERE length(s::text) = 0) FROM pg_stats s", "t|0");
     // The view hides a table whose policies filter the reader, and

@@ -574,6 +574,13 @@ pub const mysql_integer_cast_typmod: i32 = -6;
 pub const int2vector_typmod: i32 = -8;
 pub const oidvector_typmod: i32 = -9;
 pub const pg_node_tree_typmod: i32 = -10;
+/// pg_statistic_ext_data's columns (round 22): text of the types
+/// pg_ndistinct, pg_dependencies and pg_mcv_list, and pg_statistic[] held
+/// as an array of anonymous records.
+pub const pg_ndistinct_typmod: i32 = -19;
+pub const pg_dependencies_typmod: i32 = -20;
+pub const pg_mcv_list_typmod: i32 = -21;
+pub const pg_statistic_array_typmod: i32 = -22;
 /// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
 pub const regprocedure_typmod: i32 = -11;
 /// A date converted to compare with a timestamp[tz] (date_cmp_timestamp):
