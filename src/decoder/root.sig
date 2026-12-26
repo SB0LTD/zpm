@@ -7,6 +7,8 @@ pub const rows = @import("rows.sig");
 pub const decoder = @import("decoder.sig");
 pub const calls = @import("calls.sig");
 pub const card = @import("card.sig");
+pub const guess = @import("guess.sig");
+pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
 pub const shelf = @import("shelf.sig");
 pub const Storage = @import("model_export").Storage;
@@ -19,5 +21,6 @@ pub const engine = @import("engine.sig");
 test {
     _ = text;
     _ = calls;
+    _ = guess;
     _ = @import("tests.sig");
 }

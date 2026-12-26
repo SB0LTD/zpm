@@ -4,13 +4,6 @@
 //! between them every answer that is being written gets a token, all in one
 //! pass. A request's answer does not depend on what else is going on.
 //!
-//! Beside the protocol's fields a request may have
-//!   "adapters": [1, 0.5]   how much of each adapter, in the order they were
-//!                          loaded; without it what the start said
-//!   "shorten": true        leave out the oldest messages when the
-//!                          conversation does not fit; "dropped" in the
-//!                          prefill events says how many
-//!
 //! The server is static; what a slot needs lies in memory of its own.
 const std = @import("std");
 const protocol = @import("engine_protocol");
@@ -20,6 +13,7 @@ const decoder = @import("decoder");
 const engine = decoder.engine;
 const chat = decoder.chat;
 const Calls = decoder.calls.Calls;
+const guess = decoder.guess;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
 const Sink = chat.TokenSink(engine.Codec, chat.NoOwnTokens);
@@ -49,6 +43,15 @@ const Slot = struct {
     dropped: usize = 0,
     reused: usize = 0,
     strengths: decoder.Strengths = @splat(0),
+
+    /// What the next tokens may be, and how many the small model has read.
+    guesses: [guess.most]u32 = undefined,
+    guess_count: usize = 0,
+    drafted: usize = 0,
+    trust: guess.Trust = .{},
+    /// Guesses made for this answer, and those that were right.
+    guessed: usize = 0,
+    right: usize = 0,
 
     sampler: *Sampler,
     settings: protocol.Sampling = .{},
@@ -154,7 +157,7 @@ pub const Server = struct {
                     .cancel => |id| for (s.slots) |*slot| {
                         if (slot.state != .free and slot.id == id) slot.cancelled = true;
                     },
-                    .generate => |asked| try s.accept(asked, line),
+                    .generate => |asked| try s.accept(asked),
                 }
                 if (s.ended) return;
             }
@@ -169,22 +172,14 @@ pub const Server = struct {
         }
     }
 
-    const More = struct { strengths: decoder.Strengths, shorten: bool = false };
-    /// The fields that the protocol does not know.
-    fn more(s: *Server, line: []const u8) error{BadField}!More {
-        var out: More = .{ .strengths = s.e.usual() };
-        const all = decoder.json.Value.parse(line);
-        out.shorten = std.mem.eql(u8, all.get("shorten").raw, "true");
-        const given = all.get("adapters");
-        if (!given.there() or std.mem.eql(u8, given.raw, "null")) return out;
-        if (!given.isArray()) return error.BadField;
-        out.strengths = @splat(0);
-        var it = given.items();
-        var n: usize = 0;
-        while (it.next()) |x| : (n += 1) {
-            if (n == s.e.adapter_count) return error.BadField;
-            out.strengths[n] = @floatCast(x.float() orelse return error.BadField);
-            if (!(@abs(out.strengths[n]) <= 100)) return error.BadField;
+    /// Null when they do not fit what was loaded.
+    fn strengthsOf(s: *const Server, request: *const protocol.Generate) ?decoder.Strengths {
+        const given = request.adapters orelse return s.e.usual();
+        if (given.len > s.e.adapter_count) return null;
+        var out: decoder.Strengths = @splat(0);
+        for (given, out[0..given.len]) |x, *to| {
+            if (!(@abs(x) <= 100)) return null;
+            to.* = x;
         }
         return out;
     }
@@ -198,21 +193,21 @@ pub const Server = struct {
 
     /// The request's text is gone when the next line is read, so all of it
     /// that counts is taken here.
-    fn accept(s: *Server, request: protocol.Generate, line: []const u8) !void {
+    fn accept(s: *Server, request: protocol.Generate) !void {
         const id = request.id;
         const start = s.host.nowNs();
         const context = s.e.decoder.plan.context;
         if (s.busy() == s.slots.len) return s.fail(id, code.busy, if (s.slots.len == 1) "another answer is being written" else "as many answers are being written as were asked for at the start");
         for (s.slots) |*slot| if (slot.state != .free and slot.id == id) return s.fail(id, code.bad_request, "this id is in use");
-        const extra = s.more(line) catch return s.fail(id, code.bad_request, "adapters must be a list with at most one number for each loaded adapter");
+        const strengths = s.strengthsOf(&request) orelse return s.fail(id, code.bad_request, "adapters must be a list with at most one number, up to 100, for each loaded adapter");
         for (request.messages) |message| if (message.pictures.len > 0) return s.fail(id, code.no_vision, "this engine cannot see pictures");
         if (request.sampling.problem()) |problem| return s.fail(id, code.invalid_sampling, problem);
 
         // Room for an answer is part of what must fit when it may be shortened.
-        const kept = if (extra.shorten) context - @min(context / 2, if (request.max_tokens == 0) context / 4 else request.max_tokens) else context;
+        const kept = if (request.shorten) context - @min(context / 2, if (request.max_tokens == 0) context / 4 else request.max_tokens) else context;
         var messages = request.messages;
         var count: anyerror!usize = s.encode(request, messages);
-        if (extra.shorten and tooLong(count, kept)) {
+        if (request.shorten and tooLong(count, kept)) {
             // The system message stays, and the rest begins with a question.
             const head = @intFromBool(messages.len > 0 and messages[0].role == .system);
             const all = @constCast(messages);
@@ -248,7 +243,7 @@ pub const Server = struct {
         if (n == 0) return s.fail(id, code.bad_request, "the conversation is empty");
         const tokens = s.tokens[0..n];
 
-        const slot = s.place(tokens, &extra.strengths);
+        const slot = s.place(tokens, &strengths);
         s.turn += 1;
         const room = context - n;
         const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
@@ -274,9 +269,13 @@ pub const Server = struct {
         slot.write_start = null;
         slot.reported = 0;
         slot.reused = 0;
+        slot.guess_count = 0;
+        slot.guessed = 0;
+        slot.right = 0;
+        slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0);
         @memcpy(slot.next[0..n], tokens);
         // Until its turn `strengths` says what its memory was made with.
-        s.askedOf(slot).* = extra.strengths;
+        s.askedOf(slot).* = strengths;
     }
     fn tooLong(count: anyerror!usize, kept: usize) bool {
         return (count catch |err| return err == error.TokenCapacity) >= kept;
@@ -338,6 +337,7 @@ pub const Server = struct {
         slot.strengths = s.askedOf(slot).*;
         e.decoder.strengths[number] = slot.strengths;
         slot.read = slot.common;
+        slot.drafted = @min(slot.drafted, slot.common);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
             if (shelf.find(e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
                 if (shelf.load(&e.decoder, number, &found)) slot.read = found.common else |err| {
@@ -385,24 +385,110 @@ pub const Server = struct {
         }
     };
 
+    /// Tokens for one pass, each with its place; the engine takes no more
+    /// than this many.
+    const Rows = struct {
+        tokens: [engine.most_slots]u32 = undefined,
+        rows: [engine.most_slots]decoder.Row = undefined,
+        n: usize = 0,
+
+        fn add(r: *Rows, slot: usize, at: usize, token: u32) void {
+            r.tokens[r.n] = token;
+            r.rows[r.n] = .{ .slot = @intCast(slot), .place = @intCast(at) };
+            r.n += 1;
+        }
+    };
     fn writeAll(s: *Server) !void {
-        var tokens: [engine.most_slots]u32 = undefined;
-        var rows: [engine.most_slots]decoder.Row = undefined;
-        var of: [engine.most_slots]*Slot = undefined;
-        var n: usize = 0;
-        for (s.slots, 0..) |*slot, i| if (slot.state == .writing) {
-            tokens[n] = slot.tokens[slot.read];
-            rows[n] = .{ .slot = @intCast(i), .place = @intCast(slot.read) };
-            of[n] = slot;
-            n += 1;
+        try s.guessAll();
+        var pass: Rows = .{};
+        var first: [engine.most_slots]usize = undefined;
+        for (s.slots, first[0..s.slots.len], 0..) |*slot, *at, i| if (slot.state == .writing) {
+            at.* = pass.n;
+            pass.add(i, slot.read, slot.tokens[slot.read]);
+            for (slot.guesses[0..slot.guess_count], slot.read + 1..) |token, spot| pass.add(i, spot, token);
         };
-        if (n == 0) return;
-        try s.e.write(tokens[0..n], rows[0..n]);
-        for (of[0..n], 0..) |slot, i| {
-            slot.read += 1;
+        if (pass.n == 0) return;
+        try s.e.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
+        for (s.slots, first[0..s.slots.len]) |*slot, at| if (slot.state == .writing) {
             if (slot.write_start == null) slot.write_start = s.host.nowNs();
-            // The words that close its thinking are read before it goes on.
-            if (slot.read == slot.len) try s.go(slot, i);
+            const made = slot.guess_count;
+            slot.guess_count = 0;
+            slot.guessed += made;
+            // The scores after a guess count as long as the answer went the
+            // way of the guesses.
+            var right: usize = 0;
+            while (true) {
+                slot.read += 1;
+                // The words that close its thinking are read before it goes on.
+                if (slot.read == slot.len) try s.go(slot, at + right);
+                if (slot.state != .writing or right == made or slot.tokens[slot.read] != slot.guesses[right]) break;
+                right += 1;
+                slot.right += 1;
+            }
+            slot.drafted = @min(slot.drafted, slot.read);
+            slot.trust.learn(made, right);
+        };
+    }
+
+    // ── Guesses ─────────────────────────────────────────────────────────
+
+    fn guessAll(s: *Server) !void {
+        var wants: [engine.most_slots]usize = undefined;
+        var some = false;
+        for (s.slots, wants[0..s.slots.len]) |*slot, *want| {
+            want.* = 0;
+            if (slot.state != .writing or slot.read + 1 != slot.len) continue;
+            // One token comes without a guess.
+            want.* = @min(slot.trust.wanted(), slot.limit - slot.written() - 1);
+            if (want.* == 0) continue;
+            if (s.e.look_up) slot.guess_count = guess.lookUp(slot.tokens[0..slot.len], slot.guesses[0..want.*]);
+            if (slot.guess_count > 0) want.* = 0 else some = true;
+        }
+        if (some) if (s.e.draft) |small| try s.draft(small, wants[0..s.slots.len]);
+    }
+    /// The small model writes on, for all slots that want guesses at once.
+    fn draft(s: *Server, small: *engine.Engine, wants: []usize) !void {
+        const plan = &small.decoder.plan;
+        var newest: [engine.most_slots]usize = undefined;
+        var pass: Rows = .{};
+        for (s.slots, wants, newest[0..wants.len], 0..) |*slot, *want, *at, i| if (want.* > 0) {
+            if (slot.len + want.* > plan.context) {
+                want.* = 0;
+                continue;
+            }
+            // It may have a prompt to read first: a part of it in each pass.
+            const behind = slot.read - slot.drafted;
+            if (behind > plan.ahead) {
+                const n = @min(behind, small.decoder.batch);
+                try small.read(i, slot.tokens[slot.drafted..][0..n], slot.drafted, engine.Never{});
+                slot.drafted += n;
+            }
+            if (slot.len - slot.drafted > 1 + plan.ahead) {
+                want.* = 0;
+                continue;
+            }
+            for (slot.tokens[slot.drafted..slot.len], slot.drafted..) |token, spot| pass.add(i, spot, token);
+            slot.drafted = slot.len;
+            at.* = pass.n - 1;
+        };
+        while (pass.n > 0) {
+            try small.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
+            pass.n = 0;
+            for (s.slots, wants, newest[0..wants.len], 0..) |*slot, *want, *at, i| if (want.* > 0) {
+                const next = guess.likeliest(small.scores(at.*));
+                // Not sure enough, or the end: the large model says it alone.
+                if (next.share < 0.4 or next.token >= s.e.text.texts.len or small.text.isEnd(next.token)) {
+                    want.* = 0;
+                    continue;
+                }
+                slot.guesses[slot.guess_count] = next.token;
+                slot.guess_count += 1;
+                want.* -= 1;
+                if (want.* == 0) continue;
+                at.* = pass.n;
+                pass.add(i, slot.drafted, next.token);
+                slot.drafted += 1;
+            };
         }
     }
     /// The next token of an answer.
@@ -462,15 +548,14 @@ pub const Server = struct {
     // ── Events ──────────────────────────────────────────────────────────
 
     fn delta(s: *Server, slot: *const Slot, channel: protocol.Channel, text: []const u8) !void {
-        if (text.len > 0) try s.emit(.{ .delta = .{ .id = slot.id, .channel = channel, .text = text } }, "", .{});
+        if (text.len > 0) try s.emit(.{ .delta = .{ .id = slot.id, .channel = channel, .text = text } });
     }
     fn report(s: *Server, slot: *Slot) !void {
         const now = s.host.nowNs();
         const all = slot.read + 1 >= slot.prompt;
         if (slot.reported != 0 and !all and now -| slot.reported < 50 * std.time.ns_per_ms) return;
         slot.reported = now;
-        const event: protocol.Event = .{ .prefill = .{ .id = slot.id, .done = @intCast(if (all) slot.prompt else slot.read), .total = @intCast(slot.prompt), .reused = @intCast(slot.reused) } };
-        if (slot.dropped > 0) try s.emit(event, ",\"dropped\":{d}", .{slot.dropped}) else try s.emit(event, "", .{});
+        try s.emit(.{ .prefill = .{ .id = slot.id, .done = @intCast(if (all) slot.prompt else slot.read), .total = @intCast(slot.prompt), .reused = @intCast(slot.reused), .dropped = @intCast(slot.dropped) } });
     }
     /// The slot is free from here on.
     fn done(s: *Server, slot: *Slot, reason: protocol.Reason) !void {
@@ -487,19 +572,14 @@ pub const Server = struct {
             .output_tokens = @intCast(if (slot.prepared) slot.len - slot.prompt else 0),
             .prefill_ms = (middle -| slot.start) / std.time.ns_per_ms,
             .decode_ms = (now -| middle) / std.time.ns_per_ms,
-        } }, "", .{});
+            .guessed = @intCast(slot.guessed),
+            .guessed_right = @intCast(slot.right),
+        } });
     }
     pub fn fail(s: *Server, id: ?u64, name: []const u8, message: []const u8) !void {
-        try s.emit(.{ .failed = .{ .id = id, .code = name, .message = message } }, "", .{});
+        try s.emit(.{ .failed = .{ .id = id, .code = name, .message = message } });
     }
-    /// `format` adds fields that the protocol does not know.
-    pub fn emit(s: *Server, event: protocol.Event, comptime format: []const u8, args: anytype) !void {
-        var line = try protocol.writeEvent(&s.line, event);
-        if (format.len > 0) {
-            const from = line.len - 2;
-            const extra = std.fmt.bufPrint(s.line[from..], format ++ "}}\n", args) catch return error.Full;
-            line = s.line[0 .. from + extra.len];
-        }
-        s.host.write(line) catch return error.HostWrite;
+    pub fn emit(s: *Server, event: protocol.Event) !void {
+        s.host.write(try protocol.writeEvent(&s.line, event)) catch return error.HostWrite;
     }
 };

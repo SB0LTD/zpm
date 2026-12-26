@@ -22,6 +22,8 @@ pub const max_stop_bytes = 256;
 pub const max_pictures = 32;
 /// Adapters an engine may have loaded.
 pub const max_adapters = 8;
+/// Things an engine may have to say about how a load went.
+pub const max_notes = 16;
 const max_depth = 64;
 
 // ── Requests ────────────────────────────────────────────────────────────────
@@ -109,6 +111,9 @@ pub const Generate = struct {
     /// Leave out the oldest messages when the conversation does not fit; the
     /// prefill events say how many were `dropped`.
     shorten: bool = false,
+    /// False: an engine that guesses the next tokens must not do so here. The
+    /// answer is the same; only its speed changes.
+    guess: bool = true,
 };
 
 pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
@@ -192,7 +197,7 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten, guess };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -208,6 +213,7 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .seed => out.sampling.seed = try integer(u64, reader, value),
         .thinking => out.thinking = try yes(value),
         .shorten => out.shorten = try yes(value),
+        .guess => out.guess = try yes(value),
         .adapters => {
             if (value.kind == .null_) return;
             if (value.kind != .begin_array) return error.BadField;
@@ -438,6 +444,10 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
                 w.key("shorten");
                 w.boolean(true);
             }
+            if (!g.guess) {
+                w.key("guess");
+                w.boolean(false);
+            }
         },
     }
     return finish(&w, out);
@@ -514,7 +524,67 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
 pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false };
-pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features, parallel: u32 = 1 };
+/// How a load went, beside the first four fields. 0, "" and null: the engine
+/// does not say.
+pub const Ready = struct {
+    model: []const u8,
+    context: u32,
+    load_ms: u64,
+    features: Features,
+    /// Answers written at once.
+    parallel: u32 = 1,
+    /// The longest text the model was made for.
+    model_context: u32 = 0,
+    layers: u32 = 0,
+    card_layers: u32 = 0,
+    /// The card's name.
+    card: []const u8 = "",
+    /// Numbers of the memory of what was read: f16, q8, q4.
+    cache_type: []const u8 = "",
+    /// Tokens of a prompt read at once.
+    batch: u32 = 0,
+    /// How the weights are held: mapped, read, locked.
+    load: []const u8 = "",
+    /// What a model that was not a GGUF was rounded to, as Q4_K_M.
+    rounded: []const u8 = "",
+    card_mb: CardMb = .{},
+    /// Guesses at the next tokens: from the conversation, how many at once,
+    /// and by which model.
+    look_up: bool = false,
+    guesses: u32 = 0,
+    draft: ?Draft = null,
+    adapters: List(Adapter, max_adapters) = .{},
+    /// Each way in which the load is less than what was asked for or usual.
+    notes: List(Note, max_notes) = .{},
+
+    pub const CardMb = struct { weights: u32 = 0, cache: u32 = 0, work: u32 = 0 };
+    pub const Draft = struct { name: []const u8 = "", layers: u32 = 0, card_layers: u32 = 0, card_mb: u32 = 0 };
+    pub const Adapter = struct { name: []const u8 = "", strength: f32 = 0 };
+    /// `value` is a number or a name, by its `code`; `reason` is for people.
+    pub const Note = struct {
+        code: []const u8 = "",
+        value: Value = .{ .number = 0 },
+        reason: []const u8 = "",
+        pub const Value = union(enum) { number: u64, name: []const u8 };
+    };
+    pub fn List(comptime T: type, comptime most: usize) type {
+        return struct {
+            all: [most]T = @splat(.{}),
+            len: usize = 0,
+
+            pub fn items(list: *const @This()) []const T {
+                return list.all[0..list.len];
+            }
+            /// False when it is full.
+            pub fn add(list: *@This(), item: T) bool {
+                if (list.len == most) return false;
+                list.all[list.len] = item;
+                list.len += 1;
+                return true;
+            }
+        };
+    }
+};
 /// `done` and `total` count the prompt's tokens, those `reused` from the
 /// last turn included; `dropped` counts messages left out.
 pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32, dropped: u32 = 0 };
@@ -527,6 +597,9 @@ pub const Done = struct {
     output_tokens: u32,
     prefill_ms: u64,
     decode_ms: u64,
+    /// Guesses made at this answer's tokens, and those that were right.
+    guessed: u32 = 0,
+    guessed_right: u32 = 0,
 };
 /// `id` null: not about one request.
 pub const Failure = struct { id: ?u64, code: []const u8, message: []const u8 };
@@ -580,6 +653,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.thinking_budget) w.string("thinking_budget");
             if (ready.features.presence_penalty) w.string("presence_penalty");
             w.endArray();
+            try writeLoad(&w, &ready);
         },
         .prefill => |prefill| {
             w.field("ev", "prefill");
@@ -604,6 +678,10 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             number(&w, "output_tokens", done.output_tokens);
             number(&w, "prefill_ms", done.prefill_ms);
             number(&w, "decode_ms", done.decode_ms);
+            if (done.guessed != 0) {
+                number(&w, "guessed", done.guessed);
+                number(&w, "guessed_right", done.guessed_right);
+            }
         },
         .failed => |failure| {
             w.field("ev", "error");
@@ -616,6 +694,64 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
         },
     }
     return finish(&w, out);
+}
+
+/// What an engine says about its load beyond the first protocol.
+fn writeLoad(w: *json.Writer, ready: *const Ready) error{BadText}!void {
+    inline for (.{ "model_context", "layers", "batch", "guesses" }) |name| {
+        if (@field(ready, name) != 0) number(w, name, @field(ready, name));
+    }
+    inline for (.{ "card", "cache_type", "load", "rounded" }) |name| {
+        if (@field(ready, name).len != 0) try putText(w, name, @field(ready, name));
+    }
+    if (ready.layers != 0) {
+        number(w, "card_layers", ready.card_layers);
+        w.key("card_mb");
+        w.beginObject();
+        number(w, "weights", ready.card_mb.weights);
+        number(w, "cache", ready.card_mb.cache);
+        number(w, "work", ready.card_mb.work);
+        w.endObject();
+    }
+    if (ready.look_up) {
+        w.key("look_up");
+        w.boolean(true);
+    }
+    if (ready.draft) |draft| {
+        w.key("draft");
+        w.beginObject();
+        try putText(w, "name", draft.name);
+        number(w, "layers", draft.layers);
+        number(w, "card_layers", draft.card_layers);
+        number(w, "card_mb", draft.card_mb);
+        w.endObject();
+    }
+    if (ready.adapters.len != 0) {
+        w.key("adapters");
+        w.beginArray();
+        for (ready.adapters.items()) |*adapter| {
+            w.beginObject();
+            try putText(w, "name", adapter.name);
+            float(w, "strength", adapter.strength);
+            w.endObject();
+        }
+        w.endArray();
+    }
+    if (ready.notes.len != 0) {
+        w.key("notes");
+        w.beginArray();
+        for (ready.notes.items()) |*note| {
+            w.beginObject();
+            try putText(w, "code", note.code);
+            switch (note.value) {
+                .number => |x| number(w, "value", x),
+                .name => |x| try putText(w, "value", x),
+            }
+            try putText(w, "reason", note.reason);
+            w.endObject();
+        }
+        w.endArray();
+    }
 }
 
 pub const EventError = error{ Malformed, MissingField, BadField, UnknownEvent, LineTooLong, StoreFull };
@@ -644,7 +780,51 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .model = try fields.string("model"),
             .context = try fields.count(u32, "context"),
             .load_ms = try fields.count(u64, "load_ms"),
-            .parallel = if (fields.find("parallel") == null) 1 else try fields.count(u32, "parallel"),
+            .parallel = try fields.countOr(u32, "parallel", 1),
+            .model_context = try fields.countOr(u32, "model_context", 0),
+            .layers = try fields.countOr(u32, "layers", 0),
+            .card_layers = try fields.countOr(u32, "card_layers", 0),
+            .card = try fields.stringOr("card"),
+            .cache_type = try fields.stringOr("cache_type"),
+            .batch = try fields.countOr(u32, "batch", 0),
+            .load = try fields.stringOr("load"),
+            .rounded = try fields.stringOr("rounded"),
+            .look_up = if (fields.find("look_up")) |token| yes(token) catch return error.BadField else false,
+            .guesses = try fields.countOr(u32, "guesses", 0),
+            .card_mb = card_mb: {
+                const part = try fields.object("card_mb") orelse break :card_mb .{};
+                break :card_mb .{ .weights = try part.countOr(u32, "weights", 0), .cache = try part.countOr(u32, "cache", 0), .work = try part.countOr(u32, "work", 0) };
+            },
+            .draft = draft: {
+                var part = try fields.object("draft") orelse break :draft null;
+                const draft: Ready.Draft = .{ .name = try part.string("name"), .layers = try part.countOr(u32, "layers", 0), .card_layers = try part.countOr(u32, "card_layers", 0), .card_mb = try part.countOr(u32, "card_mb", 0) };
+                fields.used += part.used;
+                break :draft draft;
+            },
+            .adapters = adapters: {
+                var out: @FieldType(Ready, "adapters") = .{};
+                var list = try fields.array("adapters") orelse break :adapters out;
+                while (try fields.nextObject(&list)) |raw| {
+                    var part = fields.within(raw);
+                    const token = part.find("strength") orelse return error.MissingField;
+                    const strength = real(&json.Reader.init(raw), token) catch return error.BadField;
+                    if (!out.add(.{ .name = try part.string("name"), .strength = strength })) return error.BadField;
+                    fields.used += part.used;
+                }
+                break :adapters out;
+            },
+            .notes = notes: {
+                var out: @FieldType(Ready, "notes") = .{};
+                var list = try fields.array("notes") orelse break :notes out;
+                while (try fields.nextObject(&list)) |raw| {
+                    var part = fields.within(raw);
+                    const token = part.find("value") orelse return error.MissingField;
+                    const value: Ready.Note.Value = if (token.kind == .string) .{ .name = try part.string("value") } else .{ .number = try part.count(u64, "value") };
+                    if (!out.add(.{ .code = try part.string("code"), .value = value, .reason = try part.stringOr("reason") })) return error.BadField;
+                    fields.used += part.used;
+                }
+                break :notes out;
+            },
             .features = features: {
                 var out: Features = .{};
                 const token = fields.find("features") orelse break :features out;
@@ -672,7 +852,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .done = try fields.count(u32, "done"),
             .total = try fields.count(u32, "total"),
             .reused = try fields.count(u32, "reused"),
-            .dropped = if (fields.find("dropped") == null) 0 else try fields.count(u32, "dropped"),
+            .dropped = try fields.countOr(u32, "dropped", 0),
         } },
         .delta => .{ .delta = .{
             .id = try fields.count(u64, "id"),
@@ -687,6 +867,8 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .output_tokens = try fields.count(u32, "output_tokens"),
             .prefill_ms = try fields.count(u64, "prefill_ms"),
             .decode_ms = try fields.count(u64, "decode_ms"),
+            .guessed = try fields.countOr(u32, "guessed", 0),
+            .guessed_right = try fields.countOr(u32, "guessed_right", 0),
         } },
         .@"error" => .{ .failed = .{
             .id = id: {
@@ -714,6 +896,34 @@ const Fields = struct {
     fn count(self: *const Fields, comptime T: type, name: []const u8) EventError!T {
         const token = self.find(name) orelse return error.MissingField;
         return integer(T, &json.Reader.init(self.line), token) catch error.BadField;
+    }
+    fn countOr(self: *const Fields, comptime T: type, name: []const u8, missing: T) EventError!T {
+        return if (self.find(name) == null) missing else self.count(T, name);
+    }
+    fn stringOr(self: *Fields, name: []const u8) EventError![]const u8 {
+        return if (self.find(name) == null) "" else self.string(name);
+    }
+    /// The fields of a part of the line. Add its `used` to this one's after.
+    fn within(self: *const Fields, raw: []const u8) Fields {
+        return .{ .line = raw, .store = self.store[self.used..] };
+    }
+    fn object(self: *const Fields, name: []const u8) EventError!?Fields {
+        const token = self.find(name) orelse return null;
+        if (token.kind == .null_) return null;
+        if (token.kind != .begin_object) return error.BadField;
+        var reader: json.Reader = .{ .src = self.line, .pos = token.end };
+        return self.within(reader.raw(token) orelse return error.Malformed);
+    }
+    fn array(self: *const Fields, name: []const u8) EventError!?json.Reader {
+        const token = self.find(name) orelse return null;
+        if (token.kind != .begin_array) return error.BadField;
+        return .{ .src = self.line, .pos = token.end };
+    }
+    fn nextObject(_: *const Fields, list: *json.Reader) EventError!?[]const u8 {
+        const token = list.next();
+        if (token.kind == .end_array) return null;
+        if (token.kind != .begin_object) return error.BadField;
+        return list.raw(token) orelse error.Malformed;
     }
     fn string(self: *Fields, name: []const u8) EventError![]const u8 {
         const token = self.find(name) orelse return error.MissingField;

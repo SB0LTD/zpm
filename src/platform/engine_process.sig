@@ -430,7 +430,21 @@ pub const Process = struct {
             .bad_line, .exited => true,
             .engine => |*inner| switch (inner.*) {
                 .delta => |*delta| keep(slot, &used, &delta.text),
-                .ready => |*ready| keep(slot, &used, &ready.model),
+                .ready => |*ready| all: {
+                    var whole = keep(slot, &used, &ready.model);
+                    inline for (.{ "card", "cache_type", "load", "rounded" }) |name| whole = keep(slot, &used, &@field(ready, name)) and whole;
+                    if (ready.draft) |*draft| whole = keep(slot, &used, &draft.name) and whole;
+                    for (ready.adapters.all[0..ready.adapters.len]) |*adapter| whole = keep(slot, &used, &adapter.name) and whole;
+                    for (ready.notes.all[0..ready.notes.len]) |*note| {
+                        whole = keep(slot, &used, &note.code) and whole;
+                        whole = keep(slot, &used, &note.reason) and whole;
+                        switch (note.value) {
+                            .number => {},
+                            .name => |*name| whole = keep(slot, &used, name) and whole,
+                        }
+                    }
+                    break :all whole;
+                },
                 .failed => |*failed| both: {
                     const a = keep(slot, &used, &failed.code);
                     break :both keep(slot, &used, &failed.message) and a;

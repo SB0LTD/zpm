@@ -82,6 +82,9 @@ pub const Watcher = struct {
     /// A finished file and its size; `planned` when nothing was written.
     output: *const fn (*anyopaque, path: []const u8, bytes: u64, planned: bool) void,
     stop: *const fn (*anyopaque) bool,
+    /// Memory of so many bytes for the one GGUF that is asked for, instead of
+    /// a file; `output` is not used then. Null: none, `error.WorkspaceFull`.
+    room: ?*const fn (*anyopaque, bytes: u64) ?[]u8 = null,
 };
 
 pub const Error = error{
@@ -526,13 +529,19 @@ pub const Job = struct {
             for (sets) |parts| for (parts) |*p| j.watcher.output(j.watcher.context, p.path, p.bytes, true);
             return;
         }
-        try j.prepareFolder();
-        var have: u64 = 0;
-        for (sets) |parts| for (parts) |*p| {
-            try j.checkTarget(p.path);
-            have += leftBehind(p.path, j.space);
-        };
-        try j.checkSpace(total -| have);
+        var memory: ?[]u8 = null;
+        if (j.watcher.room) |room| {
+            if (sets.len != 1 or sets[0].len != 1) return error.TypeNotForThis;
+            memory = room(j.watcher.context, total) orelse return error.WorkspaceFull;
+        } else {
+            try j.prepareFolder();
+            var have: u64 = 0;
+            for (sets) |parts| for (parts) |*p| {
+                try j.checkTarget(p.path);
+                have += leftBehind(p.path, j.space);
+            };
+            try j.checkSpace(total -| have);
+        }
         var importance_size: u64 = 0;
         var widest: u64 = 0;
         for (outs) |*t| {
@@ -557,8 +566,11 @@ pub const Job = struct {
             for (files) |*f| f.* = .{};
             errdefer for (files) |*f| f.discard();
             for (files, parts) |*f, *part| {
-                const key = try j.jobKey(part.header, outs[part.first..part.end]);
-                var sections = try j.open(f, part.path, &key, part.sizes);
+                var sections: usize = 0;
+                if (memory) |whole| f.hold(whole, part.sizes) else {
+                    const key = try j.jobKey(part.header, outs[part.first..part.end]);
+                    sections = try j.open(f, part.path, &key, part.sizes);
+                }
                 if (sections == 0) {
                     try f.write(part.header);
                     j.event.done += part.header.len;
@@ -577,6 +589,10 @@ pub const Job = struct {
                     const bytes = try info.byteSize();
                     try converter.write(t, kind, weights, f, @intCast(size - bytes), .{ .context = j, .step = &step });
                     j.trouble = "";
+                }
+                if (memory != null) {
+                    if (!f.complete()) return error.VerifyFailed;
+                    return;
                 }
                 if (o.verify) try j.verifyGguf(f, part);
                 try f.seal();

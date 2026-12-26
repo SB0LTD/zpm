@@ -168,6 +168,56 @@ test "sampling values an engine cannot use" {
     try t.expect((p.Sampling{ .repeat_penalty = 0 }).problem() != null);
 }
 
+test "what an engine says of its load survives the trip" {
+    var ready: p.Ready = .{
+        .model = "m",
+        .context = 4096,
+        .load_ms = 5,
+        .features = .{ .cancel = true },
+        .parallel = 4,
+        .model_context = 131072,
+        .layers = 28,
+        .card_layers = 20,
+        .card = "NVIDIA \"RTX\"",
+        .cache_type = "q8",
+        .batch = 512,
+        .load = "read",
+        .rounded = "Q4_K_M",
+        .card_mb = .{ .weights = 400, .cache = 100, .work = 166 },
+        .look_up = true,
+        .guesses = 8,
+        .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500 },
+    };
+    try t.expect(ready.adapters.add(.{ .name = "a", .strength = 0.5 }));
+    try t.expect(ready.adapters.add(.{ .name = "b", .strength = -1 }));
+    try t.expect(ready.notes.add(.{ .code = "context_cut", .value = .{ .number = 4096 }, .reason = "why" }));
+    try t.expect(ready.notes.add(.{ .code = "slow_weights", .value = .{ .name = "Q3_K" }, .reason = "" }));
+    var out: [2048]u8 = undefined;
+    var text: [512]u8 = undefined;
+    for ([_]p.Event{
+        .{ .ready = ready },
+        .{ .done = .{ .id = 5, .reason = .stop, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5, .guessed = 9, .guessed_right = 7 } },
+    }) |event| {
+        const line = try p.writeEvent(&out, event);
+        try t.expectEqualDeep(event, try p.decodeEvent(line[0 .. line.len - 1], &text));
+    }
+    const start = "{\"ev\":\"ready\",\"model\":\"m\",\"context\":1,\"load_ms\":1,\"features\":[],";
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"notes\":[1]}", &text));
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"draft\":7}", &text));
+    try t.expectError(error.MissingField, p.decodeEvent(start ++ "\"adapters\":[{\"name\":\"a\"}]}", &text));
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"adapters\":[" ++ "{\"name\":\"a\",\"strength\":1}," ** 8 ++ "{\"name\":\"a\",\"strength\":1}]}", &text));
+}
+
+test "a request without guesses survives the trip" {
+    var out: [512]u8 = undefined;
+    var store: p.RequestStore = undefined;
+    for ([_]bool{ true, false }) |guess| {
+        const line = try p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "x" }}, .guess = guess } });
+        try t.expectEqual(!guess, std.mem.indexOf(u8, line, "guess") != null);
+        try t.expectEqual(guess, (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate.guess);
+    }
+}
+
 test "every event survives the trip" {
     const events = [_]p.Event{
         .{ .loading = 0.25 },

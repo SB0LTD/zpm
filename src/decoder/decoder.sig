@@ -27,6 +27,8 @@ pub const Plan = struct {
     kind: kept.Kind = .f16,
     /// Tokens of a prompt read at once; cut to what there are kernels for.
     batch: usize = card.batch,
+    /// Tokens of an answer that are guessed at once.
+    ahead: usize = 0,
 };
 pub const Ask = struct {
     tokens: []const u32,
@@ -107,7 +109,7 @@ pub const Decoder = struct {
     }
     /// How many tokens may be read other than as a prompt.
     pub fn linesOf(plan: Plan) usize {
-        return @max(plan.slots, 4);
+        return @max(plan.slots * (1 + plan.ahead), 4);
     }
     fn ownOf(m: *const Model, p: *const card.Part) usize {
         return if (p.m != null) p.first else m.layers.len;

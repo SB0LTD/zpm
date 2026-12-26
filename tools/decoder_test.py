@@ -1,8 +1,10 @@
 """Proves src/decoder against a calculation of its own in numpy, 64 bit.
 
     decoder_test.py scores CHECK MODEL.gguf [safetensors FOLDER]
+    decoder_test.py folder CHECK FOLDER MODEL.gguf
     decoder_test.py engine ENGINE --model MODEL.gguf [more of the engine's arguments]
     decoder_test.py options ENGINE --model MODEL.gguf [more arguments]
+    decoder_test.py guesses ENGINE --model MODEL.gguf --look-up [--draft SMALL.gguf]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
     decoder_test.py noise CHECK
 
@@ -12,8 +14,12 @@ one for each family, so that also those are proved whose files are large.
 `scores` opens the GGUF here, with nothing of the engine's, and compares the
 scores after every token of a text, with every number as f32, on the fast
 paths, and, when CARD_RUN is set, on the card. With the folder of the model the GGUF was made of, the weights
-come from there instead. `options` tries several answers at once, adapters,
-templates and conversations kept on the disk. `engine` talks with the engine as an app does. CHECK
+come from there instead. `folder` has the program read the folder itself:
+as halves it must give what numpy makes of the safetensors, and rounded to
+Q4_K_M it must not be further from that than a published Q4_K_M made without an
+importance matrix, which is what MODEL.gguf has to be. `options` tries several answers at once, adapters,
+templates, guesses and conversations kept on the disk. `guesses` measures
+what guesses at the next tokens gain. `engine` talks with the engine as an app does. CHECK
 is src/decoder/check.sig, ENGINE is tools/decoder_engine.sig.
 """
 import json, os, struct, subprocess, sys, tempfile, time, unicodedata
@@ -380,8 +386,8 @@ def tokens_of(check, model, said):
     return [int(i) for i in ids.split()], back
 
 
-def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), **other):
-    """`options` go to the program, `other` to the calculation here."""
+def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), given=None, **other):
+    """`given`: what the program opens, if not `model`. `options` go to the program, `other` to the calculation here."""
     g = Gguf(model)
     ids = tokens_of(check, model, text)[0]
     want = scores(g, ids, safetensors(folder) if folder else None, **other)
@@ -395,11 +401,21 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), **ot
         return np.sqrt((off ** 2).mean()) / want.std(), np.abs(off).max() / want.std(), (got.argmax(-1) == want.argmax(-1)).mean()
 
     good, most, least = True, 1e-1, 0.9
+    exact, always = limit, 1 - limit
+    if other.get("kept", "f16") != "f16":
+        # A number that lies between two steps may go to either, so rounding
+        # does not come out the same twice. An engine that did not round at
+        # all would be as far from `want` as this; half of it must do.
+        rms, _, same = apart(scores(g, ids, safetensors(folder) if folder else None, **{**other, "kept": "f16"}))
+        exact, always = max(limit, rms / 2), min(always, same)
+        print("rounding     rms %.1e, likeliest the same %.0f%%" % (rms, 100 * same))
     if noise and os.environ.get("CARD_RUN"):
         # Scores of noise lie close together: what counts is that the card is
         # not further off than rounding to bf16 alone brings.
         rms, _, same = apart(scores(g, ids, coarse=True, **other))
-        most, least = max(limit, 1.5 * rms), min(0.98, same - (0.15 if other.get("kept") == "q4" else 0.05))
+        # Three times what chance does to the difference of two such shares.
+        chance = 3 * (2 * same * (1 - same) / len(ids)) ** 0.5
+        most, least = max(limit, 1.5 * rms), min(0.98, same - max(0.05, chance))
         print("bf16 alone   rms %.1e, likeliest the same %.0f%%" % (rms, 100 * same))
     # CARD_RUN: what a program that uses the card is started with.
     card = os.environ.get("CARD_RUN")
@@ -409,13 +425,29 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), **ot
     for way in ways:
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "scores")
-            run(*(card.split() if way not in (["--exact"], ["--card", "0"]) else []), check, model, *options, *way, "scores", path, *map(str, ids))
+            run(*(card.split() if way not in (["--exact"], ["--card", "0"]) else []), check, given or model, *options, *way, "scores", path, *map(str, ids))
             got = np.fromfile(path, "<f4").reshape(want.shape).astype(np.float64)
         rms, worst, same = apart(got)
-        ok = rms < (limit if way == ["--exact"] else most) and same >= (1 - limit if way == ["--exact"] else least)
+        ok = rms < (exact if way == ["--exact"] else most) and same >= (always if way == ["--exact"] else least)
         good &= bool(ok)
         print("%-24s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % (" ".join([*map(os.path.basename, options), *way]) or "card", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
     return good
+
+
+def from_folder(check, folder, model):
+    g = Gguf(model)
+    ids = tokens_of(check, model, text)[0]
+    expect("the folder's tokens", tokens_of(check, folder, text)[0] == ids)
+    expect("its weights as halves", compare(check, model, folder, options=("--round", "f16"), given=folder))
+    even = lambda x: x - x.mean(-1, keepdims=True)
+    want = even(scores(g, ids, safetensors(folder)))
+    off = lambda x: np.sqrt(((even(x) - want) ** 2).mean()) / want.std()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "scores")
+        run(check, folder, "--round", "q4_k_m", "--exact", "scores", path, *map(str, ids))
+        ours = off(np.fromfile(path, "<f4").reshape(want.shape).astype(np.float64))
+    theirs = off(scores(g, ids))
+    expect("rounded no worse than a published file", 0 < ours <= 1.5 * theirs, "rms %.2e, theirs %.2e" % (ours, theirs))
 
 
 # -- The engine ----------------------------------------------------------------
@@ -619,11 +651,30 @@ def options(args):
             e = Engine(*args, *more)
             said, _, end = e.ask(long, thinking=False, max_tokens=30, temperature=0)
             # Small models lose their way with a memory of 4 bits: only shown.
-            expect(" ".join(more), more[1] == "q4" and end["ev"] == "done" or "Peter" in said and (more[0] != "--load" or said == first), (said, e.ready["notes"]))
+            expect(" ".join(more), more[1] == "q4" and end["ev"] == "done" or "Peter" in said and (more[0] != "--load" or said == first), (said, e.ready.get("notes")))
+            close(e)
+
+        # Guesses change how fast an answer comes, and nothing else. A model
+        # guesses for itself nearly always right; its scores for a token of a
+        # prompt are a little rounder than for one of an answer.
+        path = args[args.index("--model") + 1]
+        copy = dict(messages=say("Repeat this text word for word:\n" + text), thinking=False, max_tokens=80, temperature=0)
+        plain = Engine(*args)
+        want = plain.ask(**copy)[0]
+        close(plain)
+        for more in ["--look-up"], ["--draft", path], ["--look-up", "--draft", path, "--guesses", "16", "--parallel", "3"]:
+            e = Engine(*args, *more)
+            said, _, end = e.ask(**copy)
+            expect(" ".join(more[:1] + more[2:]) + " says the same", said == want and end.get("guessed_right", 0) > 0, (end, e.ready.get("guesses"), e.ready.get("draft")))
+            expect("with a seed too", [e.ask(**a)[0] for a in asks] == alone)
+            if "--parallel" in more:
+                expect("and several at once", [a for a, _ in many(e, asks[:3])] == alone[:3])
+            off, _, end = e.ask(**copy, guess=False)
+            expect("and without guesses when asked", off == want and "guessed" not in end)
             close(e)
 
         # Adapters that do nothing, and one that does.
-        g = Gguf(args[args.index("--model") + 1])
+        g = Gguf(path)
         file, peft, _ = make_adapters(d, g)
         e = Engine(*args, "--parallel", "2", "--lora", file, "--lora-strength", "0", "--lora", peft)
         print(e.ready["adapters"])
@@ -668,6 +719,30 @@ def options(args):
     sys.exit(len(failed))
 
 
+def guesses(args):
+    """What guesses gain: the same questions with and without, in turns."""
+    e = Engine(*args)
+    print({k: e.ready.get(k) for k in ("card_layers", "look_up", "guesses", "draft", "notes")})
+    asks = {"repeat": "Repeat this text word for word:\n" + text, "change": "Write this text again with Peter called Anna:\n" + text,
+            "code": "Write a Python function that says whether a number is prime, with a short test.", "story": "Write a story about a ferry."}
+    for name, x in asks.items():
+        for warmth in 0, 0.8:
+            took, wrote, said, right = {True: 0, False: 0}, {True: 0, False: 0}, {}, [0, 0]
+            for turn in range(6):
+                guess = turn % 2 == 0
+                said[guess], _, end = e.ask([{"role": "user", "content": x}], thinking=False, max_tokens=200, temperature=warmth, seed=turn // 2, guess=guess)
+                took[guess] += end["decode_ms"]
+                wrote[guess] += end["output_tokens"]
+                right[0] += end.get("guessed_right", 0)
+                right[1] += end.get("guessed", 0)
+                if not guess:
+                    expect("%s, warmth %s, the same" % (name, warmth), said[True] == said[False])
+            fast, slow = (1000 * wrote[g] / max(1, took[g]) for g in (True, False))
+            print("%-8s warmth %.1f: %.1f tokens/s, without guesses %.1f: %.2f times; %d of %d guesses right" % (name, warmth, fast, slow, fast / slow, *right))
+    close(e)
+    sys.exit(len(failed))
+
+
 # -- The tokenizer ---------------------------------------------------------------
 
 def tokens(check, model, path):
@@ -696,6 +771,9 @@ def main():
         sys.exit(0 if tokens(*sys.argv[2:5]) else 1)
     if what == "scores":
         sys.exit(0 if compare(sys.argv[2], sys.argv[3], *sys.argv[4:5]) else 1)
+    if what == "folder":
+        from_folder(*sys.argv[2:5])
+        sys.exit(len(failed))
     if what == "noise":
         good = True
         for arch in sys.argv[3:] or ("llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma3"):
@@ -707,13 +785,15 @@ def main():
                 try_ = lambda **o: compare(sys.argv[2], path, noise=True, **{"limit": 2e-2, **o})
                 good = try_() and good
                 good = try_(options=("--cache-type", "q8", "--slots", "3"), kept="q8") and good
-                good = try_(options=("--cache-type", "q4"), kept="q4", limit=6e-2) and good
+                good = try_(options=("--cache-type", "q4"), kept="q4") and good
                 file, peft, added = make_adapters(d, Gguf(path))
                 good = try_(options=("--lora", file, "0.7"), adapter={k: 0.7 * v for k, v in added.items()}) and good
                 good = try_(options=("--lora", peft, "0.5", "--lora", file, "0.2", "--slots", "2"), adapter={k: 0.7 * v for k, v in added.items()}) and good
         sys.exit(0 if good else 1)
     if what == "options":
         options(sys.argv[2:])
+    if what == "guesses":
+        guesses(sys.argv[2:])
     if what == "engine":
         talk(sys.argv[2:])
 

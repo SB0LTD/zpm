@@ -14,6 +14,8 @@ const adapter = @import("adapter.sig");
 const kept = @import("kept.sig");
 const Shelf = @import("shelf.sig").Shelf;
 const card = @import("card.sig");
+const guess = @import("guess.sig");
+const folder = @import("folder.sig");
 pub const chat = @import("chat.sig");
 
 pub const most_context = 1 << 18;
@@ -40,10 +42,18 @@ pub const Options = struct {
     template: ?[]const u8 = null,
     adapters: []const Given = &.{},
     weights: Weights = .mapped,
+    /// What the weights are rounded to when the model is a folder.
+    round: folder.Round = .f16,
     /// Where to keep conversations, and how many bytes of them.
     shelf: ?[]const u8 = null,
     shelf_bytes: u64 = 10 << 30,
+    /// Guesses at the next tokens, `ahead` at once: from the conversation
+    /// itself, and by a small model with the same tokens.
+    look_up: bool = false,
+    draft: ?Draft = null,
+    ahead: usize = 8,
 
+    pub const Draft = struct { engine: *Engine, path: []const u8, card_layers: usize = std.math.maxInt(usize) };
     pub const Given = struct { path: []const u8, strength: f32 = 1 };
     /// Only those that the processor multiplies with: the file's own pages,
     /// a copy of them, or the pages held so that they are never put aside.
@@ -58,9 +68,16 @@ pub const Engine = struct {
     decoder: Decoder = undefined,
     card: card.Part = .{},
     pool: Pool = .{},
+    /// Its own threads, or those of the model it guesses for.
+    workers: *Pool = undefined,
+    /// The small model that guesses.
+    draft: ?*Engine = null,
+    look_up: bool = false,
     head: page_region.Region = undefined,
     body: page_region.Region = undefined,
     maps: [model.most_parts]std.Io.File.MemoryMap = undefined,
+    /// In place of the maps when the model came as a folder.
+    made: page_region.Region = .{},
     space: exported.Storage = undefined,
     rooms: exported.Storage = undefined,
     why: [500]u8 = undefined,
@@ -79,31 +96,37 @@ pub const Engine = struct {
     /// `progress.at(fraction)` is called as it goes. On an error the second
     /// value says why.
     pub fn open(e: *Engine, io: std.Io, path: []const u8, options: Options, progress: anytype) error{LoadFailed}!void {
-        e.load(io, path, options, progress) catch |err| {
-            const why: []const u8 = switch (err) {
-                error.Unsupported => e.model.why,
-                error.Damaged => "the model file is damaged or not complete",
-                error.WrongTemplate => e.why[0..e.why_len],
-                error.NotEnoughMemory, error.WorkspaceFull, error.MemoryReservationFailed => std.fmt.bufPrint(&e.why, "there is not enough memory for this model with {d} conversation(s) of {d} tokens", .{ options.slots, options.context }) catch unreachable,
-                error.FileNotFound => "the model file is not there",
-                error.CardFailed, error.CardFull => std.fmt.bufPrint(&e.why, "the graphics card failed: {s}", .{e.card.card.trouble()}) catch "the graphics card failed",
-                else => std.fmt.bufPrint(&e.why, "the model file can not be read: {s}", .{@errorName(err)}) catch unreachable,
-            };
-            e.model.why = why;
+        e.load(io, path, options, null, progress) catch |err| {
+            e.explain(err, .{ .context = options.context, .slots = options.slots });
             return error.LoadFailed;
+        };
+    }
+    fn explain(e: *Engine, err: anyerror, plan: decoder.Plan) void {
+        e.model.why = switch (err) {
+            error.Unsupported => e.model.why,
+            error.Damaged => "the model file is damaged or not complete",
+            error.WrongTemplate => e.why[0..e.why_len],
+            error.NotEnoughMemory, error.WorkspaceFull, error.MemoryReservationFailed => std.fmt.bufPrint(&e.why, "there is not enough memory for this model with {d} conversation(s) of {d} tokens", .{ plan.slots, plan.context }) catch unreachable,
+            error.FileNotFound => "the model file is not there",
+            error.CardFailed, error.CardFull => std.fmt.bufPrint(&e.why, "the graphics card failed: {s}", .{e.card.card.trouble()}) catch "the graphics card failed",
+            else => std.fmt.bufPrint(&e.why, "the model file can not be read: {s}", .{@errorName(err)}) catch unreachable,
         };
     }
     pub fn problem(e: *const Engine) []const u8 {
         return e.model.why;
     }
 
-    fn load(e: *Engine, io: std.Io, path: []const u8, options: Options, progress: anytype) !void {
+    /// `big`: the model that this one guesses for.
+    fn load(e: *Engine, io: std.Io, path: []const u8, options: Options, big: ?*Engine, progress: anytype) anyerror!void {
         const m = &e.model;
         m.why = "";
         e.head = try page_region.reserve(192 << 20);
         e.space = .init(e.head.bytes);
-        e.maps[0] = try map(io, path);
-        try m.open(&e.space, e.maps[0].memory);
+        const is_folder = folder.isOne(path);
+        if (is_folder) {
+            try folder.read(m, path, options.round, options.threads, &e.made, progress);
+        } else e.maps[0] = try map(io, path);
+        try m.open(&e.space, if (is_folder) e.made.bytes else e.maps[0].memory);
         const parts = m.partsWanted();
         const tail = "-00001-of-00001.gguf";
         if (parts > model.most_parts or parts > 1 and (path.len < tail.len or !std.mem.eql(u8, path[path.len - tail.len ..][0..10], tail[0..10])))
@@ -117,32 +140,59 @@ pub const Engine = struct {
         try m.read(options.context);
         try e.text.open(m);
         if (m.vocabulary > most_vocabulary) return m.no("its vocabulary is larger than this engine holds", .{});
-        const template = options.template orelse m.text("tokenizer.chat_template") orelse return m.no("the file has no chat template, so it is not known how to talk with this model", .{});
-        e.chat.open(template, try e.space.take(u8, 6 * (4 << 20)));
-        e.chat.begins = e.text.begins;
-        if (e.text.bos) |id| e.chat.bos = e.text.texts[id];
-        if (e.text.eos) |id| e.chat.eos = e.text.texts[id];
-        if (options.template != null) if (e.chat.wrong(&e.why)) |why| {
-            e.why_len = why.len;
-            return error.WrongTemplate;
-        };
+        if (big) |b| {
+            // Tokens go from one to the other as numbers.
+            const theirs = b.text.texts;
+            const same = e.text.texts.len >= theirs.len and for (theirs, b.text.kinds, e.text.texts[0..theirs.len]) |x, kind, y| {
+                if (kind != .unused and !std.mem.eql(u8, x, y)) break false;
+            } else true;
+            if (!same) return m.no("its tokens are not those of the large model", .{});
+        } else {
+            const template = options.template orelse m.text("tokenizer.chat_template") orelse return m.no("the file has no chat template, so it is not known how to talk with this model", .{});
+            e.chat.open(template, try e.space.take(u8, 6 * (4 << 20)));
+            e.chat.begins = e.text.begins;
+            if (e.text.bos) |id| e.chat.bos = e.text.texts[id];
+            if (e.text.eos) |id| e.chat.eos = e.text.texts[id];
+            if (options.template != null) if (e.chat.wrong(&e.why)) |why| {
+                e.why_len = why.len;
+                return error.WrongTemplate;
+            };
+        }
         for (options.adapters, 0..) |given, i| {
             try e.adapters[i].open(m, i, io, given.path, given.strength);
             e.adapter_count = i + 1;
         }
 
+        const slots = std.math.clamp(options.slots, 1, most_slots);
+        const guesses = big != null or options.look_up or options.draft != null;
         const plan: decoder.Plan = .{
             .context = @min(options.context, @min(m.context, most_context)),
-            .slots = std.math.clamp(options.slots, 1, most_slots),
+            .slots = slots,
             .kind = options.kind,
             .batch = @max(1, options.batch),
+            // No more rows at once than for the most answers.
+            .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
         };
-        try e.pool.start(options.threads);
-        if (options.card > 0 and options.card_layers > 0 and !options.exact) try e.card.open(m, plan, options.card, options.card_layers, &e.space);
+        e.look_up = options.look_up;
+        e.workers = &e.pool;
+        if (big) |b| e.workers = b.workers else try e.pool.start(options.threads);
+        // The small model comes first: it gains only when it is fast.
+        var room = options.card;
+        if (options.draft) |d| if (plan.ahead > 0) {
+            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .card = options.card, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
+                d.engine.explain(err, plan);
+                const why = d.engine.problem();
+                return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
+            };
+            e.draft = d.engine;
+            room -|= d.engine.card.used;
+            if (room == 0) e.card.why = "the model that guesses takes all that may be taken of the card";
+        };
+        if (room > 0 and options.card_layers > 0 and !options.exact) try e.card.open(m, plan, room, options.card_layers, &e.space);
         errdefer e.card.close();
-        e.body = try page_region.reserve(Decoder.bytesFor(m, &e.card, plan, e.pool.helpers + 1));
+        e.body = try page_region.reserve(Decoder.bytesFor(m, &e.card, plan, e.workers.helpers + 1));
         e.rooms = .init(e.body.bytes);
-        try e.decoder.open(m, &e.card, &e.pool, plan, &e.rooms);
+        try e.decoder.open(m, &e.card, e.workers, plan, &e.rooms);
         e.decoder.engine.exact = options.exact;
 
         // Every page that the processor needs is read once, so that the first
@@ -151,14 +201,16 @@ pub const Engine = struct {
             to: @TypeOf(progress),
             total: u64,
             done: u64 = 0,
+            from: f32,
             pub fn more(c: *@This(), bytes: u64) !void {
                 c.done += bytes;
-                try c.to.at(@floatCast(@as(f64, @floatFromInt(c.done)) / @as(f64, @floatFromInt(c.total))));
+                const part: f32 = @floatCast(@as(f64, @floatFromInt(c.done)) / @as(f64, @floatFromInt(c.total)));
+                try c.to.at(@min(1, c.from + (1 - c.from) * part));
             }
         };
         const own = m.layers[0..e.decoder.own];
         const head: []const u8 = if (e.card.m != null or m.out.bytes.ptr == m.words.bytes.ptr) "" else m.out.bytes;
-        var counted: Counted = .{ .to = progress, .total = e.card.weightBytes() + m.words.bytes.len + head.len };
+        var counted: Counted = .{ .to = progress, .from = if (is_folder) folder.share else 0, .total = e.card.weightBytes() + m.words.bytes.len + head.len };
         for (own) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             if (@FieldType(model.Layer, name) == model.Matrix) counted.total += @field(l, name).bytes.len;
         };
@@ -168,16 +220,16 @@ pub const Engine = struct {
             if (@FieldType(model.Layer, name) == model.Matrix) try e.touch(@field(l, name).bytes, &counted);
         };
         if (e.card.m != null) {
-            var room = try page_region.reserve(card.Part.staging);
-            defer room.close();
-            try e.card.load(&e.pool, room.bytes, &counted);
+            var bytes = try page_region.reserve(card.Part.staging);
+            defer bytes.close();
+            try e.card.load(e.workers, bytes.bytes, &counted);
         }
         for (e.decoder.strengths) |*all| all.* = e.usual();
         e.print = e.fingerprint(options.exact);
         try e.settle(options.weights);
-        if (options.shelf) |folder| {
-            e.shelf = .{ .folder = folder, .limit = options.shelf_bytes, .io = io };
-            if (!e.shelf.?.ready()) return m.no("the folder for kept conversations can not be used: {s}", .{folder[0..@min(folder.len, 160)]});
+        if (options.shelf) |place| {
+            e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io };
+            if (!e.shelf.?.ready()) return m.no("the folder for kept conversations can not be used: {s}", .{place[0..@min(place.len, 160)]});
         }
     }
     /// What a conversation gets of each adapter unless it says.
@@ -223,10 +275,10 @@ pub const Engine = struct {
         const m = &e.model;
         const tied = m.out.bytes.ptr == m.words.bytes.ptr;
         for (m.layers[e.decoder.own..]) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) release(@field(l, name).bytes);
+            if (@FieldType(model.Layer, name) == model.Matrix) e.release(@field(l, name).bytes);
         };
-        if (e.card.m != null and !tied) release(m.out.bytes);
-        if (how == .mapped) return;
+        if (e.card.m != null and !tied) e.release(m.out.bytes);
+        if (how == .mapped or how == .read and e.made.bytes.len > 0) return;
         const list = try e.space.take(*[]const u8, 2 + e.decoder.own * @typeInfo(model.Layer).@"struct".field_names.len);
         list[0] = &m.words.bytes;
         var n: usize = 1;
@@ -261,8 +313,8 @@ pub const Engine = struct {
         for (list[0..n]) |x| {
             const to = e.own_weights.bytes[at..][0..x.len];
             const copy: Copy = .{ .to = to, .from = x.* };
-            e.pool.each((to.len + Touch.step - 1) / Touch.step, &copy);
-            release(x.*);
+            e.workers.each((to.len + Touch.step - 1) / Touch.step, &copy);
+            e.release(x.*);
             x.* = to;
             at += std.mem.alignForward(usize, x.len, 64);
         }
@@ -278,8 +330,9 @@ pub const Engine = struct {
         }
     };
     /// The pages stay in the file, and in memory only while nobody else wants
-    /// the room.
-    fn release(bytes: []const u8) void {
+    /// the room. Those made from a folder are gone.
+    fn release(e: *Engine, bytes: []const u8) void {
+        if (e.made.bytes.len > 0 and bytes.len > 0) e.made.discard(@intFromPtr(bytes.ptr) - @intFromPtr(e.made.bytes.ptr), bytes.len) catch {};
         // Unlocking what was never locked takes it out of the working set.
         if (builtin.os.tag == .windows and bytes.len > 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
     }
@@ -289,11 +342,13 @@ pub const Engine = struct {
     extern "kernel32" fn GetProcessWorkingSetSize(*anyopaque, *usize, *usize) callconv(.winapi) c_int;
     extern "kernel32" fn SetProcessWorkingSetSize(*anyopaque, usize, usize) callconv(.winapi) c_int;
     pub fn close(e: *Engine, io: std.Io) void {
+        if (e.draft) |d| d.close(io);
         e.pool.stop();
         e.card.close();
         for (e.adapters[0..e.adapter_count]) |*a| a.close(io);
         e.own_weights.close();
-        for (e.maps[0..e.model.part_count]) |*x| x.destroy(io);
+        if (e.made.bytes.len == 0) for (e.maps[0..e.model.part_count]) |*x| x.destroy(io);
+        e.made.close();
         e.body.close();
         e.head.close();
     }
@@ -311,7 +366,7 @@ pub const Engine = struct {
         while (at < bytes.len) {
             const now = bytes[at..@min(bytes.len, at + (64 << 20))];
             const part: Touch = .{ .bytes = now };
-            e.pool.each((now.len + Touch.step - 1) / Touch.step, &part);
+            e.workers.each((now.len + Touch.step - 1) / Touch.step, &part);
             at += now.len;
             try counted.more(now.len);
         }
@@ -349,6 +404,9 @@ pub const Engine = struct {
         }
         return all;
     }
+};
+const Silent = struct {
+    pub fn at(_: Silent, _: f32) !void {}
 };
 pub const Never = struct {
     pub fn now(_: Never) bool {

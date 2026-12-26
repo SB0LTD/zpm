@@ -9,7 +9,7 @@
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
 //! (on the card) `--step N` (tokens read at once),
-//! `--slots N`, `--cache-type T`, `--load WAY` and `--lora PATH STRENGTH` go in
+//! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
 //! front of the rest.
 //! On the card `near` holds its kernels for many tokens against those for one.
 const std = @import("std");
@@ -105,6 +105,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.kind = std.meta.stringToEnum(@TypeOf(options.kind), args.next().?).?;
         } else if (std.mem.eql(u8, a, "--load")) {
             options.weights = std.meta.stringToEnum(@TypeOf(options.weights), args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--round")) {
+            options.round = decoder.folder.Round.fromLabel(args.next().?).?;
         } else if (std.mem.eql(u8, a, "--lora")) {
             const x = args.keep().?;
             given[options.adapters.len] = .{ .path = x, .strength = try std.fmt.parseFloat(f32, args.next().?) };

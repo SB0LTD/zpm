@@ -28,6 +28,8 @@ pub const Partial = struct {
     names: [2][4096]u8 = undefined,
     name_len: [2]usize = .{ 0, 0 },
     sizes: []const u64 = &.{},
+    /// Where the bytes go instead of to a file.
+    memory: ?[]u8 = null,
     /// Section being written and the bytes it has so far.
     section: usize = 0,
     done: u64 = 0,
@@ -61,6 +63,12 @@ pub const Partial = struct {
         p.log = db.File.createExclusive(p.name(1)) catch |err| return busy(err);
         try p.log.appendAll(key);
         return 0;
+    }
+
+    /// All goes to `memory`, which holds the sum of `sizes`; there is nothing
+    /// to seal or publish.
+    pub fn hold(p: *Partial, memory: []u8, sizes: []const u64) void {
+        p.* = .{ .memory = memory, .sizes = sizes };
     }
 
     fn busy(err: db.Error) Error {
@@ -115,14 +123,22 @@ pub const Partial = struct {
     /// Adds bytes to the current section. Sections of size 0 close themselves.
     pub fn write(p: *Partial, bytes: []const u8) Error!void {
         if (p.section >= p.sizes.len or bytes.len > p.sizes[p.section] - p.done) return error.SectionSize;
-        try p.file.appendAll(bytes);
-        p.hash.update(bytes);
+        if (p.memory) |all| {
+            const at: usize = @intCast(p.start + p.done);
+            if (bytes.len > all.len - at) return error.SectionSize;
+            @memcpy(all[at..][0..bytes.len], bytes);
+        } else {
+            try p.file.appendAll(bytes);
+            p.hash.update(bytes);
+        }
         p.done += bytes.len;
         if (p.done < p.sizes[p.section]) return;
-        var record: [record_len]u8 = undefined;
-        std.mem.writeInt(u64, record[0..8], p.section, .little);
-        std.mem.writeInt(u64, record[8..16], p.hash.final(), .little);
-        try p.log.appendAll(&record);
+        if (p.memory == null) {
+            var record: [record_len]u8 = undefined;
+            std.mem.writeInt(u64, record[0..8], p.section, .little);
+            std.mem.writeInt(u64, record[8..16], p.hash.final(), .little);
+            try p.log.appendAll(&record);
+        }
         p.start += p.done;
         p.section += 1;
         p.done = 0;
@@ -180,4 +196,17 @@ pub fn readAll(file: *db.File, offset: u64, out: []u8) db.Error!usize {
         got += n;
     }
     return got;
+}
+
+test "partial_file: into memory" {
+    var bytes: [8]u8 = undefined;
+    var p: Partial = .{};
+    p.hold(&bytes, &.{ 3, 5 });
+    try p.write("abc");
+    try p.write("de");
+    try std.testing.expect(!p.complete());
+    try p.write("fgh");
+    try std.testing.expect(p.complete());
+    try std.testing.expectError(error.SectionSize, p.write("i"));
+    try std.testing.expectEqualStrings("abcdefgh", &bytes);
 }
