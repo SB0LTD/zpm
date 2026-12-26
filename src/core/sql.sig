@@ -3492,7 +3492,7 @@ pub fn Database(comptime config: Config) type {
                         // pg_get_expr deparses through the catalog hook; a
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
-                        .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
+                        .obj_description,.col_description,.shobj_description,.current_user,.session_user,.system_user=>return error.UnsupportedStatement,
                         // Only a built-in first schema is known here; pg_temp
                         // first creates the session's temporary schema.
                         .current_schema=>if (self.session.path_first == .none) return error.UnsupportedStatement,
@@ -28484,6 +28484,18 @@ pub fn Database(comptime config: Config) type {
                 .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
                 .function_arg_default => return self.functionArgDefault(object, sub, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
+                .system_user => {
+                    // GetSystemUser: how and as whom the client
+                    // authenticated (SET SESSION AUTHORIZATION keeps it).
+                    const state = self.sessionState();
+                    if (!state.authenticated) return null;
+                    const role = self.catalog_objects.roleName(state.session_role, snap) orelse return null;
+                    const method = "scram-sha-256:";
+                    if (out.len < method.len + role.len) return error.TextCapacity;
+                    @memcpy(out[0..method.len], method);
+                    @memcpy(out[method.len..][0..role.len], role);
+                    return method.len + role.len;
+                },
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse
                     (if (sub == 0) catalog_module.builtinDescription(object, classoid) else null) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
@@ -36904,7 +36916,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .session = scope.session, .escape_backslash = scope.session.nonstandard_strings and !scope.stored_form, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .operator = &deparseOperator, .session = scope.session, .escape_backslash = scope.session.nonstandard_strings and !scope.stored_form, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
@@ -37143,6 +37155,25 @@ pub fn Database(comptime config: Config) type {
 
         /// The domain an unqualified type name finds on the scope's path
         /// (a deparsed JSON_TABLE column's type): its base type.
+        /// The user operator `name` (left, right) of the named schema or
+        /// the first schema of the path holding one (OperatorIsVisible).
+        fn deparseOperator(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, left: u32, right: u32, out: *RU.Operator) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const self = scope.db;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.scopePath(scope, false, &path);
+            var first: ?u32 = null;
+            for (path[0..count]) |namespace| if (self.userOperatorIn(namespace, name, left, right, scope.snap) != null) {
+                first = namespace;
+                break;
+            };
+            const namespace = if (schema) |qualifier| namespaceFor(&self.catalog, qualifier, scope.snap) orelse return false else first orelse return false;
+            const index = self.userOperatorIn(namespace, name, left, right, scope.snap) orelse return false;
+            const visible = if (scope.stored_form) namespace == catalog_module.public_namespace else first != null and first.? == namespace;
+            out.* = .{ .result = self.catalog_objects.items[index].flags, .schema = self.namespaceName(namespace), .visible = visible };
+            return true;
+        }
+
         fn deparseDomain(ptr: *const anyopaque, name: []const u8, out: *RU.Domain) bool {
             const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
             const self = scope.db;

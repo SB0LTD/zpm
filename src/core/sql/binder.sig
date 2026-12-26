@@ -236,7 +236,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "tstzmultirange", .func = .multirange_constructor },
         .{ .name = "multirange", .func = .multirange_of },   .{ .name = "range_merge", .func = .range_merge },
         // SQL/XML publishing called by name (B11 wave 4).
-        .{ .name = "xmlconcat", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
+        .{ .name = "xmlconcat", .func = .xmlconcat }, .{ .name = "xmlconcat2", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
         .{ .name = "xmltext", .func = .xmlcomment },
         // Geometric functions (B11 advanced types).
         .{ .name = "point", .func = .point_constructor },   .{ .name = "box", .func = .box_constructor },
@@ -4639,9 +4639,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (f == .string_to_table) {
                         if (count != 2 and count != 3) return error.UndefinedFunction;
                         try bindSignature(context, n, (&[_]T{ .text, .text, .text })[0..count], .text, false);
+                    } else if (f == .pg_get_keywords) {
+                        if (count != 0) return error.UndefinedFunction;
                     } else try bindSignature(context, n, &[_]T{document}, JS.valueType(f), false);
                     n.typmod = -1;
-                    if (JS.shape(f) == .key_value or JS.shape(f) == .coldef) n.ty = .record;
+                    if (JS.shape(f) == .key_value or JS.shape(f) == .coldef or JS.shape(f) == .keywords) n.ty = .record;
                 },
             }
             n.constant = false;
@@ -4727,6 +4729,8 @@ pub fn Binder(comptime config: types.Config) type {
                     try jsonSetColumn(context, p, 1, literalName("value"), JS.valueType(f), -1);
                     column = 2;
                 },
+                // pg_get_keywords in FROM is Series.keywords.
+                .keywords => return error.UnsupportedStatement,
                 .composite, .coldef => if (JS.shape(f) == .coldef or anonymous) {
                     if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
                     if (anonymous) try checkAnonymousRow(context, context.node(call.b), item.column_aliases);
@@ -7860,9 +7864,9 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{ .oid, .int4 }, .text, true);
                     n.constant = false;
                 },
-                .current_user, .session_user => {
+                .current_user, .session_user, .system_user => {
                     if (count != 0) return error.UndefinedFunction;
-                    n.ty = .name;
+                    n.ty = if (n.func == .system_user) .text else .name;
                     n.constant = false;
                 },
                 // pg_typeof("any") is not strict: the argument is evaluated
@@ -8157,6 +8161,12 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.func) {
                 .xmlconcat => {
                     if (n.b == none) return error.Syntax;
+                    // xmlconcat2(xml, xml), by name or as a user operator's
+                    // function (nameless).
+                    if (n.name.len == 0 or types.same(toName(context, n.name).slice(), "xmlconcat2")) {
+                        n.integer = 1;
+                        return bindSignature(context, n, &[_]ast.Type{ .xml, .xml }, .xml, false);
+                    }
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .xml);
@@ -12233,6 +12243,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.a = none;
                 n.b = head;
                 n.name = .{};
+                n.qualifier = .{};
                 return typeExpr(context, scope, id);
             };
             return error.UnsupportedStatement;
@@ -12883,7 +12894,11 @@ pub fn Binder(comptime config: types.Config) type {
                             if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                             if (context.node(n.a).ty == .bpchar) n.a = try convert(context, n.a, .text, -1, .implicit);
                             if (context.node(n.b).ty == .bpchar) n.b = try convert(context, n.b, .text, -1, .implicit);
-                            if (!value.stringType(context.node(n.a).ty) and !value.stringType(context.node(n.b).ty)) return error.UndefinedFunction;
+                            if (!value.stringType(context.node(n.a).ty) and !value.stringType(context.node(n.b).ty)) {
+                                // Only a user operator takes them (`xml || xml`).
+                                n.text.len = 2;
+                                return selectUserOperator(context, scope, id, "||");
+                            }
                             n.ty = .text;
                         },
                         .contains, .contained => if (geometricType(context.node(n.a).ty) or geometricType(context.node(n.b).ty)) try geometricOperator(context, n) else if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (types.isArray(context.node(n.a).ty) or types.isArray(context.node(n.b).ty)) try arrayContainment(context, n) else try jsonOperator(context, n),
@@ -17230,6 +17245,14 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..SD.field_count) |index| {
                     const hit = if (name) |wanted| types.same(SD.fieldName(index), wanted) else index == want;
                     if (hit) return .{ .index = index, .ty = SD.fieldType(index), .typmod = -1, .name = SD.fieldName(index) };
+                }
+                return null;
+            }
+            // pg_get_keywords()'s OUT parameters in a select list.
+            if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .keywords) {
+                for (JS.keyword_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
                 }
                 return null;
             }

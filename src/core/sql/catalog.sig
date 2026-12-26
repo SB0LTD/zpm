@@ -1223,6 +1223,8 @@ const foreign_key_trigger_callbacks = [_]BuiltinCallback{
 /// lane; PostgreSQL 18.7's OIDs, signatures and prosrc). Catalog rows:
 /// calls bind through the binder's own tables.
 const psql_described_callbacks = [_]BuiltinCallback{
+    // xml.c (CREATE OPERATOR || over xml).
+    .{ .oid = 2900, .name = "xmlconcat2", .args = &.{ 142, 142 }, .result = 142, .strict = false },
     .{ .oid = 1347, .name = "exp", .args = &.{701}, .result = 701, .source = "dexp" },
     .{ .oid = 1732, .name = "exp", .args = &.{1700}, .result = 1700, .source = "numeric_exp" },
     .{ .oid = 1733, .name = "numeric_exp", .args = &.{1700}, .result = 1700 },

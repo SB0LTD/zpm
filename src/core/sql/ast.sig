@@ -157,7 +157,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     json_table, json_table_passing, json_table_column,
     // Catalog objects (B11 wave 3, catalog_objects.sig): comments and the
     // current / session role (STABLE).
-    obj_description, col_description, shobj_description, current_user, session_user,
+    obj_description, col_description, shobj_description, current_user, session_user, system_user,
     // Discovery (B11 text lane): pg_typeof (the argument's type OID in
     // `integer`, set by the binder) and pg_get_serial_sequence.
     pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,

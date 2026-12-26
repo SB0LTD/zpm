@@ -282,6 +282,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// when the search path does not find it).
         pub const Composite = struct { oid: u32 = 0, name: Name = .{}, schema: Name = .{}, visible: bool = true };
 
+        /// A user operator: its result type and schema (named when the
+        /// search path does not find it).
+        pub const Operator = struct { result: u32 = 0, schema: []const u8 = "", visible: bool = true };
+
         /// One step of an assignment target (`f4[1].if2`): an array's
         /// element, a slice of it, or a composite's field.
         pub const TargetStep = union(enum) { element, slice, field: Name };
@@ -308,6 +312,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// fields' types (none: casts to one stay outside).
             composite: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *Composite) bool = null,
             composite_field: ?*const fn (ptr: *const anyopaque, oid: u32, index: usize, out: *Column) bool = null,
+            /// A user operator taking exactly (left, right) (none: such
+            /// expressions stay outside).
+            operator: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, left: u32, right: u32, out: *Operator) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// Text for a session with standard_conforming_strings off
@@ -1438,6 +1445,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         break :blk scratch.slice();
                     } else "current_user",
                     .session_user => "session_user",
+                    .system_user => "system_user",
                     .greatest => "greatest",
                     .least => "least",
                     .array_constructor => "array",
@@ -1637,10 +1645,30 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.expr(scope, n.b);
             const left = typeOf(self.node(n.a));
             const right = typeOf(self.node(n.b));
-            const signature = R.operator(name, left, right) orelse return self.anyConcat(n, name, left, right);
+            const signature = R.operator(name, left, right) orelse {
+                if (self.userOperator(n, name, left, right)) |op| {
+                    n.integer = user_call;
+                    return setType(n, op.result, -1);
+                }
+                return self.anyConcat(n, name, left, right);
+            };
             try self.coerce(&n.a, signature.args[0], -1);
             try self.coerce(&n.b, signature.args[1], -1);
             try setType(n, signature.result, -1);
+        }
+
+        /// A user operator taking exactly these types.
+        fn userOperator(self: *const Self, n: *const ast.Node, name: []const u8, left: u32, right: u32) ?Operator {
+            const find = self.env.operator orelse return null;
+            var found: Operator = .{};
+            const schema = if (n.op == .user_operator and n.qualifier.len != 0) self.ident(n.qualifier) else null;
+            return if (find(self.env.ptr, if (schema) |*q| q.slice() else null, name, left, right, &found)) found else null;
+        }
+
+        /// The symbol of a `.user_operator` node, as written.
+        fn writtenOperator(self: *const Self, n: *const ast.Node) Error![]const u8 {
+            if (n.text.start == 0 or n.text.start - 1 + n.text.len > self.source.len) return error.UnsupportedStatement;
+            return self.source[n.text.start - 1 ..][0..n.text.len];
         }
 
         /// textanycat / anytextcat (text || anynonarray, anynonarray ||
@@ -1747,6 +1775,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         },
                         else => {},
                     };
+                    if (n.op == .user_operator) {
+                        try self.expr(scope, n.a);
+                        try self.expr(scope, n.b);
+                        const op = self.userOperator(n, try self.writtenOperator(n), typeOf(self.node(n.a)), typeOf(self.node(n.b))) orelse return error.UnsupportedStatement;
+                        n.integer = user_call;
+                        return setType(n, op.result, -1);
+                    }
                     try self.binaryOperator(scope, id, try opName(n));
                 },
                 .unary => {
@@ -2022,6 +2057,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (member == none) return error.UnsupportedStatement;
                 return .{ .name = name, .oid = typeOf(self.node(member)), .typmod = typmodOf(self.node(member)) };
             }
+            if (inner.kind == .function and self.keywordsCall(inner)) {
+                for (@import("json_sets.sig").keyword_fields) |field| if (types.same(field.name, name)) return .{ .name = field.name, .oid = types.typeOid(types.dataTypeOf(field.ty)) };
+                return error.UnsupportedStatement;
+            }
             if (inner.kind != .column) return error.UnsupportedStatement;
             var inner_scope: Scope = .{};
             try self.blockScope(block, level_scope, rte.kind == .cte or !reachesLevel(&level_scope.block.?.items[rte.item]), &inner_scope);
@@ -2031,6 +2070,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             // The column itself comes from another subquery or CTE.
             return self.recordField(&inner_scope, output, name, scratch);
+        }
+
+        /// pg_get_keywords(): a record of its OUT parameters.
+        fn keywordsCall(self: *const Self, n: *const ast.Node) bool {
+            if (n.b != none or n.star or n.distinct or n.c != none or n.window != none or n.name.quoted) return false;
+            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return false;
+            return types.same(self.ident(n.name).slice(), "pg_get_keywords");
         }
 
         fn entryField(self: *const Self, scope: *const Scope, at: u8, name: []const u8, scratch: *Name) Error!Column {
@@ -2287,10 +2333,20 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, chosen.result, -1);
         }
 
+        /// `x IS DOCUMENT` (XmlExpr IS_DOCUMENT): a postfix test.
+        fn documentTest(n: *const ast.Node) bool {
+            return n.func == .xml_call and n.name.len == 0 and n.integer == @intFromEnum(ast.XmlFn.is_document);
+        }
+
+        fn postfixTest(n: *const ast.Node) bool {
+            return n.func == .is_json or documentTest(n);
+        }
+
         /// SQL-syntax niladic functions (SQLValueFunction).
         fn valueFunction(self: *const Self, n: *const ast.Node) ?u32 {
             if (n.b != none or n.star) return null;
             if (n.func == .current_database or n.func == .current_schema or n.func == .current_user or n.func == .session_user) return R.NAME;
+            if (n.func == .system_user) return R.TEXT;
             if (n.func != .none) return null;
             const name = self.ident(n.name);
             if (n.qualifier.len != 0 or n.name.quoted) return null;
@@ -2439,7 +2495,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .coalesce, .nullif => true,
                 .function => switch (n.func) {
                     .greatest, .least => true,
-                    .none, .current_database, .current_schema, .current_user, .session_user, .pg_collation_for, .btrim, .ltrim, .rtrim, .strpos => n.window == none,
+                    .none, .current_database, .current_schema, .current_user, .session_user, .system_user, .pg_collation_for, .btrim, .ltrim, .rtrim, .strpos => n.window == none,
                     else => false,
                 },
                 else => false,
@@ -2560,6 +2616,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (n.func == .json_constructor) return self.jsonConstructor(scope, id);
             if (n.func == .is_json) return self.jsonIsPredicate(scope, id);
+            if (documentTest(n)) {
+                if (n.b == none or self.node(n.b).next != none) return error.UnsupportedStatement;
+                try self.expr(scope, n.b);
+                try self.coerce(&n.b, R.XML, -1);
+                return setType(n, R.BOOL, -1);
+            }
             if (self.jsonAggregateKind(n)) |object| return self.jsonAggregate(scope, id, object);
             switch (n.func) {
                 .none => if (n.qualifier.len == 0 and !n.name.quoted and !n.star and !n.distinct and n.c == none and n.window == none and
@@ -2638,6 +2700,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 else => return error.UnsupportedStatement,
             }
             if (n.distinct or n.c != none) return error.UnsupportedStatement;
+            if (self.keywordsCall(n)) return setType(n, R.RECORD, -1);
             const name = self.ident(n.name);
             const user_schema = n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog");
             if (n.star) {
@@ -3409,7 +3472,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.kind) {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     // A JsonIsPredicate is simple where a NullTest is.
-                    .function => if (n.func != .is_json) return n.func != .array_any,
+                    .function => if (!postfixTest(n)) return n.func != .array_any,
                     .at_zone => return true,
                     .field_select => return true,
                     .coalesce, .nullif, .case_expr => return true,
@@ -3445,7 +3508,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                                     else => false,
                                 };
                             } else return false,
-                            .function => return !isImplicit(p) and p.func != .is_json,
+                            .function => return !isImplicit(p) and !postfixTest(p),
                             .coalesce, .nullif, .case_expr, .when_arm => return true,
                             .cast => return false,
                             else => return false,
@@ -3457,11 +3520,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // BooleanTest, DistinctExpr.
                 switch (n.kind) {
                     .binary, .like, .unary, .scalar_subquery, .exists_subquery, .in_subquery, .test_op => {},
-                    .function => if (n.func != .is_json) return false,
+                    .function => if (!postfixTest(n)) return false,
                     else => return false,
                 }
                 return switch (p.kind) {
-                    .function => p.func != .array_any and p.func != .is_json,
+                    .function => p.func != .array_any and !postfixTest(p),
                     .cast => false,
                     .and_op, .or_op, .not_op, .coalesce, .nullif, .case_expr, .when_arm => true,
                     else => false,
@@ -3558,7 +3621,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (!self.flags.paren) try self.out.byte('(');
                         try self.exprParen(n.a, true, id);
                         try self.add(" ");
-                        try self.add(if (n.kind == .like) try likeName(n) else if (n.op == .is_distinct) "IS DISTINCT FROM" else if (n.op == .is_not_distinct) "IS NOT DISTINCT FROM" else try opName(n));
+                        if (n.kind == .binary and n.integer == user_call) {
+                            // generate_operator_name.
+                            const written = if (n.op == .user_operator) try self.rules.writtenOperator(n) else try opName(n);
+                            const op = self.rules.userOperator(n, written, typeOf(self.node(n.a)), typeOf(self.node(n.b))) orelse return error.UnsupportedStatement;
+                            if (op.visible) try self.add(written) else {
+                                try self.add("OPERATOR(");
+                                try self.quote(op.schema);
+                                try self.add(".");
+                                try self.add(written);
+                                try self.add(")");
+                            }
+                        } else try self.add(if (n.kind == .like) try likeName(n) else if (n.op == .is_distinct) "IS DISTINCT FROM" else if (n.op == .is_not_distinct) "IS NOT DISTINCT FROM" else try opName(n));
                         try self.add(" ");
                         try self.exprParen(n.b, true, id);
                         if (!self.flags.paren) try self.out.byte(')');
@@ -3865,6 +3939,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
                 if (n.func == .json_constructor) return self.jsonConstructorText(id);
                 if (n.func == .is_json) return self.jsonIsText(id);
+                if (documentTest(n)) {
+                    if (!self.flags.paren) try self.out.byte('(');
+                    try self.exprParen(n.b, false, id);
+                    try self.add(" IS DOCUMENT");
+                    if (!self.flags.paren) try self.out.byte(')');
+                    return;
+                }
                 if (self.rules.jsonAggregateKind(n)) |object| return self.jsonAggregateText(id, object);
                 switch (n.func) {
                     .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
@@ -3876,6 +3957,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         .current_database => "CURRENT_CATALOG",
                         .current_schema => "CURRENT_SCHEMA",
                         .session_user => "SESSION_USER",
+                        .system_user => "SYSTEM_USER",
                         .current_user => blk: {
                             const name = self.rules.ident(n.name);
                             break :blk if (types.same(name.slice(), "current_role")) "CURRENT_ROLE" else if (types.same(name.slice(), "user")) "USER" else "CURRENT_USER";

@@ -1235,6 +1235,7 @@ pub fn Eval(comptime config: types.Config) type {
             var buffer: [config.text_bytes]u8 = undefined;
             const found = switch (n.func) {
                 .current_user, .session_user => try text_fn(hook.ptr, .role_name, if (n.func == .current_user) ctx.session.role else ctx.session.session_role, 0, 0, &buffer),
+                .system_user => try text_fn(hook.ptr, .system_user, 0, 0, 0, &buffer),
                 else => blk: {
                     const first = try eval(ctx, n.b);
                     if (first == .null_value) return .null_value;
@@ -2879,7 +2880,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery, .json_array_subquery => return error.UnsupportedStatement,
-                .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user, .system_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
@@ -3241,7 +3242,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .mysql_date_add => &mysqlDateAdd,
                 .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => &functionCatalogValue,
-                .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user, .system_user => &objectText,
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,

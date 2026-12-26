@@ -412,6 +412,7 @@ pub const functions = [_]Function{
     .{ .name = "octet_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "md5", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "xmlcomment", .args = &.{TEXT}, .result = XML },
+    .{ .name = "xmlconcat2", .args = &.{ XML, XML }, .result = XML },
     .{ .name = "xmltext", .args = &.{TEXT}, .result = XML },
     .{ .name = "textcat", .args = &.{ TEXT, TEXT }, .result = TEXT },
     .{ .name = "btrim", .args = &.{TEXT}, .result = TEXT },
