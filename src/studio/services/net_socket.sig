@@ -7,6 +7,7 @@ const std = @import("std");
 const w32 = @import("win32");
 const tlsc = @import("tls_client");
 const sys = @import("sys.sig");
+const tls_serve = @import("tls_serve.sig");
 
 pub const Error = error{ Cancelled, Timeout, DnsFailed, ConnectFailed, SendFailed, RecvFailed };
 
@@ -60,6 +61,8 @@ pub const Stream = struct {
     deadline_ms: u64 = 0,
     /// Why the last call failed; TLS reports every such failure as plain "Io".
     failure: ?Error = null,
+    /// On a server with a certificate: everything goes through it.
+    secure: ?*tls_serve.Layer = null,
     r_off: usize = 0,
     r_len: usize = 0,
     rbuf: [64 * 1024]u8 = undefined,
@@ -167,6 +170,11 @@ pub const Stream = struct {
     /// Some bytes, or 0 when the peer closed its side.
     pub fn read(self: *Stream, out: []u8) Error!usize {
         if (out.len == 0) return 0;
+        return if (self.secure) |x| x.read(self, out) else self.readRaw(out);
+    }
+    /// As they are on the wire.
+    pub fn readRaw(self: *Stream, out: []u8) Error!usize {
+        if (out.len == 0) return 0;
         if (self.r_off == self.r_len) {
             // Large reads skip the internal buffer.
             if (out.len >= self.rbuf.len) return self.receive(out);
@@ -193,7 +201,18 @@ pub const Stream = struct {
         }
     }
 
+    /// What is there already; null: nothing, 0: the peer closed its side.
+    pub fn readNow(self: *Stream, out: []u8) Error!?usize {
+        if (self.buffered() > 0) return try self.readRaw(out);
+        const n = w32.recv(self.fd, out.ptr, @intCast(@min(out.len, 1 << 30)), 0);
+        if (n >= 0) return @as(usize, @intCast(n));
+        return if (w32.WSAGetLastError() == w32.WSAEWOULDBLOCK) null else error.RecvFailed;
+    }
+
     pub fn writeAll(self: *Stream, bytes: []const u8) Error!void {
+        return if (self.secure) |x| x.write(self, bytes) else self.writeRaw(bytes);
+    }
+    pub fn writeRaw(self: *Stream, bytes: []const u8) Error!void {
         var rest = bytes;
         while (rest.len > 0) {
             if (self.cancelled()) return self.fail(error.Cancelled);
@@ -216,6 +235,7 @@ pub const Stream = struct {
     /// count as alive). Never blocks and consumes nothing.
     pub fn peerGone(self: *Stream) bool {
         if (self.fd == w32.INVALID_SOCKET) return true;
+        if (self.secure) |x| return x.gone(self);
         if (self.buffered() > 0) return false;
         var byte: [1]u8 = undefined;
         const n = w32.recv(self.fd, &byte, 1, 2); // MSG_PEEK
@@ -228,6 +248,7 @@ pub const Stream = struct {
     /// with unread input would reset the connection and could destroy it.
     pub fn closeGently(self: *Stream, linger_ms: u32) void {
         if (self.fd == w32.INVALID_SOCKET) return;
+        if (self.secure) |x| x.goodbye(self);
         _ = w32.shutdown(self.fd, 1);
         const until = sys.monotonicMs() + linger_ms;
         var left: usize = 1 << 20;
@@ -246,6 +267,8 @@ pub const Stream = struct {
     pub fn close(self: *Stream) void {
         if (self.fd != w32.INVALID_SOCKET) _ = w32.closesocket(self.fd);
         self.fd = w32.INVALID_SOCKET;
+        if (self.secure) |x| x.reset();
+        self.secure = null;
         self.r_off = 0;
         self.r_len = 0;
     }

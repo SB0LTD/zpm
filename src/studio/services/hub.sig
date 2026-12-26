@@ -118,6 +118,8 @@ pub const File = struct {
     path: []const u8,
     size: u64,
     digest: Digest = .none,
+    /// The hub's own scan calls it unsafe (`Client.markUnsafe`).
+    flagged: bool = false,
 };
 
 /// Where the next page starts; `more` is false on the last one.
@@ -399,6 +401,46 @@ pub const Client = struct {
             if (rounds > 1000) return error.BadAnswer; // a server that never ends
             here = page;
             url = here.url[0..here.len];
+        }
+    }
+
+    /// Asks for what the hub's scan of the repository found and marks those
+    /// files. Hubs that scan nothing say nothing: then none is marked.
+    pub fn markUnsafe(self: *Client, kind: Kind, id: []const u8, rows: []File) Error!void {
+        if (self.scope()) return;
+        var url_buf: [2048]u8 = undefined;
+        var b = try self.repoUrl(&url_buf, "/api", kind, id);
+        b.put("?securityStatus=true") catch return error.InvalidRequest;
+        readIssues(try self.get(b.text(), false), rows);
+    }
+    pub fn readIssues(body: []const u8, rows: []File) void {
+        var r = json.Reader.init(body);
+        if (r.next().kind != .begin_object) return;
+        const status = r.findKey("securityRepoStatus") orelse return;
+        if (status.kind != .begin_object) return;
+        const list = r.findKey("filesWithIssues") orelse return;
+        if (list.kind != .begin_array) return;
+        while (true) {
+            const t = r.next();
+            if (t.kind != .begin_object) return;
+            var path_buf: [1024]u8 = undefined;
+            var path: []const u8 = "";
+            var bad = false;
+            while (true) {
+                const k = r.next();
+                if (k.kind == .end_object) break;
+                if (k.kind != .string) return;
+                const key = r.str(k);
+                const v = r.next();
+                if (v.kind == .string and std.mem.eql(u8, key, "path")) path = json.unescape(r.str(v), &path_buf) orelse "";
+                // ("suspicious" and "caution" are guesses, and stay a matter
+                // of the page of the repository)
+                if (v.kind == .string and std.mem.eql(u8, key, "level")) bad = std.mem.eql(u8, r.str(v), "unsafe");
+                _ = r.skip(v) orelse return;
+            }
+            if (bad) for (rows) |*f| if (path.len != 0 and std.mem.eql(u8, f.path, path)) {
+                f.flagged = true;
+            };
         }
     }
 
@@ -880,6 +922,14 @@ pub fn groupQuants(files: []const File, rows: []Quant, group_of: []u16) error{Ro
         group_of[i] = @intCast(g);
     }
     return rows[0..n];
+}
+
+test "files the hub calls unsafe are marked" {
+    var rows = [_]File{ .{ .path = "a.gguf", .size = 1 }, .{ .path = "b/c.bin", .size = 1 }, .{ .path = "d.bin", .size = 1 } };
+    Client.readIssues("{\"id\":\"x/y\",\"securityRepoStatus\":{\"scansDone\":true,\"filesWithIssues\":[{\"path\":\"b\\/c.bin\",\"level\":\"unsafe\"},{\"level\":\"suspicious\",\"path\":\"d.bin\"}]}}", &rows);
+    try std.testing.expect(!rows[0].flagged and rows[1].flagged and !rows[2].flagged);
+    for ([_][]const u8{ "", "[]", "{}", "{\"securityRepoStatus\":null}", "{\"securityRepoStatus\":{\"filesWithIssues\":[1" }) |raw| Client.readIssues(raw, rows[0..1]);
+    try std.testing.expect(!rows[0].flagged);
 }
 
 test "ModelScope: its addresses and its answers" {

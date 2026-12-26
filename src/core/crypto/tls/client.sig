@@ -21,6 +21,11 @@ pub const ca_bundle = @import("ca_bundle.sig");
 pub const sha512 = @import("sha512.sig");
 pub const tls = @import("tls.sig");
 pub const winsock = @import("winsock.sig");
+/// The other side, over the caller's buffers. Only a build that uses it needs
+/// the module "entropy".
+pub const server = @import("server.sig");
+/// A made-up authority for tests; trusted nowhere.
+pub const test_pki = @import("testvec_pki.sig");
 
 // The main public surface: a TLS 1.3 handshake + Conn for wss://.
 pub const handshake = tls.handshake;

@@ -44,6 +44,14 @@ pub const Range = struct {
     end: ?u64 = null,
 };
 
+/// A body that is read while it is sent. `read` gives the bytes from
+/// `offset` on; null or 0 before the end of `len` breaks the transfer off.
+pub const Source = struct {
+    ctx: *anyopaque,
+    len: u64,
+    read: *const fn (ctx: *anyopaque, offset: u64, out: []u8) ?usize,
+};
+
 pub const Options = struct {
     method: Method = .GET,
     url: []const u8,
@@ -52,8 +60,12 @@ pub const Options = struct {
     headers: []const u8 = "",
     /// Sent as "Authorization: Bearer ..." to the origin of `url` only.
     bearer: []const u8 = "",
+    /// What stands before it, for services with a word of their own.
+    bearer_word: []const u8 = "Bearer",
     content_type: []const u8 = "",
     body: []const u8 = "",
+    /// Instead of `body`, for what does not fit into memory.
+    source: ?Source = null,
     user_agent: []const u8 = default_user_agent,
     range: ?Range = null,
     connect_ms: u32 = 15_000,
@@ -173,6 +185,7 @@ pub const Exchange = struct {
         var url_len = opts.url.len;
         var method = opts.method;
         var body = opts.body;
+        var with_source = true;
         var authorized = opts.bearer.len > 0;
         var result: Result = .{};
         while (true) {
@@ -185,7 +198,7 @@ pub const Exchange = struct {
             result.authorized = authorized;
 
             try self.open(url, opts);
-            try self.send(url, opts, method, body, authorized);
+            try self.send(url, opts, method, body, authorized, if (with_source) opts.source else null);
             var resp: http.Response = undefined;
             try self.readHead(&resp);
             result.status = resp.status;
@@ -200,7 +213,10 @@ pub const Exchange = struct {
                     if (http.redirect.insecureDowngrade(url.scheme, target.scheme)) return error.InsecureUrl;
                     const change = http.redirect.rewriteMethod(method, resp.status);
                     method = change.method;
-                    if (change.drop_body) body = "";
+                    if (change.drop_body) {
+                        body = "";
+                        with_source = false;
+                    }
                     @memcpy(self.url_buf[0..next.len], next);
                     url_len = next.len;
                     result.redirects += 1;
@@ -216,6 +232,7 @@ pub const Exchange = struct {
 
     fn checkHeaders(opts: Options) Error!void {
         for (opts.bearer) |c| if (c <= ' ' or c >= 0x7f) return error.InvalidHeader;
+        for (opts.bearer_word) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidHeader;
         var lines = std.mem.splitSequence(u8, opts.headers, "\r\n");
         while (lines.next()) |line| {
             const colon = std.mem.findScalar(u8, line, ':') orelse line.len;
@@ -276,11 +293,13 @@ pub const Exchange = struct {
         }
     }
 
-    fn send(self: *Exchange, url: Url, opts: Options, method: Method, body: []const u8, authorized: bool) Error!void {
+    fn send(self: *Exchange, url: Url, opts: Options, method: Method, body: []const u8, authorized: bool, source: ?Source) Error!void {
         var extra: text.Builder = .{ .buf = &self.header_buf };
         extra.put(opts.headers) catch return error.HeadTooLarge;
         if (authorized) {
-            extra.put("Authorization: Bearer ") catch return error.HeadTooLarge;
+            extra.put("Authorization: ") catch return error.HeadTooLarge;
+            extra.put(opts.bearer_word) catch return error.HeadTooLarge;
+            extra.put(" ") catch return error.HeadTooLarge;
             extra.put(opts.bearer) catch return error.HeadTooLarge;
             extra.put("\r\n") catch return error.HeadTooLarge;
         }
@@ -302,7 +321,11 @@ pub const Exchange = struct {
             if (r.end) |end| extra.number(end) catch return error.HeadTooLarge;
             extra.put("\r\n") catch return error.HeadTooLarge;
         }
-        if (body.len == 0 and (method == .POST or method == .PUT or method == .PATCH)) {
+        if (source) |x| {
+            extra.put("Content-Length: ") catch return error.HeadTooLarge;
+            extra.number(x.len) catch return error.HeadTooLarge;
+            extra.put("\r\n") catch return error.HeadTooLarge;
+        } else if (body.len == 0 and (method == .POST or method == .PUT or method == .PATCH)) {
             extra.put("Content-Length: 0\r\n") catch return error.HeadTooLarge;
         }
         const head = http.request.serializeHead(&self.request_buf, url, .{
@@ -317,7 +340,16 @@ pub const Exchange = struct {
             else => error.InvalidHeader,
         };
         try self.write(head);
-        if (body.len > 0) try self.write(body);
+        if (source) |x| {
+            var at: u64 = 0;
+            while (at < x.len) {
+                // (the answer has not begun: this buffer is free)
+                const n = x.read(x.ctx, at, self.data_buf[0..@intCast(@min(self.data_buf.len, x.len - at))]) orelse return error.Stopped;
+                if (n == 0) return error.Stopped;
+                try self.write(self.data_buf[0..n]);
+                at += n;
+            }
+        } else if (body.len > 0) try self.write(body);
     }
 
     fn write(self: *Exchange, bytes: []const u8) Error!void {

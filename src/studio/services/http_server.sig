@@ -19,6 +19,7 @@
 //! next request gives way when a new connection needs it.
 const std = @import("std");
 const worker = @import("worker_thread");
+const tls_serve = @import("tls_serve.sig");
 const net = @import("net_socket.sig");
 const sys = @import("sys.sig");
 const text = @import("text.sig");
@@ -45,6 +46,8 @@ pub const Options = struct {
     allowed_origins: []const []const u8 = &.{},
     /// Further names this server may be called by (a LAN host name).
     allowed_hosts: []const []const u8 = &.{},
+    /// Then the server speaks HTTPS, and only that.
+    identity: ?*const tls_serve.Identity = null,
     /// Whole request head, counted from its first byte.
     head_ms: u32 = 10_000,
     /// Silence tolerated while a body arrives or an answer is sent.
@@ -418,6 +421,7 @@ pub fn Server(comptime config: Config) type {
             server: *Self = undefined,
             thread: worker.Thread = .{},
             stream: net.Stream = .{},
+            layer: tls_serve.Layer = .{},
             head: [config.head_bytes]u8 = undefined,
             have: usize = 0,
             /// Where unread bytes start in `head` (body, or the next request).
@@ -453,6 +457,7 @@ pub fn Server(comptime config: Config) type {
                 self.stream.failure = null;
                 self.have = 0;
                 self.at = 0;
+                if (self.server.options.identity) |x| if (!self.secured(x)) return;
                 var first = true;
                 while (true) {
                     // Keep what the client already sent of its next request.
@@ -465,6 +470,20 @@ pub fn Server(comptime config: Config) type {
                 }
                 self.stream.deadline_ms = 0;
                 self.stream.closeGently(300);
+            }
+
+            /// The connection is encrypted from here on; false: it was closed.
+            fn secured(self: *Slot, identity: *const tls_serve.Identity) bool {
+                self.stream.idle_ms = self.server.options.head_ms;
+                self.stream.deadline_ms = sys.monotonicMs() + self.server.options.head_ms;
+                defer self.stream.deadline_ms = 0;
+                self.layer.accept(&self.stream, identity) catch |err| {
+                    if (err == error.NotTls) self.stream.writeRaw("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 47\r\nConnection: close\r\n\r\nThis server speaks HTTPS: begin with https://.\n") catch {};
+                    self.stream.closeGently(300);
+                    return false;
+                };
+                self.stream.secure = &self.layer;
+                return true;
             }
 
             /// Wait for the first byte of a request. A connection that sits
@@ -647,7 +666,8 @@ pub fn Server(comptime config: Config) type {
                     for (req.headers) |h| nth += @intFromBool(text.eqlFold(h.name, "origin"));
                     if (nth > 1) return refusal;
                     // The server's own pages.
-                    if (std.mem.startsWith(u8, origin, "http://") and text.eqlFold(origin["http://".len..], host)) return null;
+                    const own = if (server.options.identity == null) "http://" else "https://";
+                    if (std.mem.startsWith(u8, origin, own) and text.eqlFold(origin[own.len..], host)) return null;
                     for (server.options.allowed_origins) |allowed| if (text.eqlFold(allowed, origin)) {
                         res.origin = origin;
                         return null;

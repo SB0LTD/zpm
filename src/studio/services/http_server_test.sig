@@ -343,3 +343,73 @@ test "http_server: one handler asks another, and the client sees only the one an
     try testing.expectEqual(1, std.mem.count(u8, got, "HTTP/1.1 "));
     try testing.expectEqual(10, streamed.load(.acquire));
 }
+
+test "http_server: with a certificate of the user's own" {
+    const tls_serve = @import("tls_serve.sig");
+    const tlsc = @import("tls_client");
+    const T = struct {
+        var id: tls_serve.Identity = .{};
+        var cert: [8192]u8 = undefined;
+        var secret: [1024]u8 = undefined;
+        var record: [5 + (1 << 14) + 256]u8 = undefined;
+        var out: [tlsc.Client.MAX_OUTPUT]u8 = undefined;
+        fn roots(all: []tlsc.Cert) usize {
+            return tlsc.parseRootsDer(&.{&tlsc.test_pki.root_der}, all);
+        }
+        fn exactly(to: []u8) !void {
+            var n: usize = 0;
+            while (n < to.len) {
+                const got = try stream.read(to[n..]);
+                if (got == 0) return error.Closed;
+                n += got;
+            }
+        }
+    };
+    const files = tls_serve.testFiles(&T.cert, &T.secret);
+    try T.id.load(files[0], files[1]);
+    try begin(.{ .identity = &T.id });
+    defer server.stop(500);
+    // Plain words get a plain answer that says why.
+    try expectStatus(400, "GET /api/health HTTP/1.1\r\n@H\r\n");
+
+    try stream.connect("127.0.0.1", server.port(), 2000);
+    defer stream.close();
+    stream.idle_ms = 3000;
+    var random: [64]u8 = undefined;
+    sys.random(&random);
+    var client: tlsc.Client = undefined;
+    // (inside the days of the made-up authority)
+    try client.init(.{ .hostname = "tls.galaxy.test", .now = 1790812800, .roots_fn = T.roots }, &random);
+    defer client.wipe();
+    const hello = try client.start(&T.out);
+    try stream.writeAll(T.out[0..hello]);
+    while (!client.done()) {
+        try T.exactly(T.record[0..5]);
+        const len = std.mem.readInt(u16, T.record[3..5], .big);
+        try T.exactly(T.record[5..][0..len]);
+        const step = try client.feed(T.record[0 .. 5 + @as(usize, len)], &T.out);
+        if (step.written != 0) try stream.writeAll(T.out[0..step.written]);
+    }
+    var conn = client.conn(stream.tlsTransport());
+    // Two requests on one connection, the second one longer than a record.
+    var line: [400]u8 = undefined;
+    for ([_]usize{ 5, 40_000 }) |size| {
+        const head = try std.fmt.bufPrint(&line, "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n", .{ server.port(), key, size });
+        try conn.write(head);
+        var left = size;
+        const words: [1000]u8 = @splat('w');
+        while (left != 0) {
+            const n = @min(left, words.len);
+            try conn.write(words[0..n]);
+            left -= n;
+        }
+        var n: usize = 0;
+        while (true) {
+            n += try conn.read(reply_buf[n..]);
+            const at = (std.mem.find(u8, reply_buf[0..n], "\r\n\r\n") orelse continue) + 4;
+            if (n - at == size) break;
+        }
+        try testing.expectEqual(200, status(reply_buf[0..n]));
+        try testing.expectEqual(size, std.mem.count(u8, reply_buf[0..n], "w"));
+    }
+}
