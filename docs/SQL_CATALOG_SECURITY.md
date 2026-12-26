@@ -207,6 +207,26 @@ It serves:
 
 An expression outside the deparser's subset keeps its stored text.
 
+**Superuser writes to system catalogs (round 22).** A superuser's UPDATE,
+DELETE or MERGE of a catalog runs where the change has a meaning here:
+pg_class.reltuples and relpages, pg_attribute.attoptions set to NULL, and
+deleting a view's dependency on a column from pg_depend (that column can then
+be dropped; the view fails with 42703 when it is read, or 42804 for a changed
+type). Every other write is 42501, as for an ordinary role. Two catalog
+objects keep these changes across a restart: `catalog_size` (180) and
+`depend_removed` (181).
+
+**Policies (round 22).** pg_policy.polqual and polwithcheck hold
+PostgreSQL's node text for expressions built from operators, AND, OR, NOT,
+columns, text, integer and boolean constants and built-in collations; other
+expressions keep their SQL text. pg_get_expr reads both. A policy may read
+`ctid`; a new row's is `(4294967295,0)`.
+
+**Cast functions (round 22).** EXECUTE on int8(integer) and the other
+functions behind casts to int2, int4 and int8 can be revoked and granted. A
+statement with such a cast is then checked when it is bound. Conversions the
+engine makes without a cast in the bound statement are not checked.
+
 **pg_node_tree columns.** adbin, conbin, indexprs, indpred and
 proargdefaults are typed pg_node_tree (194). They hold a reference to the
 definition (`{DEFAULT :adnum N}`, `{CHECK :conoid N}`, `{INDEXPRS
