@@ -1213,6 +1213,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// CREATE INDEX / REINDEX CONCURRENTLY: a failed build leaves
             /// the index behind, invalid.
             concurrently: bool = false,
+            /// DETACH PARTITION ... CONCURRENTLY of a list or range
+            /// partition: the partition constraint stays as a CHECK.
+            detached_check: bool = false,
             /// DROP TABLE ... CASCADE taking this table's foreign keys to
             /// it along: the relation that goes (0 for a statement's own
             /// ALTER). Its keys' queued checks go with them.
@@ -33633,7 +33636,45 @@ pub fn Binder(comptime config: types.Config) type {
                 constraint.inherited = false;
             }
             out.partition_parent = parent_index;
+            // A hash partition's constraint would name the partitioned
+            // table, which may be dropped later (ATExecDetachPartition).
+            out.detached_check = detach.concurrently and parent.partition.strategy != .hash;
             return;
+        }
+
+        /// PartConstraintImpliedByRelConstraint: whether the validated
+        /// CHECKs and NOT NULLs of table `index` prove `text`, its partition
+        /// constraint. The proof is impliesTerm's, conjunct by conjunct;
+        /// where PostgreSQL proves more, the table gets a CHECK its others
+        /// make redundant, never a missing one.
+        pub fn checksImply(context: *const Context, index: usize, text: []const u8) Error!bool {
+            const entry = &context.tables[index];
+            const root = try bindCheckText(context, text, index);
+            var parts: [index_conjuncts]u16 = undefined;
+            const count = collectConjuncts(context, root, &parts);
+            if (count == 0 or count == parts.len) return false;
+            var proven: [index_conjuncts]bool = @splat(false);
+            for (parts[0..count], proven[0..count]) |part, *known| {
+                const n = context.node(part);
+                if (n.kind != .test_op or n.test_kind != .is_not_null) continue;
+                const column = indexedColumn(context, n.a) orelse continue;
+                if (column < entry.column_count) known.* = entry.columns[column].not_null and !entry.columns[column].not_null_state.invalid;
+            }
+            for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                if (constraint.kind != .check or constraint.not_valid or constraint.not_enforced) continue;
+                const own = constraint.expression.slice();
+                var terms: [index_conjuncts]u16 = undefined;
+                const have = collectConjuncts(context, try bindCheckText(context, own, index), &terms);
+                for (parts[0..count], proven[0..count]) |part, *known| {
+                    if (known.*) continue;
+                    for (terms[0..have]) |term| if (impliesTerm(context, term, part) or samePredicate(context, own, term, text, part, 0)) {
+                        known.* = true;
+                        break;
+                    };
+                }
+            }
+            for (proven[0..count]) |known| if (!known) return false;
+            return true;
         }
 
         /// CloneFkReferencing: each foreign key of the parent is attached

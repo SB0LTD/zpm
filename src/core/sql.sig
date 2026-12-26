@@ -7852,6 +7852,7 @@ pub fn Database(comptime config: Config) type {
                         } else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
                     try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
+                    if (definition.detached_check) try self.addDetachedCheck(slot, definition.table, snap);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -15144,8 +15145,39 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// Runs a column action of ALTER TABLE this statement wrote itself
-        /// (`typed`: on a typed table of the type it alters).
+        /// DetachAddConstraintIfNeeded: a partition detached CONCURRENTLY
+        /// keeps its partition constraint as a CHECK of its own (and of its
+        /// partitions), unless its constraints imply it. `partition` is the
+        /// slot of its version before the detach, which `snap` sees.
+        noinline fn addDetachedCheck(self: *Self, slot: u16, partition: usize, snap: Snapshot) Error!void {
+            var expression: [4096]u8 = undefined;
+            const length = (try self.partitionQual(partition, snap, &expression)) orelse return;
+            const step = self.routineSnapshot(slot, true);
+            const at = self.visibleTableSlot(self.tables[partition].oid, step) orelse return;
+            {
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                const context = self.bindContext("", .standard, step);
+                if (try B.checksImply(&context, at, expression[0..length])) return;
+            }
+            const table = &self.tables[at];
+            var text: [4096 + 4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+            var used: usize = 0;
+            try appendText(&text, &used, "ALTER TABLE ");
+            try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+            try appendText(&text, &used, ".");
+            try appendQuoted(&text, &used, table.name.slice());
+            try appendText(&text, &used, " ADD CHECK (");
+            try appendText(&text, &used, expression[0..length]);
+            try appendText(&text, &used, ")");
+            try self.runGeneratedAlter(slot, text[0..used], false, step);
+        }
+
+        /// Runs an action of ALTER TABLE this statement wrote itself
+        /// (`typed`: on a typed table of the type it alters, which takes
+        /// ALTER's own privileges; what follows from a change of another
+        /// object needs none on the table).
         noinline fn runGeneratedAlter(self: *Self, slot: u16, generated: []const u8, typed: bool, step: Snapshot) Error!void {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
@@ -15166,7 +15198,7 @@ pub fn Database(comptime config: Config) type {
             self.flushPendingNotices();
             if (bound == .noop) return;
             if (bound != .alter_table) return error.UnsupportedStatement;
-            try self.checkPrivileges(&bound, step);
+            if (typed) try self.checkPrivileges(&bound, step);
             const definition = bound.alter_table;
             try self.alterTable(slot, definition, step);
             if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
@@ -40248,7 +40280,8 @@ pub fn Database(comptime config: Config) type {
         /// ruleutils get_const_expr for a bound value: integer and boolean
         /// constants bare (a negative integer quoted and labeled), numeric
         /// with a decimal point bare, everything else quoted with its type.
-        fn qualConstant(self: *const Self, cell: *const Cell, data_type: DataType, q: *QualText) void {
+        fn qualConstant(self: *const Self, parent: *const S.Table, position: usize, cell: *const Cell, q: *QualText) void {
+            const data_type = parent.partition.key_types[position];
             var buffer: [Io.format_bytes]u8 = undefined;
             const ty = types.typeOfData(data_type);
             const formatted = Io.format(cell, ty == .boolean, &self.session, &buffer) catch {
@@ -40263,6 +40296,13 @@ pub fn Database(comptime config: Config) type {
             }
             q.text.literal(formatted);
             q.text.add("::");
+            // A user type's own name.
+            const key = parent.partition.keys[position];
+            if (key < parent.column_count) {
+                const oid = columnTypeOid(&parent.columns[key]);
+                var name: [type_text_bytes]u8 = undefined;
+                if (oid != 0 and parent.columns[key].domain == 0) if (postgresTypeName(@ptrCast(@constCast(self)), oid, &name) catch null) |len| return q.text.add(name[0..len]);
+            }
             q.text.add(types.sqlTypeName(data_type));
         }
 
@@ -40276,7 +40316,7 @@ pub fn Database(comptime config: Config) type {
                 if (Io.format(cell, false, &self.session, &buffer)) |formatted| q.text.literal(formatted) else |_| q.text.shortened = true;
                 q.text.add("::");
                 self.qualRecordType(parent, q);
-            } else self.qualConstant(cell, parent.partition.key_types[position], q);
+            } else self.qualConstant(parent, position, cell, q);
             q.text.add(")");
             q.push(start);
         }
@@ -40320,7 +40360,7 @@ pub fn Database(comptime config: Config) type {
                         if (cell.* == .null_value) continue;
                         if (!first) q.text.add(", ");
                         first = false;
-                        self.qualConstant(cell, data_type, q);
+                        self.qualConstant(parent, 0, cell, q);
                     }
                     q.text.add("]))");
                     q.push(start);
@@ -40541,6 +40581,12 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
             const slot = self.visibleTableSlot(oid, snapshot) orelse return null;
+            return self.partitionQual(slot, snapshot, out);
+        }
+
+        /// RelationGetPartitionQual of the table in slot `slot`, as text;
+        /// null when it is no partition.
+        fn partitionQual(self: *const Self, slot: usize, snapshot: Snapshot, out: []u8) Error!?usize {
             if (self.tables[slot].partition.bound == .none) return null;
             var chain: [config.tables]usize = undefined;
             var depth: usize = 0;

@@ -2342,6 +2342,50 @@ fn round20Attach() !void {
     try rejectsSaying("ALTER TABLE lp ATTACH PARTITION p5 FOR VALUES IN (5)", error.CheckViolation, "updated partition constraint for default partition \"pd1\" would be violated by some row", null, attached, "3");
 }
 
+/// DETACH PARTITION CONCURRENTLY keeps the partition constraint as a CHECK
+/// (DetachAddConstraintIfNeeded; alter_table.sql, round 23).
+fn detachedChecks() !void {
+    reset();
+    const checks = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid, true), convalidated FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2";
+    try run("CREATE TABLE dr (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE dr1 PARTITION OF dr FOR VALUES FROM (0) TO (100)");
+    try run("INSERT INTO dr VALUES (5)");
+    try run("ALTER TABLE dr DETACH PARTITION dr1 CONCURRENTLY");
+    try expect(checks, "dr1|dr1_a_check|CHECK (a IS NOT NULL AND a >= 0 AND a < 100)|t");
+    try rejects("INSERT INTO dr1 VALUES (100)", error.CheckViolation, "SELECT a FROM dr1", "5");
+    // Its own CHECK implies the bound: no second one.
+    try run("CREATE TABLE dr2 PARTITION OF dr (CHECK (a >= 123 AND a < 133 AND a IS NOT NULL)) FOR VALUES FROM (100) TO (200)");
+    try run("ALTER TABLE dr DETACH PARTITION dr2 CONCURRENTLY");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'dr2'::regclass", "dr2_a_check");
+    // One that is wider does not; a plain DETACH leaves none.
+    try run("CREATE TABLE dr3 PARTITION OF dr (CHECK (a >= 100)) FOR VALUES FROM (200) TO (300)");
+    try run("ALTER TABLE dr DETACH PARTITION dr3 CONCURRENTLY");
+    try expect("SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 'dr3'::regclass ORDER BY 1", "dr3_a_check|CHECK (a >= 100);dr3_a_check1|CHECK (a IS NOT NULL AND a >= 200 AND a < 300)");
+    try run("CREATE TABLE dr4 PARTITION OF dr FOR VALUES FROM (300) TO (400)");
+    try run("ALTER TABLE dr DETACH PARTITION dr4");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid = 'dr4'::regclass", "0");
+    try sameState(&.{ checks, "SELECT a FROM dr1" });
+    reset();
+    // A list partition with partitions of its own: they inherit it.
+    try run("CREATE TYPE dcolor AS ENUM ('red', 'blue')");
+    try run("CREATE TABLE dl (c dcolor, b int) PARTITION BY LIST (c)");
+    try run("CREATE TABLE dl1 PARTITION OF dl FOR VALUES IN ('red') PARTITION BY RANGE (b)");
+    try run("CREATE TABLE dl11 PARTITION OF dl1 FOR VALUES FROM (0) TO (10)");
+    try run("ALTER TABLE dl DETACH PARTITION dl1 CONCURRENTLY");
+    try expect(checks, "dl1|dl1_c_check|CHECK (c IS NOT NULL AND c = 'red'::dcolor)|t;dl11|dl1_c_check|CHECK (c IS NOT NULL AND c = 'red'::dcolor)|t");
+    try expect("SELECT conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'dl11'::regclass AND contype = 'c'", "f|1");
+    try rejects("INSERT INTO dl1 VALUES ('blue', 1)", error.CheckViolation, "SELECT count(*) FROM dl1", "0");
+    // A hash partition: none, it would name the partitioned table (bugs
+    // #18371, #19070).
+    try run("CREATE TABLE dh (a int) PARTITION BY HASH (a)");
+    try run("CREATE TABLE dh1 PARTITION OF dh FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("ALTER TABLE dh DETACH PARTITION dh1 CONCURRENTLY");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid = 'dh1'::regclass", "0");
+    try run("DROP TABLE dh");
+    try run("INSERT INTO dh1 VALUES (1)");
+    try sameState(&.{ checks, "SELECT a FROM dh1" });
+}
+
 /// Generated columns: rules, functions they call, families (generated_stored.sql).
 fn round20Generated() !void {
     reset();
@@ -2649,6 +2693,7 @@ pub fn main() !void {
     try round20Bounds();
     try round20RowTypes();
     try round20Attach();
+    try detachedChecks();
     try round20Generated();
     try round20Families();
     try round20Near();
