@@ -560,11 +560,11 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
 
         /// The base record's field values (populate), else NULLs.
         fn baseValues(ctx: *const E.Context, base: *const V.Cell, row: []V.Cell, columns: Columns) Error!void {
-            _ = ctx;
             _ = columns;
             for (row) |*cell| cell.* = .null_value;
             if (base.* != .record) return;
-            var fields = V.Records.Reader.init(base.record.slice());
+            const current = try Io.currentValue(base.*, ctx.session);
+            var fields = V.Records.Reader.init(current.record.slice());
             var field: V.Records.Field = .{};
             var index: usize = 0;
             while (fields.next(&field)) : (index += 1) {

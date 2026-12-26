@@ -30,10 +30,15 @@ it is *right* to read it, and which attribute each field belongs to.
 A type's history lists its attributes in creation order, dropped ones too, as
 runs of equal entries (`src/core/sql/row_versions.sig`):
 
-    count u8, flags u8 (1: dropped), version u32, [dropped-at u32]
+    count u8, flags u8 (1: dropped, 2: step), version u32, [dropped-at u32], [step u8]
 
-The numbers are stamps from the OID counter: it never goes back while the
-server runs (also not on ROLLBACK), and it is already durable. CREATE TYPE
+With a step, each attribute of the run has the version of the one before plus
+the step (columns added one ALTER at a time).
+
+An ALTER's number (`Database.nextStamp`) is one more than the greatest of the
+last one given, the newest OID and the type's own history. So it never goes
+back while the server runs, also not on ROLLBACK (a variable may still hold a
+value of the rolled-back type), and needs nothing new in the log. CREATE TYPE
 uses the type's own OID and takes no number. One ALTER takes one stamp.
 
 - Composite type: the history follows the attributes in the object's text;
@@ -75,8 +80,16 @@ attributes (dropped ones out, new ones NULL); anything else raises.
 
 Plain scans, filters and joins of ordinary columns do nothing new.
 
-An index key is compared as stored bytes, without the catalogue. DROP
-ATTRIBUTE of a type that an index column stores therefore stays 0A000.
+A cell a FETCH returns is checked before the statement ends, so that the error
+is the statement's own (`checkVersions`; nothing while the mask is 0).
+
+An index key is compared as stored bytes, without the catalogue. Changing a
+type that an index, a key or a partitioned table's column stores is therefore
+0A000 (`cannot alter type "x" because an index on column "t.c" uses it`), where
+PostgreSQL allows ADD and DROP.
+
+`pg_attribute.attoptions` shows `{pg_attver=N}` for a composite type's
+attributes. Dropped attributes are not listed there.
 
 ## Change log and images (additive)
 
@@ -89,11 +102,28 @@ ATTRIBUTE of a type that an index column stores therefore stays 0A000.
 
 Old logs and images load unchanged: their types are version 0 and so are
 their values, which is PostgreSQL's own upgrade rule. The first ALTER after
-that gives the history a first run of version 0. Replay raises the OID counter
-above every stamp it reads.
+that gives the history a first run of version 0.
 
 ## Left out
 
 - `LOG` lines with the two versions (PostgreSQL's hint points at them).
 - A field changed by ALTER ... TYPE is not converted in stored values;
   PostgreSQL refuses that ALTER while a column stores the type, and so do we.
+
+# Command ids and subtransactions
+
+`cmin`, `cmax`, `xmin` as `combocid` and `transactions` show them. All of it
+is transaction state: no row, block or log record changes.
+
+- A plain query that wrote nothing uses no command id, as in PostgreSQL
+  (`Tx.quiet`, decided at the end of a statement in an explicit transaction).
+- `cmin` and `cmax` show one number, PostgreSQL's `t_cid`: the deleting command
+  when there is one, else the creating one. A rolled-back delete keeps it.
+- A row a transaction both created and deleted shows a combo command id. The
+  pairs are numbered from the write set only when a query shows such a row or a
+  savepoint that made one rolls back (`Mvcc.Combos`; 64 pairs, 4096 writes;
+  beyond that the deleting command is shown).
+- Each savepoint has a serial number. A commit of a transaction that had
+  savepoints stamps each one's rows with its own number after the
+  transaction's, so `xmin` tells them apart. A commit without savepoints runs
+  the code it ran before. A replica replays the record under one number.

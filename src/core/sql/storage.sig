@@ -347,7 +347,12 @@ pub fn Storage(comptime config: types.Config) type {
                     self.xmax = .{};
                     self.xmax_csn = 0;
                 }
-                self.xmax_cid = 0;
+                // The command id stays, as t_cid does (systemValues).
+            }
+
+            /// A rollback leaves combo command id `number` (shown as cmin).
+            pub inline fn undone(self: *Version, number: u32) void {
+                self.xmax_cid = number +| 1;
             }
 
             pub inline fn publishCreation(self: *Version, csn: u64) void {
@@ -4138,14 +4143,15 @@ pub fn Storage(comptime config: types.Config) type {
         /// rows; xmin / xmax the writing transaction's xid while pending
         /// (pendingXid), its commit sequence number once committed, 0 with
         /// no deletion; cmin and cmax both the raw command id (the deleting
-        /// command's once deleted), as heap_getsysattr reads t_cid.
+        /// command's once deleted, also when that was rolled back), counted
+        /// from 0, as heap_getsysattr reads t_cid.
         pub fn systemValues(table: *const Table, version: u32, out: []V.Cell) void {
             const per_page = heapTuplesPerPage(table);
             out[0] = .{ .tid = @as(u64, version / per_page) << 16 | (version % per_page + 1) };
             const entry = &table.versions[version];
             const xmin: u32 = if (entry.pendingCreation()) |change| pendingXid(change.tx) else @truncate(entry.creationCsn());
             const xmax: u32 = if (!entry.hasDeletion()) 0 else if (entry.pendingDeletion()) |change| pendingXid(change.tx) else @truncate(entry.deletionCsn());
-            const cid: u32 = if (entry.hasDeletion()) entry.xmax_cid else entry.xmin_cid;
+            const cid: u32 = (if (entry.xmax_cid != 0) entry.xmax_cid else entry.xmin_cid) -| 1;
             out[1] = .{ .integer = xmin };
             out[2] = .{ .integer = cid };
             out[3] = .{ .integer = xmax };

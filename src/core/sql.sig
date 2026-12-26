@@ -120,6 +120,7 @@ const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
 const row_types = @import("sql/row_types.sig");
+const row_versions = @import("sql/row_versions.sig");
 const toast = @import("sql/toast.sig");
 const qualified_names = @import("sql/qualified_names.sig");
 const numeric_module = @import("sql/numeric.sig");
@@ -3361,6 +3362,7 @@ pub fn Database(comptime config: Config) type {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return null;
                 const snap = self.snapshot;
+                if (oid & value_module.history_request != 0) return db.rowTypeHistory(oid & ~value_module.history_request, snap);
                 if (row_types.relationOfRowType(oid)) |relation| {
                     const slot = db.visibleTableSlot(relation, snap) orelse return null;
                     const table = &db.tables[slot];
@@ -4412,6 +4414,8 @@ pub fn Database(comptime config: Config) type {
         locks: L = .{},
         /// Table OIDs are first_oid + counter; never reused while committed.
         oid_counter: u32 = 0,
+        /// The last stamp an ALTER gave a row type's attributes (nextStamp).
+        stamp_counter: u32 = 0,
         /// Table row type layouts the composite layout hook writes (B11
         /// wave 6, records lane): a small ring, rebuilt on every lookup.
         row_layouts: [row_layout_ring][row_layout_bytes]u8 = undefined,
@@ -5723,6 +5727,7 @@ pub fn Database(comptime config: Config) type {
             self.checkpoint_requested = false;
             self.catalog_epoch = @max(self.catalog_epoch, source.catalog_epoch) +% 1;
             self.oid_counter = source.oid_counter;
+            self.stamp_counter = source.stamp_counter;
             self.row_layout_oids = @splat(0);
             self.row_layout_next = 0;
             self.next_constraint_oid = source.next_constraint_oid;
@@ -6078,6 +6083,10 @@ pub fn Database(comptime config: Config) type {
                 tx.constraints_all = null;
                 tx.xid_assigned = false;
                 tx.structural = false;
+                tx.quiet = false;
+                tx.sub_serial = 0;
+                tx.combo_count = 0;
+                tx.combo_mark = 0;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
                 tx.isolation = .read_committed;
@@ -6349,9 +6358,7 @@ pub fn Database(comptime config: Config) type {
             if (tx.xid_assigned or wrote) self.recordFinishedXid(tx.epoch, false);
             if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
-                const csn = self.csn + 1;
-                M.stamp(self, slot, csn);
-                self.csn = csn;
+                self.csn = M.stamp(self, slot, self.csn + 1);
             }
             self.endSessionTransaction(slot, true);
             M.releaseLocks(self, slot, 0);
@@ -6607,6 +6614,7 @@ pub fn Database(comptime config: Config) type {
             if (name.len > config.name_bytes) return error.NameCapacity;
             sub.name.len = name.len;
             @memcpy(sub.name.bytes[0..name.len], name);
+            sub.serial = tx.nextSubtransaction();
             tx.subs[tx.sub_len] = sub;
             tx.sub_len += 1;
             if (self.ownSession(slot)) |state| state.savepoint();
@@ -6642,6 +6650,7 @@ pub fn Database(comptime config: Config) type {
             M.abortSlice(self, slot, sub.write_start, sub.lock_start);
             tx.read_only = sub.read_only;
             tx.sub_len = index + 1;
+            tx.subs[index].serial = tx.nextSubtransaction();
             if (self.relation_sizes_open) self.settleRelationSizes(slot, false, index + 1);
             if (tx.large_objects.used) tx.large_objects.discard(index + 1, null);
             self.sessionRollback(slot, index + 1, false);
@@ -6978,7 +6987,7 @@ pub fn Database(comptime config: Config) type {
             } else {
                 if (tx.pin != null) return error.QueryCanceled;
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
-                tx.cid +%= 1;
+                if (tx.quiet) tx.quiet = false else tx.cid +%= 1;
                 tx.progress = 0;
                 tx.progress_affected = 0;
                 tx.mysql_insert_value = null;
@@ -7060,6 +7069,7 @@ pub fn Database(comptime config: Config) type {
                 return error.ReadOnlyTransaction;
             }
             tx.sub_len -= 1;
+            if (!options.implicit) self.quietStatement(slot, parsed, start, snap);
             tx.waiting_for = .{};
             self.setTableWait(slot, null);
             // Statements queued behind this one's row wait re-check now.
@@ -7068,6 +7078,26 @@ pub fn Database(comptime config: Config) type {
                 self.wake_epoch +%= 1;
             }
             if (!options.hold_result) self.writeOutcome(result);
+        }
+
+        /// Whether the statement a transaction block just ran used up no
+        /// command id (Tx.quiet): a query without locking or a cursor
+        /// command that wrote nothing and left nothing named by its id.
+        fn quietStatement(self: *Self, slot: u16, parsed: *const A.Statement, start: usize, snap: Snapshot) void {
+            const tx = &self.txs[slot];
+            switch (parsed.*) {
+                .select, .query => |query| if (self.workspace.pool().queries[query].lock.strength != .none) return,
+                .session => |*command| switch (command.*) {
+                    .declare, .fetch, .close => {},
+                    else => return,
+                },
+                else => return,
+            }
+            if (tx.epoch != snap.epoch or tx.cid != snap.cid or tx.write_len != start or tx.large_objects.used or
+                self.statement_settings_cid != null or self.notify.pending_end != 0) return;
+            // The transaction snapshot is this statement's, not the next's.
+            if (tx.snapshot_cid == tx.cid) tx.snapshot_cid = 0;
+            tx.quiet = true;
         }
 
         /// Affected rows and command tag of the last completed statement.
@@ -11556,7 +11586,7 @@ pub fn Database(comptime config: Config) type {
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
-                .trigger_state => o.target == oid,
+                .trigger_state, .row_history => o.target == oid,
                 .fk_clone => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
@@ -14001,6 +14031,11 @@ pub fn Database(comptime config: Config) type {
             const width = object.oidWidth();
             if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return self.oidsSpent();
             object.oid = change_log.first_oid + self.oid_counter;
+            // Its attributes' version (docs/SQL_COMPOSITE_VERSIONS.md).
+            if (object.kind == .composite_type) {
+                var history: [row_versions.uniform_bytes]u8 = undefined;
+                try object.setHistory(try row_versions.uniform(object.composite_field_count, object.oid, &history));
+            }
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
             // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane); a
@@ -14701,7 +14736,9 @@ pub fn Database(comptime config: Config) type {
         /// for ADD / DROP and refuses ALTER ... TYPE the same way). Domains
         /// and enums are alterEnumOrDomain's; a table is 42809.
         noinline fn alterType(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, snap: Snapshot) Error!void {
-            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            // A routine may alter a composite type's attributes (values its
+            // variables hold keep their version); other forms not yet.
+            if (self.dialect != .postgres or (self.routine_frame != null and change.form != .attributes)) return error.UnsupportedStatement;
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
@@ -14915,13 +14952,13 @@ pub fn Database(comptime config: Config) type {
 
         /// ALTER TYPE's attribute actions over `object`'s fields, in order.
         noinline fn alterAttributes(self: *Self, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
-            const Entry = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1 };
+            const Entry = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, domain: u32 = 0, from: ?usize = null, retyped: bool = false };
             var entries: [config.columns]Entry = undefined;
             var count: usize = 0;
             var current = object.compositeFields();
             while (current.next()) |field| : (count += 1) {
                 if (count == entries.len) return error.ColumnCapacity;
-                entries[count] = .{ .oid = field.oid, .typmod = field.typmod };
+                entries[count] = .{ .oid = field.oid, .typmod = field.typmod, .domain = field.domain, .from = count };
                 if (field.name.len > config.name_bytes) return error.NameCapacity;
                 @memcpy(entries[count].name.bytes[0..field.name.len], field.name);
                 entries[count].name.len = field.name.len;
@@ -14933,6 +14970,7 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.DependentObjects).message("cannot alter type \"{s}\" because it is the type of a typed table", .{object.name.slice()})
                     .hint("Use ALTER ... CASCADE to alter the typed tables too.", .{}).raise();
             }
+            const before = count;
             var reshaped = false;
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
@@ -14955,7 +14993,7 @@ pub fn Database(comptime config: Config) type {
                         try self.rangeSelfContainment(source[0..end], field.user_name, field.user_schema, object.oid, snap);
                         const typed = try self.compositeFieldType(source[0..end], &field, snap);
                         try self.noSelfContainment(typed, object.oid, snap);
-                        entries[count] = .{ .name = name, .oid = typed.oid, .typmod = typed.typmod };
+                        entries[count] = .{ .name = name, .oid = typed.oid, .typmod = typed.typmod, .domain = typed.domain };
                         count += 1;
                         reshaped = true;
                     },
@@ -14994,6 +15032,8 @@ pub fn Database(comptime config: Config) type {
                         if (typed.oid != entries[position].oid) try self.domainFieldRetype(object.oid, position, typed.oid, snap);
                         entries[position].oid = typed.oid;
                         entries[position].typmod = typed.typmod;
+                        entries[position].domain = typed.domain;
+                        entries[position].retyped = true;
                         reshaped = true;
                     },
                     .rename => {
@@ -15006,12 +15046,71 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
             };
-            // Stored values keep their fields: no reshaping then.
-            if (reshaped and self.compositeStored(object.oid, snap)) return error.UnsupportedStatement;
+            // Stored values keep the attributes they were formed with and are
+            // read as the type is now; index keys are compared as stored.
+            if (reshaped) if (self.compositeKeyed(object.oid, snap)) |user|
+                return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because an index on column \"{s}.{s}\" uses it", .{ object.name.slice(), user.table.name.slice(), user.table.columns[user.column].name.slice() }).raise();
+            var former: [O.text_capacity]u8 = undefined;
+            var next: [O.text_capacity]u8 = undefined;
+            const old_history = object.history();
+            @memcpy(former[0..old_history.len], old_history);
+            var history: []const u8 = former[0..old_history.len];
+            if (reshaped) {
+                var changes: [config.columns]row_versions.Change = undefined;
+                for (entries[0..count], changes[0..count]) |*entry, *item| item.* = .{ .from = entry.from, .retyped = entry.retyped };
+                history = try row_versions.evolve(history, before, changes[0..count], try self.nextStamp(history), &next);
+            }
             var used: usize = 0;
-            for (entries[0..count]) |*entry| try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = entry.name.slice(), .oid = entry.oid, .typmod = entry.typmod });
+            for (entries[0..count]) |*entry| try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = entry.name.slice(), .oid = entry.oid, .typmod = entry.typmod, .domain = entry.domain });
             object.text_len = @intCast(@as(usize, object.split) + used);
             object.composite_field_count = @intCast(count);
+            try object.setHistory(history);
+        }
+
+        /// A stamp for the attributes one ALTER changes (row_versions.sig):
+        /// greater than every OID given out, every stamp this process gave
+        /// (a rolled-back ALTER's too: a variable may still hold a value of
+        /// it) and every stamp of the type's history.
+        fn nextStamp(self: *Self, history: []const u8) Error!u32 {
+            const last = @max(self.stamp_counter, change_log.first_oid + self.oid_counter, row_versions.newest(history));
+            if (last == std.math.maxInt(u32)) return self.oidsSpent();
+            self.stamp_counter = last + 1;
+            return self.stamp_counter;
+        }
+
+        /// The history of a table's row type after an ALTER that adds, drops
+        /// or retypes a column (docs/SQL_COMPOSITE_VERSIONS.md).
+        noinline fn alterRowHistory(self: *Self, slot: u16, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or !row_types.hasRowType(source.relkind)) return;
+            var changes: [config.columns]row_versions.Change = undefined;
+            var changed = alter.count != source.column_count;
+            for (alter.columns[0..alter.count], alter.sources[0..alter.count], alter.rewrites[0..alter.count], changes[0..alter.count], 0..) |*column, origin, rewrite, *change, position| {
+                change.* = .{ .from = if (origin < source.column_count) origin else null };
+                if (origin >= source.column_count) {
+                    changed = true;
+                    continue;
+                }
+                const old = &source.columns[origin];
+                change.retyped = column.data_type != old.data_type or column.typmod != old.typmod or
+                    (rewrite != ast.none and rewrite != B.new_row_rewrite and column.default_kind != .generated);
+                changed = changed or change.retyped or origin != position;
+            }
+            if (!changed) return;
+            const row_type = row_types.rowTypeOf(source.oid);
+            const key: O.Object = .{ .kind = .row_history, .target = source.oid };
+            const found = self.catalog_objects.findKey(&key, snap);
+            // Without room for one the values still say how many fields they
+            // have; a stored one needs its history.
+            _ = self.allocateObject() catch |err| return if (self.compositeStored(row_type, snap)) err else {};
+            var next: O.Object = key;
+            var out: [O.text_capacity]u8 = undefined;
+            const former = if (found) |at| self.catalog_objects.items[at].history() else "";
+            const history = try row_versions.evolve(former, source.column_count, changes[0..alter.count], try self.nextStamp(former), &out);
+            @memcpy(next.text[0..history.len], history);
+            next.text_len = @intCast(history.len);
+            try self.reserveWrites(slot, 2);
+            if (found) |at| self.objectDelete(slot, at, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
         }
 
         /// The CHECK constraint (catalog index) of a domain over composite
@@ -15108,6 +15207,29 @@ pub fn Database(comptime config: Config) type {
         }
 
         const StoredColumn = struct { table: *const S.Table, column: usize };
+
+        /// The first column storing composite type `oid` that an index or a
+        /// partition key reads: their keys are the values' stored bytes.
+        fn compositeKeyed(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.dead_csn != 0) continue;
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (column.typmod <= 0 or !(self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true)) continue;
+                    var keyed = column.primary_key or table.relkind == 'p';
+                    for (table.constraints[0..table.constraint_count]) |*constraint| {
+                        if (constraint.kind == .check) continue;
+                        for (constraint.columns[0..constraint.column_count]) |key| keyed = keyed or key == position;
+                    }
+                    for (table.indexes[0..table.index_count]) |*index| {
+                        keyed = keyed or index.expressions.len != 0 or index.predicate.len != 0;
+                        for (index.keys[0..index.key_count]) |key| keyed = keyed or key == position;
+                    }
+                    if (keyed) return .{ .table = table, .column = position };
+                }
+            }
+            return null;
+        }
 
         /// The first table column storing composite type `oid` (as
         /// compositeStored).
@@ -16871,7 +16993,8 @@ pub fn Database(comptime config: Config) type {
                         return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because rule _RETURN on view {s} uses its row type", .{ source.name.slice(), table.name.slice() }).raise();
                     return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ source.name.slice(), table.name.slice(), table.columns[user.column].name.slice() }).raise();
                 };
-                return error.UnsupportedStatement;
+                if (self.compositeKeyed(row_type, snap)) |user|
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because an index on column \"{s}.{s}\" uses its row type", .{ source.name.slice(), user.table.name.slice(), user.table.columns[user.column].name.slice() }).raise();
             }
             if (rewrite) {
                 const user = self.typeExpressionUser(row_type, source.name.slice(), source.namespace, snap);
@@ -17732,6 +17855,11 @@ pub fn Database(comptime config: Config) type {
                 composites[composite_count] = index;
                 composite_count += 1;
             };
+            // The attributes of a doomed domain go, their types stay.
+            if (drop.cascade) for (composites[0..composite_count]) |index| {
+                const domain = &self.catalog_objects.items[index];
+                if (domain.kind == .domain) try self.dropDomainAttributes(slot, domain.oid, composites[0..composite_count], snap);
+            };
             for (composites[0..composite_count]) |index| {
                 if (self.typeFieldUsed(self.catalog_objects.items[index].oid, composites[0..composite_count], snap))
                     return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
@@ -17776,6 +17904,34 @@ pub fn Database(comptime config: Config) type {
             // Their constraints and USAGE grants go with them.
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, after);
+        }
+
+        /// DROP DOMAIN ... CASCADE: drops the composite types' attributes of
+        /// domain `oid`, as ALTER TYPE ... DROP ATTRIBUTE does.
+        noinline fn dropDomainAttributes(self: *Self, slot: u16, oid: u32, except: []const usize, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items, 0..) |*object, index| {
+                if (object.kind != .composite_type or !O.visible(object, snap) or object.xmax.epoch != 0) continue;
+                if (std.mem.indexOfScalar(usize, except, index) != null) continue;
+                var names: [2 * O.text_capacity]u8 = undefined;
+                var used: usize = 0;
+                var change: CO.AlterType = .{};
+                var fields = object.compositeFields();
+                while (fields.next()) |field| {
+                    if (field.domain != oid) continue;
+                    if (change.count == change.actions.len) return error.ColumnCapacity;
+                    const start = used;
+                    try appendQuoted(&names, &used, field.name);
+                    change.actions[change.count] = .{ .kind = .drop, .cascade = true, .name = .{ .span = .{ .start = start + 1, .len = used - start - 2 }, .quoted = true, .len = field.name.len } };
+                    change.count += 1;
+                    self.noteCascade("column {s} of composite type {s}", .{ field.name, object.name.slice() });
+                }
+                if (change.count == 0) continue;
+                var next = object.*;
+                try self.alterAttributes(names[0..used], &change, &next, snap);
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
         }
 
         /// Whether a cast names a doomed base type (or its array type).
@@ -32781,9 +32937,21 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
+            // Catalogue lookups see the transaction's last command, also one
+            // a routine ran since the statement began.
+            if (snap.slot < self.txs.len) {
+                const tx = &self.txs[snap.slot];
+                if (tx.active and tx.epoch == snap.epoch) snap.cid = tx.cid +% 1;
+            }
+            if (oid & value_module.history_request != 0) return self.rowTypeHistory(oid & ~value_module.history_request, snap);
             if (row_types.relationOfRowType(oid)) |relation| return self.tableRowLayout(relation, snap);
             const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
             return self.catalog_objects.items[index].compositeFields().bytes;
+        }
+
+        /// The attribute history of a composite or table row type.
+        fn rowTypeHistory(self: *const Self, oid: u32, snap: Snapshot) ?[]const u8 {
+            return self.catalog_objects.typeHistory(oid, row_types.relationOfRowType(oid), snap);
         }
 
         /// A table's row type fields (B11 wave 6, records lane), written
@@ -33410,6 +33578,12 @@ pub fn Database(comptime config: Config) type {
 
         fn sequenceCall(ptr: *anyopaque, kind: value_module.SequenceCall, name: []const u8, oid: u32, amount: i64, called: bool) Error!i64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            if (kind == .combo_command) {
+                const tx = &self.txs[self.seq_slot];
+                var combos: M.Combos = .{};
+                combos.collect(self, tx);
+                return combos.find(@as(u64, @intCast(amount)) << 32 | oid) orelse oid -| 1;
+            }
             const session = self.sequence_session orelse &self.default_sequences;
             if (kind == .lastval) {
                 if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last))
@@ -33498,7 +33672,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     return amount;
                 },
-                .lastval, .regclass => unreachable,
+                .lastval, .regclass, .combo_command => unreachable,
             }
         }
 
@@ -34023,11 +34197,51 @@ pub fn Database(comptime config: Config) type {
                 }
                 var fields = object.compositeFields();
                 var ordinal: i64 = 1;
+                var versions: row_versions.Reader = .{ .bytes = object.history() };
                 while (fields.next()) |field| : (ordinal += 1) {
                     const typed = types.oidType(field.oid, field.typmod) orelse return error.UndefinedObject;
-                    try attributeRow(sink, relation, field.name, types.dataTypeOf(typed.ty), typed.typmod, ordinal, .{});
+                    var version: u32 = 0;
+                    while (versions.next()) |attribute| if (attribute.dropped == 0) {
+                        version = attribute.version;
+                        break;
+                    };
+                    try attributeRow(sink, relation, field.name, types.dataTypeOf(typed.ty), typed.typmod, ordinal, .{ .options = try versionOptions(version) });
                 }
             }
+        }
+
+        /// attoptions of an attribute with a version: {pg_attver=N}.
+        fn versionOptions(version: u32) Error!Cell {
+            if (version == 0) return .null_value;
+            var text: [24]u8 = undefined;
+            const item: Cell = try E.textCell(std.fmt.bufPrint(&text, "pg_attver={d}", .{version}) catch unreachable);
+            var out: V.Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = 1;
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            try writer.append(&item);
+            return .{ .array = out };
+        }
+
+        /// Takes the versions off a composite type's attributes (`relation`:
+        /// its pg_class OID), as an upgrade from a release without them
+        /// leaves it (attribute_version's UPDATE pg_attribute SET attoptions
+        /// = NULL). False when no composite type has that relation.
+        pub fn resetTypeVersions(self: *Self, slot: u16, relation: u32) Error!bool {
+            const snap = self.routineSnapshot(slot, true);
+            for (&self.catalog_objects.items, 0..) |*object, index| {
+                if (object.kind != .composite_type or !O.visible(object, snap) or object.compositeRelationOid() != relation) continue;
+                if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+                var next = object.*;
+                next.text_len = @intCast(@as(usize, next.split) + next.compositeFields().bytes.len);
+                var history: [row_versions.uniform_bytes]u8 = undefined;
+                try next.setHistory(try row_versions.uniform(next.composite_field_count, 0, &history));
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &next, false, snap);
+                return true;
+            }
+            return false;
         }
 
         fn dependencyRow(sink: *X.RowSink, class: u32, object: u32, referenced_class: u32, referenced_object: u32, referenced_subobject: i64, kind: u8) Error!void {
@@ -39904,7 +40118,7 @@ pub fn Database(comptime config: Config) type {
             } else if (alter.command == .alter_table and (addsColumns(alter) or dropsColumns(source, alter))) try self.freezeDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
-            try self.reserveWrites(slot, 3 + 2 * config.columns);
+            try self.reserveWrites(slot, 5 + 2 * config.columns);
             var destination: ?usize = null;
             // A temporary table's copy takes the last free bank (F531).
             const temporary = self.temporaryNamespace(source.namespace);
@@ -40061,6 +40275,7 @@ pub fn Database(comptime config: Config) type {
                 .rewritten = rewritten,
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
+            try self.alterRowHistory(slot, source, alter, snap);
             if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
@@ -47333,7 +47548,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (guc.context == .superuser or guc.context == .superuser_backend) {
                 const state = self.sessionState();
-                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)))
+                // superuser() of the current user (GetUserId), SET ROLE's.
+                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)) or !self.privilegedRole(self.settingSnapshot(null)))
                     return self.raiseWith(error.InsufficientPrivilege).message("permission denied to set parameter \"{s}\"", .{guc.name}).raise();
             }
             // A value PostgreSQL would honour with behaviour this engine
@@ -47555,6 +47771,10 @@ pub fn Database(comptime config: Config) type {
                 Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "escape")
             else
                 false;
+            self.session.composite_mismatch = if (state.values.findCustom(&state.custom_text, "composite_type_mismatch")) |index| blk: {
+                const value = state.customValue(&state.values.custom[index]);
+                break :blk if (Sess.sameInsensitive(value, "warn")) .warn else if (Sess.sameInsensitive(value, "disabled")) .disabled else .@"error";
+            } else .@"error";
             self.session.text_search_config = textSearchSetting(state.values.text_search_config.slice());
             self.session.restricted_relation_kinds = state.values.restricted_relation_kinds;
         }
@@ -48024,7 +48244,7 @@ pub fn Database(comptime config: Config) type {
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
-                .trigger_state => self.temporaryOid(object.target),
+                .trigger_state, .row_history => self.temporaryOid(object.target),
                 .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
@@ -49549,6 +49769,21 @@ pub fn Database(comptime config: Config) type {
                 .select => |query| self.workspace.pool().queries[query].from == null,
                 else => false,
             }) return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
+            // cmin, cmax and xmax are read from the row when FETCH reaches it
+            // (a later command of the transaction may have changed them).
+            if (!declare.hold and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
+                self.active_params == null and self.session.params == null and switch (inner) {
+                .select, .query => |query| blk: {
+                    const pool = self.workspace.pool();
+                    const q = &pool.queries[query];
+                    if (q.from == null) break :blk false;
+                    break :blk for (q.targets[0..q.count]) |item| {
+                        if (item.star or item.expr == ast.none or pool.nodes[item.expr].kind != .column) continue;
+                        for ([_][]const u8{ "cmin", "cmax", "xmax" }) |system| if (types.same(identName(inner_source, pool.nodes[item.expr].name).slice(), system)) break :blk true;
+                    } else false;
+                },
+                else => false,
+            }) return self.declarePending(slot, index, source, declare, name.slice(), snap, result, mode, declare.scroll orelse default_scroll);
             // Such a query WITH HOLD that calls something runs at the first
             // FETCH or at COMMIT (HoldPortal), whichever comes first.
             if (declare.hold and !self.statement_implicit and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
@@ -49785,7 +50020,7 @@ pub fn Database(comptime config: Config) type {
             // MarkPortalActive: a portal that failed cannot run again.
             if (self.cursors.slots[index].failed) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("portal \"{s}\" cannot be run", .{name.slice()}).raise();
             const serial = self.cursors.slots[index].serial;
-            self.fetchFromCursor(slot, index, fetch, result) catch |err| {
+            self.fetchCurrent(slot, index, fetch, result) catch |err| {
                 // PortalRunFetch marks the portal failed on any error (a
                 // parked statement runs again). A refused scroll direction
                 // (55000, NO SCROLL) is checked before the portal runs and
@@ -49794,6 +50029,24 @@ pub fn Database(comptime config: Config) type {
                 if (err != error.WouldBlock and err != error.ObjectNotInPrerequisiteState and after.used and after.serial == serial) after.failed = true;
                 return err;
             };
+        }
+
+        fn fetchCurrent(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
+            try self.fetchFromCursor(slot, index, fetch, result);
+            try self.checkVersions(result);
+        }
+
+        /// The record values a FETCH returns to the client, read with their
+        /// types as they are now: record_out's error (22P07) is the
+        /// statement's, before a row is sent. Nothing to do until a row type
+        /// was altered.
+        fn checkVersions(self: *Self, result: *const Result) Error!void {
+            if (self.catalog_objects.reshaped == 0 or self.nested_depth != 0 or self.routine_depth != 0) return;
+            for (0..result.column_count) |column| {
+                const data_type = result.column_types[column];
+                if (data_type != .record and types.elementData(data_type) != .record) continue;
+                for (0..result.row_count) |row| _ = try Io.currentCell(result.row(row)[column], &self.session);
+            }
         }
 
         fn fetchFromCursor(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
@@ -49854,9 +50107,9 @@ pub fn Database(comptime config: Config) type {
             const newest = table.rows[row].newest;
             if (newest == 0) return false;
             const version = &table.versions[newest - 1];
-            if (version.pendingDeletion()) |change| if (declared.own(change.tx) and change.cid > declared.cid) return true;
+            if (version.pendingDeletion()) |change| if (declared.own(change.tx) and change.cid >= declared.cid) return true;
             const change = version.pendingCreation() orelse return false;
-            return declared.own(change.tx) and change.cid > declared.cid;
+            return declared.own(change.tx) and change.cid >= declared.cid;
         }
 
         /// A FETCH's result columns: the cursor's.
@@ -49942,6 +50195,7 @@ pub fn Database(comptime config: Config) type {
             scan.total += got;
             if (ended) scan.next = scan.high;
             self.outcome = .{ .command = .fetch };
+            try self.checkVersions(result);
         }
 
         /// FETCH / MOVE of a streamed cursor. Forward steps continue the
@@ -50642,6 +50896,7 @@ pub fn Database(comptime config: Config) type {
                     // flags 1: a WARNING (anytime_typmod_check's) with
                     // SQLSTATE `b` when it has one.
                     const builder = self.notice(if (flags & 1 != 0) .warning else .notice).message("{s}", .{a});
+                    if (flags & 2 != 0) _ = builder.hint("See server log for additional details.", .{});
                     (if (b.len == 5) builder.state(b[0..5]) else builder).send();
                     return .{};
                 },
@@ -53523,6 +53778,11 @@ pub fn Database(comptime config: Config) type {
             if (args.len == 0 or args[0] != .record) return error.UndefinedFunction;
             const bytes = args[0].record.slice();
             if (std.mem.eql(u8, symbol, "expanded_record_identity")) return args[0];
+            // The value as a release without versions would have formed it.
+            if (std.mem.eql(u8, symbol, "make_tuple_unversioned")) {
+                const versions = @import("sql/record.sig");
+                return .{ .record = try V.Records.retyped(bytes, versions.typeOid(bytes), .{}, Io.spillRegion(&self.session)) };
+            }
             const record_module = @import("sql/record.sig");
             const type_oid = record_module.typeOid(bytes);
             const natts = record_module.fieldCount(bytes);
@@ -62872,7 +63132,10 @@ pub fn Database(comptime config: Config) type {
             // by position, each of the column's own type (PostgreSQL's
             // convert_tuples_by_position).
             if (capture.rows != 0 and capture.count == 1 and columns.len > 1 and capture.tys[0] == .record) {
-                if (capture.cells[0] != .null_value) try self.spreadReturnedRow(capture.cells[0].record.slice(), columns, &row);
+                if (capture.cells[0] != .null_value) {
+                    const current = try Io.currentValue(capture.cells[0], &self.session);
+                    try self.spreadReturnedRow(current.record.slice(), columns, &row);
+                }
                 return sink.call(sink.ptr, &row);
             }
             if (capture.rows != 0) {

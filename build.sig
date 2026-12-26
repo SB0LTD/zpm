@@ -425,6 +425,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     // B11 wave 5 composite lane: composite values, user casts, ProjectSet.
     _ = try addContract(ctx, test_sql, "contract-sql-composite", "tests/test_sql_composite.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Round 22 rowver lane: versions of composite types.
+    _ = try addContract(ctx, test_sql, "contract-sql-composite-versions", "tests/test_sql_composite_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Round 22 rowver lane: cmin / cmax numbering, subtransactions' xmin.
+    _ = try addContract(ctx, test_sql, "contract-sql-command-ids", "tests/test_sql_command_ids.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 records lane: table row types, nested records, arrays of
     // composite values, record operators, ALTER TYPE on composites.
     _ = try addContract(ctx, test_sql, "contract-sql-records", "tests/test_sql_records.sig", &.{importEntry("sql", "src/core/sql.sig")});

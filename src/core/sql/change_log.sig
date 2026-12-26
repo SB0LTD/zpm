@@ -189,6 +189,9 @@
 //!   | 57 record {type OID u32 (2249 for an anonymous record), field count
 //!   u8, per field: built-in type OID u32, typmod i32, value (never a
 //!   record)} (B11 wave 5, composite lane)
+//!   | 58 stamp {flags u8 (1; 3 with a drop), version u32, newest drop u32
+//!   when flags is 3} before the tag 57 or 49 of a record formed with a
+//!   versioned type (round 22; docs/SQL_COMPOSITE_VERSIONS.md)
 //!   | 51 out-of-line value (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
 //!   inner tag u8 (3 text, 11 jsonb, 12 bpchar, 14 bytea, 27 xml, 28 tsvector, 29 tsquery), len u32
 //!   (more than the writer's Config.text_bytes) + bytes. A value of at most
@@ -228,6 +231,8 @@ const array = @import("array.sig");
 const range = @import("range.sig");
 const network = @import("network.sig");
 const routine_catalog = @import("routine_catalog.sig");
+const record_module = @import("record.sig");
+const row_versions = @import("row_versions.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const LargePages = @import("large_object_pages.sig");
 const text_search = @import("text_search.sig");
@@ -813,6 +818,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var probe = V.Records.Reader.init(bytes);
                     var seen: V.Records.Field = .{};
                     while (probe.next(&seen)) nested = nested or seen.data_type == .record;
+                    const stamp = record_module.stampOf(bytes);
+                    if (stamp.version != 0 or stamp.dropped != 0) {
+                        try writer.int(u8, 58);
+                        try writer.int(u8, if (stamp.dropped != 0) 3 else 1);
+                        try writer.int(u32, stamp.version);
+                        if (stamp.dropped != 0) try writer.int(u32, stamp.dropped);
+                    }
                     try writer.int(u8, if (nested) 49 else 57);
                     try writer.int(u32, V.Records.typeOf(bytes));
                     try writer.int(u8, @intCast(V.Records.count(bytes)));
@@ -2182,8 +2194,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 24 => .{ .macaddr = (try reader.take(6))[0..6].* },
                 46 => .{ .macaddr8 = (try reader.take(8))[0..8].* },
                 40 => try decodeMultirange(reader),
-                57 => try decodeRecord(reader),
-                49 => try decodeNestedRecord(reader),
+                57 => try decodeRecord(reader, .{}),
+                49 => try decodeNestedRecord(reader, .{}),
+                58 => blk: {
+                    reader.position -= 1;
+                    const stamp = try recordStamp(reader);
+                    break :blk switch (try reader.int(u8)) {
+                        57 => try decodeRecord(reader, stamp),
+                        49 => try decodeNestedRecord(reader, stamp),
+                        else => return error.InvalidChangeRecord,
+                    };
+                },
                 47 => blk: {
                     const type_oid = try reader.int(u32);
                     if (type_oid < first_oid) return error.InvalidChangeRecord;
@@ -2365,13 +2386,37 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn decodeFieldValue(reader: *Reader) Error!V.Cell {
             if (reader.position >= reader.bytes.len) return error.InvalidChangeRecord;
             switch (reader.bytes[reader.position]) {
-                57, 49 => return error.InvalidChangeRecord,
+                57, 58, 49 => return error.InvalidChangeRecord,
                 21 => {
                     reader.position += 1;
                     return decodeArray(reader, true);
                 },
                 else => return (try decodeValue(reader)).cell,
             }
+        }
+
+        /// The stamp of value tag 58 at the reader, if one is there, and
+        /// (`recordTag`) the tag of the record it belongs to.
+        fn recordStamp(reader: *Reader) Error!row_versions.Stamp {
+            if (reader.position >= reader.bytes.len or reader.bytes[reader.position] != 58) return .{};
+            reader.position += 1;
+            const flags = try reader.int(u8);
+            if (flags != 1 and flags != 3) return error.InvalidChangeRecord;
+            var stamp: row_versions.Stamp = .{ .version = try reader.int(u32) };
+            if (flags == 3) stamp.dropped = try reader.int(u32);
+            if (stamp.version == 0 and stamp.dropped == 0) return error.InvalidChangeRecord;
+            if (flags == 3 and stamp.dropped == 0) return error.InvalidChangeRecord;
+            return stamp;
+        }
+
+        /// The value tag at the reader, past a record's stamp.
+        fn recordTag(reader: *const Reader) ?u8 {
+            var at = reader.position;
+            if (at < reader.bytes.len and reader.bytes[at] == 58) {
+                if (at + 1 >= reader.bytes.len) return null;
+                at += if (reader.bytes[at + 1] == 3) 10 else 6;
+            }
+            return if (at < reader.bytes.len) reader.bytes[at] else null;
         }
 
         const vector_flag: u8 = 0x80;
@@ -2401,8 +2446,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             while (!writer.complete()) {
                 // Elements are scalars: no nested arrays (and no recursion).
                 if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 21) return error.InvalidChangeRecord;
-                if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 49 and (nested or element != .record)) return error.InvalidChangeRecord;
-                if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 57 and element != .record) return error.InvalidChangeRecord;
+                const tag = recordTag(reader) orelse return error.InvalidChangeRecord;
+                if (tag == 49 and (nested or element != .record)) return error.InvalidChangeRecord;
+                if (tag == 57 and element != .record) return error.InvalidChangeRecord;
                 writer.hold();
                 const item = (try decodeValue(reader)).cell;
                 writer.rejoin() catch |err| return capacityError(err);
@@ -2469,7 +2515,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// built-in type OID, a typmod valid for it and a value of its cell
         /// kind (never another record: no recursion). The in-cell record is
         /// rebuilt; capacity overflow is ChangeRecordConflict.
-        fn decodeRecord(reader: *Reader) Error!V.Cell {
+        fn decodeRecord(reader: *Reader, stamp: row_versions.Stamp) Error!V.Cell {
             const type_oid = try reader.int(u32);
             if (type_oid != types.record_oid and type_oid < first_oid) return error.InvalidChangeRecord;
             const count = try reader.int(u8);
@@ -2478,6 +2524,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var out: V.Text = .{};
             var builder = V.Records.Builder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
             errdefer builder.discard();
+            builder.stamp = stamp;
             for (0..count) |_| {
                 const field_code = try reader.int(u32);
                 const data_type = userRangeFromCode(field_code) orelse types.typeFromOid(field_code) orelse return error.InvalidChangeRecord;
@@ -2502,12 +2549,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// NULL, a flat tag-57 record or another tag-49 record of that type
         /// (any type for `record`). Decoded with an explicit stack of at
         /// most record_depth levels into one output (no recursion).
-        noinline fn decodeNestedRecord(reader: *Reader) Error!V.Cell {
+        noinline fn decodeNestedRecord(reader: *Reader, stamp: row_versions.Stamp) Error!V.Cell {
             const type_oid = try reader.int(u32);
             if (type_oid != types.record_oid and (type_oid < first_oid or type_oid > 0x7fffffff)) return error.InvalidChangeRecord;
             var out: V.Text = .{};
             var builder = V.Records.NestedBuilder.beginIn(&out, type_oid, reader.values) catch return error.ChangeRecordConflict;
             errdefer builder.discard();
+            builder.setStamp(stamp);
             var remaining: [config.record_depth]usize = undefined;
             remaining[0] = try reader.int(u8);
             var depth: usize = 1;
@@ -2520,7 +2568,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 remaining[depth - 1] -= 1;
                 const field_oid = try reader.int(u32);
                 const typmod = try reader.int(i32);
-                const tag = if (reader.position < reader.bytes.len) reader.bytes[reader.position] else return error.InvalidChangeRecord;
+                const tag = recordTag(reader) orelse return error.InvalidChangeRecord;
                 if (userRangeFromCode(field_oid) orelse types.typeFromOid(field_oid)) |data_type| {
                     if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                     if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
@@ -2538,8 +2586,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (field_oid == types.record_oid) {
                     if (typmod != -1) return error.InvalidChangeRecord;
                 } else if (field_oid < first_oid or field_oid > 0x7fffffff or typmod != @as(i64, field_oid)) return error.InvalidChangeRecord;
+                const field_stamp = try recordStamp(reader);
                 switch (tag) {
                     0 => {
+                        if (field_stamp.version != 0 or field_stamp.dropped != 0) return error.InvalidChangeRecord;
                         reader.position += 1;
                         const nothing: V.Cell = .null_value;
                         builder.append(.record, typmod, &nothing) catch return error.InvalidChangeRecord;
@@ -2547,7 +2597,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     57 => {
                         reader.position += 1;
                         builder.hold();
-                        const cell = try decodeRecord(reader);
+                        const cell = try decodeRecord(reader, field_stamp);
                         builder.rejoin() catch |err| return capacityError(err);
                         if (field_oid != types.record_oid and V.Records.typeOf(cell.record.slice()) != field_oid) return error.InvalidChangeRecord;
                         builder.append(.record, typmod, &cell) catch |err| return capacityError(err);
@@ -2559,6 +2609,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (field_oid != types.record_oid and nested_oid != field_oid) return error.InvalidChangeRecord;
                         if (nested_oid != types.record_oid and (nested_oid < first_oid or nested_oid > 0x7fffffff)) return error.InvalidChangeRecord;
                         builder.open(typmod, nested_oid) catch |err| return capacityError(err);
+                        builder.setStamp(field_stamp);
                         remaining[depth] = try reader.int(u8);
                         depth += 1;
                     },

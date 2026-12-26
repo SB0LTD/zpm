@@ -1138,6 +1138,17 @@ pub fn Exec(comptime config: types.Config) type {
                 return rows;
             }
 
+            /// cmin / cmax of a row this transaction created and, after the
+            /// query's snapshot, deleted: its combo command id.
+            noinline fn comboCommand(self: *Query, version: *const S.Version, deletion: S.Version.PendingChange, system: []V.Cell) Error!void {
+                const creation = version.pendingCreation() orelse return;
+                if (creation.tx.epoch != deletion.tx.epoch) return;
+                const hook = self.session.sequences orelse return;
+                const shown = try hook.call(hook.ptr, .combo_command, "", deletion.cid, creation.cid, false);
+                system[2] = .{ .integer = shown };
+                system[4] = system[2];
+            }
+
             /// A table or system catalog read with its system columns after
             /// its own (binder Series.heap_rows; only a block that names
             /// one): each visible row in heap order with S.systemValues; a
@@ -1159,6 +1170,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const stored = S.borrowRow(table, version, dest[0..base]);
                             if (@intFromPtr(stored) != @intFromPtr(dest.ptr)) @memcpy(dest[0..base], stored[0..base]);
                             S.systemValues(table, version, dest[base..]);
+                            if (table.versions[version].pendingDeletion()) |deletion| try self.comboCommand(&table.versions[version], deletion, dest[base..]);
                             try self.push(&out, at);
                         }
                     }
@@ -1380,7 +1392,7 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn recordColumns(self: *Query, p: *const B.Plan, ctx: *const E.Context, at: usize, columns: usize) Error!void {
                 const target = self.work.cells[at..][0..columns];
                 @memset(target, .null_value);
-                const value = try E.eval(ctx, p.function);
+                const value = try Io.currentValue(try E.eval(ctx, p.function), self.session);
                 if (value == .null_value) return;
                 if (value != .record) return error.TypeMismatch;
                 const bytes = value.record.slice();
@@ -1943,7 +1955,8 @@ pub fn Exec(comptime config: types.Config) type {
                         const target = self.query.work.cells[at..][0..self.columns];
                         @memset(target, .null_value);
                         if (values[0] == .record) {
-                            const bytes = values[0].record.slice();
+                            const current = try Io.currentValue(values[0], self.query.session);
+                            const bytes = current.record.slice();
                             var reader = V.Records.Reader.init(bytes);
                             var field: V.Records.Field = .{};
                             var index: usize = 0;
@@ -2033,6 +2046,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const target = self.work.cells[at..][0..columns];
                     @memset(target, .null_value);
                     if (element == .record) {
+                        element = try Io.currentValue(element, self.session);
                         if (anonymous) try self.definedRow(p, element.record.slice(), columns);
                         var fields = V.Records.Reader.init(element.record.slice());
                         var field: V.Records.Field = .{};

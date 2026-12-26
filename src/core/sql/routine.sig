@@ -4441,6 +4441,7 @@ pub fn Routines(comptime config: types.Config) type {
                         current = .{ .record = out };
                     }
                     if (current != .record) return error.TypeMismatch;
+                    current = try Io.currentValue(current, session);
                     var out: V.Text = .{};
                     const bytes = current.record.slice();
                     var builder = try Io.recordBuilder(&out, V.Records.typeOf(bytes), session);
@@ -4501,9 +4502,10 @@ pub fn Routines(comptime config: types.Config) type {
                 /// exec_cast_value does (missing ones NULL, extra ones
                 /// ignored).
                 noinline fn moveRecord(self: *Self, cell: V.Cell, oid: u32) Error!V.Cell {
-                    const bytes = cell.record.slice();
-                    if (V.Records.typeOf(bytes) == oid) return cell;
                     const session = self.host.routineSession();
+                    const current = try Io.currentValue(cell, session);
+                    const bytes = current.record.slice();
+                    if (V.Records.typeOf(bytes) == oid) return current;
                     const layout = value_module.compositeLayout(session, oid) orelse return error.UndefinedObject;
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var reader = V.Records.Reader.init(bytes);
@@ -4571,7 +4573,7 @@ pub fn Routines(comptime config: types.Config) type {
                 /// columns. Not a record: 42804.
                 noinline fn triggerRowResult(self: *Self, span: Span) Error!Record {
                     self.noteExpression(span, false);
-                    const value = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null);
+                    const value = try Io.currentValue(try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null), self.host.routineSession());
                     if (value == .null_value) return .null_row;
                     if (value != .record) return self.runFailure(error.TypeMismatch, "42804", "cannot return non-composite value from function returning composite type", .{});
                     const table = self.frame.variables.record_table orelse return error.UnsupportedStatement;
@@ -4613,7 +4615,8 @@ pub fn Routines(comptime config: types.Config) type {
                 /// composite type's field types in order (a typmod where the
                 /// result's field has one) and their number; then the record
                 /// is of that type.
-                noinline fn positionalRecord(self: *Self, cell: V.Cell, oid: u32, message: []const u8, source: []const u8) Error!V.Cell {
+                noinline fn positionalRecord(self: *Self, value: V.Cell, oid: u32, message: []const u8, source: []const u8) Error!V.Cell {
+                    const cell = try Io.currentValue(value, self.host.routineSession());
                     const bytes = cell.record.slice();
                     if (V.Records.typeOf(bytes) == oid) return cell;
                     const layout = value_module.compositeLayout(self.host.routineSession(), oid) orelse return error.UndefinedObject;
@@ -4652,7 +4655,7 @@ pub fn Routines(comptime config: types.Config) type {
                         const text = std.fmt.bufPrint(&detail, "Number of returned columns ({d}) does not match expected column count ({d}).", .{ given, expected }) catch "";
                         return self.recordMismatch(message, text);
                     }
-                    return .{ .record = try V.Records.retyped(bytes, oid, Io.spillRegion(self.host.routineSession())) };
+                    return .{ .record = try V.Records.retyped(bytes, oid, Io.typeStamp(self.host.routineSession(), oid), Io.spillRegion(self.host.routineSession())) };
                 }
 
                 /// Whether item `position` of the row constructor `source`
@@ -5662,7 +5665,8 @@ pub fn Routines(comptime config: types.Config) type {
                         for (places) |place| try self.store(place, .null_value, false);
                         return;
                     }
-                    var reader = V.Records.Reader.init(cell.record.slice());
+                    const current = try Io.currentValue(cell, self.host.routineSession());
+                    var reader = V.Records.Reader.init(current.record.slice());
                     var field: V.Records.Field = .{};
                     for (places) |place| {
                         if (reader.next(&field)) {

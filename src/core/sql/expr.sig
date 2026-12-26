@@ -3253,6 +3253,18 @@ pub fn Eval(comptime config: types.Config) type {
             return evaluate(ctx, n);
         }
 
+        /// Field selection from a record that may be older than its type
+        /// (docs/SQL_COMPOSITE_VERSIONS.md). With composite_type_mismatch
+        /// off a field may not be of the type it was bound to (CheckVarSlot-
+        /// Compatibility's 42804).
+        noinline fn versionedField(ctx: *const Context, n: *const ast.Node, base: *const V.Cell) Error!V.Cell {
+            var fresh: V.Text = .{};
+            const bytes = try Io.currentRecord(base.record.slice(), ctx.session, &fresh);
+            const field = V.Records.field(bytes, @intCast(n.integer)) orelse return .null_value;
+            if (field.cell != .null_value and @as(V.CellTag, field.cell) != V.cellTag(types.dataTypeOf(n.ty))) return error.TypeMismatch;
+            return field.cell;
+        }
+
         /// A bound row constructor's record (B11 wave 5, composite lane):
         /// a composite type's fields carry their declared typmods (the
         /// binder's field casts); an untyped field is text.
@@ -3459,6 +3471,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;
                     if (base != .record) return error.TypeMismatch;
+                    if (n.distinct) return versionedField(ctx, n, &base);
                     // A field added to the type after the value was stored
                     // (ADD COLUMN on a table's row type) reads as NULL.
                     const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse

@@ -15,6 +15,11 @@
 //! blessed transient row type): per field a u8 length and the name's bytes.
 //! Readers stop at the field count, so only row_to_json / to_json, which
 //! label the fields, look past it (Records.names).
+//! A record of a named type with versioned attributes ends with its stamp
+//! (round 22, docs/SQL_COMPOSITE_VERSIONS.md): the type's version u32 and,
+//! after a DROP ATTRIBUTE, its newest drop u32. Bits 1 and 2 of the first
+//! field's flag byte say so (bit 0 is "present"); a record without fields
+//! has none.
 //! A record field (B11 wave 6, records lane) carries its composite type's OID
 //! as its typmod (-1: an anonymous record); records nest at most
 //! Config.record_depth levels (StatementTooComplex, 54001, beyond), so every
@@ -27,7 +32,9 @@
 //! ordering equality, and hashing is consistent with it.
 const std = @import("std");
 const types = @import("types.sig");
+const row_versions = @import("row_versions.sig");
 const Error = types.Error;
+pub const Stamp = row_versions.Stamp;
 const DataType = types.DataType;
 
 pub const header_bytes: usize = 5;
@@ -54,6 +61,42 @@ pub fn typeOid(bytes: []const u8) u32 {
 pub fn fieldCount(bytes: []const u8) usize {
     if (bytes.len < header_bytes) return 0;
     return bytes[4];
+}
+
+/// The first field's flag byte: present, and what follows the last field.
+const flag_at: usize = header_bytes + 5;
+const flag_present: u8 = 1;
+const flag_version: u8 = 2;
+const flag_dropped: u8 = 4;
+
+/// The stamp a value was formed with (all 0: before versions).
+pub fn stampOf(bytes: []const u8) Stamp {
+    if (bytes.len <= flag_at or bytes[4] == 0) return .{};
+    const flags = bytes[flag_at];
+    if (flags & flag_version == 0) return .{};
+    if (flags & flag_dropped == 0) return .{ .version = readU32(bytes, bytes.len - 4) };
+    return .{ .version = readU32(bytes, bytes.len - 8), .dropped = readU32(bytes, bytes.len - 4) };
+}
+
+fn stampBytes(stamp: Stamp) usize {
+    return if (stamp.dropped != 0) 8 else if (stamp.version != 0) 4 else 0;
+}
+
+/// Writes the stamp after a record of `len` bytes at the start of `out`
+/// (room checked by the caller); the record's whole length.
+fn putStamp(out: []u8, len: usize, stamp: Stamp) usize {
+    if (out[4] == 0) return len;
+    const flags = &out[flag_at];
+    flags.* &= flag_present;
+    const size = stampBytes(stamp);
+    if (size == 0) return len;
+    flags.* |= flag_version;
+    writeU32(out[len..][0..4], stamp.version);
+    if (size == 8) {
+        flags.* |= flag_dropped;
+        writeU32(out[len + 4 ..][0..4], stamp.dropped);
+    }
+    return len + size;
 }
 
 /// isspace() in the C locale (record_out quoting, record_in).
@@ -193,6 +236,9 @@ pub fn Records(comptime V: type) type {
             count: usize = 0,
             region: ?*types.ValueBytes = null,
             start: usize = 0,
+            /// The type's stamp now (value.sig recordBuilder), written by
+            /// finish.
+            stamp: Stamp = .{},
 
             pub fn begin(out: *Text, type_oid: u32) Error!Builder {
                 if (capacity < header_bytes) return error.TextCapacity;
@@ -240,6 +286,11 @@ pub fn Records(comptime V: type) type {
             /// The record into `out`: inline when it fits a cell, else out
             /// of line in the region (ProgramLimitExceeded past `limit`).
             pub fn finish(self: *Builder, limit: usize) Error!void {
+                if (self.count != 0 and stampBytes(self.stamp) != 0) {
+                    const len = self.buf.len;
+                    try A.putBytesOut(&self.buf, (&[_]u8{0} ** 8)[0..stampBytes(self.stamp)]);
+                    _ = putStamp(self.buf.bytes[0..self.buf.len], len, self.stamp);
+                }
                 const values = self.region orelse {
                     self.out.len = self.buf.len;
                     return;
@@ -301,7 +352,20 @@ pub fn Records(comptime V: type) type {
             region: ?*types.ValueBytes = null,
             start: usize = 0,
 
-            const Level = struct { count_at: usize, count: usize, start: usize };
+            const Level = struct { count_at: usize, count: usize, start: usize, stamp: Stamp = .{} };
+
+            /// The stamp of the innermost open record.
+            pub fn setStamp(self: *NestedBuilder, stamp: Stamp) void {
+                self.levels[self.top - 1].stamp = stamp;
+            }
+
+            fn putLevelStamp(self: *NestedBuilder, level: *const Level) Error!void {
+                const size = stampBytes(level.stamp);
+                if (size == 0 or level.count == 0) return;
+                const len = self.buf.len - level.start;
+                try A.putBytesOut(&self.buf, (&[_]u8{0} ** 8)[0..size]);
+                _ = putStamp(self.buf.bytes[level.start..self.buf.len], len, level.stamp);
+            }
 
             pub fn begin(out: *Text, type_oid: u32) Error!NestedBuilder {
                 if (capacity < header_bytes) return error.TextCapacity;
@@ -354,6 +418,7 @@ pub fn Records(comptime V: type) type {
             /// The record into `out`: inline when it fits a cell, else out
             /// of line in the region (ProgramLimitExceeded past `limit`).
             pub fn finish(self: *NestedBuilder, limit: usize) Error!void {
+                try self.putLevelStamp(&self.levels[0]);
                 const values = self.region orelse {
                     self.out.len = self.buf.len;
                     return;
@@ -418,12 +483,13 @@ pub fn Records(comptime V: type) type {
             pub fn close(self: *NestedBuilder) Error!void {
                 if (self.top < 2) return error.TypeMismatch;
                 const level = self.levels[self.top - 1];
+                defer self.sync();
+                try self.putLevelStamp(&level);
                 const len = self.buf.len - level.start;
                 self.top -= 1;
                 if (len >= 0xffff) {
                     // The long form of the length: the record moves up.
                     if (len > 0xffffffff) return error.ProgramLimitExceeded;
-                    defer self.sync();
                     try A.putBytesOut(&self.buf, &.{ 0, 0, 0, 0 });
                     std.mem.copyBackwards(u8, self.buf.bytes[level.start + 4 ..][0..len], self.buf.bytes[level.start..][0..len]);
                     writeU32(self.buf.bytes[level.start..][0..4], @intCast(len));
@@ -452,7 +518,7 @@ pub fn Records(comptime V: type) type {
                 const raw = self.bytes;
                 out.data_type = @enumFromInt(raw[self.at]);
                 out.typmod = @bitCast(readU32(raw, self.at + 1));
-                const present = raw[self.at + 5] != 0;
+                const present = raw[self.at + 5] & flag_present != 0;
                 self.at += 6;
                 self.last = self.at;
                 self.index += 1;
@@ -516,20 +582,50 @@ pub fn Records(comptime V: type) type {
             }
         }
 
-        /// The same fields under another composite type OID. A record
-        /// longer than a cell is copied into `region` first: the bytes it
-        /// lies in may be a row's.
-        pub fn retyped(bytes: []const u8, type_oid: u32, region: ?*types.ValueBytes) Error!Text {
-            if (bytes.len > capacity) {
+        /// The same fields under another composite type OID, formed now
+        /// (`stamp`). A record longer than a cell is written into `region`:
+        /// the bytes it lies in may be a row's.
+        pub fn retyped(bytes: []const u8, type_oid: u32, stamp: Stamp, region: ?*types.ValueBytes) Error!Text {
+            const len = bytes.len - stampBytes(stampOf(bytes));
+            const size = len + if (fieldCount(bytes) != 0) stampBytes(stamp) else 0;
+            if (size > capacity) {
                 const values = region orelse return error.TextCapacity;
-                const start = values.used;
-                const out = Text.fromValueBytes(try values.copy(bytes));
-                writeU32(values.bytes[start..][0..4], type_oid);
-                return out;
+                const out = values.available();
+                if (size > out.len) return error.WorkspaceCapacity;
+                std.mem.copyForwards(u8, out[0..len], bytes[0..len]);
+                writeU32(out[0..4], type_oid);
+                _ = putStamp(out[0..size], len, stamp);
+                values.used += size;
+                return Text.fromValueBytes(out[0..size]);
             }
-            var out = Text.fromValueBytes(bytes);
-            if (out.len >= header_bytes) writeU32(out.bytes[0..4], type_oid);
+            var out: Text = .{};
+            @memcpy(out.bytes[0..len], bytes[0..len]);
+            out.len = len;
+            if (len < header_bytes) return out;
+            writeU32(out.bytes[0..4], type_oid);
+            out.len = putStamp(&out.bytes, len, stamp);
             return out;
+        }
+
+        /// A readable older value (row_versions .older) with today's
+        /// attributes: dropped ones out, new ones NULL. `layout` yields the
+        /// type's live attributes (catalog_objects.CompositeFields).
+        pub fn rebuild(bytes: []const u8, history: []const u8, layout: anytype, builder: *Builder) Error!void {
+            var mapping = row_versions.Mapping.init(history, stampOf(bytes), fieldCount(bytes));
+            var reader = Reader.init(bytes);
+            var item: Field = .{};
+            var fields = layout;
+            const nothing: Cell = .null_value;
+            while (fields.next()) |entry| {
+                const step = mapping.next();
+                for (0..step.skip) |_| _ = reader.next(&item);
+                if (step.present and reader.next(&item)) {
+                    try builder.append(item.data_type, item.typmod, &item.cell);
+                    continue;
+                }
+                const typed = types.oidType(entry.oid, entry.typmod) orelse return error.UnsupportedStatement;
+                try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &nothing);
+            }
         }
 
         pub fn compare(a: []const u8, b: []const u8) i8 {

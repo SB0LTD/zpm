@@ -850,7 +850,8 @@ pub const Node = struct {
     relation: u8 = 0,
     /// Enclosing query levels up to the column's scope (correlation).
     level: u8 = 0,
-    /// DISTINCT inside an aggregate call.
+    /// DISTINCT inside an aggregate call. On a bound field selection: the
+    /// record may be older than its type (binder.versionedBase).
     distinct: bool = false,
     /// `f(*)`, or `t.*` / `*` in a target list.
     star: bool = false,

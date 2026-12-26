@@ -58,6 +58,7 @@
 //! through the database's roleLogin API.
 const types = @import("types.sig");
 const row_types = @import("row_types.sig");
+const row_versions = @import("row_versions.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
 const role_defaults = @import("role_defaults.sig");
@@ -249,6 +250,11 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// (its foreign keys' checks and actions), tgenabled in `flags`. Absent:
     /// a clone fires as its parent's does, an internal trigger is 'O'.
     trigger_state = 170,
+    // Composite versions lane (round 22): kind 171.
+    /// The attribute history of a table's row type (row_versions.sig) in
+    /// text, table in `target`: written by the first ALTER TABLE that adds,
+    /// drops or retypes a column. Absent: every attribute has version 0.
+    row_history = 171,
     // Security lane (round 21): kinds 162 to 164.
     /// A transform (pg_transform row; CREATE TRANSFORM): oid, trftype in
     /// `target`, trflang in `grantee`, the FROM SQL function in `sub` and
@@ -4308,7 +4314,39 @@ pub fn Objects(comptime config: types.Config) type {
             }
 
             pub fn compositeFields(self: *const Object) CompositeFields {
-                return .{ .bytes = self.text[self.split..self.text_len] };
+                const end: usize = if (self.enum_width != 0) self.split + self.enum_width - 1 else self.text_len;
+                return .{ .bytes = self.text[self.split..end] };
+            }
+
+            /// A row type's attribute history (row_versions.sig; empty: every
+            /// attribute has version 0). A composite type's follows its
+            /// attributes: `enum_width` is their byte length + 1 (0: none).
+            pub fn history(self: *const Object) []const u8 {
+                if (self.kind == .row_history) return self.textSlice();
+                if (self.enum_width == 0) return "";
+                return self.text[self.split + self.enum_width - 1 .. self.text_len];
+            }
+
+            /// Appends a composite type's history to its attributes (text
+            /// up to text_len).
+            pub fn setHistory(self: *Object, bytes: []const u8) Error!void {
+                self.enum_width = 0;
+                if (bytes.len == 0) return;
+                if (bytes.len > text_capacity - self.text_len) return error.TextCapacity;
+                @memcpy(self.text[self.text_len..][0..bytes.len], bytes);
+                self.enum_width = @as(u32, self.text_len - self.split) + 1;
+                self.text_len += @intCast(bytes.len);
+            }
+
+            /// Whether values of the type may be older than it: not as
+            /// CREATE left it (every version its OID), or from before
+            /// versions.
+            fn altered(self: *const Object) bool {
+                if (self.kind == .row_history) return true;
+                if (self.kind != .composite_type) return false;
+                if (self.enum_width == 0) return self.composite_field_count != 0;
+                const stamp = row_versions.stampOf(self.history());
+                return stamp.version != self.oid or stamp.dropped != 0;
             }
 
             /// A range type's pg_range facts (range types lane).
@@ -4405,6 +4443,10 @@ pub fn Objects(comptime config: types.Config) type {
         /// A trigger_state object was inserted since the store opened: the
         /// row write paths look for one only then.
         trigger_states: bool = false,
+        /// Bit (type OID mod 32) of every row type altered since the store
+        /// opened (or before it, per replayed object): only expressions over
+        /// those types look at value stamps (reshapedType).
+        reshaped: u32 = 0,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4436,6 +4478,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
                 .trigger_state => a.target == b.target and a.grantee == b.grantee,
+                .row_history => a.target == b.target,
                 .fk_clone => a.oid == b.oid,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
@@ -4593,6 +4636,33 @@ pub fn Objects(comptime config: types.Config) type {
             o.xmax_csn = 0;
             if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
             if (o.kind == .trigger_state) self.trigger_states = true;
+            if (o.altered()) self.reshaped |= reshapedBit(if (o.kind == .row_history) o.target else o.oid);
+        }
+
+        /// A table's row type OID is the table's plus a multiple of 32, so
+        /// both spellings name the same bit.
+        fn reshapedBit(oid: u32) u32 {
+            return @as(u32, 1) << @intCast(oid & 31);
+        }
+
+        /// Whether row type `oid` may have been altered (no false "no").
+        pub fn reshapedType(self: *const Self, oid: u32) bool {
+            return self.reshaped & reshapedBit(oid) != 0;
+        }
+
+        /// The attribute history of row type `oid`: a composite type's, or
+        /// (`of_table`) that of a table's row type. Null: as CREATE left it
+        /// (a composite type's versions are its OID, a table's 0), told
+        /// without a look at the catalogue.
+        pub fn typeHistory(self: *const Self, oid: u32, of_table: ?u32, snap: storage.Snapshot) ?[]const u8 {
+            if (!self.reshapedType(oid)) return null;
+            if (of_table) |table| {
+                for (&self.items) |*o| if (o.kind == .row_history and o.target == table and visible(o, snap)) return o.history();
+                return null;
+            }
+            const index = self.byOid(.composite_type, oid, snap) orelse return null;
+            const object = &self.items[index];
+            return if (object.altered()) object.history() else null;
         }
 
         /// The recorded tgenabled of table `table`'s clone of row trigger
@@ -5025,8 +5095,10 @@ pub fn Objects(comptime config: types.Config) type {
                 try writer.int(u8, 1);
                 try writer.int(u16, o.enum_label_count);
             } else if (o.kind == .composite_type) {
-                try writer.int(u8, 1);
+                // Version 2 (round 22): a history follows the attributes.
+                try writer.int(u8, if (o.enum_width != 0) 2 else 1);
                 try writer.int(u16, o.composite_field_count);
+                if (o.enum_width != 0) try writer.int(u16, @intCast(o.enum_width - 1));
             } else if (rangeKind(o.kind)) {
                 // Range types lane: the payload is in the text.
                 try writer.int(u8, 1);
@@ -5047,7 +5119,7 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
-                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or
+                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or raw == @intFromEnum(Kind.row_history) or
                 (raw >= @intFromEnum(Kind.transform) and raw <= @intFromEnum(Kind.routine_transform)) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
@@ -5095,6 +5167,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 .index_inherits => o.oid == 0 and o.target != 0 and o.grantee != 0 and o.target != o.grantee and o.sub == 0,
                 .trigger_state => o.oid == 0 and o.target != 0 and o.sub == 0,
+                .row_history => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .fk_clone => o.oid >= first_oid and o.target != 0 and o.grantee != 0 and o.sub != 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
                 // legacy grantor) or the grantor's OID. Grant rows carry
@@ -5246,6 +5319,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .index_inherits => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .trigger_state => !has_name and o.owner == 0 and (o.flags == 'O' or o.flags == 'D' or o.flags == 'R' or o.flags == 'A') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .row_history => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.text_len != 0 and
+                    row_versions.valid(o.textSlice(), null),
                 .fk_clone => has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
@@ -5337,9 +5412,16 @@ pub fn Objects(comptime config: types.Config) type {
                 if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
             } else if (o.kind == .composite_type) {
                 for (o.arrayName()) |byte| if (byte == 0) return error.InvalidChangeRecord;
-                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
+                const version = try cursor.int(u8);
+                if (version != 1 and version != 2) return error.UnsupportedLogVersion;
                 o.composite_field_count = try cursor.int(u16);
-                try validateCompositeFields(o.text[o.split..o.text_len], o.composite_field_count);
+                if (version == 2) {
+                    const size = try cursor.int(u16);
+                    if (size > o.text_len - o.split) return error.InvalidChangeRecord;
+                    o.enum_width = @as(u32, size) + 1;
+                    if (o.history().len != 0 and !row_versions.valid(o.history(), o.composite_field_count)) return error.InvalidChangeRecord;
+                }
+                try validateCompositeFields(o.compositeFields().bytes, o.composite_field_count);
             } else if (o.kind == .base_type) {
                 const array_name = if (o.split == 0) o.textSlice() else o.arrayName();
                 for (array_name) |byte| if (byte == 0) return error.InvalidChangeRecord;
@@ -5785,7 +5867,7 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!self.explicitPublication(target) or (grantee != 2200 and grantee < first_oid) or !ctx.objectSchemaLive(grantee)) return error.ChangeRecordConflict;
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
-                    .trigger_state => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
+                    .trigger_state, .row_history => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
                     .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);

@@ -12768,6 +12768,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return err;
                     };
+                    if (context.node(id).ty == .record) try currentRow(context, id);
                 },
                 .catalog_tableoid => n.constant = false,
                 // Already typed (a shared subtree typed twice).
@@ -16414,6 +16415,53 @@ pub fn Binder(comptime config: types.Config) type {
             return context.composite_types orelse context.user_type_catalog;
         }
 
+        /// Whether row type `oid`, or one its attributes hold, may have been
+        /// altered since values of it were formed (Objects.reshaped).
+        fn reshapedRow(context: *const Context, oid: u32, depth: usize) bool {
+            const objects = compositeCatalog(context) orelse return false;
+            if (objects.reshaped == 0) return false;
+            if (objects.reshapedType(oid) or depth == 16) return true;
+            if (row_types.relationOfRowType(oid)) |relation| {
+                const table = &context.tables[findTableOid(context, relation) orelse return false];
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (column.typmod <= 0 or reshapedRow(context, @intCast(column.typmod), depth + 1)) return true;
+                }
+                return false;
+            }
+            var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return false };
+            while (fields.next()) |field| {
+                const array = field.oid == types.record_array_oid;
+                if (!array and types.typeFromOid(field.oid) != null) continue;
+                if (types.baseFieldData(field.typmod) != null) continue;
+                if (array and field.typmod <= 0) return true;
+                if (reshapedRow(context, if (array) @intCast(field.typmod) else field.oid, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        /// A column of an altered row type: under a cast to its own type,
+        /// which brings the value up to date (docs/SQL_COMPOSITE_VERSIONS.md).
+        /// Columns of other types stay as they are.
+        fn currentRow(context: *const Context, id: u16) Error!void {
+            const n = context.node(id);
+            if (context.dialect != .postgres or n.typmod <= 0 or !reshapedRow(context, @intCast(n.typmod), 0)) return;
+            const inner = try context.pool.add(n.*);
+            const column = context.node(inner);
+            column.next = none;
+            const outer = context.node(id);
+            const next = outer.next;
+            outer.* = .{ .kind = .cast, .a = inner, .cast_type = .record, .ty = .record, .typmod = column.typmod, .nominal = column.nominal, .nominal_array = column.nominal_array, .name = column.name, .next = next, .implicit_coercion = true };
+            try context.pool.raise(id, inner);
+        }
+
+        /// Whether field selection from `base` must look at the value's
+        /// version: its type was altered, or a routine made the value.
+        fn versionedBase(context: *const Context, base: *const ast.Node) bool {
+            if (context.dialect != .postgres or base.typmod <= 0 or base.kind == .row_constructor) return false;
+            return (base.kind == .function and base.func == .routine) or reshapedRow(context, @intCast(base.typmod), 0);
+        }
+
         /// format_type's name of a value type: a composite type's own name.
         fn valueTypeName(context: *const Context, ty: ast.Type, typmod: i32) []const u8 {
             if (ty == .record and typmod > 0) {
@@ -17386,6 +17434,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.nominal = field.nominal;
             n.nominal_array = field.nominal != 0 and domainArrayType(context, field.nominal);
             n.constant = isConstant(context, n.a);
+            n.distinct = versionedBase(context, context.node(n.a));
         }
 
         /// A column of a user type (domains lane, B11 wave 6): a domain's
@@ -19450,7 +19499,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return true;
                 }
@@ -19683,7 +19732,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return;
                 };
@@ -19697,7 +19746,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return;
                 };

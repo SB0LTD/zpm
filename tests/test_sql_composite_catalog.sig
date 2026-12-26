@@ -84,12 +84,16 @@ fn corruptRecords(existing_relation_oid: u32) !void {
     var record: [4096]u8 = undefined;
     var used: usize = 0;
     try primary.executeChanges("CREATE TYPE secondary AS (i INTEGER)", &result, &record, &used, null, null);
-    const version = used - 3;
-    const field_oid = version - 2 - 8;
-    try check(record[version] == 1 and record[version+1] == 1 and record[field_oid] == 23);
-    record[version] = 2;
+    // Version 2: the attributes' history (one run of 6 bytes) follows them.
+    const version = used - 5;
+    const field_oid = version - 6 - 2 - 8;
+    try check(record[version] == 2 and record[version+1] == 1 and record[version+3] == 10 and record[field_oid] == 23);
+    record[version] = 3;
     try rejectRecord(record[0..used], error.UnsupportedLogVersion);
-    record[version] = 1;
+    record[version] = 2;
+    record[version-8] = 2;
+    try rejectRecord(record[0..used], error.InvalidChangeRecord);
+    record[version-8] = 1;
     record[version+1] = 0;
     try rejectRecord(record[0..used], error.InvalidChangeRecord);
     record[version+1] = 1;
@@ -104,8 +108,24 @@ fn corruptRecords(existing_relation_oid: u32) !void {
     for (0..4) |i| record[object_oid+i] = @truncate(existing_relation_oid >> @intCast(i * 8));
     try rejectRecord(record[0..used], error.ChangeRecordConflict);
     record[object_oid..][0..4].* = original;
-    try restored.applyChangeRecord(record[0..used], &scratch);
-    try durable("DROP TYPE secondary");
+    // A type written before versions existed: layout version 1, the text
+    // ends with the attributes. It loads, and altering it gives a history.
+    var old: [4096]u8 = undefined;
+    const run_at = version - 2 - 6;
+    const text_len = run_at - 10 - "_secondary".len - 2;
+    try check(record[text_len] == 26 and record[text_len + 1] == 0);
+    @memcpy(old[0..run_at], record[0..run_at]);
+    old[text_len] = 20;
+    @memcpy(old[run_at..][0..5], &[_]u8{ 10, 0, 1, 1, 0 });
+    try restored.applyChangeRecord(old[0 .. run_at + 5], &scratch);
+    try restored.execute("ALTER TYPE secondary ADD ATTRIBUTE j INT", &result);
+    try restored.execute("SELECT ROW(1,2)::secondary::text, (ROW(1,2)::secondary).j", &result);
+    try check(equal(result.row(0)[0].text.slice(), "(1,2)") and result.row(0)[1].integer == 2);
+    try restored.execute("DROP TYPE secondary", &result);
+    try primary.executeChanges("DROP TYPE secondary", &result, &record, &used, null, null);
+    // Both databases go on alike.
+    restored.csn = primary.csn;
+    restored.oid_counter = primary.oid_counter;
 }
 
 /// A composite value is a record column whose typmod is the type's OID

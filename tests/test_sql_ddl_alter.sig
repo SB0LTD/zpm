@@ -477,6 +477,12 @@ fn alterTypeTransactions() !void {
 
 // ---- crafted op 105 records ---------------------------------------------------
 
+/// The rows of a rewrite end where the row type's history begins (an
+/// object_create of kind row_history, round 22).
+fn rowsEnd(bytes: []const u8) usize {
+    return std.mem.lastIndexOf(u8, bytes, &.{ 70, 171 }) orelse bytes.len;
+}
+
 fn craftedRewrites() !void {
     reset();
     try run("CREATE TABLE cr(a INT, b TEXT)");
@@ -490,7 +496,7 @@ fn craftedRewrites() !void {
     // Layout: ... sources (0xfe, 0, 1), row count u32, then two rows of
     // rowid u64, count u8, int8 value (tag 1 + i64), text (tag 3 + len u32 + 1 byte).
     const row_bytes = 8 + 1 + 9 + 6;
-    const second = good.len - row_bytes;
+    const second = rowsEnd(good) - row_bytes;
     const first = second - row_bytes;
     const count_at = first - 4;
     try check(good[count_at] == 2 and good[count_at - 3] == 0xfe and good[count_at - 2] == 0 and good[count_at - 1] == 1);
@@ -553,7 +559,7 @@ fn craftedRewrites() !void {
     const keyed = record[0..used];
     // Rows: rowid u64, count u8, int8 key, int4 value (tag 1 + i64 each).
     const keyed_row = 8 + 1 + 9 + 9;
-    const keyed_second = keyed.len - keyed_row;
+    const keyed_second = rowsEnd(keyed) - keyed_row;
     const keyed_first = keyed_second - keyed_row;
     @memcpy(crafted[0..keyed.len], keyed);
     // Second row's key := first row's key (5).
