@@ -899,6 +899,55 @@ fn addColumnSerialAndKeys() !void {
         "SELECT conname FROM pg_constraint WHERE conrelid IN ('acs'::regclass, 'akl'::regclass, 'akn'::regclass, 'akc'::regclass, 'akf'::regclass) ORDER BY 1" });
 }
 
+// ---- a first PRIMARY KEY with a rewrite of the table (round 23) --------------
+
+fn keyWithRewrite() !void {
+    reset();
+    // A volatile default computes every row (alter_table.out, bug #15580).
+    try run("CREATE TABLE kvd (a int)");
+    try run("INSERT INTO kvd VALUES (1), (2)");
+    try run("ALTER TABLE kvd ADD COLUMN b float8 NOT NULL DEFAULT random(), ADD PRIMARY KEY (a)");
+    try expect("SELECT count(b), count(DISTINCT b) FROM kvd", "2|2");
+    try expect("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'kvd'::regclass ORDER BY 1", "kvd_a_not_null|n;kvd_b_not_null|n;kvd_pkey|p");
+    try rejects("INSERT INTO kvd VALUES (2, 0)", error.PrimaryKeyViolation, "SELECT count(*) FROM kvd", "2");
+    try run("INSERT INTO kvd VALUES (3, 0)");
+    try expect("SELECT b FROM kvd WHERE a = 3", "0");
+    // The rows are checked: duplicates and NULLs refuse the statement.
+    try run("CREATE TABLE kvx (a int)");
+    try run("INSERT INTO kvx VALUES (1), (1)");
+    const columns = "SELECT count(*) FROM information_schema.columns WHERE table_name = 'kvx'";
+    try rejectsSaying("ALTER TABLE kvx ADD COLUMN b float8 DEFAULT random(), ADD PRIMARY KEY (a)", error.PrimaryKeyViolation, "could not create unique index \"kvx_pkey\"", "Key (a)=(1) is duplicated.", columns, "1");
+    try run("UPDATE kvx SET a = NULL");
+    try rejectsSaying("ALTER TABLE kvx ADD COLUMN b float8 DEFAULT random(), ADD PRIMARY KEY (a)", error.NotNullViolation, "column \"a\" of relation \"kvx\" contains null values", null, columns, "1");
+    // A key of the column the statement fills.
+    try run("CREATE TABLE kse (v text)");
+    try run("INSERT INTO kse VALUES ('x'), ('y')");
+    try run("ALTER TABLE kse ADD COLUMN id serial PRIMARY KEY");
+    try run("INSERT INTO kse VALUES ('z')");
+    try expect("SELECT id, v FROM kse ORDER BY id", "1|x;2|y;3|z");
+    try expect("SELECT v FROM kse WHERE id = 2", "y");
+    // PRIMARY KEY USING INDEX and a new type of its column (ataddindex).
+    try run("CREATE TABLE kui (f1 int)");
+    try run("INSERT INTO kui VALUES (42), (43)");
+    try run("CREATE UNIQUE INDEX kui0 ON kui(f1)");
+    try run("ALTER TABLE kui ADD PRIMARY KEY USING INDEX kui0, ALTER f1 TYPE bigint");
+    try expect("SELECT pg_typeof(f1), f1 FROM kui ORDER BY f1", "bigint|42;bigint|43");
+    try expect("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'kui'::regclass ORDER BY 1", "kui0|p;kui_f1_not_null|n");
+    try expect("SELECT pg_get_indexdef('kui0'::regclass)", "CREATE UNIQUE INDEX kui0 ON public.kui USING btree (f1)");
+    try rejects("INSERT INTO kui VALUES (43)", error.PrimaryKeyViolation, "SELECT count(*) FROM kui", "2");
+    try expect("SELECT f1 FROM kui WHERE f1 = 43", "43");
+    // The type change first, and values it makes equal.
+    try run("CREATE TABLE kut (a numeric, b int)");
+    try run("INSERT INTO kut VALUES (1.2, 1), (1.4, 2)");
+    try rejectsSaying("ALTER TABLE kut ALTER a TYPE int, ADD PRIMARY KEY (a)", error.PrimaryKeyViolation, "could not create unique index \"kut_pkey\"", "Key (a)=(1) is duplicated.", "SELECT a FROM kut ORDER BY b", "1.2;1.4");
+    try run("ALTER TABLE kut ALTER a TYPE int, ADD PRIMARY KEY (a, b)");
+    try expect("SELECT a, b FROM kut ORDER BY b", "1|1;1|2");
+    try rejects("INSERT INTO kut VALUES (1, 2)", error.PrimaryKeyViolation, "SELECT count(*) FROM kut", "2");
+    try sameState(&.{ "SELECT a, b FROM kvd ORDER BY a", "SELECT b FROM kvd WHERE a = 3", "SELECT id, v FROM kse ORDER BY id", "SELECT v FROM kse WHERE id = 2",
+        "SELECT f1, pg_typeof(f1) FROM kui ORDER BY f1", "SELECT f1 FROM kui WHERE f1 = 43", "SELECT a, b FROM kut ORDER BY b",
+        "SELECT conname, contype FROM pg_constraint WHERE conrelid IN ('kvd'::regclass, 'kse'::regclass, 'kui'::regclass, 'kut'::regclass) ORDER BY 1" });
+}
+
 // ---- CREATE TABLE odds and ends (round 7) ------------------------------------
 
 fn createTableOdds() !void {
@@ -2590,6 +2639,7 @@ pub fn main() !void {
     try notNullNotValid();
     try partitionedKeysAdded();
     try addColumnSerialAndKeys();
+    try keyWithRewrite();
     try round16Partitions();
     try round17Ddl();
     try round19Near();

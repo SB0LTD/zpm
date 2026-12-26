@@ -42200,11 +42200,11 @@ pub fn Database(comptime config: Config) type {
             const late_primary = primary and !S.keyed(source);
             var fold_created_primary = false;
             if (late_primary) {
-                // The late key's replay validates rows in place: a rewrite
-                // (identity, SERIAL or generated fill, a new type) cannot
-                // go with it.
-                if (alter.identity_fill != null) return error.UnsupportedStatement;
-                for (alter.rewrites[0..alter.count]) |id| if (id != ast.none) return error.UnsupportedStatement;
+                // A rewrite (a volatile default, identity, SERIAL or
+                // generated fill, a new type) may go with it: its record
+                // holds every row, and replay checks the key over those.
+                var rewrites = alter.identity_fill != null;
+                for (alter.rewrites[0..alter.count]) |id| rewrites = rewrites or id != ast.none;
                 const tx = &self.txs[slot];
                 var fresh_definition: ?usize = null;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -42227,6 +42227,9 @@ pub fn Database(comptime config: Config) type {
                     else => {},
                 };
                 fold_created_primary = fresh_definition == alter.table;
+                // Folding keeps the rows as they were inserted: not the
+                // rewritten ones.
+                if (fold_created_primary and rewrites) return error.UnsupportedStatement;
             }
             if (!types.same(alter.name.slice(), source.name.slice())) {
                 try self.checkRelationTypeName(slot, source.namespace, alter.name.slice(), snap);

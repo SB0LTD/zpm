@@ -31444,18 +31444,18 @@ pub fn Binder(comptime config: types.Config) type {
                         // An inheritance parent or child, or a partition,
                         // takes a key of its own; a partitioned table with
                         // partitions would need one in each. Other actions
-                        // of the statement apply in order (ATController),
-                        // a column type change aside.
+                        // of the statement apply in order (ATController); a
+                        // column type change gives the key's column its new
+                        // type, whichever of the two is written first.
                         // A keyless table's first key (the late primary-key
                         // rewrite) keeps its other constraints but CHECK and
                         // FOREIGN KEY: NOT NULL, default and column changes
                         // go with it (the replay maps the key's columns).
                         var retyped = false;
                         for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or switch (other.*) {
-                            .alter_type => true,
                             .add_constraint => |other_index| other_index != constraint_index and !S.keyed(entry) and
                                 alter.constraints[other_index].kind != .check and alter.constraints[other_index].kind != .foreign,
-                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default, .add_column, .drop_column => false,
+                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default, .add_column, .drop_column, .alter_type => false,
                             // DROP CONSTRAINT of a NOT NULL (column-level).
                             .drop_constraint => |*drop| !S.keyed(entry) and notNullColumn(entry.name, entry.columns[0..entry.column_count], toName(context, drop.name).slice()) == null,
                             else => !S.keyed(entry),
