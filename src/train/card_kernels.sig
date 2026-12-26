@@ -134,6 +134,20 @@ pub const list = struct {
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
+    /// The same for weights of 8 bits: blocks of a scale (f16) and 32 numbers.
+    pub fn widen_8(i: u32, a: Args) void {
+        const b = at(u16, a.p[0] + 34 * @as(u64, i / 4));
+        const scale: f32 = @as(f16, @bitCast(b[0]));
+        const part = b + 1 + i % 4 * 4;
+        var out: @Vector(4, u32) = undefined;
+        inline for (0..4) |k| {
+            const two = @as(u32, part[k]);
+            const x = @as(f32, @floatFromInt(@as(i32, @bitCast(two << 24)) >> 24)) * scale;
+            const y = @as(f32, @floatFromInt(@as(i32, @bitCast(two << 16)) >> 24)) * scale;
+            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+        }
+        at(@Vector(4, u32), a.p[1])[i] = out;
+    }
     /// Per row: 1 / sqrt(mean of squares + f0). p: x, out. n: width, a
     /// multiple of 4.
     pub fn rms(i: u32, a: Args) void {
@@ -183,6 +197,57 @@ pub const list = struct {
         }
         at(f32, a.p[3])[i] += sum;
     }
+    /// Per row its mean, and 1 / sqrt(mean of squares around it + f0). p: x,
+    /// out. n: width, a multiple of 4.
+    pub fn middle(i: u32, a: Args) void {
+        const x = at(@Vector(4, f32), a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        var sums: @Vector(4, f32) = @splat(0);
+        for (0..a.n[0] / 4) |k| sums += x[k];
+        const mean = @reduce(.Add, sums) / real(a.n[0]);
+        sums = @splat(0);
+        for (0..a.n[0] / 4) |k| {
+            const four = x[k] - @as(@Vector(4, f32), @splat(mean));
+            sums += four * four;
+        }
+        const out = at(f32, a.p[1] + 8 * @as(u64, i));
+        out[0] = mean;
+        out[1] = 1 / @sqrt(@reduce(.Add, sums) / real(a.n[0]) + a.f[0]);
+    }
+    /// out = (x - mean) by gain, bf16. p: x, what `middle` made, gain, out.
+    /// n: width, line of out.
+    pub fn centred(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const row: u64 = i / a.n[1];
+        const m = at(f32, a.p[1] + 8 * row);
+        at(u16, a.p[3])[i] = if (c < a.n[0]) toBrain((at(f32, a.p[0])[row * a.n[0] + c] - m[0]) * m[1] * at(f32, a.p[2])[c]) else 0;
+    }
+    /// Per row, for the way back of `centred`: the mean of dy gain, and that
+    /// of dy gain (x - mean) by^2. p: x, what `middle` made, gain, dy, out.
+    /// n: width.
+    pub fn middle_back(i: u32, a: Args) void {
+        const from = 4 * @as(u64, i) * a.n[0];
+        const x = at(@Vector(4, f32), a.p[0] + from);
+        const gain = at(@Vector(4, f32), a.p[2]);
+        const dy = at(@Vector(4, f32), a.p[3] + from);
+        const m = at(f32, a.p[1] + 8 * @as(u64, i));
+        var sums: [2]@Vector(4, f32) = @splat(@splat(0));
+        for (0..a.n[0] / 4) |k| {
+            const d = dy[k] * gain[k];
+            sums[0] += d;
+            sums[1] += d * (x[k] - @as(@Vector(4, f32), @splat(m[0])));
+        }
+        const out = at(f32, a.p[4] + 8 * @as(u64, i));
+        out[0] = @reduce(.Add, sums[0]) / real(a.n[0]);
+        out[1] = @reduce(.Add, sums[1]) / real(a.n[0]) * m[1] * m[1];
+    }
+    /// dx = the pull through `centred`. p: x, what `middle` made, gain, dy,
+    /// what `middle_back` made, dx. n: width.
+    pub fn centred_back(i: u32, a: Args) void {
+        const row: u64 = i / a.n[0];
+        const m = at(f32, a.p[1] + 8 * row);
+        const s = at(f32, a.p[4] + 8 * row);
+        at(f32, a.p[5])[i] = m[1] * (at(f32, a.p[3])[i] * at(f32, a.p[2])[i % a.n[0]] - s[0] - (at(f32, a.p[0])[i] - m[0]) * s[1]);
+    }
     /// Per column: out += sum of the rows. p: x (bf16), out. n: line, rows.
     pub fn column_sums(i: u32, a: Args) void {
         var sum: f32 = 0;
@@ -229,6 +294,8 @@ pub const list = struct {
     /// Sorted by head, and turned by the place in the segment:
     /// out[head][token][lane], bf16. p: x[token][head][size], turns (0: none)
     /// [place][pair]{cos, sin}, segments, out. n: size, heads, tokens, lanes.
+    /// Without segments every token has its own turns, and the two of a pair
+    /// lie side by side; else half a head apart.
     pub fn sort(i: u32, a: Args) void {
         const size = a.n[0];
         const lane = i % a.n[3];
@@ -259,6 +326,10 @@ pub const list = struct {
     inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32) f32 {
         if (turns == 0) return x[lane];
         const half = size / 2;
+        if (segments == 0) {
+            const t = at(f32, turns + 8 * (@as(u64, token) * half + lane / 2));
+            return if (lane % 2 == 0) x[lane] * t[0] - x[lane + 1] * t[1] * way else x[lane] * t[0] + x[lane - 1] * t[1] * way;
+        }
         const place = token -% at(u32, segments)[2 * @as(u64, token)];
         const t = at(f32, turns + 8 * (@as(u64, place) * half + lane % half));
         return if (lane < half) x[lane] * t[0] - x[lane + half] * t[1] * way else x[lane] * t[0] + x[lane - half] * t[1] * way;

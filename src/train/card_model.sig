@@ -8,6 +8,7 @@
 //! brought up to date by `pull`.
 const std = @import("std");
 const card = @import("card.sig");
+const card_parts = @import("card_parts.sig");
 const kernels = @import("card_kernels.sig");
 const teams = @import("card_teams.sig");
 const load = @import("load.sig");
@@ -58,10 +59,7 @@ pub const Plan = struct {
     answers: struct { rows: usize = 0, longest: usize = 0, least: usize = 0, most: usize = 0 } = .{},
 };
 
-/// `w16`: an adapter's matrix as the products read it.
-/// `start`: that, or a length, as it began.
-/// `state`: the optimizer's memories; `away`: where they are in RAM instead.
-const State = struct { w: u64 = 0, w16: u64 = 0, start: u64 = 0, g: u64 = 0, state: u64 = 0, away: usize = 0 };
+const State = card_parts.State;
 const Work = struct {
     h: u64 = 0,
     q0: u64 = 0,
@@ -176,7 +174,29 @@ pub const Engine = struct {
     words: []f32 = &.{},
     numbers: []u32 = &.{},
 
-    const nobody = std.math.maxInt(usize);
+    // What it shares with the picture model's engine.
+    const Common = card_parts.Parts(Engine);
+    const nobody = card_parts.nobody;
+    pub const stateRoom = Common.stateRoom;
+    pub const push = Common.push;
+    pub const pullWeights = Common.pullWeights;
+    pub const pull = Common.pull;
+    pub const gradient = Common.gradient;
+    pub const forget = Common.forget;
+    pub const square = Common.square;
+    pub const update = Common.update;
+    const matrixBytes = Common.matrixBytes;
+    const To = Common.To;
+    const store = Common.store;
+    const slotOf = Common.slotOf;
+    const begin = Common.begin;
+    const end = Common.end;
+    const multiply = Common.multiply;
+    const convert = Common.convert;
+    const limitOf = Common.limitOf;
+    const forwardNorm = Common.forwardNorm;
+    const plus = Common.plus;
+
     /// `now`: how long DoRA's rows are, `now_start`: were at the start.
     const Linear = struct { weight: u64 = 0, bias: u64 = 0, now: u64 = 0, now_start: u64 = 0 };
     const Layer = struct {
@@ -186,8 +206,6 @@ pub const Engine = struct {
         q: u64 = 0,
         k: u64 = 0,
     };
-    const stage_bytes = 16 << 20;
-    const square_part = 4096;
 
     /// Finds a place for everything on a device that only counts, so that
     /// the size is known: `e.d.used` afterwards.
@@ -195,16 +213,11 @@ pub const Engine = struct {
         e.* = .{ .d = .{ .kind = .counted, .size = std.math.maxInt(u64) }, .m = m, .plan = plan };
         const s = &m.shape;
         e.layers = try memory.take(Layer, s.layers);
-        e.params = try memory.take(State, m.params.len);
         e.between = try memory.take(u64, s.layers + 1);
         e.rooms = try memory.take(Work, s.layers);
         e.work = e.rooms[0..plan.kept];
         e.words = try memory.take(f32, @max(plan.most * s.width, plan.most * s.head));
-        var bytes: usize = 0;
-        for (m.params) |*p| bytes += std.mem.alignForward(usize, p.w.len * 4, 256);
-        e.gradient_bytes = bytes;
-        e.numbers = try memory.take(u32, @max(bytes / 4 / square_part * 2 + 2, plan.most * 3));
-        e.stage = try memory.take(u8, stage_bytes);
+        try Common.initLearning(e, memory, plan.most * 3);
         e.ahead = @min(plan.ahead, card.most_slots - 1);
         try e.place();
     }
@@ -226,15 +239,8 @@ pub const Engine = struct {
         return e.statesAt() + e.state_bytes;
     }
     /// They come behind the layers and their inputs.
-    fn statesAt(e: *const Engine) usize {
+    pub fn statesAt(e: *const Engine) usize {
         return e.plan.away * e.layer_bytes + if (e.ring > 0) std.mem.alignForward(usize, e.m.shape.layers * e.inputBytes(), 256) else 0;
-    }
-    /// After `fill`, with `states_away`: the RAM of a parameter's memories.
-    pub fn stateRoom(e: *const Engine, param: usize) []u8 {
-        return e.ram[e.statesAt() + e.params[param].away ..][0..optimizer.places(e.kindOf(param), e.m.params[param].w.len).bytes];
-    }
-    fn kindOf(e: *const Engine, param: usize) optimizer.Kind {
-        return e.plan.states.of(e.m.params[param].inner());
     }
     /// After `init`: the optimizer's memories wait in RAM.
     pub fn putStatesAway(e: *Engine) Error!void {
@@ -264,9 +270,6 @@ pub const Engine = struct {
         e.work = e.rooms[0..kept];
         e.d.used = 0;
         try e.place();
-    }
-    fn matrixBytes(rows: usize, cols: usize) usize {
-        return rows * lineOf(cols) * 2;
     }
     fn frozenBytes(w: *const model.Weight(f32), rows: usize, cols: usize) usize {
         return switch (w.*) {
@@ -330,35 +333,7 @@ pub const Engine = struct {
             inline for (.{ "first", "second", "q", "k" }) |name| @field(to, name) = try e.vector(@field(from, name).gain);
         }
         if (!e.plan.vectors and (m.table == .param or !s.tied and m.out == .param)) widest = @max(widest, matrixBytes(s.vocab, s.width));
-        e.state_bytes = 0;
-        e.state_holds = @splat(nobody);
-        var largest: usize = 0;
-        var turned: usize = 0;
-        var shorter: usize = 0;
-        for (m.params, e.params, 0..) |*p, *o, i| {
-            o.w = try d.take(p.w.len * 4);
-            const kind = e.kindOf(i);
-            if (kind.turns()) {
-                turned = @max(turned, matrixBytes(p.rows, p.cols));
-                shorter = @max(shorter, @min(p.rows, p.cols));
-            }
-            const bytes = optimizer.places(kind, p.w.len).bytes;
-            if (e.plan.states_away) {
-                o.away = e.state_bytes;
-                e.state_bytes += bytes;
-                largest = @max(largest, bytes);
-            } else o.state = try d.take(bytes);
-        }
-        if (e.plan.states_away) for (&e.state_slots) |*x| {
-            x.* = try d.take(largest);
-        };
-        if (turned > 0) {
-            for (&e.turning) |*x| x.* = try d.take(turned);
-            for (&e.small) |*x| x.* = try d.take(shorter * lineOf(shorter) * 4);
-            e.length_at = try d.take(4);
-        }
-        e.gradients = d.base + d.used;
-        for (m.params, e.params) |*p, *o| o.g = try d.take(p.w.len * 4);
+        try Common.placeLearning(e);
         e.turns = try d.take(n * s.head * 4);
         e.segments = try d.take(n * 8);
         e.ring = if (e.plan.inputs_away) card.input_slots else 0;
@@ -426,7 +401,6 @@ pub const Engine = struct {
         e.right = try d.take(n * 4);
         e.pulls = try d.take(n * 4);
         e.groups = try d.take(n * 12);
-        e.sums = try d.take(e.numbers.len * 4);
     }
 
     /// While answers are written nothing is learned: what they need lies over
@@ -482,13 +456,6 @@ pub const Engine = struct {
         try e.d.put(e.turns, std.mem.sliceAsBytes(turns[0 .. e.plan.most * s.head]));
         try e.forget();
     }
-    const To = union(enum) { card: u64, ram: []u8 };
-    fn store(e: *Engine, to: To, at: usize, bytes: []const u8) Error!void {
-        switch (to) {
-            .card => |start_at| try e.d.put(start_at + at, bytes),
-            .ram => |room| @memcpy(room[at..][0..bytes.len], bytes),
-        }
-    }
     /// A frozen matrix, some rows at a time.
     fn send(e: *Engine, w: *const model.Weight(f32), source: ?matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
         const plain = switch (w.*) {
@@ -496,33 +463,8 @@ pub const Engine = struct {
             .plain => |r| r,
             .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols),
         };
-        const line = lineOf(cols);
-        const some = e.stage.len / (line * 2);
-        const room: [*]u16 = @ptrCast(@alignCast(e.stage.ptr));
-        var row: usize = 0;
-        while (row < rows) : (row += some) {
-            const now = @min(some, rows - row);
-            e.m.pool.each(now, &Brain{ .from = plain, .first = row, .cols = cols, .line = line, .to = room });
-            try e.store(to, row * line * 2, e.stage[0 .. now * line * 2]);
-        }
+        try Common.sendPlain(e, plain, to, rows, cols);
     }
-    const Brain = struct {
-        from: matrix.Rows(f32),
-        first: usize,
-        cols: usize,
-        line: usize,
-        to: [*]u16,
-        pub fn run(b: *const Brain, i: usize) void {
-            const out = b.to[i * b.line ..][0..b.line];
-            var at: usize = 0;
-            while (at < b.cols) : (at += 256) {
-                var x: [256]f32 = undefined;
-                const n = @min(256, b.cols - at);
-                for (out[at..][0..n], b.from.part(b.first + i, at, x[0..n])) |*o, v| o.* = kernels.toBrain(v);
-            }
-            @memset(out[b.cols..], 0);
-        }
-    };
     fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
         const size = cols / 32 * 18;
         const some = e.stage.len / size;
@@ -535,122 +477,9 @@ pub const Engine = struct {
             try e.store(to, row * size, e.stage[0 .. now * size]);
         }
     }
-    /// What learns: the weights and the optimizer's memories, to the card.
-    /// Memories that wait in RAM may be there already.
-    pub fn push(e: *Engine, states: []const optimizer.State) Error!void {
-        if (e.plan.states_away) try e.d.wait();
-        for (e.m.params, e.params, states, 0..) |*p, *o, *s, i| {
-            try e.d.put(o.w, std.mem.sliceAsBytes(p.w));
-            try e.fresh(i);
-            if (!e.plan.states_away) {
-                try e.d.put(o.state, s.room);
-                continue;
-            }
-            const to = e.stateRoom(i);
-            if (to.ptr != s.room.ptr) @memcpy(to, s.room);
-        }
-    }
-    pub fn pullWeights(e: *Engine) Error!void {
-        for (e.m.params, e.params) |*p, *o| try e.d.get(std.mem.sliceAsBytes(p.w), o.w);
-    }
-    pub fn pull(e: *Engine, states: []const optimizer.State) Error!void {
-        try e.pullWeights();
-        if (e.plan.states_away) try e.d.wait();
-        for (e.params, states, 0..) |*o, *s, i| {
-            if (!e.plan.states_away) {
-                try e.d.get(s.room, o.state);
-                continue;
-            }
-            const from = e.stateRoom(i);
-            if (from.ptr != s.room.ptr) @memcpy(s.room, from);
-        }
-    }
-    /// The gradient of a parameter, for the tests.
-    pub fn gradient(e: *Engine, param: usize, out: []f32) Error!void {
-        try e.d.get(std.mem.sliceAsBytes(out), e.params[param].g);
-    }
 
     // ── The optimizer ───────────────────────────────────────────────────
 
-    pub fn forget(e: *Engine) Error!void {
-        try e.d.zero(e.gradients, e.gradient_bytes);
-    }
-    /// The sum of the squares of all gradients.
-    pub fn square(e: *Engine) Error!f64 {
-        const count = e.gradient_bytes / 4;
-        const parts = (count + square_part - 1) / square_part;
-        try e.d.run(.squares, parts, args(.{ e.gradients, e.sums }, .{count}, .{}));
-        const sums = @as([*]f64, @ptrCast(@alignCast(e.numbers.ptr)))[0..parts];
-        try e.d.get(std.mem.sliceAsBytes(sums), e.sums);
-        var total: f64 = 0;
-        for (sums) |x| total += x;
-        return total;
-    }
-    /// Memories from RAM come sooner when the next one is the next parameter.
-    pub fn update(e: *Engine, param: usize, how: *const optimizer.How) Error!void {
-        const o = &e.params[param];
-        const len = e.m.params[param].w.len;
-        const slot = param % card.state_slots;
-        var at = o.state;
-        if (e.plan.states_away) {
-            at = e.state_slots[slot];
-            try e.bringState(param);
-            if (param + 1 < e.params.len) try e.bringState(param + 1);
-            try e.d.begin(state_slot + slot);
-        }
-        const kind = e.kindOf(param);
-        const p = optimizer.places(kind, len);
-        const c = how.numbers(kind);
-        const key = how.keyFor(param);
-        const a = args(.{ o.w, o.g, at + p.m, at + p.v, at + p.m_scale, at + p.v_scale }, .{ len, lower(key), upper(key) }, .{ c.b1, c.b2, c.n1, c.n2, c.size, c.root, c.keep, c.eps, c.scale });
-        switch (kind) {
-            .full => try e.d.run(.adam, len, a),
-            .eight => try e.d.team(.adam8, (len + 255) / 256, 1 << 12, a),
-            .lion => try e.d.team(.lion8, (len + 255) / 256, 1 << 12, a),
-            .muon => try e.d.run(.moment, len, a),
-            .muon8 => try e.d.team(.moment8, (len + 255) / 256, 1 << 12, a),
-        }
-        if (e.plan.states_away) {
-            try e.d.leave(state_slot + slot, at, e.stateRoom(param));
-            e.state_holds[slot] = nobody;
-        }
-        if (kind.turns()) try e.turnMatrix(param, c.keep, how.reach(e.m.params[param].rows, e.m.params[param].cols));
-        try e.fresh(param);
-    }
-    /// Muon: what the gradient's place holds now is made orthogonal, and the
-    /// weights go against it.
-    fn turnMatrix(e: *Engine, param: usize, keep: f32, reach: f32) Error!void {
-        const p = &e.m.params[param];
-        const o = &e.params[param];
-        const rows = p.rows;
-        const cols = p.cols;
-        const parts = (p.w.len + square_part - 1) / square_part;
-        try e.d.run(.squares, parts, args(.{ o.g, e.sums }, .{p.w.len}, .{}));
-        try e.d.run(.inverse, 1, args(.{ e.sums, e.length_at }, .{parts}, .{}));
-        const line = lineOf(cols);
-        try e.d.run(.times, rows * line, args(.{ o.g, e.length_at, e.turning[0] }, .{ cols, line }, .{}));
-        const k = @min(rows, cols);
-        const thin = lineOf(k);
-        const gram, const twice, const poly = e.small;
-        for (0..optimizer.muon_steps) |i| {
-            const x = e.turning[i % 2];
-            const y = e.turning[1 - i % 2];
-            try e.multiply(if (rows <= cols) .product else .product_grad, .{ .rows = k, .cols = k, .inner = @max(rows, cols), .x = x, .x_line = line, .w = x, .w_line = line, .out = gram, .out_line = thin, .to = .brain });
-            try e.multiply(.product, .{ .rows = k, .cols = k, .inner = k, .x = gram, .x_line = thin, .w = gram, .w_line = thin, .out = twice, .out_line = k });
-            try e.d.run(.polynomial, k * thin, args(.{ gram, twice, poly }, .{ k, thin }, optimizer.muon_turn));
-            if (rows <= cols) {
-                try e.multiply(.product_back, .{ .rows = rows, .cols = cols, .inner = k, .x = poly, .x_line = thin, .w = x, .w_line = line, .out = y, .out_line = line, .to = .brain });
-            } else try e.multiply(.product, .{ .rows = rows, .cols = cols, .inner = k, .x = x, .x_line = line, .w = poly, .w_line = thin, .out = y, .out_line = line, .to = .brain });
-        }
-        try e.d.run(.against, p.w.len, args(.{ o.w, e.turning[optimizer.muon_steps % 2] }, .{ cols, line }, .{ keep, reach }));
-    }
-    const state_slot = card.most_slots + card.input_slots;
-    fn bringState(e: *Engine, param: usize) Error!void {
-        const slot = param % card.state_slots;
-        if (e.state_holds[slot] == param) return;
-        try e.d.fetch(state_slot + slot, e.state_slots[slot], e.stateRoom(param));
-        e.state_holds[slot] = param;
-    }
     /// After the weights have changed: DoRA's lengths.
     pub fn renew(e: *Engine) Error!void {
         for (e.m.layers, e.layers, 0..) |*from, *own, l| {
@@ -677,39 +506,9 @@ pub const Engine = struct {
             try e.plus(o.now, e.dx, o.now_start, x.out);
         };
     }
-    /// An adapter's matrix has changed.
-    fn fresh(e: *Engine, param: usize) Error!void {
-        const p = &e.m.params[param];
-        const o = &e.params[param];
-        if (o.w16 != 0) try e.convert(.f32, o.w, o.w16, p.rows, p.cols, false);
-    }
 
     // ── Layers that wait in RAM ─────────────────────────────────────────
 
-    fn slotOf(e: *const Engine, l: usize) usize {
-        return l % e.slot_count;
-    }
-    fn fetch(e: *Engine, l: usize) Error!void {
-        const slot = e.slotOf(l);
-        if (e.holds[slot] == l) return;
-        try e.d.fetch(slot, e.slots[slot], e.ram[l * e.layer_bytes ..][0..e.layer_bytes]);
-        e.holds[slot] = l;
-    }
-    /// It is the turn of layer `l`; the next ones are on their way.
-    fn begin(e: *Engine, l: usize, way: enum { down, up }) Error!void {
-        if (l < e.plan.away) {
-            try e.fetch(l);
-            try e.d.begin(e.slotOf(l));
-        }
-        for (1..@min(e.ahead, e.slot_count -| 1) + 1) |i| {
-            if (way == .down and i > l) break;
-            const next = if (way == .up) l + i else l - i;
-            if (next < e.plan.away) try e.fetch(next);
-        }
-    }
-    fn end(e: *Engine, l: usize) Error!void {
-        if (l < e.plan.away) try e.d.end(e.slotOf(l));
-    }
     fn weightOf(e: *const Engine, l: usize, module: model.Module) u64 {
         const i = @backingInt(module);
         return if (l < e.plan.away) e.slots[e.slotOf(l)] + e.offsets[i] else e.layers[l].linear[i].weight;
@@ -717,22 +516,6 @@ pub const Engine = struct {
 
     // ── Parts of a layer ────────────────────────────────────────────────
 
-    const Multiply = struct { rows: usize, cols: usize, inner: usize, x: u64, x_line: usize, w: u64, w_line: usize, out: u64, out_line: usize, scale: f32 = 1, to: enum { put, add, brain } = .put, bias: u64 = 0, x2: u64 = 0, w2: u64 = 0, w2_line: usize = 0, inner2: usize = 0 };
-    fn multiply(e: *Engine, which: card.Team, p: Multiply) Error!void {
-        if (p.rows == 0 or p.inner == 0) return;
-        try e.d.team(which, teams.productBlocks(p.cols, p.rows), 128 * 128 * (p.inner + p.inner2), args(.{ p.x, p.w, p.out, p.x2, p.w2, p.bias }, .{ p.inner, p.cols, p.rows, p.x_line, p.w_line, p.out_line, 8, @backingInt(p.to), p.inner2, p.w2_line }, .{p.scale}));
-    }
-    fn convert(e: *Engine, kind: kernels.Type, from: u64, to: u64, rows: usize, cols: usize, spread: bool) Error!void {
-        const line = lineOf(cols);
-        // Whole rows that a kernel's counter holds.
-        const some = (1 << 31) / line;
-        var row: usize = 0;
-        while (row < rows) : (row += some) {
-            const now = @min(some, rows - row);
-            const size = cols * 4;
-            try e.d.run(.convert, now * line, args(.{ from + row * size, to + row * line * 2 }, .{ @backingInt(kind), cols, cols, line, @intFromBool(spread) }, .{}));
-        }
-    }
     /// The matrix as the products read it.
     fn ready(e: *Engine, w: *const model.Weight(f32), stored: u64, rows: usize, cols: usize) Error!u64 {
         switch (w.*) {
@@ -744,10 +527,6 @@ pub const Engine = struct {
     }
     fn gainOf(e: *const Engine, x: *const model.Norm(f32), stored: u64) u64 {
         return if (x.param == model.no_param) stored else e.params[x.param].w;
-    }
-    /// Below this a random number means: left out.
-    fn limitOf(share: f64) u64 {
-        return @intFromFloat(share * 0x1p64);
     }
     /// x as the adapter sees it.
     fn droppedOf(e: *Engine, l: usize, module: model.Module, in: usize, x: u64, n: usize, learn: ?*const model.Learn) Error!u64 {
@@ -820,18 +599,9 @@ pub const Engine = struct {
         const key = Host.dropKey(learn.key, l, module);
         try e.d.run(.drop, n * at.in, args(.{ e.dropped_back, dx }, .{ at.in, at.in, at.in, @backingInt(kernels.Type.f32), 1, lower(key), upper(key), lower(limitOf(p)), upper(limitOf(p)) }, .{1 / (1 - p)}));
     }
-    /// Rows of `width`; y as f32 without gaps, or as the products read it.
-    fn forwardNorm(e: *Engine, x: u64, gain: u64, width: usize, rows: usize, y: u64, kind: kernels.Type) Error!void {
-        try e.d.run(.rms, rows, args(.{ x, e.rms }, .{width}, .{e.m.shape.eps}));
-        const line = if (kind == .f32) width else lineOf(width);
-        try e.d.run(.scaled, rows * line, args(.{ x, e.rms, gain, y }, .{ width, @backingInt(kind), line }, .{}));
-    }
     /// dx = (dx +) the pull through the norm; the gain's own as well.
     fn backNorm(e: *Engine, at: *const model.Norm(f32), stored: u64, x: u64, width: usize, rows: usize, dy: u64, dx: u64, add: bool) Error!void {
-        const gain = e.gainOf(at, stored);
-        try e.d.run(.rms, rows, args(.{ x, e.rms }, .{width}, .{e.m.shape.eps}));
-        try e.d.run(.along, rows, args(.{ x, e.rms, gain, dy, e.along }, .{width}, .{}));
-        try e.d.run(.norm_back, rows * width, args(.{ x, e.rms, gain, dy, e.along, dx }, .{ width, @intFromBool(add) }, .{}));
+        try Common.normBack(e, x, e.gainOf(at, stored), width, rows, dy, dx, add);
         if (at.param != model.no_param) try e.d.run(.gain_sum, width, args(.{ x, e.rms, dy, e.params[at.param].g }, .{ width, rows }, .{}));
     }
     fn sort(e: *Engine, x: u64, out: u64, heads: usize, n: usize, turn: bool) Error!void {
@@ -857,9 +627,6 @@ pub const Engine = struct {
             .queries => 3,
             .keys => 4 * s.heads / s.groups,
         }), a);
-    }
-    fn plus(e: *Engine, x: u64, y: u64, out: u64, count: usize) Error!void {
-        try e.d.run(.plus, count, args(.{ x, y, out }, .{}, .{}));
     }
 
     fn gate(e: *Engine, w: *const Work, n: usize) Error!void {

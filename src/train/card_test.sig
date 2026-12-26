@@ -29,7 +29,7 @@ pub const Bench = struct {
     print: bool = false,
     failed: bool = false,
     /// Differences larger than this part of the whole are wrong.
-    fn compare(b: *Bench, name: []const u8, got: []const f32, want: []const f32, limit: f64) !void {
+    pub fn compare(b: *Bench, name: []const u8, got: []const f32, want: []const f32, limit: f64) !void {
         var off: f64 = 0;
         var length: f64 = 0;
         for (got, want) |g, w| {
@@ -80,7 +80,9 @@ pub const Bench = struct {
         try b.means();
         inline for (.{ .{ 8, 4, 2, 70 }, .{ 64, 2, 1, 200 }, .{ 96, 4, 4, 131 }, .{ 128, 3, 1, 150 } }) |c| {
             b.d.used = mark;
-            try b.attention(c[0], c[1], c[2], c[3]);
+            try b.attention(c[0], c[1], c[2], c[3], false);
+            b.d.used = mark;
+            try b.attention(c[0], c[1], c[2], c[3], true);
         }
         b.d.used = mark;
         try b.layers();
@@ -154,7 +156,7 @@ pub const Bench = struct {
         try b.compare(@tagName(way), got, old.f, 1e-5);
     }
 
-    fn attention(b: *Bench, comptime size: usize, comptime heads: usize, comptime share: usize, comptime n: usize) !void {
+    fn attention(b: *Bench, comptime size: usize, comptime heads: usize, comptime share: usize, comptime n: usize, all_see: bool) !void {
         const lanes = if (size <= 64) 64 else 128;
         const groups = heads / share;
         const root = 1 / @sqrt(@as(f64, size));
@@ -191,29 +193,30 @@ pub const Bench = struct {
         const score = try b.memory.take(f64, n);
         for (0..heads) |h| for (0..n) |t| {
             const g = h / share;
-            const from = seg[t][0];
+            const from = if (all_see) 0 else seg[t][0];
+            const end = if (all_see) n else t + 1;
             const row = (h * n + t) * lanes;
             var top: f64 = -1e30;
-            for (from..t + 1) |c| {
+            for (from..end) |c| {
                 score[c] = 0;
                 for (0..size) |l| score[c] += @as(f64, q[row + l]) * k[(g * n + c) * lanes + l];
                 score[c] *= root;
                 top = @max(top, score[c]);
             }
             var sum: f64 = 0;
-            for (score[from .. t + 1]) |*x| {
+            for (score[from..end]) |*x| {
                 x.* = @exp(x.* - top);
                 sum += x.*;
             }
             log[h * n + t] = @floatCast(top + @log(sum));
             const out = y[(t * heads + h) * size ..][0..size];
-            for (from..t + 1) |c| for (out, 0..) |*o, l| {
+            for (from..end) |c| for (out, 0..) |*o, l| {
                 o.* += score[c] / sum * v[(g * n + c) * lanes + l];
             };
             var mean: f64 = 0;
             for (out, 0..) |o, l| mean += o * dy[row + l];
             about[h * n + t] = .{ log[h * n + t], @floatCast(mean) };
-            for (from..t + 1) |c| {
+            for (from..end) |c| {
                 const p = score[c] / sum;
                 var pull: f64 = 0;
                 for (0..size) |l| pull += @as(f64, dy[row + l]) * v[(g * n + c) * lanes + l];
@@ -231,9 +234,9 @@ pub const Bench = struct {
         try b.d.put(known, std.mem.sliceAsBytes(about));
         const outs = [3]u64{ try b.d.take(n * all * 4), try b.d.take(n * few * 4), try b.d.take(n * few * 4) };
         const blocks = teams.attentionBlocks(heads, n);
-        var a = args(.{ at[0], at[1], at[2], out, logs, segments }, .{ n, heads, share, size }, .{root});
+        var a = args(.{ at[0], at[1], at[2], out, logs, if (all_see) 0 else segments }, .{ n, heads, share, size, @intFromBool(all_see) }, .{root});
         try b.d.team(if (lanes == 64) .attend_64 else .attend_128, blocks, 0, a);
-        a.p = .{ at[0], at[1], at[2], at[3], known, segments, outs[0], 0 };
+        a.p = .{ at[0], at[1], at[2], at[3], known, a.p[5], outs[0], 0 };
         try b.d.team(if (lanes == 64) .queries_back_64 else .queries_back_128, blocks, 0, a);
         a.p[6] = outs[1];
         a.p[7] = outs[2];
@@ -582,6 +585,63 @@ pub const Bench = struct {
         for (first, m.params) |x, *p| if (std.mem.eql(f32, x, p.w)) return error.NothingLearned;
         if (b.print) std.debug.print("  the optimizer's memories in RAM: the same bits\n", .{});
     }
+    /// The gradients on the card against those that lie in `params`. `again`
+    /// runs the same pass on the processor; the weights are rounded after it.
+    pub fn gradients(b: *Bench, name: []const u8, params: []model.Param(f32), engine: anytype, again: anytype) !void {
+        // How far 16 bits lead away is not the same for all models, nor for
+        // all matrices of one: as a measure, the processor's own gradients
+        // with its weights rounded in two ways.
+        const before = try b.memory.take([]f32, params.len);
+        for (before, params) |*o, *p| {
+            o.* = try b.memory.take(f32, p.g.len);
+            @memcpy(o.*, p.g);
+            @memset(p.g, 0);
+        }
+        const exact = try b.memory.take([]f32, params.len);
+        for (exact, params) |*o, *p| {
+            o.* = try b.memory.take(f32, p.w.len);
+            @memcpy(o.*, p.w);
+        }
+        const rounding = try b.memory.take(f64, params.len);
+        @memset(rounding, 0);
+        for ([_]u32{ 0, 0x5bd1e995 }) |way| {
+            for (params, exact) |*p, from| {
+                @memset(p.g, 0);
+                for (p.w, from, 0..) |*w, x, i| w.* = kernels.fromBrain(kernels.spread(x, @as(u32, @intCast(i)) +% way));
+            }
+            try again.run();
+            for (rounding, params, before) |*sum, *p, right| {
+                for (p.g, right) |x, y| sum.* += (@as(f64, x) - y) * (@as(f64, x) - y) / 2;
+            }
+        }
+        var length: f64 = 0;
+        var off: f64 = 0;
+        var moved: f64 = 0;
+        for (params, before, rounding, 0..) |*p, right, rounded, i| {
+            const g = try b.memory.take(f32, p.g.len);
+            try engine.gradient(i, g);
+            var own_off: f64 = 0;
+            var own: f64 = 0;
+            for (g, right) |x, y| {
+                own_off += (@as(f64, x) - y) * (@as(f64, x) - y);
+                own += @as(f64, y) * y;
+            }
+            off += own_off;
+            length += own;
+            moved += rounded;
+            const is = @sqrt(own_off / own);
+            const may = @sqrt(rounded / own);
+            if (is < 0.06) continue;
+            const bad = !(is < 0.008 + 2 * may);
+            if (bad or b.print) std.debug.print("  {s}: the gradient of {s} {d} is off by {e:.1}; rounding the weights alone makes {e:.1}{s}\n", .{ name, p.name, i, is, may, if (bad) ": WRONG" else "" });
+            if (bad) b.failed = true;
+        }
+        length = @sqrt(length);
+        try b.compare("  length of the gradient", &.{@floatCast(@sqrt(try engine.square()))}, &.{@floatCast(length)}, 0.02);
+        const good = @sqrt(off) / length < 0.008 + 2 * @sqrt(moved) / length;
+        if (b.print or !good) std.debug.print("    {d} gradients, off by {e:.1} of their length; rounding the weights alone makes {e:.1}\n", .{ params.len, @sqrt(off) / length, @sqrt(moved) / length });
+        if (!good) b.failed = true;
+    }
     fn whole(b: *Bench, name: []const u8, what: model_test.Case) !void {
         var c = what;
         if (c.judged) c.learn.judge = model_test.judge;
@@ -658,61 +718,18 @@ pub const Bench = struct {
         if (b.print) std.debug.print("  {s}: loss {d:.5} here, {d:.5} on the card\n", .{ name, want, plain });
         try b.compare("  loss", &.{@floatCast(plain)}, &.{@floatCast(want)}, 3e-3);
         try b.compare("  loss while learning", &.{@floatCast(got)}, &.{@floatCast(taught)}, 3e-3);
-        // How far 16 bits lead away is not the same for all models, nor for
-        // all matrices of one: as a measure, the processor's own gradients
-        // with its weights rounded in two ways.
-        const before = try b.memory.take([]f32, m.params.len);
-        for (before, m.params) |*o, *p| {
-            o.* = try b.memory.take(f32, p.g.len);
-            @memcpy(o.*, p.g);
-            @memset(p.g, 0);
-        }
         const first = try b.memory.take(f32, m.params[0].w.len);
         @memcpy(first, m.params[0].w);
-        const exact = try b.memory.take([]f32, m.params.len);
-        for (exact, m.params) |*o, *p| {
-            o.* = try b.memory.take(f32, p.w.len);
-            @memcpy(o.*, p.w);
-        }
-        const rounding = try b.memory.take(f64, m.params.len);
-        @memset(rounding, 0);
-        for ([_]u32{ 0, 0x5bd1e995 }) |way| {
-            for (m.params, exact) |*p, from| {
-                @memset(p.g, 0);
-                for (p.w, from, 0..) |*w, x, i| w.* = kernels.fromBrain(kernels.spread(x, @as(u32, @intCast(i)) +% way));
+        const Again = struct {
+            both: *const Both,
+            m: *model.Model(f32),
+            line: *const model.Line,
+            learn: *const model.Learn,
+            pub fn run(o: *const @This()) !void {
+                _ = try o.both.train(o.m, o.line, o.learn);
             }
-            _ = try both.train(m, line, &c.learn);
-            for (rounding, m.params, before) |*sum, *p, right| {
-                for (p.g, right) |x, y| sum.* += (@as(f64, x) - y) * (@as(f64, x) - y) / 2;
-            }
-        }
-        var length: f64 = 0;
-        var off: f64 = 0;
-        var moved: f64 = 0;
-        for (m.params, before, rounding, 0..) |*p, right, rounded, i| {
-            const g = try b.memory.take(f32, p.g.len);
-            try Own.engine.gradient(i, g);
-            var own_off: f64 = 0;
-            var own: f64 = 0;
-            for (g, right) |x, y| {
-                own_off += (@as(f64, x) - y) * (@as(f64, x) - y);
-                own += @as(f64, y) * y;
-            }
-            off += own_off;
-            length += own;
-            moved += rounded;
-            const is = @sqrt(own_off / own);
-            const may = @sqrt(rounded / own);
-            if (is < 0.06) continue;
-            const bad = !(is < 0.008 + 2 * may);
-            if (bad or b.print) std.debug.print("  {s}: the gradient of {s} {d} is off by {e:.1}; rounding the weights alone makes {e:.1}{s}\n", .{ name, p.name, i, is, may, if (bad) ": WRONG" else "" });
-            if (bad) b.failed = true;
-        }
-        length = @sqrt(length);
-        try b.compare("  length of the gradient", &.{@floatCast(@sqrt(try Own.engine.square()))}, &.{@floatCast(length)}, 0.02);
-        const good = @sqrt(off) / length < 0.008 + 2 * @sqrt(moved) / length;
-        if (b.print or !good) std.debug.print("    {d} gradients, off by {e:.1} of their length; rounding the weights alone makes {e:.1}\n", .{ m.params.len, @sqrt(off) / length, @sqrt(moved) / length });
-        if (!good) b.failed = true;
+        };
+        try b.gradients(name, m.params, &Own.engine, &Again{ .both = &both, .m = m, .line = line, .learn = &c.learn });
         // There and back: the first step moves each number by the rate.
         try Own.engine.update(0, &.{ .step = 1, .rate = 0.01, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 });
         try Own.engine.pull(states);
@@ -726,7 +743,7 @@ const S = struct {
     var pool: Pool = .{};
     var memory: Memory = .{};
 };
-fn played(comptime what: fn (*Bench) anyerror!void) !void {
+pub fn played(comptime what: fn (*Bench) anyerror!void) !void {
     try S.pool.start(3);
     defer S.pool.stop();
     defer S.memory.close();

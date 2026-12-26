@@ -353,12 +353,17 @@ inline fn pack(x: f32, y: f32) u32 {
 }
 const low = -3.0e38;
 
+/// Where the segment of a token starts and ends.
+inline fn segmentOf(a: *const Args, token: u32) [2]u32 {
+    return if (a.n[4] != 0) .{ 0, a.n[0] } else at([2]u32, a.p[5])[token];
+}
 /// Mixed values, without writing down who looks at whom. A token sees itself
-/// and those before it in its segment.
+/// and those before it in its segment, or all others.
 /// p: q, k, v [head][token][lanes] in bf16, out f32 [token][head][size], log
 /// f32 [head][token]: the log of the sum of each query, for the way back;
 /// segments [token]{start, end}.
-/// n: tokens, heads, heads that share a head of keys, size of a head.
+/// n: tokens, heads, heads that share a head of keys, size of a head, 1 when
+/// all see all: then segments are not read.
 /// f0: factor of the scores.
 inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Shared) void {
     const keys = 32;
@@ -372,16 +377,17 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
     const head = group / tiles;
     const line = 2 * @as(u64, n) * lanes;
     const from_keys = head / a.n[2] * line;
-    const segments = at([2]u32, a.p[5]);
+    const all = a.n[4] != 0;
     const mine = row0 + t / 32 * 16 + lane / 4;
-    const start = [2]u32{ segments[@min(mine, n - 1)][0], segments[@min(mine + 8, n - 1)][0] };
+    const start = [2]u32{ segmentOf(a, @min(mine, n - 1))[0], segmentOf(a, @min(mine + 8, n - 1))[0] };
+    const end = if (all) n else @min(n, row0 + high);
     var out: [lanes / 8][4]f32 = @splat(@splat(0));
     var most: [2]f32 = .{ low, low };
     var sum: [2]f32 = .{ 0, 0 };
 
     bringRows(high, lanes, t, a.p[0] + head * line, row0, n, 0, s);
-    var key = segments[row0][0] / 16 * 16;
-    while (key < @min(n, row0 + high)) : (key += keys) {
+    var key = segmentOf(a, row0)[0] / 16 * 16;
+    while (key < end) : (key += keys) {
         bringRows(keys, lanes, t, a.p[1] + from_keys, key, n, k_at, s);
         bringRows(keys, lanes, t, a.p[2] + from_keys, key, n, v_at, s);
         wait();
@@ -393,7 +399,7 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
         var top = most;
         inline for (range(4)) |m| inline for (range(4)) |i| {
             const column = key + m * 8 + Hold.c(lane, i)[1];
-            const seen = column >= start[i >> 1] and column <= mine + (i >> 1) * 8 and column < n;
+            const seen = column >= start[i >> 1] and (all or column <= mine + (i >> 1) * 8) and column < n;
             c[m][i] = if (seen) c[m][i] * a.f[0] else low;
             top[i >> 1] = @max(top[i >> 1], c[m][i]);
         };
@@ -462,9 +468,9 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     const row0 = group % tiles * high;
     const own = group / tiles;
     const line = 2 * @as(u64, n) * lanes;
-    const segments = at([2]u32, a.p[5]);
+    const all = a.n[4] != 0;
     const mine = row0 + t / 32 * 16 + lane / 4;
-    const segment = [2][2]u32{ segments[@min(mine, n - 1)], segments[@min(mine + 8, n - 1)] };
+    const segment = [2][2]u32{ segmentOf(a, @min(mine, n - 1)), segmentOf(a, @min(mine + 8, n - 1)) };
     var known: [2][2]f32 = undefined;
     if (way == .queries) inline for (range(2)) |q| {
         known[q] = at([2]f32, a.p[4])[@as(u64, own) * n + @min(mine + q * 8, n - 1)];
@@ -476,8 +482,8 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     bringRows(high, lanes, t, a.p[if (way == .queries) 3 else 2] + own * line, row0, n, x2, s);
     var head = if (way == .queries) own else own * a.n[2];
     const last_head = if (way == .queries) own + 1 else head + a.n[2];
-    const from = if (way == .queries) segments[row0][0] / 16 * 16 else row0;
-    const end = if (way == .queries) @min(n, row0 + high) else segments[@min(row0 + high, n) - 1][1];
+    const from = if (all) 0 else if (way == .queries) segmentOf(a, row0)[0] / 16 * 16 else row0;
+    const end = if (all) n else if (way == .queries) @min(n, row0 + high) else segmentOf(a, @min(row0 + high, n) - 1)[1];
     while (head < last_head) : (head += 1) {
         const across = if (way == .queries) head / a.n[2] else head;
         var col = from;
@@ -505,7 +511,7 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
                     const c = m * 8 + lane % 4 * 2 + j;
                     const row = mine + q * 8;
                     const column = col + c;
-                    const seen = row < n and if (way == .queries) column >= segment[q][0] and column <= row else column >= row and column < segment[q][1];
+                    const seen = row < n and if (way == .queries) column >= segment[q][0] and column < n and (all or column <= row) else column < segment[q][1] and (all or column >= row);
                     const k = if (way == .queries) known[q] else [2]f32{ cell(f32, s, about_at + c * 4).*, cell(f32, s, about_at + c * 4 + 2).* };
                     ps[j] = if (seen) kernels.exp(score[m][q * 2 + j] * a.f[0] - k[0]) else 0;
                     ds[j] = ps[j] * (pull[m][q * 2 + j] - k[1]) * a.f[0];

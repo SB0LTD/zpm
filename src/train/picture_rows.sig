@@ -137,7 +137,7 @@ pub const Rows = struct {
                 missing = missing or trigger.len == 0;
                 caption = trigger;
                 r.bare += 1;
-            } else if (trigger.len > 0 and std.ascii.indexOfIgnoreCase(own, trigger) == null) {
+            } else if (trigger.len > 0 and std.ascii.findIgnoreCase(own, trigger) == null) {
                 @memcpy(words[0..trigger.len], trigger);
                 words[trigger.len..][0..2].* = ", ".*;
                 std.mem.copyForwards(u8, words[trigger.len + 2 ..][0..own.len], own);
