@@ -855,7 +855,10 @@ pub const HostFunctionHook = struct {
     final: ?*const fn (ptr: *anyopaque, id: u16, state: *u64, out: *HostResult) Error!void = null,
 };
 
-pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
+pub const CatalogText = enum { description, shared_description, role_name,
+    // SYSTEM_USER: `method:identity` of an authenticated session, else null.
+    system_user,
+    function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
     function_definition,
     // pg_get_function_arg_default (the argument number as `sub`).

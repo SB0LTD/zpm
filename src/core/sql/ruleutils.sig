@@ -29,6 +29,7 @@ const lexer = @import("lexer.sig");
 const value_module = @import("value.sig");
 const numeric = @import("numeric.sig");
 const collation = @import("collation.sig");
+const operator_catalog = @import("operator_catalog.sig");
 const R = @import("ruleutils_types.sig");
 const index_catalog = @import("index_catalog.sig");
 const parser_module = @import("parser.sig");
@@ -288,6 +289,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// when the search path does not find it).
         pub const Composite = struct { oid: u32 = 0, name: Name = .{}, schema: Name = .{}, visible: bool = true };
 
+        /// A user operator: its result type and schema (named when the
+        /// search path does not find it).
+        pub const Operator = struct { result: u32 = 0, schema: []const u8 = "", visible: bool = true };
+
         /// One step of an assignment target (`f4[1].if2`): an array's
         /// element, a slice of it, or a composite's field.
         pub const TargetStep = union(enum) { element, slice, field: Name };
@@ -314,6 +319,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// fields' types (none: casts to one stay outside).
             composite: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *Composite) bool = null,
             composite_field: ?*const fn (ptr: *const anyopaque, oid: u32, index: usize, out: *Column) bool = null,
+            /// A user operator taking exactly (left, right) (none: such
+            /// expressions stay outside).
+            operator: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, left: u32, right: u32, out: *Operator) bool = null,
+            /// Told of each table column the printed query reads (a view's
+            /// dependencies, sql.sig's ViewReads).
+            read: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize) void = null,
+            /// A table column the query reads without a dependency on it,
+            /// which the ALTER TABLE being written for drops or retypes.
+            lost: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize, out: *Lost) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// Text for a session with standard_conforming_strings off
@@ -323,6 +337,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// set_rtable_names made up is marked (generated_alias).
             stored_form: bool = false,
         };
+
+        /// What a lost column is: its number in its table, and its new type
+        /// (0: dropped).
+        pub const Lost = struct { number: usize = 0, retyped: u32 = 0 };
+
+        /// A stored text's reference to a lost column (CheckVarSlotCompatibility
+        /// and CheckScanTuple's errors when it is evaluated, nothing before):
+        /// `pg_catalog."?dropped?column?"(number, row type, entry, column,
+        /// new type, expected type)::expected type`.
+        pub const lost_column = "?dropped?column?";
 
         /// After a made-up alias in a stored text: the alias the entry
         /// had before (empty: none), so a later deparse names the entry
@@ -892,6 +916,47 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .right => if (right_plain) right_ref else null,
                 else => if (left_plain) left_ref else if (right_plain) right_ref else null,
             };
+        }
+
+        /// A table's column behind a column of entry `rte`: the table's
+        /// own, or one of a function's returning its row type; `before`:
+        /// the entry's columns of the functions before that one.
+        const TableColumn = struct { relation: Relation, index: usize, before: usize = 0 };
+
+        fn tableColumn(self: *const Self, rte: *const Rte, column: usize) Error!?TableColumn {
+            switch (rte.kind) {
+                .relation, .old, .new => return .{ .relation = rte.relation, .index = column },
+                .function => {
+                    var funcs: [max_rtfuncs]RtFunc = undefined;
+                    const count = try self.rtFuncs(rte, &funcs);
+                    var before: usize = 0;
+                    for (funcs[0..count]) |f| {
+                        var result: FromFunction = .{};
+                        try self.rtFuncResult(f, &result);
+                        const width = try self.rtFuncWidth(f, &result);
+                        if (column < before + width) return if (result.kind == .rowtype) .{ .relation = result.rowtype, .index = column - before, .before = before } else null;
+                        before += width;
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        /// The table columns column `column` of entry `at` reads (a merged
+        /// USING column reads both operands').
+        fn noteColumn(self: *const Self, scope: *const Scope, at: u8, column: usize) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind == .join) {
+                const part = try self.joinPart(scope, at, column);
+                if (!part.merged) return self.noteColumn(scope, part.side, part.column);
+                try self.noteColumn(scope, rte.left, part.column);
+                return self.noteColumn(scope, rte.right, part.right_column);
+            }
+            const read = (try self.tableColumn(rte, column)) orelse return;
+            if (self.env.read) |note| note(self.env.ptr, &read.relation, read.index);
+            var lost: Lost = .{};
+            if (self.env.lost) |find| if (find(self.env.ptr, &read.relation, read.index, &lost)) return error.UnsupportedStatement;
         }
 
         // ---- column names (set_using_names, set_relation_column_names) --
@@ -1467,6 +1532,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         break :blk scratch.slice();
                     } else "current_user",
                     .session_user => "session_user",
+                    .system_user => "system_user",
                     .greatest => "greatest",
                     .least => "least",
                     .array_constructor => "array",
@@ -1677,10 +1743,30 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.expr(scope, n.b);
             const left = typeOf(self.node(n.a));
             const right = typeOf(self.node(n.b));
-            const signature = R.operator(name, left, right) orelse return self.anyConcat(n, name, left, right);
+            const signature = R.operator(name, left, right) orelse {
+                if (self.userOperator(n, name, left, right)) |op| {
+                    n.integer = user_call;
+                    return setType(n, op.result, -1);
+                }
+                return self.anyConcat(n, name, left, right);
+            };
             try self.coerce(&n.a, signature.args[0], -1);
             try self.coerce(&n.b, signature.args[1], -1);
             try setType(n, signature.result, -1);
+        }
+
+        /// A user operator taking exactly these types.
+        fn userOperator(self: *const Self, n: *const ast.Node, name: []const u8, left: u32, right: u32) ?Operator {
+            const find = self.env.operator orelse return null;
+            var found: Operator = .{};
+            const schema = if (n.op == .user_operator and n.qualifier.len != 0) self.ident(n.qualifier) else null;
+            return if (find(self.env.ptr, if (schema) |*q| q.slice() else null, name, left, right, &found)) found else null;
+        }
+
+        /// The symbol of a `.user_operator` node, as written.
+        fn writtenOperator(self: *const Self, n: *const ast.Node) Error![]const u8 {
+            if (n.text.start == 0 or n.text.start - 1 + n.text.len > self.source.len) return error.UnsupportedStatement;
+            return self.source[n.text.start - 1 ..][0..n.text.len];
         }
 
         /// textanycat / anytextcat (text || anynonarray, anynonarray ||
@@ -1788,6 +1874,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         },
                         else => {},
                     };
+                    if (n.op == .user_operator) {
+                        try self.expr(scope, n.a);
+                        try self.expr(scope, n.b);
+                        const op = self.userOperator(n, try self.writtenOperator(n), typeOf(self.node(n.a)), typeOf(self.node(n.b))) orelse return error.UnsupportedStatement;
+                        n.integer = user_call;
+                        return setType(n, op.result, -1);
+                    }
                     try self.binaryOperator(scope, id, try opName(n));
                 },
                 .unary => {
@@ -2073,6 +2166,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (member == none) return error.UnsupportedStatement;
                 return .{ .name = name, .oid = typeOf(self.node(member)), .typmod = typmodOf(self.node(member)) };
             }
+            if (inner.kind == .function and self.keywordsCall(inner)) {
+                for (@import("json_sets.sig").keyword_fields) |field| if (types.same(field.name, name)) return .{ .name = field.name, .oid = types.typeOid(types.dataTypeOf(field.ty)) };
+                return error.UnsupportedStatement;
+            }
             if (inner.kind != .column) return error.UnsupportedStatement;
             var inner_scope: Scope = .{};
             try self.blockScope(block, level_scope, rte.kind == .cte or !reachesLevel(&level_scope.block.?.items[rte.item]), &inner_scope);
@@ -2082,6 +2179,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             // The column itself comes from another subquery or CTE.
             return self.recordField(&inner_scope, output, name, scratch);
+        }
+
+        /// pg_get_keywords(): a record of its OUT parameters.
+        fn keywordsCall(self: *const Self, n: *const ast.Node) bool {
+            if (n.b != none or n.star or n.distinct or n.c != none or n.window != none or n.name.quoted) return false;
+            if (n.qualifier.len != 0 and !types.same(self.ident(n.qualifier).slice(), "pg_catalog")) return false;
+            return types.same(self.ident(n.name).slice(), "pg_get_keywords");
         }
 
         fn entryField(self: *const Self, scope: *const Scope, at: u8, name: []const u8, scratch: *Name) Error!Column {
@@ -2353,10 +2457,49 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, chosen.result, -1);
         }
 
+        /// A lost column's reference (lost_column), without its cast.
+        fn lostCall(self: *const Self, n: *const ast.Node) bool {
+            return n.kind == .function and n.func == .none and n.name.quoted and n.b != none and std.mem.eql(u8, self.ident(n.name).slice(), lost_column);
+        }
+
+        /// A lost column's reference, with or without its cast.
+        fn lostReference(self: *const Self, n: *const ast.Node) ?*const ast.Node {
+            if (self.lostCall(n)) return n;
+            return if (n.kind == .cast and self.lostCall(self.node(n.a))) self.node(n.a) else null;
+        }
+
+        /// Argument `index` of a lost column's reference.
+        fn lostArgument(self: *const Self, call: *const ast.Node, index: usize) Error!Name {
+            var item = call.b;
+            for (0..index) |_| {
+                if (item == none) return error.UnsupportedStatement;
+                item = self.node(item).next;
+            }
+            // Coerced to text or not: a string constant.
+            while (item != none and self.node(item).kind == .cast) item = self.node(item).a;
+            if (item == none or self.node(item).kind != .text_literal) return error.UnsupportedStatement;
+            const raw = self.node(item).text;
+            var out: Name = .{};
+            if (raw.len > out.bytes.len) return error.UnsupportedStatement;
+            lexer.decodeQuoted(self.source, raw, &out.bytes);
+            out.len = raw.len;
+            return out;
+        }
+
+        /// `x IS DOCUMENT` (XmlExpr IS_DOCUMENT): a postfix test.
+        fn documentTest(n: *const ast.Node) bool {
+            return n.func == .xml_call and n.name.len == 0 and n.integer == @intFromEnum(ast.XmlFn.is_document);
+        }
+
+        fn postfixTest(n: *const ast.Node) bool {
+            return n.func == .is_json or documentTest(n);
+        }
+
         /// SQL-syntax niladic functions (SQLValueFunction).
         fn valueFunction(self: *const Self, n: *const ast.Node) ?u32 {
             if (n.b != none or n.star) return null;
             if (n.func == .current_database or n.func == .current_schema or n.func == .current_user or n.func == .session_user) return R.NAME;
+            if (n.func == .system_user) return R.TEXT;
             if (n.func != .none) return null;
             const name = self.ident(n.name);
             if (n.qualifier.len != 0 or n.name.quoted) return null;
@@ -2505,7 +2648,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .coalesce, .nullif => true,
                 .function => switch (n.func) {
                     .greatest, .least => true,
-                    .none, .current_database, .current_schema, .current_user, .session_user, .pg_collation_for, .btrim, .ltrim, .rtrim, .strpos => n.window == none,
+                    .none, .current_database, .current_schema, .current_user, .session_user, .system_user, .pg_collation_for, .btrim, .ltrim, .rtrim, .strpos => n.window == none,
                     else => false,
                 },
                 else => false,
@@ -2627,8 +2770,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 _ = try self.syntaxFunction(scope, id, kind);
                 return;
             }
+            if (self.lostCall(n)) return setType(n, R.TEXT, -1);
             if (n.func == .json_constructor) return self.jsonConstructor(scope, id);
             if (n.func == .is_json) return self.jsonIsPredicate(scope, id);
+            if (documentTest(n)) {
+                if (n.b == none or self.node(n.b).next != none) return error.UnsupportedStatement;
+                try self.expr(scope, n.b);
+                try self.coerce(&n.b, R.XML, -1);
+                return setType(n, R.BOOL, -1);
+            }
             if (self.jsonAggregateKind(n)) |object| return self.jsonAggregate(scope, id, object);
             if (self.merge_returning and n.func == .none and n.qualifier.len == 0 and n.b == none and types.same(self.ident(n.name).slice(), "merge_action")) {
                 // MergeSupportFunc.
@@ -2711,6 +2861,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExpr(scope, id),
                 else => return error.UnsupportedStatement,
             }
+            if (self.keywordsCall(n)) return setType(n, R.RECORD, -1);
             // transformAggregateCall: DISTINCT, ORDER BY, WITHIN GROUP and
             // FILTER belong to aggregates only.
             const modified = n.distinct or n.c != none or n.order != none;
@@ -3580,7 +3731,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 switch (n.kind) {
                     .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     // A JsonIsPredicate is simple where a NullTest is.
-                    .function => if (n.func != .is_json) return n.func != .array_any,
+                    .function => if (!postfixTest(n)) return n.func != .array_any,
                     .at_zone => return true,
                     .field_select => return true,
                     .coalesce, .nullif, .case_expr => return true,
@@ -3616,7 +3767,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                                     else => false,
                                 };
                             } else return false,
-                            .function => return !isImplicit(p) and p.func != .is_json,
+                            .function => return !isImplicit(p) and !postfixTest(p),
                             .coalesce, .nullif, .case_expr, .when_arm => return true,
                             .cast => return false,
                             else => return false,
@@ -3628,11 +3779,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // BooleanTest, DistinctExpr.
                 switch (n.kind) {
                     .binary, .like, .unary, .scalar_subquery, .exists_subquery, .in_subquery, .test_op => {},
-                    .function => if (n.func != .is_json) return false,
+                    .function => if (!postfixTest(n)) return false,
                     else => return false,
                 }
                 return switch (p.kind) {
-                    .function => p.func != .array_any and p.func != .is_json,
+                    .function => p.func != .array_any and !postfixTest(p),
                     .cast => false,
                     .and_op, .or_op, .not_op, .coalesce, .nullif, .case_expr, .when_arm => true,
                     else => false,
@@ -3729,7 +3880,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (!self.flags.paren) try self.out.byte('(');
                         try self.exprParen(n.a, true, id);
                         try self.add(" ");
-                        try self.add(if (n.kind == .like) try likeName(n) else if (n.op == .is_distinct) "IS DISTINCT FROM" else if (n.op == .is_not_distinct) "IS NOT DISTINCT FROM" else try opName(n));
+                        if (n.kind == .binary and n.integer == user_call) {
+                            // generate_operator_name.
+                            const written = if (n.op == .user_operator) try self.rules.writtenOperator(n) else try opName(n);
+                            const op = self.rules.userOperator(n, written, typeOf(self.node(n.a)), typeOf(self.node(n.b))) orelse return error.UnsupportedStatement;
+                            if (op.visible) try self.add(written) else {
+                                try self.add("OPERATOR(");
+                                try self.quote(op.schema);
+                                try self.add(".");
+                                try self.add(written);
+                                try self.add(")");
+                            }
+                        } else try self.add(if (n.kind == .like) try likeName(n) else if (n.op == .is_distinct) "IS DISTINCT FROM" else if (n.op == .is_not_distinct) "IS NOT DISTINCT FROM" else try opName(n));
                         try self.add(" ");
                         try self.exprParen(n.b, true, id);
                         if (!self.flags.paren) try self.out.byte(')');
@@ -4033,9 +4195,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 if (n.integer == syntax_call) if (self.rules.syntaxKind(n)) |kind| return self.syntaxText(n, kind);
+                if (self.rules.lostCall(n)) return self.lostText(n, null);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
                 if (n.func == .json_constructor) return self.jsonConstructorText(id);
                 if (n.func == .is_json) return self.jsonIsText(id);
+                if (documentTest(n)) {
+                    if (!self.flags.paren) try self.out.byte('(');
+                    try self.exprParen(n.b, false, id);
+                    try self.add(" IS DOCUMENT");
+                    if (!self.flags.paren) try self.out.byte(')');
+                    return;
+                }
                 if (self.rules.jsonAggregateKind(n)) |object| return self.jsonAggregateText(id, object);
                 switch (n.func) {
                     .xmlconcat, .xmlelement, .xmlforest, .xmlpi, .xmlroot, .xmlparse, .xmlserialize => return self.xmlExprText(id),
@@ -4048,6 +4218,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         .current_database => "CURRENT_CATALOG",
                         .current_schema => "CURRENT_SCHEMA",
                         .session_user => "SESSION_USER",
+                        .system_user => "SYSTEM_USER",
                         .current_user => blk: {
                             const name = self.rules.ident(n.name);
                             break :blk if (types.same(name.slice(), "current_role")) "CURRENT_ROLE" else if (types.same(name.slice(), "user")) "USER" else "CURRENT_USER";
@@ -4499,8 +4670,71 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             /// FuncExpr / RelabelType casts: an implicit cast shows only
             /// its argument unless the caller wants implicit casts shown.
+            /// A lost column's reference as get_variable prints the column
+            /// (its name again; a dropped one has none), or as stored.
+            fn lostText(self: *Printer, n: *const ast.Node, attname: ?*Name) Error!void {
+                const call_node = self.rules.lostReference(n).?;
+                var parts: [6]Name = undefined;
+                for (&parts, 0..) |*part, index| part.* = try self.rules.lostArgument(call_node, index);
+                if (self.rules.env.stored_form) {
+                    try self.add("pg_catalog.\"" ++ lost_column ++ "\"(");
+                    for (&parts, 0..) |*part, index| {
+                        if (index != 0) try self.add(", ");
+                        try self.out.literal(part.slice(), false);
+                    }
+                    try self.add(")");
+                    if (n.kind != .cast) return;
+                    try self.add("::");
+                    return formatType(typeOf(n), castTypmod(n), self.out);
+                }
+                if (self.varprefix and parts[2].len != 0) {
+                    try self.quote(parts[2].slice());
+                    try self.out.byte('.');
+                }
+                var shown: Name = parts[3];
+                if (parts[4].len == 0) {
+                    shown.len = lost_column.len;
+                    @memcpy(shown.bytes[0..shown.len], lost_column);
+                }
+                try self.quote(shown.slice());
+                if (attname) |out| out.* = shown;
+            }
+
+            /// The column of table `rel` a reference reads; `at`, `column`:
+            /// its entry. True when the reference was written as a lost
+            /// column's.
+            fn lostVariable(self: *Printer, scope: *const Scope, at: u8, column: usize) Error!bool {
+                const find = self.rules.env.lost orelse return false;
+                const entry = &scope.rtes[at];
+                const read = (try self.rules.tableColumn(entry, column)) orelse return false;
+                var lost: Lost = .{};
+                if (!find(self.rules.env.ptr, &read.relation, read.index, &lost)) return false;
+                var name: Name = .{};
+                try self.rules.columnName(scope, at, column, &name);
+                const expected = self.rules.env.column(self.rules.env.ptr, &read.relation, read.index);
+                if (expected.oid == 0) return error.UnsupportedStatement;
+                // The number is in the entry's row: a function's follow
+                // those of the functions before it.
+                try self.add("pg_catalog.\"" ++ lost_column ++ "\"('");
+                try self.out.number(@intCast(read.before + lost.number));
+                try self.add("', ");
+                try self.out.literal(if (entry.kind == .relation) read.relation.name else "record", false);
+                try self.add(", ");
+                try self.out.literal(displayName(entry), false);
+                try self.add(", ");
+                try self.out.literal(name.slice(), false);
+                try self.add(", '");
+                if (lost.retyped != 0) try formatType(lost.retyped, -1, self.out);
+                try self.add("', '");
+                try formatType(expected.oid, -1, self.out);
+                try self.add("')::");
+                try formatType(expected.oid, expected.typmod, self.out);
+                return true;
+            }
+
             fn cast(self: *Printer, id: u16, show_implicit: bool) Error!void {
                 const n = self.node(id);
+                if (self.rules.lostReference(n) != null) return self.lostText(n, null);
                 if (n.distinct and !show_implicit) return self.exprParen(n.a, false, id);
                 if (n.flat_record_cast) {
                     // ROW(...) made a composite type's value.
@@ -4665,11 +4899,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var column: usize = n.column;
                 while (scope.rtes[at].kind == .join) {
                     const source = (try self.rules.joinSource(scope, at, column)) orelse {
+                        if (self.rules.env.read != null or self.rules.env.lost != null) try self.rules.noteColumn(scope, at, column);
                         try self.rules.columnName(scope, at, column, attname);
                         return self.quote(attname.slice());
                     };
                     at = source.rte;
                     column = source.column;
+                }
+                if (self.rules.env.read != null) try self.rules.noteColumn(scope, at, column);
+                if (try self.lostVariable(scope, at, column)) {
+                    // Printed as an expression: it needs its column's name.
+                    attname.* = .{};
+                    return;
                 }
                 if (self.varprefix) {
                     try self.quote(displayName(&scope.rtes[at]));
@@ -5194,6 +5435,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             } else if (n.kind == .column) {
                 try printer.variable(n, &scratch);
                 attname = scratch.slice();
+            } else if (self.lostReference(n) != null and !self.env.stored_form) {
+                try printer.lostText(n, &scratch);
+                attname = scratch.slice();
             } else {
                 try printer.expr(id, true);
                 attname = if (col_names_visible) null else "?column?";
@@ -5274,6 +5518,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.fromNode(printer, block, scope, rte.right);
             if (paren_right) try printer.out.byte(')');
             if (merged) {
+                // Both operands' columns are read; a lost one has no form
+                // here (the ALTER refuses).
+                if (self.env.read != null or self.env.lost != null) for (0..rte.using_count) |k| try self.noteColumn(scope, at, k);
                 // The names set_using_names assigned.
                 try printer.add(" USING (");
                 for (scope.using_names[rte.using_first..][0..rte.using_count], 0..) |*name, position| {
@@ -5954,6 +6201,183 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = owner.old_new };
             try printer.expr(root, false);
         }
+
+        /// A column as nodeToString's VAR names it.
+        pub const Attribute = struct { number: usize = 0, collation: u32 = 0 };
+
+        /// nodeToString of a boolean expression over `owner`'s row
+        /// (pg_policy.polqual): built-in operators and AND, OR and NOT over
+        /// columns, text, integer and boolean constants and built-in
+        /// collations; UnsupportedStatement for any other tree.
+        pub fn nodeTree(env: *const Env, pool: *Ast.Pool, source: []const u8, id: u16, owner: Owner, attribute: *const fn (*const Relation, usize) Attribute, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            var scope: Scope = .{};
+            var rte: Rte = .{ .relation = owner.relation, .width = owner.relation.width };
+            const length = @min(owner.relation.name.len, config.name_bytes);
+            @memcpy(rte.refname.bytes[0..length], owner.relation.name[0..length]);
+            rte.refname.len = length;
+            try addRte(&scope, rte);
+            var root = id;
+            try self.expr(&scope, root);
+            try self.coerceBool(&root);
+            const tree: Tree = .{ .rules = &self, .scope = &scope, .attribute = attribute, .out = out };
+            _ = try tree.node(root);
+        }
+
+        const Tree = struct {
+            rules: *const Self,
+            scope: *const Scope,
+            attribute: *const fn (*const Relation, usize) Attribute,
+            out: *Out,
+
+            const Collated = struct { oid: u32 = 0, state: collation.State = .none };
+
+            /// " :name value".
+            fn field(self: *const Tree, name: []const u8, value: i64) Error!void {
+                try self.out.add(" :");
+                try self.out.add(name);
+                try self.out.byte(' ');
+                try self.out.number(value);
+            }
+
+            fn node(self: *const Tree, id: u16) Error!Collated {
+                const n = self.rules.node(id);
+                if (!n.collate_clause) return self.bare(id);
+                const oid = switch (try self.rules.collationRef(n)) {
+                    .builtin => |index| collation.oids[index],
+                    .named => return error.UnsupportedStatement,
+                };
+                try self.out.add("{COLLATEEXPR :arg ");
+                _ = try self.bare(id);
+                try self.field("collOid", oid);
+                try self.out.add(" :location -1}");
+                return .{ .oid = oid, .state = .explicit };
+            }
+
+            fn bare(self: *const Tree, id: u16) Error!Collated {
+                const n = self.rules.node(id);
+                const oid = typeOf(n);
+                switch (n.kind) {
+                    .column => {
+                        if (n.star or n.level != 0 or n.relation != 0) return error.UnsupportedStatement;
+                        const relation = &self.scope.rtes[0].relation;
+                        const attribute = self.attribute(relation, n.column);
+                        try self.out.add("{VAR :varno 1");
+                        try self.field("varattno", @intCast(attribute.number));
+                        try self.field("vartype", oid);
+                        try self.field("vartypmod", typmodOf(n));
+                        try self.field("varcollid", attribute.collation);
+                        try self.out.add(" :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1");
+                        try self.field("varattnosyn", @intCast(attribute.number));
+                        try self.out.add(" :location -1}");
+                        return .{ .oid = attribute.collation, .state = if (attribute.collation != 0) .implicit else .none };
+                    },
+                    .text_literal => return self.text(n, oid),
+                    // 'x'::text is a constant of the type (coerce_type).
+                    .cast => {
+                        if (oid != R.TEXT or n.typmod >= 0 or n.a == none or self.rules.node(n.a).kind != .text_literal) return error.UnsupportedStatement;
+                        return self.text(self.rules.node(n.a), oid);
+                    },
+                    .int_literal => {
+                        if (oid != R.INT4) return error.UnsupportedStatement;
+                        try self.word(oid, 4, @bitCast(n.integer));
+                        return .{};
+                    },
+                    .bool_literal => {
+                        try self.word(oid, 1, @intFromBool(n.boolean));
+                        return .{};
+                    },
+                    .binary => {
+                        const name = try opName(n);
+                        const left = typeOf(self.rules.node(n.a));
+                        const right = typeOf(self.rules.node(n.b));
+                        const op = for (&operator_catalog.operators) |*candidate| {
+                            if (candidate.left == left and candidate.right == right and std.mem.eql(u8, candidate.name, name)) break candidate;
+                        } else return error.UnsupportedStatement;
+                        if (n.integer == user_call) return error.UnsupportedStatement;
+                        // The collations come before the arguments, which
+                        // decide them.
+                        const start = self.out.len;
+                        var merged: collation.Merge = .{};
+                        for ([_]u16{ n.a, n.b }) |arg| {
+                            const found = try self.node(arg);
+                            merged.add(found.oid, found.state) catch return error.UnsupportedStatement;
+                        }
+                        if (merged.state == .conflict) return error.UnsupportedStatement;
+                        self.out.len = start;
+                        const collated = collation.collatable(n.ty);
+                        try self.out.add("{OPEXPR");
+                        try self.field("opno", op.oid);
+                        try self.field("opfuncid", op.function_oid);
+                        try self.field("opresulttype", op.result);
+                        try self.out.add(" :opretset false");
+                        try self.field("opcollid", if (collated) merged.oid else 0);
+                        try self.field("inputcollid", merged.oid);
+                        try self.out.add(" :args (");
+                        _ = try self.node(n.a);
+                        try self.out.byte(' ');
+                        _ = try self.node(n.b);
+                        try self.out.add(") :location -1}");
+                        return if (collated) .{ .oid = merged.oid, .state = merged.state } else .{};
+                    },
+                    .and_op, .or_op => {
+                        try self.out.add(if (n.kind == .and_op) "{BOOLEXPR :boolop and :args (" else "{BOOLEXPR :boolop or :args (");
+                        try self.chain(id, n.kind);
+                        try self.out.add(") :location -1}");
+                        return .{};
+                    },
+                    .not_op => {
+                        try self.out.add("{BOOLEXPR :boolop not :args (");
+                        _ = try self.node(n.a);
+                        try self.out.add(") :location -1}");
+                        return .{};
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+
+            /// makeAndExpr / makeOrExpr: a chain is flat on its left.
+            fn chain(self: *const Tree, id: u16, kind: ast.NodeKind) Error!void {
+                const n = self.rules.node(id);
+                if (self.rules.node(n.a).kind == kind) try self.chain(n.a, kind) else _ = try self.node(n.a);
+                try self.out.byte(' ');
+                _ = try self.node(n.b);
+            }
+
+            /// A by-value constant: its Datum's eight bytes.
+            fn word(self: *const Tree, oid: u32, size: i64, value: u64) Error!void {
+                try self.out.add("{CONST");
+                try self.field("consttype", oid);
+                try self.out.add(" :consttypmod -1 :constcollid 0");
+                try self.field("constlen", size);
+                try self.out.add(" :constbyval true :constisnull false :location -1");
+                try self.field("constvalue", size);
+                try self.bytes(std.mem.asBytes(&std.mem.nativeToLittle(u64, value)), &.{});
+            }
+
+            /// A text constant: a varlena, its length word first.
+            fn text(self: *const Tree, n: *const ast.Node, oid: u32) Error!Collated {
+                if (oid != R.TEXT) return error.UnsupportedStatement;
+                var buffer: [256]u8 = undefined;
+                if (n.text.len > buffer.len) return error.UnsupportedStatement;
+                lexer.decodeQuoted(self.rules.source, n.text, buffer[0..n.text.len]);
+                const size: u32 = @intCast(n.text.len + 4);
+                try self.out.add("{CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1");
+                try self.field("constvalue", size);
+                try self.bytes(std.mem.asBytes(&std.mem.nativeToLittle(u32, size << 2)), buffer[0..n.text.len]);
+                return .{ .oid = collation.default_oid, .state = .implicit };
+            }
+
+            /// outDatum: each byte a signed number.
+            fn bytes(self: *const Tree, head: []const u8, rest: []const u8) Error!void {
+                try self.out.add(" [ ");
+                for ([_][]const u8{ head, rest }) |part| for (part) |c| {
+                    try self.out.number(@as(i8, @bitCast(c)));
+                    try self.out.byte(' ');
+                };
+                try self.out.add("]}");
+            }
+        };
 
         /// The OLD / NEW entries of a rule action's range table: reached
         /// by their names only (transformRuleStmt adds them to the

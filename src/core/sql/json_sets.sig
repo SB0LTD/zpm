@@ -33,6 +33,8 @@ pub const SetFn = enum(u8) {
     /// jsonb_populate_record_valid(anyelement, jsonb) -> boolean: whether
     /// populate_record succeeds, its field errors caught softly.
     jsonb_populate_record_valid,
+    /// pg_get_keywords() in a select list (in FROM: Series.keywords).
+    pg_get_keywords,
     _,
 };
 
@@ -44,6 +46,7 @@ const names = [_][]const u8{
     "jsonb_populate_record", "jsonb_populate_recordset", "json_populate_record", "json_populate_recordset",
     "string_to_table",
     "jsonb_populate_record_valid",
+    "pg_get_keywords",
 };
 
 pub fn lookup(name: []const u8) ?SetFn {
@@ -68,8 +71,16 @@ pub fn of(n: *const ast.Node) SetFn {
 
 /// Output columns: `value` (OUT value), `key_value` (OUT key, OUT value),
 /// `named` (one column named after the function or the alias), `coldef`
-/// (a column definition list), `composite` (the base argument's type).
-pub const Shape = enum { value, key_value, named, coldef, composite };
+/// (a column definition list), `composite` (the base argument's type),
+/// `keywords` (pg_get_keywords' OUT parameters).
+pub const Shape = enum { value, key_value, named, coldef, composite, keywords };
+
+/// pg_get_keywords' OUT parameters.
+pub const keyword_fields = [_]struct { name: []const u8, ty: ast.Type }{
+    .{ .name = "word", .ty = .text },        .{ .name = "catcode", .ty = .pg_internal_char },
+    .{ .name = "barelabel", .ty = .boolean }, .{ .name = "catdesc", .ty = .text },
+    .{ .name = "baredesc", .ty = .text },
+};
 
 pub fn shape(f: SetFn) Shape {
     return switch (f) {
@@ -77,6 +88,7 @@ pub fn shape(f: SetFn) Shape {
         .jsonb_each, .jsonb_each_text, .json_each, .json_each_text => .key_value,
         .jsonb_object_keys, .json_object_keys, .string_to_table => .named,
         .jsonb_to_record, .jsonb_to_recordset, .json_to_record, .json_to_recordset => .coldef,
+        .pg_get_keywords => .keywords,
         else => .composite,
     };
 }
@@ -199,6 +211,26 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             return .{ .record = out };
         }
 
+        /// pg_get_keywords() in a select list: each word as a record.
+        noinline fn keywordRecords(ctx: *const E.Context, sink: anytype) Error!void {
+            const list = @import("keywords.sig");
+            for (&list.words) |entry| {
+                try checkpoint(ctx);
+                const keyword: list.Keyword = .of(entry);
+                const cells = [keyword_fields.len]V.Cell{
+                    try textCell(keyword.word),           .{ .pg_internal_char = keyword.category },
+                    .{ .boolean = keyword.bare_label },   try textCell(keyword.categoryText()),
+                    try textCell(keyword.labelText()),
+                };
+                var out: V.Text = .{};
+                var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+                for (&keyword_fields, &cells) |*field, *cell| try builder.append(types.dataTypeOf(field.ty), -1, cell);
+                try Io.finishRecord(&builder, ctx.session);
+                const record: V.Cell = .{ .record = out };
+                if (!try sink.row(sink.context, &record)) return;
+            }
+        }
+
         /// The rows of a call in FROM.
         pub fn produce(ctx: *const E.Context, call: *const ast.Node, columns: Columns, sink: Sink) Error!void {
             const f = of(call);
@@ -235,6 +267,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             switch (shape(f)) {
                 .coldef => return error.UnsupportedStatement,
                 .composite => return compositeValues(ctx, call, f, sink),
+                .keywords => return keywordRecords(ctx, sink),
                 else => {},
             }
             var single: Single = .{ .sink = sink, .ctx = ctx, .pairs = shape(f) == .key_value, .value_type = valueType(f) };

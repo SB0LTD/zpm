@@ -1567,6 +1567,7 @@ pub fn Store(comptime Raw: type) type {
                     if (!self.store.database.connectAllowed(login.oid)) return error.InsufficientPrivilege;
                 }
                 self.engine_session.session_role = login.oid;
+                self.engine_session.authenticated = true;
             }
 
             /// A role's stored password for a wire authenticator

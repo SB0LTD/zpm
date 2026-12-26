@@ -157,7 +157,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     json_table, json_table_passing, json_table_column,
     // Catalog objects (B11 wave 3, catalog_objects.sig): comments and the
     // current / session role (STABLE).
-    obj_description, col_description, shobj_description, current_user, session_user,
+    obj_description, col_description, shobj_description, current_user, session_user, system_user,
     // Discovery (B11 text lane): pg_typeof (the argument's type OID in
     // `integer`, set by the binder) and pg_get_serial_sequence.
     pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,
@@ -1029,6 +1029,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
+            /// The bound UPDATE or DELETE reads a system column of its
+            /// target's row (binder systemColumnUse).
+            target_system: bool = false,
             /// Strict NULL record comparisons need a post-binding constant pass.
             discarded_row_constants: bool = false,
             planned_nulls: bool = false,
@@ -1368,6 +1371,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.query_seen = 0;
                 self.limit = .none;
                 self.complex = false;
+                self.target_system = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;

@@ -7503,7 +7503,7 @@ pub fn Parser(comptime config: types.Config) type {
             const niladic = wordIs(self.source, self.current, "current_timestamp") or wordIs(self.source, self.current, "current_date") or
                 wordIs(self.source, self.current, "current_time") or wordIs(self.source, self.current, "localtime") or wordIs(self.source, self.current, "localtimestamp") or
                 (self.mode == .standard and (wordIs(self.source, self.current, "current_user") or wordIs(self.source, self.current, "current_role") or
-                wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "user") or
+                wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "system_user") or wordIs(self.source, self.current, "user") or
                 wordIs(self.source, self.current, "current_catalog") or wordIs(self.source, self.current, "current_schema")));
             if ((self.current.kind == .word and !lexer.reserved(self.current.keyword) and !niladic) or self.current.kind == .quoted_word) {
                 const after = try self.peek();
@@ -7859,9 +7859,11 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.current.kind != .symbol) return error.Syntax;
                     // A user operator may live in any schema (resolved on
                     // the path; round 2, routines lane).
-                    if (self.current.symbol != .user_op) try self.requireCatalogQualifier(qualifier);
                 } else if (self.current.kind != .symbol) break;
-                const symbol = self.current.symbol;
+                // `OPERATOR(s.||)`: another schema's operator is a user
+                // operator whatever its name.
+                const foreign = qualified and self.current.symbol != .user_op and !self.catalogQualifier(op_schema);
+                const symbol = if (foreign) .user_op else self.current.symbol;
                 if (!qualified and (symbol == .like_op or symbol == .not_like_op or symbol == .ilike_op or symbol == .not_ilike_op)) {
                     // ~~ !~~ ~~* !~~*: LIKE / ILIKE at operator precedence.
                     const like_at = self.current.start + 1;
@@ -7935,7 +7937,7 @@ pub fn Parser(comptime config: types.Config) type {
                         else => self.comparisonOp() orelse return error.UndefinedFunction,
                     } else break,
                 };
-                const comparison_op = if (qualified) self.comparisonOp() else null;
+                const comparison_op = if (qualified and !foreign) self.comparisonOp() else null;
                 // The operator's offset (+1; 0 none) for op_error's position.
                 const op_at = self.current.start + 1;
                 const op_len = if (symbol == .user_op) self.current.len else 0;
@@ -8159,6 +8161,12 @@ pub fn Parser(comptime config: types.Config) type {
             if (ident.len > out.len) return null;
             identBytes(source, ident, out);
             return out[0..ident.len];
+        }
+
+        fn catalogQualifier(self: *const Self, name: ast.Ident) bool {
+            var schema: [64]u8 = undefined;
+            const spelling = identText(self.source, name, &schema) orelse return false;
+            return types.same(spelling, "pg_catalog");
         }
 
         fn requireCatalogQualifier(self: *const Self, name: ast.Ident) Error!void {
@@ -9425,7 +9433,7 @@ pub fn Parser(comptime config: types.Config) type {
             const token = self.current;
             inline for (.{ "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp" }) |word| if (wordIs(self.source, token, word)) return true;
             const lparen = lparenNext(try self.peek());
-            inline for (.{ "current_user", "current_role", "session_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
+            inline for (.{ "current_user", "current_role", "session_user", "system_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
             if (wordIs(self.source, token, "collation")) return wordIs(self.source, try self.peek(), "for");
             if (!lparen) return false;
             inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize", "coalesce", "nullif", "greatest", "least" }) |word| if (wordIs(self.source, token, word)) return true;
@@ -9857,11 +9865,16 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // current_user / current_role / session_user / user (B11 wave 3).
                 if (self.mode == .standard and (wordIs(self.source, token, "current_user") or wordIs(self.source, token, "current_role") or
-                    wordIs(self.source, token, "session_user") or wordIs(self.source, token, "user")) and !lparenNext(try self.peek()))
+                    wordIs(self.source, token, "session_user") or wordIs(self.source, token, "system_user") or wordIs(self.source, token, "user")) and !lparenNext(try self.peek()))
                 {
-                    const session = wordIs(self.source, token, "session_user");
+                    const func: ast.Func = if (wordIs(self.source, token, "session_user")) .session_user else if (wordIs(self.source, token, "system_user")) .system_user else .current_user;
                     const name = try self.identifier();
-                    return self.pool.add(.{ .kind = .function, .name = name, .func = if (session) .session_user else .current_user });
+                    return self.pool.add(.{ .kind = .function, .name = name, .func = func });
+                }
+                // Reserved: `system_user()` is 42601.
+                if (self.mode == .standard and wordIs(self.source, token, "system_user") and lparenNext(try self.peek())) {
+                    try self.advance();
+                    return error.Syntax;
                 }
                 // CURRENT_CATALOG (F762) and CURRENT_SCHEMA (F763) without
                 // parentheses: current_database() and current_schema().
