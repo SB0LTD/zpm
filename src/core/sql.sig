@@ -594,6 +594,13 @@ pub fn Database(comptime config: Config) type {
             /// PostgreSQL's extended protocol drops them (PortalRunMulti's
             /// DestRemoteExecute), the simple one sends them.
             rule_rows: bool = false,
+            /// Set for good by an owner that sends the rows a SELECT finished
+            /// before it failed (the PostgreSQL codec); any other result is
+            /// untouched by a failed statement.
+            keep_finished: bool = false,
+            /// How many rows those are, `row_count` being 0: written only
+            /// when a statement fails, and zeroed by the owner that read it.
+            finished_rows: usize = 0,
             column_names: [types.projectionColumns(config)]Name = @splat(.{}),
             column_types: [types.projectionColumns(config)]DataType = @splat(.integer),
             /// Nullability proven by the binder for this result shape.
@@ -4128,8 +4135,11 @@ pub fn Database(comptime config: Config) type {
                     self.session.value_bytes = null;
                 };
                 switch(plan) {
-                    .simple=>|*select| try X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
-                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
+                    .simple=>|*select| X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
+                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query) catch |err| {
+                        db.describeFinished(result, db.detachedEnumSnapshot(self.snapshot));
+                        return err;
+                    },
                     .general=>|root| try X.runQuery(db.tables[0..],self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
@@ -8811,7 +8821,22 @@ pub fn Database(comptime config: Config) type {
                 select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.sorted)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
-            try X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+            X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum) catch |err| {
+                self.describeFinished(output, self.enumSnapshot());
+                return err;
+            };
+        }
+
+        /// The rows a failed SELECT finished (Result.finished_rows) get the
+        /// column identities and enum labels a successful one's get.
+        noinline fn describeFinished(self: *const Self, result: *Result, snap: Snapshot) void {
+            if (result.finished_rows == 0) return;
+            result.row_count = result.finished_rows;
+            defer result.row_count = 0;
+            result.recordIdentities();
+            self.enumResultAt(result, snap) catch {
+                result.finished_rows = 0;
+            };
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
@@ -8873,7 +8898,10 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const committed_only = self.txs[slot].write_len == 0;
             if (comptime @TypeOf(output) == *Result) {
-                try X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
+                X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work) catch |err| {
+                    self.describeFinished(output, self.enumSnapshot());
+                    return err;
+                };
             } else {
                 output.* = try X.observeSelect(self.tables[0..], source, self.workspace.pool(), select, snap, locker, &self.session, committed_only, &work.read_stats, work);
             }
@@ -36396,7 +36424,8 @@ pub fn Database(comptime config: Config) type {
         /// view is read (nothing is stored, so ANALYZE stays cheap and no
         /// other read pays), and of the system catalogs, which initdb
         /// analyzes. A row the WHERE rules out by its relation or column
-        /// name is not computed. Expression indexes have no rows here.
+        /// name is not computed, nor one of a column or index made, or of a
+        /// column retyped, since that ANALYZE.
         noinline fn statisticsRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink) Error!void {
             const role = session_values.role;
             var relations: [K.relation_rows]K.Found = undefined;
@@ -36412,7 +36441,7 @@ pub fn Database(comptime config: Config) type {
                 var members: [config.tables]usize = undefined;
                 const member_count = self.familyMembersIn(relations[0..count], found.slot, &members);
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
-                    if (column.virtual) continue;
+                    if (column.virtual or !stats.hasColumn(S.columnNumber(table, index))) continue;
                     if (view == .pg_stats and self.catalog_objects.columnPrivilegeMask(role, table.oid, index, snapshot) & CO.priv_select == 0) continue;
                     var item: StatColumn = .{
                         .relation = table.oid,
@@ -36431,7 +36460,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (table.relkind != 'p' and (view != .pg_stats or self.catalog_objects.ownsTable(role, table.oid, snapshot))) {
                     const scope = self.catalogScope(session_values, snapshot, pool);
-                    for (table.indexes[0..table.index_count]) |*index| try self.indexExpressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
+                    for (table.indexes[0..table.index_count]) |*index| if (index.oid < stats.analyzed_oids) try self.indexExpressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
                 }
             }
             for (catalog_module.bootstrap_relations) |relation| {
@@ -36779,7 +36808,7 @@ pub fn Database(comptime config: Config) type {
                 if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') continue;
                 if (stats.oid != table.oid or stats.analyze_count == 0) continue;
                 for (&self.catalog_objects.items) |*object| {
-                    if (object.kind != .statistics or object.grantee != table.oid or object.sub == 0 or !O.visible(object, snapshot)) continue;
+                    if (object.kind != .statistics or object.grantee != table.oid or object.sub == 0 or object.oid >= stats.analyzed_oids or !O.visible(object, snapshot)) continue;
                     var members: [config.tables]usize = undefined;
                     const member_count = self.familyMembersIn(relations[0..count], found.slot, &members);
                     for ([_]bool{ false, true }) |inherited| {
@@ -36843,7 +36872,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[parent].oid, snapshot);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             var elements: [CO.statistics_columns]Cell = undefined;
             var count: usize = 0;
             var parts = object.statisticsExpressions();
@@ -37794,7 +37823,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn option(self: *const IndexEntry, position: usize) u8 {
-                return if (self.index) |index| index.options[position] else 0;
+                return if (self.index) |index| index.options[position] & S.Index.shown_options else 0;
             }
 
             fn nullsNotDistinct(self: *const IndexEntry) bool {
@@ -41479,7 +41508,7 @@ pub fn Database(comptime config: Config) type {
                 const state = self.sessionState();
                 const saved_path = state.values.search_path;
                 defer state.values.search_path = saved_path;
-                try state.values.search_path.set(restricted_search_path);
+                try restrictSearchPath(state);
                 return self.fillFromPlan(slot, index, source, create.plan, snap);
             }
             return self.fillFromPlan(slot, index, source, create.plan, snap);
@@ -41488,6 +41517,14 @@ pub fn Database(comptime config: Config) type {
         /// RestrictSearchPath: the search_path of maintenance operations
         /// running user code (materialized view population and refresh).
         const restricted_search_path = "pg_catalog, pg_temp";
+
+        /// The settings are kept first, as before any SET: one a function
+        /// changes meanwhile must not make the restricted path the
+        /// session's when the transaction or a savepoint ends.
+        fn restrictSearchPath(state: *Sess.State) Error!void {
+            try state.preserve();
+            try state.values.search_path.set(restricted_search_path);
+        }
 
         /// check_default_partition_contents for CREATE TABLE ... PARTITION
         /// OF: no row of the parent's DEFAULT partition (or its own
@@ -41658,12 +41695,12 @@ pub fn Database(comptime config: Config) type {
             // security-restricted operation (SetUserIdAndSecContext).
             const saved_role = self.session.role;
             const saved_restricted = self.security_restricted;
-            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
-            self.security_restricted = true;
             // ... with RestrictSearchPath (PostgreSQL 17+).
             const state = self.sessionState();
             const saved_path = state.values.search_path;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
+            self.session.role = self.catalog_objects.owner(self.tables[index].oid, snap);
+            self.security_restricted = true;
             const filled = self.fillFromPlan(slot, index, source, refresh.plan, snap);
             state.values.search_path = saved_path;
             self.session.role = saved_role;
@@ -42589,6 +42626,7 @@ pub fn Database(comptime config: Config) type {
                 .rewritten = rewritten,
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
+            self.carryTableStats(index, alter, rewrite_reason != 0);
             try self.alterRowHistory(slot, source, alter, snap);
             if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
@@ -51808,8 +51846,7 @@ pub fn Database(comptime config: Config) type {
                             // The partitioned table's own (inherited)
                             // statistics: pg_statistic reads its partitions.
                             const stats = self.tableStats(index);
-                            stats.analyze_count +%= 1;
-                            stats.last_analyze_us = (self.session.statement_us orelse if (self.session.clock) |clock| clock() else null) orelse activity.TableStats.never;
+                            stats.analyzed(change_log.first_oid + self.oid_counter, S.attributeCount(table), self.session.statement_us orelse if (self.session.clock) |clock| clock() else null);
                         }
                     }
                 },
@@ -52073,7 +52110,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[owned].oid, snap);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             var ctx = self.evalContext(index.predicate.slice());
             const kept = try E.eval(&ctx, root);
             if (kept != .boolean or !kept.boolean) return error.UnsupportedStatement;
@@ -52127,7 +52164,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.session.role = self.catalog_objects.owner(self.tables[rows].oid, snap);
             self.security_restricted = true;
-            try state.values.search_path.set(restricted_search_path);
+            try restrictSearchPath(state);
             const table = &self.tables[rows];
             var scratch: S.VersionRowScratch = undefined;
             for (0..table.row_high) |row| {
@@ -52374,9 +52411,8 @@ pub fn Database(comptime config: Config) type {
                 if (table.summary.valid) try self.analyzeTable(table);
                 // compute_index_stats: the expressions' statistics.
                 try self.evaluateIndexes(index, null, snap);
-                stats.analyze_count +%= 1;
+                stats.analyzed(change_log.first_oid + self.oid_counter, S.attributeCount(table), now);
                 table.heap_layout |= 0x80;
-                stats.last_analyze_us = now orelse activity.TableStats.never;
                 stats.size = .{};
                 stats.mod_since_analyze = 0;
             }
@@ -54913,7 +54949,11 @@ pub fn Database(comptime config: Config) type {
         /// else first (PostgreSQL's implicit position).
         fn schemaSearchPath(self: *const Self, snap: Snapshot, temp: u32, out: []u32) usize {
             const values = if (self.session_state) |state| &state.values else &self.default_session_state.values;
-            var items = std.mem.splitSequence(u8, values.search_path.slice(), ", ");
+            return self.schemaPathOf(values.search_path.slice(), snap, temp, out);
+        }
+
+        fn schemaPathOf(self: *const Self, search_path: []const u8, snap: Snapshot, temp: u32, out: []u32) usize {
+            var items = std.mem.splitSequence(u8, search_path, ", ");
             var count: usize = 0;
             var temp_listed = false;
             while (items.next()) |raw| {
@@ -59248,10 +59288,24 @@ pub fn Database(comptime config: Config) type {
 
         /// format_procedure: name(argument types), schema-qualified when
         /// the search path does not find it.
+        ///
+        /// PL/pgSQL writes it once, when it compiles the function
+        /// (fn_signature). CREATE FUNCTION's validator compiles it under the
+        /// session's search_path, so a maintenance operation, which runs it
+        /// under its own restricted one, still names it as the session does.
+        /// The validator's result is not used by a trigger (each has its own)
+        /// or a call with an input collation (funccache.c's hash key): those
+        /// are compiled where they first run. RamSQL keeps no compiled
+        /// functions, so it takes the session's path as it is now and does
+        /// not tell a function another session created.
         fn writeRoutineSignature(self: *const Self, writer: *ContextWriter, index: usize) void {
             const routine = &self.objects.routines[index];
+            const state: *const Sess.State = if (self.session_state) |bound| bound else &self.default_session_state;
+            var search_path = state.values.search_path.slice();
+            // restrictSearchPath kept the session's settings in `base`.
+            if (state.tx_snapshot and std.mem.eql(u8, search_path, restricted_search_path) and !compiledAtCall(routine)) search_path = state.base.search_path.slice();
             var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            const count = self.schemaPathOf(search_path, self.seq_snap, 0, &path);
             if (std.mem.indexOfScalar(u32, path[0..count], routine.namespace) == null or self.routineHidden(index, path[0..count], self.seq_snap)) {
                 writer.add(self.namespaceName(routine.namespace));
                 writer.add(".");
@@ -59264,6 +59318,19 @@ pub fn Database(comptime config: Config) type {
                 writer.add(self.signatureTypeName(oid, &type_name) catch "?");
             }
             writer.add(")");
+        }
+
+        /// Whether a call of PL/pgSQL `routine` compiles it apart from
+        /// CREATE FUNCTION's validator: a trigger function, or one whose
+        /// arguments give the call an input collation.
+        fn compiledAtCall(routine: *const RC.Routine) bool {
+            if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) return true;
+            for (routine.args()) |oid| {
+                if (polymorphic.isPolymorphic(oid)) return true;
+                const data_type = types.typeFromOid(oid) orelse continue;
+                if (collation.typeCollation(types.typeOfData(data_type)) != 0) return true;
+            }
+            return false;
         }
 
         const ContextWriter = struct {
@@ -66842,6 +66909,45 @@ pub fn Database(comptime config: Config) type {
             return stats;
         }
 
+        /// ALTER TABLE keeps the relation, and with it its counters and what
+        /// ANALYZE found (a REINDEX's and an ALTER's rebuilt index keep
+        /// theirs as long as they keep their OID): the copy in slot `index`
+        /// goes on from the slot it replaces, which keeps its own for an
+        /// abort. A column of a new type starts without statistics
+        /// (ATExecAlterColumnType: RemoveStatistics); a rewrite forgets the
+        /// sizes written into pg_class (`rewritten`).
+        noinline fn carryTableStats(self: *Self, index: usize, alter: *const B.AlterTable, rewritten: bool) void {
+            const source = &self.tables[alter.table];
+            const copy = &self.tables[index];
+            const stats = &self.table_stats[index];
+            stats.* = self.tableStats(alter.table).*;
+            if (rewritten) {
+                stats.size = .{};
+                stats.pending_slot = 0;
+            }
+            var retyped: [config.columns]bool = @splat(false);
+            if (!retypedColumns(copy, source, alter, &retyped)) return;
+            for (retyped[0..copy.column_count], alter.sources[0..copy.column_count]) |changed, origin| {
+                if (changed) stats.forgetColumn(S.columnNumber(source, origin));
+            }
+        }
+
+        /// Whether another slot holds the current definition of the table in
+        /// slot `index` (ALTER TABLE's copy, or the original after an abort),
+        /// or an earlier one of a dropped table: its counters were carried.
+        fn replacedCopy(self: *const Self, index: usize) bool {
+            const current = struct {
+                fn of(table: *const S.Table) bool {
+                    return table.live and !table.pending_drop and table.dead_csn == 0;
+                }
+            }.of;
+            if (current(&self.tables[index])) return false;
+            for (self.tables[0..], 0..) |*other, position| {
+                if (position != index and other.oid == self.tables[index].oid and (position < index or current(other))) return true;
+            }
+            return false;
+        }
+
         // ---- UPDATE pg_class SET reltuples / relpages ----------------------
 
         /// Ends the relation sizes transaction `slot` wrote under `depth`
@@ -67307,10 +67413,10 @@ pub fn Database(comptime config: Config) type {
             const stats = self.tableStats(index);
             if (indexed) {
                 stats.idx_scan +%= 1;
-                stats.last_idx_scan_us = now;
+                stats.last_idx_scan_us = now orelse activity.TableStats.never;
             } else {
                 stats.seq_scan +%= 1;
-                stats.last_seq_scan_us = now;
+                stats.last_seq_scan_us = now orelse activity.TableStats.never;
                 stats.seq_tup_read +%= @intCast(liveRows(&self.tables[index]));
             }
         }
@@ -67419,7 +67525,7 @@ pub fn Database(comptime config: Config) type {
                     var returned: i64 = 0;
                     for (0..config.tables) |index| {
                         const stats = &self.table_stats[index];
-                        if (stats.oid == 0 or stats.oid != self.tables[index].oid) continue;
+                        if (stats.oid == 0 or stats.oid != self.tables[index].oid or self.replacedCopy(index)) continue;
                         inserted +%= stats.n_tup_ins;
                         updated +%= stats.n_tup_upd;
                         deleted +%= stats.n_tup_del;
@@ -67705,11 +67811,6 @@ pub fn Database(comptime config: Config) type {
             const stats = self.tableStats(index);
             const live: i64 = @intCast(liveRows(table));
             const versions: i64 = @intCast(table.version_used);
-            const stamp = struct {
-                fn of(value: ?i64) Cell {
-                    return if (value) |us| .{ .timestamptz = us } else .null_value;
-                }
-            }.of;
             const settled = struct {
                 fn of(value: i64) Cell {
                     return if (value != activity.TableStats.never) .{ .timestamptz = value } else .null_value;
@@ -67719,9 +67820,9 @@ pub fn Database(comptime config: Config) type {
             const nothing: Cell = .{ .float8 = 0 };
             try sink.add(&.{
                 intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
-                intCell(stats.seq_scan), stamp(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
+                intCell(stats.seq_scan), settled(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
                 if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
-                stamp(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                settled(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
                 intCell(stats.n_tup_ins), intCell(stats.n_tup_upd), intCell(stats.n_tup_del), zero, zero,
                 intCell(live), intCell(@max(versions - live, 0)), intCell(stats.mod_since_analyze), intCell(stats.ins_since_vacuum),
                 settled(stats.last_vacuum_us), .null_value, settled(stats.last_analyze_us), .null_value,

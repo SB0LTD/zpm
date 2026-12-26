@@ -68,11 +68,13 @@ pub fn methodOid(method: Method, hash: bool) u32 {
 }
 
 /// Index.opclasses: a key element's non-default operator class.
-pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, bpchar = 8, _ };
-pub const opclass_count: u8 = 9;
+pub const Opclass = enum(u8) { default = 0, text_pattern = 1, varchar_pattern = 2, bpchar_pattern = 3, jsonb_path = 4, gin_trgm = 5, gist_trgm = 6, inet = 7, bpchar = 8, record_image = 9, _ };
+pub const opclass_count: u8 = 10;
 /// `bpchar`: bpchar_ops over text or varchar (binary coercible to bpchar,
 /// ResolveOpClass); over bpchar itself it is the default class.
-const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops", "bpchar_ops" };
+/// `record_image`: a composite value ordered by its bytes, so values equal
+/// as records (1.0 and 1.00) are different keys.
+const opclass_names = [_][]const u8{ "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops", "jsonb_path_ops", "gin_trgm_ops", "gist_trgm_ops", "inet_ops", "bpchar_ops", "record_image_ops" };
 
 pub fn opclassName(opclass: Opclass) []const u8 {
     const index = @intFromEnum(opclass);
@@ -90,6 +92,7 @@ pub fn opclassMethod(opclass: Opclass, method: Method, hash: bool) bool {
         .text_pattern, .varchar_pattern, .bpchar_pattern, .bpchar => method == .btree,
         .jsonb_path, .gin_trgm => method == .gin and !hash,
         .gist_trgm, .inet => method == .gist and !hash,
+        .record_image => method == .btree and !hash,
         _ => false,
     };
 }
@@ -102,6 +105,7 @@ pub fn opclassAccepts(opclass: Opclass, ty: types.Type) bool {
         .bpchar_pattern => ty == .bpchar,
         .jsonb_path => ty == .jsonb,
         .inet => ty == .inet or ty == .cidr,
+        .record_image => ty == .record,
         _ => false,
     };
 }
@@ -168,11 +172,17 @@ pub fn defaultClass(method: Method, hash: bool, ty: types.Type) u32 {
     };
 }
 
+/// btree record_ops, the default class of composite index keys.
+const record_class: u32 = 10034;
+
 /// pg_index.indclass of a key element; `extension_class` is the OID the
 /// installed pg_trgm extension gave gin_trgm_ops / gist_trgm_ops.
 pub fn classOid(method: Method, hash: bool, opclass: Opclass, ty: types.Type, extension_class: u32) u32 {
     return switch (opclass) {
-        .default => defaultClass(method, hash, ty),
+        // Composite values order as records without btreeClass naming a
+        // class: partition keys have no such default here.
+        .default => if (method == .btree and !hash and ty == .record) record_class else defaultClass(method, hash, ty),
+        .record_image => 10036,
         .text_pattern => if (hash) 10056 else 4217,
         .varchar_pattern => if (hash) 10057 else 4218,
         .bpchar_pattern => if (hash) 10058 else 4219,
@@ -220,7 +230,7 @@ pub const Named = union(enum) { class: Opclass, mismatch, unknown };
 pub fn builtinClassName(name: []const u8) bool {
     for (opclass_names[1..]) |known| if (types.same(name, known)) return true;
     for (default_names) |entry| if (types.same(entry.name, name)) return true;
-    return false;
+    return types.same(name, "record_ops");
 }
 
 /// A named operator class under a method for key type `ty`.
@@ -233,6 +243,7 @@ pub fn namedClass(method: Method, hash: bool, name: []const u8, ty: types.Type) 
         if (opclass == .bpchar and !textual(ty)) break;
         return if (opclassAccepts(opclass, ty)) .{ .class = opclass } else .mismatch;
     }
+    if (method == .btree and !hash and types.same(name, "record_ops")) return if (ty == .record) .{ .class = .default } else .mismatch;
     const wanted = defaultClass(method, hash, ty);
     var known_name = false;
     for (default_names) |entry| {

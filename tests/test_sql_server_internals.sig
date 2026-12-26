@@ -693,11 +693,23 @@ fn indexState() !void {
     try run("CREATE INDEX rd1 ON rd (rd_im(i))");
     try run("CREATE INDEX rd2 ON rd (i)");
     try refuses("REINDEX TABLE CONCURRENTLY rd", error.ObjectInUse, "cannot DROP INDEX \"rd2\" because it is being used by active queries in this session", "");
+    // The functions were compiled when they were created, under the session's
+    // search_path (fn_signature): REINDEX's restricted one does not show.
+    try same(db.errorReport(error.ObjectInUse).?.text(.context), "SQL statement \"DROP INDEX IF EXISTS public.rd2\"\nPL/pgSQL function rd_f() line 1 at SQL statement\nSQL statement \"SELECT public.rd_f()\"\nPL/pgSQL function rd_im(integer) line 1 at PERFORM");
     try run("REINDEX INDEX CONCURRENTLY rd2");
     try run("REINDEX INDEX CONCURRENTLY rd1");
     try refuses("REINDEX INDEX CONCURRENTLY rd2", error.TableNotFound, "relation \"rd2\" does not exist", "");
     try run("DROP TABLE rd");
     try run("DROP FUNCTION rd_im(int), rd_f()");
+    // A setting an index function changes for good leaves the session's own
+    // search_path, not the restricted one, behind.
+    try run("CREATE TABLE rs (i int)");
+    try run("INSERT INTO rs VALUES (1)");
+    try run("CREATE FUNCTION rs_f(i int) RETURNS int AS $$ BEGIN PERFORM set_config('rs.seen', 'yes', false); RETURN i; END $$ LANGUAGE plpgsql IMMUTABLE");
+    try run("CREATE INDEX rs1 ON rs (rs_f(i))");
+    try expect("SELECT current_setting('search_path'), current_setting('rs.seen')", "\"$user\", public|yes");
+    try run("DROP TABLE rs");
+    try run("DROP FUNCTION rs_f(int)");
 
     try refuses("REINDEX TABLE CONCURRENTLY pg_toast.pg_toast_1262", error.UnsupportedStatement, "cannot reindex system catalogs concurrently", "");
     try refuses("REINDEX INDEX CONCURRENTLY pg_toast.pg_toast_1262_index", error.UnsupportedStatement, "cannot reindex system catalogs concurrently", "");

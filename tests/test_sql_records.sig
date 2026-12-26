@@ -583,6 +583,41 @@ fn recordOperators() !void {
     try sameState(&.{ "SELECT ROW(1.0,'a')::int_t *= ROW(1.00,'a')::int_t" });
 }
 
+// ---- record_image_ops indexes ----------------------------------------------
+
+fn imageIndex() !void {
+    try run("CREATE TYPE avg_rec AS (x NUMERIC)");
+    try run("CREATE TABLE opf (a avg_rec NOT NULL, b TEXT)");
+    // aggregates.sql: an index of record_image_ops admits keys equal only
+    // as records, so it proves no GROUP BY column redundant.
+    try run("CREATE UNIQUE INDEX opf_a ON opf (a record_image_ops)");
+    try run("INSERT INTO opf VALUES (ROW(1.0), 'X'), (ROW(1.00), 'Y')");
+    try expect("SELECT a, b FROM opf GROUP BY a, b ORDER BY b", "(1.0)|X;(1.00)|Y");
+    try expect("SELECT count(*) FROM (SELECT a FROM opf GROUP BY a) s", "1");
+    try rejects("INSERT INTO opf VALUES (ROW(1.0), 'Z')", error.PrimaryKeyViolation, "SELECT count(*) FROM opf", "2");
+    try rejects("UPDATE opf SET a = ROW(1.00)::avg_rec WHERE b = 'X'", error.PrimaryKeyViolation, "SELECT a FROM opf WHERE b = 'X'", "(1.0)");
+    try run("INSERT INTO opf VALUES (ROW(1.00), 'Z'), (ROW(1.000), 'Z') ON CONFLICT (a) DO NOTHING");
+    try expect("SELECT a FROM opf ORDER BY b", "(1.0);(1.00);(1.000)");
+    // Comparisons, ORDER BY and max keep record_ops' order: by bytes a
+    // smaller integer is not first.
+    try run("INSERT INTO opf VALUES (ROW(256), 'big'), (ROW(2), 'two'), (ROW(-1), 'neg')");
+    try expect("SELECT count(*) FROM opf WHERE a = ROW(1)::avg_rec", "3");
+    try expect("SELECT b FROM opf WHERE a > ROW(1)::avg_rec ORDER BY a", "two;big");
+    try expect("SELECT b FROM opf ORDER BY a LIMIT 1", "neg");
+    try expect("SELECT count(*) FROM opf x JOIN opf y ON y.a = x.a WHERE x.b = 'X'", "3");
+    try expect("SELECT pg_get_indexdef('opf_a'::regclass)", "CREATE UNIQUE INDEX opf_a ON public.opf USING btree (a record_image_ops)");
+    try expect("SELECT indclass::text, indoption::text FROM pg_index WHERE indexrelid = 'opf_a'::regclass", "10036|0");
+    try rejects("CREATE UNIQUE INDEX opf_b ON opf (a record_ops)", error.PrimaryKeyViolation, "SELECT count(*) FROM pg_class WHERE relname = 'opf_b'", "0");
+    try fails("CREATE INDEX opf_c ON opf (b record_image_ops)", error.TypeMismatch);
+    try fails("CREATE INDEX opf_c ON opf USING hash (a record_image_ops)", error.UndefinedObject);
+    // The replica has the same index: it refuses nothing the primary took.
+    try run("DELETE FROM opf WHERE b = 'X'");
+    try run("INSERT INTO opf VALUES (ROW(1.0), 'again')");
+    try sameState(&.{ "SELECT a, b FROM opf ORDER BY b", "SELECT pg_get_indexdef('opf_a'::regclass)" });
+    try run("DROP TABLE opf");
+    try run("DROP TYPE avg_rec");
+}
+
 // ---- limits and documented deviations --------------------------------------
 
 /// Records nest Config.record_depth (8) levels: deeper is 54001 where
@@ -917,6 +952,7 @@ fn contract() !void {
     try nestedRecords();
     try nestedCorruption();
     try recordOperators();
+    try imageIndex();
     try limits();
     try compositeArrays();
     try arrayCorruption();

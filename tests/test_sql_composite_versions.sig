@@ -156,6 +156,16 @@ fn stored() !void {
     try fails("ALTER TYPE ct DROP ATTRIBUTE a", "", "cannot alter type \"ct\" because an index on column \"s.c\" uses it");
     try run("DROP TABLE s");
     try run("DROP TYPE ct");
+    // sqljson_queryfuncs.sql: an error names the place of a whole-row
+    // reference, its row type altered or not.
+    try run("CREATE TABLE jp (path text)");
+    const whole_row = "SELECT json_value('\"aaa\"', jp RETURNING json) FROM jp";
+    for (0..2) |altered_since| {
+        if (altered_since != 0) try run("ALTER TABLE jp ADD COLUMN extra int");
+        try fails(whole_row, "", "JSON path expression must be of type jsonpath, not of type jp");
+        try check(db.messages.position == std.mem.indexOf(u8, whole_row, "jp").? + 1);
+    }
+    try run("DROP TABLE jp");
 }
 
 /// Values nested in another composite type and in anonymous records.
