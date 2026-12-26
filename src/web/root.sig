@@ -1,0 +1,20 @@
+//! @zpm/web: a web page: its document, looks, scripts and pixels. It opens
+//! nothing itself; whatever comes from outside is asked for (`Outside`).
+pub const vector = @import("vector");
+pub const page = @import("page.sig");
+pub const Page = page.Page;
+pub const Options = page.Options;
+pub const Outside = page.Outside;
+pub const Level = page.Level;
+pub const Go = page.Go;
+pub const What = page.What;
+pub const Dialog = page.Dialog;
+pub const Request = page.Request;
+pub const Answer = page.Page.Answer;
+pub const Mods = page.Mods;
+pub const Cursor = @import("style.sig").Cursor;
+pub const Font = @import("text.sig").Font;
+
+test {
+    _ = @import("tests.sig");
+}

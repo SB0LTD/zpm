@@ -1,0 +1,3337 @@
+//! A page: its document, scripts, looks and pixels, and what happens to it.
+//! It asks the outside (the app, by way of the process it runs in) for
+//! everything that is not in it.
+const std = @import("std");
+const js = @import("js");
+const v = @import("vector");
+const png = @import("png_decode");
+const picture = @import("picture");
+const svg = @import("svg");
+const dom = @import("dom.sig");
+const html = @import("html.sig");
+const css = @import("css.sig");
+const st = @import("style.sig");
+const cascade = @import("cascade.sig");
+const text = @import("text.sig");
+const boxes = @import("boxes.sig");
+const lines = @import("lines.sig");
+const layout = @import("layout.sig");
+const paint = @import("paint.sig");
+const forms = @import("forms.sig");
+const url = @import("url.sig");
+const gif = @import("gif.sig");
+const bind = @import("bind.sig");
+const drawing = @import("drawing.sig");
+pub const Media = @import("media.sig").Media;
+const Node = dom.Node;
+const Box = boxes.Box;
+const Value = js.Value;
+const Object = js.Object;
+const Arena = js.heap.Arena;
+const Error = js.Error;
+const Oom = boxes.Oom;
+
+pub const Level = enum(u8) { debug, log, info, warn, @"error" };
+pub const Go = enum(u8) { here, new, download, post, reload };
+pub const What = enum(u8) { fetch, script, style, picture, font };
+pub const Dialog = enum(u8) { alert, confirm, prompt };
+pub const Request = struct { id: u32, what: What, url: []const u8, method: []const u8 = "GET", headers: []const u8 = "", body: []const u8 = "" };
+pub const Mods = packed struct(u8) { ctrl: bool = false, shift: bool = false, alt: bool = false, meta: bool = false, _: u4 = 0 };
+
+pub const Outside = struct {
+    ctx: ?*anyopaque = null,
+    console: *const fn (ctx: ?*anyopaque, level: Level, words: []const u8) void,
+    title: *const fn (ctx: ?*anyopaque, words: []const u8) void,
+    go: *const fn (ctx: ?*anyopaque, to: []const u8, how: Go, body: []const u8) void,
+    fetch: *const fn (ctx: ?*anyopaque, r: Request) void,
+    cancel: *const fn (ctx: ?*anyopaque, id: u32) void,
+    cursor: *const fn (ctx: ?*anyopaque, c: st.Cursor) void,
+    /// Waits for the person. null: cancelled.
+    dialog: *const fn (ctx: ?*anyopaque, how: Dialog, words: []const u8, value: []const u8, out: []u8) ?[]const u8,
+    copy: *const fn (ctx: ?*anyopaque, words: []const u8) void,
+    download: *const fn (ctx: ?*anyopaque, name: []const u8, mime: []const u8, bytes: []const u8) void,
+    /// The person shall choose files for a field; `chosen` takes them.
+    pick: *const fn (ctx: ?*anyopaque, many: bool, accept: []const u8) void,
+    /// Milliseconds: since 1970, and of a clock that only goes on.
+    wall: *const fn (ctx: ?*anyopaque) f64,
+    mono: *const fn (ctx: ?*anyopaque) f64,
+    random: *const fn (ctx: ?*anyopaque) u64,
+    offset: *const fn (ctx: ?*anyopaque, ms: f64) i32,
+    /// The app wants the scripts to end now.
+    stopping: *const fn (ctx: ?*anyopaque) bool,
+};
+pub const Options = struct {
+    memory: usize = 512 << 20,
+    script_ms: f64 = 5000,
+    w: f32 = 800,
+    h: f32 = 600,
+    dpr: f32 = 1,
+    dark: bool = false,
+    still: bool = false,
+};
+
+/// Functions of web.js that the engine calls.
+pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, toHash };
+
+const Timer = struct { id: u32, due: f64, every: f64, f: Value, depth: u8 };
+const Raf = struct { id: u32, f: Value };
+/// Something asked of the outside.
+const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *Node, style: u32, picture: u32, font: u32, module: u32 } };
+const Text = struct { url: []const u8, words: []const u8 = "", state: enum { loading, ready, failed } = .loading, media: []const u8 = "" };
+const Pic = struct { url: []const u8, m: Media = .{} };
+const Font = struct { url: []const u8, family: []const u8, state: enum { loading, done } = .loading, weight: f32, italic: bool };
+const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, jsx: bool = false, joined: bool = false };
+const Script = struct { node: *Node, how: enum { now, later, any, module }, state: enum { waiting, ready, failed } = .waiting, src: []const u8 = "", name: []const u8 = "", mod: u32 = 0 };
+const Entry = struct { from: []const u8, to: []const u8 };
+pub const Spot = struct { n: ?*Node = null, at: u32 = 0 };
+const Popup = struct { n: *Node, r: boxes.Rect, scroll: f32 = 0, hot: ?u32 = null, count: u32, row: f32 };
+const Smooth = struct { n: ?*Node, from: [2]f32, to: [2]f32, t0: f64 };
+
+pub const Page = struct {
+    out: Outside,
+    opt: Options = .{},
+    vm: js.Vm = undefined,
+    doc: dom.Doc = undefined,
+    cas: cascade.Cascade = undefined,
+    text: text.Text = .{},
+    /// Lives as long as the page; as long as a layout; as long as a frame.
+    mem: Arena = .{},
+    box_mem: Arena = .{},
+    paint_mem: Arena = .{},
+    /// For work that is over at once.
+    work: Arena = .{},
+    text_mem: Arena = .{},
+    lay: layout.Layout = undefined,
+    paint: paint.Paint = undefined,
+    root: ?*Box = null,
+
+    url: []const u8 = "about:blank",
+    base: []const u8 = "about:blank",
+    parser: ?*html.Parser = null,
+    parser_space: html.Parser = undefined,
+    /// A script that the parser waits for.
+    blocked: ?*Node = null,
+    parsed: bool = false,
+    ready: u8 = 0,
+    loaded: bool = false,
+    dead: bool = false,
+    js: [@typeInfo(Hook).@"enum".field_names.len]Value = @splat(Value.undef),
+    protos: std.EnumArray(ProtoOf, ?*Object) = .initFill(null),
+    depth: u32 = 0,
+    deadline: f64 = 0,
+    script: ?*Node = null,
+    style_proto: ?*Object = null,
+    /// Somebody watches the tree.
+    observed: bool = false,
+    told_of: [8][]const u8 = undefined,
+    n_told: usize = 0,
+    rewritten: bool = false,
+
+    timers: js.heap.List(Timer) = .{},
+    rafs: js.heap.List(Raf) = .{},
+    /// (the ones that run now)
+    raf_now: js.heap.List(Raf) = .{},
+    wants: js.heap.List(Want) = .{},
+    texts: js.heap.List(Text) = .{},
+    pics: js.heap.List(*Pic) = .{},
+    fonts: js.heap.List(Font) = .{},
+    own_fonts: usize = 0,
+    mods: js.heap.List(Module) = .{},
+    scripts: js.heap.List(Script) = .{},
+    imports: js.heap.List(Entry) = .{},
+    pixels: js.heap.List([]u8) = .{},
+    next_id: u32 = 1,
+    custom: bool = false,
+
+    now: f64 = 0,
+    first_wait: f64 = 0,
+    painted: bool = false,
+    unsettled: bool = true,
+    scrolled: bool = false,
+    looked: bool = false,
+    scroll: [2]f32 = .{ 0, 0 },
+    smooth: ?Smooth = null,
+    title: [512]u8 = undefined,
+    title_n: usize = std.math.maxInt(usize),
+    cursor: st.Cursor = .auto,
+    has_focus: bool = true,
+
+    // Input
+    mouse_at: [2]f32 = .{ -1, -1 },
+    buttons: u8 = 0,
+    over: ?*Node = null,
+    down: ?*Node = null,
+    capture: ?*Node = null,
+    dragged: ?*Node = null,
+    press: union(enum) { none, field: *Node, words, range: *Node, bar: struct { n: ?*Node, axis: u1, grab: f32 } } = .none,
+    popup: ?Popup = null,
+    bubble: ?struct { n: *Node, words: [200]u8, len: usize, until: f64 } = null,
+    /// What a field held when it got the focus.
+    was: Value = Value.undef,
+    typed: bool = false,
+    marked: [2]Spot = .{ .{}, .{} },
+    undo: js.heap.List(struct { n: *Node, s: Value, at: u32 }) = .{},
+    blink: f64 = 0,
+    picking: ?*Node = null,
+    canvas_edges: []v.Edge = &.{},
+    names: js.heap.List([]const u8) = .{},
+    told: bool = false,
+    timer_depth: u8 = 0,
+    moved_under: bool = false,
+    born: f64 = 0,
+    eat_up: bool = false,
+    typing: bool = false,
+    last_typed: f64 = 0,
+
+    pub const ProtoOf = enum { text, comment, doctype, fragment, shadow, document, element, unknown, svg, math, other };
+
+    pub fn init(p: *Page, o: Options, out: Outside) error{ OutOfMemory, Broken }!void {
+        p.* = .{ .out = out, .opt = o };
+        p.mem.region = try js.heap.Region.reserve(1 << 30);
+        p.box_mem.region = try js.heap.Region.reserve(1 << 30);
+        p.paint_mem.region = try js.heap.Region.reserve(2 << 30);
+        p.work.region = try js.heap.Region.reserve(2 << 30);
+        p.text_mem.region = try js.heap.Region.reserve(16 << 20);
+        try p.text.init(&p.text_mem);
+        p.paint = .{ .a = &p.paint_mem, .text = &p.text, .l = &p.lay, .ctx = p };
+        try p.paint.init(&p.text_mem);
+        try p.start();
+    }
+    pub fn deinit(p: *Page) void {
+        p.vm.deinit();
+        for ([_]*Arena{ &p.mem, &p.box_mem, &p.paint_mem, &p.work, &p.text_mem, &p.text.pixels, &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
+    }
+    fn start(p: *Page) error{ OutOfMemory, Broken }!void {
+        try p.vm.init(.{ .memory = p.opt.memory, .native_stack = 5 << 20, .host = .{
+            .ctx = p,
+            .poll = poll,
+            .trace = trace,
+            .trace_object = bind.traceObject,
+            .get = bind.get,
+            .put = bind.put,
+            .delete = bind.delete,
+            .keys = bind.keys,
+            .now = wall,
+            .offset = offset,
+            .random = random,
+            .import = import,
+        } });
+        p.vm.heap.hold += 1;
+        defer p.vm.heap.hold -= 1;
+        p.doc = .{ .vm = &p.vm };
+        p.doc.init(&p.vm) catch return error.Broken;
+        try p.cas.init(&p.doc);
+        p.cas.digit = digit;
+        p.cas.ctx = p;
+        p.media();
+        p.lay = .{ .a = &p.box_mem, .text = &p.text };
+        p.paint.picture = pictureFor;
+        p.paint.media = mediaOf;
+        p.paint.drawing = drawing.paintBox;
+    }
+
+    /// Shows a document. What was there before is gone.
+    pub fn load(p: *Page, src: []const u8, address: []const u8) error{ OutOfMemory, Broken }!void {
+        if (p.parser != null) {
+            const o = p.opt;
+            const out = p.out;
+            p.vm.deinit();
+            for ([_]*Arena{ &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
+            // Fonts, the glyphs made from them and the regions stay.
+            const n_fonts = p.own_fonts;
+            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus };
+            inline for (@typeInfo(Page).@"struct".field_names) |f| {
+                if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "parser_space")) continue;
+                resetField(p, f);
+            }
+            p.opt = o;
+            p.out = out;
+            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus = keep;
+            p.mem.used = 0;
+            if (p.text.n_fonts != n_fonts) p.text.cut(n_fonts);
+            try p.start();
+        }
+        p.own_fonts = p.text.n_fonts;
+        p.vm.enter();
+        p.now = p.out.mono(p.out.ctx);
+        p.first_wait = p.now;
+        p.url = try p.mem.dupe(address);
+        p.base = p.url;
+        p.vm.heap.hold += 1;
+        bind.install(p) catch |e| {
+            p.vm.heap.hold -= 1;
+            var b: [600]u8 = undefined;
+            p.say(.@"error", if (e == error.Stop) p.vm.stop_reason else p.vm.utf8(p.vm.get(p.vm.exception, Value.str(p.vm.a.stack)) catch p.vm.exception, &b) catch "?");
+            return error.Broken;
+        };
+        p.vm.heap.hold -= 1;
+        p.doc.protos = protoOf;
+        p.doc.hook = changed;
+        p.parser_space = html.Parser.init(&p.doc, try p.mem.dupe(src));
+        p.parser = &p.parser_space;
+    }
+    fn resetField(p: *Page, comptime f: []const u8) void {
+        const fresh = comptime blk: {
+            const s = @typeInfo(Page).@"struct";
+            for (s.field_names, 0..) |n, i| if (std.mem.eql(u8, n, f)) break :blk s.field_attrs[i].defaultValue(s.field_types[i]);
+            unreachable;
+        };
+        if (fresh) |x| @field(p, f) = x;
+    }
+
+    // ── What the script engine asks ─────────────────────────────────────────
+
+    pub fn of(vm: *js.Vm) *Page {
+        return @ptrCast(@alignCast(vm.host.ctx.?));
+    }
+    fn self(ctx: ?*anyopaque) *Page {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn poll(ctx: ?*anyopaque) bool {
+        const p = self(ctx);
+        return p.out.mono(p.out.ctx) > p.deadline or p.out.stopping(p.out.ctx);
+    }
+    fn wall(ctx: ?*anyopaque) f64 {
+        const p = self(ctx);
+        return p.out.wall(p.out.ctx);
+    }
+    fn offset(ctx: ?*anyopaque, ms: f64) i32 {
+        const p = self(ctx);
+        return p.out.offset(p.out.ctx, ms);
+    }
+    fn random(ctx: ?*anyopaque) u64 {
+        const p = self(ctx);
+        return p.out.random(p.out.ctx);
+    }
+    fn digit(ctx: ?*anyopaque, s: *const st.Style) f32 {
+        return self(ctx).text.digit(s);
+    }
+    fn trace(vm: *js.Vm, ctx: ?*anyopaque) void {
+        const p = self(ctx);
+        vm.markPtr(@as(?*Node, p.doc.node));
+        p.cas.trace();
+        for (p.js) |x| vm.markValue(x);
+        for (p.protos.values) |x| vm.markPtr(x);
+        vm.markPtr(p.style_proto);
+        for (p.timers.slice()) |x| vm.markValue(x.f);
+        for (p.rafs.slice()) |x| vm.markValue(x.f);
+        for (p.raf_now.slice()) |x| vm.markValue(x.f);
+        for (p.mods.slice()) |x| vm.markValue(x.obj);
+        for (p.scripts.slice()) |x| vm.markPtr(@as(?*Node, x.node));
+        for (p.wants.slice()) |w| switch (w.for_) {
+            .call => |f| vm.markValue(f),
+            .script => |n| vm.markPtr(@as(?*Node, n)),
+            else => {},
+        };
+        if (p.undo.n > 0) for (p.undo.slice()) |x| {
+            vm.markPtr(@as(?*Node, x.n));
+            vm.markValue(x.s);
+        };
+        for ([_]?*Node{ p.blocked, p.script, p.over, p.down, p.capture, p.dragged, p.marked[0].n, p.marked[1].n, p.picking, p.smoothNode() }) |n| vm.markPtr(n);
+        if (p.popup) |x| vm.markPtr(@as(?*Node, x.n));
+        if (p.bubble) |x| vm.markPtr(@as(?*Node, x.n));
+        switch (p.press) {
+            .field, .range => |n| vm.markPtr(@as(?*Node, n)),
+            .bar => |b| vm.markPtr(b.n),
+            else => {},
+        }
+        vm.markValue(p.was);
+        if (p.parser) |q| if (!p.parsed) {
+            for (q.stack[0..q.n]) |n| vm.markPtr(@as(?*Node, n));
+            for (q.active[0..q.n_active]) |n| vm.markPtr(n);
+            vm.markPtr(q.head);
+            vm.markPtr(q.form);
+        };
+    }
+    fn smoothNode(p: *const Page) ?*Node {
+        return if (p.smooth) |s| s.n else null;
+    }
+    fn protoOf(d: *dom.Doc, n: *const Node) *Object {
+        const p: *Page = @alignCast(@fieldParentPtr("doc", d));
+        const o = p.protos.get(switch (n.kind) {
+            .text => .text,
+            .comment => .comment,
+            .doctype => .doctype,
+            .fragment => .fragment,
+            .document => .document,
+            .element => {
+                const name = n.name orelse return p.vm.proto.object;
+                const table = p.js[@intFromEnum(if (n.ns == .svg) Hook.svgs else Hook.classes)];
+                if (n.ns != .math) if (table.object()) |t| if (js.object.find(t, Value.str(name))) |c| if (c.v.object()) |f| if (js.object.find(f, Value.str(p.vm.a.prototype))) |x| if (x.v.object()) |q| return q;
+                const other = p.protos.get(switch (n.ns) {
+                    .svg => .svg,
+                    .math => .math,
+                    // A tag that HTML knows but that has no class of its own
+                    .html => if (n.tag == .other and std.mem.indexOfScalar(u8, nameOf(n), '-') == null) .unknown else .element,
+                });
+                return other orelse p.vm.proto.object;
+            },
+        });
+        return o orelse p.vm.proto.object;
+    }
+    fn nameOf(n: *const Node) []const u8 {
+        return switch ((n.name orelse return "").chars()) {
+            .a => |x| x,
+            else => "",
+        };
+    }
+
+    // ── Running scripts ─────────────────────────────────────────────────────
+
+    pub fn say(p: *Page, level: Level, words: []const u8) void {
+        p.out.console(p.out.ctx, level, words);
+    }
+    /// Says it only the first time.
+    pub fn once(p: *Page, level: Level, words: []const u8) void {
+        for (p.told_of[0..p.n_told]) |x| if (x.ptr == words.ptr) return;
+        if (p.n_told < p.told_of.len) {
+            p.told_of[p.n_told] = words;
+            p.n_told += 1;
+        }
+        p.say(level, words);
+    }
+    /// document.write
+    pub fn writeIn(p: *Page, words: []const u8) Error!void {
+        const q = p.parser.?;
+        if (!p.parsed) {
+            const s = p.mem.alloc(u8, q.src.len - q.i + words.len) catch return p.vm.outOfMemory();
+            @memcpy(s[0..words.len], words);
+            @memcpy(s[words.len..], q.src[q.i..]);
+            q.src = s;
+            q.i = 0;
+            return;
+        }
+        // It comes after all of the page: it takes its place.
+        if (!p.rewritten) try p.doc.clear(p.doc.node);
+        p.rewritten = true;
+        if (p.doc.find(.body)) |b| {
+            const f = try p.doc.new(.fragment, null);
+            try html.Parser.fragment(&p.doc, words, b, f);
+            return p.doc.append(b, f);
+        }
+        var n = html.Parser.init(&p.doc, words);
+        while (try n.go()) |s| try p.takeScript(s, false);
+    }
+    pub fn topOf(_: *const Page, n: *Node) *Node {
+        var t = n;
+        while (t.parent) |x| t = x;
+        return t;
+    }
+    /// A place in an element as one in a text, where there is one.
+    pub fn toText(s: Spot) Spot {
+        const n = s.n orelse return s;
+        if (n.kind == .text) return .{ .n = n, .at = @min(s.at, n.data.?.len) };
+        var c = n.first;
+        for (0..s.at) |_| c = if (c) |x| x.next else null;
+        if (c) |x| {
+            var k: ?*Node = x;
+            while (k) |y| : (k = y.after(x)) if (y.kind == .text) return .{ .n = y, .at = 0 };
+        } else {
+            var last: ?*Node = null;
+            var k: ?*Node = n;
+            while (k) |y| : (k = y.after(n)) if (y.kind == .text) {
+                last = y;
+            };
+            if (last) |l| return .{ .n = l, .at = l.data.?.len };
+        }
+        return s;
+    }
+    fn begin(p: *Page) void {
+        if (p.depth == 0) {
+            p.vm.enter();
+            p.deadline = p.out.mono(p.out.ctx) + p.opt.script_ms;
+        }
+        p.depth += 1;
+    }
+    fn end(p: *Page) void {
+        if (p.depth == 1 and !p.dead) {
+            p.vm.runJobs() catch |e| p.fail(e);
+            const l = p.vm.rejected;
+            if (l.d.array.used > 0 and !p.dead) {
+                const all = p.vm.arrayOf(js.object.itemsOf(l)) catch l;
+                js.object.setLength(&p.vm, l, 0) catch {};
+                if (all != l) for (0..all.d.array.used) |i| {
+                    const x = js.object.itemsOf(all)[i].as(.promise) orelse continue;
+                    if (x.d.promise.handled != 0) continue;
+                    const why = x.d.promise.result;
+                    if (p.call(.rejected, &.{ Value.obj(x), why })) |r| if (r.truthy()) p.complain("Uncaught (in promise) ", why);
+                };
+                p.vm.runJobs() catch |e| p.fail(e);
+            }
+        }
+        p.depth -= 1;
+    }
+    /// The page's scripts have used up their time or memory.
+    fn halt(p: *Page) void {
+        if (p.dead) return;
+        p.dead = true;
+        p.vm.stopped = false;
+        p.say(.@"error", p.vm.stop_reason);
+        p.timers.n = 0;
+        p.rafs.n = 0;
+        p.raf_now.n = 0;
+        p.doc.watched = false;
+        p.custom = false;
+        p.vm.jobs.d.array.used = 0;
+        p.vm.jobs_at = 0;
+    }
+    /// Memory that ran out ends the page like any other reason to stop.
+    pub fn safe(p: *Page, x: anytype) Error!@typeInfo(@TypeOf(x)).error_union.payload {
+        return x catch |e| if (@as(anyerror, e) == error.OutOfMemory) p.vm.outOfMemory() else @as(Error, @errorCast(@as(anyerror, e)));
+    }
+    pub fn fail(p: *Page, e: Error) void {
+        if (e != error.Throw) return p.halt();
+        p.report(p.vm.exception);
+    }
+    pub fn report(p: *Page, err: Value) void {
+        const vm = &p.vm;
+        var b: [500]u8 = undefined;
+        var line: u32 = 0;
+        var col: u32 = 0;
+        var file: []const u8 = p.url;
+        var fb: [300]u8 = undefined;
+        if (err.as(.@"error") != null) if (vm.getName(err, "stack") catch null) |s| if (s.isString()) {
+            const c = (vm.toFlat(s) catch return).chars();
+            const t = js.strings.toUtf8(c.sub(0, @min(c.len(), 1000)), p.work.alloc(u8, 3000) catch return);
+            if (std.mem.indexOf(u8, t, "\n    at ")) |k| {
+                var l = t[k + 8 ..];
+                l = l[0 .. std.mem.indexOfScalar(u8, l, '\n') orelse l.len];
+                if (std.mem.indexOfScalar(u8, l, '(')) |q| l = l[q + 1 .. l.len - 1];
+                if (std.mem.lastIndexOfScalar(u8, l, ':')) |c2| if (std.mem.lastIndexOfScalar(u8, l[0..c2], ':')) |c1| {
+                    line = std.fmt.parseInt(u32, l[c1 + 1 .. c2], 10) catch 0;
+                    col = std.fmt.parseInt(u32, l[c2 + 1 ..], 10) catch 0;
+                    file = std.fmt.bufPrint(&fb, "{s}", .{l[0..@min(c1, fb.len)]}) catch file;
+                };
+            }
+        };
+        const words = p.wordsOf(err, &b);
+        var mb: [600]u8 = undefined;
+        const m = std.fmt.bufPrint(&mb, "Uncaught {s}", .{words}) catch words;
+        const go = p.call(.@"error", &.{ vm.str(m) catch return p.halt(), vm.str(file) catch return p.halt(), Value.count(line), Value.count(col), err }) orelse return;
+        if (go.truthy()) p.complain("Uncaught ", err);
+    }
+    fn wordsOf(p: *Page, v0: Value, b: []u8) []const u8 {
+        const vm = &p.vm;
+        const s = vm.toFlat(v0) catch return "?";
+        return js.strings.toUtf8(s.chars().sub(0, @min(s.len, b.len / 3)), b);
+    }
+    fn complain(p: *Page, lead: []const u8, err: Value) void {
+        const vm = &p.vm;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const stack = if (err.isObject()) vm.getName(err, "stack") catch Value.undef else Value.undef;
+        const s = (vm.toFlat(if (stack.isString() and stack.asStr().len > 0) stack else err) catch vm.empty).chars();
+        const b = p.work.alloc(u8, lead.len + 6000) catch return;
+        @memcpy(b[0..lead.len], lead);
+        const t = js.strings.toUtf8(s.sub(0, @min(s.len(), 2000)), b[lead.len..]);
+        p.say(.@"error", b[0 .. lead.len + t.len]);
+    }
+    /// Calls a function of web.js; null: it failed or scripts have ended.
+    pub fn call(p: *Page, h: Hook, args: []const Value) ?Value {
+        if (p.dead) return null;
+        p.begin();
+        defer p.end();
+        return p.vm.call(p.js[@intFromEnum(h)], Value.undef, args) catch |e| {
+            // (their own errors would go round in a circle)
+            if (e == error.Throw and (h == .@"error" or h == .rejected)) return null;
+            p.fail(e);
+            return null;
+        };
+    }
+    pub fn run(p: *Page, f: Value, args: []const Value) ?Value {
+        if (p.dead) return null;
+        p.begin();
+        defer p.end();
+        return p.vm.call(f, Value.obj(p.vm.global), args) catch |e| {
+            p.fail(e);
+            return null;
+        };
+    }
+    fn runScript(p: *Page, src: []const u8, name: []const u8, line: u32, jsx: bool, n: ?*Node) void {
+        if (p.dead) return;
+        p.begin();
+        defer p.end();
+        const was = p.script;
+        p.script = n;
+        defer p.script = was;
+        const code = p.vm.compile(src, name, line, .script, jsx) catch |e| return p.fail(e);
+        const f = p.vm.closure(code) catch |e| return p.fail(e);
+        _ = p.vm.call(Value.obj(f), Value.obj(p.vm.global), &.{}) catch |e| return p.fail(e);
+    }
+
+    // ── What a change of the tree sets off ──────────────────────────────────
+
+    fn changed(d: *dom.Doc, what: dom.Change, n: *Node, parent: ?*Node, name: ?*js.String, old: ?*js.String) Error!void {
+        const p: *Page = @alignCast(@fieldParentPtr("doc", d));
+        switch (what) {
+            .inserted => {
+                if (n.is.connected) {
+                    var x: ?*Node = n;
+                    while (x) |y| : (x = y.after(n)) if (y.kind == .element) try p.arrived(y);
+                }
+            },
+            .removed => {
+                if (p.cas.state.focus) |f| if (!f.is.connected) {
+                    p.cas.state.focus = null;
+                };
+                if (p.popup) |q| if (!q.n.is.connected) {
+                    p.popup = null;
+                };
+                for (&p.marked) |*m| if (m.n) |x| if (!x.is.connected) {
+                    p.marked = .{ .{}, .{} };
+                    break;
+                };
+            },
+            .attribute => {
+                const c = name.?.chars();
+                if (n.ns == .html) switch (n.tag) {
+                    .img => if (c.is("src") or c.is("srcset")) try p.wantImage(n),
+                    .source => if (n.parent) |q| {
+                        var k = q.first;
+                        while (k) |z| : (k = z.next) if (z.isEl(.img)) try p.wantImage(z);
+                    },
+                    .canvas => if (c.is("width") or c.is("height")) try bind.canvas.reset(p, n),
+                    .link => if (n.is.connected and (c.is("href") or c.is("rel"))) try p.wantSheet(n),
+                    .script => if (n.is.connected and c.is("src") and !n.is.started) try p.arrived(n),
+                    else => {},
+                };
+            },
+            .text => {},
+        }
+        if (!d.watched or p.dead or p.js[@intFromEnum(Hook.change)].isUndef()) return;
+        if (what == .inserted and n.kind != .element and n.kind != .text and n.kind != .comment) return;
+        _ = try p.vm.call(p.js[@intFromEnum(Hook.change)], Value.undef, &.{
+            Value.int(@intFromEnum(what)),
+            n.value(),
+            if (parent) |x| x.value() else Value.nil,
+            if (name) |x| Value.str(x) else Value.nil,
+            if (old) |x| Value.str(x) else Value.nil,
+        });
+    }
+    /// An element has come into the document.
+    fn arrived(p: *Page, n: *Node) Error!void {
+        if (n.id) |id| {
+            // Elements with an id are names for scripts, too.
+            const k = Value.str(id);
+            const g = p.vm.global;
+            if (id.len > 0 and js.strings.index(id.chars()) == null and js.object.find(g, k) == null and js.object.find(p.vm.lexicals, k) == null) {
+                const f = try p.vm.native("", bind.named, 0);
+                f.d.native.data = k;
+                try js.object.set(&p.vm, g, k, try js.object.pair(&p.vm, Value.obj(f), Value.undef), .{ .accessor = true, .enumerable = false });
+            }
+        }
+        if (n.ns != .html) return;
+        switch (n.tag) {
+            .link => try p.wantSheet(n),
+            .base => {
+                var b: [2000]u8 = undefined;
+                if (n.attrText("href", &b)) |h| {
+                    const mark = p.work.used;
+                    defer p.work.used = mark;
+                    if (url.join(try p.safe(p.work.alloc(u8, (h.len + p.url.len) * 3 + 100)), h, p.url)) |u| p.base = try p.safe(p.mem.dupe(u));
+                }
+            },
+            .img => if (n.extra == null) try p.wantImage(n),
+            // The parser gives its scripts by itself.
+            .script => if (!n.is.started and !p.fromParser(n)) try p.takeScript(n, false),
+            .video, .audio => if (n.has("src") or n.first != null) p.say(.warn, "Sound and video are not supported in this viewer."),
+            .iframe, .embed, .object => p.say(.warn, "Pages inside of the page (iframe) are not supported in this viewer."),
+            else => {},
+        }
+        if (n.has("autofocus") and p.cas.state.focus == null and css.isField(n)) p.cas.state.focus = n;
+    }
+    fn fromParser(p: *Page, n: *Node) bool {
+        if (p.parsed) return false;
+        const q = p.parser orelse return false;
+        for (q.stack[0..q.n]) |x| if (x == n) return true;
+        return q.pending == n or q.n > 0 and n.parent == q.stack[q.n - 1] and n.first == null and q.context == null and p.depth == 0;
+    }
+
+    // ── Asking for things ───────────────────────────────────────────────────
+
+    pub fn want(p: *Page, w: @FieldType(Want, "for_"), r0: Request) Oom!u32 {
+        var r = r0;
+        r.id = p.next_id;
+        p.next_id += 1;
+        for (p.wants.slice()) |*x| {
+            if (x.for_ == .free) {
+                x.* = .{ .id = r.id, .for_ = w };
+                break;
+            }
+        } else _ = try p.wants.add(&p.mem, .{ .id = r.id, .for_ = w });
+        p.out.fetch(p.out.ctx, r);
+        return r.id;
+    }
+    pub fn unwant(p: *Page, id: u32) void {
+        for (p.wants.slice()) |*x| if (x.id == id and x.for_ != .free) {
+            x.for_ = .free;
+            p.out.cancel(p.out.ctx, id);
+        };
+    }
+    pub const Answer = struct { id: u32, status: u32 = 200, headers: []const u8 = "", body: []const u8 = "", why: []const u8 = "" };
+    /// What the outside found. Status 0: nothing, because of `why`.
+    pub fn answer(p: *Page, a: Answer) void {
+        const w = for (p.wants.slice()) |*x| {
+            if (x.id == a.id and x.for_ != .free) break x;
+        } else return;
+        const f = w.for_;
+        w.for_ = .free;
+        p.begin();
+        defer p.end();
+        const ok = a.status >= 200 and a.status < 300;
+        p.take(f, a, ok) catch |e| p.fail(e);
+    }
+    fn take(p: *Page, f: @FieldType(Want, "for_"), a: Answer, ok: bool) Error!void {
+        const vm = &p.vm;
+        switch (f) {
+            .free => {},
+            .call => |g| {
+                if (p.dead) return;
+                const body = try js.typed.new(vm, .u8, a.body.len);
+                @memcpy(js.object.typedBytes(body), a.body);
+                _ = try vm.call(g, Value.undef, &.{ Value.count(a.status), try vm.str(a.headers), Value.obj(body), try vm.str(a.why) });
+            },
+            .script => |n| {
+                for (p.scripts.slice()) |*s| if (s.node == n and s.state == .waiting) {
+                    s.state = if (ok) .ready else .failed;
+                    s.src = p.mem.dupe(a.body) catch return vm.outOfMemory();
+                    if (!ok) p.missed("script", s.name, a);
+                    const how = s.how;
+                    if (how == .any) try p.runNow(s) else if (how == .now and p.blocked == n) {
+                        p.blocked = null;
+                        try p.runNow(s);
+                    }
+                    break;
+                };
+            },
+            .style => |i| {
+                const t = &p.texts.items[i];
+                t.state = if (ok) .ready else .failed;
+                if (ok) t.words = p.mem.dupe(a.body) catch return vm.outOfMemory();
+                if (!ok) p.missed("style sheet", t.url, a);
+                p.doc.sheets_dirty = true;
+                p.doc.soil(.style);
+                var n: ?*Node = p.doc.node;
+                while (n) |x| : (n = x.after(p.doc.node)) if (x.isEl(.link) and p.sheetOf(x) == t) p.simple(x, if (ok) "load" else "error", false);
+            },
+            .picture => |i| {
+                const q = p.pics.items[i];
+                if (ok) p.decode(q, a.body) else p.missed("picture", q.url, a);
+                try p.pictureCame(q);
+            },
+            .font => |i| {
+                const q = &p.fonts.items[i];
+                q.state = .done;
+                if (!ok) return p.missed("font", q.url, a);
+                if (std.mem.startsWith(u8, a.body, "wOF2") or std.mem.startsWith(u8, a.body, "wOFF")) return p.say(.warn, "Fonts in WOFF files are not supported yet; another font is used instead.");
+                p.text.add(.{ .family = q.family, .weight = q.weight, .italic = q.italic, .bytes = p.mem.dupe(a.body) catch return vm.outOfMemory() });
+                p.doc.soil(.style);
+            },
+            .module => |i| {
+                const m = &p.mods.items[i];
+                if (!ok) {
+                    m.state = .failed;
+                    p.missed("module", m.url, a);
+                } else p.moduleCame(i, a.body);
+                try p.tryModules();
+            },
+        }
+    }
+    fn missed(p: *Page, what: []const u8, address: []const u8, a: Answer) void {
+        var b: [800]u8 = undefined;
+        p.say(.@"error", std.fmt.bufPrint(&b, "Failed to load the {s} {s}: {s} {d}", .{ what, address[0..@min(address.len, 400)], a.why[0..@min(200, a.why.len)], a.status }) catch "Failed to load something");
+    }
+    pub fn simple(p: *Page, n: ?*Node, name: []const u8, bubbles: bool) void {
+        _ = p.call(.simple, &.{ if (n) |x| x.value() else Value.nil, p.vm.str(name) catch return, Value.boolean(bubbles), Value.boolean(false) });
+    }
+    /// The whole address of what a page writes, kept.
+    pub fn whole(p: *Page, s: *js.String) Oom!?[]const u8 {
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const c = s.chars();
+        const in = js.strings.toUtf8(c, try p.work.alloc(u8, c.len() * 3));
+        const u = url.join(try p.work.alloc(u8, (in.len + p.base.len) * 3 + 100), in, p.base) orelse return null;
+        return try p.mem.dupe(u);
+    }
+
+    // Style sheets
+
+    fn sheetOf(p: *Page, n: *Node) ?*Text {
+        if (n.index <= 0) return null;
+        return &p.texts.items[@intCast(n.index - 1)];
+    }
+    fn wantSheet(p: *Page, n: *Node) Error!void {
+        var b: [100]u8 = undefined;
+        const rel = n.attrText("rel", &b) orelse return;
+        if (std.ascii.findIgnoreCasePos(rel, 0, "stylesheet") == null) return;
+        const u = (p.whole(n.attr("href") orelse return) catch return p.vm.outOfMemory()) orelse return;
+        n.index = @intCast((p.sheet(u) catch return p.vm.outOfMemory()) + 1);
+        p.doc.sheets_dirty = true;
+    }
+    fn sheet(p: *Page, u: []const u8) Oom!u32 {
+        for (p.texts.slice(), 0..) |t, i| if (std.mem.eql(u8, t.url, u)) return @intCast(i);
+        const i = try p.texts.add(&p.mem, .{ .url = u });
+        if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+            const d = try p.inside(u);
+            p.texts.items[i].words = if (d) |x| x.bytes else "";
+            p.texts.items[i].state = .ready;
+        } else _ = try p.want(.{ .style = i }, .{ .id = 0, .what = .style, .url = u });
+        return i;
+    }
+    fn readSheets(p: *Page) Error!void {
+        const s = &p.cas.sheets;
+        p.doc.sheets_dirty = false;
+        s.reset();
+        try p.safe(s.add(@embedFile("ua.css"), .ua));
+        var n: ?*Node = p.doc.node;
+        while (n) |x| : (n = x.after(p.doc.node)) {
+            if (x.isEl(.link)) {
+                const t = p.sheetOf(x) orelse continue;
+                if (t.state == .ready and !x.has("disabled")) try p.oneSheet(t.words, x, 0);
+            } else if (x.isEl(.style)) {
+                const c = (try p.doc.textOf(x)).chars();
+                const mark = p.work.used;
+                defer p.work.used = mark;
+                const b = p.work.alloc(u8, c.len() * 3) catch return p.vm.outOfMemory();
+                try p.oneSheet(js.strings.toUtf8(c, b), x, 0);
+            }
+        }
+        try p.wantFonts();
+    }
+    fn oneSheet(p: *Page, words: []const u8, n: *Node, depth: u32) Error!void {
+        const s = &p.cas.sheets;
+        // @import comes before the rest, wherever it stands.
+        if (std.mem.indexOf(u8, words, "@import") != null and depth < 8) {
+            var i: usize = 0;
+            while (std.mem.indexOfPos(u8, words, i, "@import")) |k| {
+                const e = css.findAny(words, k, ";");
+                i = e;
+                var a = css.trim(words[k + 7 .. e]);
+                if (std.mem.startsWith(u8, a, "url(")) a = a[4..css.closing(a, 3)] else if (a.len > 0 and (a[0] == '"' or a[0] == '\'')) a = a[0..css.stringEnd(a, 0)];
+                const u = (p.whole(try js.strings.utf8(&p.vm, css.unquote(css.trim(a)))) catch return p.vm.outOfMemory()) orelse continue;
+                const t = p.texts.items[p.sheet(u) catch return p.vm.outOfMemory()];
+                if (t.state == .ready) try p.oneSheet(t.words, n, depth + 1);
+            }
+        }
+        var mb: [300]u8 = undefined;
+        const media_ = n.attrText("media", &mb) orelse "";
+        if (css.trim(media_).len == 0 or css.is(css.trim(media_), "all")) return p.safe(s.add(words, .author));
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const b = p.work.alloc(u8, words.len + media_.len + 20) catch return p.vm.outOfMemory();
+        return p.safe(s.add(std.fmt.bufPrint(b, "@media {s}{{{s}}}", .{ media_, words }) catch unreachable, .author));
+    }
+    fn wantFonts(p: *Page) Error!void {
+        const s = &p.cas.sheets;
+        for (s.fonts.slice()) |f| {
+            var family: []const u8 = "";
+            var src: []const u8 = "";
+            var weight: f32 = 400;
+            var italic = false;
+            for (s.decls.items[f.decls..][0..f.n]) |d| {
+                if (css.is(d.name, "src")) src = d.value else switch (d.prop) {
+                    .@"font-family" => family = css.unquote(css.trim(d.value)),
+                    .@"font-weight" => weight = if (css.is(d.value, "bold")) 700 else st.number(d.value[0 .. std.mem.indexOfScalar(u8, d.value, ' ') orelse d.value.len]) orelse 400,
+                    .@"font-style" => italic = !css.is(d.value, "normal"),
+                    else => {},
+                }
+            }
+            if (family.len == 0) continue;
+            var i: usize = 0;
+            var pick: []const u8 = "";
+            while (std.mem.indexOfPos(u8, src, i, "url(")) |k| {
+                const e = css.closing(src, k + 3);
+                const a = css.unquote(css.trim(src[k + 4 .. @min(e, src.len)]));
+                i = @min(src.len, e + 1);
+                const next = src[i .. std.mem.indexOfScalarPos(u8, src, i, ',') orelse src.len];
+                if (pick.len == 0 or std.mem.indexOf(u8, next, "truetype") != null or std.mem.indexOf(u8, next, "opentype") != null) pick = a;
+            }
+            if (pick.len == 0) continue;
+            const u = (p.whole(try js.strings.utf8(&p.vm, pick)) catch return p.vm.outOfMemory()) orelse continue;
+            p.wantFont(u, family, weight, italic) catch return p.vm.outOfMemory();
+        }
+    }
+    fn wantFont(p: *Page, u: []const u8, family: []const u8, weight: f32, italic: bool) Oom!void {
+        for (p.fonts.slice()) |f| if (std.mem.eql(u8, f.url, u) and f.weight == weight and f.italic == italic and css.is(f.family, family)) return;
+        const lower = try p.mem.dupe(family);
+        for (lower) |*c| c.* = std.ascii.toLower(c.*);
+        const i = try p.fonts.add(&p.mem, .{ .url = u, .family = lower, .weight = weight, .italic = italic });
+        if (std.mem.startsWith(u8, u, "data:")) {
+            const d = try p.inside(u) orelse return;
+            p.take(.{ .font = i }, .{ .id = 0, .body = d.bytes }, true) catch {};
+        } else _ = try p.want(.{ .font = i }, .{ .id = 0, .what = .font, .url = u });
+    }
+
+    // Addresses that hold their content
+
+    pub const Data = struct { mime: []const u8, bytes: []const u8 };
+    pub fn inside(p: *Page, u: []const u8) Oom!?Data {
+        if (std.mem.startsWith(u8, u, "blob:")) {
+            const r = p.call(.blob, &.{p.vm.str(u) catch return null}) orelse return null;
+            const b = r.as(.typed) orelse return null;
+            return .{ .mime = "", .bytes = try p.mem.dupe(js.object.typedBytes(b)) };
+        }
+        const comma = std.mem.indexOfScalar(u8, u, ',') orelse return null;
+        var head = u[5..comma];
+        const b64 = std.mem.endsWith(u8, head, ";base64");
+        if (b64) head = head[0 .. head.len - 7];
+        const raw = u[comma + 1 ..];
+        const o = try p.mem.alloc(u8, raw.len);
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            var c = raw[i];
+            if (c == '%' and i + 2 < raw.len) {
+                if (std.fmt.parseInt(u8, raw[i + 1 ..][0..2], 16)) |x| {
+                    c = x;
+                    i += 2;
+                } else |_| {}
+            }
+            o[n] = c;
+            n += 1;
+        }
+        if (b64) n = (unbase64(o[0..n], o) orelse return null).len;
+        return .{ .mime = if (head.len == 0) "text/plain" else head, .bytes = o[0..n] };
+    }
+    /// `out` may be `in`.
+    pub fn unbase64(in: []const u8, out: []u8) ?[]u8 {
+        var n: usize = 0;
+        var acc: u32 = 0;
+        var bits: u5 = 0;
+        var ended = false;
+        for (in) |c| {
+            const x: u32 = switch (c) {
+                'A'...'Z' => c - 'A',
+                'a'...'z' => c - 'a' + 26,
+                '0'...'9' => @as(u32, c - '0') + 52,
+                '+', '-' => 62,
+                '/', '_' => 63,
+                ' ', '\t', '\r', '\n', 0xC => continue,
+                '=' => {
+                    ended = true;
+                    continue;
+                },
+                else => return null,
+            };
+            if (ended) return null;
+            acc = (acc << 6 | x) & 0xFFFFFF;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out[n] = @truncate(acc >> bits);
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
+    // Pictures
+
+    fn wantImage(p: *Page, n: *Node) Error!void {
+        const src = p.bestImage(n) orelse {
+            if (n.extra != null) p.doc.soil(.layout);
+            n.extra = null;
+            return;
+        };
+        const u = (p.whole(src) catch return p.vm.outOfMemory()) orelse return;
+        const i = p.pictureAt(u) catch return p.vm.outOfMemory();
+        n.extra = &p.pics.items[i].m;
+        p.doc.soil(.layout);
+        if (p.pics.items[i].m.state != .loading) {
+            // Told of a little later, as if it had come from outside
+            const f = try p.vm.native("", bind.imageThere, 0);
+            f.d.native.data = n.value();
+            _ = p.timer(Value.obj(f), 0, false) catch return p.vm.outOfMemory();
+        } else {
+            // (nodes outside of the document are found by this list)
+            const w = p.vm.extra_roots[20];
+            if (w.isUndef()) p.vm.extra_roots[20] = Value.obj(try p.vm.newArray(0));
+            try js.object.append(&p.vm, p.vm.extra_roots[20].asObj(), n.value());
+        }
+    }
+    /// The source that suits the window.
+    fn bestImage(p: *Page, n: *Node) ?*js.String {
+        if (n.parent) |q| if (q.isEl(.picture)) {
+            var k = q.first;
+            while (k) |x| : (k = x.next) {
+                if (x == n) break;
+                if (!x.isEl(.source)) continue;
+                var b: [200]u8 = undefined;
+                if (x.attrText("media", &b)) |m| if (!css.mediaList(m, p.cas.media)) continue;
+                if (x.attrText("type", &b)) |t| if (std.mem.indexOf(u8, t, "webp") != null or std.mem.indexOf(u8, t, "avif") != null) continue;
+                if (x.attr("srcset")) |s| if (p.fromSet(s)) |r| return r;
+            }
+        };
+        if (n.attr("srcset")) |s| if (p.fromSet(s)) |r| return r;
+        const s = n.attr("src") orelse return null;
+        return if (s.len == 0) null else s;
+    }
+    fn fromSet(p: *Page, s: *js.String) ?*js.String {
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const t = js.strings.toUtf8(s.chars(), p.work.alloc(u8, s.len * 3) catch return null);
+        var best: []const u8 = "";
+        var score: f64 = -1;
+        var i: usize = 0;
+        while (i < t.len) {
+            while (i < t.len and (css.isSpace(t[i]) or t[i] == ',')) i += 1;
+            const from = i;
+            while (i < t.len and !css.isSpace(t[i])) i += 1;
+            var u = t[from..i];
+            var d: f64 = 1;
+            if (std.mem.endsWith(u8, u, ",")) u = u[0 .. u.len - 1] else {
+                const e = std.mem.indexOfScalarPos(u8, t, i, ',') orelse t.len;
+                const w = css.trim(t[i..e]);
+                if (js.strings.decimalPrefix(w)) |x| d = if (std.mem.endsWith(u8, w, "w")) x.x / p.opt.w else x.x;
+                i = e;
+            }
+            if (u.len == 0) continue;
+            // The smallest that is enough
+            const q: f64 = if (d >= p.opt.dpr) 1000 - d else d;
+            if (q > score) {
+                score = q;
+                best = u;
+            }
+        }
+        return if (best.len > 0) js.strings.utf8(&p.vm, best) catch null else null;
+    }
+    pub fn pictureAt(p: *Page, u: []const u8) Oom!u32 {
+        for (p.pics.slice(), 0..) |q, i| if (std.mem.eql(u8, q.url, u)) return @intCast(i);
+        const q = &(try p.mem.alloc(Pic, 1))[0];
+        q.* = .{ .url = u };
+        const i = try p.pics.add(&p.mem, q);
+        if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+            q.m.state = .broken;
+            if (try p.inside(u)) |d| p.decode(q, d.bytes);
+        } else _ = try p.want(.{ .picture = i }, .{ .id = 0, .what = .picture, .url = u });
+        return i;
+    }
+    fn pictureFor(ctx: ?*anyopaque, u: []const u8) ?*Media {
+        const p = self(ctx);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const a = url.join(p.work.alloc(u8, (u.len + p.base.len) * 3 + 100) catch return null, u, p.base) orelse return null;
+        for (p.pics.slice()) |q| if (std.mem.eql(u8, q.url, a)) return &q.m;
+        const i = p.pictureAt(p.mem.dupe(a) catch return null) catch return null;
+        return &p.pics.items[i].m;
+    }
+    fn mediaOf(_: ?*anyopaque, n: *Node, _: f32, _: f32) ?*Media {
+        return @ptrCast(@alignCast(n.extra orelse return null));
+    }
+    /// The bytes of a picture become pixels.
+    fn decode(p: *Page, q: *Pic, data: []const u8) void {
+        q.m.state = .broken;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        p.decodeIn(&q.m, data) catch |e| {
+            var b: [700]u8 = undefined;
+            p.say(.warn, std.fmt.bufPrint(&b, "This picture cannot be shown ({s}): {s}", .{ @errorName(e), q.url[0..@min(q.url.len, 300)] }) catch "A picture cannot be shown");
+        };
+    }
+    fn decodeIn(p: *Page, m: *Media, data: []const u8) !void {
+        const lead = std.mem.trimStart(u8, data[0..@min(data.len, 1000)], "\xEF\xBB\xBF \t\r\n");
+        if (std.mem.startsWith(u8, lead, "<svg") or std.mem.startsWith(u8, lead, "<?xml") or std.mem.startsWith(u8, lead, "<!")) {
+            const src = try p.mem.dupe(data);
+            const d = try svg.Document.parse(src, try p.work.alloc(u8, svg.storageFor(src)));
+            const s = d.size();
+            m.svg = src;
+            m.nat_w = s.w;
+            m.nat_h = s.h;
+            try p.drawSvg(m, @max(1, s.w * p.opt.dpr), @max(1, s.h * p.opt.dpr));
+            m.state = .ready;
+            return;
+        }
+        if (std.mem.startsWith(u8, data, "GIF8")) {
+            const i = try gif.info(data);
+            m.px = try p.pixelRoom(i.w * i.h * 4);
+            try gif.decode(data, m.px, &p.work);
+            m.w = @intCast(i.w);
+            m.h = @intCast(i.h);
+        } else if (std.mem.startsWith(u8, data, "\x89PNG")) {
+            const i = try png.readInfo(data);
+            const n = @as(usize, i.width) * i.height;
+            if (n > picture.max_pixels) return error.TooLarge;
+            m.px = try p.pixelRoom(n * 4);
+            _ = try png.decode(data, try p.work.alloc(u8, data.len), try p.work.alloc(u8, try png.rawBytes(i)), m.px);
+            m.w = @intCast(i.width);
+            m.h = @intCast(i.height);
+        } else {
+            const i = try picture.examine(data);
+            const w = try p.work.alloc(u64, i.work_bytes / 8 + 1);
+            const rgb = try picture.decode(data, &i, std.mem.sliceAsBytes(w));
+            const n = i.width() * i.height();
+            m.px = try p.pixelRoom(n * 4);
+            for (0..n) |k| m.px[k * 4 ..][0..4].* = .{ rgb[k * 3], rgb[k * 3 + 1], rgb[k * 3 + 2], 255 };
+            m.w = @intCast(i.width());
+            m.h = @intCast(i.height());
+        }
+        m.nat_w = @floatFromInt(m.w);
+        m.nat_h = @floatFromInt(m.h);
+        try p.halve(m);
+        m.state = .ready;
+    }
+    /// Smaller versions, for showing it small without glitter.
+    fn halve(p: *Page, m: *Media) Oom!void {
+        var from = m.px;
+        var w = m.w;
+        var h = m.h;
+        for (&m.halves) |*o| {
+            if (w < 32 or h < 32) break;
+            const nw = w / 2;
+            const nh = h / 2;
+            const to = try p.pixelRoom(@as(usize, nw) * nh * 4);
+            for (0..nh) |y| for (0..nw) |x| {
+                var s: @Vector(4, u32) = @splat(0);
+                for (0..2) |j| for (0..2) |i| {
+                    const q: @Vector(4, u32) = @as(@Vector(4, u8), from[((y * 2 + j) * w + x * 2 + i) * 4 ..][0..4].*);
+                    s += q * @Vector(4, u32){ q[3], q[3], q[3], 1 };
+                };
+                const a = s[3];
+                to[(y * nw + x) * 4 ..][0..4].* = if (a == 0) .{ 0, 0, 0, 0 } else .{ @intCast(s[0] / a), @intCast(s[1] / a), @intCast(s[2] / a), @intCast(a / 4) };
+            };
+            o.* = to;
+            from = to;
+            w = nw;
+            h = nh;
+        }
+    }
+    /// Pixels that a canvas gave back are used again.
+    pub fn pixelRoom(p: *Page, n: usize) Oom![]u8 {
+        var best: ?usize = null;
+        for (p.pixels.slice(), 0..) |x, i| if (x.len >= n and x.len <= n * 2 + 4096 and (best == null or x.len < p.pixels.items[best.?].len)) {
+            best = i;
+        };
+        if (best) |i| {
+            const x = p.pixels.items[i];
+            p.pixels.n -= 1;
+            p.pixels.items[i] = p.pixels.items[p.pixels.n];
+            return x[0..n];
+        }
+        return p.mem.alloc(u8, n);
+    }
+    fn drawSvg(p: *Page, m: *Media, w: f32, h: f32) !void {
+        const pw: u32 = @intFromFloat(@min(4096, @ceil(w)));
+        const ph: u32 = @intFromFloat(@min(4096, @ceil(h)));
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        if (m.px.len > 0) _ = p.pixels.add(&p.mem, m.px) catch {};
+        m.px = try p.pixelRoom(@as(usize, pw) * ph * 4);
+        @memset(m.px, 0);
+        const room = svg.scratchFor(pw, ph, 3) + svg.storageFor(m.svg);
+        _ = try svg.render(m.svg, .{ .px = m.px, .width = pw, .height = ph, .stride = @as(usize, pw) * 4 }, .{}, try p.work.alloc(u8, room));
+        m.kind = .drawing;
+        m.w = pw;
+        m.h = ph;
+        m.drawn_w = pw;
+        m.drawn_h = ph;
+    }
+    fn pictureCame(p: *Page, q: *Pic) Error!void {
+        p.doc.soil(.layout);
+        if (q.m.state == .loading) q.m.state = .broken;
+        const l = p.vm.extra_roots[20].object() orelse return;
+        const all = try p.vm.arrayOf(js.object.itemsOf(l));
+        try js.object.setLength(&p.vm, l, 0);
+        for (0..all.d.array.used) |i| {
+            const x = js.object.itemsOf(all)[i];
+            const n = Node.from(x) orelse continue;
+            if (n.extra != @as(?*anyopaque, @ptrCast(&q.m))) {
+                if (n.extra != null) try js.object.append(&p.vm, l, x);
+                continue;
+            }
+            p.simple(n, if (q.m.state == .ready) "load" else "error", false);
+        }
+    }
+    fn natural(ctx: ?*anyopaque, n: *Node) ?boxes.Natural {
+        _ = ctx;
+        if (n.ns == .svg) return drawing.natural(n);
+        if (n.isEl(.canvas)) {
+            const w: f32 = @floatCast(@max(0, n.attrNum("width") orelse 300));
+            const h: f32 = @floatCast(@max(0, n.attrNum("height") orelse 150));
+            return .{ .w = @floor(w), .h = @floor(h) };
+        }
+        const m: *Media = @ptrCast(@alignCast(n.extra orelse return null));
+        if (m.state != .ready) return null;
+        return .{ .w = m.nat_w, .h = m.nat_h };
+    }
+
+    // ── Scripts ─────────────────────────────────────────────────────────────
+
+    /// A script that is to run. `parsing`: the parser met it; true: it waits.
+    pub fn takeScript(p: *Page, n: *Node, parsing: bool) Error!void {
+        var tb: [60]u8 = undefined;
+        const kind = css.trim(n.attrText("type", &tb) orelse "");
+        const jsx = css.is(kind, "text/babel") or css.is(kind, "text/jsx");
+        const module_ = css.is(kind, "module") or (jsx and n.attrIs("data-type", "module"));
+        if (css.is(kind, "importmap")) {
+            n.is.started = true;
+            return p.importMap(n);
+        }
+        if (!(kind.len == 0 or jsx or module_ or std.ascii.findIgnoreCasePos(kind, 0, "javascript") != null or std.ascii.findIgnoreCasePos(kind, 0, "ecmascript") != null)) return;
+        const src = n.attr("src");
+        if (src == null and n.first == null) return;
+        n.is.started = true;
+        if (n.has("nomodule") and !module_) return;
+
+        var s = Script{ .node = n, .how = if (module_) .module else if (jsx) .later else .now };
+        if (src) |x| {
+            const u = (p.whole(x) catch return p.vm.outOfMemory()) orelse {
+                p.say(.@"error", "A script has an address that leads nowhere.");
+                return;
+            };
+            s.name = u;
+            if (!module_) {
+                if (!parsing or n.has("async")) s.how = .any else if (n.has("defer") or jsx) s.how = .later;
+                if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+                    const d = (p.inside(u) catch return p.vm.outOfMemory());
+                    s.src = if (d) |q| q.bytes else "";
+                    s.state = .ready;
+                }
+            }
+        } else {
+            const c = (try p.doc.textOf(n)).chars();
+            const b = p.mem.alloc(u8, js.strings.utf8Len(c)) catch return p.vm.outOfMemory();
+            s.src = js.strings.toUtf8(c, b);
+            s.name = p.url;
+            s.state = .ready;
+            if (!parsing and !module_ and !jsx) s.how = .any;
+        }
+        if (module_) {
+            const inline_ = src == null;
+            const i = p.mods.add(&p.mem, .{ .url = s.name, .jsx = jsx }) catch return p.vm.outOfMemory();
+            if (inline_) {
+                p.moduleCame(i, s.src);
+                s.mod = i;
+            } else {
+                p.mods.n -= 1;
+                s.mod = p.module(s.name) catch return p.vm.outOfMemory();
+            }
+            s.state = .waiting;
+        }
+        const k = p.scripts.add(&p.mem, s) catch return p.vm.outOfMemory();
+        if (module_) return p.tryModules();
+        const q = &p.scripts.items[k];
+        if (q.state == .waiting) {
+            if (s.how == .now) p.blocked = n;
+            _ = p.want(.{ .script = n }, .{ .id = 0, .what = .script, .url = s.name }) catch return p.vm.outOfMemory();
+        } else if (s.how == .now or s.how == .any) try p.runNow(q) else if (p.parsed) try p.runNow(q);
+    }
+    fn runNow(p: *Page, s: *Script) Error!void {
+        const n = s.node;
+        const ok = s.state == .ready;
+        const src = s.src;
+        const outside = n.attr("src") != null;
+        s.state = .failed;
+        s.src = "";
+        if (ok) {
+            var tb: [60]u8 = undefined;
+            const kind = n.attrText("type", &tb) orelse "";
+            const jsx = std.mem.indexOf(u8, kind, "babel") != null or std.mem.indexOf(u8, kind, "jsx") != null;
+            p.runScript(src, s.name, if (outside) 1 else @intCast(@max(1, n.index)), jsx, n);
+        }
+        if (outside) p.simple(n, if (ok) "load" else "error", false);
+    }
+    fn importMap(p: *Page, n: *Node) Error!void {
+        const v0 = js.json.parse(&p.vm, try p.doc.textOf(n)) catch |e| {
+            if (e == error.Stop) return e;
+            return p.say(.@"error", "The import map is not valid JSON.");
+        };
+        const m = (try p.vm.getName(v0, "imports")).object() orelse return;
+        const names = try js.object.keys(&p.vm, m, .{ .only_enumerable = true });
+        for (0..names.d.array.used) |i| {
+            const k = js.object.itemsOf(names)[i];
+            const to = try p.vm.toFlat(try p.vm.get(Value.obj(m), try js.strings.keyOf(&p.vm, k)));
+            const from = (try p.vm.toFlat(k)).chars();
+            const fb = p.mem.alloc(u8, from.len() * 3) catch return p.vm.outOfMemory();
+            _ = p.imports.add(&p.mem, .{ .from = js.strings.toUtf8(from, fb), .to = (p.whole(to) catch return p.vm.outOfMemory()) orelse continue }) catch return p.vm.outOfMemory();
+        }
+    }
+    /// What a module means by a name; `from` is its own address.
+    fn moduleUrl(p: *Page, name: []const u8, from: []const u8) Oom!?[]const u8 {
+        var best: ?Entry = null;
+        for (p.imports.slice()) |e| {
+            if (std.mem.eql(u8, e.from, name)) return e.to;
+            if (std.mem.endsWith(u8, e.from, "/") and std.mem.startsWith(u8, name, e.from) and (best == null or e.from.len > best.?.from.len)) best = e;
+        }
+        if (best) |e| {
+            const u = try p.mem.alloc(u8, e.to.len + name.len);
+            @memcpy(u[0..e.to.len], e.to);
+            @memcpy(u[e.to.len..][0 .. name.len - e.from.len], name[e.from.len..]);
+            return u[0 .. e.to.len + name.len - e.from.len];
+        }
+        if (url.schemeEnd(name) == null and !std.mem.startsWith(u8, name, "/") and !std.mem.startsWith(u8, name, ".")) return null;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const u = url.join(try p.work.alloc(u8, (name.len + from.len) * 3 + 100), name, from) orelse return null;
+        return try p.mem.dupe(u);
+    }
+    fn module(p: *Page, u: []const u8) Oom!u32 {
+        for (p.mods.slice(), 0..) |m, i| if (std.mem.eql(u8, m.url, u) and !std.mem.eql(u8, u, p.url)) return @intCast(i);
+        const i = try p.mods.add(&p.mem, .{ .url = u, .jsx = std.mem.endsWith(u8, u, ".jsx") });
+        if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
+            if (try p.inside(u)) |d| p.moduleCame(i, d.bytes) else p.mods.items[i].state = .failed;
+        } else if (std.mem.startsWith(u8, u, "global:")) {
+            // React and the like that a script has put there already
+            if (p.known(u[7..])) |v0| {
+                p.mods.items[i].obj = v0;
+                p.mods.items[i].state = .ready;
+                p.mods.items[i].joined = true;
+            } else p.mods.items[i].state = .failed;
+        } else _ = try p.want(.{ .module = i }, .{ .id = 0, .what = .script, .url = u });
+        return i;
+    }
+    /// Libraries whose scripts leave a global object, as modules.
+    const globals = [_][2][]const u8{ .{ "react", "React" }, .{ "react-dom", "ReactDOM" }, .{ "react-dom/client", "ReactDOM" }, .{ "recharts", "Recharts" }, .{ "lucide-react", "LucideReact" }, .{ "three", "THREE" }, .{ "chart.js", "Chart" }, .{ "d3", "d3" }, .{ "framer-motion", "Motion" } };
+    fn known(p: *Page, name: []const u8) ?Value {
+        const vm = &p.vm;
+        for (globals) |g| if (std.mem.eql(u8, g[0], name)) {
+            const o = (vm.getName(Value.obj(vm.global), g[1]) catch return null).object() orelse return null;
+            const c = vm.newObject() catch return null;
+            const names = js.object.keys(vm, o, .{ .only_enumerable = true }) catch return null;
+            for (0..names.d.array.used) |i| {
+                const k = js.strings.keyOf(vm, js.object.itemsOf(names)[i]) catch return null;
+                js.object.set(vm, c, k, vm.get(Value.obj(o), k) catch return null, .{}) catch return null;
+            }
+            vm.setName(c, "default", Value.obj(o)) catch return null;
+            return Value.obj(js.module.synthetic(vm, c) catch return null);
+        };
+        return null;
+    }
+    fn moduleCame(p: *Page, i: u32, src: []const u8) void {
+        const vm = &p.vm;
+        const jsx = p.mods.items[i].jsx;
+        const o = js.module.compile(vm, src, p.mods.items[i].url, 1, jsx) catch |e| {
+            p.mods.items[i].state = .failed;
+            return p.fail(e);
+        };
+        p.mods.items[i].obj = Value.obj(o);
+        p.mods.items[i].state = .ready;
+        const l = js.module.requests(o);
+        for (0..l.len) |k| {
+            const name = p.nameText(js.module.requests(o)[k]) catch return p.halt();
+            const u = p.request(name, p.mods.items[i].url) catch return p.halt();
+            if (u == null) {
+                p.mods.items[i].state = .failed;
+                var b: [600]u8 = undefined;
+                p.say(.@"error", std.fmt.bufPrint(&b, "The module \"{s}\" has no address: write a whole one, or give an import map.", .{name[0..@min(name.len, 400)]}) catch "A module has no address");
+                return;
+            }
+            _ = p.module(u.?) catch return p.halt();
+        }
+    }
+    fn request(p: *Page, name: []const u8, from: []const u8) Oom!?[]const u8 {
+        if (try p.moduleUrl(name, from)) |u| return u;
+        for (globals) |g| if (std.mem.eql(u8, g[0], name) and js.object.find(p.vm.global, p.vm.key(g[1]) catch return null) != null) {
+            const u = try p.mem.alloc(u8, 7 + name.len);
+            @memcpy(u[0..7], "global:");
+            @memcpy(u[7..], name);
+            return u;
+        };
+        return null;
+    }
+    fn nameText(p: *Page, v0: Value) Error![]const u8 {
+        const c = (try p.vm.toFlat(v0)).chars();
+        return js.strings.toUtf8(c, p.mem.alloc(u8, c.len() * 3) catch return p.vm.outOfMemory());
+    }
+    const State = enum { waits, ready, failed };
+    /// Whether a module and all it asks for are there.
+    fn whole2(p: *Page, i: u32, seen: []bool) Error!State {
+        if (seen[i]) return .ready;
+        seen[i] = true;
+        const m = p.mods.items[i];
+        if (m.state == .loading) return .waits;
+        if (m.state == .failed) return .failed;
+        if (m.joined) return .ready;
+        const o = m.obj.asObj();
+        var out = State.ready;
+        for (0..js.module.requests(o).len) |k| {
+            const u = (p.request(try p.nameText(js.module.requests(o)[k]), m.url) catch return p.vm.outOfMemory()) orelse return .failed;
+            switch (try p.whole2(p.module(u) catch return p.vm.outOfMemory(), seen)) {
+                .ready => {},
+                .failed => return .failed,
+                .waits => out = .waits,
+            }
+        }
+        return out;
+    }
+    fn joinUp(p: *Page, i: u32) Error!void {
+        const m = &p.mods.items[i];
+        if (m.joined) return;
+        m.joined = true;
+        const o = m.obj.asObj();
+        const base = m.url;
+        for (0..js.module.requests(o).len) |k| {
+            const d = p.module((p.request(try p.nameText(js.module.requests(o)[k]), base) catch return p.vm.outOfMemory()).?) catch return p.vm.outOfMemory();
+            try p.joinUp(d);
+            try js.module.answer(&p.vm, o, p.mods.items[d].obj.asObj());
+        }
+    }
+    fn check(p: *Page, i: u32) Error!State {
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        const seen = p.work.alloc(bool, 4096) catch return p.vm.outOfMemory();
+        @memset(seen, false);
+        if (p.mods.n >= 4096) return p.vm.throw(.Error, "Too many modules", .{});
+        return p.whole2(i, seen);
+    }
+    fn startModule(p: *Page, i: u32) Error!Value {
+        try p.joinUp(i);
+        return Value.obj(try js.module.start(&p.vm, p.mods.items[i].obj.asObj()));
+    }
+    /// Runs the module scripts whose turn it is, and answers import().
+    fn tryModules(p: *Page) Error!void {
+        const l = p.vm.extra_roots[21].object();
+        if (l) |list| {
+            // [promise functions' target, module number]
+            var k: usize = 0;
+            while (k < list.d.array.used) {
+                const x = js.object.itemsOf(list)[k].asObj();
+                const promise_ = js.object.itemsOf(x)[0].asObj();
+                const i: u32 = @intCast(js.object.itemsOf(x)[1].asInt());
+                switch (try p.check(i)) {
+                    .waits => {
+                        k += 1;
+                        continue;
+                    },
+                    .failed => try js.promise.reject(&p.vm, promise_, Value.obj(try p.vm.newError(.TypeError, try p.vm.str("Failed to fetch dynamically imported module")))),
+                    .ready => try p.finishImport(promise_, i),
+                }
+                const items = js.object.itemsOf(list);
+                std.mem.copyForwards(Value, items[k .. items.len - 1], items[k + 1 ..]);
+                try js.object.setLength(&p.vm, list, @intCast(items.len - 1));
+            }
+        }
+        if (!p.parsed) return;
+        for (0..p.scripts.n) |k| {
+            const s = p.scripts.items[k];
+            if (s.how != .module or s.state != .waiting) continue;
+            switch (try p.check(s.mod)) {
+                .waits => return,
+                .failed => {
+                    p.scripts.items[k].state = .failed;
+                    p.simple(s.node, "error", false);
+                },
+                .ready => {
+                    p.scripts.items[k].state = .failed;
+                    _ = p.startModule(s.mod) catch |e| p.fail(e);
+                    if (s.node.has("src")) p.simple(s.node, "load", false);
+                },
+            }
+        }
+    }
+    fn finishImport(p: *Page, promise_: *Object, i: u32) Error!void {
+        const vm = &p.vm;
+        const done = p.startModule(i) catch |e| {
+            if (e == error.Stop) return e;
+            return js.promise.reject(vm, promise_, vm.exception);
+        };
+        const f = try vm.native("", bind.imported, 0);
+        f.d.native.data = p.mods.items[i].obj;
+        const both = try js.promise.functions(vm, promise_);
+        f.d.native.data2 = both[0];
+        try js.promise.subscribe(vm, done.asObj(), Value.obj(f), both[1], Value.undef);
+    }
+    fn import(vm: *js.Vm, name: Value, from: ?*js.value.Source) Error!Value {
+        const p = of(vm);
+        const promise_ = try js.promise.new(vm);
+        const t = try p.nameText(name);
+        var fb: [2000]u8 = undefined;
+        const base = if (from) |s| js.strings.toUtf8(s.name.chars().sub(0, @min(s.name.len, 600)), &fb) else p.base;
+        const u = (p.request(t, base) catch return vm.outOfMemory()) orelse {
+            const e = vm.throw(.TypeError, "Failed to resolve module specifier '{s}'", .{t[0..@min(t.len, 200)]});
+            if (e == error.Stop) return e;
+            try js.promise.reject(vm, promise_, vm.exception);
+            return Value.obj(promise_);
+        };
+        const i = p.module(u) catch return vm.outOfMemory();
+        if (vm.extra_roots[21].isUndef()) vm.extra_roots[21] = Value.obj(try vm.newArray(0));
+        try js.object.append(vm, vm.extra_roots[21].asObj(), Value.obj(try vm.arrayOf(&.{ Value.obj(promise_), Value.count(i) })));
+        try p.tryModules();
+        return Value.obj(promise_);
+    }
+
+    /// Few and used again and again: they stay.
+    pub fn keepName(p: *Page, s: []const u8) Oom![]const u8 {
+        for (p.names.slice()) |x| if (std.mem.eql(u8, x, s)) return x;
+        const x = try p.mem.dupe(s);
+        _ = try p.names.add(&p.mem, x);
+        return x;
+    }
+    /// The name of a font lives as long as the fonts.
+    pub fn keepFamily(p: *Page, s: []const u8) []const u8 {
+        return p.text_mem.dupe(s) catch "";
+    }
+    /// Where the caret stands in the window and how high it is; null: there
+    /// is none.
+    pub fn caretPlace(p: *Page) ?[3]f32 {
+        if (!p.caretShown()) return null;
+        const n = p.cas.state.focus.?;
+        if (!forms.isText(n)) return null;
+        const b = inner(n) orelse return null;
+        const q = b.para orelse return null;
+        if (q.lines.len == 0) return null;
+        const k = charOf(q, n.sel_end);
+        const l = q.lineOf(k);
+        const r = p.moved(b, .{ .x = b.ax + q.caretX(l, k) - n.scroll_x, .y = b.ay + q.lines[l].y - n.scroll_y, .w = 1, .h = q.lines[l].h });
+        return .{ r.x, r.y, r.h };
+    }
+    /// A font of the system; to be given before the first page.
+    pub fn addFont(p: *Page, f: text.Font) void {
+        p.text.add(f);
+        p.own_fonts = p.text.n_fonts;
+    }
+    /// Runs words of the app in the page.
+    pub fn evaluate(p: *Page, src: []const u8) void {
+        p.vm.enter();
+        p.begin();
+        defer p.end();
+        _ = p.vm.evaluate(src, "app", 1, .script) catch |e| p.fail(e);
+    }
+    /// Where the first element stands that a selector fits.
+    pub fn find(p: *Page, selector: []const u8) ?boxes.Rect {
+        p.vm.enter();
+        p.flush() catch return null;
+        const n = bind.first(p, selector) orelse return null;
+        return if (n.ns == .svg and n.tag != .svg) drawing.rectOf(p, n) else p.rectOf(n);
+    }
+
+    // ── The course of things ────────────────────────────────────────────────
+
+    /// Goes on with what can be done now. True: there is more at once.
+    pub fn step(p: *Page) bool {
+        p.vm.enter();
+        p.now = p.out.mono(p.out.ctx);
+        if (!p.parsed) return p.parse();
+        p.dueTimers();
+        if (!p.loaded) p.finishLoad();
+        return false;
+    }
+    fn parse(p: *Page) bool {
+        if (p.blocked != null) return false;
+        // Scripts shall find the looks that stand before them.
+        const q = p.parser.?;
+        p.deadline = p.now + 60000;
+        const n = q.go() catch |e| {
+            p.fail(e);
+            p.parsed = true;
+            return true;
+        };
+        if (n) |s| {
+            p.begin();
+            defer p.end();
+            p.takeScript(s, true) catch |e| p.fail(e);
+            return p.blocked == null;
+        }
+        p.parsed = true;
+        p.ready = 1;
+        p.begin();
+        defer p.end();
+        p.simple(p.doc.node, "readystatechange", false);
+        return true;
+    }
+    fn finishLoad(p: *Page) void {
+        // Scripts that were to wait, in their order
+        for (0..p.scripts.n) |k| {
+            const s = &p.scripts.items[k];
+            if (s.how != .later) continue;
+            if (s.state == .waiting) return;
+            if (s.state == .ready or s.src.len > 0) p.runNow(s) catch |e| p.fail(e);
+            s.how = .now;
+        }
+        p.begin();
+        p.tryModules() catch |e| p.fail(e);
+        p.end();
+        for (p.scripts.slice()) |s| if (s.how == .module and s.state == .waiting) return;
+        if (p.ready == 1 and !p.told) {
+            p.told = true;
+            p.simple(p.doc.node, "DOMContentLoaded", true);
+        }
+        if (p.doc.dirty == .style) p.flush() catch |e| p.fail(e);
+        for (p.wants.slice()) |w| switch (w.for_) {
+            .script, .style, .picture => return,
+            else => {},
+        };
+        p.loaded = true;
+        p.ready = 2;
+        p.simple(p.doc.node, "readystatechange", false);
+        p.simple(null, "load", false);
+        p.simple(null, "pageshow", false);
+        if (std.mem.indexOfScalar(u8, p.url, '#') != null) _ = p.call(.toHash, &.{});
+    }
+
+    pub fn timer(p: *Page, f: Value, ms: f64, every: bool) Oom!u32 {
+        const id = p.next_id;
+        p.next_id += 1;
+        var wait_ = if (ms > 0) ms else 0;
+        // Timers set by timers set by timers wait_ a little.
+        const depth = p.timer_depth + 1;
+        if (depth > 5 and wait_ < 4) wait_ = 4;
+        _ = try p.timers.add(&p.mem, .{ .id = id, .due = p.out.mono(p.out.ctx) + wait_, .every = if (every) @max(wait_, 4) else -1, .f = f, .depth = @min(depth, 100) });
+        return id;
+    }
+    pub fn untimer(p: *Page, id: u32) void {
+        for (p.timers.slice(), 0..) |x, i| if (x.id == id) {
+            const l = p.timers.slice();
+            std.mem.copyForwards(Timer, l[i .. l.len - 1], l[i + 1 ..]);
+            p.timers.n -= 1;
+            return;
+        };
+    }
+    fn dueTimers(p: *Page) void {
+        const from = p.now;
+        var rounds: u32 = 0;
+        while (rounds < 1000 and !p.dead) : (rounds += 1) {
+            var best: ?usize = null;
+            for (p.timers.slice(), 0..) |x, i| if (x.due <= from and (best == null or x.due < p.timers.items[best.?].due)) {
+                best = i;
+            };
+            const x = &p.timers.items[best orelse return];
+            const f = x.f;
+            p.timer_depth = x.depth;
+            if (x.every < 0) p.untimer(x.id) else {
+                // (rounds that were missed are not made up for)
+                x.due = @max(x.due + x.every, from + 1);
+            }
+            _ = p.run(f, &.{});
+            p.timer_depth = 0;
+            if (p.out.mono(p.out.ctx) - from > 50) return;
+        }
+    }
+    /// Milliseconds until a timer is due; null: none is set.
+    pub fn wait(p: *Page) ?f64 {
+        if (p.blocked == null and !p.parsed) return 0;
+        const now = p.out.mono(p.out.ctx);
+        var w: ?f64 = null;
+        for (p.timers.slice()) |x| w = @min(w orelse 1e12, @max(0, x.due - now));
+        if (p.caretShown()) w = @min(w orelse 1e12, @max(0, p.blink + 500 - now));
+        if (p.bubble) |b| w = @min(w orelse 1e12, @max(0, b.until - now));
+        return w;
+    }
+    /// Whether the next frame should come as soon as the screen can show it.
+    pub fn moving(p: *Page) bool {
+        return p.rafs.n > 0 or p.doc.dirty != .clean or p.unsettled or p.scrolled or p.smooth != null or p.cas.moving() or p.looked;
+    }
+
+    // ── Frames ──────────────────────────────────────────────────────────────
+
+    fn media(p: *Page) void {
+        p.cas.media = .{ .w = p.opt.w, .h = p.opt.h, .dpr = p.opt.dpr, .dark = p.opt.dark, .still = p.opt.still };
+    }
+    /// Styles and places as the document is now.
+    pub fn flush(p: *Page) Error!void {
+        if (p.doc.dirty == .style) {
+            if (p.doc.sheets_dirty) try p.readSheets();
+            p.cas.now = p.now;
+            p.doc.dirty = .layout;
+            p.cas.restyle() catch |e| switch (e) {
+                error.OutOfMemory => return p.vm.outOfMemory(),
+                else => |x| return x,
+            };
+            if (p.doc.dirty != .style) p.doc.dirty = .layout;
+        }
+        if (p.doc.dirty == .layout) {
+            p.place() catch return p.vm.outOfMemory();
+            p.doc.dirty = .paint;
+            p.unsettled = true;
+            p.clampScroll();
+        }
+        if (p.unsettled) {
+            p.unsettled = false;
+            p.paint.scroll = p.scroll;
+            if (p.root) |r| p.paint.settle(r, &p.box_mem) catch return p.vm.outOfMemory();
+            p.doc.soil(.paint);
+        }
+    }
+    fn place(p: *Page) Oom!void {
+        p.box_mem.used = 0;
+        p.root = null;
+        const s = p.cas.root orelse return;
+        var u = boxes.Builder{ .a = &p.box_mem, .doc = &p.doc, .natural = natural, .ctx = p };
+        const r = try u.page(s);
+        p.lay = .{ .a = &p.box_mem, .text = &p.text, .vw = p.opt.w, .vh = p.opt.h };
+        try p.lay.page(r);
+        p.root = r;
+    }
+    fn clampScroll(p: *Page) void {
+        const r = p.root orelse return;
+        const x = std.math.clamp(p.scroll[0], 0, @max(0, r.sw - p.opt.w));
+        const y = std.math.clamp(p.scroll[1], 0, @max(0, r.sh - p.opt.h));
+        if (x != p.scroll[0] or y != p.scroll[1]) {
+            p.scroll = .{ x, y };
+            p.scrolled = true;
+        }
+    }
+    /// One frame. True: the pixels are new.
+    pub fn frame(p: *Page, c: v.Canvas) bool {
+        p.vm.enter();
+        p.now = p.out.mono(p.out.ctx);
+        if (p.rafs.n > 0) {
+            std.mem.swap(@TypeOf(p.rafs), &p.rafs, &p.raf_now);
+            p.rafs.n = 0;
+            const t = p.stamp();
+            var i: usize = 0;
+            while (i < p.raf_now.n) : (i += 1) _ = p.run(p.raf_now.items[i].f, &.{Value.num(t)});
+            p.raf_now.n = 0;
+        }
+        p.glide();
+        if (p.scrolled) {
+            p.scrolled = false;
+            p.simple(p.doc.node, "scroll", true);
+            p.simple(p.doc.node, "scrollend", true);
+        }
+        p.cas.now = p.now;
+        if (p.cas.moving() and p.doc.dirty != .style) p.cas.tick() catch |e| if (e == error.OutOfMemory) p.halt() else p.fail(@errorCast(e));
+        // The style sheets of a page that is just coming are waited for.
+        if (!p.painted and p.now - p.first_wait < 3000) for (p.wants.slice()) |w| if (w.for_ == .style) return false;
+        p.flush() catch |e| p.fail(e);
+        p.looked = false;
+        if (p.watches()) {
+            var n: u32 = 0;
+            while (n < 4) : (n += 1) {
+                const more = p.call(.look, &.{}) orelse break;
+                if (p.doc.dirty == .style or p.doc.dirty == .layout) p.flush() catch |e| p.fail(e);
+                if (!more.truthy()) break;
+            }
+        }
+        p.tellMotion();
+        p.tellTitle();
+        if (p.caretShown() and p.now - p.blink >= 500) {
+            p.blink = p.now - @mod(p.now - p.blink, 500);
+            p.paint.caret_on = !p.paint.caret_on;
+            p.doc.soil(.paint);
+        }
+        if (p.bubble) |b| if (p.now >= b.until) {
+            p.bubble = null;
+            p.doc.soil(.paint);
+        };
+        if (p.mouse_at[0] >= 0 and p.moved_under) {
+            p.moved_under = false;
+            p.hover();
+        }
+        if (p.doc.dirty == .clean) return false;
+        if (p.doc.dirty != .paint) p.flush() catch |e| p.fail(e);
+        const r = p.root orelse return false;
+        p.paint_mem.used = 0;
+        p.paint.dpr = p.opt.dpr;
+        p.paint.dark = false;
+        p.showMarks();
+        p.paint.root = r;
+        p.paint.run(c, c.bounds()) catch p.say(.warn, "The page is too large to be painted.");
+        p.overlay() catch {};
+        if (p.doc.dirty == .paint) p.doc.dirty = .clean;
+        p.painted = true;
+        return true;
+    }
+    pub fn stamp(p: *Page) f64 {
+        return p.now - p.born;
+    }
+    fn watches(p: *Page) bool {
+        const r = p.call(.watching, &.{}) orelse return false;
+        return r.truthy();
+    }
+    fn tellMotion(p: *Page) void {
+        const n = p.cas.n_events;
+        if (n == 0) return;
+        for (p.cas.events[0..n]) |e| {
+            _ = p.call(.moved, &.{ e.node.value(), p.vm.str(switch (e.kind) {
+                .transition_end => "transitionend",
+                .transition_start => "transitionstart",
+                .animation_start => "animationstart",
+                .animation_end => "animationend",
+                .animation_round => "animationiteration",
+            }) catch return, p.vm.str(e.name) catch return, Value.num(e.time) });
+        }
+        p.cas.n_events = 0;
+    }
+    fn tellTitle(p: *Page) void {
+        const n = p.doc.find(.title) orelse return;
+        const c = (p.doc.textOf(n) catch return).chars();
+        var b: [512]u8 = undefined;
+        const s = css.trim(js.strings.toUtf8(c.sub(0, @min(c.len(), 170)), &b));
+        if (p.title_n <= p.title.len and std.mem.eql(u8, p.title[0..p.title_n], s)) return;
+        @memcpy(p.title[0..s.len], s);
+        p.title_n = s.len;
+        p.out.title(p.out.ctx, s);
+    }
+
+    pub fn resize(p: *Page, w: f32, h: f32, dpr: f32) void {
+        if (w == p.opt.w and h == p.opt.h and dpr == p.opt.dpr) return;
+        p.opt.w = @max(1, w);
+        p.opt.h = @max(1, h);
+        p.opt.dpr = dpr;
+        p.media();
+        p.popup = null;
+        p.doc.soil(.style);
+        _ = p.call(.resized, &.{});
+    }
+    pub fn theme(p: *Page, dark: bool, still: bool) void {
+        p.opt.dark = dark;
+        p.opt.still = still;
+        p.media();
+        p.doc.soil(.style);
+        _ = p.call(.resized, &.{});
+    }
+
+    // ── Scrolling ───────────────────────────────────────────────────────────
+
+    /// How far something can be scrolled along an axis.
+    fn most(p: *Page, n: ?*Node, axis: u1) f32 {
+        if (n) |x| {
+            const b = boxes.of(x) orelse return 0;
+            const have = if (axis == 0) b.w - b.b[1] - b.b[3] else b.h - b.b[0] - b.b[2];
+            return @max(0, (if (axis == 0) b.sw else b.sh) - have);
+        }
+        const r = p.root orelse return 0;
+        return @max(0, if (axis == 0) r.sw - p.opt.w else r.sh - p.opt.h);
+    }
+    pub fn isWindow(p: *Page, n: ?*Node) bool {
+        const x = n orelse return true;
+        if (x.kind == .document or x.isEl(.html)) return true;
+        if (!x.isEl(.body)) return false;
+        const b = boxes.of(x) orelse return true;
+        return p.paint.bodyGives(b);
+    }
+    pub fn scrollTo(p: *Page, n0: ?*Node, x: ?f32, y: ?f32, soft: bool) void {
+        p.flush() catch |e| return p.fail(e);
+        const n = if (p.isWindow(n0)) null else n0;
+        const at_ = if (n) |q| [2]f32{ q.scroll_x, q.scroll_y } else p.scroll;
+        const rtl = if (n) |q| (if (boxes.of(q)) |b| b.style.rtl else false) else false;
+        const mx = p.most(n, 0);
+        const to = [2]f32{ if (x) |q| (if (rtl) std.math.clamp(q, -mx, 0) else std.math.clamp(q, 0, mx)) else at_[0], std.math.clamp(y orelse at_[1], 0, p.most(n, 1)) };
+        const style = if (n) |q| cascade.Cascade.of(q) else p.cas.root;
+        if ((soft or (style != null and style.?.smooth)) and !p.opt.still) {
+            p.smooth = .{ .n = n, .from = at_, .to = to, .t0 = p.now };
+            return;
+        }
+        if (p.smooth) |s| if (s.n == n) {
+            p.smooth = null;
+        };
+        p.setScroll(n, to);
+    }
+    fn setScroll(p: *Page, n: ?*Node, to: [2]f32) void {
+        if (n) |q| {
+            if (q.scroll_x == to[0] and q.scroll_y == to[1]) return;
+            q.scroll_x = to[0];
+            q.scroll_y = to[1];
+            p.simple(q, "scroll", false);
+        } else {
+            if (p.scroll[0] == to[0] and p.scroll[1] == to[1]) return;
+            p.scroll = to;
+            p.scrolled = true;
+        }
+        p.unsettled = true;
+        p.moved_under = true;
+        p.looked = true;
+        p.doc.soil(.paint);
+    }
+    fn glide(p: *Page) void {
+        const s = p.smooth orelse return;
+        const t: f32 = @floatCast(@min(1, (p.now - s.t0) / 350));
+        const k = 1 - (1 - t) * (1 - t) * (1 - t);
+        p.setScroll(s.n, .{ @round(s.from[0] + (s.to[0] - s.from[0]) * k), @round(s.from[1] + (s.to[1] - s.from[1]) * k) });
+        if (t >= 1) p.smooth = null;
+    }
+    /// Makes a part of the page seen. how: start, center, end, nearest.
+    pub fn into(p: *Page, n: *Node, how: [2]u8, soft: bool) void {
+        p.flush() catch |e| return p.fail(e);
+        var r = p.rectOf(n) orelse return;
+        p.intoRect(n.parent, &r, how, soft);
+    }
+    fn intoRect(p: *Page, from: ?*Node, r: *boxes.Rect, how: [2]u8, soft: bool) void {
+        var u = from;
+        while (true) {
+            const n = u orelse break;
+            u = n.parent;
+            const b = boxes.of(n) orelse continue;
+            if (p.isWindow(n) or !b.style.clips() or b.style.overflow_y == .clip) continue;
+            if (p.most(n, 0) + p.most(n, 1) <= 0) continue;
+            const q = p.rectOf(n) orelse continue;
+            const to = [2]f32{ n.scroll_x + shift(r.x, r.w, q.x + b.b[3], q.w - b.b[1] - b.b[3], how[0]), n.scroll_y + shift(r.y, r.h, q.y + b.b[0], q.h - b.b[0] - b.b[2], how[1]) };
+            const was = [2]f32{ n.scroll_x, n.scroll_y };
+            const mx = p.most(n, 0);
+            const c = [2]f32{ if (b.style.rtl) std.math.clamp(to[0], -mx, 0) else std.math.clamp(to[0], 0, mx), std.math.clamp(to[1], 0, p.most(n, 1)) };
+            p.scrollTo(n, c[0], c[1], soft);
+            r.x += was[0] - c[0];
+            r.y += was[1] - c[1];
+        }
+        p.scrollTo(null, p.scroll[0] + shift(r.x, r.w, 0, p.opt.w, how[0]), p.scroll[1] + shift(r.y, r.h, 0, p.opt.h, how[1]), soft);
+    }
+    fn shift(a: f32, n: f32, lo: f32, room: f32, how: u8) f32 {
+        return switch (how) {
+            0 => a - lo,
+            1 => a + n / 2 - lo - room / 2,
+            2 => a + n - lo - room,
+            else => if (a < lo and a + n > lo + room) 0 else if (a < lo) a - lo else if (a + n > lo + room) @min(a - lo, a + n - lo - room) else 0,
+        };
+    }
+    /// Where an element stands in the window, transforms counted in.
+    pub fn rectOf(p: *Page, n: *Node) ?boxes.Rect {
+        const b = boxes.of(n) orelse return null;
+        if (b.kind == .inline_) {
+            var o: ?v.Rect = null;
+            const u = b.up orelse return null;
+            if (u.para) |q| for (q.pieces) |z| if (z.box == b) {
+                const r = p.moved(b, .{ .x = u.ax + z.x + b.ax, .y = u.ay + z.y + b.ay, .w = z.w, .h = z.h });
+                o = if (o) |x| x.join(v.Rect.xywh(r.x, r.y, r.w, r.h)) else v.Rect.xywh(r.x, r.y, r.w, r.h);
+            };
+            const r = o orelse return .{ .x = b.ax, .y = b.ay };
+            return .{ .x = r.x0, .y = r.y0, .w = r.x1 - r.x0, .h = r.y1 - r.y0 };
+        }
+        return p.moved(b, .{ .x = b.ax, .y = b.ay, .w = b.w, .h = b.h });
+    }
+    /// The same without transforms.
+    pub fn placeOf(p: *Page, n: *Node) boxes.Rect {
+        const b = boxes.of(n) orelse return .{};
+        if (b.kind == .inline_) {
+            const u = b.up orelse return .{};
+            const q = u.para orelse return .{};
+            var o: ?boxes.Rect = null;
+            for (q.pieces) |z| if (z.box == b) {
+                const r = boxes.Rect{ .x = u.ax + z.x + b.ax, .y = u.ay + z.y + b.ay, .w = z.w, .h = z.h };
+                if (o) |x| o = .{ .x = @min(x.x, r.x), .y = x.y, .w = @max(x.x + x.w, r.x + r.w) - @min(x.x, r.x), .h = r.y + r.h - x.y } else o = r;
+            };
+            return o orelse .{};
+        }
+        _ = p;
+        return .{ .x = b.ax, .y = b.ay, .w = b.w, .h = b.h };
+    }
+    pub fn moved(p: *Page, b: *Box, r0: boxes.Rect) boxes.Rect {
+        const m = p.matrixOf(b) orelse return r0;
+        const r = v.Rect.xywh(r0.x, r0.y, r0.w, r0.h).transform(m);
+        return .{ .x = r.x0, .y = r.y0, .w = r.x1 - r.x0, .h = r.y1 - r.y0 };
+    }
+    /// The transforms around a box; null: none.
+    pub fn matrixOf(p: *Page, b0: *Box) ?v.Mat {
+        var m: ?v.Mat = null;
+        var b: ?*Box = b0;
+        while (b) |x| : (b = x.parent) if (x.kind != .text and x.kind != .br and x.style.moves()) {
+            p.paint.turn = .{ 0, 0 };
+            const t = p.paint.transformOf(x);
+            m = if (m) |q| t.mul(q) else t;
+        };
+        return m;
+    }
+
+    // ── What the person does ────────────────────────────────────────────────
+
+    /// The element that is seen at a point of the window.
+    pub fn at(p: *Page, x: f32, y: f32) ?*Node {
+        p.flush() catch |e| p.fail(e);
+        p.paint_mem.used = 0;
+        p.paint.root = p.root orelse return null;
+        p.paint.dpr = p.opt.dpr;
+        var b: ?*Box = p.paint.at(x, y) catch null;
+        while (b) |q| : (b = q.parent) if (q.node) |n| {
+            if (n.kind == .element) return if (n.ns == .svg) drawing.hit(p, q, x, y) else n;
+            return elementOf(n);
+        };
+        return p.doc.node.firstEl();
+    }
+    fn elementOf(n: *Node) ?*Node {
+        var x: ?*Node = n;
+        while (x) |y| : (x = y.parent) if (y.kind == .element) return y;
+        return null;
+    }
+    fn modsOf(m: Mods) Value {
+        return Value.int(@as(u8, @bitCast(m)));
+    }
+    /// what: 0 move, 1 down, 2 up, 3 click, 4 double click, 5 right click, 6 out.
+    fn tell(p: *Page, what: i32, n: ?*Node, button: u8, m: Mods, detail: u32) bool {
+        const r = p.call(.mouse, &.{ Value.int(what), if (n) |x| x.value() else Value.nil, Value.num(p.mouse_at[0]), Value.num(p.mouse_at[1]), Value.int(button), Value.int(p.buttons), modsOf(m), Value.count(detail) }) orelse return true;
+        return r.truthy();
+    }
+    fn setHover(p: *Page, n: ?*Node) void {
+        if (p.over == n) return;
+        p.over = n;
+        p.cas.state.hover = n;
+        p.doc.soil(.style);
+    }
+    fn hover(p: *Page) void {
+        const n = p.at(p.mouse_at[0], p.mouse_at[1]);
+        p.setHover(n);
+        p.tellCursor(n);
+    }
+    fn tellCursor(p: *Page, n0: ?*Node) void {
+        var c: st.Cursor = .default;
+        if (p.paint.found_bar == null) if (n0) |n| if (cascade.Cascade.of(n)) |s| {
+            c = s.cursor;
+            if (c == .auto) c = if (forms.isText(n) or (s.no_select == .auto and p.wordsAt(n))) .text else .default;
+        };
+        if (p.popup != null) c = .default;
+        if (c == p.cursor) return;
+        p.cursor = c;
+        p.out.cursor(p.out.ctx, c);
+    }
+    /// Whether the mouse is over letters of n.
+    fn wordsAt(p: *Page, n: *Node) bool {
+        if (css.isField(n)) return false;
+        const s = p.spotAt(p.mouse_at[0], p.mouse_at[1], true) orelse return false;
+        return s.n != null;
+    }
+
+    pub fn mouseMove(p: *Page, x: f32, y: f32, m: Mods) void {
+        p.now = p.out.mono(p.out.ctx);
+        p.mouse_at = .{ x, y };
+        if (p.popup) |*q| {
+            const hot = p.popupRow(q, x, y);
+            if (hot != null and hot != q.hot) {
+                q.hot = hot;
+                p.doc.soil(.paint);
+            }
+            p.tellCursor(null);
+            return;
+        }
+        switch (p.press) {
+            .bar => |b| {
+                p.dragBar(b.n, b.axis, if (b.axis == 0) x - b.grab else y - b.grab);
+                return;
+            },
+            .range => |n| p.slide(n, x),
+            .field => |n| {
+                const k = p.fieldAt(n, x, y);
+                if (k != n.sel_end) {
+                    n.sel_end = k;
+                    p.doc.soil(.paint);
+                    p.seeCaret(n);
+                }
+            },
+            else => {},
+        }
+        const n = if (p.capture) |c| (if (c.is.connected) c else p.at(x, y)) else p.at(x, y);
+        p.setHover(n);
+        p.tellCursor(n);
+        _ = p.tell(0, n, 0, m, 0);
+        if (p.press == .words and p.dragged == null) if (p.spotAt(x, y, false)) |s| {
+            if (p.marked[1].n != s.n or p.marked[1].at != s.at) {
+                p.marked[1] = s;
+                p.doc.soil(.paint);
+                p.simple(p.doc.node, "selectionchange", false);
+            }
+        };
+    }
+    pub fn mouseOut(p: *Page) void {
+        if (p.buttons != 0) return;
+        p.mouse_at = .{ -1, -1 };
+        p.setHover(null);
+        _ = p.tell(6, null, 0, .{}, 0);
+    }
+    pub fn mouseDown(p: *Page, x: f32, y: f32, button: u8, count: u32, m: Mods) void {
+        p.now = p.out.mono(p.out.ctx);
+        p.mouse_at = .{ x, y };
+        p.buttons |= bit(button);
+        if (p.bubble != null) {
+            p.bubble = null;
+            p.doc.soil(.paint);
+        }
+        if (p.popup) |*q| {
+            const row = p.popupRow(q, x, y);
+            const n = q.n;
+            const in = x >= q.r.x and x < q.r.x + q.r.w and y >= q.r.y and y < q.r.y + q.r.h;
+            if (in and row == null) return;
+            p.popup = null;
+            p.doc.soil(.paint);
+            p.eat_up = true;
+            if (row) |i| p.choose(n, i);
+            return;
+        }
+        const n = p.at(x, y) orelse return;
+        if (button == 0) if (p.paint.found_bar) |f| {
+            const b: ?*Box = if (f.b == p.root) null else f.b;
+            const q = p.paint.bar(b, f.axis) orelse return;
+            const h = q[1];
+            const pos = if (f.axis == 0) x else y;
+            const lo = if (f.axis == 0) h.x else h.y;
+            const len = if (f.axis == 0) h.w else h.h;
+            const node = if (b) |z| z.node else null;
+            const grab = if (pos >= lo and pos < lo + len) pos - lo else len / 2;
+            p.press = .{ .bar = .{ .n = node, .axis = f.axis, .grab = grab } };
+            if (pos < lo or pos >= lo + len) p.dragBar(node, f.axis, pos - grab);
+            return;
+        };
+        p.setHover(n);
+        p.down = n;
+        if (button == 0) {
+            p.cas.state.active = n;
+            p.doc.soil(.style);
+        }
+        if (!p.tell(1, n, button, m, count)) return;
+        if (!n.is.connected) return;
+        if (button != 0) return;
+        // The focus goes to the nearest that takes it.
+        var f: ?*Node = n;
+        while (f) |z| : (f = z.parent) if (z.kind == .element and canFocus(z)) break;
+        if (n.up(.label)) |l| if (f == null) {
+            f = p.cas.state.focus;
+            _ = l;
+        };
+        p.focus(f, false, false);
+        p.press = .none;
+        if (forms.isText(n) and !css.isDisabled(n)) {
+            const k = p.fieldAt(n, x, y);
+            n.sel_end = k;
+            if (!m.shift) n.sel_start = k;
+            if (count == 2) p.wordAround(n) else if (count >= 3) {
+                n.sel_start = 0;
+                n.sel_end = p.lengthOf(n);
+            } else p.press = .{ .field = n };
+            p.resetBlink();
+        } else if (n.isEl(.input) and forms.typeOf(n) == .range and !css.isDisabled(n)) {
+            p.press = .{ .range = n };
+            p.typed = false;
+            p.slide(n, x);
+        } else if (n.isEl(.select) and !css.isDisabled(n)) {
+            p.openPopup(n);
+        } else if (!css.isField(n)) {
+            const s = cascade.Cascade.of(n);
+            if (s == null or s.?.no_select != .none) if (p.spotAt(x, y, false)) |q| {
+                if (m.shift and p.marked[0].n != null) p.marked[1] = q else p.marked = .{ q, q };
+                if (count == 2) p.markWord(q) else if (count >= 3) p.markBlock(q);
+                p.press = .words;
+                p.doc.soil(.paint);
+                p.simple(p.doc.node, "selectionchange", false);
+                p.resetBlink();
+            };
+        }
+    }
+    pub fn mouseUp(p: *Page, x: f32, y: f32, button: u8, count: u32, m: Mods) void {
+        p.now = p.out.mono(p.out.ctx);
+        p.mouse_at = .{ x, y };
+        p.buttons &= ~bit(button);
+        const press = p.press;
+        p.press = .none;
+        if (p.eat_up) {
+            p.eat_up = false;
+            return p.hover();
+        }
+        if (press == .bar or p.popup != null) return;
+        const n = p.at(x, y);
+        const target = if (p.capture) |c| (if (c.is.connected) c else n) else n;
+        if (press == .range and p.typed) {
+            p.typed = false;
+            _ = p.call(.changed, &.{press.range.value()});
+        }
+        if (p.cas.state.active != null) {
+            p.cas.state.active = null;
+            p.doc.soil(.style);
+        }
+        const dragged_ = p.dragged != null;
+        _ = p.tell(2, target, button, m, count);
+        p.capture = null;
+        const d = p.down;
+        p.down = null;
+        if (dragged_ or d == null or n == null) return p.hover();
+        // A click belongs to what holds both ends of it.
+        var c: ?*Node = d;
+        while (c) |z| : (c = z.parent) if (z.contains(n)) break;
+        const to = c orelse return;
+        if (to.kind != .element or !to.is.connected) return;
+        if (css.isDisabled(to) and css.isField(to)) return;
+        if (button == 2) {
+            _ = p.tell(5, to, button, m, count);
+        } else {
+            _ = p.tell(3, to, button, m, count);
+            if (button == 0 and count == 2) _ = p.tell(4, to, button, m, count);
+        }
+        p.moved_under = true;
+    }
+    fn bit(button: u8) u8 {
+        return switch (button) {
+            0 => 1,
+            1 => 4,
+            2 => 2,
+            else => 0,
+        };
+    }
+    fn dragBar(p: *Page, n: ?*Node, axis: u1, to: f32) void {
+        const b: ?*Box = if (n) |x| boxes.of(x) orelse return else null;
+        const q = p.paint.bar(b, axis) orelse return;
+        const lo = if (axis == 0) q[0].x else q[0].y;
+        const room = if (axis == 0) q[0].w - q[1].w - 2 else q[0].h - q[1].h - 2;
+        const mx = p.most(n, axis);
+        const k = std.math.clamp((to - lo - 1) / @max(1, room), 0, 1);
+        const rtl = b != null and b.?.style.rtl and axis == 0;
+        const s = if (rtl) (k - 1) * mx else k * mx;
+        p.setScroll(n, if (axis == 0) .{ s, if (n) |x| x.scroll_y else p.scroll[1] } else .{ if (n) |x| x.scroll_x else p.scroll[0], s });
+    }
+    pub fn wheel(p: *Page, x: f32, y: f32, dx: f32, dy: f32, m: Mods) void {
+        p.now = p.out.mono(p.out.ctx);
+        p.mouse_at = .{ x, y };
+        if (p.popup) |*q| {
+            const mx = @max(0, @as(f32, @floatFromInt(q.count)) * q.row + 2 - q.r.h);
+            q.scroll = std.math.clamp(q.scroll + dy, 0, mx);
+            p.doc.soil(.paint);
+            return;
+        }
+        const n = p.at(x, y) orelse return;
+        if (p.call(.wheel, &.{ n.value(), Value.num(x), Value.num(y), Value.num(dx), Value.num(dy), modsOf(m) })) |r| if (!r.truthy()) return;
+        p.flush() catch |e| p.fail(e);
+        const sx = if (m.shift and dx == 0) dy else dx;
+        const sy = if (m.shift and dx == 0) 0 else dy;
+        var u: ?*Node = n;
+        while (u) |z| : (u = z.parent) {
+            if (p.isWindow(z)) break;
+            const b = boxes.of(z) orelse continue;
+            const s = b.style;
+            if (z.kind != .element or !(s.overflow_x == .auto or s.overflow_x == .scroll or s.overflow_y == .auto or s.overflow_y == .scroll)) continue;
+            const mx = p.most(z, 0);
+            const my = p.most(z, 1);
+            const to = [2]f32{ if (s.rtl) std.math.clamp(z.scroll_x + sx, -mx, 0) else std.math.clamp(z.scroll_x + sx, 0, mx), std.math.clamp(z.scroll_y + sy, 0, my) };
+            if (to[0] != z.scroll_x or to[1] != z.scroll_y) return p.setScroll(z, to);
+            if (s.position == .fixed) return;
+        }
+        if (p.root == null) return;
+        const may = p.paint.windowScrolls();
+        p.smooth = null;
+        p.setScroll(null, .{ if (may[0]) std.math.clamp(p.scroll[0] + sx, 0, p.most(null, 0)) else p.scroll[0], if (may[1]) std.math.clamp(p.scroll[1] + sy, 0, p.most(null, 1)) else p.scroll[1] });
+    }
+
+    // Focus
+
+    pub fn canFocus(n: *const Node) bool {
+        if (n.kind != .element) return false;
+        if (n.has("tabindex")) return !css.isDisabled(n);
+        if (n.ns == .html) switch (n.tag) {
+            .input => return forms.typeOf(n) != .hidden and !css.isDisabled(n),
+            .button, .select, .textarea => return !css.isDisabled(n),
+            .a, .area => return n.has("href"),
+            .summary => return true,
+            else => {},
+        };
+        return n.attr("contenteditable") != null and !n.attrIs("contenteditable", "false");
+    }
+    pub fn focus(p: *Page, n0: ?*Node, seen: bool, see: bool) void {
+        const was = p.cas.state.focus;
+        const n = if (n0) |x| (if (canFocus(x) or x.isEl(.dialog)) x else null) else null;
+        if (n0 != null and n == null) return;
+        if (was != n) {
+            p.popup = null;
+            p.cas.state.focus = n;
+            p.cas.state.focus_seen = seen or (n != null and forms.isText(n.?));
+            p.doc.soil(.style);
+            if (was) |x| p.leave(x);
+            if (n) |x| {
+                if (forms.isText(x)) p.was = Value.str(forms.value(&p.doc, x) catch p.vm.empty) else p.was = Value.undef;
+                p.typed = false;
+                if (seen and forms.isText(x)) {
+                    x.sel_start = 0;
+                    x.sel_end = p.lengthOf(x);
+                }
+                p.marked = .{ .{}, .{} };
+                if (editRoot(x)) |r| {
+                    var last: Spot = .{ .n = r, .at = 0 };
+                    var k: ?*Node = r;
+                    while (k) |z| : (k = z.after(r)) if (z.kind == .text) {
+                        last = .{ .n = z, .at = 0 };
+                        break;
+                    };
+                    p.marked = .{ last, last };
+                }
+            }
+            _ = p.call(.focus, &.{ if (was) |x| x.value() else Value.nil, if (n) |x| x.value() else Value.nil });
+            p.resetBlink();
+        } else if (seen and !p.cas.state.focus_seen) {
+            p.cas.state.focus_seen = true;
+            p.doc.soil(.style);
+        }
+        if (see) if (n) |x| p.into(x, .{ 3, 3 }, false);
+    }
+    /// A field that is left tells whether it changed.
+    fn leave(p: *Page, n: *Node) void {
+        if (p.typed and forms.isText(n)) if (p.was.isString()) {
+            const now = forms.value(&p.doc, n) catch return;
+            if (!now.chars().eql(p.was.asStr().chars())) _ = p.call(.changed, &.{n.value()});
+        };
+        p.typed = false;
+    }
+    fn nextFocus(p: *Page, back: bool) ?*Node {
+        // tabindex above 0 comes first; the rest in the order of the page
+        var top_ = p.doc.node;
+        var k: ?*Node = p.doc.node;
+        while (k) |x| : (k = x.after(p.doc.node)) if (x.is.modal and x.isEl(.dialog)) {
+            top_ = x;
+        };
+        var best: ?*Node = null;
+        const cur = p.cas.state.focus;
+        const ck = if (cur) |c| tabOf(c) else 0;
+        var past = cur == null;
+        var first: ?*Node = null;
+        var best_t: i32 = 0;
+        var first_t: i32 = 0;
+        var x: ?*Node = top_;
+        while (x) |n| : (x = n.after(top_)) {
+            if (n == cur) {
+                past = true;
+                continue;
+            }
+            if (!canFocus(n) or tabOf(n) < 0) continue;
+            const b = boxes.of(n) orelse continue;
+            if (!b.style.visible) continue;
+            if (n.isEl(.input) and forms.typeOf(n) == .radio and !n.is.checked and p.otherChecked(n)) continue;
+            const t = if (tabOf(n) == 0) std.math.maxInt(i32) else tabOf(n);
+            const c = if (cur == null) @as(i32, if (back) std.math.maxInt(i32) else 0) else if (ck == 0) std.math.maxInt(i32) else ck;
+            if (back) {
+                if ((t < c or (t == c and (!past or cur == null))) and (best == null or t >= best_t)) {
+                    best = n;
+                    best_t = t;
+                }
+                if (first == null or t >= first_t) {
+                    first = n;
+                    first_t = t;
+                }
+            } else {
+                if ((t > c or (t == c and past)) and (best == null or t < best_t)) {
+                    best = n;
+                    best_t = t;
+                }
+                if (first == null or t < first_t) {
+                    first = n;
+                    first_t = t;
+                }
+            }
+        }
+        return best orelse first;
+    }
+    fn otherChecked(_: *Page, n: *Node) bool {
+        const f = forms.formOf(n);
+        const name = n.attr("name") orelse return false;
+        var top_ = n;
+        while (top_.parent) |q| top_ = q;
+        var x: ?*Node = top_;
+        while (x) |y| : (x = y.after(top_)) if (y.isEl(.input) and y.is.checked and forms.typeOf(y) == .radio and forms.formOf(y) == f) if (y.attr("name")) |m| if (m.chars().eql(name.chars())) return true;
+        return false;
+    }
+    fn tabOf(n: *const Node) i32 {
+        return @intFromFloat(std.math.clamp(n.attrNum("tabindex") orelse 0, -1, 1e6));
+    }
+    pub fn windowFocus(p: *Page, on: bool) void {
+        if (p.has_focus == on) return;
+        p.has_focus = on;
+        p.simple(null, if (on) "focus" else "blur", false);
+        p.doc.soil(.paint);
+    }
+
+    // Fields
+
+    fn inner(n: *Node) ?*Box {
+        const b = boxes.of(n) orelse return null;
+        return if (b.kind == .field) b.first else null;
+    }
+    pub fn lengthOf(_: *Page, n: *Node) u32 {
+        return @intCast((forms.held(n) orelse return 0).len());
+    }
+    /// The place in the text of a field that is nearest to a point.
+    fn fieldAt(p: *Page, n: *Node, x: f32, y: f32) u32 {
+        p.flush() catch |e| p.fail(e);
+        const b = inner(n) orelse return 0;
+        const q = b.para orelse return 0;
+        const at_ = p.local(b, x, y);
+        if (q.lines.len == 0 or p.lengthOf(n) == 0) return 0;
+        const l = q.lineAt(at_.y);
+        const k = q.at(l, at_.x);
+        return if (k < q.chars.len) q.chars[k].src else p.lengthOf(n);
+    }
+    /// A point of the window in the coordinates of a box's lines.
+    fn local(p: *Page, b: *Box, x: f32, y: f32) v.Pt {
+        var q = v.Pt{ .x = x, .y = y };
+        if (p.matrixOf(b)) |m| if (m.invert()) |i| {
+            q = i.apply(q);
+        };
+        var ox = b.ax;
+        var oy = b.ay;
+        if (b.node) |n| if (b.style.clips() and !p.isWindow(n)) {
+            ox -= n.scroll_x;
+            oy -= n.scroll_y;
+        };
+        return .{ .x = q.x - ox, .y = q.y - oy };
+    }
+    fn charOf(q: *const lines.Para, src: u32) u32 {
+        for (q.chars, 0..) |c, i| if (c.src >= src and !c.part) return @intCast(i);
+        return @intCast(q.chars.len);
+    }
+    /// Scrolls a field so that its caret is seen.
+    fn seeCaret(p: *Page, n: *Node) void {
+        p.flush() catch |e| p.fail(e);
+        const b = inner(n) orelse return;
+        const f = boxes.of(n).?;
+        const q = b.para orelse return;
+        if (q.lines.len == 0) return;
+        const k = charOf(q, n.sel_end);
+        const l = q.lineOf(k);
+        const x = q.caretX(l, k) + b.x;
+        const y = q.lines[l].y + b.y;
+        var to = [2]f32{ n.scroll_x, n.scroll_y };
+        const left = f.left();
+        const right = f.w - f.p[1] - f.b[1];
+        if (x - to[0] < left) to[0] = x - left;
+        if (x + 1 - to[0] > right) to[0] = x + 1 - right;
+        const top_ = f.head();
+        const low = f.h - f.p[2] - f.b[2];
+        if (n.isEl(.textarea)) {
+            if (y - to[1] < top_) to[1] = y - top_;
+            if (y + q.lines[l].h - to[1] > low) to[1] = y + q.lines[l].h - low;
+        }
+        if (!b.style.rtl) to[0] = @max(0, to[0]);
+        to[1] = @max(0, to[1]);
+        if (to[0] != n.scroll_x or to[1] != n.scroll_y) {
+            n.scroll_x = to[0];
+            n.scroll_y = to[1];
+            p.unsettled = true;
+            p.doc.soil(.paint);
+        }
+    }
+    fn wordAround(p: *Page, n: *Node) void {
+        _ = p;
+        const c = forms.held(n) orelse return;
+        const r = wordIn(c, n.sel_end);
+        n.sel_start = r[0];
+        n.sel_end = r[1];
+    }
+    fn wordIn(c: js.value.Chars, at_: u32) [2]u32 {
+        var a: usize = @min(at_, c.len());
+        var b = a;
+        const w = struct {
+            fn f(u: u16) bool {
+                return u > 127 and u != 0xA0 or u < 128 and (std.ascii.isAlphanumeric(@intCast(u)) or u == '_');
+            }
+        }.f;
+        while (a > 0 and w(c.at(a - 1))) a -= 1;
+        while (b < c.len() and w(c.at(b))) b += 1;
+        return .{ @intCast(a), @intCast(b) };
+    }
+    /// A new value by the person's hand.
+    fn setText(p: *Page, n: *Node, s: *js.String, caret: u32) void {
+        n.data = js.strings.flat(&p.vm, s) catch return p.halt();
+        n.is.dirty_value = true;
+        n.sel_start = caret;
+        n.sel_end = caret;
+        n.is.mismatch = false;
+        p.typed = true;
+        p.doc.soil(.style);
+        p.resetBlink();
+    }
+    fn remember(p: *Page, n: *Node, typing: bool) void {
+        const s = Value.str(n.data orelse p.vm.empty);
+        const l = p.undo.slice();
+        // Letters typed one after another go back together.
+        if (typing and l.len > 0 and l[l.len - 1].n == n and p.typing and p.now - p.last_typed < 1000) {
+            p.last_typed = p.now;
+            return;
+        }
+        p.typing = typing;
+        p.last_typed = p.now;
+        if (p.undo.n == 200) {
+            std.mem.copyForwards(@TypeOf(l[0]), l[0 .. l.len - 1], l[1..]);
+            p.undo.n -= 1;
+        }
+        _ = p.undo.add(&p.mem, .{ .n = n, .s = s, .at = n.sel_end }) catch {};
+    }
+    fn undoLast(p: *Page, n: *Node) void {
+        const l = p.undo.slice();
+        if (l.len == 0 or l[l.len - 1].n != n) return;
+        const x = l[l.len - 1];
+        p.undo.n -= 1;
+        p.typing = false;
+        p.setText(n, x.s.asStr(), x.at);
+        _ = p.call(.input, &.{ n.value(), Value.boolean(false), p.vm.str("historyUndo") catch return, Value.nil });
+    }
+    /// Puts words in place of what is marked.
+    fn replace(p: *Page, n: *Node, words: []const u8, how: []const u8) void {
+        if (n.has("readonly")) return;
+        const vm = &p.vm;
+        var t = words;
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        if (n.isEl(.input)) {
+            const b = p.work.dupe(words) catch return;
+            var k: usize = 0;
+            for (words) |c| if (c != '\r' and c != '\n') {
+                b[k] = c;
+                k += 1;
+            };
+            t = b[0..k];
+            if (forms.typeOf(n) == .number) {
+                k = 0;
+                for (b[0..t.len]) |c| if (std.ascii.isDigit(c) or c == '.' or c == '-' or c == '+' or c == 'e' or c == 'E') {
+                    b[k] = c;
+                    k += 1;
+                };
+                t = b[0..k];
+                if (t.len == 0 and words.len > 0) return;
+            }
+        } else if (std.mem.indexOfScalar(u8, words, '\r') != null) {
+            const b = p.work.dupe(words) catch return;
+            var k: usize = 0;
+            for (words) |c| if (c != '\r') {
+                b[k] = c;
+                k += 1;
+            };
+            t = b[0..k];
+        }
+        if (n.isEl(.textarea) and !n.is.dirty_value) n.data = p.doc.textOf(n) catch return;
+        const data = if (t.len > 0) vm.str(t) catch return else Value.nil;
+        if (p.call(.input, &.{ n.value(), Value.boolean(true), vm.str(how) catch return, data })) |r| if (!r.truthy()) return;
+        const old = n.data orelse vm.empty;
+        const a = @min(@min(n.sel_start, n.sel_end), old.len);
+        const z = @min(@max(n.sel_start, n.sel_end), old.len);
+        var add = if (data.isString()) vm.toFlat(data) catch return else vm.empty;
+        if (n.attrNum("maxlength")) |m| if (m >= 0) {
+            const room = @as(usize, @intFromFloat(@min(m, 1e9))) -| (old.len - (z - a));
+            if (add.len > room) add = js.strings.sub(vm, add, 0, room) catch return;
+            if (add.len == 0 and t.len > 0) return;
+        };
+        p.remember(n, std.mem.eql(u8, how, "insertText") and a == z);
+        const s = blk: {
+            const x = js.strings.sub(vm, old, 0, a) catch return p.halt();
+            const y = js.strings.concat(vm, x, add) catch return p.halt();
+            const w = js.strings.sub(vm, old, z, old.len) catch return p.halt();
+            break :blk js.strings.concat(vm, y, w) catch return p.halt();
+        };
+        p.setText(n, s, @intCast(a + add.len));
+        _ = p.call(.input, &.{ n.value(), Value.boolean(false), vm.str(how) catch return, data });
+        if (n.is.connected) p.seeCaret(n);
+    }
+    pub fn resetBlink(p: *Page) void {
+        p.blink = p.now;
+        p.paint.caret_on = true;
+        p.doc.soil(.paint);
+    }
+    fn caretShown(p: *Page) bool {
+        const n = p.cas.state.focus orelse return false;
+        return p.has_focus and ((forms.isText(n) and !n.has("readonly")) or editRoot(n) != null);
+    }
+    fn slide(p: *Page, n: *Node, x: f32) void {
+        const b = boxes.of(n) orelse return;
+        const r = p.rectOf(n) orelse return;
+        const th: f32 = 16;
+        var k = std.math.clamp((x - r.x - b.left() - th / 2) / @max(1, b.innerW() - th), 0, 1);
+        if (b.style.rtl) k = 1 - k;
+        const l = forms.limits(n);
+        p.setRange(n, forms.snap(l, l.min + (l.max - l.min) * k));
+    }
+    fn setRange(p: *Page, n: *Node, x: f64) void {
+        if (x == forms.rangeAt(n) and n.is.dirty_value) return;
+        n.data = p.vm.toFlat(Value.num(x)) catch return p.halt();
+        n.is.dirty_value = true;
+        p.typed = true;
+        p.doc.soil(.style);
+        _ = p.call(.input, &.{ n.value(), Value.boolean(false), p.vm.str("") catch return, Value.nil });
+    }
+
+    // The list of a select
+
+    fn optionAt(n: *Node, i: u32) ?*Node {
+        var it = forms.options(n);
+        var k: u32 = 0;
+        while (it.next()) |o| : (k += 1) if (k == i) return o;
+        return null;
+    }
+    pub fn openPopup(p: *Page, n: *Node) void {
+        p.flush() catch |e| p.fail(e);
+        const r = p.rectOf(n) orelse return;
+        if (n.has("multiple") or (n.attrNum("size") orelse 1) > 1) return p.say(.warn, "Lists that stay open (select with multiple or size) are shown as a menu here.");
+        var it = forms.options(n);
+        var c: u32 = 0;
+        var hot: ?u32 = null;
+        const cur = forms.chosen(n);
+        while (it.next()) |o| : (c += 1) if (o == cur) {
+            hot = c;
+        };
+        if (c == 0) return;
+        const s = cascade.Cascade.of(n) orelse return;
+        const row = @ceil(@max(s.size * 1.35, 16)) + 4;
+        const all = @as(f32, @floatFromInt(c)) * row + 2;
+        const under = p.opt.h - r.y - r.h;
+        const up = under < @min(all, 200) and r.y > under;
+        const h = @min(all, @max(row + 2, if (up) r.y else under));
+        p.popup = .{ .n = n, .r = .{ .x = r.x, .y = if (up) r.y - h else r.y + r.h, .w = @min(@max(r.w, p.widest(n, s) + 24), p.opt.w - r.x), .h = h }, .hot = hot, .count = c, .row = row };
+        if (hot) |k| p.popup.?.scroll = std.math.clamp(@as(f32, @floatFromInt(k)) * row - h / 2, 0, @max(0, all - h));
+        p.doc.soil(.paint);
+    }
+    fn widest(p: *Page, n: *Node, s: *const st.Style) f32 {
+        var it = forms.options(n);
+        var w: f32 = 0;
+        while (it.next()) |o| w = @max(w, p.lay.width(s, p.optionText(o)));
+        return w;
+    }
+    fn optionText(p: *Page, o: *Node) []const u8 {
+        const c = (o.attr("label") orelse (p.doc.textOf(o) catch return "")).chars();
+        const b = p.box_mem.alloc(u8, c.len() * 3) catch return "";
+        return css.trim(js.strings.toUtf8(c, b));
+    }
+    fn popupRow(_: *Page, q: *const Popup, x: f32, y: f32) ?u32 {
+        if (x < q.r.x or x >= q.r.x + q.r.w or y < q.r.y + 1 or y >= q.r.y + q.r.h - 1) return null;
+        const i: u32 = @intFromFloat(@max(0, (y - q.r.y - 1 + q.scroll) / q.row));
+        return if (i < q.count) i else null;
+    }
+    fn choose(p: *Page, n: *Node, i: u32) void {
+        const o = optionAt(n, i) orelse return;
+        if (css.isDisabled(o) or forms.chosen(n) == o) return;
+        setChosen(n, o);
+        p.doc.soil(.style);
+        _ = p.call(.both, &.{n.value()});
+    }
+    pub fn setChosen(n: *Node, o: ?*Node) void {
+        var it = forms.options(n);
+        while (it.next()) |x| {
+            x.is.selected = x == o;
+            x.is.dirty_checked = true;
+        }
+        n.is.dirty_value = true;
+    }
+
+    // Marked words
+
+    pub fn editRoot(n0: ?*const Node) ?*Node {
+        var r: ?*Node = null;
+        var n: ?*const Node = n0;
+        while (n) |x| : (n = x.parent) if (x.attr("contenteditable")) |a| {
+            if (dom.same(a.chars(), "false")) return r;
+            r = @constCast(x);
+        };
+        return r;
+    }
+    /// The text nearest to a point; `exact`: only if it is right there.
+    fn spotAt(p: *Page, x: f32, y: f32, exact: bool) ?Spot {
+        const r = p.root orelse return null;
+        var best: ?Spot = null;
+        var d: f32 = if (exact) 0.5 else 1e9;
+        p.nearest(r, x, y, &best, &d, exact);
+        return best;
+    }
+    fn nearest(p: *Page, b: *Box, x: f32, y: f32, best: *?Spot, d: *f32, exact: bool) void {
+        if (b.kind == .field or b.kind == .replaced) return;
+        if (b.lined) if (b.para) |q| if (q.lines.len > 0 and b.style.no_select != .none and b.style.visible) {
+            const at_ = p.local(b, x, y);
+            const l = q.lineAt(at_.y);
+            const n = &q.lines[l];
+            const dy = @max(0, @max(n.y - at_.y, at_.y - n.y - n.h));
+            const dx = @max(0, @max(n.x - at_.x, at_.x - n.x - n.w));
+            // Lines count more than what stands beside them.
+            const far = dy * 4 + dx + if (at_.x < 0 or at_.x > b.w) @as(f32, 200) else 0;
+            if (far < d.*) {
+                var k = q.at(l, at_.x);
+                if (k == n.to and k > n.from) k -= 1;
+                var i: usize = k;
+                // (the nearest character that comes from a node)
+                while (i < q.chars.len) : (i += 1) {
+                    const run_ = &q.runs[q.chars[i].run];
+                    if (run_.kind == .text and run_.box.node != null) {
+                        const a = q.at(l, at_.x);
+                        const end_ = a > i or (i == k and a == k + 1);
+                        d.* = far;
+                        best.* = .{ .n = run_.box.node, .at = q.chars[i].src + if (end_) unitsOf(q.chars[i].cp) else 0 };
+                        break;
+                    }
+                }
+            }
+        };
+        var c = b.first;
+        while (c) |z| : (c = z.next) if (z.kind != .text and z.kind != .br) {
+            if (exact and z.style.clips() and (x < z.ax or y < z.ay or x > z.ax + z.w or y > z.ay + z.h) and z.kind != .inline_) continue;
+            p.nearest(z, x, y, best, d, exact);
+        };
+    }
+    fn unitsOf(cp: u32) u32 {
+        return if (cp > 0xFFFF) 2 else 1;
+    }
+    fn markWord(p: *Page, s: Spot) void {
+        const n = s.n orelse return;
+        if (n.kind != .text) return;
+        const r = wordIn(n.data.?.chars(), s.at);
+        p.marked = .{ .{ .n = n, .at = r[0] }, .{ .n = n, .at = r[1] } };
+    }
+    fn markBlock(p: *Page, s: Spot) void {
+        var n: ?*Node = s.n;
+        while (n) |x| : (n = x.parent) if (boxes.of(x)) |b| if (b.kind != .text and b.kind != .inline_) {
+            p.markAll(x);
+            return;
+        };
+    }
+    pub fn markAll(p: *Page, top_: *Node) void {
+        var first: ?*Node = null;
+        var last: ?*Node = null;
+        var x: ?*Node = top_;
+        while (x) |y| : (x = y.after(top_)) if (y.kind == .text and boxes.of(y) != null) {
+            if (first == null) first = y;
+            last = y;
+        };
+        p.marked = .{ .{ .n = first }, .{ .n = last, .at = if (last) |l| l.data.?.len else 0 } };
+        p.doc.soil(.paint);
+    }
+    /// The ends of what is marked, in the order of the page.
+    pub fn ends(p: *Page) ?[2]Spot {
+        const a = p.marked[0];
+        const b = p.marked[1];
+        if (a.n == null or b.n == null) return null;
+        if (a.n == b.n) return if (a.at <= b.at) .{ a, b } else .{ b, a };
+        return if (bind.order(a.n.?, b.n.?) < 0) .{ a, b } else .{ b, a };
+    }
+    /// Tells the paragraphs which of their letters are marked.
+    fn showMarks(p: *Page) void {
+        if (p.cas.state.focus) |n| if (forms.isText(n)) if (inner(n)) |b| if (b.para) |q| {
+            const empty = p.lengthOf(n) == 0;
+            q.sel = if (empty) .{ 0, 0 } else .{ charOf(q, @min(n.sel_start, n.sel_end)), charOf(q, @max(n.sel_start, n.sel_end)) };
+            q.caret = if (p.has_focus and !n.has("readonly") and n.sel_start == n.sel_end) (if (empty) 0 else charOf(q, n.sel_end)) else null;
+        };
+        const e = p.ends() orelse return;
+        const edit_ = if (p.cas.state.focus) |f| editRoot(f) else null;
+        const bare = e[0].n == e[1].n and e[0].at == e[1].at;
+        if (bare and edit_ == null) return;
+        const Ctx = struct { e: [2]Spot, caret: ?Spot, in: bool = false, done: bool = false };
+        var c = Ctx{ .e = e, .caret = if (edit_ != null and p.has_focus and bare) e[1] else null };
+        const walk = struct {
+            fn f(x: *Ctx, b: *Box) void {
+                if (b.lined) if (b.para) |q| {
+                    q.sel = .{ 0, 0 };
+                    q.caret = null;
+                    var lo: ?u32 = null;
+                    var hi: u32 = 0;
+                    for (q.runs) |r| {
+                        if (r.kind != .text) continue;
+                        const n = r.box.node orelse continue;
+                        if (x.caret) |k| if (k.n == n) {
+                            q.caret = r.to;
+                            for (r.from..r.to) |i| if (q.chars[i].src >= k.at) {
+                                q.caret = @intCast(i);
+                                break;
+                            };
+                        };
+                        var from: u32 = 0;
+                        var to: u32 = std.math.maxInt(u32);
+                        if (n == x.e[0].n) from = x.e[0].at else if (bind.order(n, x.e[0].n.?) < 0) continue;
+                        if (n == x.e[1].n) to = x.e[1].at else if (bind.order(n, x.e[1].n.?) > 0) continue;
+                        for (r.from..r.to) |i| if (q.chars[i].src >= from and q.chars[i].src < to) {
+                            if (lo == null) lo = @intCast(i);
+                            hi = @intCast(i + 1);
+                        };
+                    }
+                    if (lo) |l| q.sel = .{ l, hi };
+                };
+                if (b.lined and b.para != null and b.para.?.lines.len == 0) if (x.caret) |k| if (k.n == b.node) {
+                    b.para.?.caret = 0;
+                };
+                if (b.kind == .field) return;
+                var k = b.first;
+                while (k) |z| : (k = z.next) if (z.kind != .text and z.kind != .br) f(x, z);
+            }
+        }.f;
+        walk(&c, p.root orelse return);
+    }
+    /// The words that are marked, blocks on lines of their own.
+    pub fn markedText(p: *Page) []const u8 {
+        if (p.cas.state.focus) |n| if (forms.isText(n)) {
+            if (n.isEl(.input) and forms.typeOf(n) == .password) return "";
+            const c = forms.held(n) orelse return "";
+            const s = c.sub(@min(@min(n.sel_start, n.sel_end), c.len()), @min(@max(n.sel_start, n.sel_end), c.len()));
+            return js.strings.toUtf8(s, p.work.alloc(u8, s.len() * 3) catch return "");
+        };
+        const e = p.ends() orelse return "";
+        var out: js.heap.List(u8) = .{};
+        var n: ?*Node = e[0].n;
+        var block: ?*Box = null;
+        while (n) |x| : (n = x.after(p.doc.node)) {
+            if (x.kind == .text and boxes.of(x) != null) {
+                const c = x.data.?.chars();
+                const from: usize = if (x == e[0].n) @min(e[0].at, c.len()) else 0;
+                const to: usize = if (x == e[1].n) @min(e[1].at, c.len()) else c.len();
+                var b: ?*Box = boxes.of(x).?.parent;
+                while (b) |q| : (b = q.parent) if (q.kind != .inline_ and q.kind != .text and !q.anon) break;
+                if (block != null and b != block and out.n > 0) _ = out.add(&p.work, if (block.?.kind == .cell and b.?.kind == .cell) '\t' else '\n') catch return "";
+                block = b;
+                var t: [4]u8 = undefined;
+                var i = from;
+                while (i < to) {
+                    const q = c.point(i);
+                    i += q.n;
+                    const cp = if (q.cp == '\n' and !boxes.of(x).?.style.keepsLines()) ' ' else q.cp;
+                    if (cp == ' ' and out.n > 0 and (out.items[out.n - 1] == ' ' or out.items[out.n - 1] == '\n') and !boxes.of(x).?.style.keepsSpaces()) continue;
+                    for (t[0..js.strings.encode(cp, &t)]) |u| _ = out.add(&p.work, u) catch return "";
+                }
+            } else if (x.isEl(.br)) _ = out.add(&p.work, '\n') catch return "";
+            if (x == e[1].n) break;
+        }
+        return out.slice();
+    }
+
+    // Keys
+
+    pub fn copy(p: *Page, cut: bool) void {
+        p.work.used = 0;
+        const n = p.cas.state.focus orelse p.doc.find(.body) orelse return;
+        const r = p.call(.copy, &.{ n.value(), Value.boolean(cut) });
+        // The page may give its own words.
+        if (r) |x| if (x.isString()) {
+            const c = (p.vm.toFlat(x) catch return).chars();
+            return p.out.copy(p.out.ctx, js.strings.toUtf8(c, p.work.alloc(u8, c.len() * 3) catch return));
+        };
+        const t = p.markedText();
+        if (t.len == 0) return;
+        p.out.copy(p.out.ctx, t);
+        if (cut) if (p.cas.state.focus) |f| {
+            if (forms.isText(f)) p.replace(f, "", "deleteByCut") else if (editRoot(f)) |e| p.edit(e, "", "deleteByCut");
+        };
+    }
+    pub fn pasteText(p: *Page, words: []const u8) void {
+        p.now = p.out.mono(p.out.ctx);
+        const n = p.cas.state.focus orelse p.doc.find(.body) orelse return;
+        if (p.call(.paste, &.{ n.value(), p.vm.str(words) catch return })) |r| if (!r.truthy()) return;
+        if (forms.isText(n)) p.replace(n, words, "insertFromPaste") else if (editRoot(n)) |e| p.edit(e, words, "insertFromPaste");
+    }
+    /// Words from the keyboard, or from an input method.
+    pub fn typeText(p: *Page, words: []const u8) void {
+        p.now = p.out.mono(p.out.ctx);
+        const n = p.cas.state.focus orelse return;
+        if (forms.isText(n)) p.replace(n, words, "insertText") else if (editRoot(n)) |e| p.edit(e, words, "insertText");
+    }
+    /// `words`: what the key would write; may be empty.
+    pub fn key(p: *Page, up: bool, name: []const u8, code: []const u8, m: Mods, again: bool, words: []const u8) void {
+        p.now = p.out.mono(p.out.ctx);
+        p.work.used = 0;
+        if (p.popup) |*q| if (!up) {
+            if (eq(name, "Escape") or eq(name, "Tab")) p.popup = null else if (eq(name, "Enter") or eq(name, " ")) {
+                const n = q.n;
+                const hot = q.hot;
+                p.popup = null;
+                if (hot) |i| p.choose(n, i);
+            } else if (eq(name, "ArrowDown") or eq(name, "ArrowUp")) {
+                const h = q.hot orelse 0;
+                q.hot = if (eq(name, "ArrowDown")) @min(h + 1, q.count - 1) else h -| 1;
+                const y = @as(f32, @floatFromInt(q.hot.?)) * q.row;
+                q.scroll = std.math.clamp(q.scroll, y + q.row + 2 - q.r.h, y);
+            }
+            p.doc.soil(.paint);
+            return;
+        };
+        const vm = &p.vm;
+        const n = p.cas.state.focus orelse p.doc.find(.body) orelse p.doc.node;
+        if (p.call(.key, &.{ Value.boolean(up), n.value(), vm.str(name) catch return, vm.str(code) catch return, modsOf(m), Value.boolean(again) })) |r| if (!r.truthy()) return;
+        if (!n.is.connected) return;
+        if (up) {
+            if (eq(name, " ") and pressable(n, true)) _ = p.call(.click, &.{n.value()});
+            return;
+        }
+        if (m.ctrl and !m.alt) {
+            if (eqi(name, "c")) return p.copy(false);
+            if (eqi(name, "x")) return p.copy(true);
+            if (eqi(name, "a")) {
+                if (forms.isText(n)) {
+                    n.sel_start = 0;
+                    n.sel_end = p.lengthOf(n);
+                    p.doc.soil(.paint);
+                } else p.markAll(editRoot(n) orelse p.doc.node);
+                return;
+            }
+            if (eqi(name, "z") and forms.isText(n)) return p.undoLast(n);
+        }
+        if (eq(name, "Tab")) {
+            if (editRoot(n) != null and !m.shift and false) return;
+            if (p.nextFocus(m.shift)) |x| p.focus(x, true, true);
+            return;
+        }
+        if (forms.isText(n)) {
+            if (p.fieldKey(n, name, m)) return;
+            if (words.len > 0 and (!m.ctrl or m.alt)) return p.replace(n, words, "insertText");
+            if (m.ctrl) return;
+            if (!eq(name, "PageUp") and !eq(name, "PageDown")) return;
+        } else if (editRoot(n)) |e| {
+            if (p.editKey(e, name, m)) return;
+            if (words.len > 0 and (!m.ctrl or m.alt)) return p.edit(e, words, "insertText");
+        } else if (p.controlKey(n, name)) return;
+        if (m.ctrl or m.alt or m.meta) return;
+        p.scrollKey(n, name, m);
+    }
+    fn eq(a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+    fn eqi(a: []const u8, b: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+    fn pressable(n: *Node, space: bool) bool {
+        if (n.isEl(.button) or n.isEl(.summary)) return true;
+        if (n.isEl(.a)) return !space;
+        return n.isEl(.input) and switch (forms.typeOf(n)) {
+            .checkbox, .radio => space,
+            .button, .submit, .reset, .image, .file, .color => true,
+            else => false,
+        };
+    }
+    fn controlKey(p: *Page, n: *Node, name: []const u8) bool {
+        if (eq(name, "Enter")) {
+            if (pressable(n, false)) {
+                _ = p.call(.click, &.{n.value()});
+                return true;
+            }
+            if (n.isEl(.input) or n.isEl(.select)) return p.submitBy(n);
+            return false;
+        }
+        if (eq(name, " ")) {
+            if (n.isEl(.select)) {
+                p.openPopup(n);
+                return true;
+            }
+            return pressable(n, true);
+        }
+        const down = eq(name, "ArrowDown") or eq(name, "ArrowRight");
+        const up = eq(name, "ArrowUp") or eq(name, "ArrowLeft");
+        if (n.isEl(.select) and (down or up)) {
+            const cur = forms.chosen(n);
+            var it = forms.options(n);
+            var prev: ?*Node = null;
+            var take_next = false;
+            var to: ?*Node = null;
+            while (it.next()) |o| {
+                if (css.isDisabled(o)) continue;
+                if (take_next) {
+                    to = o;
+                    break;
+                }
+                if (o == cur) {
+                    if (up) {
+                        to = prev;
+                        break;
+                    }
+                    take_next = true;
+                }
+                prev = o;
+            }
+            if (to) |o| {
+                setChosen(n, o);
+                p.doc.soil(.style);
+                _ = p.call(.both, &.{n.value()});
+            }
+            return true;
+        }
+        if (n.isEl(.input)) switch (forms.typeOf(n)) {
+            .range => {
+                const l = forms.limits(n);
+                const s = if (l.step > 0) l.step else (l.max - l.min) / 100;
+                const x = forms.rangeAt(n);
+                const to = if (eq(name, "ArrowUp") or eq(name, "ArrowRight")) x + s else if (eq(name, "ArrowDown") or eq(name, "ArrowLeft")) x - s else if (eq(name, "PageUp")) x + (l.max - l.min) / 10 else if (eq(name, "PageDown")) x - (l.max - l.min) / 10 else if (eq(name, "Home")) l.min else if (eq(name, "End")) l.max else return false;
+                const y = forms.snap(l, to);
+                if (y != x) {
+                    p.setRange(n, y);
+                    p.typed = false;
+                    _ = p.call(.changed, &.{n.value()});
+                }
+                return true;
+            },
+            .radio => if (down or up) {
+                // To the next of its group
+                const f = forms.formOf(n);
+                const nm = n.attr("name") orelse return true;
+                var first: ?*Node = null;
+                var last: ?*Node = null;
+                var prev: ?*Node = null;
+                var next: ?*Node = null;
+                var past = false;
+                var x: ?*Node = p.doc.node;
+                while (x) |y| : (x = y.after(p.doc.node)) {
+                    if (!y.isEl(.input) or forms.typeOf(y) != .radio or forms.formOf(y) != f or css.isDisabled(y)) continue;
+                    const o = y.attr("name") orelse continue;
+                    if (!o.chars().eql(nm.chars())) continue;
+                    if (first == null) first = y;
+                    last = y;
+                    if (y == n) past = true else if (!past) prev = y else if (next == null) next = y;
+                }
+                const to = if (down) next orelse first else prev orelse last;
+                if (to) |y| {
+                    p.focus(y, true, true);
+                    _ = p.call(.click, &.{y.value()});
+                }
+                return true;
+            },
+            .date, .time, .month, .week, .@"datetime-local" => {},
+            else => {},
+        };
+        return false;
+    }
+    fn submitBy(p: *Page, n: *Node) bool {
+        const f = forms.formOf(n) orelse return false;
+        var by: ?*Node = null;
+        var fields: u32 = 0;
+        var x: ?*Node = p.doc.node;
+        while (x) |y| : (x = y.after(p.doc.node)) {
+            if (y.kind != .element or forms.formOf(y) != f) continue;
+            if (by == null and forms.submits(y)) by = y;
+            if (forms.isText(y) and y.isEl(.input)) fields += 1;
+        }
+        if (by == null and fields > 1) return true;
+        if (by) |b| if (css.isDisabled(b)) return true;
+        p.leave(n);
+        p.was = Value.str(forms.value(&p.doc, n) catch p.vm.empty);
+        _ = p.call(.submit, &.{ f.value(), if (by) |b| b.value() else Value.nil });
+        return true;
+    }
+    /// Keys that move in a field or take from it. True: it was one.
+    fn fieldKey(p: *Page, n: *Node, name: []const u8, m: Mods) bool {
+        const c = forms.held(n) orelse js.value.Chars{ .a = "" };
+        const len: u32 = @intCast(c.len());
+        const lo = @min(@min(n.sel_start, n.sel_end), len);
+        const hi = @min(@max(n.sel_start, n.sel_end), len);
+        const cur = @min(n.sel_end, len);
+        const wide = n.isEl(.textarea);
+        if (eq(name, "Enter")) {
+            if (wide) {
+                p.replace(n, "\n", "insertLineBreak");
+                return true;
+            }
+            return p.submitBy(n) or true;
+        }
+        if (eq(name, "Backspace") or eq(name, "Delete")) {
+            if (lo == hi) {
+                const back = eq(name, "Backspace");
+                n.sel_start = if (back) (if (m.ctrl) wordLeft(c, cur) else stepLeft(c, cur)) else cur;
+                n.sel_end = if (back) cur else if (m.ctrl) wordRight(c, cur) else stepRight(c, cur);
+                if (n.sel_start == n.sel_end) return true;
+                p.replace(n, "", if (back) "deleteContentBackward" else "deleteContentForward");
+            } else p.replace(n, "", "deleteContentBackward");
+            return true;
+        }
+        var to: u32 = undefined;
+        const b = inner(n);
+        const q = if (b) |x| x.para else null;
+        const rtl = if (b) |x| x.style.rtl else false;
+        const left = eq(name, "ArrowLeft");
+        const right = eq(name, "ArrowRight");
+        if (left or right) {
+            const back = left != rtl;
+            to = if (lo != hi and !m.shift) (if (back) lo else hi) else if (m.ctrl) (if (back) wordLeft(c, cur) else wordRight(c, cur)) else if (back) stepLeft(c, cur) else stepRight(c, cur);
+        } else if (eq(name, "Home") or eq(name, "End")) {
+            const start_ = eq(name, "Home");
+            to = if (start_) 0 else len;
+            if (wide and !m.ctrl) if (q) |z| if (z.lines.len > 0) {
+                const l = &z.lines[z.lineOf(charOf(z, cur))];
+                const e = if (l.hard and l.to > l.from) l.to - 1 else l.to;
+                to = if (start_) (if (l.from < z.chars.len) z.chars[l.from].src else len) else if (e < z.chars.len) z.chars[e].src else len;
+            };
+        } else if (eq(name, "ArrowUp") or eq(name, "ArrowDown")) {
+            const down = eq(name, "ArrowDown");
+            if (!wide) {
+                if (forms.typeOf(n) == .number and !n.has("readonly")) {
+                    p.stepNumber(n, down);
+                    return true;
+                }
+                to = if (down) len else 0;
+            } else {
+                const z = q orelse return true;
+                if (z.lines.len == 0) return true;
+                const k = charOf(z, cur);
+                const l = z.lineOf(k);
+                if (!down and l == 0) to = 0 else if (down and l + 1 == z.lines.len) to = len else {
+                    const i = z.at(if (down) l + 1 else l - 1, z.caretX(l, k));
+                    to = if (i < z.chars.len) z.chars[i].src else len;
+                }
+            }
+        } else return false;
+        n.sel_end = to;
+        if (!m.shift) n.sel_start = to;
+        p.typing = false;
+        p.resetBlink();
+        p.seeCaret(n);
+        return true;
+    }
+    fn stepNumber(p: *Page, n: *Node, down: bool) void {
+        const s = if (n.attrIs("step", "any")) 1 else n.attrNum("step") orelse 1;
+        var x = (forms.num(n.data) orelse 0) + if (down) -s else s;
+        if (n.attrNum("min")) |k| x = @max(x, k);
+        if (n.attrNum("max")) |k| x = @min(x, k);
+        x = @round(x * 1e10) / 1e10;
+        const t = p.vm.toFlat(Value.num(x)) catch return p.halt();
+        p.setText(n, t, @intCast(t.len));
+        _ = p.call(.both, &.{n.value()});
+        p.was = Value.str(t);
+    }
+    fn stepLeft(c: js.value.Chars, at_: u32) u32 {
+        var i = at_;
+        while (i > 0) {
+            i -= 1;
+            if (!joins(c, i)) break;
+        }
+        return i;
+    }
+    fn stepRight(c: js.value.Chars, at_: u32) u32 {
+        var i = at_;
+        while (i < c.len()) {
+            i += 1;
+            if (!joins(c, i)) break;
+        }
+        return i;
+    }
+    /// No caret stands before this unit.
+    fn joins(c: js.value.Chars, i: usize) bool {
+        if (i >= c.len() or i == 0) return false;
+        const u = c.at(i);
+        const w = c.at(i - 1);
+        if (u >= 0xDC00 and u < 0xE000 and w >= 0xD800 and w < 0xDC00) {
+            // (a colour of skin belongs to what stands before)
+            const cp = c.point(i - 1).cp;
+            return !(cp < 0x1F3FB or cp > 0x1F3FF) or true;
+        }
+        if (u == 0x200D or w == 0x200D or (u >= 0xFE00 and u <= 0xFE0F) or (u >= 0x300 and u < 0x370) or (u >= 0x20D0 and u < 0x2100)) return true;
+        if (u == 0xD83C and i + 1 < c.len() and c.at(i + 1) >= 0xDFFB and c.at(i + 1) <= 0xDFFF) return true;
+        return (u >= 0x591 and u <= 0x5BD) or (u >= 0x64B and u <= 0x65F);
+    }
+    fn wordLeft(c: js.value.Chars, at_: u32) u32 {
+        var i: usize = at_;
+        while (i > 0 and dom.isBlank(c.at(i - 1))) i -= 1;
+        while (i > 0 and !dom.isBlank(c.at(i - 1))) i -= 1;
+        return @intCast(i);
+    }
+    fn wordRight(c: js.value.Chars, at_: u32) u32 {
+        var i: usize = at_;
+        while (i < c.len() and !dom.isBlank(c.at(i))) i += 1;
+        while (i < c.len() and dom.isBlank(c.at(i))) i += 1;
+        return @intCast(i);
+    }
+    fn scrollKey(p: *Page, n: *Node, name: []const u8, m: Mods) void {
+        const h = p.opt.h * 0.88;
+        const d: [2]f32 = if (eq(name, "ArrowDown")) .{ 0, 40 } else if (eq(name, "ArrowUp")) .{ 0, -40 } else if (eq(name, "ArrowRight")) .{ 40, 0 } else if (eq(name, "ArrowLeft")) .{ -40, 0 } else if (eq(name, "PageDown") or (eq(name, " ") and !m.shift)) .{ 0, h } else if (eq(name, "PageUp") or eq(name, " ")) .{ 0, -h } else if (eq(name, "End")) .{ 0, 1e7 } else if (eq(name, "Home")) .{ 0, -1e7 } else return;
+        p.flush() catch |e| p.fail(e);
+        var u: ?*Node = n;
+        while (u) |z| : (u = z.parent) {
+            if (p.isWindow(z)) break;
+            const b = boxes.of(z) orelse continue;
+            const axis: u1 = if (d[0] != 0) 0 else 1;
+            const o = if (axis == 0) b.style.overflow_x else b.style.overflow_y;
+            if ((o == .auto or o == .scroll) and p.most(z, axis) > 0) return p.scrollTo(z, z.scroll_x + d[0], z.scroll_y + d[1], false);
+        }
+        if (p.root == null) return;
+        const may = p.paint.windowScrolls();
+        p.scrollTo(null, p.scroll[0] + if (may[0]) d[0] else 0, p.scroll[1] + if (may[1]) d[1] else 0, false);
+    }
+
+    // Editable elements
+
+    fn editKey(p: *Page, e: *Node, name: []const u8, m: Mods) bool {
+        if (eq(name, "Enter")) {
+            p.edit(e, "\n", "insertParagraph");
+            return true;
+        }
+        const s = p.ends() orelse return false;
+        const bare = s[0].n == s[1].n and s[0].at == s[1].at;
+        if (eq(name, "Backspace") or eq(name, "Delete")) {
+            if (bare) {
+                const t = p.beside(e, s[1], eq(name, "Backspace")) orelse return true;
+                p.marked = if (eq(name, "Backspace")) .{ t, s[1] } else .{ s[1], t };
+            }
+            p.edit(e, "", "deleteContentBackward");
+            return true;
+        }
+        if (eq(name, "ArrowLeft") or eq(name, "ArrowRight")) {
+            const left = eq(name, "ArrowLeft");
+            const t = if (!bare and !m.shift) s[if (left) 0 else 1] else p.beside(e, p.marked[1], left) orelse return true;
+            p.marked[1] = t;
+            if (!m.shift) p.marked[0] = t;
+            p.resetBlink();
+            return true;
+        }
+        if (eq(name, "ArrowUp") or eq(name, "ArrowDown") or eq(name, "Home") or eq(name, "End")) {
+            const r = bind.spotRect(p, p.marked[1]) orelse return true;
+            const t = (if (eq(name, "Home")) p.spotAt(r.x - 1e4, r.y + r.h / 2, false) else if (eq(name, "End")) p.spotAt(r.x + 1e4, r.y + r.h / 2, false) else p.spotAt(r.x, if (eq(name, "ArrowUp")) r.y - r.h * 0.7 else r.y + r.h * 1.7, false)) orelse return true;
+            if (!e.contains(t.n)) return true;
+            p.marked[1] = t;
+            if (!m.shift) p.marked[0] = t;
+            p.resetBlink();
+            return true;
+        }
+        return false;
+    }
+    /// One character on or back inside the editable part.
+    fn beside(_: *Page, e: *Node, s: Spot, back: bool) ?Spot {
+        const n = s.n orelse return null;
+        if (n.kind == .text) {
+            const c = n.data.?.chars();
+            if (back and s.at > 0) return .{ .n = n, .at = stepLeft(c, @min(s.at, @as(u32, @intCast(c.len())))) };
+            if (!back and s.at < c.len()) return .{ .n = n, .at = stepRight(c, s.at) };
+        }
+        var prev: ?*Node = null;
+        var past = false;
+        var x: ?*Node = e;
+        while (x) |y| : (x = y.after(e)) {
+            if (y == n) {
+                if (back) return if (prev) |q| .{ .n = q, .at = q.data.?.len } else null;
+                past = true;
+                continue;
+            }
+            if (y.kind != .text or y.data.?.len == 0 or boxes.of(y) == null) continue;
+            if (past and !back) return .{ .n = y, .at = 0 };
+            prev = y;
+        }
+        return null;
+    }
+    /// Puts words in place of what is marked in an editable element.
+    pub fn edit(p: *Page, e: *Node, words: []const u8, how: []const u8) void {
+        p.editIn(e, words, how) catch |x| p.fail(x);
+    }
+    fn editIn(p: *Page, e: *Node, words: []const u8, how: []const u8) Error!void {
+        const vm = &p.vm;
+        const d = &p.doc;
+        const data = if (words.len > 0) try vm.str(words) else Value.nil;
+        if (p.call(.input, &.{ e.value(), Value.boolean(true), try vm.str(how), data })) |r| if (!r.truthy()) return;
+        var s = p.ends() orelse [2]Spot{ .{ .n = e, .at = 0 }, .{ .n = e, .at = 0 } };
+        if (!e.contains(s[0].n) or !e.contains(s[1].n)) return;
+        // Out goes what is marked.
+        if (s[0].n != s[1].n) {
+            var x: ?*Node = s[0].n;
+            var gone: [512]*Node = undefined;
+            var k: usize = 0;
+            while (x) |y| : (x = y.after(e)) {
+                if (y.kind == .text and y != s[0].n and y != s[1].n and k < gone.len) {
+                    gone[k] = y;
+                    k += 1;
+                }
+                if (y == s[1].n) break;
+            }
+            for (gone[0..k]) |y| try p.drop(e, y);
+            if (s[1].n.?.kind == .text) {
+                const t = s[1].n.?;
+                try d.setData(t, try js.strings.sub(vm, t.data.?, @min(s[1].at, t.data.?.len), t.data.?.len));
+                // Two paragraphs become one.
+                const a = blockOf(e, s[0].n.?);
+                const b = blockOf(e, t);
+                if (a != b and b != e) {
+                    while (b.first) |c| if (a == e) try d.insert(e, c, b) else try d.append(a, c);
+                    try d.remove(b);
+                }
+            }
+            if (s[0].n.?.kind == .text) s[1] = .{ .n = s[0].n, .at = s[0].n.?.data.?.len } else s[1] = s[0];
+        }
+        var n = s[0].n.?;
+        if (n.kind != .text) {
+            const t = try d.text(vm.empty);
+            var ref = n.first;
+            for (0..s[0].at) |_| ref = if (ref) |r| r.next else null;
+            if (ref) |r| if (r.isEl(.br) and r.next == null) try d.remove(r);
+            if (ref != null and ref.?.parent == null) ref = null;
+            try d.insert(n, t, ref);
+            n = t;
+            s = .{ .{ .n = t, .at = 0 }, .{ .n = t, .at = 0 } };
+        }
+        const old = n.data.?;
+        const a = @min(s[0].at, old.len);
+        const z = @min(s[1].at, old.len);
+        if (std.mem.eql(u8, how, "insertParagraph")) {
+            const rest = try js.strings.sub(vm, old, z, old.len);
+            try d.setData(n, try js.strings.sub(vm, old, 0, a));
+            const b = blockOf(e, n);
+            const after = try d.text(rest);
+            if (b == e) {
+                const br = try d.element("br", .html);
+                try d.insert(n.parent.?, br, n.next);
+                try d.insert(n.parent.?, after, br.next);
+                if (rest.len == 0 and after.next == null) try d.insert(n.parent.?, try d.element("br", .html), after.next);
+            } else {
+                const c = try d.clone(b, false);
+                try d.insert(b.parent.?, c, b.next);
+                try d.append(c, after);
+                var k = top(b, n).next;
+                while (k) |x| {
+                    k = x.next;
+                    try d.append(c, x);
+                }
+                for ([_]*Node{ b, c }) |x| if ((try d.textOf(x)).len == 0) try d.append(x, try d.element("br", .html));
+            }
+            p.marked = .{ .{ .n = after }, .{ .n = after } };
+        } else {
+            const add = if (data.isString()) try vm.toFlat(data) else vm.empty;
+            const x = try js.strings.concat(vm, try js.strings.sub(vm, old, 0, a), add);
+            try d.setData(n, try js.strings.concat(vm, x, try js.strings.sub(vm, old, z, old.len)));
+            const at_: u32 = @intCast(a + add.len);
+            p.marked = .{ .{ .n = n, .at = at_ }, .{ .n = n, .at = at_ } };
+        }
+        p.resetBlink();
+        _ = p.call(.input, &.{ e.value(), Value.boolean(false), try vm.str(how), data });
+    }
+    fn top(b: *Node, n0: *Node) *Node {
+        var n = n0;
+        while (n.parent != b) n = n.parent.?;
+        return n;
+    }
+    fn blockOf(e: *Node, n: *Node) *Node {
+        var x = n;
+        while (x != e) : (x = x.parent.?) if (x.kind == .element) if (boxes.of(x)) |b| if (b.kind != .inline_) return x;
+        return e;
+    }
+    fn drop(p: *Page, e: *Node, n0: *Node) Error!void {
+        var n = n0;
+        while (n != e) {
+            const q = n.parent orelse return;
+            try p.doc.remove(n);
+            if (q.first != null or q == e) return;
+            n = q;
+        }
+    }
+
+    // ── On top of the page ──────────────────────────────────────────────────
+
+    fn overlay(p: *Page) Oom!void {
+        const q = &p.paint;
+        q.m = v.Mat.scaling(p.opt.dpr, p.opt.dpr);
+        const all = @TypeOf(q.outer){ .r = q.canvas.bounds() };
+        if (p.popup) |x| {
+            const s = cascade.Cascade.of(x.n) orelse return;
+            q.fillRect(.{ .x = x.r.x, .y = x.r.y, .w = x.r.w, .h = x.r.h }, .{ 0.46, 0.46, 0.46, 1 }, all);
+            const in = boxes.Rect{ .x = x.r.x + 1, .y = x.r.y + 1, .w = x.r.w - 2, .h = x.r.h - 2 };
+            const back: st.Color = if (s.background[3] >= 1) s.background else .{ 1, 1, 1, 1 };
+            q.fillRect(in, back, all);
+            const t = v.Rect.xywh(in.x, in.y, in.w, in.h).transform(q.m);
+            const reg = @TypeOf(q.outer){ .r = v.IRect.around(t).meet(all.r) };
+            var it = forms.options(x.n);
+            var y = in.y - x.scroll;
+            var i: u32 = 0;
+            const plain = &(try p.paint_mem.alloc(st.Style, 1))[0];
+            plain.* = s.child();
+            while (it.next()) |o| : (i += 1) {
+                defer y += x.row;
+                if (y > in.y + in.h or y + x.row < in.y) continue;
+                const hot = x.hot != null and x.hot.? == i;
+                if (hot) q.fillRect(.{ .x = in.x, .y = y, .w = in.w, .h = x.row }, .{ 0.12, 0.46, 0.93, 1 }, reg);
+                const words = p.optionText(o);
+                const w = if (s.rtl) p.lay.width(plain, words) else 0;
+                q.plain(words, plain, if (s.rtl) in.x + in.w - w - 6 else in.x + 6, y + x.row / 2 + s.size * 0.36, if (hot) .{ 1, 1, 1, 1 } else if (css.isDisabled(o)) .{ 0.6, 0.6, 0.6, 1 } else s.color, reg);
+            }
+        }
+        if (p.bubble) |*b| {
+            const r = p.rectOf(b.n) orelse return;
+            const s = &(try p.paint_mem.alloc(st.Style, 1))[0];
+            s.* = .{ .size = 14, .family = "segoe ui" };
+            const words = b.words[0..b.len];
+            const w = p.lay.width(s, words) + 20;
+            const x = std.math.clamp(r.x + r.w / 2 - w / 2, 4, @max(4, p.opt.w - w - 4));
+            const low = r.y + r.h + 40 < p.opt.h;
+            const y = if (low) r.y + r.h + 8 else r.y - 38;
+            q.fillRound(.{ .x = x - 1, .y = y - 1, .w = w + 2, .h = 32 }, @splat(.{ 5, 5 }), .{ 0.6, 0.6, 0.6, 1 }, all);
+            q.fillRound(.{ .x = x, .y = y, .w = w, .h = 30 }, @splat(.{ 4, 4 }), .{ 1, 1, 1, 1 }, all);
+            q.plain(words, s, x + 10, y + 20, st.black, all);
+        }
+    }
+    pub fn showBubble(p: *Page, n: *Node, words: []const u8) void {
+        var b: [200]u8 = undefined;
+        const k = @min(words.len, b.len);
+        @memcpy(b[0..k], words[0..k]);
+        p.bubble = .{ .n = n, .words = b, .len = k, .until = p.now + 5000 };
+        p.doc.soil(.paint);
+    }
+    /// Files that the person chose for a field: name, kind, bytes.
+    pub fn chosen(p: *Page, list: []const [3][]const u8) void {
+        const n = p.picking orelse return;
+        p.picking = null;
+        p.begin();
+        defer p.end();
+        p.chosenIn(n, list) catch |e| p.fail(e);
+    }
+    fn chosenIn(p: *Page, n: *Node, list: []const [3][]const u8) Error!void {
+        const vm = &p.vm;
+        const all = try vm.newArray(0);
+        for (list) |f| {
+            const b = try js.typed.new(vm, .u8, f[2].len);
+            @memcpy(js.object.typedBytes(b), f[2]);
+            try js.object.append(vm, all, Value.obj(try vm.arrayOf(&.{ try vm.str(f[0]), try vm.str(f[1]), Value.obj(b) })));
+        }
+        if (list.len == 1) n.data = try js.strings.utf8(vm, list[0][0]) else {
+            var b: [40]u8 = undefined;
+            n.data = try js.strings.utf8(vm, std.fmt.bufPrint(&b, "{d} files", .{list.len}) catch "");
+        }
+        p.doc.soil(.style);
+        _ = p.call(.files, &.{ n.value(), Value.obj(all) });
+    }
+};

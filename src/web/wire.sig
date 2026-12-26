@@ -1,0 +1,340 @@
+//! What an app and the process of a web page say to each other: one frame
+//! per message (length, kind, fields in order), over two pipes. Pixels go
+//! through shared memory. Windows only: queues, pipes and threads are here
+//! for both ends.
+//!
+//! Layer 0. No allocator.
+const std = @import("std");
+
+pub const version = 1;
+/// No message is longer.
+pub const max_message = 256 << 20;
+
+pub const Level = enum(u8) { debug, log, info, warn, @"error" };
+pub const Go = enum(u8) { here, new, download, post, reload };
+pub const What = enum(u8) { fetch, script, style, picture, font };
+pub const Dialog = enum(u8) { alert, confirm, prompt };
+pub const Cursor = enum(u8) { auto, default, pointer, text, move, crosshair, wait, progress, help, not_allowed, grab, grabbing, none, ew, ns, nesw, nwse, col, row, zoom_in, zoom_out, cell, copy };
+pub const Role = enum(u8) { named, fallback, emoji };
+pub const Mods = packed struct(u8) { ctrl: bool = false, shift: bool = false, alt: bool = false, meta: bool = false, _: u4 = 0 };
+
+/// From the app to the page.
+pub const Down = union(enum(u8)) {
+    /// Handles are ones that the page's process got when it was made.
+    hello: struct { version: u32 = version, pixels: u64, half: u64, memory: u64, script_ms: u32, w: f32, h: f32, dpr: f32, dark: bool, still: bool },
+    font: struct { family: []const u8, weight: f32, italic: bool, index: u32, role: Role, handle: u64, size: u64 },
+    load: struct { source: []const u8, address: []const u8 },
+    size: struct { w: f32, h: f32, dpr: f32 },
+    theme: struct { dark: bool, still: bool },
+    /// Whether anybody sees it; hidden pages draw nothing.
+    seen: struct { on: bool },
+    /// what: 0 move, 1 down, 2 up, 3 left the page.
+    mouse: struct { what: u8, x: f32, y: f32, button: u8 = 0, count: u8 = 1, mods: Mods = .{} },
+    wheel: struct { x: f32, y: f32, dx: f32, dy: f32, mods: Mods = .{} },
+    /// `name` as KeyboardEvent.key has it, `code` as .code; `words`: what it types.
+    key: struct { up: bool, name: []const u8, code: []const u8, mods: Mods = .{}, again: bool = false, words: []const u8 = "" },
+    text: struct { words: []const u8 },
+    paste: struct { words: []const u8 },
+    copy: struct { cut: bool },
+    focus: struct { on: bool },
+    answer: struct { id: u32, status: u32, headers: []const u8, body: []const u8, why: []const u8 },
+    /// Files that the person chose; the last one says so. No name: none.
+    file: struct { name: []const u8, mime: []const u8, bytes: []const u8, last: bool },
+    /// To a dialog.
+    reply: struct { yes: bool, words: []const u8 },
+    /// The app is done with this half of the shared memory.
+    done: struct { half: u8 },
+    /// Runs words of the app in the page.
+    run: struct { source: []const u8 },
+    ping: struct { n: u32 },
+    /// Ends the script that runs now.
+    stop: struct {},
+};
+
+/// From the page to the app.
+pub const Up = union(enum(u8)) {
+    ready: struct { version: u32 = version },
+    frame: struct { half: u8, w: u32, h: u32, stride: u32 },
+    title: struct { words: []const u8 },
+    console: struct { level: Level, words: []const u8 },
+    go: struct { to: []const u8, how: Go, body: []const u8 },
+    fetch: struct { id: u32, what: What, method: []const u8, url: []const u8, headers: []const u8, body: []const u8 },
+    cancel: struct { id: u32 },
+    cursor: struct { shape: Cursor },
+    /// The page waits for a reply.
+    dialog: struct { how: Dialog, words: []const u8, value: []const u8 },
+    copy: struct { words: []const u8 },
+    download: struct { name: []const u8, mime: []const u8, bytes: []const u8 },
+    pick: struct { many: bool, accept: []const u8 },
+    /// Where the pages wants the box for typed words of other scripts.
+    caret: struct { x: f32, y: f32, h: f32 },
+    loaded: struct {},
+    pong: struct { n: u32 },
+};
+
+// ── Frames ──────────────────────────────────────────────────────────────────
+
+fn sizeOf(x: anytype) usize {
+    return switch (@typeInfo(@TypeOf(x))) {
+        .pointer => 4 + x.len,
+        .bool => 1,
+        else => @sizeOf(@TypeOf(x)),
+    };
+}
+pub fn length(m: anytype) usize {
+    switch (m) {
+        inline else => |x| {
+            var n: usize = 5;
+            inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| n += sizeOf(@field(x, f));
+            return n;
+        },
+    }
+}
+/// `out` has `length(m)` bytes.
+pub fn encode(m: anytype, out: []u8) void {
+    std.mem.writeInt(u32, out[0..4], @intCast(out.len - 4), .little);
+    out[4] = @intFromEnum(m);
+    switch (m) {
+        inline else => |x| {
+            var i: usize = 5;
+            inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| {
+                const v = @field(x, f);
+                const T = @TypeOf(v);
+                if (T == []const u8) {
+                    std.mem.writeInt(u32, out[i..][0..4], @intCast(v.len), .little);
+                    @memcpy(out[i + 4 ..][0..v.len], v);
+                } else if (T == bool) out[i] = @intFromBool(v) else @memcpy(out[i..][0..@sizeOf(T)], std.mem.asBytes(&v));
+                i += sizeOf(v);
+            }
+        },
+    }
+}
+/// What stands in one frame, without its length. Texts are slices of it.
+/// Whatever the other side sends, this only fails.
+pub fn decode(comptime T: type, b: []const u8) error{Garbled}!T {
+    if (b.len == 0) return error.Garbled;
+    const u = @typeInfo(T).@"union";
+    inline for (u.field_names, u.field_types, 0..) |name, P, k| if (b[0] == k) {
+        var o: P = undefined;
+        var i: usize = 1;
+        const s = @typeInfo(P).@"struct";
+        inline for (s.field_names, s.field_types) |f, F| {
+            if (F == []const u8) {
+                if (b.len - i < 4) return error.Garbled;
+                const n = std.mem.readInt(u32, b[i..][0..4], .little);
+                i += 4;
+                if (b.len - i < n) return error.Garbled;
+                @field(o, f) = b[i..][0..n];
+                i += n;
+                continue;
+            }
+            const n = if (F == bool) 1 else @sizeOf(F);
+            if (b.len - i < n) return error.Garbled;
+            if (F == bool) {
+                @field(o, f) = b[i] != 0;
+            } else if (@typeInfo(F) == .@"enum") {
+                if (b[i] >= @typeInfo(F).@"enum".field_names.len) return error.Garbled;
+                @field(o, f) = @enumFromInt(b[i]);
+            } else @memcpy(std.mem.asBytes(&@field(o, f)), b[i..][0..n]);
+            i += n;
+        }
+        return @unionInit(T, name, o);
+    };
+    return error.Garbled;
+}
+
+// ── Windows ─────────────────────────────────────────────────────────────────
+
+pub const Handle = *anyopaque;
+pub extern "kernel32" fn AcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
+pub extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
+pub extern "kernel32" fn CreateEventW(?*anyopaque, c_int, c_int, ?*anyopaque) callconv(.winapi) ?Handle;
+pub extern "kernel32" fn SetEvent(Handle) callconv(.winapi) c_int;
+pub extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?Handle;
+pub extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) c_int;
+pub extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
+pub extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
+pub extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
+pub extern "kernel32" fn VirtualFree(?*anyopaque, usize, u32) callconv(.winapi) c_int;
+pub extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?[*]u8;
+pub extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) c_int;
+pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+
+/// Frames one thread puts in and another takes out, all at once.
+pub const Queue = struct {
+    lock: ?*anyopaque = null,
+    /// Set while something is in it, or the end came.
+    there: ?Handle = null,
+    /// Set when there is room again.
+    room: ?Handle = null,
+    halves: [2]Half = .{ .{}, .{} },
+    in: u1 = 0,
+    ended: bool = false,
+
+    const Half = struct { base: ?[*]u8 = null, used: usize = 0, committed: usize = 0 };
+    const size = 2 * max_message;
+
+    pub fn init(q: *Queue) error{OutOfMemory}!void {
+        q.* = .{};
+        q.there = CreateEventW(null, 1, 0, null) orelse return error.OutOfMemory;
+        q.room = CreateEventW(null, 1, 1, null) orelse return error.OutOfMemory;
+        for (&q.halves) |*h| h.base = VirtualAlloc(null, size, 0x2000, 1) orelse return error.OutOfMemory;
+    }
+    pub fn deinit(q: *Queue) void {
+        for (&q.halves) |*h| if (h.base) |b| {
+            _ = VirtualFree(b, 0, 0x8000);
+        };
+        for ([_]?Handle{ q.there, q.room }) |h| if (h) |x| {
+            _ = CloseHandle(x);
+        };
+        q.* = .{};
+    }
+    fn need(h: *Half, n: usize) bool {
+        if (n <= h.committed) return true;
+        const to = std.mem.alignForward(usize, n, 1 << 16);
+        if (to > size or VirtualAlloc(h.base.? + h.committed, to - h.committed, 0x1000, 4) == null) return false;
+        h.committed = to;
+        return true;
+    }
+    /// Room for `n` bytes at the end; null: there is none. `commit` or
+    /// `drop` must follow.
+    fn open(q: *Queue, n: usize) ?[]u8 {
+        AcquireSRWLockExclusive(&q.lock);
+        const h = &q.halves[q.in];
+        if (q.ended or (h.used > 0 and h.used + n > max_message) or !need(h, h.used + n)) {
+            ReleaseSRWLockExclusive(&q.lock);
+            return null;
+        }
+        return h.base.?[h.used..][0..n];
+    }
+    fn commit(q: *Queue, n: usize) void {
+        q.halves[q.in].used += n;
+        _ = SetEvent(q.there.?);
+        ReleaseSRWLockExclusive(&q.lock);
+    }
+    pub fn put(q: *Queue, m: anytype) bool {
+        const n = length(m);
+        const to = q.open(n) orelse return false;
+        encode(m, to);
+        q.commit(n);
+        return true;
+    }
+    /// Bytes as they come; waits while the other side is far behind.
+    pub fn putBytes(q: *Queue, b: []const u8) bool {
+        while (true) {
+            if (q.open(b.len)) |to| {
+                @memcpy(to, b);
+                q.commit(b.len);
+                return true;
+            }
+            if (q.ended) return false;
+            _ = ResetEvent(q.room.?);
+            _ = WaitForSingleObject(q.room.?, 100);
+        }
+    }
+    /// All that is there; good until the next call. Whole frames only when
+    /// whole frames were put.
+    pub fn take(q: *Queue) []const u8 {
+        AcquireSRWLockExclusive(&q.lock);
+        defer ReleaseSRWLockExclusive(&q.lock);
+        const o = &q.halves[q.in];
+        q.in ^= 1;
+        const h = &q.halves[q.in];
+        h.used = 0;
+        // Memory of something large is given back.
+        if (h.committed > 8 << 20) {
+            _ = VirtualFree(h.base, h.committed, 0x4000);
+            h.committed = 0;
+        }
+        if (!q.ended) _ = ResetEvent(q.there.?);
+        _ = SetEvent(q.room.?);
+        return o.base.?[0..o.used];
+    }
+    pub fn end(q: *Queue) void {
+        AcquireSRWLockExclusive(&q.lock);
+        defer ReleaseSRWLockExclusive(&q.lock);
+        q.ended = true;
+        _ = SetEvent(q.there.?);
+        _ = SetEvent(q.room.?);
+    }
+};
+extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) c_int;
+
+pub fn writeAll(h: Handle, b0: []const u8) bool {
+    var b = b0;
+    while (b.len > 0) {
+        var n: u32 = 0;
+        if (WriteFile(h, b.ptr, @intCast(@min(b.len, 1 << 20)), &n, null) == 0 or n == 0) return false;
+        b = b[n..];
+    }
+    return true;
+}
+pub fn readAll(h: Handle, b0: []u8) bool {
+    var b = b0;
+    while (b.len > 0) {
+        var n: u32 = 0;
+        if (ReadFile(h, b.ptr, @intCast(@min(b.len, 1 << 20)), &n, null) == 0) return false;
+        b = b[n..];
+    }
+    return true;
+}
+/// Reads one frame from a pipe into the queue; its kind, or null at the end.
+pub fn pull(h: Handle, q: *Queue) ?u8 {
+    var head: [5]u8 = undefined;
+    if (!readAll(h, &head)) return null;
+    const n = std.mem.readInt(u32, head[0..4], .little);
+    if (n == 0 or n > max_message - 4) return null;
+    // The body goes into the half that is not being read, so the lock is
+    // held only for the copy: large bodies are read in pieces beforehand.
+    const body = @as(usize, n) - 1;
+    if (body <= small) {
+        var b: [small + 5]u8 = undefined;
+        b[0..5].* = head;
+        if (!readAll(h, b[5..][0..body]) or !q.putBytes(b[0 .. 5 + body])) return null;
+        return head[4];
+    }
+    const m = VirtualAlloc(null, body + 5, 0x3000, 4) orelse return null;
+    defer _ = VirtualFree(m, 0, 0x8000);
+    m[0..5].* = head;
+    if (!readAll(h, m[5 .. 5 + body]) or !q.putBytes(m[0 .. 5 + body])) return null;
+    return head[4];
+}
+const small = 32 << 10;
+
+/// The frames in a row of them.
+pub const Frames = struct {
+    b: []const u8,
+    i: usize = 0,
+    pub fn next(f: *Frames) ?[]const u8 {
+        if (f.b.len - f.i < 4) return null;
+        const n = std.mem.readInt(u32, f.b[f.i..][0..4], .little);
+        if (f.b.len - f.i - 4 < n) return null;
+        defer f.i += 4 + n;
+        return f.b[f.i + 4 ..][0..n];
+    }
+};
+
+test "frames" {
+    const list = [_]Down{
+        .{ .load = .{ .source = "<p>hi", .address = "about:blank" } },
+        .{ .mouse = .{ .what = 1, .x = 3.5, .y = -2, .mods = .{ .shift = true } } },
+        .{ .stop = .{} },
+        .{ .font = .{ .family = "arial", .weight = 700, .italic = true, .index = 0, .role = .emoji, .handle = 0x1234, .size = 9 } },
+    };
+    var b: [1000]u8 = undefined;
+    var n: usize = 0;
+    for (list) |m| {
+        const l = length(m);
+        encode(m, b[n..][0..l]);
+        n += l;
+    }
+    var f = Frames{ .b = b[0..n] };
+    for (list) |m| try std.testing.expectEqualDeep(m, try decode(Down, f.next().?));
+    try std.testing.expect(f.next() == null);
+    // Whatever is cut off or wrong only fails.
+    for (0..n) |k| for (0..k) |j| {
+        _ = decode(Down, b[j..k]) catch continue;
+    };
+    try std.testing.expectError(error.Garbled, decode(Down, &.{ 99, 3 }));
+}

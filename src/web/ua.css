@@ -1,0 +1,102 @@
+html,body,div,p,address,article,aside,blockquote,center,dd,details,dialog,dir,dl,dt,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hgroup,hr,legend,listing,main,menu,nav,ol,optgroup,option,plaintext,pre,search,section,summary,ul,xmp,frameset{display:block}
+head,link,meta,script,style,title,template,datalist,noembed,noframes,param,area,base,source,track,rp,noscript,basefont,bgsound,input[type=hidden i],dialog:not([open]),[hidden]:not([hidden=until-found i]){display:none}
+address{font-style:italic}
+body{margin:8px}
+p,dl,ul,ol,menu,dir,pre,xmp,listing,plaintext{margin-block:1em}
+blockquote,figure{margin:1em 40px}
+dd{margin-inline-start:40px}
+ul,ol,menu,dir{padding-inline-start:40px}
+ol{list-style-type:decimal}
+ul ul,ol ul,ul ol,ol ol,ul dl,ol dl{margin-block:0}
+ul ul,ol ul{list-style-type:circle}
+ol ol ul,ol ul ul,ul ol ul,ul ul ul{list-style-type:square}
+li{display:list-item}
+h1{font-size:2em;font-weight:bold;margin-block:.67em}
+h2{font-size:1.5em;font-weight:bold;margin-block:.83em}
+h3{font-size:1.17em;font-weight:bold;margin-block:1em}
+h4{font-weight:bold;margin-block:1.33em}
+h5{font-size:.83em;font-weight:bold;margin-block:1.67em}
+h6{font-size:.67em;font-weight:bold;margin-block:2.33em}
+:is(article,aside,nav,section) h1{font-size:1.5em;margin-block:.83em}
+:is(article,aside,nav,section) :is(article,aside,nav,section) h1{font-size:1.17em;margin-block:1em}
+hr{color:gray;border:1px inset;margin:.5em auto;overflow:hidden;box-sizing:content-box}
+pre,xmp,listing,plaintext,code,kbd,samp,tt{font-family:monospace;font-size:13px}
+pre,xmp,listing,plaintext{white-space:pre}
+pre code,pre kbd,pre samp,pre tt,code code{font-size:1em}
+b,strong{font-weight:bolder}
+i,cite,em,var,dfn{font-style:italic}
+u,ins{text-decoration:underline}
+s,strike,del{text-decoration:line-through}
+abbr[title]{text-decoration:underline dotted}
+big{font-size:larger}
+small{font-size:smaller}
+sub{vertical-align:sub;font-size:smaller}
+sup{vertical-align:super;font-size:smaller}
+mark{background:yellow;color:black}
+q::before{content:open-quote}
+q::after{content:close-quote}
+nobr{white-space:nowrap}
+center{text-align:center}
+bdo,bdi,[dir]{unicode-bidi:isolate}
+bdo[dir]{unicode-bidi:bidi-override}
+ruby{display:inline}
+rt{font-size:50%;display:inline}
+a:any-link{color:#0000ee;text-decoration:underline;cursor:pointer}
+a:any-link:active{color:red}
+:focus-visible{outline:auto 1px #101010}
+table{display:table;border-collapse:separate;border-spacing:2px;box-sizing:border-box;text-indent:0}
+caption{display:table-caption;text-align:center}
+colgroup{display:table-column-group}
+col{display:table-column}
+thead{display:table-header-group;vertical-align:middle}
+tbody{display:table-row-group;vertical-align:middle}
+tfoot{display:table-footer-group;vertical-align:middle}
+tr{display:table-row;vertical-align:inherit}
+td,th{display:table-cell;padding:1px;vertical-align:inherit}
+th{font-weight:bold;text-align:center}
+img,video,canvas,svg:not(:root),iframe,audio,embed,object{display:inline-block}
+img,video,canvas,svg:not(:root),iframe,embed,object{overflow:clip}
+video{object-fit:contain}
+video:not([width],[height]){width:300px;height:150px}
+iframe{border:2px inset}
+fieldset{margin-inline:2px;padding:.35em .75em .625em;border:2px groove #c0c0c0;min-width:min-content}
+legend{padding-inline:2px}
+details>:not(summary:first-of-type){display:block}
+details:not([open])>:not(summary:first-of-type){display:none}
+summary{display:list-item;list-style:disclosure-closed inside;cursor:default}
+details[open]>summary:first-of-type{list-style-type:disclosure-open}
+dialog{position:absolute;inset-inline:0;width:fit-content;height:fit-content;margin:auto;border:solid;padding:1em;background:white;color:black}
+dialog:modal{position:fixed;inset-block:0;max-width:calc(100% - 6px - 2em);max-height:calc(100% - 6px - 2em);overflow:auto;z-index:2147483647}
+[popover]:not(:popover-open):not(dialog[open]){display:none}
+[popover]{position:fixed;inset:0;width:fit-content;height:fit-content;margin:auto;border:solid;padding:.25em;overflow:auto;color:black;background:white;z-index:2147483646}
+dialog::backdrop{background:rgba(0,0,0,.1)}
+input,textarea,select,button,meter,progress{display:inline-block;margin:0;font:13.3333px Arial;color:#000;letter-spacing:normal;word-spacing:normal;line-height:normal;text-transform:none;text-indent:0;text-shadow:none;text-align:start}
+input,textarea{padding:1px 2px;border:2px inset #767676;background:white;cursor:text}
+input{overflow:clip}
+textarea{padding:2px;border:1px solid #767676;font-family:monospace;font-size:13px;white-space:pre-wrap;overflow-wrap:break-word;overflow:auto;resize:both}
+input::placeholder,textarea::placeholder{color:#757575}
+select{border:1px solid #767676;background:white;padding:1px 2px;white-space:pre;cursor:default;box-sizing:border-box;border-radius:0}
+select[multiple],select[size]:not([size="1"]){overflow:auto;white-space:nowrap}
+option{padding:0 2px 1px;white-space:nowrap}
+optgroup{font-weight:bold}
+optgroup option{font-weight:normal;padding-inline-start:20px}
+button,input:is([type=button i],[type=submit i],[type=reset i]){padding:1px 6px;border:2px outset #767676;background:#efefef;text-align:center;cursor:default;box-sizing:border-box;white-space:normal}
+input:is([type=button i],[type=submit i],[type=reset i]){white-space:pre}
+button:active,input:is([type=button i],[type=submit i],[type=reset i]):active{border-style:inset}
+button:disabled,input:disabled,select:disabled,textarea:disabled{color:rgba(16,16,16,.3);border-color:rgba(118,118,118,.3);cursor:default}
+input:disabled,textarea:disabled{color:#545454;background:rgba(239,239,239,.3)}
+input:is([type=checkbox i],[type=radio i]){margin:3px 3px 3px 4px;padding:0;border:0;background:none;width:13px;height:13px;box-sizing:border-box;cursor:default}
+input[type=radio i]{margin:3px 3px 0 5px}
+input[type=range i]{margin:2px;padding:0;border:0;background:none;width:129px;height:16px;cursor:default}
+input[type=color i]{padding:1px 2px;border:1px solid #767676;background:#efefef;width:50px;height:27px;box-sizing:border-box;cursor:default}
+input[type=file i]{padding:0;border:0;background:none;cursor:default}
+input[type=image i]{padding:0;border:0;background:none;cursor:pointer}
+input[type=search i]{box-sizing:border-box}
+meter,progress{width:10em;height:1em;vertical-align:-.2em;box-sizing:border-box}
+meter{width:5em}
+audio:not([controls]){display:none}
+audio{width:300px;height:54px}
+output{unicode-bidi:isolate;display:inline}
+marquee{display:inline-block;overflow:hidden}
+svg:not(:root){overflow:hidden}
+svg text{white-space:nowrap}

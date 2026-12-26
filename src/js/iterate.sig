@@ -1,0 +1,332 @@
+//! Going through things: iterators, for-in, generators.
+const std = @import("std");
+const val = @import("value.sig");
+const strings = @import("strings.sig");
+const object = @import("object.sig");
+const promise = @import("promise.sig");
+const run = @import("run.sig");
+const vm_mod = @import("vm.sig");
+const Vm = vm_mod.Vm;
+const Error = vm_mod.Error;
+const Value = val.Value;
+const Object = val.Object;
+
+/// What the built-in iterators go through, and what they give.
+pub const Kind = enum(u32) { values, keys, entries, string, table_keys, table_values, table_entries, names };
+
+pub fn new(vm: *Vm, of: Value, kind: Kind) Error!*Object {
+    const o = try vm.newOf(.iterator, vm.proto.builtin_iterator);
+    o.d = .{ .iterator = .{ .of = of, .at = 0, .kind = @intFromEnum(kind), .extra = Value.undef } };
+    return o;
+}
+pub fn entry(vm: *Vm, a: Value, b: Value) Error!Value {
+    return Value.obj(try vm.arrayOf(&.{ a, b }));
+}
+/// The next value of a built-in iterator.
+pub fn advance(vm: *Vm, it: *Object) Error!?Value {
+    const d = &it.d.iterator;
+    if (d.of.isUndef()) return null;
+    const kind: Kind = @enumFromInt(d.kind);
+    switch (kind) {
+        .values, .keys, .entries => {
+            const o = d.of.asObj();
+            const n = try vm.lengthOf(o);
+            if (d.at < n) {
+                const i = d.at;
+                d.at += 1;
+                if (kind == .keys) return Value.count(i);
+                const v = try vm.getIndex(o, i);
+                return if (kind == .values) v else try entry(vm, Value.count(i), v);
+            }
+        },
+        .string => {
+            const s = try strings.flat(vm, d.of.asStr());
+            if (d.at < s.len) {
+                const n = s.chars().point(d.at).n;
+                const i = d.at;
+                d.at += n;
+                if (n == 1 and s.chars().at(i) < 256) return Value.str(try vm.single(@intCast(s.chars().at(i))));
+                return Value.str(try strings.sub(vm, s, i, i + n));
+            }
+        },
+        .table_keys, .table_values, .table_entries => {
+            const t = d.of.asObj().d.table.store;
+            if (@import("tables.sig").next(vm, d.of.asObj(), d)) |e| {
+                return switch (kind) {
+                    .table_keys => e.key,
+                    .table_values => e.v,
+                    else => try entry(vm, e.key, e.v),
+                };
+            }
+            _ = t;
+        },
+        .names => unreachable,
+    }
+    d.of = Value.undef;
+    return null;
+}
+
+pub fn result(vm: *Vm, v: Value, done: bool) Error!Value {
+    const o = try vm.newObject();
+    try object.add(vm, o, Value.str(vm.a.value), v, .{});
+    try object.add(vm, o, Value.str(vm.a.done), Value.boolean(done), .{});
+    return Value.obj(o);
+}
+fn builtinNext(vm: *Vm, this: Value, _: []const Value) Error!Value {
+    const it = this.as(.iterator) orelse return vm.throw(.TypeError, "next method called on incompatible receiver", .{});
+    const v = try advance(vm, it);
+    return result(vm, v orelse Value.undef, v == null);
+}
+
+/// [iterator, its next]
+pub fn open(vm: *Vm, v: Value) Error![2]Value {
+    if (v.as(.array)) |a| {
+        // The usual array, nobody changed how it goes through its elements.
+        if (a.proto == vm.proto.array and a.n == 0) {
+            if (object.find(vm.proto.array, Value.sym(vm.sym.iterator))) |p| if (p.v.isObject() and p.v.asObj() == vm.array_values)
+                return .{ Value.obj(try new(vm, v, .values)), Value.obj(vm.iter_next) };
+        }
+    }
+    const f = if (v.isNullish()) Value.undef else try vm.get(v, Value.sym(vm.sym.iterator));
+    if (!f.isCallable()) {
+        var b: [160]u8 = undefined;
+        if (v.isNullish()) return vm.throw(.TypeError, "{s} is not iterable", .{if (v.isNil()) "null" else "undefined"});
+        return vm.throw(.TypeError, "{s} is not iterable", .{vm.subject(&b)});
+    }
+    const it = try vm.call(f, v, &.{});
+    if (!it.isObject()) return vm.throw(.TypeError, "Result of the Symbol.iterator method is not an object", .{});
+    return .{ it, try vm.get(it, Value.str(vm.a.next)) };
+}
+pub fn next(vm: *Vm, it: Value, f: Value) Error!?Value {
+    if (f.isObject() and f.asObj() == vm.iter_next) if (it.as(.iterator)) |o| return advance(vm, o);
+    // A generator goes without the object around its value.
+    if (it.as(.generator)) |g| if (f.as(.native)) |n| if (n.d.native.f == @as(*const anyopaque, @ptrCast(&genNext))) {
+        const s = try advanceGenerator(vm, g, .next, Value.undef);
+        return if (s.done) null else s.v;
+    };
+    const r = try nextResult(vm, it, f, null);
+    if ((try vm.get(r, Value.str(vm.a.done))).truthy()) return null;
+    return try vm.get(r, Value.str(vm.a.value));
+}
+pub fn nextResult(vm: *Vm, it: Value, f: Value, sent: ?Value) Error!Value {
+    const r = if (sent) |v| try vm.call(f, it, &.{v}) else try vm.call(f, it, &.{});
+    if (!r.isObject()) {
+        var b: [60]u8 = undefined;
+        return vm.throw(.TypeError, "Iterator result {s} is not an object", .{if (r.isSymbol()) "Symbol()" else try vm.utf8(r, &b)});
+    }
+    return r;
+}
+pub fn close(vm: *Vm, it: Value) Error!void {
+    if (it.as(.iterator)) |o| if (o.proto == vm.proto.builtin_iterator and o.n == 0) return;
+    const f = try vm.get(it, Value.str(vm.a.@"return"));
+    if (f.isNullish()) return;
+    const r = try vm.call(f, it, &.{});
+    if (!r.isObject()) return vm.throw(.TypeError, "The iterator's return() did not give an object", .{});
+}
+/// Everything that v goes through, behind the elements of an array.
+pub fn into(vm: *Vm, a: *Object, v: Value) Error!void {
+    const s = try open(vm, v);
+    while (try next(vm, s[0], s[1])) |x| try object.append(vm, a, x);
+}
+
+/// Goes through v with a function of the engine.
+pub fn each(vm: *Vm, v: Value, ctx: anytype, f: *const fn (vm: *Vm, ctx: @TypeOf(ctx), x: Value) Error!void) Error!void {
+    const s = try open(vm, v);
+    while (try next(vm, s[0], s[1])) |x| {
+        f(vm, ctx, x) catch |e| {
+            const keep = vm.exception;
+            if (e == error.Throw) close(vm, s[0]) catch |q| if (q == error.Stop) return q;
+            vm.exception = keep;
+            return e;
+        };
+    }
+}
+
+pub fn openAsync(vm: *Vm, v: Value) Error![2]Value {
+    if (!v.isNullish()) {
+        const f = try vm.get(v, Value.sym(vm.sym.asyncIterator));
+        if (f.isCallable()) {
+            const it = try vm.call(f, v, &.{});
+            if (!it.isObject()) return vm.throw(.TypeError, "Result of the Symbol.asyncIterator method is not an object", .{});
+            return .{ it, try vm.get(it, Value.str(vm.a.next)) };
+        }
+    }
+    // A plain iterator whose values are waited for.
+    const s = try open(vm, v);
+    const o = try vm.newObject();
+    for ([_][]const u8{ "next", "return" }, 0..) |name, i| {
+        const f = try vm.native(name, waitingNext, 0);
+        f.d.native.data = s[0];
+        f.d.native.data2 = s[1];
+        f.d.native.magic = @intCast(i);
+        try vm.setHidden(o, name, Value.obj(f));
+    }
+    return .{ Value.obj(o), try vm.getName(Value.obj(o), "next") };
+}
+fn waitingNext(vm: *Vm, _: Value, _: []const Value) Error!Value {
+    const d = vm.callee.d.native;
+    if (d.magic == 1) {
+        try close(vm, d.data);
+        return result(vm, Value.undef, true);
+    }
+    const v = try next(vm, d.data, d.data2) orelse return result(vm, Value.undef, true);
+    const p = try promise.new(vm);
+    const f = try vm.native("", wrapped, 1);
+    try promise.subscribe(vm, try promise.from(vm, v), Value.obj(f), Value.undef, Value.obj(p));
+    return Value.obj(p);
+}
+fn wrapped(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    return result(vm, args[0], false);
+}
+
+// ── for-in ──────────────────────────────────────────────────────────────────
+
+pub fn forIn(vm: *Vm, v: Value) Error!Value {
+    const names = try vm.newArray(0);
+    const it = try new(vm, Value.obj(names), .names);
+    if (v.isNullish()) return Value.obj(it);
+    const o = try vm.toObject(v);
+    it.d.iterator.extra = Value.obj(o);
+    var x: ?*Object = o;
+    while (x) |y| : (x = try object.getProto(vm, y)) {
+        const k = try object.keys(vm, y, .{ .only_enumerable = true });
+        if (k.d.array.used == 0) continue;
+        if (names.d.array.used == 0) {
+            for (object.itemsOf(k)) |n| try object.append(vm, names, n);
+            continue;
+        }
+        next: for (0..k.d.array.used) |i| {
+            const n = object.itemsOf(k)[i];
+            for (object.itemsOf(names)) |m| if (object.sameValue(m, n)) continue :next;
+            try object.append(vm, names, n);
+        }
+    }
+    return Value.obj(it);
+}
+pub fn forInNext(vm: *Vm, it: *Object) Error!?Value {
+    const d = &it.d.iterator;
+    const names = d.of.asObj();
+    while (d.at < names.d.array.used) {
+        const n = object.itemsOf(names)[d.at];
+        d.at += 1;
+        if (try object.has(vm, d.extra.asObj(), try strings.keyOf(vm, n))) return n;
+    }
+    return null;
+}
+
+// ── Generators ──────────────────────────────────────────────────────────────
+
+const Step = struct { v: Value, done: bool };
+fn advanceGenerator(vm: *Vm, g: *Object, mode: run.Mode, v: Value) Error!Step {
+    const d = &g.d.generator;
+    if (d.running == 1) return vm.throw(.TypeError, "Generator is already running", .{});
+    if (d.state != 1) switch (mode) {
+        .next => return .{ .v = Value.undef, .done = true },
+        .throw => return vm.throwValue(v),
+        .@"return" => return .{ .v = v, .done = true },
+    };
+    const s = try run.resumeFrame(vm, g, mode, v);
+    return .{ .v = try s.v, .done = s.how == .no };
+}
+fn generatorOf(vm: *Vm, this: Value) Error!*Object {
+    if (this.as(.generator)) |g| if (!g.d.generator.link.isObject()) return g;
+    return vm.throw(.TypeError, "next method called on incompatible receiver", .{});
+}
+fn genNext(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return genStep(vm, this, args, .next);
+}
+fn genThrow(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return genStep(vm, this, args, .throw);
+}
+fn genReturn(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return genStep(vm, this, args, .@"return");
+}
+fn genStep(vm: *Vm, this: Value, args: []const Value, mode: run.Mode) Error!Value {
+    const s = try advanceGenerator(vm, try generatorOf(vm, this), mode, if (args.len > 0) args[0] else Value.undef);
+    return result(vm, s.v, s.done);
+}
+
+// Async generators: calls queue up in `link`; state 4 waits for a promise.
+
+fn asyncNext(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return ask(vm, this, args, .next);
+}
+fn asyncThrow(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return ask(vm, this, args, .throw);
+}
+fn asyncReturn(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    return ask(vm, this, args, .@"return");
+}
+fn ask(vm: *Vm, this: Value, args: []const Value, mode: run.Mode) Error!Value {
+    const g = this.as(.generator) orelse return vm.throw(.TypeError, "next method called on incompatible receiver", .{});
+    const p = try promise.new(vm);
+    const q = g.d.generator.link.asObj();
+    for ([_]Value{ Value.int(@intCast(@intFromEnum(mode))), if (args.len > 0) args[0] else Value.undef, Value.obj(p) }) |x| try object.append(vm, q, x);
+    if (q.d.array.used == 3) try pump(vm, g);
+    return Value.obj(p);
+}
+fn takeFirst(vm: *Vm, q: *Object) Error!Value {
+    const s = object.itemsOf(q);
+    const p = s[2];
+    std.mem.copyForwards(Value, s[0 .. s.len - 3], s[3..]);
+    try object.setLength(vm, q, @intCast(s.len - 3));
+    return p;
+}
+fn pump(vm: *Vm, g: *Object) Error!void {
+    const d = &g.d.generator;
+    const q = d.link.asObj();
+    while (q.d.array.used > 0 and d.running == 0 and d.state != 4) {
+        const x = object.itemsOf(q)[0..3].*;
+        const mode: run.Mode = @enumFromInt(x[0].asInt());
+        if (d.state == 2) {
+            const p = (try takeFirst(vm, q)).asObj();
+            switch (mode) {
+                .next => try promise.resolve(vm, p, try result(vm, Value.undef, true)),
+                .throw => try promise.reject(vm, p, x[1]),
+                .@"return" => try promise.resolve(vm, p, try result(vm, x[1], true)),
+            }
+            continue;
+        }
+        try drive(vm, g, mode, x[1]);
+    }
+}
+fn drive(vm: *Vm, g: *Object, mode: run.Mode, v: Value) Error!void {
+    const q = g.d.generator.link.asObj();
+    const s = try run.resumeFrame(vm, g, mode, v);
+    if (s.how == .await) {
+        g.d.generator.state = 4;
+        return run.awaitFor(vm, g, s.v catch unreachable);
+    }
+    const p = (try takeFirst(vm, q)).asObj();
+    if (s.v) |x| {
+        try promise.resolve(vm, p, try result(vm, x, s.how == .no));
+    } else |e| {
+        if (e != error.Throw) return e;
+        try promise.reject(vm, p, vm.exception);
+    }
+}
+/// What an async generator waited for is there.
+pub fn goOn(vm: *Vm, g: *Object, mode: run.Mode, v: Value) Error!void {
+    g.d.generator.state = 1;
+    try drive(vm, g, mode, v);
+    try pump(vm, g);
+}
+
+fn itself(_: *Vm, this: Value, _: []const Value) Error!Value {
+    return this;
+}
+pub fn install(vm: *Vm) Error!void {
+    const p = &vm.proto;
+    p.builtin_iterator.proto = p.iterator;
+    p.generator.proto = p.iterator;
+    try vm.method(p.builtin_iterator, "next", builtinNext, 0);
+    vm.iter_next = (try vm.getName(Value.obj(p.builtin_iterator), "next")).asObj();
+    try object.set(vm, p.iterator, Value.sym(vm.sym.iterator), Value.obj(try vm.native("[Symbol.iterator]", itself, 0)), val.PropFlags.hidden);
+    try object.set(vm, p.async_generator, Value.sym(vm.sym.asyncIterator), Value.obj(try vm.native("[Symbol.asyncIterator]", itself, 0)), val.PropFlags.hidden);
+    try vm.method(p.generator, "next", genNext, 1);
+    try vm.method(p.generator, "return", genReturn, 1);
+    try vm.method(p.generator, "throw", genThrow, 1);
+    try vm.method(p.async_generator, "next", asyncNext, 1);
+    try vm.method(p.async_generator, "return", asyncReturn, 1);
+    try vm.method(p.async_generator, "throw", asyncThrow, 1);
+}
