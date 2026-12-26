@@ -13818,7 +13818,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// One key element of an ordered index: a plain column, or an
         /// expression element bound in the statement's pool (`expr`, B11
         /// wave 6) whose values the index's key program orders.
-        const KeyElement = struct { column: u16, expr: u16 = none };
+        const KeyElement = struct {
+            column: u16,
+            expr: u16 = none,
+            /// Ordered by record_image_ops: arbitrates ON CONFLICT, serves
+            /// no comparison or ORDER BY.
+            image: bool = false,
+        };
 
         fn plainElement(column: u16) KeyElement {
             return .{ .column = column };
@@ -13901,7 +13907,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// compiled key program); else they stay unusable (`expr` none,
         /// column expression_key).
         fn keyElements(context: *const Context, table: usize, index: *const S.Index, out: *[config.columns]KeyElement) void {
-            for (index.keyColumns(), 0..) |column, i| out[i] = plainElement(column);
+            for (index.keyColumns(), 0..) |column, i| {
+                out[i] = plainElement(column);
+                out[i].image = index.imageElement(i);
+            }
             if (!index.ordersExpressions()) return;
             var parts = std_split(index.expressions.slice());
             for (index.keyColumns(), 0..) |column, i| {
@@ -13912,7 +13921,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn usableElement(element: KeyElement) bool {
-            return element.column != S.expression_key or element.expr != none;
+            return !element.image and (element.column != S.expression_key or element.expr != none);
         }
 
         /// An integer literal (through casts and unary minus).
@@ -14249,7 +14258,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
                 if (index.hash or index.predicate.len != 0 or !S.hasIndexTree(entry, which)) continue;
                 const path = indexPathFor(context, table, which, terms[0..count], null) orelse IndexPath{ .which = @intCast(which) };
-                if (path.list != none or path.eq_count >= index.key_count or index.keys[path.eq_count] != column) continue;
+                if (path.list != none or path.eq_count >= index.key_count or index.keys[path.eq_count] != column or index.imageElement(path.eq_count)) continue;
                 if (best) |b| {
                     if (path.eq_count < b.eq_count or (path.eq_count == b.eq_count and (b.ranged or !path.ranged))) continue;
                 }
@@ -15400,7 +15409,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (definition.key_count == S.key_capacity) return error.ColumnCapacity;
                 definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type, &siglens[definition.key_count]);
                 definition.keys[definition.key_count] = column;
-                definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
+                definition.setOptions(definition.key_count, @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1));
                 definition.key_count += 1;
             }
             definition.expressions = expressions.text();
@@ -23660,7 +23669,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (entry.indexes[0..entry.index_count], 0..) |*definition, which| {
                 if (!S.hasIndexTree(entry, which) or definition.predicate.len != 0) continue;
                 const column = definition.keys[0];
-                if (column == S.expression_key) continue;
+                if (column == S.expression_key or definition.imageElement(0)) continue;
                 if (best.which != no_index and (best_unique or !definition.unique)) continue;
                 for (terms[0..count]) |term| {
                     const n = context.node(term);
@@ -34573,7 +34582,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// transformFkeyCheckAttrs: a unique index a foreign key may
         /// reference has neither a predicate nor expression elements.
         fn referencedIndex(index: *const S.Index) bool {
-            return index.enforced() and index.predicate.slice().len == 0 and index.expressions.slice().len == 0;
+            return index.enforced() and index.predicate.slice().len == 0 and index.expressions.slice().len == 0 and !index.imageKeys();
         }
 
         /// FOREIGN KEY ... REFERENCES table [(columns)]: the referenced
@@ -36134,7 +36143,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column_index) |found| if (!types.same(class_name.slice(), "oid_ops")) {
                         const key_type = types.typeOfData(columns[found].data_type);
                         switch (IC.namedClass(.btree, out.strategy == .hash, class_name.slice(), key_type)) {
-                            .class => {},
+                            // Bounds compare with the type's own order.
+                            .class => |class| if (class == .record_image) return error.UnsupportedStatement,
                             .mismatch => {
                                 var buffer: [64]u8 = undefined;
                                 return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ class_name.slice(), typeNameText(key_type, &buffer) }).raise();

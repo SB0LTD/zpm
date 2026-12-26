@@ -1028,7 +1028,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     (@as(u8, @intFromBool(classes)) << 3) | (index.method << 4));
                 try writer.number(wide, index.key_count);
                 for (index.keyColumns()) |column| try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
-                try writer.bytes(index.options[0..index.key_count]);
+                for (index.options[0..index.key_count]) |option| try writer.int(u8, option & S.Index.shown_options);
                 if (classes) try writer.bytes(index.opclasses[0..index.key_count]);
                 try writer.number(wide, index.include_count);
                 for (index.includes[0..index.include_count]) |column| try writer.number(wide, column);
@@ -2989,9 +2989,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 var expressions: usize = 0;
                 for (index.keyColumns(), index.options[0..index.key_count]) |column, option| {
-                    if (option > 3) return error.InvalidChangeRecord;
+                    if (option > S.Index.shown_options) return error.InvalidChangeRecord;
                     if (column == S.expression_key) expressions += 1 else if (column >= out.count) return error.InvalidChangeRecord;
                 }
+                for (0..index.key_count) |position| index.setOptions(position, index.options[position]);
                 const include_count = try reader.number(wide);
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;

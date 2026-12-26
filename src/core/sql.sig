@@ -37576,7 +37576,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn option(self: *const IndexEntry, position: usize) u8 {
-                return if (self.index) |index| index.options[position] else 0;
+                return if (self.index) |index| index.options[position] & S.Index.shown_options else 0;
             }
 
             fn nullsNotDistinct(self: *const IndexEntry) bool {

@@ -18318,7 +18318,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const arg = &self.pool.nodes[agg.arg];
                 if (arg.kind != .column or arg.level != 0 or arg.relation != 0) return null;
                 for (table.indexes[0..table.index_count], 0..) |*index, which| {
-                    if (!S.hasIndexTree(table, which) or index.predicate.len != 0 or index.keys[0] != arg.column) continue;
+                    if (!S.hasIndexTree(table, which) or index.predicate.len != 0 or index.keys[0] != arg.column or index.imageElement(0)) continue;
                     return @intCast(which);
                 }
                 return null;
