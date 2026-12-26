@@ -893,7 +893,10 @@ pub const CatalogText = enum { description, shared_description, role_name,
     relation_updatable,
     // pg_get_statisticsobjdef: the statistics object's CREATE STATISTICS
     // text; null for no such object (views lane r15).
-    statistics_definition };
+    statistics_definition,
+    // format_type of a user base type (or its array type): typmod_out's
+    // text for the modifier `sub`; null for any other type.
+    base_type_modifier };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

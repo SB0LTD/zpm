@@ -550,7 +550,7 @@ pub fn Routines(comptime config: types.Config) type {
             current: Token = .{},
 
             pub fn init(source: []const u8, position: usize) Error!Cursor {
-                var out = Cursor{ .source = source, .tokens = .{ .source = source, .position = position, .text_limit = text_limit } };
+                var out = Cursor{ .source = source, .tokens = .{ .source = source, .position = position, .text_limit = @max(text_limit, source.len) } };
                 try out.advance();
                 return out;
             }

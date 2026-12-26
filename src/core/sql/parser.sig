@@ -969,7 +969,7 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         pub fn parseNestedWithDialect(source: []const u8, start: usize, pool: *Ast.Pool, dialect: types.Dialect) Error!Ast.Statement {
-            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .position = start, .dialect = dialect }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
+            var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len), .position = start, .dialect = dialect }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
             try self.advance();
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
@@ -994,9 +994,10 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A standalone expression (column DEFAULT / generation text) parsed
         /// into the statement's pool without resetting it; its spans refer to
-        /// `source`, which must be evaluated with that source.
+        /// `source`, which must be evaluated with that source. The text was
+        /// admitted when it was stored: its literals have no limit here.
         pub fn parseExpression(source: []const u8, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes }, .pool = pool, .source = source, .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source, .mode = .standard };
             try self.advance();
             const id = try self.expression();
             if (self.current.kind != .end) return error.Syntax;
@@ -1008,7 +1009,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// facade appends to the statement text; B11 wave 3), parsed into the
         /// pool without resetting it; spans stay absolute in `source`.
         pub fn parseExpressionAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source[0..end], .mode = .standard };
             try self.advance();
             const id = try self.expression();
             if (self.current.kind != .end) return error.Syntax;
@@ -1107,6 +1108,18 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// `[]`, `[n]` (repeated) or ARRAY [ `[n]` ] after a user type name:
         /// its array type (domains lane, B11 wave 6).
+        /// Past the parenthesis closing the one the parser is at.
+        fn skipParenthesized(self: *Self) Error!void {
+            var depth: usize = 0;
+            while (true) {
+                if (self.current.kind == .end) return error.Syntax;
+                if (self.isSymbol(.lparen)) depth += 1;
+                if (self.isSymbol(.rparen)) depth -= 1;
+                try self.advance();
+                if (depth == 0) return;
+            }
+        }
+
         fn userArraySuffix(self: *Self) Error!bool {
             var array = false;
             while (self.isSymbol(.lbracket)) {
@@ -1409,6 +1422,15 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("alter")) {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
+                // ALTER FOREIGN TABLE takes ALTER TABLE's forms.
+                if (self.rawWord("foreign") and (try self.peek()).isWord("TABLE")) {
+                    if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
+                    try self.advance();
+                    try self.advance();
+                    dest.* = .{ .alter_table = try self.alterTable() };
+                    dest.alter_table.foreign = true;
+                    return;
+                }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
                 // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
@@ -1886,7 +1908,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// A query block of a stored view text inside `source` from `start`
         /// (statement source plus appended view texts): spans stay absolute.
         pub fn parseQueryAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source[0..end], .mode = .standard };
             try self.advance();
             const complex = pool.complex;
             const id = try self.query();
@@ -4767,6 +4789,13 @@ pub fn Parser(comptime config: types.Config) type {
                     // (composite lane); arrays of user types stay open.
                     if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
                     const named = try self.qualifiedName();
+                    // `name(...)`: a base type's modifiers. The binder reads
+                    // them from here (typmod: their offset) for the type's
+                    // typmod_in.
+                    if (self.isSymbol(.lparen)) {
+                        column.typmod = @intCast(self.current.start);
+                        try self.skipParenthesized();
+                    }
                     // `name[]`: an array of a user type (records lane:
                     // composite; domains lane: domain or enum).
                     const array_of = try self.userArraySuffix();

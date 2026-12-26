@@ -130,6 +130,22 @@ const Client = struct {
         return output[0..reply.written];
     }
 
+    /// A Query of several statements: the last statement's responses (each
+    /// statement answers in its own reply; the frame stays until the last).
+    fn script(self: *Client, source: []const u8) ![]const u8 {
+        var buffer: [4096]u8 = undefined;
+        @memcpy(buffer[5..][0..source.len], source);
+        buffer[5 + source.len] = 0;
+        const bytes = frame(&buffer, 'Q', buffer[5..][0 .. source.len + 1]);
+        for (0..64) |_| {
+            const reply = try self.handle(bytes);
+            try check(!reply.blocked);
+            if (reply.consumed == bytes.len) return output[0..reply.written];
+            try check(reply.consumed == 0 and reply.written != 0);
+        }
+        return error.CopyContractFailed;
+    }
+
     fn startup(self: *Client) !void {
         var p: [64]u8 = undefined;
         var at: usize = 4;
@@ -1308,6 +1324,93 @@ fn copyEncodings() !void {
     try quiet(store);
 }
 
+/// The first `tag` frame's body in a response.
+fn bodyOf(bytes: []const u8, tag: u8) []const u8 {
+    var frames: Frames = .{ .bytes = bytes };
+    while (frames.next() catch return "") |f| if (f.tag == tag) return f.body;
+    return "";
+}
+
+/// The first row's first field.
+fn fieldOf(bytes: []const u8) []const u8 {
+    const body = bodyOf(bytes, 'D');
+    return if (body.len < 6) "" else body[6..][0..read32(body[2..6])];
+}
+
+/// client_encoding: query text, parameters, names, values, messages and
+/// COPY data convert from and to the client's encoding (copyencoding.sql,
+/// pg_client_to_server / pg_server_to_client).
+fn clientEncodings() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE ce (t TEXT)");
+    var bytes = try a.query("SET client_encoding TO LATIN1");
+    try check(equal(tagOf(bytes) orelse "", "SET") and equal(bodyOf(bytes, 'S'), "client_encoding\x00LATIN1\x00"));
+    bytes = try a.query("SHOW client_encoding");
+    try check(equal(fieldOf(bytes), "LATIN1"));
+    // The query's text, a column's name and a value.
+    bytes = try a.query("SELECT 'caf\xe9' AS \"\xe9t\xe9\"");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "caf\xc3\xa9"));
+    try check(equal(bodyOf(bytes, 'T')[2..6], "\xe9t\xe9\x00") and equal(fieldOf(bytes), "caf\xe9"));
+    bytes = try a.query("SELECT length('\xc3\xa9')");
+    try check(equal(fieldOf(bytes), "2"));
+    // Messages: the names in them; a character LATIN1 lacks is `?`.
+    bytes = try a.query("SELECT \"n\xe9\"");
+    try check(equal(errorField(bytes, 'M') orelse "", "column \"n\xe9\" does not exist") and equal(errorField(bytes, 'P') orelse "", "8"));
+    bytes = try a.query("SELECT chr(8364)");
+    try check(equal(sqlstate(bytes) orelse "", "22P05"));
+    try check(equal(errorField(bytes, 'M') orelse "", "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\""));
+    bytes = try a.query("SELECT (chr(8364) || chr(233))::int");
+    try check(equal(errorField(bytes, 'M') orelse "", "invalid input syntax for type integer: \"?\xe9\""));
+    // COPY without ENCODING reads and writes the client's encoding.
+    bytes = try copyIn(a, "COPY ce FROM STDIN (FORMAT csv)", "caf\xe9\n\xe3\x81\x82\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 2"));
+    var out: [256]u8 = undefined;
+    try check(equal(try copyOut(try a.query("COPY ce TO STDOUT"), &out), "caf\xe9\n\xe3\x81\x82\n"));
+    try check(equal(try copyOut(try a.query("COPY ce TO STDOUT (ENCODING 'UTF8')"), &out), "caf\xc3\xa9\n\xc3\xa3\xc2\x81\xc2\x82\n"));
+    bytes = try copyIn(a, "COPY ce FROM STDIN (ENCODING 'UTF8')", "\xc3\xbc\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    // Extended protocol: a statement's text and a text parameter.
+    var packet: [512]u8 = undefined;
+    const parse_body = "s\xe9\x00SELECT $1 || '\xe9'\x00\x00\x01\x00\x00\x00\x19";
+    var reply = try a.handle(frame(&packet, 'P', parse_body));
+    try check(output[0] == '1' and reply.written == 5);
+    reply = try a.handle(frame(&packet, 'B', "\x00s\xe9\x00\x00\x00\x00\x01\x00\x00\x00\x02\xfcx\x00\x01\x00\x01"));
+    try check(output[0] == '2' and reply.written == 5);
+    reply = try a.handle(frame(&packet, 'E', "\x00\x00\x00\x00\x00"));
+    try check(equal(fieldOf(output[0..reply.written]), "\xfcx\xe9"));
+    reply = try a.handle(frame(&packet, 'S', ""));
+    try check(readyStatus(output[0..reply.written]).? == 'I');
+    // A SET inside a Query changes the output after it, not the text read.
+    bytes = try a.script("SET client_encoding TO UTF8; SELECT 'x\xe9'");
+    try check(equal(fieldOf(bytes), "x\xc3\xa9"));
+    bytes = try a.query("SELECT '\xe9'");
+    try check(equal(sqlstate(bytes) orelse "", "22021"));
+    // EUC_JP: two and three byte characters, and invalid input.
+    _ = try a.query("SET client_encoding TO EUC_JP");
+    bytes = try copyIn(a, "COPY ce FROM STDIN (FORMAT csv)", "\xe3\x81\x82\n");
+    try expectError(bytes, "22021", "invalid byte sequence for encoding \"EUC_JP\": 0xe3 0x81", "COPY ce, line 1");
+    bytes = try a.query("SELECT chr(12354) || '\xa4\xa2' || chr(233)");
+    try check(equal(fieldOf(bytes), "\xa4\xa2\xa4\xa2\x8f\xab\xb1"));
+    try check(equal(a.session.result.row(0)[0].text.slice(), "\xe3\x81\x82\xe3\x81\x82\xc3\xa9"));
+    bytes = try a.query("SELECT '\xa4'");
+    try expectError(bytes, "22021", "invalid byte sequence for encoding \"EUC_JP\": 0xa4 0x27", "");
+    // A rolled back SET takes the conversion with it.
+    _ = try a.query("BEGIN");
+    _ = try a.query("SET client_encoding TO LATIN1");
+    _ = try a.query("ROLLBACK");
+    bytes = try a.query("SELECT chr(12354)");
+    try check(equal(fieldOf(bytes), "\xa4\xa2"));
+    bytes = try a.query("RESET client_encoding");
+    try check(equal(bodyOf(bytes, 'S'), "client_encoding\x00UTF8\x00"));
+    bytes = try a.query("SELECT t FROM ce LIMIT 1");
+    try check(equal(fieldOf(bytes), "caf\xc3\xa9"));
+    try quiet(store);
+}
+
 /// pg_prepared_statements lists PREPAREd and named protocol statements
 /// (one namespace); Close and DEALLOCATE remove them.
 fn preparedStatements() !void {
@@ -1466,6 +1569,7 @@ pub fn main(init: std.process.Init) !void {
     try pipelineAfterFailedBind();
     try pipelineBlocks();
     try copyEncodings();
+    try clientEncodings();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

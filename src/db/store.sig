@@ -151,16 +151,34 @@ pub const DateOrder = enum(u8) { mdy, dmy, ymd };
 /// IntervalStyle (U-05, wave 7 wire lane): PostgreSQL's four output styles.
 pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, iso_8601 };
 
-/// client_encoding values this server converts (none: SQL_ASCII passes
-/// the server's UTF-8 through, as PostgreSQL does).
+/// client_encoding values: UTF8, SQL_ASCII (the server's UTF-8 passes
+/// through, as in PostgreSQL) and the encodings whose conversions are built
+/// in (sql.encoding).
 pub const ClientEncoding = enum(u8) {
     utf8,
     sql_ascii,
+    latin1,
+    euc_jp,
+    euc_kr,
 
     pub fn label(self: ClientEncoding) []const u8 {
         return switch (self) {
             .utf8 => "UTF8",
             .sql_ascii => "SQL_ASCII",
+            .latin1 => "LATIN1",
+            .euc_jp => "EUC_JP",
+            .euc_kr => "EUC_KR",
+        };
+    }
+
+    /// The encoding a session's text is converted from and to (pg_enc's
+    /// number, as in sql.encoding); UTF8 where nothing is converted.
+    pub fn conversion(self: ClientEncoding) u8 {
+        return switch (self) {
+            .utf8, .sql_ascii => 6,
+            .latin1 => 8,
+            .euc_jp => 1,
+            .euc_kr => 3,
         };
     }
 };
@@ -184,7 +202,7 @@ pub fn encodingName(value: []const u8) ?EncodingName {
     const name = cleaned[0..length];
     if (same(name, "utf8") or same(name, "unicode")) return .{ .supported = .utf8 };
     if (same(name, "sqlascii")) return .{ .supported = .sql_ascii };
-    // pg_encname_tbl (encnames.c): names whose conversions are not here.
+    // pg_encname_tbl (encnames.c).
     const others = [_][2][]const u8{
         .{ "abc", "WIN1258" },        .{ "alt", "WIN866" },          .{ "big5", "BIG5" },          .{ "euccn", "EUC_CN" },
         .{ "eucjis2004", "EUC_JIS_2004" }, .{ "eucjp", "EUC_JP" },   .{ "euckr", "EUC_KR" },       .{ "euctw", "EUC_TW" },
@@ -207,7 +225,10 @@ pub fn encodingName(value: []const u8) ?EncodingName {
         .{ "windows866", "WIN866" },  .{ "windows874", "WIN874" },   .{ "windows932", "SJIS" },    .{ "windows936", "GBK" },
         .{ "windows949", "UHC" },     .{ "windows950", "BIG5" },
     };
-    for (others) |entry| if (same(name, entry[0])) return .{ .other = entry[1] };
+    for (others) |entry| if (same(name, entry[0])) {
+        for ([_]ClientEncoding{ .latin1, .euc_jp, .euc_kr }) |encoding| if (std.mem.eql(u8, entry[1], encoding.label())) return .{ .supported = encoding };
+        return .{ .other = entry[1] };
+    };
     return null;
 }
 
@@ -1724,6 +1745,12 @@ pub fn Store(comptime Raw: type) type {
             /// layer splits a simple Query with it).
             pub fn standardConformingStrings(self: *const Connection) bool {
                 return !self.settings.nonstandard_strings;
+            }
+
+            /// The encoding this session's client text converts from and to
+            /// (sql.encoding's number; UTF8: none).
+            pub fn clientEncoding(self: *const Connection) u8 {
+                return self.settings.client_encoding.conversion();
             }
 
             /// Current value of reported_parameters[index].

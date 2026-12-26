@@ -17,6 +17,8 @@
 //!   "\x03<n>:c=<c>"     attcompression of column n (p pglz, l lz4)
 //!   "\x03<n>:t=<v>"     attstattarget of column n
 //!   "\x01f=<oid>"       a foreign table's server
+//!   "\x01n=<number>"    the file number of rows ALTER TABLE rewrote
+//!                       (pg_class.relfilenode; the OID when absent)
 //!   "\x04<name>=<v>"    an option of a foreign table (ftoptions)
 //!   "\x05<oid>:<n>=<v>"  attstattarget of column n of the table's index <oid>
 //!
@@ -41,6 +43,9 @@ pub const access_method_name_key = "\x01A";
 
 /// "\x01f=<oid>": a foreign table's server (pg_foreign_table.ftserver).
 pub const foreign_server_key = "\x01f";
+/// "\x01n=<number>": pg_class.relfilenode after ALTER TABLE rewrote the
+/// table's rows (RelationSetNewRelfilenumber); absent: the table's OID.
+pub const file_number_key = "\x01n";
 /// "\x04<name>=<value>": an option of a foreign table (ftoptions).
 pub const foreign_option_key = "\x04";
 

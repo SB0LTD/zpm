@@ -102,12 +102,15 @@
 //!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
 //!                     schema where its name is free, and so may one of a
 //!                     plain table (ALTER TABLE SET SCHEMA, round 16: records
-//!                     older replicas refused); 126 stays reserved.
+//!                     older replicas refused) or foreign table (round 22); 126 stays reserved.
 //!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
 //!                     the table's storage parameters ("name=value" items,
 //!                     each ended by a zero byte), written after the
 //!                     definition of a table created WITH (...). Tables
-//!                     without them keep their records byte for byte.
+//!                     without them keep their records byte for byte. Since
+//!                     round 22 also after the rows of an op 105, whose table
+//!                     has the settings of its rewrite ("\x01n=<number>", the
+//!                     new file number, among them): strictly additive.
 //!    166 rename_sequence (regression security lane, round 12): oid u32 and
 //!                     the new name (len u8 + bytes), written after the op 14
 //!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
@@ -272,7 +275,8 @@ pub const default_identity_format_version: u16 = 6;
 pub const not_valid_format_version: u16 = 7;
 /// ddl-alter (wave 5): version 7 plus, after the version-5 fields, one
 /// entry per column: flags u8 (1 collation, 2 NOT NULL constraint name, 4
-/// domain), then collation OID u32, name (len u8 + bytes) and domain OID
+/// domain), then collation OID u32 (a user base type's column: its type
+/// modifier with bit 31 set, round 22), name (len u8 + bytes) and domain OID
 /// u32 as flagged. Written only when some column has one of them: older
 /// definitions stay byte-identical.
 pub const column_extension_format_version: u16 = 8;
@@ -896,17 +900,21 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, table.view_flags);
                 return;
             }
-            if (table.relkind != 'v' and reloptions.len != 0) {
-                try writer.op(.table_options);
-                try writer.int(u32, table.oid);
-                try writer.int(u8, @intCast(reloptions.len));
-                for (reloptions) |byte| try writer.int(u8, byte);
-                return;
-            }
+            if (table.relkind != 'v' and reloptions.len != 0) return encodeTableOptions(writer, table, reloptions);
             if (table.relkind != 'v' or table.check_option == 0) return;
             try writer.op(.view_check_option);
             try writer.int(u32, table.oid);
             try writer.int(u8, table.check_option);
+        }
+
+        /// Op 157: a table's storage parameters and settings (none: no op).
+        /// Also written after the rows of an op 105 (round 22).
+        pub fn encodeTableOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
+            if (reloptions.len == 0) return;
+            try writer.op(.table_options);
+            try writer.int(u32, table.oid);
+            try writer.int(u8, @intCast(reloptions.len));
+            for (reloptions) |byte| try writer.int(u8, byte);
         }
 
         /// Name, format version, columns and (version 2) namespace and
@@ -1652,7 +1660,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn compositeColumns(scratch: *const Scratch, definition: *const Definition) Error!void {
             for (definition.columns[0..definition.count]) |*column| {
                 // A user collation of a column is live (B11 wave 6).
-                if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                if (column.collationOid() >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
                 // An enum column's type (its typmod) is a live enum.
                 if (enumColumn(column.data_type) and (column.typmod <= 0 or !scratch.object_overlay.enumLive(@intCast(column.typmod)))) return error.ChangeRecordConflict;
                 // A user range column's range type is live (range types lane).
@@ -2801,10 +2809,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     constraint.columns[position] = @intCast(column);
                 }
                 const text_len = try reader.int(u16);
-                if (text_len > config.text_bytes) return error.ChangeRecordConflict;
-                const text = try reader.take(text_len);
-                constraint.expression.len = text_len;
-                @memcpy(constraint.expression.bytes[0..text_len], text);
+                constraint.expression = try decodedText(try reader.take(text_len), constraint.kind == .check);
                 switch (constraint.kind) {
                     .check => if (constraint.column_count != 0 or text_len == 0 or constraint.deferrable) return error.InvalidChangeRecord,
                     .unique => if (constraint.column_count == 0 or !includeText(&constraint, out.count)) return error.InvalidChangeRecord,
@@ -2885,6 +2890,38 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if ((@as(usize, bytes[position]) | (@as(usize, bytes[position + 1]) << 8)) >= column_count) return false;
             }
             return true;
+        }
+
+        /// A decoded definition text. Past Config.text_bytes it stands in
+        /// the record until applying the op moves it to the value heap
+        /// (S.definitionText; validation reserved its room).
+        fn decodedText(bytes: []const u8, long: bool) Error!V.Text {
+            if (bytes.len > config.text_bytes and !long) return error.ChangeRecordConflict;
+            return S.definitionText(bytes) catch error.ChangeRecordConflict;
+        }
+
+        /// Heap units the long texts of a decoded definition need.
+        fn definitionUnits(definition: *Definition) Error!usize {
+            const Count = struct {
+                fn text(total: *usize, value: *V.Text) Error!void {
+                    const units = value_heap.unitsFor(value.len) orelse return error.ChangeRecordConflict;
+                    total.* = @addWithOverflow(total.*, units)[0];
+                }
+            };
+            var total: usize = 0;
+            try S.longTexts(definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], definition.extras.indexes[0..definition.extras.index_count], &total, Count.text);
+            return total;
+        }
+
+        fn ownReplayTexts(db: anytype, definition: *Definition) Error!void {
+            const Own = struct {
+                fn text(target: @TypeOf(db), value: *V.Text) Error!void {
+                    const out = target.value_heap.takeReserved(value.len) orelse return error.ChangeRecordConflict;
+                    @memcpy(out, value.slice());
+                    value.* = V.Text.fromValueBytes(out);
+                }
+            };
+            try S.longTexts(definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], definition.extras.indexes[0..definition.extras.index_count], db, Own.text);
         }
 
         fn decodeText(reader: *Reader, out: anytype) Error!void {
@@ -2968,8 +3005,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (column >= out.count) return error.InvalidChangeRecord;
                     include.* = @intCast(column);
                 }
-                try decodeText(reader, &index.expressions);
-                try decodeText(reader, &index.predicate);
+                index.expressions = try decodedText(try reader.take(try reader.int(u16)), true);
+                index.predicate = try decodedText(try reader.take(try reader.int(u16)), true);
                 var parts: usize = if (index.expressions.len == 0) 0 else 1;
                 for (index.expressions.slice()) |byte| {
                     if (byte == 0) parts += 1;
@@ -3140,10 +3177,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const text_len = try reader.int(u16);
                 const needs_text = column.default_kind == .default or column.default_kind == .generated;
                 if (needs_text != (text_len != 0)) return error.InvalidChangeRecord;
-                if (text_len > config.text_bytes) return error.ChangeRecordConflict;
-                const text = try reader.take(text_len);
-                column.expression.len = text_len;
-                @memcpy(column.expression.bytes[0..text_len], text);
+                column.expression = try decodedText(try reader.take(text_len), true);
                 if (version >= default_identity_format_version and needs_text) {
                     column.default_oid = try reader.int(u32);
                     if (!validConstraintOid(column.default_oid)) return error.InvalidChangeRecord;
@@ -3189,8 +3223,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     any = true;
                     if (flags & 1 != 0) {
                         column.collation = try reader.int(u32);
-                        // A known collation of a collatable column.
-                        if (!collation_module.collatable(types.typeOfData(column.data_type)) or !collation_module.storedOid(column.collation)) return error.InvalidChangeRecord;
+                        // A known collation of a collatable column, or the
+                        // modifier of a user base type's.
+                        if (types.userBaseType(types.typeOfData(column.data_type))) {
+                            if (column.userTypmod() < 0) return error.InvalidChangeRecord;
+                        } else if (!collation_module.collatable(types.typeOfData(column.data_type)) or !collation_module.storedOid(column.collation)) return error.InvalidChangeRecord;
                     }
                     if (flags & 2 != 0) {
                         const label = try reader.name();
@@ -3617,6 +3654,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const definition = &definition_store;
                         definition.* = .{ .oid = try reader.int(u32), .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, definition);
+                        scratch.value_units = @addWithOverflow(scratch.value_units, try definitionUnits(definition))[0];
                         // OIDs are taken when CREATE runs, so concurrent DDL
                         // commits in any OID order (STO-01): an OID need only
                         // be unused, not ascending. A primary key's index owns
@@ -3674,11 +3712,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const definition = &definition_store;
                         definition.* = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, definition);
+                        scratch.value_units = @addWithOverflow(scratch.value_units, try definitionUnits(definition))[0];
                         // ALTER VIEW SET SCHEMA (B11 wave 6): a view may move to
                         // another live schema where its name is free.
                         // ALTER TABLE SET SCHEMA of a plain table (round 16,
                         // ddl lane) the same way.
-                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r') and definition.extras.relkind == vt.relkind) {
+                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r' or vt.relkind == 'f') and definition.extras.relkind == vt.relkind) {
                             if (!knownNamespace(scratch, definition.namespace) or nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
                             vt.namespace = definition.namespace;
                         }
@@ -4142,7 +4181,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (check_collations) for (&scratch.tables) |*vt| {
                 if (!vt.live) continue;
                 for (vt.columns[0..vt.column_count]) |*column| {
-                    if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                    if (column.collationOid() >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
                 }
             };
             if (check_domain_columns) for (&scratch.tables) |*vt| {
@@ -4295,13 +4334,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
         noinline fn replayCreate(db: anytype, reader: *Reader, csn: u64) Error!void {
             var definition: Definition = .{ .oid = try reader.int(u32), .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
+            try ownReplayTexts(db, &definition);
             try resolveConstraintOids(&definition, &.{}, &db.next_constraint_oid);
             try resolveDefaultOids(&definition, &.{}, &.{}, &db.next_default_oid);
             const columns = definition.columns[0..definition.count];
             for (db.tables[0..], 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, definition.extras.index_count)) {
                 if (!S.indexFits(table, definition.extras.index_count, 0)) return error.ChangeRecordConflict;
                 S.planCreate(table, &definition.extras);
-                try S.prepareTypedRows(table, columns, definition.extras.query.len);
+                try S.prepareTypedRows(table, columns, .{ .columns = columns.len, .text = definition.extras.query.len, .constraints = definition.constraint_count, .indexes = definition.extras.index_count });
                 S.reset(table, definition.oid, definition.name, columns);
                 table.namespace = definition.namespace;
                 table.primary_constraint_oid = definition.primary_constraint_oid;
@@ -4324,6 +4364,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try db.rel_options.set(table.oid, &.{}, db.liveTables());
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
+            try ownReplayTexts(db, &definition);
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
             try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
             const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
@@ -4385,7 +4426,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             table.primary_constraint_oid = definition.primary_constraint_oid;
             table.primary_index_oid = definition.primary_index_oid;
             // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
-            if (table.relkind == 'v' or table.relkind == 'r') table.namespace = definition.namespace;
+            if (table.relkind == 'v' or table.relkind == 'r' or table.relkind == 'f') table.namespace = definition.namespace;
             db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
             S.rebuildCommitted(table, csn);
             try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);

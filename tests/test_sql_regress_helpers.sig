@@ -213,6 +213,14 @@ pub fn main(init: std.process.Init) !void {
     try rows("SELECT pg_input_is_valid('{\"(1,2,3)\"}', 'widget[]')", "t");
     try failsWith("SELECT pg_input_is_valid('{\"(1,2)\"}', 'widget[]')", error.InternalError, "invalid input syntax for type widget: \"(1,2)\"");
     try rows("SELECT '{\"(1,2,3)\",NULL}'::widget[]", "{\"(1,2,3)\",NULL}");
+    // A column of the type with a modifier, and its table's row type.
+    try failsWith("CREATE TEMP TABLE mytab (foo widget(42,13,7))", error.InvalidParameterValue, "invalid NUMERIC type modifier");
+    try exec("CREATE TEMP TABLE mytab (foo widget(42,13))");
+    try rows("SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid = 'mytab'::regclass AND attnum > 0", "widget(42,13)");
+    try exec("INSERT INTO mytab VALUES ('(1,2,3)'), ('(-44,5.5,12)')");
+    try rows("TABLE mytab", "(1,2,3);(-44,5.5,12)");
+    try rows("SELECT pg_input_is_valid('(\"(1,2,3)\")', 'mytab')", "t");
+    try failsWith("SELECT pg_input_is_valid('(\"(1,2)\")', 'mytab')", error.InternalError, "invalid input syntax for type widget: \"(1,2)\"");
     try exec("CREATE FUNCTION pt_in_widget(point, widget) RETURNS bool AS " ++ lib ++ " LANGUAGE C STRICT");
     try exec("CREATE OPERATOR <% (leftarg = point, rightarg = widget, procedure = pt_in_widget, commutator = >% , negator = >=%)");
     // A user type's typed literal (AexprConst func_name Sconst).

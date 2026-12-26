@@ -106,7 +106,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_shdepend,
     // Planner statistics (round 10, catalog lane): the engine keeps none,
     // so both have their columns and no rows.
-    pg_statistic, pg_stats,
+    pg_statistic, pg_stats, pg_statistic_ext_data,
     // pg_available_extensions() in FROM (near lane round 19): the
     // function the view selects from (name, default_version, comment).
     // Not a relation: only the binder's FROM function names it.
@@ -1802,6 +1802,16 @@ const pg_statistic_columns = [_]ViewColumn{
     col("stavalues1", types.catalog_anyarray), col("stavalues2", types.catalog_anyarray), col("stavalues3", types.catalog_anyarray),
     col("stavalues4", types.catalog_anyarray), col("stavalues5", types.catalog_anyarray),
 };
+/// pg_statistic_ext_data.h (PostgreSQL 18.7): the statistics of an extended
+/// statistics object, stxdexpr one pg_statistic row per expression. The
+/// text of the three multivariate kinds is what their types print.
+const pg_statistic_ext_data_columns = [_]ViewColumn{
+    col("stxoid", .oid), col("stxdinherit", .boolean),
+    .{ .name = "stxdndistinct", .ty = .text, .typmod = ast.pg_ndistinct_typmod },
+    .{ .name = "stxddependencies", .ty = .text, .typmod = ast.pg_dependencies_typmod },
+    .{ .name = "stxdmcv", .ty = .text, .typmod = ast.pg_mcv_list_typmod },
+    .{ .name = "stxdexpr", .ty = types.arrayType(.record).?, .typmod = ast.pg_statistic_array_typmod },
+};
 /// system_views.sql's pg_stats.
 const pg_stats_columns = [_]ViewColumn{
     col("schemaname", .name), col("tablename", .name), col("attname", .name), col("inherited", .boolean),
@@ -1995,6 +2005,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .available_extensions_function => &available_extensions_function_columns,
         .pg_statistic => &pg_statistic_columns,
         .pg_stats => &pg_stats_columns,
+        .pg_statistic_ext_data => &pg_statistic_ext_data_columns,
         .ramsql_stat_server => &ramsql_stat_server_columns,
         .ramsql_stat_memory => &ramsql_stat_memory_columns,
         else => information_schema.columnsOf(view),
@@ -2013,7 +2024,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_stat_progress_copy,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
-        .pg_available_extensions, .pg_statistic, .pg_stats,
+        .pg_available_extensions, .pg_statistic, .pg_stats, .pg_statistic_ext_data,
         .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa };
     comptime {
         for (catalog_views) |view| {
@@ -2075,7 +2086,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
     .{ .view = .pg_shdepend, .oid = 1214 },
-    .{ .view = .pg_statistic, .oid = 2619 },
+    .{ .view = .pg_statistic, .oid = 2619 }, .{ .view = .pg_statistic_ext_data, .oid = 3429 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
     .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },
