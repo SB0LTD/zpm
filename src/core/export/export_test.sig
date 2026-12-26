@@ -354,6 +354,116 @@ test "export: adapters merged into safetensors and GGUF, and as GGUF" {
     try testing.expect(std.mem.indexOf(u8, try load(p.path("out/config.json", .{})), "\"torch_dtype\":\"float32\"") != null);
 }
 
+/// A llama with biases, long context and a table for both ends; `split` is
+/// how its tokenizer splits text.
+fn makeLlama(p: *Place, split: []const u8) ![]const u8 {
+    const dir = p.path("llama", .{});
+    try testing.expect(x.disk.makeFolder(dir));
+    const b = &builder;
+    b.json_len = 0;
+    b.len = 0;
+    _ = b.add("model.embed_tokens.weight", &.{ vocab, width }, 1);
+    _ = b.add("lm_head.weight", &.{ vocab, width }, 2);
+    _ = b.add("model.norm.weight", &.{width}, 3);
+    const Row = struct { []const u8, []const usize };
+    const rows = [_]Row{
+        .{ "input_layernorm.weight", &.{width} },            .{ "post_attention_layernorm.weight", &.{width} },
+        .{ "self_attn.q_proj.weight", &.{ 64, width } },     .{ "self_attn.k_proj.weight", &.{ 32, width } },
+        .{ "self_attn.v_proj.weight", &.{ 32, width } },     .{ "self_attn.o_proj.weight", &.{ width, 64 } },
+        .{ "self_attn.q_proj.bias", &.{64} },                .{ "mlp.gate_proj.weight", &.{ 128, width } },
+        .{ "mlp.up_proj.weight", &.{ 128, width } },         .{ "mlp.down_proj.weight", &.{ width, 128 } },
+    };
+    var buf: [96]u8 = undefined;
+    for (0..2) |i| for (rows, 0..) |r, k| {
+        const v = b.add(try std.fmt.bufPrint(&buf, "model.layers.{d}.{s}", .{ i, r[0] }), r[1], 10 * i + k + 4);
+        if (i == 1 and k == 2) kept.q = v[0 .. width * width].*;
+        if (i == 1 and k == 6) kept.m = v[0..width].*;
+    };
+    try b.save(p.path("llama/model.safetensors", .{}));
+    try saveText(p.path("llama/config.json", .{}),
+        \\{"architectures":["LlamaForCausalLM"],"hidden_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":null,"hidden_act":"silu",
+        \\ "intermediate_size":128,"vocab_size":40,"max_position_embeddings":512,"rms_norm_eps":1e-5,"num_hidden_layers":2,"tie_word_embeddings":true,
+        \\ "rope_theta":10000.0,"rope_scaling":{"rope_type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":64}}
+    );
+    var text: [2048]u8 = undefined;
+    try saveText(p.path("llama/tokenizer.json", .{}), try std.fmt.bufPrint(&text,
+        \\{{"added_tokens":[{{"id":0,"content":"<unk>","special":true}},{{"id":1,"content":"<s>","special":true}}],{s},
+        \\ "post_processor":{{"type":"TemplateProcessing","single":[{{"SpecialToken":{{"id":"<s>"}}}},{{"Sequence":{{"id":"A"}}}}]}},
+        \\ "model":{{"type":"BPE","unk_token":"<unk>","byte_fallback":true,"vocab":{{"<unk>":0,"<s>":1,"<0x0A>":2,"ab":3,"abc":4,"a":5,"b":6,"c":7}},"merges":["a b","ab c"]}}}}
+    , .{split}));
+    return dir;
+}
+fn keyBytes(bytes: []const u8, name: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, bytes, name) orelse return error.KeyMissing;
+    return bytes[at + name.len ..];
+}
+
+test "export: a llama: rotated pairs, slow waves, scores" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const out = p.path("out", .{});
+    var seen = Seen{};
+    const spaced = "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"_\"}]}";
+    const source = try makeLlama(&p, spaced);
+    const q = kept.q;
+    const bias = kept.m;
+    try runJob(.{ .source = source, .output = out, .name = "l", .qualities = &.{.f32} }, &seen);
+    const bytes = try openCore(p.path("out/l-F32.gguf", .{}));
+    try testing.expectEqualStrings("llama", core_index.summary.architectureSlice());
+    // The table is used at both ends, whatever else is in the file.
+    try testing.expect(core_index.find("output.weight") == null and core_index.find("token_embd.weight") != null);
+    const got: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(bytes, "blk.1.attn_q.weight"));
+    const shift: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(bytes, "blk.1.attn_q.bias"));
+    for (0..width) |row| {
+        // Halves of a head become neighbours.
+        const from = row / 32 * 32 + row % 32 / 2 + row % 2 * 16;
+        for (0..width) |k| try testing.expectEqual(q[from * width + k], got[row * width + k]);
+        try testing.expectEqual(bias[from], shift[row]);
+    }
+    const waves: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(bytes, "rope_freqs.weight"));
+    try testing.expect(waves.len == 16 and waves[0] == 1 and waves[15] == 8);
+    const scores: []align(1) const f32 = std.mem.bytesAsSlice(f32, (try keyBytes(bytes, "tokenizer.ggml.scores"))[16..][0 .. 8 * 4]);
+    for (scores, [_]f32{ 0, 0, 0, 0, -1, -2, -3, -4 }) |a, b| try testing.expectEqual(b, a);
+    const kinds: []align(1) const i32 = std.mem.bytesAsSlice(i32, (try keyBytes(bytes, "tokenizer.ggml.token_type"))[16..][0 .. 8 * 4]);
+    for (kinds, [_]i32{ 2, 3, 6, 1, 1, 1, 1, 1 }) |a, b| try testing.expectEqual(b, a);
+    for ([_][]const u8{ "add_space_prefix", "add_bos_token" }) |k| try testing.expectEqual(@as(u8, 1), (try keyBytes(bytes, k))[4]);
+    try testing.expectEqual(@as(u8, 0), (try keyBytes(bytes, "add_eos_token"))[4]);
+
+    // Its adapter alone follows the same order.
+    const adapter = try makeAdapter(&p, "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":2}", false);
+    try runJob(.{ .source = source, .adapter = adapter, .output = out, .name = "l", .method = .adapter_gguf, .qualities = &.{.f32} }, &seen);
+    const file = try openCore(p.path("out/l-lora-F32.gguf", .{}));
+    const half: []align(1) const f32 = std.mem.bytesAsSlice(f32, try tensorOf(file, "blk.1.attn_q.weight.lora_b"));
+    try testing.expectEqual(kept.b[2 * 16], half[2 * 1]);
+    try testing.expectEqual(kept.b[2 * 32 + 1], half[2 * 32 + 1]);
+}
+
+test "export: which rule splits a text" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const out = p.path("out", .{});
+    var seen = Seen{};
+    const source = try makeLlama(&p, "\"normalizer\":null");
+    const vocabulary = "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"ab\":2},\"merges\":[\"a b\"]}}";
+    const end = "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":";
+    const Case = struct { []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ "{\"pre_tokenizer\":" ++ end ++ "true}," ++ vocabulary, "gpt-2" },
+        .{ "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Digits\",\"individual_digits\":true}," ++ end ++ "true}]}," ++ vocabulary, "smollm" },
+        .{ "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"}}," ++ end ++ "false}]}," ++ vocabulary, "llama-bpe" },
+        .{ "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"x\"}}," ++ end ++ "false}]}," ++ vocabulary, null },
+        .{ "{" ++ vocabulary, null },
+    }) |case| {
+        try saveText(p.path("llama/tokenizer.json", .{}), case[0]);
+        const o = x.job.Options{ .source = source, .output = out, .name = "l", .qualities = &.{.f32}, .replace = true };
+        if (case[1]) |name| {
+            try runJob(o, &seen);
+            const bytes = try openCore(p.path("out/l-F32.gguf", .{}));
+            try testing.expectEqualStrings(name, (try keyBytes(bytes, "tokenizer.ggml.pre"))[12..][0..name.len]);
+        } else try testing.expectError(error.TokenizerUnsupported, runJob(o, &seen));
+    }
+}
+
 test "export: refusals name their reason" {
     var p = Place{ .tmp = testing.tmpDir(.{}) };
     defer p.tmp.cleanup();
@@ -378,7 +488,7 @@ test "export: refusals name their reason" {
     o.adapter = null;
     try saveText(p.path("model/config.json", .{}), "{\"architectures\":[\"Lfm3ForCausalLM\"],\"quantization_config\":{\"load_in_4bit\":true}}");
     try testing.expectError(error.ModelQuantized, runJob(o, &seen));
-    try saveText(p.path("model/config.json", .{}), "{\"architectures\":[\"LlamaForCausalLM\"]}");
+    try saveText(p.path("model/config.json", .{}), "{\"architectures\":[\"MambaForCausalLM\"]}");
     try testing.expectError(error.ModelUnsupported, runJob(o, &seen));
     o.source = out;
     try testing.expectError(error.NoModelFiles, runJob(o, &seen));

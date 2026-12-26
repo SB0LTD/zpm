@@ -260,7 +260,7 @@ pub const Job = struct {
             const c = &j.config.?;
             const m = &j.map_result.?;
             outs = m.tensors;
-            const kv: u32 = @intCast(try c.size("num_key_value_heads"));
+            const kv = try c.valueHeads();
             model = .{
                 .blocks = m.blocks,
                 .heads = @intCast(try c.size("num_attention_heads")),
@@ -274,6 +274,12 @@ pub const Job = struct {
             j.trouble = "";
             try keys.writeTokenizer(&b, c, o.adapter, o.source, &j.trouble, j.space);
             j.trouble = "";
+            if (j.adapter) |*a| {
+                const lost = try j.unusedTraining(a, outs);
+                if (lost > 0) try j.note("{d} trained tensors belong to parts that this file does not hold, and are left out.", .{lost});
+            }
+            const window = c.get("sliding_window") != null and (c.arch == .llama or c.arch.plain() and if (c.get("use_sliding_window")) |v| v.boolean() orelse false else false);
+            if (window) try j.note("This model looks back over a limited window. Other programs may let it look back over the whole text.", .{});
             if (m.skipped > 0) try j.note("{d} tensors for pictures, sound or left-out layers are not part of a text model file.", .{m.skipped});
             if (c.arch == .lfm3) for (o.qualities) |q| switch (q) {
                 .q4_k_m, .q4_k_s, .q6_k => {},
@@ -302,6 +308,23 @@ pub const Job = struct {
         const types = try j.space.take([]Type, o.qualities.len);
         for (types, o.qualities) |*list, q| list.* = try j.chooseTypes(outs, q, model);
         try j.writeSet(outs, types, false);
+    }
+
+    /// Trained tensors that no output is made from.
+    fn unusedTraining(j: *Job, a: *const lora.Adapter, outs: []const Out) Error!u32 {
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        const used = try j.space.take(bool, j.base.tensors.len);
+        @memset(used, false);
+        for (outs) |*t| {
+            for (t.pieces) |p| used[p.tensor] = true;
+            if (t.beside) |b| used[b] = true;
+        }
+        var n: u32 = 0;
+        for (used, a.changed, a.replaced) |u, c, r| if (!u and (c != 0 or r != 0)) {
+            n += 1;
+        };
+        return n;
     }
 
     fn outsOfGguf(j: *Job, model: *mix.Model) Error![]const Out {
@@ -626,6 +649,7 @@ pub const Job = struct {
         h.update(version);
         h.update(header);
         for (outs) |*t| {
+            if (t.values) |v| h.update(std.mem.sliceAsBytes(v));
             for (t.pieces) |*p| try sample(&h, &j.base, p.tensor, p.first);
             if (t.beside) |b| try sample(&h, &j.base, b, 0);
         }
@@ -1080,7 +1104,7 @@ pub fn describe(err: Error) []const u8 {
         error.ModelShapeWrong => "A tensor does not have the size the settings state.",
         error.TokenizerMissing => "tokenizer.json is missing.",
         error.TokenizerBad => "The tokenizer files cannot be read.",
-        error.TokenizerUnsupported => "Only BPE tokenizers can be converted.",
+        error.TokenizerUnsupported => "Tokenizers of this kind cannot be converted yet.",
         error.SourceNotModel, error.NoModelFiles => "No model was found there.",
         error.NothingChosen => "No type was chosen.",
         error.TypeNotForThis => "This type cannot be used with this export method.",

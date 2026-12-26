@@ -88,14 +88,14 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
     try k.need("embedding_length", "hidden_size");
     try k.take("feed_forward_length", &.{"intermediate_size"});
     try k.need("attention.head_count", "num_attention_heads");
-    const kv = std.math.cast(i32, try c.size("num_key_value_heads")) orelse return error.ModelConfigBad;
+    const kv: i32 = @intCast(try c.valueHeads());
     if (c.arch == .lfm3) {
         b.array(k.full("attention.head_count_kv"), .i32, layers);
         for (0..layers) |i| b.value(i32, if (std.mem.eql(u8, c.layerType(i) orelse "", "conv")) 0 else kv);
     } else try k.put("attention.head_count_kv", @intCast(kv));
 
     c.trouble = "rope_parameters";
-    const rope = c.any(&.{ "rope_parameters", "rope_scaling" });
+    const rope = c.rope();
     const full = if (rope) |r| r.get("full_attention") orelse r else null;
     if (full) |r| if (r.get("rope_type") orelse r.get("type")) |t| {
         const linear = t.is("linear");
@@ -111,10 +111,11 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
                 };
             }
         };
-        if (!linear and !t.is("yarn") and !t.is("default") and !t.is("mrope")) return error.ModelUnsupported;
+        // "llama3" goes into the file as a table of numbers.
+        if (!linear and !t.is("yarn") and !t.is("default") and !(t.is("mrope") and c.arch.mixed()) and !(t.is("llama3") and c.arch == .llama)) return error.ModelUnsupported;
     };
     const section = if (rope) |r| r.get("mrope_section") else null;
-    if (section != null or c.arch != .lfm3) {
+    if (section != null or c.arch.mixed()) {
         var parts = [4]i32{ 11, 11, 10, 0 };
         if (section) |s| {
             parts = @splat(0);
@@ -164,6 +165,11 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
             if (!(turning >= 0 and turning <= head)) return error.ModelConfigBad;
             try k.put("rope.dimension_count", @intFromFloat(turning));
         },
+        .llama, .qwen2, .qwen3 => {},
+    }
+    if (c.arch == .llama) {
+        try k.need("vocab_size", "vocab_size");
+        try k.put("rope.dimension_count", try c.head());
     }
     if (c.arch == .qwen4exp) try writeQwen4(&k, m, files, layers, space);
 }
@@ -210,6 +216,109 @@ fn writeQwen4(k: *Keys, m: *const map.Map, files: *catalog.Catalog, layers: u32,
         b.array(k.full(x[0]), .u64, t.count());
         b.raw(bytes);
     }
+}
+
+/// The splitting rules other programs know by name.
+const rules = [_][2][]const u8{
+    .{ "qwen2", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" },
+    .{ "llama-bpe", "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" },
+    .{ "tekken", "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" },
+};
+
+/// The name of the rule a tokenizer splits its text by, or null.
+fn ruleOf(file: json.Value, space: *storage.Storage) Error!?[]const u8 {
+    const pre = file.get("pre_tokenizer") orelse return null;
+    var list = (pre.get("pretokenizers") orelse json.Value{ .raw = "" }).items();
+    var one: ?json.Value = if (pre.has("pretokenizers")) list.next() else pre;
+    var name: ?[]const u8 = null;
+    var bytes = false;
+    while (one) |p| : (one = list.next()) {
+        const kind = p.get("type") orelse return null;
+        if (bytes) return null;
+        if (kind.is("ByteLevel")) {
+            bytes = true;
+            const splits = if (p.get("use_regex")) |v| v.boolean() orelse true else true;
+            if (p.get("add_prefix_space")) |v| if (v.boolean() orelse false) return null;
+            // Its own rule comes on top of the digits only.
+            const digits = if (name) |n| std.mem.eql(u8, n, "smollm") else false;
+            if (splits and name == null) name = "gpt-2" else if (splits != digits) return null;
+        } else if (name != null) {
+            return null;
+        } else if (kind.is("Digits")) {
+            if (!((p.get("individual_digits") orelse return null).boolean() orelse false)) return null;
+            name = "smollm";
+        } else if (kind.is("Split")) {
+            const text = ((p.get("pattern") orelse return null).get("Regex") orelse return null).str(space) catch return null;
+            name = for (rules) |r| {
+                if (std.mem.eql(u8, text, r[1])) break r[0];
+            } else return null;
+        } else return null;
+    }
+    return if (bytes) name else null;
+}
+
+/// Whether a text gets a space before its first word.
+fn leadingSpace(file: json.Value) bool {
+    if (file.get("pre_tokenizer")) |p| if (p.get("type")) |t| if (t.is("Metaspace")) {
+        if (p.get("prepend_scheme")) |s| return !s.is("never");
+        return if (p.get("add_prefix_space")) |v| v.boolean() orelse true else true;
+    };
+    const n = file.get("normalizer") orelse return false;
+    var list = (n.get("normalizers") orelse json.Value{ .raw = "" }).items();
+    var one: ?json.Value = if (n.has("normalizers")) list.next() else n;
+    while (one) |x| : (one = list.next()) if (x.get("type")) |t| if (t.is("Prepend")) return true;
+    return false;
+}
+
+/// What a tokenizer with scores needs. The merges tell which joined word goes
+/// first; that order is the score.
+fn writeScores(b: *gguf.Builder, model: json.Value, tokens: []const []const u8, kinds: []i32, space: *storage.Storage) Error!void {
+    const mark = space.mark();
+    defer space.release(mark);
+    const scores = try space.take(f32, tokens.len);
+    @memset(scores, 0);
+    const merges = model.get("merges") orelse return error.TokenizerBad;
+    const Slot = struct { hash: u64 = 0, id: u32 = 0 };
+    const slots = try space.take(Slot, std.math.ceilPowerOfTwo(usize, tokens.len * 2 + 2) catch return error.WorkspaceFull);
+    @memset(slots, .{});
+    for (tokens, 0..) |t, id| {
+        const hash = std.hash.Wyhash.hash(0, t) | 1;
+        var at: usize = @intCast(hash & (slots.len - 1));
+        while (slots[at].hash != 0) at = (at + 1) & (slots.len - 1);
+        slots[at] = .{ .hash = hash, .id = @intCast(id) };
+    }
+    const done = try space.take(bool, tokens.len);
+    @memset(done, false);
+    var rank: f32 = 0;
+    var it = merges.items();
+    while (it.next()) |m| {
+        const inner = space.mark();
+        defer space.release(inner);
+        const pair = try mergeText(m, space);
+        const gap = std.mem.indexOfScalar(u8, pair, ' ') orelse return error.TokenizerBad;
+        const word = try space.print("{s}{s}", .{ pair[0..gap], pair[gap + 1 ..] });
+        const hash = std.hash.Wyhash.hash(0, word) | 1;
+        var at: usize = @intCast(hash & (slots.len - 1));
+        const id = while (slots[at].hash != 0) : (at = (at + 1) & (slots.len - 1)) {
+            if (slots[at].hash == hash and std.mem.eql(u8, tokens[slots[at].id], word)) break slots[at].id;
+        } else return error.TokenizerBad;
+        if (done[id]) continue;
+        done[id] = true;
+        scores[id] = -rank;
+        rank += 1;
+    }
+    // Single letters are never joined from others: they come last.
+    for (tokens, kinds, scores, done) |t, *kind, *score, joined| {
+        if (kind.* == 5) score.* = -1000;
+        if (kind.* != 1 or joined) continue;
+        if (t.len == 6 and std.mem.startsWith(u8, t, "<0x") and t[5] == '>') {
+            kind.* = 6;
+            continue;
+        }
+        score.* = -rank;
+        rank += 1;
+    }
+    b.numbers("tokenizer.ggml.scores", f32, scores);
 }
 
 /// `folder` holds tokenizer.json; a second folder, when given, is asked first.
@@ -262,16 +371,29 @@ pub fn writeTokenizer(b: *gguf.Builder, c: *map.Config, first: ?[]const u8, fold
         t.* = try space.print("[PAD{d}]", .{i});
         kind.* = 5;
     };
-    b.string("tokenizer.ggml.model", "gpt2");
+    // Words with byte tokens beside them are the older kind, with scores.
+    const scored = c.arch.plain() and if (model.get("byte_fallback")) |v| v.boolean() orelse false else false;
+    b.string("tokenizer.ggml.model", if (scored) "llama" else "gpt2");
     b.string("tokenizer.ggml.pre", switch (c.arch) {
         .lfm3 => "lfm2",
         .qwen35 => "qwen35",
         .qwen4exp => if (ignore_merges) "qwen4" else "qwen35",
+        .llama, .qwen2, .qwen3 => if (scored) "default" else try ruleOf(file, space) orelse {
+            trouble.* = "pre_tokenizer";
+            return error.TokenizerUnsupported;
+        },
     });
+    if (scored) {
+        if (model.get("unk_token")) |u| if (u.word()) |word| for (tokens, kinds) |t, *kind| if (std.mem.eql(u8, t, word)) {
+            kind.* = 2;
+        };
+        try writeScores(b, model, tokens, kinds, space);
+        b.boolean("tokenizer.ggml.add_space_prefix", leadingSpace(file));
+    }
     b.array("tokenizer.ggml.tokens", .string, n);
     for (tokens) |t| b.text(t);
     b.numbers("tokenizer.ggml.token_type", i32, kinds);
-    if (model.get("merges")) |merges| if (merges.count() > 0) {
+    if (model.get("merges")) |merges| if (!scored and merges.count() > 0) {
         b.array("tokenizer.ggml.merges", .string, merges.count());
         var it = merges.items();
         while (it.next()) |m| {
@@ -409,6 +531,8 @@ fn writeSpecial(b: *gguf.Builder, c: *map.Config, file: json.Value, added: ?json
         if (a.* == null) if (config) |x| if (x.get(try space.print("add_{s}_token", .{name}))) |v| {
             a.* = v.boolean();
         };
+        // Said aloud, because programs disagree about what silence means.
+        if (a.* == null and c.arch.plain()) a.* = false;
         if (a.*) |v| b.boolean(try space.print("tokenizer.ggml.add_{s}_token", .{name}), v);
     }
     const template: ?[]const u8 = catalog.readText(try space.print("{s}/chat_template.jinja", .{home}), space) catch

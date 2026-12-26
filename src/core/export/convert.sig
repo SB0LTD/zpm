@@ -21,16 +21,19 @@ pub const Order = struct {
     keys: u64 = 0,
     per_key: u64 = 0,
     head: u64 = 0,
+    /// The same reordering again in every run of so many; 0: once over all.
+    block: u64 = 0,
 
     pub fn same(o: *const Order) bool {
         return o.keys <= 1 or o.per_key <= 1;
     }
     pub fn from(o: *const Order, i: u64) u64 {
         if (o.same() or i < o.start) return i;
-        const j = i - o.start;
+        const all = i - o.start;
+        const j = if (o.block == 0) all else all % o.block;
         const v = j / (o.keys * o.head);
         const k = j / o.head % o.keys;
-        return o.start + k * (o.per_key * o.head) + v * o.head + j % o.head;
+        return o.start + (all - j) + k * (o.per_key * o.head) + v * o.head + j % o.head;
     }
 };
 
@@ -332,4 +335,7 @@ test "convert: head order" {
     const want = [_]u64{ 0, 1, 4, 2, 5, 3, 6 };
     for (want, 0..) |w, i| try std.testing.expectEqual(w, o.from(i));
     try std.testing.expect((Order{ .keys = 4, .per_key = 1, .head = 8 }).same());
+    // Two heads of six: the halves of each are interleaved.
+    const turned = Order{ .keys = 2, .per_key = 3, .head = 1, .block = 6 };
+    for ([_]u64{ 0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11 }, 0..) |w, i| try std.testing.expectEqual(w, turned.from(i));
 }

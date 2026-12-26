@@ -17,9 +17,20 @@ pub const Arch = enum {
     qwen35,
     qwen4exp,
     lfm3,
+    llama,
+    qwen2,
+    qwen3,
 
     pub fn name(a: Arch) []const u8 {
         return @tagName(a);
+    }
+    /// Attention and a gated feed-forward part in every layer, nothing else.
+    pub fn plain(a: Arch) bool {
+        return a == .llama or a == .qwen2 or a == .qwen3;
+    }
+    /// The families with linear attention layers.
+    pub fn mixed(a: Arch) bool {
+        return a == .qwen35 or a == .qwen4exp;
     }
 };
 
@@ -58,6 +69,10 @@ pub const Config = struct {
             .{ "Qwen4ForConditionalGeneration", .qwen4exp },    .{ "Qwen4ForCausalLM", .qwen4exp },
             .{ "Lfm3ForCausalLM", .lfm3 },                      .{ "Lfm3VlForConditionalGeneration", .lfm3 },
             .{ "Lfm3OmniForConditionalGeneration", .lfm3 },     .{ "Lfm3AudioForConditionalGeneration", .lfm3 },
+            .{ "LlamaForCausalLM", .llama },                    .{ "llama", .llama },
+            .{ "MistralForCausalLM", .llama },                  .{ "mistral", .llama },
+            .{ "Qwen2ForCausalLM", .qwen2 },                    .{ "qwen2", .qwen2 },
+            .{ "Qwen3ForCausalLM", .qwen3 },                    .{ "qwen3", .qwen3 },
         };
         const arch = for (known) |k| {
             if (std.mem.eql(u8, k[0], label)) break k[1];
@@ -90,6 +105,28 @@ pub const Config = struct {
         const n = try c.size("num_hidden_layers");
         if (n == 0 or n > 4096) return error.ModelConfigBad;
         return @intCast(n);
+    }
+    /// Key and value heads; without the setting, as many as there are heads.
+    pub fn valueHeads(c: *Config) Error!u32 {
+        const n = try c.size(if (c.get("num_key_value_heads") != null) "num_key_value_heads" else "num_attention_heads");
+        return std.math.cast(u31, n) orelse error.ModelConfigBad;
+    }
+    /// Numbers per head.
+    pub fn head(c: *Config) Error!u64 {
+        if (c.get("head_dim") != null) return c.size("head_dim");
+        const width = try c.size("hidden_size");
+        const n = try c.size("num_attention_heads");
+        if (n == 0 or width % n != 0) return error.ModelConfigBad;
+        return width / n;
+    }
+    /// Rotation settings; older files keep the base elsewhere.
+    pub fn rope(c: *const Config) ?json.Value {
+        return c.any(&.{ "rope_parameters", "rope_scaling" });
+    }
+    pub fn ropeIs(c: *const Config, kind: []const u8) bool {
+        const r = c.rope() orelse return false;
+        const t = r.get("rope_type") orelse r.get("type") orelse return false;
+        return t.is(kind);
     }
     /// The kind of layer `i`, if the file names them.
     pub fn layerType(c: *const Config, i: usize) ?[]const u8 {
@@ -181,7 +218,7 @@ const Mapper = struct {
             var name: [128]u8 = undefined;
             const flat = std.mem.indexOf(u8, from, "conv") != null and m.files.tensors[t].n_dims > 2;
             const out = try m.one(std.fmt.bufPrint(&name, "{s}{s}", .{ to, ending }) catch return error.WorkspaceFull, t, .{}, flat);
-            if (ending[1] == 'w' and m.config.arch != .lfm3 and centred(from)) out.change = .plus_one;
+            if (ending[1] == 'w' and m.config.arch.mixed() and centred(from)) out.change = .plus_one;
             any = true;
         }
         return any;
@@ -435,6 +472,73 @@ const Mapper = struct {
         return std.fmt.parseInt(usize, tail[0 .. std.mem.indexOfScalar(u8, tail, '.') orelse tail.len], 10) catch null;
     }
 
+    /// Queries or keys, whose rotated pairs llama files keep side by side.
+    fn paired(m: *Mapper, layer: u32, to: []const u8, prefix: []const u8, from: []const u8, heads: u64, head: u64) Error!void {
+        const order = convert.Order{ .keys = 2, .per_key = head / 2, .head = 1, .block = head };
+        const t = try m.must(prefix, from);
+        const s = &m.files.tensors[t];
+        if (s.n_dims != 2 or head == 0 or head % 2 != 0 or s.shape[0] != heads * head) {
+            m.trouble = s.name;
+            return error.ModelShapeWrong;
+        }
+        var name: [96]u8 = undefined;
+        _ = try m.one(std.fmt.bufPrint(&name, "blk.{d}.{s}.weight", .{ layer, to }) catch unreachable, t, order, false);
+        const b = m.find("{s}{s}bias", .{ prefix, from[0 .. from.len - "weight".len] }) orelse return;
+        if (m.files.tensors[b].count() != heads * head) {
+            m.trouble = m.files.tensors[b].name;
+            return error.ModelShapeWrong;
+        }
+        (try m.one(std.fmt.bufPrint(&name, "blk.{d}.{s}.bias", .{ layer, to }) catch unreachable, b, .{}, false)).columns = order;
+    }
+
+    fn plain(m: *Mapper, layers: u32) Error!void {
+        const c = m.config;
+        if (c.get("hidden_act")) |v| if (!v.is("silu") and !v.is("swish")) {
+            c.trouble = "hidden_act";
+            return error.ModelUnsupported;
+        };
+        if (!try m.move("output_norm", m.prefix, "norm")) return m.missing("{s}norm.weight", .{m.prefix});
+        for (0..layers) |i| {
+            const layer: u32 = @intCast(i);
+            const prefix = try m.space.print("{s}layers.{d}.", .{ m.prefix, i });
+            if (c.arch == .llama) {
+                try m.paired(layer, "attn_q", prefix, "self_attn.q_proj.weight", try c.size("num_attention_heads"), try c.head());
+                try m.paired(layer, "attn_k", prefix, "self_attn.k_proj.weight", try c.valueHeads(), try c.head());
+            } else try m.need(layer, prefix, &.{ .{ "attn_q", "self_attn.q_proj" }, .{ "attn_k", "self_attn.k_proj" } });
+            if (c.arch == .qwen3) try m.need(layer, prefix, &.{ .{ "attn_q_norm", "self_attn.q_norm" }, .{ "attn_k_norm", "self_attn.k_norm" } });
+            try m.need(layer, prefix, &.{
+                .{ "attn_norm", "input_layernorm" }, .{ "attn_v", "self_attn.v_proj" }, .{ "attn_output", "self_attn.o_proj" },
+                .{ "ffn_norm", "post_attention_layernorm" }, .{ "ffn_gate", "mlp.gate_proj" }, .{ "ffn_up", "mlp.up_proj" },
+                .{ "ffn_down", "mlp.down_proj" },
+            });
+        }
+        if (c.arch != .llama or !c.ropeIs("llama3")) return;
+        const rope = c.rope().?;
+        const values = try m.space.take(f32, @intCast(try c.head() / 2));
+        c.trouble = "rope_parameters";
+        var given: [4]f64 = undefined;
+        for (&given, [_][]const u8{ "factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings" }) |*g, key| {
+            const v = rope.get(key) orelse c.get(key) orelse return error.ModelConfigBad;
+            g.* = v.float() orelse return error.ModelConfigBad;
+            if (!(g.* > 0)) return error.ModelConfigBad;
+        }
+        const base = if (rope.get("rope_theta") orelse c.get("rope_theta")) |v| v.float() orelse return error.ModelConfigBad else 10000;
+        if (!(given[2] > given[1])) return error.ModelConfigBad;
+        for (values, 0..) |*v, k| v.* = stretch(given, base, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(values.len)));
+        _ = try m.push(.{ .name = "rope_freqs.weight", .dims = .{ values.len, 1, 1, 1 }, .n_dims = 1, .values = values });
+    }
+
+    /// How much slower a pair turns in the "llama3" scaling: long waves by the
+    /// whole factor, short ones not at all, those between by a blend.
+    fn stretch(given: [4]f64, base: f64, share: f64) f32 {
+        const factor, const low, const high, const context = given;
+        const turns = context / (2 * std.math.pi * std.math.pow(f64, base, share));
+        if (turns > high) return 1;
+        if (turns < low) return @floatCast(factor);
+        const blend = (turns - low) / (high - low);
+        return @floatCast(1 / ((1 - blend) / factor + blend));
+    }
+
     fn lfm(m: *Mapper, layers: u32) Error!void {
         if (!try m.move("output_norm", m.prefix, "embedding_norm") and !try m.move("output_norm", m.prefix, "norm")) return m.missing("{s}embedding_norm.weight", .{m.prefix});
         for (0..layers) |i| {
@@ -505,11 +609,15 @@ pub fn build(files: *const catalog.Catalog, config: *Config, drop_extra: bool, t
         m.trouble = "embed_tokens.weight";
         return error.ModelShapeWrong;
     }
-    for ([_][]const u8{ "", "model.", "language_model.", "lfm." }) |p| if (try m.move("output", p, "lm_head")) break;
+    const tied = config.arch.plain() and if (config.get("tie_word_embeddings")) |v| v.boolean() orelse false else false;
+    // A tied model reads its tokens' table, whatever else the file holds.
+    if (tied) {
+        if (m.find("lm_head.weight", .{})) |t| m.used[t] = true;
+    } else for ([_][]const u8{ "", "model.", "language_model.", "lfm." }) |p| if (try m.move("output", p, "lm_head")) break;
 
     // Prediction layers count when their tensors are there.
     var extra: u32 = 0;
-    if (config.arch != .lfm3) {
+    if (config.arch.mixed()) {
         while (m.find("{s}layers.{d}.self_attn.q_proj.weight", .{ m.mtp(), extra }) != null) extra += 1;
     }
     const has_extra = extra > 0;
@@ -522,6 +630,7 @@ pub fn build(files: *const catalog.Catalog, config: *Config, drop_extra: bool, t
             width = try m.ngrams();
         },
         .lfm3 => try m.lfm(layers),
+        .llama, .qwen2, .qwen3 => try m.plain(layers),
     }
     var skipped: u32 = 0;
     for (files.tensors, m.used) |*t, used| if (!used) {
@@ -551,8 +660,17 @@ test "model_map: which models" {
     var copy = c;
     try std.testing.expectEqual(@as(u32, 4), try copy.layers());
     try std.testing.expect(!try copy.isLinear(3) and try copy.isLinear(2));
-    try std.testing.expectError(error.ModelUnsupported, Config.read("{\"architectures\": [\"LlamaForCausalLM\"]}", &trouble));
-    try std.testing.expectEqualStrings("LlamaForCausalLM", trouble);
+    try std.testing.expectError(error.ModelUnsupported, Config.read("{\"architectures\": [\"MambaForCausalLM\"]}", &trouble));
+    try std.testing.expectEqualStrings("MambaForCausalLM", trouble);
     try std.testing.expectError(error.ModelQuantized, Config.read("{\"model_type\": \"qwen3_5\", \"quantization_config\": {}}", &trouble));
     try std.testing.expect(leftOut(.qwen35, "model.visual.blocks.0.attn.qkv.weight") and !leftOut(.qwen35, "model.layers.0.mlp.up_proj.weight"));
+    var llama = try Config.read("{\"architectures\": [\"MistralForCausalLM\"], \"hidden_size\": 64, \"num_attention_heads\": 4, \"head_dim\": null}", &trouble);
+    try std.testing.expect(llama.arch == .llama and try llama.head() == 16 and try llama.valueHeads() == 4);
+}
+test "model_map: llama3 rotation" {
+    const given = [4]f64{ 32, 1, 4, 8192 };
+    try std.testing.expectEqual(@as(f32, 1), Mapper.stretch(given, 500000, 0));
+    try std.testing.expectEqual(@as(f32, 32), Mapper.stretch(given, 500000, 31.0 / 32.0));
+    const between = Mapper.stretch(given, 500000, 17.0 / 32.0);
+    try std.testing.expect(between > 1 and between < 32);
 }
