@@ -1655,6 +1655,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Parameters = struct {
             count: usize = 0,
             types: [config.statement_parameters]ast.Type = undefined,
+            /// PREPARE's declared user types: a composite, enum, range or
+            /// base type's OID, as a column of the type keeps it (else -1).
+            typmods: [config.statement_parameters]i32 = @splat(-1),
             /// Extended-protocol Parse (U-02, wave 7 wire lane): the types
             /// of $1..$n, `unknown` until the statement's context gives one
             /// (parse_variable_parameters). When set it replaces `types`
@@ -1689,7 +1692,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const next = context.node(item).next;
                 try typeExpr(context, &empty, item);
                 const ty = context.node(item).ty;
-                out[index] = convert(context, item, params.types[index], -1, .assignment) catch |err| switch (err) {
+                out[index] = convert(context, item, params.types[index], params.typmods[index], .assignment) catch |err| switch (err) {
                     error.TypeMismatch, error.UndefinedFunction => return (if (leftmostStart(context, item)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch))
                         .message("parameter ${d} of type {s} cannot be coerced to the expected type {s}", .{ index + 1, typeDisplayName(ty), typeDisplayName(params.types[index]) })
                         .hint("You will need to rewrite or cast the expression.", .{}).raise(),
@@ -3391,7 +3394,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // Validated now, converted again at evaluation (an interval's
                     // fields, a record[]'s element type, an enum's type from the
                     // node's typmod).
-                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or types.userBaseType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or types.userBaseType(target) or types.recordRangeType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
 
                 }
             }
@@ -3409,7 +3412,7 @@ pub fn Binder(comptime config: types.Config) type {
             const subtype_oid = user_types.items[range_index].rangeInfo().subtype_oid;
             if (user_types.byOid(.domain, subtype_oid, context.snapshot) == null) return;
             const text = E.literalText(context.source, n.text);
-            const cell = try Io.parse(target, -1, text.slice(), context.session);
+            const cell = try Io.parse(target, types.inputTypmod(target, typmod), text.slice(), context.session);
             if (cell != .range) return;
             const range = V.Ranges.decode(cell.range.slice());
             if (range.empty) return;
@@ -3463,7 +3466,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.ty == .unknown) {
                 intervalLiteralTypmod(n, target, typmod);
                 // An enum type's identity reads the literal (domains lane).
-                if (types.enumType(target) or types.userBaseType(target)) n.typmod = typmod;
+                if (types.enumType(target) or types.userBaseType(target) or types.recordRangeType(target)) n.typmod = typmod;
                 const literal = n.kind == .text_literal;
                 try coerce(context, id, target);
                 if (literal) try rangeDomainLiteral(context, n, target, typmod);
@@ -3576,10 +3579,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (left == .unknown) {
                 vectorLiteral(context, a.*, b.*);
+                recordRangeLiteral(context, a.*, b.*);
                 return coerce(context, a.*, right);
             }
             if (right == .unknown) {
                 vectorLiteral(context, b.*, a.*);
+                recordRangeLiteral(context, b.*, a.*);
                 return coerce(context, b.*, left);
             }
             if (left == .json or right == .json or left == .jsonpath or right == .jsonpath or left == .refcursor or right == .refcursor) return error.UndefinedFunction;
@@ -3625,6 +3630,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn vectorLiteral(context: *const Context, literal: u16, other: u16) void {
             const typmod = outputTypmod(context, other);
             if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) context.node(literal).typmod = typmod;
+        }
+
+        /// An untyped literal beside a range (or multirange) over composites
+        /// is read as that range type, whose OID names its bounds' type.
+        fn recordRangeLiteral(context: *const Context, literal: u16, other: u16) void {
+            if (types.recordRangeType(context.node(other).ty)) context.node(literal).typmod = outputTypmod(context, other);
         }
 
         const MixSide = enum { left, right };
@@ -3699,7 +3710,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// Converts every member of a `next`-linked list to `target`,
         /// relinking cast nodes in place; returns the new head.
         fn convertList(context: *const Context, head: u16, target: ast.Type) Error!u16 {
-            return convertListTyped(context, head, target, if (types.enumType(target)) listTypmod(context, head, target) else -1);
+            return convertListTyped(context, head, target, if (types.enumType(target) or types.recordRangeType(target)) listTypmod(context, head, target) else -1);
         }
 
         /// The typmod of the first member of type `target` that has one (an
@@ -5109,6 +5120,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
                     finishBuiltin(context, n, args[0..1], .int4, true);
                 },
+                .pg_column_compression => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .text, true);
+                },
+                // An untyped literal is record_in's (0A000), as for any
+                // function of a record.
+                .record_send => return builtinSignature(context, n, args[0..count], &[_]T{.record}, .bytea),
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_listening_channels => return builtinSignature(context, n, args[0..count], &[_]T{}, types.arrayType(.text).?),
                 .pg_tablespace_databases => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, types.arrayType(.oid).?),
@@ -8438,7 +8457,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (ty != .unknown and ty != range) return error.UndefinedFunction;
                         // Another range type over the same subtype.
                         if (typmod > 0 and ty == range and outputTypmod(context, item) > 0 and outputTypmod(context, item) != typmod) return error.UndefinedFunction;
-                        const converted = try convert(context, item, range, -1, .implicit);
+                        const converted = try convert(context, item, range, if (types.recordRangeType(range) and ty == .unknown) typmod else -1, .implicit);
                         if (previous == none) n.b = converted else context.node(previous).next = converted;
                         context.node(converted).next = next;
                         previous = converted;
@@ -8498,10 +8517,12 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return false,
             }
             if (left == .unknown) {
+                recordRangeLiteral(context, n.a, n.b);
                 try coerce(context, n.a, set);
                 left = set;
             }
             if (right == .unknown) {
+                recordRangeLiteral(context, n.b, n.a);
                 try coerce(context, n.b, set);
                 right = set;
             }
@@ -8727,15 +8748,17 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// The typmod of a user range type's bounds (round 15, types lane):
-        /// for a range over a composite type (or a domain over one), that
-        /// type's OID from the range type `range_oid`; else -1.
+        /// for a range over a composite or row type, an array of one, or a
+        /// domain over either, the composite type's OID from the range type
+        /// `range_oid`; else -1.
         fn rangeBoundTypmod(context: *const Context, range_ty: ast.Type, range_oid: i32) i32 {
-            if (types.rangeSubtype(range_ty) != .record or range_oid <= 0) return -1;
+            const subtype = types.rangeSubtype(range_ty) orelse return -1;
+            if ((subtype != .record and !types.recordArray(subtype)) or range_oid <= 0) return -1;
             const user_types = compositeCatalog(context) orelse return -1;
             const index = user_types.byOid(.range_type, @intCast(range_oid), context.snapshot) orelse return -1;
             const subtype_oid = user_types.items[index].rangeInfo().subtype_oid;
             if (user_types.byOid(.domain, subtype_oid, context.snapshot)) |domain| return user_types.items[domain].domain.typmod;
-            return @intCast(subtype_oid);
+            return @intCast(if (subtype == .record) subtype_oid else row_types.elementOfArrayType(subtype_oid));
         }
 
         /// Range operators: both operands one range type (an untyped side
@@ -8754,8 +8777,14 @@ pub fn Binder(comptime config: types.Config) type {
                 n.ty = .boolean;
                 return;
             }
-            if (left == .unknown) try coerce(context, n.a, right);
-            if (right == .unknown) try coerce(context, n.b, left);
+            if (left == .unknown) {
+                recordRangeLiteral(context, n.a, n.b);
+                try coerce(context, n.a, right);
+            }
+            if (right == .unknown) {
+                recordRangeLiteral(context, n.b, n.a);
+                try coerce(context, n.b, left);
+            }
             const ty = context.node(n.a).ty;
             if (!types.isRange(ty) or context.node(n.b).ty != ty) return error.UndefinedFunction;
             n.ty = switch (n.op) {
@@ -8978,7 +9007,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (nested and types.recordArray(n.ty)) n.typmod = try commonElementTypmod(context, n);
                     // An enum array's type is its elements' (domains lane).
-                    if (types.enumType(common)) n.typmod = listTypmod(context, n.b, common);
+                    if (types.enumType(common) or types.recordRangeType(common)) n.typmod = listTypmod(context, n.b, common);
                     n.constant = listConstant(context, n.b);
                 },
                 .array_subscript => {
@@ -12927,7 +12956,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (params.inferred) |list| {
                         if (n.integer < 1 or n.integer > list.len) return noParameter(context, n);
                         n.ty = list[@intCast(n.integer - 1)];
-                        n.typmod = -1;
+                        n.typmod = if (n.integer <= params.typmods.len) params.typmods[@intCast(n.integer - 1)] else -1;
                         n.constant = false;
                         return;
                     }
@@ -12935,7 +12964,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // infers one from context; not here): 42P18.
                     if (n.integer < 1 or n.integer > params.count) return error.IndeterminateDatatype;
                     n.ty = params.types[@intCast(n.integer - 1)];
-                    n.typmod = -1;
+                    n.typmod = params.typmods[@intCast(n.integer - 1)];
                     n.constant = false;
                 },
                 // DEFAULT outside an INSERT VALUES item or SET value (42601).
@@ -13042,7 +13071,7 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (n.op) {
                         .user_operator => unreachable,
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
-                            try comparable(context, &n.a, &n.b);
+                            if (!try dissimilarRecords(context, n)) try comparable(context, &n.a, &n.b);
                             // xid has only = and <> (modular arithmetic).
                             if ((n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge) and (context.node(n.a).ty == .xid or context.node(n.b).ty == .xid)) return error.UndefinedFunction;
                             n.ty = .boolean;
@@ -13230,8 +13259,9 @@ pub fn Binder(comptime config: types.Config) type {
                             const ty = context.node(item).ty;
                             if (ty == .unknown) try coerce(context, item, result) else if (!value.integral(ty)) return error.UndefinedFunction;
                         }
-                    } else if (types.enumType(result)) {
-                        // Enum labels read with the enum's type (domains lane).
+                    } else if (types.enumType(result) or types.recordRangeType(result)) {
+                        // Enum labels read with the enum's type (domains
+                        // lane), a range over composites with its range type.
                         var typmod = if (context.node(n.a).ty == result) outputTypmod(context, n.a) else -1;
                         if (typmod <= 0) typmod = listTypmod(context, n.b, result);
                         n.a = try convert(context, n.a, result, typmod, .implicit);
@@ -13376,7 +13406,7 @@ pub fn Binder(comptime config: types.Config) type {
                         n.typmod = result_typmod;
                     } else n.b = try convertList(context, n.b, result);
                     // An enum result keeps its type (domains lane).
-                    if (types.enumType(result)) n.typmod = listTypmod(context, n.b, result);
+                    if (types.enumType(result) or types.recordRangeType(result)) n.typmod = listTypmod(context, n.b, result);
                     n.ty = result;
                     n.constant = listConstant(context, n.b);
                     // select_common_type: inputs all of one domain keep it.
@@ -13523,7 +13553,7 @@ pub fn Binder(comptime config: types.Config) type {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         // An untyped literal is read as the enum's label, or
                         // by the base type's input function.
-                        if (types.enumType(target) or types.userBaseType(target)) context.node(n.a).typmod = n.typmod;
+                        if (types.enumType(target) or types.userBaseType(target) or types.recordRangeType(target)) context.node(n.a).typmod = n.typmod;
                         // int2vector / oidvector literals read with the vector input.
                         if (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) context.node(n.a).typmod = n.typmod;
 
@@ -13617,7 +13647,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 const left = context.node(n.a);
                 const right = context.node(n.b);
                 if (left.kind == .column and left.column == primary and statementConstant(right) and storedTag(entry, primary, right.ty)) return n.b;
@@ -13648,7 +13678,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                     const key = context.node(pair[0]);
                     const fixed = context.node(pair[1]);
@@ -13703,7 +13733,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const count = conjunctsOf(context, root, &terms) orelse continue;
                 for (terms[0..count]) |term| {
                     const n = context.node(term);
-                    if (n.kind != .binary or n.op != .eq) continue;
+                    if (n.kind != .binary or n.op != .eq or n.star) continue;
                     for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                         const key = context.node(pair[0]);
                         if (key.kind == .column and key.level == 0 and key.relation == 0 and key.column == primary and
@@ -13886,10 +13916,15 @@ pub fn Binder(comptime config: types.Config) type {
             return V.cellTag(types.dataTypeOf(context.node(element.expr).ty)) == V.cellTag(types.dataTypeOf(context.node(id).ty));
         }
 
-        /// `element = bound` (either side): the bound.
-        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?u16 {
+        /// `element = bound` (either side): the bound. `leading`: the
+        /// element is a btree's first. Values of two composite types whose
+        /// first columns differ meet there on every entry (exec.sig
+        /// recordBounds raises); any other comparison of unlike types is
+        /// left to the scan, which compares column by column.
+        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement, leading: bool) ?u16 {
             const n = context.node(term);
             if (n.kind != .binary or n.op != .eq) return null;
+            if (n.star and !(leading and (dissimilarColumn(context, @intCast(context.node(n.a).typmod), @intCast(context.node(n.b).typmod)) catch 0) == 1)) return null;
             for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                 if (elementSide(context, pair[0], element) and boundFor(context, entry, element, pair[1])) return pair[1];
             }
@@ -13901,7 +13936,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// `element < bound` and the like (either side), as a value bound.
         fn rangeBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?RangeBound {
             const n = context.node(term);
-            if (n.kind != .binary) return null;
+            if (n.kind != .binary or n.star) return null;
             switch (n.op) {
                 .lt, .le, .gt, .ge => {},
                 else => return null,
@@ -14189,7 +14224,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!usableElement(element)) break;
                 var found = false;
                 for (terms) |term| {
-                    if (equalityBound(context, entry, term, element)) |bound| {
+                    if (equalityBound(context, entry, term, element, path.eq_count == 0)) |bound| {
                         path.eq[path.eq_count] = bound;
                         found = true;
                         break;
@@ -14310,7 +14345,7 @@ pub fn Binder(comptime config: types.Config) type {
             const column = entry.indexes[which].keys[0];
             if (column == S.expression_key) return null;
             for (terms) |term| {
-                const bound = equalityBound(context, entry, term, plainElement(column)) orelse continue;
+                const bound = equalityBound(context, entry, term, plainElement(column), false) orelse continue;
                 var path: IndexPath = .{ .which = @intCast(which), .eq_count = 1, .hash = true };
                 path.eq[0] = bound;
                 return path;
@@ -14426,7 +14461,7 @@ pub fn Binder(comptime config: types.Config) type {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
                 // A user base type's input routine is its typmod's (the
                 // type OID): the literal reads through it.
-                if (types.userBaseType(target) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
+                if ((types.userBaseType(target) or types.recordRangeType(target)) and context.node(id).kind == .text_literal) context.node(id).typmod = column.typmod;
                 const literal = context.node(id).kind == .text_literal;
                 try coerce(context, id, target);
                 if (literal) try rangeDomainLiteral(context, context.node(id), target, column.typmod);
@@ -16774,21 +16809,38 @@ pub fn Binder(comptime config: types.Config) type {
         /// CheckAttributeType: a column of a table's own row type, or of a
         /// row type (or array of one) containing it, is 42P16.
         fn selfMemberCheck(context: *const Context, entry: *const S.Table, column: *const V.Column) Error!void {
-            if (column.data_type != .record and types.elementData(column.data_type) != .record) return;
-            if (column.typmod <= 0 or !rowTypeContains(context, @intCast(column.typmod), entry.oid, 0)) return;
+            if (!columnContains(context, column, entry.oid, 0)) return;
             return fail(context, error.InvalidTableDefinition).message("composite type {s} cannot be made a member of itself", .{entry.name.slice()}).raise();
+        }
+
+        /// Whether a column holds the row type of `relation`: as a value,
+        /// an array element, a range's bound or in a nested row type (a
+        /// domain's column has its base type's value type and typmod).
+        fn columnContains(context: *const Context, column: *const V.Column, relation: u32, depth: usize) bool {
+            if (column.typmod <= 0) return false;
+            const ty = types.typeOfData(types.elementData(column.data_type) orelse column.data_type);
+            if (ty == .record) return rowTypeContains(context, @intCast(column.typmod), relation, depth);
+            if (!types.recordRangeType(ty)) return false;
+            const range = if (multirange_module.isMultirange(ty)) rangeOfMultirange(ty) else ty;
+            const bound = rangeBoundTypmod(context, range, column.typmod);
+            return bound > 0 and rowTypeContains(context, @intCast(bound), relation, depth);
         }
 
         fn rowTypeContains(context: *const Context, oid: u32, relation: u32, depth: usize) bool {
             if (depth > 16) return false;
-            const owner = row_types.relationOfRowType(oid) orelse return false;
+            const owner = row_types.relationOfRowType(oid) orelse {
+                var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return false };
+                while (fields.next()) |field| {
+                    const array = field.oid == types.record_array_oid and field.typmod > 0;
+                    if (!array and types.typeFromOid(field.oid) != null) continue;
+                    if (rowTypeContains(context, if (array) @intCast(field.typmod) else field.oid, relation, depth + 1)) return true;
+                }
+                return false;
+            };
             if (owner == relation) return true;
             const slot = findTableOid(context, owner) orelse return false;
             const table = &context.tables[slot];
-            for (table.columns[0..table.column_count]) |*field| {
-                if (field.data_type != .record and types.elementData(field.data_type) != .record) continue;
-                if (field.typmod > 0 and rowTypeContains(context, @intCast(field.typmod), relation, depth + 1)) return true;
-            }
+            for (table.columns[0..table.column_count]) |*field| if (columnContains(context, field, relation, depth + 1)) return true;
             return false;
         }
 
@@ -17359,6 +17411,39 @@ pub fn Binder(comptime config: types.Config) type {
             if (typmod.* <= 0) {
                 typmod.* = n.typmod;
             } else if (typmod.* != n.typmod) return error.TypeMismatch;
+        }
+
+        /// record_eq and record_cmp check the columns of two composite
+        /// types when they run, and only as far as they compare them. A
+        /// comparison whose one side reads no row keeps that: the node is
+        /// marked (`star`) and expr.sig raises. PREPARE only analyses. Two
+        /// columns of rows compare unmarked, and are checked here, since a
+        /// join may bring them together by their hashes.
+        fn dissimilarRecords(context: *const Context, n: *ast.Node) Error!bool {
+            const left = context.node(n.a);
+            const right = context.node(n.b);
+            if (left.ty != .record or right.ty != .record or left.typmod <= 0 or right.typmod <= 0 or left.typmod == right.typmod) return false;
+            if (!context.describe_only and !rowFree(context, n.a) and !rowFree(context, n.b)) return false;
+            if (try dissimilarColumn(context, @intCast(left.typmod), @intCast(right.typmod)) == 0) return false;
+            n.star = true;
+            return true;
+        }
+
+        fn rowFree(context: *const Context, id: u16) bool {
+            return indexBound(context, id, 0) and !referencesOuter(context, id);
+        }
+
+        /// The first column (from 1) where two composite types differ in
+        /// type or number; 0 when they have the same columns.
+        fn dissimilarColumn(context: *const Context, left: u32, right: u32) Error!usize {
+            var a = rowFields(context, left) orelse return error.UndefinedObject;
+            var b = rowFields(context, right) orelse return error.UndefinedObject;
+            var column: usize = 1;
+            while (a.next()) |x| : (column += 1) {
+                const y = b.next() orelse return column;
+                if (x.oid != y.oid) return column;
+            }
+            return if (b.next() != null) column else 0;
         }
 
         /// Two composite types with the same field types (record_eq's
@@ -19237,7 +19322,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const element = types.elementType(to) orelse return error.UndefinedFunction;
                     // An enum array's elements read labels with its type
                     // (domain-routines lane).
-                    const identity: i32 = if (types.enumType(to)) typed.typmod else -1;
+                    const identity: i32 = if (types.enumType(to) or types.recordRangeType(to)) typed.typmod else -1;
                     const array = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = to, .typmod = identity, .constant = false });
                     var element_tail: u16 = none;
                     for (values[best_match.expand_from..count]) |value_id| {
@@ -19251,7 +19336,7 @@ pub fn Binder(comptime config: types.Config) type {
                     break :blk array;
                 } else if (ast.regKind(typed.typmod) != .none)
                     try regArgument(context, values[slot], ast.regKind(typed.typmod))
-                else try convert(context, values[slot], to, if (to == .record) typed.typmod else -1, .implicit);
+                else try convert(context, values[slot], to, if (to == .record or types.recordRangeType(to)) typed.typmod else -1, .implicit);
                 context.node(bound).next = none;
                 if (tail == none) head = bound else context.node(tail).next = bound;
                 tail = bound;
@@ -19413,7 +19498,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// implicitly to the value type (an untyped literal read as it), then
         /// CoerceToDomain for a domain (B11 wave 6, domain-routines lane).
         fn userArgument(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
-            const identity = types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty) or types.userBaseType(typed.ty);
+            const identity = types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty) or types.userBaseType(typed.ty) or types.recordRangeType(typed.ty);
             const converted = try convert(context, id, typed.ty, if (identity) typed.typmod else -1, .implicit);
             if (typed.domain == 0) return converted;
             // A value of the domain itself needs no second check.
@@ -21052,7 +21137,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (!enum_seen[column]) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                         enum_seen[column] = true;
 
-                    } else if ((types.enumType(targets[column]) or vectorTypmod(typmods[column])) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                    } else if ((types.enumType(targets[column]) or types.recordRangeType(targets[column]) or vectorTypmod(typmods[column])) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                     column += 1;
                 }
                 first = false;
@@ -21075,7 +21160,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const target = targets[column];
                     const ty = context.node(item).ty;
                     var converted = item;
-                    if (ty == .unknown and types.enumType(target) and typmods[column] > 0) {
+                    if (ty == .unknown and (types.enumType(target) or types.recordRangeType(target)) and typmods[column] > 0) {
                         converted = try convert(context, item, target, typmods[column], .implicit);
                     } else if (ty == .unknown) {
                         // An untyped row of an int2vector/oidvector column
@@ -23675,7 +23760,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                     const key = context.node(pair[0]);
                     if (key.kind == .column and key.level == 0 and key.relation == index and key.column == primary and
@@ -23706,7 +23791,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (best.which != no_index and (best_unique or !definition.unique)) continue;
                 for (terms[0..count]) |term| {
                     const n = context.node(term);
-                    if (n.kind != .binary or n.op != .eq) continue;
+                    if (n.kind != .binary or n.op != .eq or n.star) continue;
                     const found: ?u16 = for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                         // The outer side is a column (it cannot fail to
                         // evaluate when the inner table has no rows).
@@ -28272,6 +28357,35 @@ pub fn Binder(comptime config: types.Config) type {
             try validateDiscardedRows(context);
         }
 
+        /// Whether a DEFAULT's text casts to the row type of the table named
+        /// `table` that CREATE TABLE is about to make in `namespace` (no
+        /// other type goes by the name).
+        fn namesOwnRow(context: *const Context, text: []const u8, table: []const u8, namespace: u32) Error!bool {
+            if (context.dialect != .postgres or std.ascii.findIgnoreCase(text, table) == null) return false;
+            var sub = context.*;
+            sub.source = text;
+            const start = context.pool.len;
+            _ = try P.parseExpression(text, context.pool);
+            for (start..context.pool.len) |id| {
+                const n = context.node(@intCast(id));
+                if (n.kind != .cast or n.cast_type != .unknown or n.name.len == 0 or !std.mem.eql(u8, toName(&sub, n.name).slice(), table)) continue;
+                if (n.qualifier.len != 0 and try qualifierNamespace(&sub, n.qualifier) != namespace) continue;
+                if (try compositeNamed(&sub, n.name, n.qualifier) == null) return true;
+            }
+            return false;
+        }
+
+        /// The DEFAULTs CREATE TABLE left until the table's own row type
+        /// existed (AddRelationNewConstraints runs after
+        /// heap_create_with_catalog); `context` sees the new table.
+        pub fn validateOwnRowDefaults(context: *const Context, index: usize) Error!void {
+            const entry = &context.tables[index];
+            for (entry.columns[0..entry.column_count]) |*column| {
+                if (column.default_kind != .default or column.inherited or std.ascii.findIgnoreCase(column.expression.slice(), entry.name.slice()) == null) continue;
+                _ = try bindExpressionText(context, column, null, -1);
+            }
+        }
+
         fn plainTableDefinition(pool: *const Ast.Pool, create: *const Ast.CreateTable) bool {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
@@ -28620,8 +28734,12 @@ pub fn Binder(comptime config: types.Config) type {
                                 out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                                 out.sequence_count += 1;
                             },
-                            // Type-checked now; evaluated per row.
-                            .default => _ = try bindExpressionText(context, &column, null, -1),
+                            // Type-checked now; evaluated per row. One that
+                            // names this table's own row type waits for it
+                            // (validateOwnRowDefaults).
+                            .default => if (!try namesOwnRow(context, column.expression.slice(), table_name.slice(), namespace)) {
+                                _ = try bindExpressionText(context, &column, null, -1);
+                            },
                             else => {},
                         }
                         out.columns[index] = column;

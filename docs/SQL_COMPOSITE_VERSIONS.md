@@ -109,6 +109,22 @@ that gives the history a first run of version 0.
 - `LOG` lines with the two versions (PostgreSQL's hint points at them).
 - A field changed by ALTER ... TYPE is not converted in stored values;
   PostgreSQL refuses that ALTER while a column stores the type, and so do we.
+- An error PostgreSQL raises only because a cached plan kept a constant from
+  before the ALTER: we keep no plans, the statement is bound again.
+
+## Ranges, comparisons and keys over composite types (round 23)
+
+- `CREATE TYPE ... AS RANGE` takes a composite type, a table's row type or an
+  array of either. Bounds are record values with their stamps, so a range
+  formed before an ALTER ... TYPE is 22P07 like the record itself.
+- Two named composite types with unlike columns are compared when the
+  comparison runs (42804 at the first unlike column reached). An index on such
+  a column is used when the unlike column is the key's first field; its bounds
+  are checked for an ALTER once all of them are evaluated.
+- A partition key the routing program cannot evaluate (a row value) is bound
+  again for each row written through it. Reads never do that.
+- A column DEFAULT that casts to its own table's row type is checked after the
+  table exists.
 
 # Command ids and subtransactions
 

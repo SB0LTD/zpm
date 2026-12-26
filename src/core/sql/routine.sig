@@ -4508,8 +4508,8 @@ pub fn Routines(comptime config: types.Config) type {
                 fn castValue(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!V.Cell {
                     var cell = value;
                     // An enum's typmod is its type: labels are read with it
-                    // (domain-routines lane).
-                    const enum_typmod: i32 = if (types.enumType(to)) typmod else -1;
+                    // (domain-routines lane), as a range over composites is.
+                    const enum_typmod: i32 = if (types.enumType(to) or types.recordRangeType(to)) typmod else -1;
                     // Another enum type converts through its text, as
                     // PL/pgSQL's I/O coercion.
                     const other_enum = cell == .enum_value and to == .enum_value and typmod > 0 and @as(i64, cell.enum_value.type_oid) != typmod;
