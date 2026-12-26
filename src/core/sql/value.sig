@@ -584,9 +584,15 @@ pub fn compositeHistory(session: *const Session, oid: u32) ?[]const u8 {
 
 /// Asks the composite layout hook for the type the bounds of a user range
 /// type over composites have: the range type's OID above it answers four
-/// bytes, a composite or row type's OID or its array type's (type OIDs stay
-/// below 3 * 2^29, so no other request looks like it).
-pub const range_request: u32 = 0xc000_0000;
+/// bytes, a composite or row type's OID or its array type's. Range types are
+/// allocated below 2^29 and every type OID stays below 3 * 2^29, so these
+/// requests fill the space between the OIDs and history_request.
+pub const range_request: u32 = 0x6000_0000;
+
+/// Whether `oid` is a range_request.
+pub fn rangeRequested(oid: u32) bool {
+    return oid >= range_request and oid < history_request;
+}
 
 /// The composite type of the bounds (or of the bounds' elements) of the
 /// user range type `range_oid`; -1 for a range over anything else.
@@ -602,9 +608,14 @@ pub fn rangeRowType(session: *const Session, range_oid: i32) i32 {
     return @intCast(if (compositeLayout(session, oid) != null) oid else oid - 1);
 }
 
+/// Asks a composite layout hook what a row type's history was when the
+/// running statement began, if its attributes were altered since (empty: it
+/// had none); null otherwise. Row types and composite types have neither bit.
+pub const statement_request: u32 = 0xc000_0000;
+
 /// The stamp of a row type never altered: a composite type's OID; a table's
 /// columns have version 0 until an ALTER TABLE.
-fn originalStamp(oid: u32) row_versions.Stamp {
+pub fn originalStamp(oid: u32) row_versions.Stamp {
     return .{ .version = if (row_types.relationOfRowType(oid) == null) oid else 0 };
 }
 
@@ -1609,6 +1620,8 @@ pub fn Io(comptime config: types.Config) type {
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
                 } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                // domain_in checks the constraints, a NULL's too.
+                if (field.domain != 0) try checkDomain(session, field.domain, &cell);
                 try builder.rejoin();
                 // A base type field's typmod is the base type's OID (oidType).
                 try builder.append(data_type, typed.typmod, &cell);
@@ -2509,6 +2522,16 @@ pub fn Io(comptime config: types.Config) type {
             return if (compositeHistory(session, oid)) |history| row_versions.stampOf(history) else originalStamp(oid);
         }
 
+        /// typeStamp for a value formed with a row descriptor that
+        /// PostgreSQL looks up once per statement (a function's result type,
+        /// json_populate_record's cache): the stamp from before an ALTER of
+        /// the type's attributes by the statement itself.
+        pub fn statementStamp(session: *const Session, oid: u32) record_module.Stamp {
+            if (oid == types.record_oid or compositeHistory(session, oid) == null) return typeStamp(session, oid);
+            const former = compositeLayout(session, oid | statement_request) orelse return typeStamp(session, oid);
+            return if (former.len == 0) originalStamp(oid) else row_versions.stampOf(former);
+        }
+
         /// A record value as its type is now (docs/SQL_COMPOSITE_VERSIONS.md;
         /// heap_datum_check): its own bytes when it was formed with today's
         /// attributes, else rebuilt into `out` without the dropped ones and
@@ -2548,7 +2571,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// heap_datum_version_mismatch_error at composite_type_mismatch's
         /// level.
-        fn recordMismatch(session: *const Session, message: []const u8) Error!void {
+        pub fn recordMismatch(session: *const Session, message: []const u8) Error!void {
             const hint = "See server log for additional details.";
             switch (session.composite_mismatch) {
                 .disabled => {},

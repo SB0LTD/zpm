@@ -1406,6 +1406,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// The top block of a DECLARE CURSOR whose rows name their base
             /// rows for WHERE CURRENT OF (carryCursorRows), or none.
             cursor_query: u16 = none,
+            /// The query whose rows a cursor or a PL/pgSQL variable keeps,
+            /// or none: a bare column of an altered row type is handed over
+            /// unread there, and checked when the row is (unreadRow).
+            raw_query: u16 = none,
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
@@ -16600,8 +16604,13 @@ pub fn Binder(comptime config: types.Config) type {
                         context.node(item).kind = .default_value;
                     }
                     if (context.node(item).kind != .default_value) {
+                        const column = &entry.columns[out.mapping[position]];
+                        const plain = column.data_type == .record and context.node(item).kind == .column;
                         try typeExpr(context, &empty, item);
-                        converted = try assignment(context, item, &entry.columns[out.mapping[position]]);
+                        // A PL/pgSQL variable of the column's type is stored
+                        // unread, whatever happened to its type.
+                        const given = unreadRow(context, item, plain and context.node(item).typmod == column.typmod);
+                        converted = try assignment(context, given, column);
                     }
                     if (converted != item) {
                         context.node(converted).next = next;
@@ -18651,6 +18660,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.nominal_types[out.count] = nominal;
                     }
                 }
+                const plain = rawOutput(context, select) and context.node(target.expr).kind == .column;
                 try valueExpr(context, &scope, target.expr);
                 // MySQL projects standalone signed literals as BIGINT.
                 if (!context.legacy and context.dialect == .mysql and signedLiteral(context, target.expr) != null)
@@ -18661,7 +18671,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.has_nominal_types = true;
                     out.nominal_types[out.count] = .{ .oid = context.node(target.expr).nominal, .len = -1 };
                 }
-                out.targets[out.count] = target.expr;
+                out.targets[out.count] = unreadRow(context, target.expr, plain);
                 out.names[out.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 out.types[out.count] = types.dataTypeOf(context.node(target.expr).ty);
                 out.typmods[out.count] = outputTypmod(context, target.expr);
@@ -20066,9 +20076,32 @@ pub fn Binder(comptime config: types.Config) type {
             return assignment(&sub, id, column);
         }
 
-        pub fn bindRoutineExpression(context: *const Context, id: u16, target: ?*const V.Column) Error!u16 {
+        /// The variable or column under currentRow's cast, for a reader that
+        /// checks the value itself (or only stores it): `plain` says that
+        /// the expression was a bare reference before it was typed.
+        fn unreadRow(context: *const Context, id: u16, plain: bool) u16 {
+            const n = context.node(id);
+            if (!plain or n.kind != .cast or !n.implicit_coercion or n.cast_type != .record or n.typmod <= 0) return id;
+            const inner = context.node(n.a);
+            if (inner.ty != .record or inner.typmod != n.typmod) return id;
+            inner.next = n.next;
+            return n.a;
+        }
+
+        /// Whether `q`'s output columns go to a cursor or variable as they
+        /// are: nothing in the query compares them (Context.raw_query).
+        fn rawOutput(context: *const Context, q: *const Ast.Select) bool {
+            if (context.raw_query == none or q != &context.pool.queries[context.raw_query]) return false;
+            return q.order_count == 0 and !q.distinct and q.group_count == 0 and q.grouping_sets == none and q.set_op == .none;
+        }
+
+        /// A bare variable of an altered row type is handed over as it is:
+        /// PL/pgSQL's assignment, RETURN and RAISE check it themselves.
+        pub fn bindRoutineExpression(context: *const Context, expression: u16, target: ?*const V.Column) Error!u16 {
             const scope: Scope = .{};
-            try typeExpr(context, &scope, id);
+            const plain = context.node(expression).kind == .column;
+            try typeExpr(context, &scope, expression);
+            const id = unreadRow(context, expression, plain);
             const n = context.node(id);
             if (n.kind == .aggregate) return error.GroupingError;
             if (n.kind == .function and n.window != none) return error.WindowingError;
@@ -26793,6 +26826,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Set-returning calls anywhere in the target (ProjectSet).
                 var set_calls: u8 = 0;
                 scope.set_calls = &set_calls;
+                const plain = !branch and rawOutput(context, q) and context.node(target.expr).kind == .column;
                 if (branch) try typeExpr(context, &scope, target.expr) else try valueExpr(context, &scope, target.expr);
                 scope.set_calls = null;
                 if (set_calls != 0) {
@@ -26801,7 +26835,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                 }
                 const name = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
-                try addTarget(context, p, target.expr, name);
+                try addTarget(context, p, unreadRow(context, target.expr, plain), name);
             }
             p.width = p.count;
             // transformSelectStmt: the target list, then WHERE.

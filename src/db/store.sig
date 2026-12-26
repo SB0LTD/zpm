@@ -2161,6 +2161,9 @@ pub fn Store(comptime Raw: type) type {
                 // statement (valueSession): without it a serialized read
                 // printed bytea in hex under bytea_output = escape.
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "bytea_escape")) raw.session.bytea_escape = self.byteaEscape();
+                // As bytea_output: composite values print with it too.
+                if (comptime has_engine_session and @hasField(@TypeOf(raw.session), "composite_mismatch") and @hasDecl(Raw, "compositeMismatch"))
+                    raw.session.composite_mismatch = Raw.compositeMismatch(&self.engine_session);
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;

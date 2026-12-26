@@ -327,6 +327,116 @@ fn variables() !void {
     try fails("INSERT INTO tt VALUES (0, NULL)", "22P07", altered);
 }
 
+/// rowtypes_alter: assignments between variables and to them, FOR rows, a
+/// variable stored unread, and the error contexts at a function's end.
+fn assigned() !void {
+    const incompatible = "assigned value is incompatible with the variable's type";
+    try expect("CREATE TYPE av AS (b bytea)", "");
+    try expect("CREATE TYPE ap AS (a int, b bytea)", "");
+    try expect("CREATE TYPE ai AS (c ap)", "");
+    // A variable's row has the definition its variable was first used with.
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN SELECT '\\x46'::bytea INTO r1; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r2 := ROW('new')::av; r2 := r1; END $$", "55000", incompatible);
+    try same("detail", db.messages.text(.detail), "A variable can retain the type definition established when it was first used.");
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN r1 := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r2 := r1; END $$", "55000", incompatible);
+    try fails("DO $$ DECLARE r1 av; r2 av; BEGIN r2 := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r1 := ROW('x')::av; r2 := r1; END $$", "55000", incompatible);
+    // A value formed later than the variable's, from an expression.
+    try fails("DO $$ DECLARE r av; BEGIN r := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r := ROW('x')::av; END $$", "22P07", outdated);
+    // To itself, and between two variables of the old definition.
+    try expect("DO $$ DECLARE r1 av; r2 av; BEGIN r1 := ROW('\\x46')::av; r2 := ROW('\\x47')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; r1 := r1; r2 := r1; END $$", "");
+    // Strings, arrays and nested rows without a cast (COERCION_PLPGSQL).
+    try expect("CREATE FUNCTION asg() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r ap; l ap[]; m av[]; n ai; BEGIN r := '(1,\\\\x46)'; l := ARRAY['(2,\\\\x47)']; m := ARRAY[ROW('\\x48')]; n := ROW(ROW(3, '\\x49'::bytea)); RETURN r::text || l::text || m::text || (n.c).a; END $$", "");
+    try expect("SELECT asg()", "(1,\"\\\\x46\"){\"(2,\\\"\\\\\\\\x47\\\")\"}{\"(\\\"\\\\\\\\x48\\\")\"}3");
+    try fails("DO $$ DECLARE r ap; BEGIN r := 5; END $$", "22P02", "malformed record literal: \"5\"");
+    // A FOR loop's only column is a field of the record variable.
+    try expect("CREATE FUNCTION frow() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; v ap; t text := ''; BEGIN FOR r IN SELECT ROW(g, NULL)::ap AS c FROM generate_series(1, 2) g LOOP v := r.c; t := t || v.a || r::text; END LOOP; RETURN t; END $$", "");
+    try expect("SELECT frow()", "1(\"(1,)\")2(\"(2,)\")");
+    // Stored unread, read later.
+    try expect("CREATE FUNCTION sunk() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r av; BEGIN r := ROW('\\x46')::av; ALTER TYPE av ALTER ATTRIBUTE b TYPE text; CREATE TABLE sink (c av); INSERT INTO sink VALUES (r); RETURN 'stored'; END $$", "");
+    try expect("SELECT sunk()", "stored");
+    try fails("SELECT c FROM sink", "22P07", altered);
+    try expect("UPDATE sink SET c = NULL", "");
+    try expect("SELECT c IS NULL FROM sink", "t");
+    // The contexts at a function's end.
+    try expect("CREATE FUNCTION ctx(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE c text; BEGIN EXECUTE q; RETURN 'ok'; EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN sqlerrm || '|' || split_part(c, E'\\n', 1); END $$", "");
+    try expect("CREATE TYPE ad AS (a int, b bytea)", "");
+    try expect("CREATE FUNCTION other() RETURNS ad LANGUAGE plpgsql AS $$ DECLARE v ap; BEGIN v := ROW(1, '\\x46'::bytea)::ap; ALTER TYPE ap ALTER ATTRIBUTE b TYPE text; RETURN v; END $$", "");
+    try expect("SELECT ctx('SELECT other()')", altered ++ "|PL/pgSQL function other() while casting return value to function's return type");
+    try expect("CREATE FUNCTION tgr() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v ap; BEGIN v := ROW(1, '\\x46'::bytea)::ap; ALTER TYPE ap ALTER ATTRIBUTE b TYPE text; RETURN v; END $$", "");
+    try expect("CREATE TABLE tgt(a int, b bytea)", "");
+    try expect("CREATE TRIGGER tgr BEFORE INSERT ON tgt FOR EACH ROW EXECUTE FUNCTION tgr()", "");
+    try expect("SELECT ctx('INSERT INTO tgt VALUES (0, NULL)')", altered ++ "|SQL statement \"INSERT INTO tgt VALUES (0, NULL)\"");
+}
+
+/// Row types altered after a cursor's DECLARE or OPEN, and by a function of
+/// the running statement.
+fn planned() !void {
+    try expect("CREATE TYPE pa AS (a int, b bytea)", "");
+    var slot = try db.begin();
+    // Rows are text, computed at DECLARE here; PostgreSQL reads the constant
+    // for each.
+    try within(slot, "DECLARE pc CURSOR FOR WITH w AS (SELECT '(1,\\\\x46)'::pa AS r) SELECT r::text FROM w UNION ALL SELECT r::text FROM w", "");
+    try within(slot, "FETCH NEXT FROM pc", "(1,\"\\\\x46\")");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH NEXT FROM pc", altered);
+    db.abort(slot);
+    // A query without FROM runs at the first FETCH.
+    slot = try db.begin();
+    try within(slot, "DECLARE pn CURSOR FOR SELECT '(1,\\\\x46)'::pa", "");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH ALL FROM pn", altered);
+    db.abort(slot);
+    // An attribute added or dropped does no harm.
+    slot = try db.begin();
+    try within(slot, "DECLARE pg CURSOR FOR SELECT ('(1,\\\\x46)'::pa).a UNION ALL SELECT 2", "");
+    try within(slot, "ALTER TYPE pa ADD ATTRIBUTE c int", "");
+    try within(slot, "FETCH NEXT FROM pg", "1");
+    db.abort(slot);
+    // PL/pgSQL's OPEN and FETCH.
+    try fails("DO $$ DECLARE r record; c CURSOR FOR SELECT NULL UNION ALL SELECT '(1,\\\\x46)'::pa::text; BEGIN OPEN c; FETCH c INTO r; ALTER TYPE pa ALTER ATTRIBUTE b TYPE text; FETCH c INTO r; END $$", "22P07", altered);
+    // A FETCH whose rows cannot be printed leaves the cursor usable.
+    try expect("CREATE TABLE pt (c pa)", "");
+    try expect("INSERT INTO pt VALUES (ROW(1, '\\x46'))", "");
+    slot = try db.begin();
+    try within(slot, "DECLARE pk SCROLL CURSOR WITH HOLD FOR SELECT c FROM pt", "");
+    db.publishCommit(slot);
+    slot = try db.begin();
+    try within(slot, "DROP TABLE pt", "");
+    try within(slot, "ALTER TYPE pa ALTER ATTRIBUTE b TYPE text", "");
+    try failsWithin(slot, "FETCH FIRST FROM pk", altered);
+    db.abort(slot);
+    slot = try db.begin();
+    try within(slot, "FETCH FIRST FROM pk", "(1,\"\\\\x46\")");
+    try within(slot, "CLOSE pk", "");
+    db.publishCommit(slot);
+    // The statement's own function alters the type.
+    try expect("DROP TABLE pt", "");
+    try expect("CREATE FUNCTION alt(q text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN 1; END $$", "");
+    try fails("SELECT '(1,\\\\x46)'::pa, alt('ALTER TYPE pa ALTER ATTRIBUTE b TYPE text')", "22P07", altered);
+    try expect("SELECT ROW(1, '\\x46'::bytea)::pa", "(1,\"\\\\x46\")");
+    try expect("DROP FUNCTION asg()", "");
+    try expect("DROP FUNCTION frow()", "");
+    try expect("DROP FUNCTION sunk()", "");
+    // A row type's descriptor looked up before the ALTER: json_populate_record
+    // between two rows, a SQL function's result, record_in's domain check.
+    try expect("CREATE TYPE pj AS (b bytea)", "");
+    try expect("CREATE FUNCTION jf(n int) RETURNS json LANGUAGE plpgsql AS $$ BEGIN IF n = 2 THEN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; END IF; RETURN '{\"b\": \"x\"}'::json; END $$", "");
+    try expect("SELECT json_populate_record(NULL::pj, jf(n))::text FROM generate_series(3, 4) g(n)", "(\"\\\\x78\");(\"\\\\x78\")");
+    try fails("SELECT n, json_populate_record(NULL::pj, jf(n))::text FROM generate_series(1, 2) g(n)", "22P07", altered);
+    // The next statement of a function looks the type up again.
+    try expect("CREATE FUNCTION jn() RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text; BEGIN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; t := json_populate_record(NULL::pj, '{\"b\": \"x\"}')::text; RETURN t; END $$", "");
+    try expect("SELECT jn()", "(x)");
+    try expect("CREATE TYPE pf AS (b bytea)", "");
+    try expect("CREATE FUNCTION sf(x anyelement) RETURNS anyelement LANGUAGE sql AS $$ ALTER TYPE pf ALTER ATTRIBUTE b TYPE text; SELECT '\\x46'::bytea AS b $$", "");
+    try fails("SELECT sf(NULL::pf)::text", "22P07", altered);
+    try expect("CREATE FUNCTION df(v boolean) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF v THEN ALTER TYPE pd ALTER ATTRIBUTE b TYPE text; END IF; RETURN v IS NOT NULL; END $$", "");
+    try expect("CREATE DOMAIN pdom AS boolean CHECK (df(VALUE))", "");
+    try expect("CREATE TYPE pd AS (b bytea, gate pdom)", "");
+    try fails("SELECT ('(x,true)'::text::pd)::text", "22P07", altered);
+    try expect("SELECT ('(x,false)'::text::pd)::text", "(\"\\\\x78\",f)");
+    // domain_in checks a missing field too.
+    try fails("SELECT ('(x,)'::text::pd)::text", "23514", "value for domain pdom violates check constraint \"pdom_check\"");
+}
+
 const Wide = sql.Database(.{ .tables = 64, .columns = 64, .rows_per_table = 2, .name_bytes = 32, .text_bytes = 1024, .integer_bits = 32,
     .transactions = 2, .tx_writes = 4096, .sequences = 1, .expr_nodes = 1024, .routines = 4, .routine_args = 3, .routine_bytes = 512, .work_rows = 64,
     .catalog_objects = 80, .object_text_bytes = 256 });
@@ -517,6 +627,8 @@ fn contract() !void {
     try cursors();
     try unversioned();
     try variables();
+    try assigned();
+    try planned();
     try mutated();
     try rangesOverRows();
     try ownRows();

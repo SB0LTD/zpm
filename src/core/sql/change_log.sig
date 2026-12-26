@@ -3003,7 +3003,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (option > S.Index.shown_options) return error.InvalidChangeRecord;
                     if (column == S.expression_key) expressions += 1 else if (column >= out.count) return error.InvalidChangeRecord;
                 }
-                for (0..index.key_count) |position| index.setOptions(position, index.options[position]);
+                for (0..index.key_count) |key| index.setOptions(key, index.options[key]);
                 const include_count = try reader.number(wide);
                 if (include_count > config.columns) return error.InvalidChangeRecord;
                 if (include_count > S.key_capacity) return error.ChangeRecordConflict;
