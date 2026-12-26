@@ -95,6 +95,8 @@ pub const Theme = struct {
     quote_indent: f32 = 16,
     code_header: f32 = 34,
     code_pad: f32 = 12,
+    /// Room for line numbers before the code; 0: they are not shown.
+    code_left: f32 = 0,
     /// Between the header and the first line.
     code_top: f32 = 8,
     /// The strip that says how many lines are hidden, or hides them again.
@@ -1322,8 +1324,8 @@ pub const Layout = struct {
         if (b.first_line + b.line_count > l.s.states.len) return error.StatesFull;
         const leaf = try l.begin(block);
         const top = leaf.y + t.code_header + t.code_top;
-        const x = leaf.x + t.code_pad;
-        const room = leaf.w - 2 * t.code_pad;
+        const x = leaf.x + t.code_pad + t.code_left;
+        const room = leaf.w - 2 * t.code_pad - t.code_left;
         const base = l.baselineIn(font, pitch);
         // Lines of a growing block that were laid out before stay as they
         // are, except the last. The items are still where they were.
@@ -1366,7 +1368,7 @@ pub const Layout = struct {
             .w = leaf.w,
             .h = h,
             .top = t.code_header,
-            .content_w = widest + 2 * t.code_pad,
+            .content_w = widest + 2 * t.code_pad + t.code_left,
             .hidden = hidden,
             .foldable = foldable,
             .wrapped = wrap,

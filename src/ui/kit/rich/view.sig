@@ -552,6 +552,8 @@ pub const Options = struct {
     focus: u64 = 0,
     /// Copy button that shows a tick for now.
     done: u64 = 0,
+    /// For paper: no buttons.
+    still: bool = false,
 };
 
 /// The writing mark's strength at a time: a slow blink.
@@ -1003,6 +1005,12 @@ const Painter = struct {
         const st = Fonts.style(it.font);
         const cell = p.f.sys.monoAdvance(st);
         const clip = p.l.clipRect();
+        if (p.lay.o.theme.code_left > 0 and leaf.kind == .code and it.start == p.lay.doc.lines[it.span].start) {
+            var digits: [12]u8 = undefined;
+            const n = std.fmt.bufPrint(&digits, "{d}", .{it.span - p.lay.doc.blocks[leaf.block].first_line + 1}) catch unreachable;
+            // (right-aligned, with a space of one letter before the code)
+            try p.put(x - @as(f32, @floatFromInt(n.len + 1)) * cell, y, n, it.font, p.c.muted);
+        }
         for (p.lay.codeRuns(leaf, it, &buf)) |r| {
             var s = r.text;
             var at = x + r.x;
@@ -1185,6 +1193,7 @@ const Painter = struct {
     }
 
     fn scrollbar(p: *Painter, r: dl.Region, index: u32) Error!void {
+        if (p.o.still) return;
         const w = p.windowRect(r);
         const track = Rect.init(w.x + 8, w.bottom() - 11, @max(0, w.w - 16), 10);
         const thumb = thumbWidth(r, track.w);
@@ -1207,6 +1216,7 @@ const Painter = struct {
     const BUTTON = 26;
 
     fn tool(p: *Painter, box: Rect, which: Icon, action: Action, role: Role, label: []const u8, r: dl.Region, index: u32, on: ?bool) Error!void {
+        if (p.o.still) return;
         const at = p.lay.doc.blocks[r.block].src_start;
         const id = idOf(action, at, 0);
         const done = p.o.done == id;
@@ -1242,6 +1252,7 @@ const Painter = struct {
     }
 
     fn codeFooter(p: *Painter, r: dl.Region, index: u32, box: Rect) Error!void {
+        if (p.o.still) return;
         const h = p.lay.o.theme.code_footer;
         const foot = Rect.init(box.x, box.bottom() - h, box.w, h);
         const more = r.hidden > 0;
@@ -1267,6 +1278,7 @@ const Painter = struct {
 
     /// Buttons over a table's corner, while the pointer is on the table.
     fn tableTools(p: *Painter, r: dl.Region, index: u32, box: Rect) Error!void {
+        if (p.o.still) return;
         const at = p.lay.doc.blocks[r.block].src_start;
         const tools = [_]struct { Icon, Action, []const u8 }{
             .{ .copy, .copy_table, "Copy table" },

@@ -202,6 +202,28 @@ const PICTURE = emoji_png.SIDE;
 
 pub const Family = enum(u2) { interface, heading, code };
 /// A font file in memory; the bytes must stay in place while it is used.
+/// Where a glyph goes, in logical pixels, for writers of files: they place
+/// letters themselves instead of drawing pixels.
+pub const Placed = struct {
+    /// Commands of the list before this one.
+    after: usize,
+    face: u8,
+    glyph: u16,
+    /// The character it stands for; 0 for further glyphs of the same one.
+    cp: u32,
+    x: f32,
+    y: f32,
+    size: f32,
+    slant: bool,
+    color: Color,
+    clip: canvas.Rect,
+    /// A space: it has no shape.
+    blank: bool = false,
+    /// The file of the face when it came with the kit: free to embed.
+    font: ?*const Face = null,
+};
+pub const Sink = struct { ctx: *anyopaque, take: *const fn (ctx: *anyopaque, g: Placed) void };
+
 pub const FontFile = struct { bytes: []const u8, index: u32 = 0 };
 
 const Kind = enum(u2) { glyph, color, picture, box };
@@ -278,6 +300,8 @@ pub const System = struct {
     /// Counts changes of family: widths measured before are out of date.
     fonts: u32,
     system: sysfonts.Set,
+    /// Set: glyphs are handed over instead of being rasterised.
+    sink: ?Sink,
     atlas: canvas.Atlas,
     ras: raster.Raster,
     lookups: [LOOKUPS]LookupEntry,
@@ -322,6 +346,7 @@ pub const System = struct {
     /// Make a System ready, in place (it is far too large for a stack).
     pub fn init(t: *System) Error!void {
         t.system = .{};
+        t.sink = null;
         t.chosen = @splat(false);
         t.smooth = true;
         t.fonts = 0;
@@ -1249,6 +1274,7 @@ pub const System = struct {
         const clip = l.clipRect();
         const slack = style.size * 2;
         if (baseline + slack < clip.y or baseline - slack > clip.bottom()) return;
+        if (t.sink) |sink| return t.hand(sink, l, x, baseline, style, color);
         var n: usize = 0;
         for (t.vis[0..t.n_vis]) |v| {
             const c = &t.clusters[v.c];
@@ -1282,6 +1308,53 @@ pub const System = struct {
             }
         }
         try l.glyphRun(t.quads[0..n], color);
+    }
+
+    fn hand(t: *System, sink: Sink, l: *canvas.List, x: f32, baseline: f32, style: Style, color: Color) void {
+        const of = struct {
+            fn font(s: *System, id: u8) ?*const Face {
+                if (id >= bundled.len or s.faces[id].font.data.ptr != bundled[id].ptr) return null;
+                return &s.faces[id];
+            }
+        }.font;
+        var one: Placed = .{ .after = l.n_cmds, .face = 0, .glyph = 0, .cp = 0, .x = 0, .y = baseline, .size = style.size, .slant = style.italic, .color = color, .clip = l.clipRect() };
+        for (t.vis[0..t.n_vis]) |v| {
+            const c = &t.clusters[v.c];
+            if (c.n == 0) {
+                const p = t.pick(style, ' ');
+                one.face = p.face;
+                one.glyph = p.glyph;
+                one.cp = ' ';
+                one.x = x + v.x;
+                one.y = baseline;
+                one.blank = true;
+                one.font = of(t, p.face);
+                sink.take(sink.ctx, one);
+                one.blank = false;
+                continue;
+            }
+            for (t.items[c.first..][0..c.n], 0..) |item, k| {
+                if (item.kind != .glyph and item.kind != .color) continue;
+                one.face = item.face;
+                one.glyph = @intCast(item.code);
+                one.cp = if (k == 0) c.first_cp else 0;
+                one.x = x + v.x + item.x;
+                one.y = baseline + item.y;
+                one.font = of(t, item.face);
+                one.slant = style.italic and !(item.face >= 9 and item.face <= 10);
+                sink.take(sink.ctx, one);
+            }
+        }
+    }
+    /// The shape of a glyph that was handed over, for one that can not be
+    /// embedded: at `size` pixels, y down, from (0, 0).
+    pub fn shapeOf(t: *System, face: u8, id: u16, size: f32, slant: bool) *const raster.Path {
+        const path = &t.ras.path;
+        path.reset();
+        const f = t.faceOf(face);
+        const k = size / f.em();
+        f.outline(id, path, .{ .a = k, .c = if (slant) k * 0.2 else 0, .d = -k });
+        return path;
     }
 
     // ── Rasterising ─────────────────────────────────────────────────────────
