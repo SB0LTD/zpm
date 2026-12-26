@@ -417,6 +417,9 @@ const View = struct {
 };
 
 pub fn graph(ui: *Ui, rect: Rect, key: []const u8, s: *GraphState, nodes: []GraphNode, links: []GraphLink, o: GraphOptions) GraphEvent {
+    // (it reads from left to right in every language)
+    const own = ui.island(rect);
+    defer ui.mainland(own);
     ui.push(key);
     defer ui.pop();
     var v: View = .{ .ui = ui, .rect = rect, .s = s, .nodes = nodes, .links = links, .o = o };

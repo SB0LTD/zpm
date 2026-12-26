@@ -330,6 +330,14 @@ pub const System = struct {
     cache: [CACHE]Cached,
     /// Tab stops, in widths of a space.
     tab_width: f32,
+    /// Another language for the program's own words: given a text, what is
+    /// shown for it (the same text when there is nothing else). Whatever
+    /// measures, wraps and draws asks it, so that all of them agree; what a
+    /// screen reader or a test is told stays as it was written.
+    words: ?*const fn (str: []const u8) []const u8,
+    /// The list is turned round afterwards (canvas.turnRound): a line begins
+    /// at the left whatever its script, as that will be the right.
+    turned: bool,
     /// How many characters were drawn as boxes, and the last of them.
     missing: u64,
     last_missing: u32,
@@ -381,6 +389,8 @@ pub const System = struct {
         @memset(&t.kerns, .{});
         @memset(&t.cache, .{});
         t.tab_width = 4;
+        t.words = null;
+        t.turned = false;
         t.missing = 0;
         t.last_missing = 0;
         t.n_clusters = 0;
@@ -1005,8 +1015,14 @@ pub const System = struct {
 
     // ── Measuring ───────────────────────────────────────────────────────────
 
+    /// What is shown for `str`.
+    pub fn shownFor(t: *const System, str: []const u8) []const u8 {
+        return if (t.words) |f| f(str) else str;
+    }
+
     /// The width of `str` on one line.
-    pub fn measure(t: *System, str: []const u8, style: Style) f32 {
+    pub fn measure(t: *System, str_: []const u8, style: Style) f32 {
+        const str = t.shownFor(str_);
         var at: usize = 0;
         var x: f32 = 0;
         while (at < str.len) {
@@ -1028,7 +1044,7 @@ pub const System = struct {
     /// Every newline starts a line, also at the very end. Other text calls
     /// may come in between.
     pub fn wrapper(t: *System, str: []const u8, style: Style, max_w: f32) Wrapper {
-        return .{ .t = t, .str = str, .style = style, .max_w = max_w };
+        return .{ .t = t, .str = t.shownFor(str), .style = style, .max_w = max_w };
     }
 
     pub const Wrapper = struct {
@@ -1126,7 +1142,8 @@ pub const System = struct {
 
     /// How much of the start of `str` fits in `max_w`, with room for "…"
     /// when it is cut. A newline cuts too.
-    pub fn fit(t: *System, str: []const u8, style: Style, max_w: f32) Fit {
+    pub fn fit(t: *System, str_: []const u8, style: Style, max_w: f32) Fit {
+        const str = t.shownFor(str_);
         const one = std.mem.indexOfScalar(u8, str, '\n') orelse str.len;
         const room = max_w - t.measure("…", style);
         var at: usize = 0;
@@ -1257,12 +1274,16 @@ pub const System = struct {
 
     /// Draw `str` as one line from `x`, its baseline at `baseline`; returns
     /// its width.
-    pub fn draw(t: *System, l: *canvas.List, x: f32, baseline: f32, str: []const u8, style: Style, color: Color) Error!f32 {
+    pub fn draw(t: *System, l: *canvas.List, x: f32, baseline: f32, str_: []const u8, style: Style, color: Color) Error!f32 {
+        const str = t.shownFor(str_);
         return t.drawLine(l, x, baseline, str, .{ 0, str.len }, style, color);
     }
 
     /// Draw line `line` of `str` from `x`; returns its width.
-    pub fn drawLine(t: *System, l: *canvas.List, x: f32, baseline: f32, str: []const u8, line: [2]usize, style: Style, color: Color) Error!f32 {
+    pub fn drawLine(t: *System, l: *canvas.List, x: f32, baseline: f32, str_: []const u8, line_: [2]usize, style: Style, color: Color) Error!f32 {
+        const str = t.shownFor(str_);
+        // (a line comes from `wrap`, which saw the same text)
+        const line = [2]usize{ @min(line_[0], str.len), @min(line_[1], str.len) };
         const laid = try t.layout(str, line, style);
         try t.render(l, x, baseline, str, style, color);
         return laid.width;
@@ -1270,7 +1291,8 @@ pub const System = struct {
 
     /// Where a line starts when it is aligned in [x, x + w]: pass it to
     /// drawLine, and add it to carets, selections and clicks.
-    pub fn lineX(t: *System, str: []const u8, line: Line, style: Style, x: f32, w: f32, how: Align) Error!f32 {
+    pub fn lineX(t: *System, str_: []const u8, line: Line, style: Style, x: f32, w: f32, how: Align) Error!f32 {
+        const str = t.shownFor(str_);
         const laid = try t.layout(str, line.range(), style);
         // Trailing blanks hang outside: on the right, or on the left of a
         // right-to-left line.
@@ -1278,7 +1300,7 @@ pub const System = struct {
         const left = x - if (laid.rtl) hang else 0;
         return switch (how) {
             .left => left,
-            .start => if (laid.rtl) x + w - laid.width else x,
+            .start => if (t.turned) left else if (laid.rtl) x + w - laid.width else x,
             .center => left + (w - line.width) / 2,
             .right => left + w - line.width,
         };
@@ -1297,7 +1319,8 @@ pub const System = struct {
 
     /// One line of `str` inside `r`, centred from top to bottom, cut with
     /// "…" when it is too wide.
-    pub fn label(t: *System, l: *canvas.List, r: canvas.Rect, str: []const u8, style: Style, color: Color, how: Align) Error!void {
+    pub fn label(t: *System, l: *canvas.List, r: canvas.Rect, str_: []const u8, style: Style, color: Color, how: Align) Error!void {
+        const str = t.shownFor(str_);
         const m = t.metrics(style);
         const base = r.y + (r.h + m.cap_height) / 2;
         const f = t.fit(str, style, r.w);
@@ -1307,10 +1330,13 @@ pub const System = struct {
         const w = laid.width + dots;
         const x = switch (how) {
             .left => r.x,
-            .start => if (laid.rtl) r.right() - w else r.x,
+            .start => if (laid.rtl and !t.turned) r.right() - w else r.x,
             .center => r.x + (r.w - w) / 2,
             .right => r.right() - w,
         };
+        // (the dots stay at the end of the words)
+        const own = f.cut and l.enterIsland(x, w);
+        defer l.leaveIsland(own);
         _ = try t.drawLine(l, if (laid.rtl) x + dots else x, base, str, line, style, color);
         if (f.cut) _ = try t.draw(l, if (laid.rtl) x else x + laid.width, base, "…", style, color);
     }

@@ -927,7 +927,8 @@ test "toasts come, act, and go; time stops under the pointer" {
     try equal(@as(usize, 0), Over.toasts.n);
     try Over.toasts.push(Rig.now, "Look at me.", .{});
     try send(&.{});
-    try moveTo(500, 470);
+    const there = try center("toasts/3/close");
+    try moveTo(there.x - 30, there.y);
     for (0..10) |_| try wait(1000);
     try equal(@as(usize, 1), Over.toasts.n);
     try moveTo(10, 10);
@@ -1625,4 +1626,142 @@ test "random events never break a page" {
             for (&Gallery.s.text) |*b| try expect(std.unicode.utf8ValidateSlice(b.text()));
         }
     }
+}
+
+// ── From right to left, and other words ─────────────────────────────────────
+
+const Turned = struct {
+    var clicks: usize = 0;
+    var back: usize = 0;
+    var field: w.EditBuf(64) = .{};
+    var mark: f32 = 0;
+
+    fn page(ui: *Ui) void {
+        if (ui.button(Rect.init(10, 10, 100, 30), "go", "Go", .{})) clicks += 1;
+        if (ui.button(Rect.init(120, 10, 100, 30), "back", "Back", .{})) back += 1;
+        _ = ui.textField(Rect.init(10, 60, 200, 30), "name", field.ref(), .{ .name = "Name" });
+        ui.label(Rect.init(10, 100, 200, 20), "Name", .{});
+        const own = ui.island(Rect.init(300, 100, 100, 100));
+        defer ui.mainland(own);
+        ui.ok(ui.list.rect(Rect.init(300, 150, 7, 7), .{ 1, 0, 0, 1 }));
+        const i = ui.interact(Rect.init(300, 100, 100, 100), "place", .{ .label = "A place" });
+        if (i.pressed) mark = ui.mouse.x - 300;
+    }
+    fn click(x: f32, y: f32) !void {
+        try send(&.{ .{ .mouse_move = .{ .x = x, .y = y } }, .{ .mouse_down = .{ .x = x, .y = y, .button = .left, .clicks = 1 } }, .{ .mouse_up = .{ .x = x, .y = y, .button = .left, .clicks = 1 } } });
+    }
+};
+
+test "from right to left the window is turned round, and the pointer meets what is seen" {
+    try start(Turned.page);
+    Turned.clicks = 0;
+    Turned.back = 0;
+    Turned.field = .{};
+    Rig.ui.mirror = true;
+    try send(&.{});
+    // The buttons change their sides, and so does their order.
+    try equal(490, (try get("go")).rect.x);
+    try equal(380, (try get("back")).rect.x);
+    try Turned.click(540, 25);
+    try equal(1, Turned.clicks);
+    try equal(0, Turned.back);
+    // A line of text ends at the right, and its letters are as ever.
+    var right: f32 = 0;
+    for (Rig.st.cmds[0..Rig.cmds]) |c| if (c.kind == .glyphs and c.box.y > 98 and c.box.y < 122) {
+        right = @max(right, c.box.x + c.box.w);
+    };
+    try expect(right > 585 and right <= 591);
+    // An island moves as a whole: its left is left.
+    try equal(200, (try get("place")).rect.x);
+    var seen = false;
+    for (Rig.st.cmds[0..Rig.cmds]) |c| if (c.kind == .fill and c.box.w == 7) {
+        try equal(200, c.box.x);
+        seen = true;
+    };
+    try expect(seen);
+    try Turned.click(230, 130);
+    try equal(30, Turned.mark);
+    // Writing: the start of the words is still at their left.
+    try Turned.click(500, 75);
+    try send(&.{.{ .text = "abc" }});
+    try Turned.click((try get("name/text")).rect.x + 9, 75);
+    try send(&.{.{ .text = "x" }});
+    try string("xabc", Turned.field.text());
+    Rig.ui.mirror = false;
+    try send(&.{});
+    try equal(10, (try get("go")).rect.x);
+}
+
+test "other words are drawn, and the element keeps its own" {
+    const T = struct {
+        fn other(s: []const u8) []const u8 {
+            return if (std.mem.eql(u8, s, "Go")) "Weitergehen" else s;
+        }
+    };
+    try start(Turned.page);
+    const short = Rig.ui.buttonWidth("Go", false);
+    Rig.sys.words = T.other;
+    defer Rig.sys.words = null;
+    try send(&.{});
+    try expect(Rig.ui.buttonWidth("Go", false) > short + 20);
+    try string("Go", (try get("go")).label);
+}
+
+const Asked = struct {
+    var open = false;
+    var below: usize = 0;
+
+    /// Asked for only while it is open, as many pages do.
+    fn page(ui: *Ui) void {
+        if (ui.button(Rect.init(10, 10, 100, 30), "ask", "Ask", .{})) open = true;
+        _ = ui.menuButton(Rect.init(10, 60, 100, 30), "more", "More", &.{.{ .id = 1, .label = "One" }}, .{});
+        if (ui.takeKey(.{}, .escape)) below += 1;
+        if (!open) return;
+        const d = ui.dialog("question", &open, .{ .title = "Question", .width = 300, .height = 200 }) orelse return;
+        defer d.end();
+        if (ui.button(Rect.init(d.footer.x, d.footer.y, 80, d.footer.h), "no", "No", .{})) open = false;
+    }
+    fn click(path: []const u8) !void {
+        const r = (try get(path)).rect;
+        try Turned.click(r.x + r.w / 2, r.y + r.h / 2);
+    }
+};
+
+test "a dialog that its own button closed opens again at once" {
+    try start(Asked.page);
+    Asked.open = false;
+    for (0..3) |_| {
+        try Asked.click("ask");
+        try expect(Asked.open);
+        Rig.now += 300;
+        try Asked.click("question/no");
+        try expect(!Asked.open);
+        try expect(Rig.ui.find("question/no") == null);
+    }
+}
+
+test "a dialog that the page closed from outside opens again at once" {
+    try start(Asked.page);
+    for (0..3) |_| {
+        Asked.open = true;
+        try send(&.{});
+        try expect(Rig.ui.find("question/no") != null);
+        Asked.open = false;
+        try send(&.{});
+        try expect(Rig.ui.find("question/no") == null);
+        try send(&.{});
+    }
+}
+
+test "Escape closes the menu and is not for the page below" {
+    try start(Asked.page);
+    Asked.open = false;
+    Asked.below = 0;
+    try Asked.click("more/button");
+    try expect(Rig.ui.n_overlays == 1);
+    try key(.escape);
+    try expect(Rig.ui.n_overlays == 0);
+    try equal(0, Asked.below);
+    try key(.escape);
+    try equal(1, Asked.below);
 }

@@ -550,7 +550,9 @@ fn edit(ui: *Ui, rect: Rect, key: []const u8, e_: Ref, o: EditOptions, multi: bo
     const was = st.version;
     const refused = st.refused;
     if (i.enabled) {
+        const own = ui.island(inner);
         mouse(view, i, o);
+        ui.mainland(own);
         if (i.focused) r.submitted = keysOf(view, o);
         if (menuOf(view, i, o)) r.changed = true;
     }
@@ -977,6 +979,9 @@ fn menuOf(v: View, i: ui_mod.Inter, o: EditOptions) bool {
 
 fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
     const ui = v.ui;
+    // What is written keeps its left and right.
+    const own = ui.island(v.inner);
+    defer ui.mainland(own);
     const e = v.e;
     const st = e.st;
     const t = ui.theme;
@@ -1072,7 +1077,7 @@ fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
         const cx = std.math.clamp(v.caretX(row, st.caret), in.x - 1, in.right());
         const cy = y0 + v.g.lead * @as(f32, @floatFromInt(row));
         const box = Rect.init(cx - 0.5, cy + 2, 1.5, v.g.lead - 4);
-        ui.out.ime = if (o.read_only) null else box;
+        ui.out.ime = if (o.read_only) null else ui.outward(box);
         // On for half a second, off for half a second, from the last move.
         const phase = (ui.now -| st.moved) % 1060;
         if (!t.motion or phase < 530) ui.ok(ui.list.rect(box, if (t.options.mode == .contrast) t.text else t.focus));

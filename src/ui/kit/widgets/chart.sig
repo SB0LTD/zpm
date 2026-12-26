@@ -66,6 +66,9 @@ pub const ChartOptions = struct {
 /// double click shows everything. Any number of points: at most two per
 /// pixel are drawn, and extremes always show.
 pub fn chart(ui: *Ui, rect: Rect, key: []const u8, name: []const u8, st: *ChartState, series: []const Series, o: ChartOptions) void {
+    // (it reads from left to right in every language)
+    const own = ui.island(rect);
+    defer ui.mainland(own);
     std.debug.assert(series.len <= MAX_SERIES);
     ui.push(key);
     defer ui.pop();

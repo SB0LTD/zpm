@@ -159,6 +159,8 @@ pub const Cmd = struct {
     image: ImageId = .none,
     first: u32 = 0,
     count: u32 = 0,
+    /// What it moves with when the list is turned round (0: turned itself).
+    island: u16 = 0,
 };
 
 /// A clip as commands refer to it: whole device pixels, and the innermost
@@ -170,6 +172,7 @@ pub const Clip = struct {
     y1: i32,
     round: Rect = .{},
     radius: f32 = 0,
+    island: u16 = 0,
 
     pub fn empty(c: Clip) bool {
         return c.x1 <= c.x0 or c.y1 <= c.y0;
@@ -196,7 +199,7 @@ const LIMIT: f32 = 1_000_000;
 
 /// The arrays a list records into. `Storage(.{})` is what one window needs;
 /// keep it in static storage.
-pub const Caps = struct { cmds: usize = 16384, glyphs: usize = 65536, points: usize = 32768, clips: usize = 2048 };
+pub const Caps = struct { cmds: usize = 16384, glyphs: usize = 65536, points: usize = 32768, clips: usize = 2048, islands: usize = 4096 };
 
 pub fn Storage(comptime caps: Caps) type {
     return struct {
@@ -204,10 +207,11 @@ pub fn Storage(comptime caps: Caps) type {
         glyphs: [caps.glyphs]Glyph = undefined,
         points: [caps.points]Vec2 = undefined,
         clips: [caps.clips]Clip = undefined,
+        islands: [caps.islands][2]f32 = undefined,
 
         /// A list over this storage; call `begin` on it before drawing.
         pub fn list(s: *@This()) List {
-            return .{ .cmds = &s.cmds, .glyphs = &s.glyphs, .points = &s.points, .clips = &s.clips };
+            return .{ .cmds = &s.cmds, .glyphs = &s.glyphs, .points = &s.points, .clips = &s.clips, .islands = &s.islands };
         }
     };
 }
@@ -217,6 +221,14 @@ pub const List = struct {
     glyphs: []Glyph,
     points: []Vec2,
     clips: []Clip,
+    /// From where to where each island reaches, in device pixels.
+    islands: [][2]f32 = &.{},
+    n_islands: usize = 0,
+    /// The one that is drawn on now; 0: none.
+    island: u16 = 0,
+    /// It will be turned round (left to right) when it is finished: for
+    /// interfaces in Arabic, Hebrew and Persian.
+    mirror: bool = false,
     n_cmds: usize = 0,
     n_glyphs: usize = 0,
     n_points: usize = 0,
@@ -243,6 +255,10 @@ pub const List = struct {
         l.n_glyphs = 0;
         l.n_points = 0;
         l.n_clips = 0;
+        // (number 0 stands for no island)
+        l.n_islands = 0;
+        l.island = 0;
+        l.mirror = false;
         l.scale = if (scale > 0) scale else 1;
         l.width = w;
         l.height = h;
@@ -266,6 +282,87 @@ pub const List = struct {
     /// The target in logical pixels.
     pub fn size(l: *const List) Vec2 {
         return .{ .x = @as(f32, @floatFromInt(l.width)) / l.scale, .y = @as(f32, @floatFromInt(l.height)) / l.scale };
+    }
+
+    // ── From right to left ──────────────────────────────────────────────────
+
+    /// What is drawn from here to `leaveIsland` keeps its left and right when
+    /// the list is turned round, and moves as a whole: the letters of a
+    /// line, a picture's parts, a curve. True: it began here. Inside another
+    /// one, and in a list that is not turned, nothing happens.
+    pub fn enterIsland(l: *List, x: f32, w: f32) bool {
+        if (!l.mirror or l.island != 0 or l.n_islands + 1 >= l.islands.len) return false;
+        l.n_islands += 1;
+        l.islands[l.n_islands] = .{ clampDev(x * l.scale), clampDev((x + w) * l.scale) };
+        l.island = @intCast(l.n_islands);
+        return true;
+    }
+    pub fn leaveIsland(l: *List, entered: bool) void {
+        if (entered) l.island = 0;
+    }
+    /// How far an island moves, in whole device pixels.
+    pub fn driftOf(l: *const List, island: u16) f32 {
+        const a = l.islands[island];
+        return @round(@as(f32, @floatFromInt(l.width)) - a[0] - a[1]);
+    }
+    /// Left to right, all that was recorded. Lines of text move and are not
+    /// turned; so do the islands.
+    pub fn turnRound(l: *List) void {
+        const wide: f32 = @floatFromInt(l.width);
+        for (l.clips[0..l.n_clips]) |*c| {
+            if (c.island != 0) {
+                const by = l.driftOf(c.island);
+                c.x0 += @intFromFloat(by);
+                c.x1 += @intFromFloat(by);
+                c.round.x += by;
+                continue;
+            }
+            const x0 = c.x0;
+            const w: i32 = @intFromFloat(@min(wide, 1_000_000));
+            c.x0 = w - c.x1;
+            c.x1 = w - x0;
+            c.round.x = wide - c.round.x - c.round.w;
+        }
+        for (l.cmds[0..l.n_cmds]) |*c| {
+            if (c.island != 0 or c.kind == .glyphs) {
+                const by = if (c.island != 0) l.driftOf(c.island) else @round(wide - 2 * c.box.x - c.box.w);
+                c.box.x += by;
+                switch (c.kind) {
+                    .glyphs => for (l.glyphs[c.first..][0..c.count]) |*g| {
+                        g.x += @intFromFloat(by);
+                    },
+                    .polyline, .triangle => for (l.points[c.first..][0..if (c.kind == .triangle) 3 else c.count]) |*p| {
+                        p.x += by;
+                    },
+                    .image => {},
+                    else => {
+                        c.axis[0] += by;
+                        c.axis[2] += by;
+                    },
+                }
+                continue;
+            }
+            c.box.x = wide - c.box.x - c.box.w;
+            c.radii = .{ c.radii[1], c.radii[0], c.radii[3], c.radii[2] };
+            switch (c.kind) {
+                .polyline, .triangle => for (l.points[c.first..][0..if (c.kind == .triangle) 3 else c.count]) |*p| {
+                    p.x = wide - p.x;
+                },
+                // (a part of the picture, not a place)
+                .image => {},
+                // The box that throws it: from left to right again.
+                .shadow => {
+                    const x0 = c.axis[0];
+                    c.axis[0] = wide - c.axis[2];
+                    c.axis[2] = wide - x0;
+                },
+                else => {
+                    c.axis[0] = wide - c.axis[0];
+                    c.axis[2] = wide - c.axis[2];
+                },
+            }
+        }
+        l.mirror = false;
     }
 
     // ── Clips and alpha ─────────────────────────────────────────────────────
@@ -304,6 +401,7 @@ pub const List = struct {
             .y1 = @min(outer.y1, @as(i32, @intFromFloat(@round(d.y + d.h)))),
             .round = outer.round,
             .radius = outer.radius,
+            .island = l.island,
         };
         if (radius > 0) {
             c.round = snapBox(d);
@@ -590,6 +688,7 @@ pub const List = struct {
         l.cmds[l.n_cmds] = cmd;
         l.cmds[l.n_cmds].alpha = a;
         l.cmds[l.n_cmds].clip = l.clip_stack[l.clip_depth];
+        l.cmds[l.n_cmds].island = l.island;
         l.n_cmds += 1;
     }
 

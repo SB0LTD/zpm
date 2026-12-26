@@ -280,9 +280,21 @@ fn number(comptime s: []const u8) f32 {
     return if (neg) -whole else whole;
 }
 
+/// Whether it says left or right itself.
+fn pointing(which: Icon) bool {
+    return switch (which) {
+        .arrow_left, .arrow_right, .chevron_left, .chevron_right, .sidebar, .list, .undo, .redo, .reply, .send, .login, .logout => true,
+        else => false,
+    };
+}
+
 /// Draw an icon in the square of side `size` at (x, y).
 pub fn draw(l: *canvas.List, which: Icon, x: f32, y: f32, size: f32, color: canvas.Color) canvas.Error!void {
     if (!l.visible(canvas.Rect.init(x, y, size, size))) return;
+    // Turned round, a sign stays as it is; one that points to a side points
+    // to the other.
+    const own = !pointing(which) and l.enterIsland(x, size);
+    defer l.leaveIsland(own);
     const k = size / 24;
     // Thinner lines for large icons, never under a pixel and a bit.
     const width = @max(1.25 / l.scale, @min(size * 0.075, 0.9 + size * 0.03));

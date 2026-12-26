@@ -78,6 +78,8 @@ pub const Element = struct {
     checked: ?bool,
     expanded: ?bool,
     layer: u8,
+    /// Of the canvas: what it moves with when the window is turned round.
+    island: u16 = 0,
 };
 
 /// Same names and order as app_window.Cursor: convert with @enumFromInt.
@@ -145,7 +147,9 @@ const Overlay = struct {
 
 const Stop = struct { id: Id, layer: u8, last: bool = false };
 const Segment = struct { start: usize, end: usize, layer: u8 };
-const Saved = struct { layer: u8, alpha: f32, alpha_depth: usize };
+const Saved = struct { layer: u8, alpha: f32, alpha_depth: usize, isle: ?Isle = null, number: u16 = 0 };
+/// From where to where a part reaches that is not turned round.
+const Isle = struct { a: f32, b: f32 };
 
 pub const Spec = struct {
     role: Role = .button,
@@ -210,6 +214,14 @@ pub const Ui = struct {
     /// Set by the application: which bytes of a text are spelled wrong, in
     /// order. Asked for the text area that has the focus.
     spell: ?Spell = null,
+    /// Set by the application: the interface is for a language written from
+    /// right to left. Pages are drawn as ever, from left to right; `end`
+    /// turns the finished window round, and `begin` the pointer to match.
+    /// Whatever must keep its left and right (a picture that is painted on,
+    /// a curve, code) is drawn inside `island`.
+    mirror: bool,
+    isle: ?Isle,
+    turned_events: [MAX_BATCH]Event,
     /// Milliseconds since the frame before, at most 100.
     dt: f32,
     frame: u32,
@@ -314,6 +326,8 @@ pub const Ui = struct {
         ui.* = undefined;
         ui.now = 0;
         ui.spell = null;
+        ui.mirror = false;
+        ui.isle = null;
         ui.frame = 0;
         ui.failure = null;
         ui.duplicate = null;
@@ -378,7 +392,10 @@ pub const Ui = struct {
         ui.now = now;
         ui.frame +%= 1;
         ui.window = Rect.init(0, 0, size.x, size.y);
-        ui.events = events[0..n];
+        ui.isle = null;
+        list.mirror = ui.mirror;
+        sys.turned = ui.mirror;
+        ui.events = if (ui.mirror) ui.turnEvents(events[0..n]) else events[0..n];
         ui.used = @splat(false);
         ui.out = .{};
         ui.failure = null;
@@ -410,6 +427,75 @@ pub const Ui = struct {
         for (ui.events, 0..) |e, i| ui.take(e, i);
         ui.point();
         return events[n..];
+    }
+
+    fn turnEvents(ui: *Ui, events: []const Event) []const Event {
+        for (events, ui.turned_events[0..events.len]) |e, *o| {
+            o.* = e;
+            switch (o.*) {
+                inline .mouse_move, .mouse_down, .mouse_up, .drop => |*m| m.x = ui.window.w - m.x,
+                .wheel => |*m| {
+                    m.x = ui.window.w - m.x;
+                    m.dx = -m.dx;
+                },
+                else => {},
+            }
+        }
+        return ui.turned_events[0..events.len];
+    }
+
+    /// What is drawn in `r` until `mainland` keeps its left and right when
+    /// the window is turned round, and the pointer is given for it. Nothing
+    /// happens unless it is turned, and inside another one.
+    pub fn island(ui: *Ui, r: Rect) bool {
+        if (!ui.mirror or ui.isle != null or !ui.list.enterIsland(r.x, r.w)) return false;
+        ui.isle = .{ .a = r.x, .b = r.right() };
+        ui.sys.turned = false;
+        ui.turnPointer(ui.isle.?);
+        return true;
+    }
+    pub fn mainland(ui: *Ui, entered: bool) void {
+        if (!entered) return;
+        ui.turnPointer(ui.isle.?);
+        ui.isle = null;
+        ui.sys.turned = true;
+        ui.list.leaveIsland(true);
+    }
+    fn turnPointer(ui: *Ui, i: Isle) void {
+        ui.mouse.x = i.a + i.b - ui.mouse.x;
+        ui.press_at.x = i.a + i.b - ui.press_at.x;
+    }
+    /// The x of an event, as the island that is drawn on now has it.
+    pub fn inner(ui: *const Ui, x: f32) f32 {
+        return if (ui.isle) |i| i.a + i.b - x else x;
+    }
+    /// A place on the island as the rest of the window has it.
+    pub fn outward(ui: *const Ui, r: Rect) Rect {
+        const i = ui.isle orelse return r;
+        return Rect.init(i.a + i.b - r.right(), r.y, r.w, r.h);
+    }
+    /// The same for a menu or a popover that was opened from an island and
+    /// is drawn above it.
+    pub fn anchorOf(ui: *const Ui, r: Rect) Rect {
+        if (ui.isle != null or ui.n_saved == 0) return r;
+        const i = ui.saved[ui.n_saved - 1].isle orelse return r;
+        return Rect.init(i.a + i.b - r.right(), r.y, r.w, r.h);
+    }
+    /// The window from right to left: what was drawn, the elements, where
+    /// typed text goes, and the arrow.
+    fn turnRound(ui: *Ui) void {
+        const l = ui.list;
+        for (ui.elements_buf[0..ui.n_elements]) |*e| {
+            if (e.island != 0) e.rect.x += l.driftOf(e.island) / l.scale else e.rect.x = ui.window.w - e.rect.right();
+        }
+        if (ui.out.ime) |*r| r.x = ui.window.w - r.right();
+        ui.out.cursor = switch (ui.out.cursor) {
+            .resize_nwse => .resize_nesw,
+            .resize_nesw => .resize_nwse,
+            else => |c| c,
+        };
+        l.turnRound();
+        ui.sys.turned = false;
     }
 
     fn endsBatch(e: Event) bool {
@@ -577,6 +663,7 @@ pub const Ui = struct {
         if (ui.focus != 0 and !ui.focus_seen and ui.focus_frame != ui.frame) ui.focus = 0;
         ui.segments[ui.n_segments - 1].end = ui.list.n_cmds;
         ui.stack();
+        if (ui.mirror) ui.turnRound();
         ui.side ^= 1;
         ui.n_hits[ui.side] = 0;
         if (ui.failure) |e| return e;
@@ -818,6 +905,7 @@ pub const Ui = struct {
             .checked = spec.checked,
             .expanded = spec.expanded,
             .layer = ui.layer,
+            .island = ui.list.island,
         };
         ui.n_elements += 1;
     }
@@ -843,6 +931,7 @@ pub const Ui = struct {
         const n = &ui.n_hits[ui.side];
         if (n.* == MAX_ELEMENTS) return ui.fail(error.ElementsFull);
         ui.hits[ui.side][n.*] = h;
+        ui.hits[ui.side][n.*].rect = ui.outward(h.rect);
         n.* += 1;
     }
 
@@ -863,6 +952,13 @@ pub const Ui = struct {
         @memcpy(out, s);
         ui.n_chars += s.len;
         return out;
+    }
+
+    /// A text to be drawn later in the frame: a copy, or the text itself
+    /// when it is one of the program's own, which has another language.
+    fn keptText(ui: *Ui, s: []const u8) []const u8 {
+        const other = ui.sys.shownFor(s);
+        return if (other.ptr != s.ptr) other else ui.string(s);
     }
 
     /// Format a string that lasts until the next `begin`.
@@ -900,7 +996,8 @@ pub const Ui = struct {
 
     /// The wheel's notches for `me` this frame.
     pub fn wheelOf(ui: *const Ui, me: Id) Vec2 {
-        return if (ui.wheel_id == me) ui.wheel else .{ .x = 0, .y = 0 };
+        if (ui.wheel_id != me) return .{ .x = 0, .y = 0 };
+        return if (ui.isle != null) .{ .x = -ui.wheel.x, .y = ui.wheel.y } else ui.wheel;
     }
 
     // ── Keys and focus ──────────────────────────────────────────────────────
@@ -915,7 +1012,20 @@ pub const Ui = struct {
         return ui.takeKey(mods, k);
     }
 
+    /// Take one press of a key, whoever has the focus. Escape is only for
+    /// what lies on top: with a menu open, not for the page below it.
     pub fn takeKey(ui: *Ui, mods: Mods, k: Key) bool {
+        if (k == .escape and ui.layer < ui.trapLayer()) return false;
+        return ui.takeAny(mods, k);
+    }
+    fn takeAny(ui: *Ui, mods: Mods, k_: Key) bool {
+        // Turned round, the next tab or the inner menu lies to the left.
+        // (Text fields look at the events themselves.)
+        const k: Key = if (!ui.mirror or ui.isle != null or mods.ctrl or mods.alt) k_ else switch (k_) {
+            .left => .right,
+            .right => .left,
+            else => k_,
+        };
         for (ui.events, 0..) |e, i| {
             if (ui.used[i] or e != .key_down) continue;
             if (!e.key_down.is(mods, k)) continue;
@@ -992,7 +1102,7 @@ pub const Ui = struct {
     }
 
     fn leaveKeys(ui: *Ui) void {
-        if (ui.takeKey(.{}, .escape)) {
+        if (ui.takeAny(.{}, .escape)) {
             if (ui.n_overlays > 0) {
                 const o = &ui.overlays[ui.n_overlays - 1];
                 if (o.escape) o.closing = true;
@@ -1185,7 +1295,14 @@ pub const Ui = struct {
             ui.fail(e);
             return false;
         };
-        ui.saved[ui.n_saved] = .{ .layer = ui.layer, .alpha = ui.list.alpha, .alpha_depth = ui.list.alpha_depth };
+        ui.saved[ui.n_saved] = .{ .layer = ui.layer, .alpha = ui.list.alpha, .alpha_depth = ui.list.alpha_depth, .isle = ui.isle, .number = ui.list.island };
+        // What lies above an island belongs to the window again.
+        if (ui.isle != null) {
+            ui.turnPointer(ui.isle.?);
+            ui.isle = null;
+            ui.sys.turned = true;
+            ui.list.island = 0;
+        }
         ui.n_saved += 1;
         ui.list.alpha = 1;
         ui.cut(layer);
@@ -1199,6 +1316,12 @@ pub const Ui = struct {
         if (ui.list.alpha_depth != s.alpha_depth) ui.fail(error.Unbalanced);
         ui.list.alpha = s.alpha;
         ui.ok(ui.list.popClip());
+        if (s.isle) |i| {
+            ui.isle = i;
+            ui.turnPointer(i);
+            ui.sys.turned = false;
+            ui.list.island = s.number;
+        }
         ui.cut(s.layer);
     }
 
@@ -1283,7 +1406,7 @@ pub const Ui = struct {
         if (ui.tip_hide == i.id) return;
         if (ui.now -| ui.tip_since < TIP_DELAY) return ui.wakeAt(ui.tip_since + TIP_DELAY);
         ui.tip_last = ui.now;
-        ui.tip = .{ .text = ui.string(s), .rect = rect };
+        ui.tip = .{ .text = ui.keptText(s), .rect = ui.outward(rect) };
     }
 
     fn drawTip(ui: *Ui) void {

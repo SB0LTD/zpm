@@ -55,17 +55,18 @@ pub fn menuButton(ui: *Ui, rect: Rect, key: []const u8, str: []const u8, items: 
     if (i.clicked or (i.focused and ui.press(i.id, .down))) {
         if (ui.isOpen(me)) ui.closeOverlay(me) else ui.openOverlay(me, i.id);
     }
-    return menu(ui, "menu", rect, items);
+    return menu(ui, "menu", ui.outward(rect), items);
 }
 
 /// Right-click (or the Menu key, or Shift+F10) on widget `i` opens a menu at
 /// the pointer; the chosen item's id.
 pub fn contextMenu(ui: *Ui, i: ui_mod.Inter, key: []const u8, items: []const MenuItem) ?u32 {
     const me = ui.id(key);
+    // (a place in the window, also when it is opened from an island)
     const at = ui.keep(me, "at", Rect, .{});
     const by_key = i.focused and (ui.press(i.id, .menu) or ui.pressWith(i.id, .{ .shift = true }, .f10));
     if (i.right_clicked or by_key) {
-        at.* = if (by_key) Rect.init(i.rect.x + 12, i.rect.y + @min(i.rect.h, 24), 1, 1) else Rect.init(ui.mouse.x, ui.mouse.y - 5, 1, 1);
+        at.* = ui.outward(if (by_key) Rect.init(i.rect.x + 12, i.rect.y + @min(i.rect.h, 24), 1, 1) else Rect.init(ui.mouse.x, ui.mouse.y - 5, 1, 1));
         if (by_key) ui.keyboard = true;
         ui.openOverlay(me, 0);
     }
@@ -236,7 +237,7 @@ pub fn popover(ui: *Ui, key: []const u8, anchor: Rect, w: f32, h: f32, o: Popove
     const me = ui.id(key);
     if (!ui.beginOverlay(me, .{ .trap = o.trap })) return null;
     const pad = o.pad orelse ui.theme.pad;
-    const r = ui.place(anchor, w + 2 * pad, h + 2 * pad, o.side);
+    const r = ui.place(ui.anchorOf(anchor), w + 2 * pad, h + 2 * pad, o.side);
     _ = ui.popupSheet(me, r);
     ui.push(key);
     ui.describe(r, "", .{ .role = .popover, .label = o.name });
@@ -275,13 +276,17 @@ pub const Dialog = struct {
 };
 
 /// Whether an overlay that belongs to `open.*` is on: opens it when the
-/// application set `open`, clears `open` when the user closed it.
+/// application set `open`, clears `open` when the user closed it. Many pages
+/// ask only while `open` is set: what was not asked for in the last frame
+/// was not open, whatever closed it.
 fn follow(ui: *Ui, me: ui_mod.Id, open: *bool) bool {
-    const was = ui.keep(me, "open", bool, false);
-    if (open.* and !was.*) ui.openOverlay(me, 0);
-    if (open.* and was.* and !ui.isOpen(me)) open.* = false;
-    if (!open.* and was.*) ui.closeOverlay(me);
-    was.* = open.*;
+    const Last = struct { open: bool, frame: u32 };
+    const last = ui.keep(me, "open", Last, .{ .open = false, .frame = ui.frame });
+    const was = last.open and ui.frame -% last.frame <= 1;
+    if (open.* and !was) ui.openOverlay(me, 0);
+    if (open.* and was and !ui.isOpen(me)) open.* = false;
+    if (!open.* and was) ui.closeOverlay(me);
+    last.* = .{ .open = open.*, .frame = ui.frame };
     return open.*;
 }
 
