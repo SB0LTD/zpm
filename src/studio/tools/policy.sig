@@ -440,10 +440,15 @@ fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
 }
 
 fn riskOf(call: Call) risk.Risk {
+    if (risk.unseen(call.target.value) or (call.target.kind != .none and risk.unseen(call.arguments))) return .disguised;
+    if (call.tool.effects.network or call.tool.effects.external) {
+        const sent = risk.ofSent(call.arguments, call.tool.effects.network and call.tool.server == 0);
+        if (sent != .none) return sent;
+    }
     return switch (call.target.kind) {
         .none, .host => .none,
-        .path => risk.ofPath(call.target.value),
-        .command => risk.ofCommand(call.target.value),
+        .path => if (call.tool.effects.writes) risk.ofWrite(call.target.value) else risk.ofPath(call.target.value),
+        .command => risk.ofScript(if (std.mem.eql(u8, call.tool.name, "run_powershell")) .powershell else if (std.mem.eql(u8, call.tool.name, "run_python")) .python else .command, call.target.value),
     };
 }
 

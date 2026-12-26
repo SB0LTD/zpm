@@ -464,7 +464,7 @@ pub fn Loop(comptime PolicyType: type, comptime text_bytes: usize) type {
         /// that could have changed its answer.
         fn earlier(self: *const Self, row: *const Row, tool: *const Tool) ?*const Row {
             const e = tool.effects;
-            if (!self.options.reuse or e.writes or e.runs_code or e.external or e.sends_image) return null;
+            if (!self.options.reuse or e.writes or e.runs_code or e.external or e.sends_image or std.mem.startsWith(u8, tool.name, "task_")) return null;
             var i = self.row_at;
             while (i > 0) {
                 i -= 1;

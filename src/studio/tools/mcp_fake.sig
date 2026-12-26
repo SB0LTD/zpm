@@ -8,6 +8,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const raw = init.args.vector;
     const n = std.unicode.utf16LeToUtf8(&line, raw[0..@min(raw.len, 600)]) catch return 9;
     const kind = line[(std.mem.findScalarLast(u8, line[0..n], ' ') orelse 0) + 1 .. n];
+    if (std.mem.find(u8, line[0..n], " pr ") != null) return pullRequests(line[0..n]);
     if (is(kind, "chatty")) say("Starting up...\nnot json {\n");
     const s = struct {
         var in: [1 << 20]u8 = undefined;
@@ -32,6 +33,29 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
     }
 }
+
+/// A stand-in for GitHub's "gh", beside whose folder "pr.json" is what there
+/// is; "gh.log" gets what it was asked to make.
+fn pullRequests(asked: []const u8) u8 {
+    var buf: [60_000]u8 = undefined;
+    var n: u32 = 0;
+    if (std.mem.find(u8, asked, " create ") != null) {
+        const log = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("..\\gh.log"), 0x40000000, 0, null, 2, 0, null);
+        _ = WriteFile(log, asked.ptr, @intCast(asked.len), &n, null);
+        _ = CloseHandle(log);
+        return 0;
+    }
+    const f = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("..\\pr.json"), 0x80000000, 1, null, 3, 0, null);
+    if (ReadFile(f, &buf, buf.len, &n, null) == 0) {
+        const words = "no pull requests found for branch\n";
+        _ = WriteFile(GetStdHandle(@bitCast(@as(i32, -12))), words, words.len, &n, null);
+        return 1;
+    }
+    say(buf[0..n]);
+    return 0;
+}
+extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn CloseHandle(?*anyopaque) callconv(.winapi) c_int;
 
 /// Zero or more lines.
 pub fn answer(kind: []const u8, request: []const u8, out: []u8) []const u8 {

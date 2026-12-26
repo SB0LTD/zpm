@@ -231,6 +231,47 @@ test "files: reading and searching are bounded" {
     try testing.expect(files.like("report.final.md", "*.f*.MD") and !files.like("a.md", "?.txt"));
 }
 
+test "files: undo belongs to the chat and folder of the change" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    defer f.owner = null;
+    var out: [256]u8 = undefined;
+    var name: [sys.path_max]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    try temp.write("work\\sub\\a.txt", "one");
+    f.shares.len = 0;
+    // The same folder for every chat, as a project shares it.
+    try f.shares.add(0, temp.sub(&buf, "work"), true);
+    const id = try f.commit(try f.prepareWrite(7, "sub\\a.txt", "two"), 1000);
+    f.owner = 9;
+    try testing.expectError(error.OtherChat, f.undo(id));
+    try testing.expectError(error.OtherChat, f.flip(id, 2000));
+    try testing.expectError(error.OtherChat, f.look(id, &name));
+    try testing.expectEqualStrings("two", try temp.read("work\\sub\\a.txt", &out));
+    // Another project shares only a part of it.
+    f.owner = 7;
+    f.shares.len = 0;
+    try f.shares.add(0, temp.sub(&buf, "work\\sub"), true);
+    try testing.expectError(error.OtherFolder, f.undo(id));
+    try testing.expectError(error.OtherFolder, f.flip(id, 2000));
+    try testing.expect((try f.look(id, &name)).closed);
+    f.shares.len = 0;
+    try f.shares.add(0, temp.sub(&buf, "work"), true);
+    // The chat gets another number; nobody else can take the change.
+    try testing.expectError(error.OtherChat, f.adopt(id, 9, 10));
+    try f.adopt(id, 7, 8);
+    try testing.expectError(error.OtherChat, f.flip(id, 3000));
+    f.owner = 8;
+    const back = try f.flip(id, 3000);
+    try testing.expectEqualStrings("one", try temp.read("work\\sub\\a.txt", &out));
+    f.owner = 9;
+    try testing.expectError(error.OtherChat, f.flip(back, 4000));
+    f.owner = 8;
+    try f.undo(back);
+    try testing.expectEqualStrings("two", try temp.read("work\\sub\\a.txt", &out));
+}
+
 test "files: a change goes back and forth" {
     var temp: support.Temp = .{};
     try fresh(&temp);

@@ -49,7 +49,13 @@ pub const Engine = struct {
 
     /// What the approval card compared with. A file that is another one by
     /// now is left alone. Used once.
-    expected: ?struct { before: ?files.Digest, after: files.Digest } = null,
+    expected: ?struct {
+        before: ?files.Digest,
+        after: files.Digest,
+        /// Of the path on the card (`placeOf`): the same name may lead to
+        /// another folder by now. 0: not compared.
+        place: u64 = 0,
+    } = null,
     /// Where the card said a push goes: remote, branch, address, commit, one
     /// a line. `locate` fills it in the engine that looks; the one that runs
     /// is given a copy, and pushes there or not at all.
@@ -175,6 +181,7 @@ pub const Engine = struct {
             const change = if (is(tool, "write_file")) try f.prepareWrite(chat, p, try self.get(a, "text")) else try f.prepareEdit(chat, p, json.get(a, "edits") orelse return error.BadArguments);
             if (self.expected) |e| {
                 self.expected = null;
+                if (e.place != 0 and e.place != placeOf(change.path)) return error.Changed;
                 if (!std.meta.eql(e.before, change.before) or !std.mem.eql(u8, &e.after, &change.after)) return error.Changed;
             }
             self.undo_id = try f.commit(change, now_ms);
@@ -281,6 +288,11 @@ pub const Engine = struct {
     }
 };
 
+/// For `expected`: a file's place on the approval card.
+pub fn placeOf(path: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, path) | 1;
+}
+
 fn good(text: []const u8) agent.Result {
     return .{ .ok = true, .text = text };
 }
@@ -380,6 +392,30 @@ test "engine: a whole reply, with the user's answers" {
     step = S.loop.toolResult(step.run.id, S.engine.run(1, step.run, 7, null), 7);
     try testing.expect(S.saved);
     try testing.expect(S.loop.modelAnswer(.{ .text = "Done." }, 8).finished == .answered);
+}
+
+test "engine: a name that leads elsewhere than the card said writes nothing" {
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    try temp.write("one\\x.txt", "");
+    try temp.write("two\\x.txt", "");
+    var buf: [sys.path_max]u8 = undefined;
+    S.f = .{};
+    try S.f.shares.add(1, temp.sub(&buf, "one"), true);
+    try S.f.setUndoFolder(temp.sub(&buf, "app\\undo"));
+    S.engine = .{ .files = &S.f };
+    const shown = try S.f.prepareWrite(1, "new.txt", "text");
+    S.engine.expected = .{ .before = shown.before, .after = shown.after, .place = placeOf(shown.path) };
+    // The first shared folder, where relative names begin, is another now.
+    S.f.shares.len = 0;
+    try S.f.shares.add(1, temp.sub(&buf, "two"), true);
+    const tool = for (&registry.builtin_tools) |*t| {
+        if (std.mem.eql(u8, t.name, "write_file")) break t;
+    } else unreachable;
+    const step: agent.Run = .{ .id = 1, .tool = tool, .arguments = "{\"path\":\"new.txt\",\"text\":\"text\"}", .deadline_ms = 1000 };
+    try testing.expect(!S.engine.run(1, step, 0, null).ok);
+    try testing.expect(!sys.exists(temp.sub(&buf, "two\\new.txt")));
 }
 
 test "engine: a risky script is seen however long it is" {

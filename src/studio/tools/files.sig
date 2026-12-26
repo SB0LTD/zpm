@@ -17,7 +17,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const max_file = 16 << 20;
 const max_arguments = 1 << 20;
 
-pub const Error = paths.Error || error{ TooBig, NotText, NotUnique, NoMatch, NoChange, Changed, BadArguments, Full, NoSnapshot };
+pub const Error = paths.Error || error{ TooBig, NotText, NotUnique, NoMatch, NoChange, Changed, BadArguments, Full, NoSnapshot, OtherChat, OtherFolder };
 
 extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
@@ -53,6 +53,10 @@ pub const Files = struct {
     undo_buf: [sys.path_max]u8 = undefined,
     undo_len: usize = 0,
     cancel: ?*const services.net_socket.Cancel = null,
+    /// Whose changes `undo`, `look` and `flip` may touch: this chat's (0: the
+    /// user's own on a project page). Null: any, for a caller that has no
+    /// chats.
+    owner: ?u64 = null,
 
     a: [max_file + 1]u8 = undefined,
     b: [max_file + 1]u8 = undefined,
@@ -430,6 +434,7 @@ pub const Files = struct {
         w.key("at");
         w.int(now_ms);
         w.field("chat", &std.fmt.bytesToHex(std.mem.toBytes(self.pending.chat), .lower));
+        w.field("root", place.share.path[0..place.share.len]);
         w.field("after", &std.fmt.bytesToHex(change.after, .lower));
         w.endObject();
         w.raw("\n");
@@ -459,7 +464,7 @@ pub const Files = struct {
         var after: Digest = undefined;
         _ = std.fmt.hexToBytes(&after, json.getString(head, "after", &hex) orelse return error.NoSnapshot) catch return error.NoSnapshot;
         const chat = chatOf(head) orelse return error.NoSnapshot;
-        const place = try self.shares.locate(chat, path, .write, &self.full);
+        const place = try self.belongs(head, chat, path);
         if (json.getBool(head, "created") orelse return error.NoSnapshot) {
             const root = try paths.Shares.openShare(place);
             defer paths.close(root);
@@ -494,7 +499,7 @@ pub const Files = struct {
             .before = if (json.getBool(head, "created") orelse return error.NoSnapshot) null else digest(raw[line + 1 ..]),
         };
         out.closed = true;
-        const place = self.shares.locate(chatOf(head) orelse return error.NoSnapshot, out.path, .write, &self.full) catch return out;
+        const place = self.belongs(head, chatOf(head) orelse return error.NoSnapshot, out.path) catch |err| return if (err == error.OtherChat) err else out;
         if (self.shares.open(place, .file)) |h| {
             defer paths.close(h);
             out.now = digest(load(h, &self.a) catch return out);
@@ -517,7 +522,7 @@ pub const Files = struct {
         const chat = chatOf(head) orelse return error.NoSnapshot;
         const created = json.getBool(head, "created") orelse return error.NoSnapshot;
         const gone = json.getBool(head, "gone") orelse false;
-        const place = try self.shares.locate(chat, path, .write, &self.full);
+        const place = try self.belongs(head, chat, path);
         const now: []const u8 = if (gone) "" else now: {
             const h = self.shares.open(place, .file) catch |err| return if (err == error.NotFound) error.Changed else err;
             defer paths.close(h);
@@ -536,6 +541,7 @@ pub const Files = struct {
         w.key("at");
         w.int(now_ms);
         w.field("chat", &std.fmt.bytesToHex(std.mem.toBytes(chat), .lower));
+        w.field("root", place.share.path[0..place.share.len]);
         w.field("after", &std.fmt.bytesToHex(digest(old), .lower));
         w.endObject();
         w.raw("\n");
@@ -560,6 +566,29 @@ pub const Files = struct {
         const digits = json.getString(head, "after", &hex) orelse return null;
         if ((std.fmt.hexToBytes(&out, digits) catch return null).len != out.len) return null;
         return out;
+    }
+
+    /// Where a change was made, when it was made in the chat that asks and
+    /// in the folder that is still shared with it.
+    fn belongs(self: *Files, head: []const u8, chat: u64, path: []const u8) Error!paths.Place {
+        if (self.owner) |o| if (o != chat) return error.OtherChat;
+        const place = try self.shares.locate(chat, path, .write, &self.full);
+        var root: [sys.path_max]u8 = undefined;
+        // (copies from before folders were noted have none)
+        if (json.getString(head, "root", &root)) |was| if (!text.eqlFold(was, place.share.path[0..place.share.len])) return error.OtherFolder;
+        return place;
+    }
+    /// A chat got its lasting number: change `id`, made under the first one,
+    /// goes with it.
+    pub fn adopt(self: *Files, id: u64, from: u64, to: u64) Error!void {
+        var buf: [sys.path_max]u8 = undefined;
+        const raw = sys.readFile(try self.undoPath(id, &buf), &self.a) catch return error.NoSnapshot;
+        const head = raw[0 .. std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot];
+        if ((chatOf(head) orelse return error.NoSnapshot) != from) return error.OtherChat;
+        const old = std.fmt.bytesToHex(std.mem.toBytes(from), .lower);
+        const at = std.mem.find(u8, head, "\"chat\":\"" ++ old) orelse return error.NoSnapshot;
+        @memcpy(raw[at + 8 ..][0..16], &std.fmt.bytesToHex(std.mem.toBytes(to), .lower));
+        sys.writeFileAtomic(try self.undoPath(id, &buf), raw) catch return error.IoFailed;
     }
 
     fn chatOf(head: []const u8) ?u64 {

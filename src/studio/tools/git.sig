@@ -348,6 +348,47 @@ pub const Git = struct {
         };
     }
 
+    /// A second folder of this repository on a branch of its own (what git
+    /// calls a worktree). `folder` must not be there yet.
+    pub fn addCopy(self: *Git, folder: []const u8, branch: []const u8, new: bool, opts: Options) Error!void {
+        if (!validBranch(branch)) return error.BadName;
+        if (sys.exists(folder)) return error.Exists;
+        try self.checkConfig(opts);
+        const args = [_][]const u8{ "worktree", "add", "--quiet", "--no-guess-remote", "-b", branch, "--", folder };
+        const old = [_][]const u8{ "worktree", "add", "--quiet", "--no-guess-remote", "--", folder, branch };
+        try self.run(if (new) &args else &old, "", opts);
+    }
+    /// Whether the open folder is such a second one.
+    pub fn isCopy(self: *const Git) bool {
+        var dot: [sys.path_max]u8 = undefined;
+        const st = sys.stat(sys.join(&dot, self.root[0..self.root_len], ".git") catch return false) catch return false;
+        return !st.directory;
+    }
+    /// Remove the open folder, which `addCopy` made. Its commits stay in the
+    /// repository; `error.WouldLose` when something in it is not committed.
+    pub fn removeCopy(self: *Git, opts: Options) Error!void {
+        if (!self.isCopy()) return error.BadArguments;
+        try self.checkConfig(opts);
+        var folder: [sys.path_max]u8 = undefined;
+        const n = self.root_len;
+        @memcpy(folder[0..n], self.root[0..n]);
+        try self.run(&.{ "--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=all" }, "", opts);
+        if (self.out_len != 0) return error.WouldLose;
+        try self.run(&.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }, "", opts);
+        const common = self.firstLine();
+        if (!std.mem.endsWith(u8, common, "/.git")) return error.NotARepository;
+        // Git can not remove the folder it stands in.
+        const main_ = common[0 .. common.len - "/.git".len];
+        @memcpy(self.root[0..main_.len], main_);
+        self.root_len = main_.len;
+        std.mem.replaceScalar(u8, self.root[0..main_.len], '/', '\\');
+        try self.checkConfig(opts);
+        self.run(&.{ "worktree", "remove", "--", folder[0..n] }, "", opts) catch |err| {
+            if (std.mem.find(u8, self.trouble(), "modified or untracked") != null) return error.WouldLose;
+            return err;
+        };
+    }
+
     /// The text of a file in the last commit, as it would stand in the
     /// folder. `error.NotFound`: git does not know it.
     pub fn committed(self: *Git, path: []const u8, opts: Options) Error![]const u8 {
@@ -773,6 +814,32 @@ test "git: names that are options, patterns or elsewhere" {
     try testing.expectError(error.NotARepository, git.open(temp.sub(&buf, "repo\\inner"), quick));
 }
 
+test "git: a second folder for a branch" {
+    var temp: support.Temp = .{};
+    try begin(&temp);
+    defer temp.deinit();
+    try temp.write("repo\\a.txt", "one\n");
+    _ = try git.commit("First", &.{"a.txt"}, me, quick);
+    var buf: [sys.path_max]u8 = undefined;
+    const copy = temp.sub(&buf, "copy");
+    try testing.expectError(error.BadName, git.addCopy(copy, "--force", true, quick));
+    try git.addCopy(copy, "other", true, quick);
+    try testing.expectError(error.Exists, git.addCopy(copy, "third", true, quick));
+    try testing.expect(!git.isCopy());
+    try testing.expectError(error.BadArguments, git.removeCopy(quick));
+    try git.open(copy, quick);
+    try testing.expect(git.isCopy());
+    try testing.expectEqualStrings("other", (try git.status(quick)).branch);
+    try temp.write("copy\\new.txt", "x");
+    try testing.expectError(error.WouldLose, git.removeCopy(quick));
+    try testing.expect(sys.exists(temp.sub(&buf, "copy\\new.txt")));
+    try git.open(temp.sub(&buf, "copy"), quick);
+    _ = try git.commit("Second", &.{"new.txt"}, me, quick);
+    try git.removeCopy(quick);
+    try testing.expect(!sys.exists(temp.sub(&buf, "copy")) and sys.exists(temp.sub(&buf, "repo\\a.txt")));
+    try testing.expectEqual(@as(usize, 2), (try git.branches(quick)).len);
+}
+
 test "git: branches, and changes that a switch would lose" {
     var temp: support.Temp = .{};
     try begin(&temp);
@@ -783,7 +850,9 @@ test "git: branches, and changes that a switch would lose" {
     try temp.write("repo\\a.txt", "two\n");
     _ = try git.commit("Second", &.{"a.txt"}, me, quick);
     var list = try git.branches(quick);
-    try testing.expect(list.len == 2 and list[0].current and std.mem.eql(u8, list[0].name, "work/new"));
+    // (two commits within one second have no order)
+    const newest: usize = if (list[0].current) 0 else 1;
+    try testing.expect(list.len == 2 and list[newest].current and std.mem.eql(u8, list[newest].name, "work/new"));
     try temp.write("repo\\a.txt", "not committed\n");
     try testing.expectError(error.WouldLose, git.switchTo("main", false, quick));
     try testing.expectEqualStrings("two\n", try git.committed("a.txt", quick));
