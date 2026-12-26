@@ -1176,7 +1176,7 @@ const Painter = struct {
                     try p.l.outline(box, RADIUS, 1, p.c.line);
                     try p.tableTools(r, index, box);
                 },
-                .math => {},
+                .math, .figure => {},
             }
             if (r.maxScroll() > 0) try p.scrollbar(r, index);
         }
@@ -1209,6 +1209,7 @@ const Painter = struct {
             .code => "Scroll code sideways",
             .table => "Scroll table sideways",
             .math => "Scroll formula sideways",
+            .figure => "Scroll picture sideways",
         };
         try p.add(.{ .id = id, .role = .scrollbar, .action = .scroll, .label = what, .value = try p.out.string("{d}%", .{@as(u32, @intFromFloat(@round(k * 100)))}), .rect = track, .block = r.block, .region = index, .at = at });
     }

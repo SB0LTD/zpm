@@ -193,6 +193,23 @@ pub const CLSID_FileOpenDialog = GUID{ .a = 0xDC1C5A9C, .b = 0xE88A, .c = 0x4dde
 pub const CLSID_FileSaveDialog = GUID{ .a = 0xC0B4E2F3, .b = 0xBA21, .c = 0x4773, .d = .{ 0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B } };
 pub const IID_IFileOpenDialog = GUID{ .a = 0xD57C7288, .b = 0xD4AD, .c = 0x4768, .d = .{ 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60 } };
 pub const IID_IFileSaveDialog = GUID{ .a = 0x84BCCD23, .b = 0x5FDE, .c = 0x4CDB, .d = .{ 0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB } };
+pub const CLSID_TaskbarList = GUID{ .a = 0x56FDF344, .b = 0xFD6D, .c = 0x11D0, .d = .{ 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90 } };
+pub const IID_ITaskbarList3 = GUID{ .a = 0xEA1AFB91, .b = 0x9E28, .c = 0x4B86, .d = .{ 0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF } };
+pub const TaskbarList = extern struct {
+    v: *const extern struct {
+        QueryInterface: Unused,
+        AddRef: Unused,
+        Release: *const fn (*TaskbarList) callconv(.c) u32,
+        HrInit: *const fn (*TaskbarList) callconv(.c) HRESULT,
+        AddTab: Unused,
+        DeleteTab: Unused,
+        ActivateTab: Unused,
+        SetActiveAlt: Unused,
+        MarkFullscreenWindow: Unused,
+        SetProgressValue: *const fn (*TaskbarList, HWND, u64, u64) callconv(.c) HRESULT,
+        SetProgressState: *const fn (*TaskbarList, HWND, i32) callconv(.c) HRESULT,
+    },
+};
 pub const FILTERSPEC = extern struct { name: PCWSTR, spec: PCWSTR };
 const Unused = *const anyopaque;
 pub const FileDialog = extern struct {

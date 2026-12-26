@@ -128,7 +128,9 @@ fn mapFile(path: []const u8) !Map {
     defer file.close(io);
     const size = try file.length(io);
     if (size == 0) return error.Empty;
-    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = false });
+    // Without `populate` Windows refuses, and the whole file would be read into
+    // the heap instead.
+    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = true });
 }
 
 /// Memory for a whole model, straight from the system: too much for the

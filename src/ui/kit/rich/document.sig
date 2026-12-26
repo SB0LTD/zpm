@@ -111,7 +111,25 @@ pub const Theme = struct {
     image_max: [2]f32 = .{ 480, 360 },
 };
 
-pub const Override = struct { block: u32, wrap: ?bool = null, expanded: bool = false };
+pub const Override = struct { block: u32, wrap: ?bool = null, expanded: bool = false, source: bool = false };
+
+/// A program that shows some code blocks as pictures says here how much room
+/// a block needs. It draws them itself, over the `Region`s. The answer
+/// depends on nothing but the block's text, `width` and `source` (the
+/// reader's wish to see the text).
+pub const Figure = struct {
+    ctx: *anyopaque,
+    place: *const fn (ctx: *anyopaque, doc: md.Doc, block: u32, width: f32, source: bool) Place,
+
+    pub const Place = union(enum) {
+        /// An ordinary code block.
+        code,
+        /// A picture of this height instead of the code: a region of kind `.figure`.
+        picture: f32,
+        /// The code, with room of this height below it (`Region.note`).
+        note: f32,
+    };
+};
 
 pub const Options = struct {
     width: f32,
@@ -122,6 +140,7 @@ pub const Options = struct {
     /// Choices of the reader for single blocks. After a change call
     /// `Layout.invalidate(block)`.
     overrides: []const Override = &.{},
+    figure: ?Figure = null,
 
     fn of(o: Options, block: u32) Override {
         for (o.overrides) |x| if (x.block == block) return x;
@@ -201,7 +220,7 @@ pub const Leaf = struct {
     lang: hl.Lang = .plain,
 };
 
-pub const RegionKind = enum(u8) { code, table, math };
+pub const RegionKind = enum(u8) { code, table, math, figure };
 pub const Region = struct {
     kind: RegionKind,
     block: u32,
@@ -221,6 +240,8 @@ pub const Region = struct {
     rtl: bool = false,
     wrapped: bool = false,
     lang: hl.Lang = .plain,
+    /// Room below a code block for the program's own words (see `Figure`).
+    note: f32 = 0,
     /// The caller's; kept while the block grows.
     scroll_x: f32 = 0,
 
@@ -378,7 +399,7 @@ pub const Layout = struct {
     /// items up to the full table are usable and `failed` is set; `height`
     /// then covers only them.
     pub fn update(l: *Layout, doc: md.Doc, m: Measure, o: Options) Error!void {
-        if (o.width != l.o.width or !std.meta.eql(o.theme, l.o.theme) or o.wrap_code != l.o.wrap_code or o.max_code_lines != l.o.max_code_lines) l.invalidate(0);
+        if (o.width != l.o.width or !std.meta.eql(o.theme, l.o.theme) or o.wrap_code != l.o.wrap_code or o.max_code_lines != l.o.max_code_lines or (o.figure == null) != (l.o.figure == null)) l.invalidate(0);
         l.doc = doc;
         l.m = m;
         l.o = o;
@@ -1323,6 +1344,17 @@ pub const Layout = struct {
         const most: u32 = if (l.o.max_code_lines == 0 or choice.expanded) NONE else l.o.max_code_lines;
         if (b.first_line + b.line_count > l.s.states.len) return error.StatesFull;
         const leaf = try l.begin(block);
+        var note: f32 = 0;
+        if (l.o.figure) |f| switch (f.place(f.ctx, l.doc, block, leaf.w, choice.source)) {
+            .code => {},
+            .note => |h| note = h,
+            .picture => |h| {
+                leaf.lines = 0;
+                leaf.lang = lang;
+                leaf.region = try l.addRegion(.{ .kind = .figure, .block = block, .x = leaf.x, .y = leaf.y, .w = leaf.w, .h = h, .content_w = leaf.w, .lang = lang });
+                return l.finish(leaf, h);
+            },
+        };
         const top = leaf.y + t.code_header + t.code_top;
         const x = leaf.x + t.code_pad + t.code_left;
         const room = leaf.w - 2 * t.code_pad - t.code_left;
@@ -1373,8 +1405,9 @@ pub const Layout = struct {
             .foldable = foldable,
             .wrapped = wrap,
             .lang = lang,
+            .note = note,
         });
-        l.finish(leaf, h);
+        l.finish(leaf, h + note);
     }
 
     /// The kept items of a code block are valid: same start, same language.
@@ -2445,4 +2478,75 @@ const Finder = struct {
 
 test {
     _ = @import("document_test.sig");
+}
+
+test "a code block as a picture, and with room for a note" {
+    const S = struct {
+        var parse: md.Buffers(.forBytes(512)) = undefined;
+        var room: Buffers(.{ .items = 200, .leaves = 50, .regions = 20, .lines = 100 }) = .{};
+        var nothing: u8 = 0;
+        fn width(_: *anyopaque, s: []const u8, f: Font) f32 {
+            return @as(f32, @floatFromInt(s.len)) * f.size * 0.5;
+        }
+        fn metrics(_: *anyopaque, f: Font) Metrics {
+            return .{ .ascent = f.size * 0.8, .descent = f.size * 0.2 };
+        }
+        fn place(_: *anyopaque, d: md.Doc, b: u32, _: f32, source: bool) Figure.Place {
+            if (!std.mem.eql(u8, d.language(d.blocks[b]), "pic")) return .code;
+            return if (source) .{ .note = 30 } else .{ .picture = 200 };
+        }
+    };
+    var p = md.Parser.init(S.parse.storage());
+    try p.update("a\n\n```pic\nx\n```\n\nb\n\n```c\ny\n```\n", true);
+    var l = Layout.init(S.room.storage());
+    const m: Measure = .{ .ctx = &S.nothing, .width = S.width, .metrics = S.metrics };
+    var o: Options = .{ .width = 400, .figure = .{ .ctx = &S.nothing, .place = S.place } };
+    _ = try l.update(p.doc(), m, o);
+    try std.testing.expectEqual(2, l.regions().len);
+    try std.testing.expect(l.regions()[0].kind == .figure and l.regions()[0].h == 200 and l.regions()[1].kind == .code);
+    const tall = l.height;
+    const block = l.regions()[0].block;
+    o.overrides = &.{.{ .block = block, .source = true }};
+    l.invalidate(block);
+    var d = p.doc();
+    d.dirty_from = 0;
+    _ = try l.update(d, m, o);
+    try std.testing.expect(l.regions()[0].kind == .code and l.regions()[0].note == 30 and l.height < tall);
+}
+
+test "a fence that closes while a message grows is laid out again" {
+    const S = struct {
+        var parse: md.Buffers(.forBytes(512)) = undefined;
+        var room: Buffers(.{ .items = 300, .leaves = 50, .regions = 20, .lines = 100 }) = .{};
+        var nothing: u8 = 0;
+        fn width(_: *anyopaque, s: []const u8, f: Font) f32 {
+            return @as(f32, @floatFromInt(s.len)) * f.size * 0.5;
+        }
+        fn metrics(_: *anyopaque, f: Font) Metrics {
+            return .{ .ascent = f.size * 0.8, .descent = f.size * 0.2 };
+        }
+        fn place(_: *anyopaque, d: md.Doc, b: u32, _: f32, _: bool) Figure.Place {
+            const x = d.blocks[b];
+            return if (x.open and !x.complete) .code else .{ .picture = 200 };
+        }
+    };
+    const text = "```mermaid\ngraph LR\n  a --> b\n  c --> d\n```\n\n```mermaid\npie\n  \"x\" : 42\n```\n\n";
+    const m: Measure = .{ .ctx = &S.nothing, .width = S.width, .metrics = S.metrics };
+    for (1..40) |step| for (0..step) |first| {
+        var p = md.Parser.init(S.parse.storage());
+        var l = Layout.init(S.room.storage());
+        const o: Options = .{ .width = 400, .figure = .{ .ctx = &S.nothing, .place = S.place } };
+        var n = first;
+        while (true) : (n = @min(text.len, n + step)) {
+            try p.update(text[0..n], false);
+            _ = try l.update(p.doc(), m, o);
+            p.settle();
+            if (n == text.len) break;
+        }
+        try p.update(text, true);
+        _ = try l.update(p.doc(), m, o);
+        errdefer std.debug.print("step {d}, first {d}\n", .{ step, first });
+        try std.testing.expectEqual(2, l.regions().len);
+        for (l.regions()) |r| try std.testing.expect(r.kind == .figure);
+    };
 }

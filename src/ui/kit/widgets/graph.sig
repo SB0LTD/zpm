@@ -126,6 +126,10 @@ pub const GraphState = struct {
 };
 
 pub const GraphOptions = struct {
+    /// How narrow a drag of its edge makes a node, and how wide and high a
+    /// note.
+    min_width: f32 = MIN_WIDTH,
+    max_note: f32 = MAX_WIDTH,
     name: []const u8 = "Graph",
     /// Lines run from top to bottom.
     vertical: bool = false,
@@ -714,8 +718,8 @@ fn drag(v: *View, i: ui_mod.Inter) GraphEvent {
             }
             const g = s.grab;
             if (s.mode == .size) {
-                n.w = std.math.clamp(@round((s.home.x + (ui.mouse.x - g.x) / s.zoom) / GRID) * GRID, if (n.note) 80 else MIN_WIDTH, MAX_WIDTH);
-                if (n.note) n.h = std.math.clamp(@round((s.home.y + (ui.mouse.y - g.y) / s.zoom) / GRID) * GRID, 40, 2000);
+                n.w = std.math.clamp(@round((s.home.x + (ui.mouse.x - g.x) / s.zoom) / GRID) * GRID, if (n.note) 80 else v.o.min_width, if (n.note) v.o.max_note else MAX_WIDTH);
+                if (n.note) n.h = std.math.clamp(@round((s.home.y + (ui.mouse.y - g.y) / s.zoom) / GRID) * GRID, 40, if (v.o.max_note < MAX_WIDTH) v.o.max_note else 2000);
                 return .none;
             }
             const to = v.snapped(k, .{ .x = m.x - s.hold.x, .y = m.y - s.hold.y });
@@ -951,7 +955,7 @@ fn node(v: *View, k: usize, all: ui_mod.Inter) GraphEvent {
     // ── Ports and the handle for the size ──
     if (z >= 0.42 and !v.plain) {
         const handle = if (n.note) Rect.init(r.right() - 14, r.bottom() - 14, 14, 14) else Rect.init(r.right() - 4, r.y + 8, 8, HEAD * z - 12);
-        const h = ui.interact(handle, "size", .{ .role = .splitter, .label = "Width", .focus = .keep, .activate = false, .cursor = if (n.note) .resize_nwse else .resize_h });
+        const h = ui.interact(handle, "size", .{ .role = .splitter, .label = "Width", .value = ui.print("{d:.0}", .{n.width()}), .focus = .keep, .activate = false, .cursor = if (n.note) .resize_nwse else .resize_h });
         if (h.pressed) {
             s.mode = .size;
             s.grabbed = n.id;

@@ -22,7 +22,18 @@ const Rect = canvas.Rect;
 const alpha = canvas.withAlpha;
 
 /// Room for text an input method is still composing, beside the capacity.
-const PREEDIT = 512;
+pub const PREEDIT = 512;
+
+/// Shows parts of the text in other faces and colours while it is edited.
+/// The bytes of the text, and every edit of it, stay as they are.
+pub const Marker = struct {
+    ctx: *anyopaque,
+    /// Room for the text and an input method's (`PREEDIT`); kept between frames.
+    marks: []text.Mark,
+    /// Marks the text; the first byte whose mark changed.
+    mark: *const fn (ctx: *anyopaque, str: []const u8, out: []text.Mark) usize,
+    inks: [16]canvas.Color,
+};
 
 /// UTF-8 text of at most `cap` bytes, with its caret, its undo history and
 /// its wrapped lines. Caller-owned; about 7 bytes of memory per byte.
@@ -111,6 +122,7 @@ pub const Ref = struct {
     lines: []u32,
     undo: []u8,
     st: *State,
+    marker: ?Marker = null,
 
     pub fn str(e: Ref) []const u8 {
         return e.bytes[0..e.st.len];
@@ -298,8 +310,12 @@ pub const Ref = struct {
     /// Wrap what changed since the last time.
     fn wrap(e: Ref, sys: *text.System, style: text.Style, width: f32) text.Error!void {
         const st = e.st;
-        const key = std.hash.Wyhash.hash(0, std.mem.asBytes(&[4]f32{ width, style.size, if (style.mono) 1 else 0, @floatFromInt(sys.fonts) }));
+        const face: f32 = @as(f32, if (style.mono) 1 else 0) + @as(f32, if (e.marker != null) 2 else 0);
+        const key = std.hash.Wyhash.hash(0, std.mem.asBytes(&[4]f32{ width, style.size, face, @floatFromInt(sys.fonts) }));
+        if (e.marker) |m| sys.marks = .{ .of = e.bytes.ptr, .marks = m.marks[0..@min(st.len, m.marks.len)], .inks = m.inks };
         if (st.n_lines > 0 and st.lines_version == st.version and st.lines_key == key) return;
+        // (a closing mark changes what stands before it)
+        if (e.marker) |m| st.dirty = @min(st.dirty, m.mark(m.ctx, e.str()[0..@min(st.len, m.marks.len)], m.marks));
         var n: usize = 0;
         var from: usize = 0;
         if (st.n_lines > 0 and st.lines_key == key) {
@@ -365,6 +381,7 @@ pub const EditOptions = struct {
     max_lines: usize = 8,
     role: ?ui_mod.Role = null,
     expanded: ?bool = null,
+    marker: ?Marker = null,
 };
 
 pub const EditResult = struct {
@@ -402,7 +419,10 @@ pub fn textArea(ui: *Ui, rect: Rect, key: []const u8, e: Ref, o: EditOptions) Ed
 
 /// The height a text area this wide wants for its text, between
 /// `min_lines` and `max_lines`: ask before placing it, each frame.
-pub fn textAreaHeight(ui: *Ui, width: f32, e: Ref, o: EditOptions) f32 {
+pub fn textAreaHeight(ui: *Ui, width: f32, e_: Ref, o: EditOptions) f32 {
+    var e = e_;
+    e.marker = o.marker;
+    defer ui.sys.marks = null;
     const g = Geometry.of(ui, Rect.init(0, 0, width, 1e6), o, true);
     e.wrap(ui.sys, g.style, g.wrap_w) catch |err| ui.fail(err);
     const n = std.math.clamp(e.st.n_lines, @max(1, o.min_lines), @max(1, o.max_lines));
@@ -441,7 +461,10 @@ fn chars(s: []const u8) usize {
     return n;
 }
 
-fn edit(ui: *Ui, rect: Rect, key: []const u8, e: Ref, o: EditOptions, multi: bool) EditResult {
+fn edit(ui: *Ui, rect: Rect, key: []const u8, e_: Ref, o: EditOptions, multi: bool) EditResult {
+    var e = e_;
+    e.marker = if (o.password) null else o.marker;
+    defer ui.sys.marks = null;
     const st = e.st;
     const t = ui.theme;
     ui.push(key);
@@ -1025,6 +1048,7 @@ fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
                 ui.ok(ui.list.roundRect(Rect.init(if (v.rtl(l[0])) x - 5 else x + w, y + 1, 5, v.g.lead - 2), 2, c));
             }
         }
+        if (e.marker) |m| under(v, x, base, y, s.str, l, m);
         if (l[0] < l[1]) _ = ui.sys.drawLine(ui.list, x, base, s.str, s.line, v.g.style, ink) catch |err| ui.fail(err);
         if (pre) |p| if (p[1] > l[0] and p[0] < l[1]) {
             const n = ui.sys.selection(s.str, s.line, v.toShown(p[0]), v.toShown(p[1]), v.g.style, &spans) catch 0;
@@ -1044,6 +1068,26 @@ fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
     if (area) |*a| {
         a.end(total);
     } else ui.ok(ui.list.popClip());
+}
+
+/// Behind code a quiet box, and the line through what is struck.
+fn under(v: View, x: f32, base: f32, y: f32, s: []const u8, l: [2]usize, m: Marker) void {
+    const ui = v.ui;
+    var spans: [32]text.Span = undefined;
+    var a = l[0];
+    const end = @min(l[1], m.marks.len);
+    while (a < end) {
+        const one = m.marks[a];
+        var b = a + 1;
+        while (b < end and m.marks[b].mono == one.mono and m.marks[b].strike == one.strike) b += 1;
+        defer a = b;
+        if (!one.mono and !one.strike) continue;
+        const n = ui.sys.selection(s, l, a, b, v.g.style, &spans) catch 0;
+        for (spans[0..n]) |p| {
+            if (one.mono) ui.ok(ui.list.roundRect(Rect.init(x + p.x - 1, y + 2, p.w + 2, v.g.lead - 4), 4, alpha(ui.theme.muted, 0.13)));
+            if (one.strike) ui.ok(ui.list.rect(Rect.init(x + p.x, @round(base - v.g.style.size * 0.3), p.w, 1), alpha(ui.theme.text, 0.7)));
+        }
+    }
 }
 
 const testing = std.testing;

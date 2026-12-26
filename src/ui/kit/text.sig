@@ -65,6 +65,26 @@ pub const Style = struct {
     tracking: f32 = 0,
 };
 
+/// How one byte of a string with marks differs from the style it is drawn in.
+pub const Mark = packed struct(u8) {
+    bold: bool = false,
+    italic: bool = false,
+    mono: bool = false,
+    /// Struck through: for the widget that draws the line.
+    strike: bool = false,
+    /// One of `Marks.inks`; 0: the colour that was asked for.
+    ink: u4 = 0,
+};
+/// Set on a System while one string is measured and drawn: its characters
+/// take the mark at their first byte. All sizes stay as they are.
+pub const Marks = struct {
+    /// Where the string starts: other strings are not touched.
+    of: [*]const u8,
+    /// For its first bytes; the rest has none.
+    marks: []const Mark,
+    inks: [16]Color = @splat(.{ 0, 0, 0, 0 }),
+};
+
 pub const Metrics = struct {
     /// Above and below the baseline.
     ascent: f32,
@@ -302,6 +322,7 @@ pub const System = struct {
     system: sysfonts.Set,
     /// Set: glyphs are handed over instead of being rasterised.
     sink: ?Sink,
+    marks: ?Marks,
     atlas: canvas.Atlas,
     ras: raster.Raster,
     lookups: [LOOKUPS]LookupEntry,
@@ -347,6 +368,7 @@ pub const System = struct {
     pub fn init(t: *System) Error!void {
         t.system = .{};
         t.sink = null;
+        t.marks = null;
         t.chosen = @splat(false);
         t.smooth = true;
         t.fonts = 0;
@@ -565,13 +587,24 @@ pub const System = struct {
             // (room for the longest run one step adds)
             if (t.n_clusters + face_mod.MAX_RUN > t.clusters.len or t.n_items + 2 * face_mod.MAX_RUN > t.items.len) break;
             const first = uni.decode(s, at).cp;
+            var one = style;
+            // (letters join only within one kind of mark)
+            var reach = s;
+            if (t.markAt(str, at)) |m| {
+                one = marked(style, m);
+                if (uni.isArabic(first)) {
+                    var e = at;
+                    while (e < to and std.meta.eql(t.markAt(str, e), m)) e = uni.next(s, e);
+                    reach = str[0..@max(e, uni.next(s, at))];
+                }
+            }
             if (uni.isArabic(first)) {
-                if (t.shapeArabic(s, at, style)) |end| {
+                if (t.shapeArabic(reach, at, one)) |end| {
                     at = end;
                     continue;
                 }
             }
-            at = t.shapeCharacter(s, at, style);
+            at = t.shapeCharacter(s, at, one);
         }
         // Kerning, in reading order.
         for (1..@max(1, t.n_clusters)) |k| {
@@ -582,6 +615,19 @@ pub const System = struct {
             if (units != 0) b.kern = @as(f32, @floatFromInt(units)) * style.size / t.faceOf(a.face).em();
         }
         return at;
+    }
+
+    fn markAt(t: *const System, str: []const u8, at: usize) ?Mark {
+        const m = if (t.marks) |*x| x else return null;
+        if (m.of != str.ptr) return null;
+        return if (at < m.marks.len) m.marks[at] else .{};
+    }
+    fn marked(style: Style, m: Mark) Style {
+        var s = style;
+        if (m.bold) s.weight = .bold;
+        if (m.italic) s.italic = true;
+        if (m.mono) s.mono = true;
+        return s;
     }
 
     fn addItem(t: *System, item: Item) void {
@@ -1132,7 +1178,7 @@ pub const System = struct {
                 const j: usize = if (plain) k - 1 else t.order[k - 1];
                 if (j + 1 == i) x += c.kern else if (i + 1 == j) x += t.clusters[j].kern;
             }
-            if (odd) t.mirror(c, style);
+            if (odd) t.mirror(c, if (t.markAt(str, c.at)) |m| marked(style, m) else style);
             const w = t.widthAt(c, x, style);
             t.vis[k] = .{ .c = @intCast(i), .x = x, .w = w, .rtl = odd };
             x += w;
@@ -1217,7 +1263,7 @@ pub const System = struct {
     /// Draw line `line` of `str` from `x`; returns its width.
     pub fn drawLine(t: *System, l: *canvas.List, x: f32, baseline: f32, str: []const u8, line: [2]usize, style: Style, color: Color) Error!f32 {
         const laid = try t.layout(str, line, style);
-        try t.render(l, x, baseline, style, color);
+        try t.render(l, x, baseline, str, style, color);
         return laid.width;
     }
 
@@ -1269,16 +1315,26 @@ pub const System = struct {
     }
 
     /// Record the laid-out line at (x, baseline).
-    fn render(t: *System, l: *canvas.List, x: f32, baseline: f32, style: Style, color: Color) Error!void {
+    fn render(t: *System, l: *canvas.List, x: f32, baseline: f32, str: []const u8, style: Style, color: Color) Error!void {
         const s = l.scale;
         const clip = l.clipRect();
         const slack = style.size * 2;
         if (baseline + slack < clip.y or baseline - slack > clip.bottom()) return;
         if (t.sink) |sink| return t.hand(sink, l, x, baseline, style, color);
         var n: usize = 0;
+        var ink: u4 = 0;
         for (t.vis[0..t.n_vis]) |v| {
             const c = &t.clusters[v.c];
             if (c.n == 0) continue;
+            var one = style;
+            if (t.markAt(str, c.at)) |m| {
+                one = marked(style, m);
+                if (m.ink != ink) {
+                    if (n > 0) try l.glyphRun(t.quads[0..n], if (ink == 0) color else t.marks.?.inks[ink]);
+                    n = 0;
+                    ink = m.ink;
+                }
+            }
             const left = x + v.x;
             if (left + v.w + slack < clip.x or left - slack > clip.right()) continue;
             for (t.items[c.first..][0..c.n]) |item| {
@@ -1290,7 +1346,7 @@ pub const System = struct {
                 const whole = @floor(px + 0.125);
                 const color_item = item.kind == .color or item.kind == .picture;
                 const sub: u2 = if (color_item) 0 else @intFromFloat(std.math.clamp((px + 0.125 - whole) * 4, 0, 3));
-                const e = try t.glyph(item, style, style.size * s, sub);
+                const e = try t.glyph(item, one, style.size * s, sub);
                 if (e.w == 0) continue;
                 const corner = if (color_item) @round(px) else whole;
                 t.quads[n] = .{
@@ -1307,7 +1363,7 @@ pub const System = struct {
                 n += 1;
             }
         }
-        try l.glyphRun(t.quads[0..n], color);
+        try l.glyphRun(t.quads[0..n], if (ink == 0) color else t.marks.?.inks[ink]);
     }
 
     fn hand(t: *System, sink: Sink, l: *canvas.List, x: f32, baseline: f32, style: Style, color: Color) void {

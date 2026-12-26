@@ -405,6 +405,46 @@ pub const Window = struct {
         _ = x.FlashWindow(w.hwnd, 1);
     }
 
+    /// The bar on the window's button in the taskbar.
+    pub const Progress = union(enum) {
+        none,
+        /// Work without a known end.
+        busy,
+        /// Of 1000.
+        part: u16,
+        failed,
+    };
+    /// False: the taskbar has none, or it is not there yet; ask again later.
+    pub fn setProgress(w: *Window, p: Progress) bool {
+        const S = struct {
+            var bar: ?*x.TaskbarList = null;
+        };
+        if (S.bar == null) {
+            _ = x.CoInitializeEx(null, 2);
+            var made: ?*x.TaskbarList = null;
+            if (x.CoCreateInstance(&x.CLSID_TaskbarList, null, 1, &x.IID_ITaskbarList3, @ptrCast(&made)) < 0) return false;
+            const bar = made orelse return false;
+            if (bar.v.HrInit(bar) < 0) {
+                _ = bar.v.Release(bar);
+                return false;
+            }
+            S.bar = bar;
+        }
+        const bar = S.bar.?;
+        const kind: i32 = switch (p) {
+            .none => 0,
+            .busy => 1,
+            .part => 2,
+            .failed => 4,
+        };
+        if (bar.v.SetProgressState(bar, w.hwnd, kind) < 0) return false;
+        return switch (p) {
+            .part => |n| bar.v.SetProgressValue(bar, w.hwnd, @min(n, 1000), 1000) >= 0,
+            .failed => bar.v.SetProgressValue(bar, w.hwnd, 1000, 1000) >= 0,
+            else => true,
+        };
+    }
+
     /// How solid the whole window is, of 255, and whether its frame is dark.
     pub fn setLook(w: *Window, opacity: u8, dark: bool) void {
         const on: i32 = @intFromBool(dark);

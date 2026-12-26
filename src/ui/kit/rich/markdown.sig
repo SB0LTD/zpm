@@ -681,6 +681,8 @@ pub const Parser = struct {
                         const n = runLen(src[ns.pos..end], o.ch);
                         if (n >= o.a and isBlank(src[ns.pos + n .. end])) {
                             b.complete = true;
+                            // (what is drawn can depend on it)
+                            p.dirty_from = @min(p.dirty_from, o.block);
                             p.extend(end);
                             return p.closeTop();
                         }
