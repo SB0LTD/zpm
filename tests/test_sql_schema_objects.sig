@@ -15,7 +15,7 @@ const sql = @import("sql");
 // pg_attribute lists system and index attributes and pg_constraint has
 // PostgreSQL 18's columns since the catalog lane (wave 6): the user-column
 // queries below filter attnum > 0, and catalog joins get 64 work rows.
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 640, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 /// One secondary index per table holding at most six entries.
 const Small = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .table_indexes = 1, .index_entries = 6, .expansion_bytes = 160 });
 
@@ -1073,7 +1073,7 @@ fn advancedIndexes() !void {
         "a_adv|CREATE INDEX a_adv ON public.a USING btree (g, ((v + 1))) INCLUDE (id) WHERE (v IS NOT NULL);" ++
         "a_expr_expr1_idx|CREATE INDEX a_expr_expr1_idx ON public.a USING btree (((g * 2)), ((v - 1)));" ++
         "a_multi|CREATE INDEX a_multi ON public.a USING btree (g DESC, v NULLS FIRST, id)");
-    try expect("SELECT c.relname, c.relnatts, i.indnkeyatts, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname <> 'a_pkey' ORDER BY c.relname", "a_adv|3|2|2 0 1;a_expr_expr1_idx|2|2|0 0;a_multi|3|3|2 3 1");
+    try expect("SELECT c.relname, c.relnatts, i.indnkeyatts, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname <> 'a_pkey' AND c.relnamespace <> 99 ORDER BY c.relname", "a_adv|3|2|2 0 1;a_expr_expr1_idx|2|2|0 0;a_multi|3|3|2 3 1");
     // Entries cover every version; probes over the plain key column g
     // equal scans through updates, deletes and an abort.
     try indexAgrees(&db, "a", "a_adv");

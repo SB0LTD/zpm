@@ -13,6 +13,7 @@ pub const Member = struct { oid: u32, family: u32, left: u32, right: u32, number
 pub const Proc = struct { oid: u32, name: []const u8, args: []const u32, result: u32, source: ?[]const u8 = null, volatility: u8 = 'i', strict: bool = true };
 
 pub const families = [_]Family{
+    .{ .oid = 397, .method = 403, .name = "array_ops" },
     .{ .oid = 627, .method = 405, .name = "array_ops" },
     .{ .oid = 427, .method = 405, .name = "bpchar_ops" },
     .{ .oid = 431, .method = 405, .name = "char_ops" },
@@ -127,6 +128,7 @@ pub const families = [_]Family{
 };
 
 pub const classes = [_]Class{
+    .{ .oid = 10000, .method = 403, .name = "array_ops", .family = 397, .input = 2277 },
     .{ .oid = 10001, .method = 405, .name = "array_ops", .family = 627, .input = 2277 },
     .{ .oid = 10005, .method = 405, .name = "bpchar_ops", .family = 427, .input = 1042 },
     .{ .oid = 10008, .method = 405, .name = "char_ops", .family = 431, .input = 18 },
@@ -264,6 +266,16 @@ pub const classes = [_]Class{
 
 /// pg_amop rows of the families above.
 pub const operators = [_]Member{
+    .{ .oid = 10394, .family = 397, .left = 2277, .right = 2277, .number = 1, .target = 1072, .method = 403 },
+    .{ .oid = 10395, .family = 397, .left = 2277, .right = 2277, .number = 2, .target = 1074, .method = 403 },
+    .{ .oid = 10396, .family = 397, .left = 2277, .right = 2277, .number = 3, .target = 1070, .method = 403 },
+    .{ .oid = 10397, .family = 397, .left = 2277, .right = 2277, .number = 4, .target = 1075, .method = 403 },
+    .{ .oid = 10398, .family = 397, .left = 2277, .right = 2277, .number = 5, .target = 1073, .method = 403 },
+    .{ .oid = 10462, .family = 627, .left = 2277, .right = 2277, .number = 1, .target = 1070, .method = 405 },
+    .{ .oid = 10513, .family = 2745, .left = 2277, .right = 2277, .number = 1, .target = 2750, .method = 2742 },
+    .{ .oid = 10514, .family = 2745, .left = 2277, .right = 2277, .number = 2, .target = 2751, .method = 2742 },
+    .{ .oid = 10515, .family = 2745, .left = 2277, .right = 2277, .number = 3, .target = 2752, .method = 2742 },
+    .{ .oid = 10516, .family = 2745, .left = 2277, .right = 2277, .number = 4, .target = 1070, .method = 2742 },
     .{ .oid = 10419, .family = 427, .left = 1042, .right = 1042, .number = 1, .target = 1054, .method = 405 },
     .{ .oid = 10420, .family = 431, .left = 18, .right = 18, .number = 1, .target = 92, .method = 405 },
     .{ .oid = 10421, .family = 435, .left = 1082, .right = 1082, .number = 1, .target = 1093, .method = 405 },
@@ -725,6 +737,7 @@ pub const operators = [_]Member{
 
 /// pg_amproc rows of the btree and hash families.
 pub const procedures = [_]Member{
+    .{ .oid = 11109, .family = 397, .left = 2277, .right = 2277, .number = 1, .target = 382 },
     .{ .oid = 11110, .family = 423, .left = 1560, .right = 1560, .number = 1, .target = 1596 },
     .{ .oid = 11111, .family = 423, .left = 1560, .right = 1560, .number = 4, .target = 5051 },
     .{ .oid = 11112, .family = 424, .left = 16, .right = 16, .number = 1, .target = 1693 },
@@ -913,6 +926,7 @@ pub const procedures = [_]Member{
 
 /// pg_proc rows of the support functions not listed elsewhere.
 pub const support_functions = [_]Proc{
+    .{ .oid = 382, .name = "btarraycmp", .args = &.{ 2277, 2277 }, .result = 23 },
     .{ .oid = 246, .name = "btnametextcmp", .args = &.{19, 25}, .result = 23 },
     .{ .oid = 253, .name = "bttextnamecmp", .args = &.{25, 19}, .result = 23 },
     .{ .oid = 328, .name = "hashmacaddr8", .args = &.{774}, .result = 23 },

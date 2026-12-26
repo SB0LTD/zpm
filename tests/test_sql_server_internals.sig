@@ -605,6 +605,68 @@ fn supported() !void {
     try run("DROP FUNCTION my_int_eq(int, int), not_sup(internal)");
 }
 
+/// The rows psql's \\dAo, \\do, \\df and \\sf read: anyarray's operators and
+/// their btree family, and the SQL functions of the system schemas.
+fn describedSystem() !void {
+    try expect("SELECT o.amopopr::regoperator::text, o.amopstrategy FROM pg_amop o JOIN pg_opfamily f ON f.oid = o.amopfamily JOIN pg_am a ON a.oid = f.opfmethod WHERE a.amname = 'btree' AND f.opfname = 'array_ops' ORDER BY 2",
+        "<(anyarray,anyarray)|1;<=(anyarray,anyarray)|2;=(anyarray,anyarray)|3;>=(anyarray,anyarray)|4;>(anyarray,anyarray)|5");
+    try expect("SELECT oprresult::regtype::text, obj_description(oid, 'pg_operator'), oprcode::text FROM pg_operator WHERE oprname = '&&' AND oprleft = 'anyarray'::regtype", "boolean|overlaps|arrayoverlap");
+    try expect("SELECT ARRAY[1, 2] && ARRAY[2, 3], ARRAY[1] < ARRAY[2], ARRAY['a'] = ARRAY['b']", "t|t|f");
+    try expect("SELECT n.nspname, pg_get_function_result(p.oid), pg_get_function_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE proname = '_pg_expandarray'",
+        "information_schema|SETOF record|anyarray, OUT x anyelement, OUT n integer");
+    try refuses("SELECT '_pg_index_position'::regproc", error.UndefinedFunction, "function \"_pg_index_position\" does not exist", "");
+    try expect("SELECT 'information_schema._pg_index_position'::regproc::oid = 'information_schema._pg_index_position(oid, smallint)'::regprocedure::oid, 'ts_debug(text)'::regprocedure::oid", "t|6184");
+    try expect("SELECT pg_get_functiondef('information_schema._pg_index_position'::regproc) LIKE E'CREATE OR REPLACE FUNCTION information\\\\_schema.\\\\_pg\\\\_index\\\\_position(oid, smallint)\\n RETURNS integer\\n%\\nEND\\n'", "t");
+    try run("CREATE TABLE ip (a int, b int, c int)");
+    try run("CREATE INDEX ip_i ON ip (c, (a + 1), a) INCLUDE (b)");
+    try expect("SELECT information_schema._pg_index_position('ip_i'::regclass::oid, 3::smallint), information_schema._pg_index_position('ip_i'::regclass::oid, 1::smallint), information_schema._pg_index_position('ip_i'::regclass::oid, 2::smallint), information_schema._pg_index_position('ip_i'::regclass::oid, 9::smallint)", "1|3|4|NULL");
+    try expect("SELECT (ss.a).n FROM (SELECT information_schema._pg_expandarray(indkey) AS a FROM pg_index WHERE indexrelid = 'ip_i'::regclass) ss WHERE (ss.a).x = 1", "3");
+    try run("DROP TABLE ip");
+    // The TOAST relations, a catalog's and a table's.
+    try expect("SELECT c.relname, c.relkind::text, c.relnatts, t.relname FROM pg_class c JOIN pg_class t ON t.reltoastrelid = c.oid WHERE c.oid = 'pg_toast.pg_toast_2619'::regclass", "pg_toast_2619|t|3|pg_statistic");
+    try expect("SELECT attname, atttypid::regtype::text, attnotnull, attstorage::text FROM pg_attribute WHERE attrelid = 'pg_toast.pg_toast_2619'::regclass AND attnum > 0 ORDER BY attnum", "chunk_id|oid|t|p;chunk_seq|integer|t|p;chunk_data|bytea|f|p");
+    try expect("SELECT c.relname, i.indisprimary, i.indisunique, pg_get_indexdef(i.indexrelid), pg_get_indexdef(i.indexrelid, 2, true) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'pg_toast.pg_toast_2619'::regclass",
+        "pg_toast_2619_index|t|t|CREATE UNIQUE INDEX pg_toast_2619_index ON pg_toast.pg_toast_2619 USING btree (chunk_id, chunk_seq)|chunk_seq");
+    try expect("SELECT 'pg_toast.pg_toast_2619'::regclass::text, to_regclass('pg_toast.pg_toast_1') IS NULL", "pg_toast.pg_toast_2619|t");
+    try run("CREATE TABLE tt (a int, b text)");
+    try expect("SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.reltoastrelid = a.attrelid WHERE c.relname = 'tt' AND a.attnum > 0 ORDER BY a.attnum", "chunk_id;chunk_seq;chunk_data");
+    try run("DROP TABLE tt");
+}
+
+/// An index's storage parameters: pg_class.reloptions, pg_get_indexdef and
+/// ALTER INDEX ... SET / RESET.
+fn indexOptions() !void {
+    const shown = "SELECT reloptions::text FROM pg_class WHERE relname = 'io_i'";
+    try run("CREATE TABLE io (a int, b int[])");
+    try run("CREATE INDEX io_i ON io USING gin (b) WITH (fastupdate=on, gin_pending_list_limit=128)");
+    try expect(shown, "{fastupdate=on,gin_pending_list_limit=128}");
+    try expect("SELECT pg_get_indexdef('io_i'::regclass)", "CREATE INDEX io_i ON public.io USING gin (b) WITH (fastupdate='on', gin_pending_list_limit='128')");
+    try run("ALTER INDEX io_i SET (fastupdate = OFF)");
+    try expect(shown, "{gin_pending_list_limit=128,fastupdate=off}");
+    try run("ALTER INDEX io_i RENAME TO io_j");
+    try run("ALTER INDEX io_j RENAME TO io_i");
+    try run("ALTER INDEX io_i RESET (gin_pending_list_limit, unknown)");
+    try expect(shown, "{fastupdate=off}");
+    try refuses("ALTER INDEX io_i SET (fillfactor = 40)", error.InvalidParameterValue, "unrecognized parameter \"fillfactor\"", "");
+    try refuses("ALTER INDEX io_i SET (fastupdate = 7)", error.InvalidParameterValue, "invalid value for boolean option \"fastupdate\": 7", "");
+    try refuses("ALTER INDEX io_none SET (fillfactor = 40)", error.TableNotFound, "relation \"io_none\" does not exist", "");
+    try refuses("CREATE INDEX io_k ON io (a) WITH (fillfactor = 30, fillfactor = 40)", error.InvalidParameterValue, "parameter \"fillfactor\" specified more than once", "");
+    try run("ALTER INDEX io_i SET (fastupdate)");
+    try expect(shown, "{fastupdate=true}");
+    try run("ALTER INDEX io_i RESET (fastupdate)");
+    try expect(shown, "NULL");
+    try run("CREATE INDEX io_k ON io (a) WITH (fillfactor = 30) WHERE a > 0");
+    try run("ALTER TABLE io ADD COLUMN c int");
+    try expect("SELECT pg_get_indexdef('io_k'::regclass)", "CREATE INDEX io_k ON public.io USING btree (a) WITH (fillfactor='30') WHERE (a > 0)");
+    try run("DROP INDEX io_k");
+    try run("DROP TABLE io");
+    try run("CREATE TABLE iop (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE iop1 PARTITION OF iop FOR VALUES FROM (0) TO (9)");
+    try run("CREATE INDEX iop_i ON iop (a) WITH (fillfactor = 70)");
+    try expect("SELECT relname, reloptions::text FROM pg_class WHERE relname IN ('iop_i', 'iop1_a_idx') ORDER BY 1", "iop1_a_idx|{fillfactor=70};iop_i|{fillfactor=70}");
+    try run("DROP TABLE iop");
+}
+
 /// ALTER INDEX ... SET STATISTICS and ANALYZE of index expressions; what a
 /// REINDEX may not do to itself; TOAST relations of the catalogs.
 fn indexState() !void {
@@ -665,6 +727,8 @@ pub fn main() !void {
     try toasted();
     try routines();
     try supported();
+    try describedSystem();
+    try indexOptions();
     try reindexed();
     try indexState();
     std.debug.print("{{\"suite\":\"sql_server_internals\",\"pass\":true,\"assertions\":{d},\"records_replayed\":{d}}}\n", .{ assertions, records_applied });

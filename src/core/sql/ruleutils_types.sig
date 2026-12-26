@@ -209,14 +209,14 @@ const like_operators = [_]Operator{
 };
 
 fn operatorAt(index: usize) Operator {
-    if (index < operator_catalog.operators.len) {
+    if (index < operator_catalog.concrete) {
         const op = operator_catalog.operators[index];
         return .{ .name = op.name, .left = op.left, .right = op.right, .result = op.result };
     }
-    return like_operators[index - operator_catalog.operators.len];
+    return like_operators[index - operator_catalog.concrete];
 }
 
-const operator_count = operator_catalog.operators.len + like_operators.len;
+const operator_count = operator_catalog.concrete + like_operators.len;
 
 pub const max_arguments = 8;
 

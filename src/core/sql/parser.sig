@@ -1457,6 +1457,17 @@ pub fn Parser(comptime config: types.Config) type {
                         dest.* = .{ .alter_table = out };
                         return;
                     }
+                    // ALTER INDEX name SET / RESET (storage parameters).
+                    if (self.tokens.dialect == .postgres and (self.isWord("SET") or self.rawWord("reset"))) {
+                        const reset = self.rawWord("reset");
+                        try self.advance();
+                        if (!self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                        try self.relOptionList(&out.options, &out.option_count, !reset);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = reset, .first = 0, .count = out.option_count } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
                     if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
                     try self.expectWord("TO");
                     try self.pushAction(&out, .{ .rename_table = try self.identifier() });

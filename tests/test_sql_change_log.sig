@@ -482,7 +482,7 @@ fn sameCatalog(a: *DB, b: *DB) !bool {
     for ([_][]const u8{
         "SELECT oid, relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
         "SELECT oid, relnatts FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
-        "SELECT indexrelid, indrelid, indkey FROM pg_index ORDER BY indexrelid",
+        "SELECT indexrelid, indrelid, indkey FROM pg_index WHERE indexrelid >= 16384 ORDER BY indexrelid",
         "SELECT seqrelid, seqtypid, seqstart FROM pg_sequence ORDER BY seqrelid",
         "SELECT seqincrement, seqmax, seqmin FROM pg_sequence ORDER BY seqrelid",
     }) |source| {
@@ -1085,9 +1085,9 @@ fn explicitPrimaryIdentity() !void {
     try check(fresh.oid_counter == alias + 1 - oid);
     try check(try integer(&fresh, create_alias) == alias);
     try check(try integer(&fresh, "SELECT oid FROM pg_class WHERE relname='a_pkey'") == alias);
-    try check(try integer(&fresh, "SELECT indexrelid FROM pg_index WHERE indisprimary") == alias);
+    try check(try integer(&fresh, "SELECT indexrelid FROM pg_index WHERE indisprimary AND indexrelid >= 16384") == alias);
     try check(try integer(&fresh, "SELECT conindid FROM pg_constraint WHERE contype='p'") == alias);
-    try fresh.execute("SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indisprimary", &result);
+    try fresh.execute("SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indisprimary AND indexrelid >= 16384", &result);
     try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "id"));
 
     forged = .{};

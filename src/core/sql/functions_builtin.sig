@@ -159,6 +159,8 @@ pub const Fn = enum(u8) {
     pg_stat_file, pg_control_checkpoint, pg_control_init, pg_control_recovery, pg_control_system,
     // mcxtfuncs.c, replication/logical/origin.c.
     pg_column_toast_chunk_id,
+    // information_schema._pg_index_position (binder.indexPositionCall).
+    index_position,
     pg_log_backend_memory_contexts, pg_replication_origin_create, pg_replication_origin_drop, pg_replication_origin_oid,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
@@ -346,7 +348,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_current_logfile, .pg_read_file, .pg_read_binary_file => 'v',
         .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => 'v',
         .pg_log_backend_memory_contexts, .pg_replication_origin_create, .pg_replication_origin_drop => 'v',
-        .pg_replication_origin_oid, .pg_column_toast_chunk_id => 's',
+        .pg_replication_origin_oid, .pg_column_toast_chunk_id, .index_position => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1511,6 +1513,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_get_object_address => return objectAddress(ctx, n),
                 .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => return serverRecordCall(ctx, n, serverRecord(of(n)).?),
                 .pg_column_toast_chunk_id => return toastChunk(ctx, n),
+                .index_position => return indexPosition(ctx, n),
                 .pg_log_backend_memory_contexts => return logMemoryContexts(ctx, n),
                 .pg_replication_origin_create, .pg_replication_origin_drop, .pg_replication_origin_oid => return replicationOrigin(ctx, n, of(n)),
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
@@ -2965,6 +2968,17 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const hook = ctx.session.engine orelse return .null_value;
             var scratch: [1]u8 = undefined;
             const reply = try hook.call(hook.ptr, .toast_chunk, bytes, "", @intCast(n.text.len), n.column, 0, &scratch);
+            return if (reply.null_value) .null_value else .{ .integer = reply.integer };
+        }
+
+        /// The place of a column in an index's indkey.
+        noinline fn indexPosition(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return .null_value;
+            if (args.any_null) return .null_value;
+            var scratch: [1]u8 = undefined;
+            const reply = try hook.call(hook.ptr, .index_position, "", "", cells[0].integer, cells[1].integer, 0, &scratch);
             return if (reply.null_value) .null_value else .{ .integer = reply.integer };
         }
 

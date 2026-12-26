@@ -700,7 +700,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     toast_chunk,
     // pg_replication_origin_create (`x` 0; the id), _drop (1) and _oid (2;
     // null_value: none) of the origin named `a`.
-    replication_origin };
+    replication_origin,
+    // information_schema._pg_index_position: the 1-based place of column
+    // `y` in the indkey of index `x`; null_value: none.
+    index_position };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

@@ -1073,7 +1073,9 @@ pub fn Binder(comptime config: types.Config) type {
             alter_table: *AlterTable,
             /// `index` not 0: ALTER INDEX ... ALTER COLUMN `column` SET
             /// STATISTICS `value` (-1: the default).
-            legacy_attribute_options: struct { table: usize, validation: ?Error, index: u32 = 0, column: u16 = 0, value: i32 = -1 },
+            legacy_attribute_options: struct { table: usize, validation: ?Error, index: u32 = 0, column: u16 = 0, value: i32 = -1,
+                /// ALTER INDEX ... SET / RESET (storage parameters).
+                with: IndexOptions = .{}, reset: bool = false },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
             drop_schema: DropSchema,
@@ -1150,6 +1152,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// a new index has OID 0 until the statement assigns one).
             extras: S.Extras = .{},
             command: types.CommandTag = .alter_table,
+            /// CREATE INDEX ... WITH (storage parameters).
+            with: IndexOptions = .{},
             /// CREATE UNIQUE INDEX: existing rows are checked for this index.
             check_index: ?usize = null,
             /// How many indexes at the end of `extras.indexes` this
@@ -4101,6 +4105,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn selectSetBuiltin(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.kind != .function or n.func != .none or n.name.quoted or context.dialect != .postgres) return false;
             if (try expandArrayCall(context, scope, n)) return true;
+            if (try indexPositionCall(context, scope, n)) return true;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
@@ -4175,6 +4180,15 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = -1;
             n.constant = false;
             seen.* +|= 1;
+            return true;
+        }
+
+        /// information_schema._pg_index_position(oid, smallint).
+        fn indexPositionCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+            if (!types.same(toName(context, n.name).slice(), "_pg_index_position")) return false;
+            if (n.window != none) return overNotWindow(context, n);
+            try typeBuiltinScalar(context, scope, n, .index_position);
             return true;
         }
 
@@ -5028,6 +5042,7 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                     }
                 },
+                .index_position => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .int2 }, .int4),
                 .pg_log_backend_memory_contexts => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .boolean),
                 .pg_replication_origin_create, .pg_replication_origin_oid => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .oid),
                 .pg_replication_origin_drop => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .void),
@@ -15078,26 +15093,32 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
-        /// index_reloptions of CREATE INDEX ... WITH (...): each access
-        /// method's parameters (reloptions.c), their kinds and bounds;
-        /// anything else is 22023. The values are accepted, not kept.
-        noinline fn indexReloptions(context: *const Context, create: *const Ast.CreateIndex) Error!void {
+        /// The storage parameters a statement gives an index: spans of
+        /// `source`, both the statement's own.
+        pub const IndexOptions = struct { source: []const u8 = "", options: []const Ast.RelOption = &.{} };
+
+        /// index_reloptions of an index's WITH (...) or SET (...): each
+        /// access method's parameters (reloptions.c), their kinds and
+        /// bounds; anything else is 22023.
+        noinline fn indexReloptions(context: *const Context, hash: bool, method: u8, options: []const Ast.RelOption) Error!void {
             const Kind = enum { int, boolean, buffering };
             const Known = struct { name: []const u8, kind: Kind, low: i64 = 0, high: i64 = 0 };
             const fillfactor: Known = .{ .name = "fillfactor", .kind = .int, .low = 10, .high = 100 };
-            const known: []const Known = if (create.hash) &.{fillfactor} else switch (create.method) {
+            const known: []const Known = if (hash) &.{fillfactor} else switch (method) {
                 @intFromEnum(IC.Method.gin) => &.{ .{ .name = "fastupdate", .kind = .boolean }, .{ .name = "gin_pending_list_limit", .kind = .int, .low = 64, .high = 2097151 } },
                 @intFromEnum(IC.Method.gist) => &.{ fillfactor, .{ .name = "buffering", .kind = .buffering } },
                 @intFromEnum(IC.Method.brin) => &.{ .{ .name = "pages_per_range", .kind = .int, .low = 1, .high = 131072 }, .{ .name = "autosummarize", .kind = .boolean } },
                 @intFromEnum(IC.Method.spgist) => &.{fillfactor},
                 else => &.{ fillfactor, .{ .name = "deduplicate_items", .kind = .boolean } },
             };
-            for (create.options[0..create.option_count]) |*option| {
+            for (options, 0..) |*option, at| {
                 if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
                 const name = toName(context, option.name);
                 const spec = for (known) |candidate| {
                     if (std.mem.eql(u8, candidate.name, name.slice())) break candidate;
                 } else return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                for (options[0..at]) |*earlier| if (std.mem.eql(u8, toName(context, earlier.name).slice(), name.slice()))
+                    return fail(context, error.InvalidParameterValue).message("parameter \"{s}\" specified more than once", .{spec.name}).raise();
                 // transformRelOptions: a bare name is "true".
                 var buffer: [72]u8 = undefined;
                 var raw: []const u8 = "true";
@@ -15188,7 +15209,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
             }
-            try indexReloptions(context, create);
+            try indexReloptions(context, create.hash, create.method, create.options[0..create.option_count]);
             var expressions: V.Text = .{};
             var siglens: [S.key_capacity]u16 = @splat(0);
             for (context.pool.indexElementsOf(create.elements)) |*element| {
@@ -15291,6 +15312,7 @@ pub fn Binder(comptime config: types.Config) type {
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
+            out.with = .{ .source = context.source, .options = create.options[0..create.option_count] };
             try indexOpclassOptions(context, entry, definition.name.slice(), null, siglens[0..definition.key_count], out);
             if (create.unique) out.check_index = out.extras.index_count;
             out.concurrently = create.concurrently;
@@ -29364,6 +29386,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// index's name, or its constraint's for a UNIQUE / PRIMARY KEY /
         /// EXCLUDE index (the constraint renames with it). False when no
         /// index of the schema has the name.
+        /// Whether `name` is the index of a primary key, unique or exclusion
+        /// constraint in `namespace`.
+        fn constraintIndexNamed(context: *const Context, namespace: u32, name: []const u8) bool {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*constraint| switch (constraint.kind) {
+                    .primary, .unique, .exclusion => if (types.same(constraint.name.slice(), name)) return true,
+                    else => {},
+                };
+                if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
+            }
+            return false;
+        }
+
         const IndexAt = struct { slot: usize, position: usize };
 
         /// A secondary index named `name` in `namespace`.
@@ -29399,6 +29438,16 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
             bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .column = @intCast(number), .value = @intCast(@min(option.value, 10001)) } };
+            return true;
+        }
+
+        /// ALTER INDEX ... SET / RESET (storage parameters)
+        /// (ATExecSetRelOptions): RESET takes any name.
+        fn bindIndexOptions(context: *const Context, namespace: u32, name: []const u8, options: []const Ast.RelOption, reset: bool, bound: *Bound) Error!bool {
+            const at = secondaryIndexNamed(context, namespace, name) orelse return false;
+            const index = &context.tables[at.slot].indexes[at.position];
+            if (!reset) try indexReloptions(context, index.hash, index.method, options);
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .with = .{ .source = context.source, .options = options }, .reset = reset } };
             return true;
         }
 
@@ -29628,6 +29677,11 @@ pub fn Binder(comptime config: types.Config) type {
                     .attach_partition => |attach| if (try bindIndexAttach(context, alter, index_namespace, wanted.slice(), attach.table, bound)) return,
                     .column_option => |*option| if (option.option == .index_statistics) {
                         if (try bindIndexStatistics(context, index_namespace, wanted.slice(), option, bound)) return;
+                    },
+                    .table_options => |*list| {
+                        if (try bindIndexOptions(context, index_namespace, wanted.slice(), alter.options[list.first..][0..list.count], list.reset, bound)) return;
+                        // A constraint's index: no parameters of its own yet.
+                        if (constraintIndexNamed(context, index_namespace, wanted.slice())) return error.UnsupportedStatement;
                     },
                     .detach_partition => if (secondaryIndexNamed(context, index_namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})

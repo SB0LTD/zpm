@@ -282,6 +282,8 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// the one of the table's TOAST relation and of that relation's index.
     /// `grantee` n: pg_attribute.attstattarget of the index's column n, in
     /// `flags`. Absent: the OID, and the default target.
+    /// `grantee` index_options: the index's reloptions, name=value texts
+    /// each ended by a zero byte.
     relation_state = 180,
     /// CREATE / ALTER FUNCTION ... SUPPORT: the routine in `target`,
     /// prosupport in `grantee`.
@@ -290,6 +292,9 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// `target`, roname in text.
     replication_origin = 182,
     _ };
+
+/// The relation_state `grantee` that holds an index's reloptions.
+pub const index_options: u32 = 0x10000;
 
 /// A relation_state object that holds a file number, taken from the OID
 /// counter.
@@ -5120,7 +5125,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .access_method => o.oid != 0 and o.target == 0 and o.sub == 0,
                 .transform => o.oid >= first_oid and o.target != 0 and o.grantee != 0,
                 .routine_transform => o.oid == 0 and o.target >= first_oid and o.grantee == 0 and o.sub == 0,
-                .relation_state => o.oid == 0 and o.target >= first_oid and if (o.grantee == 0) o.sub >= 0 and o.sub <= 2 else o.sub == 0 and o.grantee <= 32,
+                .relation_state => o.oid == 0 and o.target >= first_oid and if (o.grantee == 0) o.sub >= 0 and o.sub <= 2 else o.sub == 0 and (o.grantee <= 32 or o.grantee == index_options),
                 .routine_support => o.oid == 0 and o.target >= first_oid and o.grantee != 0 and o.sub == 0,
                 .replication_origin => o.oid == 0 and o.target != 0 and o.target < 0xffff and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
@@ -5273,7 +5278,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .transform => !has_name and o.owner == 0 and (o.sub != 0 or o.flags != 0) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .routine_transform => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     o.text_len != 0 and o.text_len % 4 == 0,
-                .relation_state => !has_name and o.owner == 0 and (if (o.grantee == 0) o.flags != 0 else o.flags <= 10000) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .relation_state => !has_name and o.owner == 0 and (if (o.grantee == 0) o.flags != 0 else o.flags <= 10000) and o.grant_flags == 0 and o.role_count == 0 and
+                    if (o.grantee == index_options) o.flags == 0 and o.split == 0 and o.text_len != 0 and o.text[o.text_len - 1] == 0 else o.text_len == 0,
                 .routine_support => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .replication_origin => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     o.text_len != 0 and o.text_len <= origin_name_bytes,

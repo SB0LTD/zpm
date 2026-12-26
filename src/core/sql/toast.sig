@@ -95,6 +95,9 @@ pub const catalog_toasts = [_]CatalogToast{
     .{ .relation = 1418, .table = 4173, .index = 4174 }, // pg_user_mapping
 };
 
+/// pg_database, one of them.
+pub const database_relation: u32 = 1262;
+
 /// The catalog TOAST table or index with OID `oid`.
 pub fn catalogToast(oid: u32) ?*const CatalogToast {
     for (&catalog_toasts) |*entry| if (entry.table == oid or entry.index == oid) return entry;

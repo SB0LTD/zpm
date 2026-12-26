@@ -1790,7 +1790,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// USING rtree: gist, with DefineIndex's NOTICE.
             rtree: bool = false,
             /// WITH (storage parameters): validated as index_reloptions
-            /// does, not kept (round 5, errors lane).
+            /// does, kept as pg_class.reloptions.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
         };

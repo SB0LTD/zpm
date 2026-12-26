@@ -7700,7 +7700,7 @@ pub fn Database(comptime config: Config) type {
                 .legacy_attribute_options => |options| blk: {
                     try self.lockTable(slot, options.table, .share_update_exclusive);
                     if (options.validation) |err| return err;
-                    if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
+                    if (options.with.options.len != 0) try self.setIndexOptions(slot, options.index, &options.with, options.reset, snap) else if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
@@ -28168,10 +28168,13 @@ pub fn Database(comptime config: Config) type {
             for (path[0..path_len]) |namespace| {
                 if (self.objects.findRoutine(namespace, name, args[0..count], snap)) |index| return .{ .routine = index };
             }
+            for (path[0..path_len]) |namespace| if (namespace == catalog_module.information_namespace) for (catalog_module.builtin_callbacks) |callback| {
+                if (callback.namespace == namespace and types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
+            };
             const catalog_visible = if (schema) |given| types.same(given, "pg_catalog") else true;
             if (catalog_visible) {
                 for (catalog_module.builtin_callbacks) |callback| {
-                    if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
+                    if (callback.namespace == catalog_module.catalog_namespace and types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
                 }
                 for (operator_catalog.functions) |op| {
                     if (!types.same(op.function_name, name)) continue;
@@ -28245,6 +28248,7 @@ pub fn Database(comptime config: Config) type {
                 const name = for (catalog_module.builtin_callbacks) |callback| {
                     if (callback.oid != oid) continue;
                     args = callback.args;
+                    if (callback.namespace == catalog_module.information_namespace) writer.add("information_schema.");
                     break callback.name;
                 } else for (operator_catalog.functions) |op| {
                     if (op.function_oid != oid) continue;
@@ -30573,7 +30577,12 @@ pub fn Database(comptime config: Config) type {
             var retset = false;
             for (catalog_module.builtin_callbacks) |callback| {
                 if (callback.oid != oid) continue;
-                if (kind == .function_definition) return null;
+                if (kind == .function_definition) {
+                    const text = callback.definition orelse return null;
+                    if (text.len > out.len) return error.TextCapacity;
+                    @memcpy(out[0..text.len], text);
+                    return text.len;
+                }
                 args = callback.args;
                 result = callback.result;
                 retset = callback.retset;
@@ -32043,6 +32052,14 @@ pub fn Database(comptime config: Config) type {
         fn regclassIn(self: *const Self, namespace: u32, name: []const u8) ?u32 {
             // Else a user relation moved into pg_catalog.
             if (namespace == catalog_module.catalog_namespace) if (self.systemRegclass(name)) |oid| return oid;
+            if (toast.parseName(name)) |named| {
+                if (namespace == catalog_module.toast_namespace) for (&toast.catalog_toasts) |*entry| {
+                    if (entry.relation == named.relation) return if (named.index) entry.index else entry.table;
+                };
+                const oid = if (named.index) toast.toastIndexOf(named.relation) else toast.toastOf(named.relation);
+                var unused: Name = undefined;
+                if (self.visibleTableSlot(named.relation, self.seq_snap) != null) if (self.toastIdentity(oid, &unused)) |identity| if (identity.namespace == namespace) return oid;
+            }
             if (self.catalog.findIn(namespace, name, self.seq_snap)) |found| {
                 return if (found.kind == 'S') self.seqs[found.slot].oid else self.tables[found.slot].oid;
             }
@@ -32775,7 +32792,7 @@ pub fn Database(comptime config: Config) type {
                     oid = am.handler;
                 }
                 for (catalog_module.builtin_callbacks) |callback| {
-                    if (!types.same(callback.name, name)) continue;
+                    if (callback.namespace != catalog_module.catalog_namespace or !types.same(callback.name, name)) continue;
                     if (oid != null) return error.AmbiguousFunction;
                     oid = callback.oid;
                 }
@@ -32791,6 +32808,11 @@ pub fn Database(comptime config: Config) type {
                 path[0] = explicit;
                 break :blk 1;
             } else self.routinePath(self.seq_snap, &path);
+            for (path[0..path_len]) |searched| if (searched == catalog_module.information_namespace) for (catalog_module.builtin_callbacks) |callback| {
+                if (callback.namespace != searched or !types.same(callback.name, name)) continue;
+                if (oid != null) return error.AmbiguousFunction;
+                oid = callback.oid;
+            };
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 if (!routine.live or std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace) == null or
                     !routine.stamp.visible(self.seq_snap) or !types.same(routine.name.slice(), name)) continue;
@@ -33091,6 +33113,15 @@ pub fn Database(comptime config: Config) type {
             return .{ .name = out.slice(), .namespace = self.toastNamespace(table.namespace) };
         }
 
+        /// The relation whose TOAST index `oid` is, and that index's schema.
+        fn toastIndexTable(self: *const Self, oid: u32) ?struct { relation: u32, namespace: u32 } {
+            if (toast.catalogToast(oid)) |entry| return if (entry.index == oid) .{ .relation = entry.relation, .namespace = catalog_module.toast_namespace } else null;
+            const relation = toast.relationOfToastIndex(oid) orelse return null;
+            var name: Name = undefined;
+            const identity = self.toastIdentity(oid, &name) orelse return null;
+            return .{ .relation = relation, .namespace = identity.namespace };
+        }
+
         fn relationIdentity(self: *const Self, oid: u32, primary_name: *Name) ?RelationIdentity {
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.oid != oid or (relation.view == .pg_database and self.catalog.databases == null)) continue;
@@ -33100,6 +33131,14 @@ pub fn Database(comptime config: Config) type {
                 if (relation.oid == oid) return .{ .name = @tagName(relation.view), .namespace = catalog_module.catalog_namespace };
             }
             if (toast.derived(oid)) return self.toastIdentity(oid, primary_name);
+            if (toast.catalogToast(oid)) |entry| {
+                var buffer: [40]u8 = undefined;
+                const name = if (entry.index == oid) toast.toastIndexName(&buffer, entry.relation) else toast.toastName(buffer[0..32], entry.relation);
+                if (name.len > config.name_bytes) return null;
+                primary_name.* = .{ .len = name.len };
+                @memcpy(primary_name.bytes[0..name.len], name);
+                return .{ .name = primary_name.slice(), .namespace = catalog_module.toast_namespace };
+            }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -33396,6 +33435,27 @@ pub fn Database(comptime config: Config) type {
             return if (24 + 4 + bytes.len > (if (kept == 'm') @max(limit, toast.main_target) else limit)) bytes else null;
         }
 
+        /// information_schema._pg_index_position (value.sig
+        /// SessionCall.index_position).
+        noinline fn indexPosition(self: *Self, oid: i64, attnum: i64) value_module.SessionReply {
+            for (self.tables[0..], 0..) |*table, slot| {
+                if (!table.live or (self.visibleTableSlot(table.oid, self.seq_snap) orelse continue) != slot) continue;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.oid != oid) continue;
+                    var expressions = entry.expressions();
+                    const scope = self.writerScope();
+                    for (entry.keys, 1..) |column, place| {
+                        const key = self.indexKey(&scope, table, column, &expressions);
+                        if (if (key.attribute) |attribute| attribute + 1 == attnum else attnum == 0) return .{ .integer = @intCast(place) };
+                    }
+                    for (entry.includes(), entry.keys.len + 1..) |column, place| if (column + 1 == attnum) return .{ .integer = @intCast(place) };
+                    return .{ .null_value = true };
+                }
+            }
+            return .{ .null_value = true };
+        }
+
         /// pg_column_toast_chunk_id (value.sig SessionCall.toast_chunk).
         noinline fn toastChunk(self: *Self, bytes: []const u8, table_slot: i64, attnum: i64) value_module.SessionReply {
             var limit: usize = toast.toast_tuple_threshold;
@@ -33550,6 +33610,51 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, 2);
             if (existing) |index| self.objectDelete(slot, index, snap);
             if (value >= 0) _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
+        /// transformRelOptions of an index: the parameters a statement sets
+        /// follow those it does not name; RESET drops the named ones.
+        noinline fn setIndexOptions(self: *Self, slot: u16, oid: u32, with: *const B.IndexOptions, reset: bool, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .relation_state, .target = oid, .grantee = CO.index_options };
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .relation_state or o.target != oid or o.grantee != CO.index_options) continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+            }
+            const existing = self.catalog_objects.findKey(&object, snap);
+            var list: rel_settings.Builder = .{ .out = &object.text };
+            if (existing) |index| {
+                var items: rel_settings.Items = .{ .bytes = self.catalog_objects.items[index].textSlice() };
+                kept: while (items.next()) |item| {
+                    for (with.options) |*option| {
+                        const name = RU.decodeIdent(with.source, option.name);
+                        if (item.len > name.len and item[name.len] == '=' and std.mem.eql(u8, item[0..name.len], name.slice())) continue :kept;
+                    }
+                    try list.add(&.{item});
+                }
+            }
+            if (!reset) for (with.options) |*option| {
+                const name = RU.decodeIdent(with.source, option.name);
+                var word: [72]u8 = undefined;
+                var value: []const u8 = "true";
+                if (option.has_value) {
+                    value = option.value.slice(with.source);
+                    if (option.string and value.len >= 2) value = value[1 .. value.len - 1] else if (value.len <= word.len) {
+                        for (value, 0..) |byte, at| word[at] = types.lower(byte);
+                        value = word[0..value.len];
+                    }
+                }
+                try list.add(&.{ name.slice(), "=", if (option.negative) "-" else "", value });
+            };
+            object.text_len = @intCast(list.len);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (object.text_len != 0) _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
+        /// An index's reloptions (catalog_objects.index_options).
+        fn indexOptions(self: *const Self, oid: u32, snap: Snapshot) []const u8 {
+            const key: O.Object = .{ .kind = .relation_state, .target = oid, .grantee = CO.index_options };
+            return self.catalog_objects.items[self.catalog_objects.findKey(&key, snap) orelse return ""].textSlice();
         }
 
         /// pg_attribute.attstattarget of an index's column (null: default).
@@ -34091,7 +34196,10 @@ pub fn Database(comptime config: Config) type {
         /// pg_class.reloptions of a table: its storage parameters as
         /// written (CREATE TABLE ... WITH).
         fn tableOptionsCell(self: *const Self, table: *const S.Table) Error!Cell {
-            const bytes = self.rel_options.find(table.oid);
+            return optionListCell(self.rel_options.find(table.oid));
+        }
+
+        fn optionListCell(bytes: []const u8) Error!Cell {
             const count = rel_settings.publicCount(bytes);
             if (count == 0) return .null_value;
             var out: V.Text = .{};
@@ -34285,9 +34393,51 @@ pub fn Database(comptime config: Config) type {
                 if (relation.view == .pg_database and self.catalog.databases == null) continue;
                 try classRow(sink, relation.oid, @tagName(relation.view), catalog_module.catalog_namespace, 'r', catalog_module.viewColumns(relation.view).len, .{
                     .has_index = true,
+                    .toast = for (&toast.catalog_toasts) |*entry| {
+                        if (entry.relation == relation.oid) break entry.table;
+                    } else 0,
                     .row_type = catalog_module.bootstrapRowType(relation.oid),
                 });
             }
+            for (&toast.catalog_toasts) |*entry| {
+                if (entry.relation == toast.database_relation and self.catalog.databases == null) continue;
+                if (try catalogToastWanted(sink, entry.table)) {
+                    var name: [32]u8 = undefined;
+                    try classRow(sink, entry.table, toast.toastName(&name, entry.relation), catalog_module.toast_namespace, 't', 3, .{ .has_index = true });
+                }
+                if (try catalogToastWanted(sink, entry.index)) {
+                    var name: [40]u8 = undefined;
+                    try classRow(sink, entry.index, toast.toastIndexName(&name, entry.relation), catalog_module.toast_namespace, 'i', 2, .{});
+                }
+            }
+        }
+
+        /// Whether the statement's WHERE lets rows of relation `oid` in, as
+        /// far as their first column tells.
+        fn catalogToastWanted(sink: *X.RowSink, oid: u32) Error!bool {
+            const first = [1]Cell{intCell(oid)};
+            return sink.mayKeep(&first, 1);
+        }
+
+        /// The TOAST relations of the catalogs in pg_index and pg_attribute.
+        noinline fn catalogToastRows(self: *const Self, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            for (&toast.catalog_toasts) |*entry| {
+                if (entry.relation == toast.database_relation and self.catalog.databases == null) continue;
+                if (view == .pg_index) {
+                    if (try catalogToastWanted(sink, entry.index)) try toastIndexRow(sink, entry.index, entry.table);
+                } else try toastAttributeRows(sink, entry.table, entry.index);
+            }
+        }
+
+        /// create_toast_table's columns: chunk_id, chunk_seq and chunk_data
+        /// of storage PLAIN, and the index's two.
+        noinline fn toastAttributeRows(sink: *X.RowSink, table: u32, index: u32) Error!void {
+            const columns = [_]struct { name: []const u8, data_type: DataType }{ .{ .name = "chunk_id", .data_type = .oid }, .{ .name = "chunk_seq", .data_type = .integer32 }, .{ .name = "chunk_data", .data_type = .bytea } };
+            if (try catalogToastWanted(sink, table)) {
+                try systemAttributeRows(sink, table);
+                for (columns, 1..) |column, attnum| try attributeRow(sink, table, column.name, column.data_type, -1, @intCast(attnum), .{ .not_null = attnum != 3, .storage = 'p' });
+            }
+            if (try catalogToastWanted(sink, index)) for (columns[0..2], 1..) |column, attnum| try attributeRow(sink, index, column.name, column.data_type, -1, @intCast(attnum), .{});
         }
 
         /// The TOAST namespace of a relation in `namespace`: pg_toast, or
@@ -34318,13 +34468,13 @@ pub fn Database(comptime config: Config) type {
         /// The pg_index row of a TOAST table's index: unique on (chunk_id
         /// oid_ops, chunk_seq int4_ops), as create_toast_table makes it
         /// (INDEX_CREATE_IS_PRIMARY: indisprimary, no constraint).
-        noinline fn toastIndexRow(sink: *X.RowSink, relation: u32) Error!void {
+        noinline fn toastIndexRow(sink: *X.RowSink, index: u32, table: u32) Error!void {
             var key_cell: V.Text = .{};
             var collation_cell: V.Text = .{};
             var class_cell: V.Text = .{};
             var option_cell: V.Text = .{};
             try sink.add(&.{
-                intCell(toast.toastIndexOf(relation)), intCell(toast.toastOf(relation)), intCell(2), intCell(2),
+                intCell(index), intCell(table), intCell(2), intCell(2),
                 boolCell(true), boolCell(false), boolCell(true), boolCell(false),
                 boolCell(true), boolCell(false), boolCell(true), boolCell(false),
                 boolCell(true), boolCell(true), boolCell(false),
@@ -34727,6 +34877,7 @@ pub fn Database(comptime config: Config) type {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
             if (view == .pg_class) try self.bootstrapClassRows(sink);
+            if (view == .pg_index or view == .pg_attribute) try self.catalogToastRows(view, sink);
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
@@ -35763,6 +35914,7 @@ pub fn Database(comptime config: Config) type {
                             try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{
                                 .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid),
                                 .file = if (files) self.fileNumber(entry.oid, 0, snapshot) else 0,
+                                .reloptions = if (sink.referencesColumn(catalog_module.pg_class_options_column)) try optionListCell(self.indexOptions(entry.oid, snapshot)) else .null_value,
                                 .has_subclass = linked and self.entryHasPartitions(table, &entry, snapshot),
                                 .partition = linked and self.entryIndexParent(table, &entry, snapshot) != null,
                             });
@@ -35771,7 +35923,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_index => {
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
-                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastIndexRow(sink, table.oid);
+                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastIndexRow(sink, toast.toastIndexOf(table.oid), toast.toastOf(table.oid));
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
@@ -35839,6 +35991,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_attribute, .pg_attrdef => for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (index == 0 and view == .pg_attribute) {
                             try self.indexAttributeRows(&scope, sink, table);
+                            if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastAttributeRows(sink, toast.toastOf(table.oid), toast.toastIndexOf(table.oid));
                             if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm' or table.relkind == 'f') try systemAttributeRows(sink, oid);
                         }
                         const attnum: i64 = @intCast(index + 1);
@@ -36321,6 +36474,19 @@ pub fn Database(comptime config: Config) type {
             }
             if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
             if (index) |secondary| if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
+            // get_reloptions.
+            var options: rel_settings.Items = .{ .bytes = self.indexOptions(entry.oid, scope.snap) };
+            var separator: []const u8 = " WITH (";
+            while (options.next()) |item| : (separator = ", ") {
+                const at = std.mem.indexOfScalar(u8, item, '=') orelse continue;
+                text.add(separator);
+                text.ident(item[0..at]);
+                text.add("=");
+                var quoted: [128]u8 = undefined;
+                const value = item[at + 1 ..];
+                if (value.len <= 60 and quoteIdentifier(value, &quoted, false) == value.len) text.add(value) else text.literal(value);
+            }
+            if (separator.len == 2) text.add(")");
             const predicate = entry.predicate();
             if (predicate.len != 0) {
                 text.add(" WHERE ");
@@ -36480,6 +36646,24 @@ pub fn Database(comptime config: Config) type {
 
         fn postgresIndexDefinition(ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (self.toastIndexTable(oid)) |indexed| {
+                var text: CatalogTextWriter = .{ .out = out };
+                if (column > 0) {
+                    if (column <= 2) text.add(if (column == 1) "chunk_id" else "chunk_seq");
+                } else {
+                    var buffer: [40]u8 = undefined;
+                    text.add("CREATE UNIQUE INDEX ");
+                    text.add(toast.toastIndexName(&buffer, indexed.relation));
+                    text.add(" ON ");
+                    if (!pretty) {
+                        text.ident(self.namespaceName(indexed.namespace));
+                        text.add(".");
+                    }
+                    text.add(toast.toastName(buffer[0..32], indexed.relation));
+                    text.add(" USING btree (chunk_id, chunk_seq)");
+                }
+                return if (text.shortened) error.TextCapacity else text.len;
+            }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -40456,6 +40640,7 @@ pub fn Database(comptime config: Config) type {
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
+            if (alter.with.options.len != 0) try self.setIndexOptions(slot, copy.indexes[copy.index_count - 1].oid, &alter.with, false, snap);
             if (late_primary) {
                 copy.primary_index_oid = try self.takeOid();
                 copy.pending_late_primary = !fold_created_primary;
@@ -51283,6 +51468,7 @@ pub fn Database(comptime config: Config) type {
                 .toast_chunk => return self.toastChunk(a, x, y),
                 .log_memory => return .{ .integer = @intFromBool(try self.logMemory(x)) },
                 .replication_origin => return self.replicationOrigin(a, x),
+                .index_position => return self.indexPosition(x, y),
             }
         }
 
@@ -64918,7 +65104,7 @@ pub fn Database(comptime config: Config) type {
                     try self.builtinRoutineAcl(callback.oid, snapshot, sink.valueBytes())
                 else .null_value;
                 const base = [13]Cell{
-                    intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
+                    intCell(callback.oid), nameCell(callback.name), intCell(callback.namespace),
                     .{ .pg_internal_char = callback.kind }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
                     boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
                     nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,

@@ -35,9 +35,8 @@ pub const Namespace = struct { oid: u32, name: []const u8 };
 pub const namespaces = [_]Namespace{
     .{ .oid = 11, .name = "pg_catalog" },
     .{ .oid = 2200, .name = "public" },
-    .{ .oid = 13000, .name = "information_schema" },
-    // TOAST relations live here in PostgreSQL; ZPM stores no TOAST tables,
-    // so the schema is always empty and closed to user objects.
+    .{ .oid = information_namespace, .name = "information_schema" },
+    // The TOAST relations toast.sig derives; closed to user objects.
     .{ .oid = 99, .name = "pg_toast" },
 };
 
@@ -275,6 +274,15 @@ pub const builtin_descriptions = [_]struct { objoid: u32, classoid: u32, text: [
     .{ .objoid = 4000, .classoid = 2601, .text = "SP-GiST index access method" },
     .{ .objoid = 3580, .classoid = 2601, .text = "block range index (BRIN) access method" },
     .{ .objoid = 558, .classoid = 2617, .text = "negate" },
+    .{ .objoid = 1070, .classoid = 2617, .text = "equal" },
+    .{ .objoid = 1071, .classoid = 2617, .text = "not equal" },
+    .{ .objoid = 1072, .classoid = 2617, .text = "less than" },
+    .{ .objoid = 1073, .classoid = 2617, .text = "greater than" },
+    .{ .objoid = 1074, .classoid = 2617, .text = "less than or equal" },
+    .{ .objoid = 1075, .classoid = 2617, .text = "greater than or equal" },
+    .{ .objoid = 2750, .classoid = 2617, .text = "overlaps" },
+    .{ .objoid = 2751, .classoid = 2617, .text = "contains" },
+    .{ .objoid = 2752, .classoid = 2617, .text = "is contained by" },
 };
 
 /// The built-in description of (objoid, classoid); classoid 0 matches any.
@@ -634,6 +642,9 @@ const BuiltinCallback = struct {
     kind: u8 = 'f',
     /// pg_proc.proretset (RETURNS SETOF).
     retset: bool = false,
+    namespace: u32 = catalog_namespace,
+    /// pg_get_functiondef of a function PostgreSQL writes in SQL.
+    definition: ?[]const u8 = null,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -1126,6 +1137,47 @@ pub const conversion_procs = [_][]const u8{
 pub const plpgsql_call_handler = "plpgsql_call_handler";
 
 pub const builtin_callbacks = [_]BuiltinCallback{
+    // information_schema.sql's index key helpers.
+    .{ .oid = 13100, .name = "_pg_expandarray", .args = &.{2277}, .outs = &.{ 2283, 23 }, .names = &.{ "", "x", "n" }, .result = 2249, .retset = true, .language = sql_language_oid, .namespace = information_namespace, .source = "SELECT * FROM pg_catalog.unnest($1) WITH ORDINALITY", .definition =
+        \\CREATE OR REPLACE FUNCTION information_schema._pg_expandarray(anyarray, OUT x anyelement, OUT n integer)
+        \\ RETURNS SETOF record
+        \\ LANGUAGE sql
+        \\ IMMUTABLE PARALLEL SAFE STRICT ROWS 100 SUPPORT array_unnest_support
+        \\AS $function$SELECT * FROM pg_catalog.unnest($1) WITH ORDINALITY$function$
+        \\
+    },
+    .{ .oid = 13101, .name = "_pg_index_position", .args = &.{ 26, 21 }, .result = 23, .volatility = 's', .language = sql_language_oid, .namespace = information_namespace, .source = "", .definition =
+        \\CREATE OR REPLACE FUNCTION information_schema._pg_index_position(oid, smallint)
+        \\ RETURNS integer
+        \\ LANGUAGE sql
+        \\ STABLE STRICT
+        \\BEGIN ATOMIC
+        \\ SELECT (ss.a).n AS n
+        \\    FROM ( SELECT information_schema._pg_expandarray(pg_index.indkey) AS a
+        \\            FROM pg_index
+        \\           WHERE (pg_index.indexrelid = $1)) ss
+        \\   WHERE ((ss.a).x = $2);
+        \\END
+        \\
+    },
+    // ts_debug (system_functions.sql).
+    .{ .oid = 6183, .name = "ts_debug", .args = &.{ 3734, 25 }, .outs = &.{ 25, 25, 25, 3770, 3769, 1009 }, .names = &.{ "config", "document", "alias", "description", "token", "dictionaries", "dictionary", "lexemes" }, .result = 2249, .volatility = 's', .retset = true, .language = sql_language_oid, .source = "" },
+    .{ .oid = 6184, .name = "ts_debug", .args = &.{25}, .outs = &.{ 25, 25, 25, 3770, 3769, 1009 }, .names = &.{ "document", "alias", "description", "token", "dictionaries", "dictionary", "lexemes" }, .result = 2249, .volatility = 's', .retset = true, .language = sql_language_oid, .source = "", .definition =
+        \\CREATE OR REPLACE FUNCTION pg_catalog.ts_debug(document text, OUT alias text, OUT description text, OUT token text, OUT dictionaries regdictionary[], OUT dictionary regdictionary, OUT lexemes text[])
+        \\ RETURNS SETOF record
+        \\ LANGUAGE sql
+        \\ STABLE PARALLEL SAFE STRICT
+        \\BEGIN ATOMIC
+        \\ SELECT ts_debug.alias,
+        \\     ts_debug.description,
+        \\     ts_debug.token,
+        \\     ts_debug.dictionaries,
+        \\     ts_debug.dictionary,
+        \\     ts_debug.lexemes
+        \\    FROM ts_debug(get_current_ts_config(), ts_debug.document) ts_debug(alias, description, token, dictionaries, dictionary, lexemes);
+        \\END
+        \\
+    },
     // array_recv: Npgsql tells array types by their typreceive (U-06).
     .{ .oid = 2400, .name = "array_recv", .args = &.{ 2281, 26, 23 }, .result = 2277, .volatility = 's' },
     .{ .oid = 3839, .name = "pg_identify_object", .args = &.{ 26, 26, 23 }, .result = 2249, .volatility = 's' },
@@ -1476,6 +1528,7 @@ const pg_class_columns = [_]ViewColumn{
 };
 pub const pg_class_filenode_column = pg_class_columns.len - 3;
 pub const pg_class_acl_column = pg_class_columns.len - 2;
+pub const pg_class_options_column = pg_class_columns.len - 1;
 const pg_attribute_columns = [_]ViewColumn{
     col("attrelid", .oid), col("attname", .name), col("atttypid", .oid), col("atttypmod", .int4),
     col("attnum", .int2), col("attnotnull", .boolean), col("attisdropped", .boolean),

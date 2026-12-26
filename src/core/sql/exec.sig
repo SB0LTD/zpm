@@ -751,8 +751,23 @@ pub fn Exec(comptime config: types.Config) type {
                 if (id == none) return true;
                 const n = &self.query.pool.nodes[id];
                 if (n.kind == .and_op) return try self.knownKeep(ctx, n.a, known) and try self.knownKeep(ctx, n.b, known);
+                // `column = 'name'::regclass`: a name that is no relation
+                // decides nothing here; the statement's own WHERE raises it.
+                if (n.kind == .binary and n.op == .eq and (self.namedRelation(n.b) and self.knownColumn(n.a, known) or self.namedRelation(n.a) and self.knownColumn(n.b, known)))
+                    return (E.truth(ctx, id) catch return true) == true;
                 if (!self.query.availableWithin(id, self.source_index, self.source_index, true) or !self.readsKnown(id, known)) return true;
                 return (try E.truth(ctx, id)) == true;
+            }
+
+            fn knownColumn(self: *const RowSink, id: u16, known: u64) bool {
+                const n = &self.query.pool.nodes[id];
+                return n.kind == .column and n.level == 0 and n.relation == self.source_index and self.readsKnown(id, known);
+            }
+
+            /// Whether node `id` is `'name'::regclass`.
+            fn namedRelation(self: *const RowSink, id: u16) bool {
+                const n = &self.query.pool.nodes[id];
+                return n.kind == .function and n.func == .regclass_in and n.b != none and self.query.pool.nodes[n.b].kind == .text_literal;
             }
 
             /// Every column under `id` (a node availableWithin accepted) is
@@ -3030,6 +3045,16 @@ pub fn Exec(comptime config: types.Config) type {
                 return p.where;
             }
 
+            /// The same for item `index` of a join: a catalog view inner
+            /// joined, which no RIGHT, FULL or parenthesized join nulls.
+            fn catalogItemPredicate(p: *const B.Plan, index: usize) u16 {
+                if (index == 0) return catalogFirstPredicate(p);
+                const item = &p.sources[index];
+                if (p.where == none or item.view == null or (item.join != .inner and item.join != .cross)) return none;
+                for (p.sources[0..p.source_count]) |*source| if (source.join == .right or source.join == .full or source.group_end != none) return none;
+                return p.where;
+            }
+
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
             /// A cross join of two tables without a qualification runs as
@@ -3121,7 +3146,6 @@ pub fn Exec(comptime config: types.Config) type {
                 // unmatched inner rows null the stages before it.
                 for (p.sources[0..p.source_count]) |source| if (source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
-                const first_predicate = if (catalog_predicate != none) catalog_predicate else catalogFirstPredicate(p);
                 const swapped = start == null and outer == null and self.crossOuterSecond(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
@@ -3136,7 +3160,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const probing = (source.probe != none and stage != 0) or index_probing;
                     const windowed = if (self.windowing) |w| stage == 0 and w.plan == p else false;
                     const memo = if (stage == 0 and !probing and !windowed) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, if (stage == 0) first_predicate else catalog_predicate);
+                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, if (catalog_predicate != none) catalog_predicate else catalogItemPredicate(p, stage));
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -5609,7 +5633,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
                 } else if (end == j) {
-                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, none));
+                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, catalogItemPredicate(p, j)));
                 } else {
                     var group_judged: ?usize = null;
                     right = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
