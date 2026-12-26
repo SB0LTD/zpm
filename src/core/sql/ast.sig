@@ -310,6 +310,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // ts_token_type(parser) in a select list -> setof (tokid, alias,
     // description).
     srf_token_type,
+    // pg_ls_dir, pg_ls_waldir, pg_timezone_names and their kin in a select
+    // list (`integer`: the server_sets.Set).
+    srf_server_set,
     // Backend signals (B12 wave 7, ddl-compat; activity.sig).
     pg_cancel_backend, pg_terminate_backend,
     // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
@@ -542,7 +545,7 @@ pub fn setFunction(func: Func) bool {
 /// and user set-returning routines (`boolean`).
 pub fn selectSetCall(n: *const Node) bool {
     if (n.kind != .function) return false;
-    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or n.func == .srf_token_type or (n.func == .routine and n.boolean);
+    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or n.func == .srf_token_type or n.func == .srf_server_set or (n.func == .routine and n.boolean);
 }
 
 /// A built-in set-returning function by name, for unbound definitions

@@ -26,6 +26,7 @@ const xml_eval = @import("xml_eval.sig");
 const types_ext_eval = @import("types_ext_eval.sig");
 const polymorphic = @import("polymorphic.sig");
 const regex_eval = @import("regex_eval.sig");
+const server_sets = @import("server_sets.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
@@ -1486,49 +1487,60 @@ pub fn Exec(comptime config: types.Config) type {
                 return @import("std").fmt.parseInt(u32, name, 10) catch error.UndefinedObject;
             }
 
-            /// pg_event_trigger_dropped_objects / ddl_commands: the rows
-            /// the session's catalog hook reports for the firing command.
-            /// pg_ls_archive_statusdir, pg_ls_summariesdir,
-            /// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and
-            /// pg_ls_replslotdir (genfile.c; round 19, types lane): EXECUTE
-            /// first (the function's ACL), then the directory. RamSQL keeps
-            /// no WAL archive status, WAL summaries, logical decoding files
-            /// or replication slots: the first two are missing_ok (no
-            /// rows), the logical directories are not there (58P01), and no
-            /// slot of the given name exists (42704).
+            /// A server_sets.sig function in FROM.
             noinline fn serverFileRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
-                const rows: List = .{ .start = @intCast(self.work.ref_low) };
-                const call = &self.pool.nodes[p.function];
-                const which: B.ServerFiles = @enumFromInt(call.integer);
-                const hook = self.session.engine orelse return error.UnsupportedStatement;
-                const Listing = struct { oid: i64, name: []const u8 };
-                const listing: Listing = switch (which) {
-                    .archive_status => .{ .oid = 5031, .name = "pg_ls_archive_statusdir" },
-                    .summaries => .{ .oid = 6400, .name = "pg_ls_summariesdir" },
-                    .logical_snapshots => .{ .oid = 6270, .name = "pg_ls_logicalsnapdir" },
-                    .logical_mappings => .{ .oid = 6271, .name = "pg_ls_logicalmapdir" },
-                    .replslot => .{ .oid = 6272, .name = "pg_ls_replslotdir" },
+                const Pusher = struct {
+                    query: *Query,
+                    p: *const B.Plan,
+                    rows: List,
+                    fn row(taker: *anyopaque, values: []const V.Cell) Error!bool {
+                        const pusher: *@This() = @ptrCast(@alignCast(taker));
+                        const query = pusher.query;
+                        const at = try query.cells(pusher.p.width);
+                        @memcpy(query.work.cells[at..][0..values.len], values);
+                        if (pusher.p.ordinality) query.work.cells[at + pusher.p.count - 1] = .{ .integer = @as(i64, pusher.rows.count) + 1 };
+                        try query.push(&pusher.rows, at);
+                        return true;
+                    }
                 };
-                var scratch: [1]u8 = undefined;
-                _ = try hook.call(hook.ptr, .builtin_execute, listing.name, "", listing.oid, 0, 0, &scratch);
-                switch (which) {
-                    .archive_status, .summaries => {},
-                    .logical_snapshots, .logical_mappings => {
-                        const directory = if (which == .logical_snapshots) "pg_logical/snapshots" else "pg_logical/mappings";
-                        if (self.session.report) |report| _ = report.begin(error.UndefinedFile).message("could not open directory \"{s}\": No such file or directory", .{directory});
-                        return error.UndefinedFile;
-                    },
-                    .replslot => {
-                        // A strict function: a NULL slot name gives no rows.
-                        const slot = try E.eval(ctx, call.b);
-                        if (slot == .null_value) return self.finish(p, rows);
-                        if (self.session.report) |report| _ = report.begin(error.UndefinedObject).message("replication slot \"{s}\" does not exist", .{slot.text.slice()});
-                        return error.UndefinedObject;
-                    },
-                }
-                return self.finish(p, rows);
+                var pusher: Pusher = .{ .query = self, .p = p, .rows = .{ .start = @intCast(self.work.ref_low) } };
+                try serverSet(ctx, &self.pool.nodes[p.function], &pusher, &Pusher.row);
+                return self.finish(p, pusher.rows);
             }
 
+            /// The rows of a server_sets.sig call: EXECUTE first where
+            /// PUBLIC has none (the function's ACL), no row for a NULL
+            /// argument (strict), then the Database's rows.
+            fn serverSet(ctx: *const E.Context, call: *const ast.Node, taker: *anyopaque, each: *const fn (context: *anyopaque, values: []const V.Cell) Error!bool) Error!void {
+                const which: server_sets.Set = @enumFromInt(call.integer);
+                const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                var args: [3]V.Cell = undefined;
+                var count: usize = 0;
+                var any_null = false;
+                var arg = call.b;
+                while (arg != none) : (arg = ctx.pool.nodes[arg].next) {
+                    args[count] = try E.eval(ctx, arg);
+                    any_null = any_null or args[count] == .null_value;
+                    count += 1;
+                }
+                var scratch: [1]u8 = undefined;
+                const oid = server_sets.restrictedOid(which, count);
+                if (oid != 0) _ = try hook.call(hook.ptr, .builtin_execute, server_sets.nameOf(which), "", oid, 0, 0, &scratch);
+                if (any_null) return;
+                var text: []const u8 = "";
+                // pg_default for pg_ls_tmpdir().
+                var number: i64 = 1663;
+                var flags: u8 = 0;
+                if (count != 0) {
+                    if (args[0] == .text) text = args[0].text.slice() else number = args[0].integer;
+                }
+                if (count == 3) flags = @as(u8, @intFromBool(args[1].boolean)) | @as(u8, @intFromBool(args[2].boolean)) << 1;
+                var sink: server_sets.Sink(V.Cell) = .{ .context = taker, .row = each };
+                _ = try hook.call(hook.ptr, .server_rows, text, "", @intFromEnum(which), number, flags, @import("std").mem.asBytes(&sink));
+            }
+
+            /// pg_event_trigger_dropped_objects / ddl_commands: the rows
+            /// the session's catalog hook reports for the firing command.
             noinline fn eventObjectRows(self: *Query, p: *const B.Plan) Error!List {
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
                 const hook = self.session.sequences orelse return error.UnsupportedStatement;
@@ -2129,6 +2141,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
                     .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
                     .srf_token_type => tokenTypeSetRows(ctx, n, sink),
+                    .srf_server_set => serverSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -2306,6 +2319,29 @@ pub fn Exec(comptime config: types.Config) type {
                         if (!try sink.row(sink.context, &cell)) return;
                     }
                 }
+            }
+
+            /// A server_sets.sig function in a select list: each row as
+            /// the record of its columns, or the text of pg_ls_dir.
+            fn serverSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const Sinker = struct {
+                    ctx: *const E.Context,
+                    fields: ?[]const @import("functions_builtin.sig").RecordField,
+                    sink: regex_eval.RegexEval(config, E).Sink,
+                    fn row(taker: *anyopaque, values: []const V.Cell) Error!bool {
+                        const sinker: *@This() = @ptrCast(@alignCast(taker));
+                        const fields = sinker.fields orelse return sinker.sink.row(sinker.sink.context, &values[0]);
+                        var out: V.Text = .{};
+                        var builder = try Io.recordBuilder(&out, types.record_oid, sinker.ctx.session);
+                        errdefer builder.discard();
+                        for (fields, values) |field, *value| try builder.append(types.dataTypeOf(field.ty), -1, value);
+                        try Io.finishRecord(&builder, sinker.ctx.session);
+                        const cell: V.Cell = .{ .record = out };
+                        return sinker.sink.row(sinker.sink.context, &cell);
+                    }
+                };
+                var sinker: Sinker = .{ .ctx = ctx, .fields = server_sets.fields(@enumFromInt(call.integer)), .sink = sink };
+                return serverSet(ctx, call, &sinker, &Sinker.row);
             }
 
             /// ts_token_type(parser) in a select list: textSearchRows'

@@ -51,6 +51,7 @@ const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
 const operator_catalog = @import("operator_catalog.sig");
+const server_sets = @import("server_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -2132,26 +2133,11 @@ pub fn Binder(comptime config: types.Config) type {
             // an integer node, the table index, or -1 - the catalog view.
             // Only a block that names a system column reads it.
             heap_rows,
-            // pg_ls_archive_statusdir / pg_ls_summariesdir /
-            // pg_ls_logicalsnapdir / pg_ls_logicalmapdir /
-            // pg_ls_replslotdir (round 19, types lane): `function` is the
-            // call, its `integer` the ServerFiles.
+            // pg_ls_dir, pg_ls_waldir, pg_timezone_names and their kin:
+            // `function` is the call, its `integer` the server_sets.Set.
             server_files,
             // pg_get_keywords(): the rows of keywords.sig.
             keywords };
-
-        /// The server-directory listings of genfile.c a FROM item may call.
-        pub const ServerFiles = enum(u8) { archive_status, summaries, logical_snapshots, logical_mappings, replslot };
-
-        fn serverFileListing(name: []const u8) ?ServerFiles {
-            if (types.same(name, "pg_ls_archive_statusdir")) return .archive_status;
-            if (types.same(name, "pg_ls_summariesdir")) return .summaries;
-            if (types.same(name, "pg_ls_logicalsnapdir")) return .logical_snapshots;
-            if (types.same(name, "pg_ls_logicalmapdir")) return .logical_mappings;
-            if (types.same(name, "pg_ls_replslotdir")) return .replslot;
-            return null;
-        }
-
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -4116,6 +4102,7 @@ pub fn Binder(comptime config: types.Config) type {
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             if (types.same(name.slice(), "ts_token_type")) return tokenTypeCall(context, scope, n);
+            if (server_sets.lookup(name.slice())) |which| return serverSetCall(context, scope, n, which);
             if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n, .pg_listening_channels, .text);
             if (types.same(name.slice(), "pg_tablespace_databases")) return listeningChannelsCall(context, scope, n, .pg_tablespace_databases, .oid);
@@ -4246,6 +4233,34 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = .record;
             n.typmod = -1;
             n.func = .srf_token_type;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// The arguments of a server_sets.sig function; the call's type is
+        /// record, or text for pg_ls_dir.
+        fn bindServerSet(context: *const Context, scope: *const Scope, call: *ast.Node, which: server_sets.Set) Error!void {
+            if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+            var count: usize = 0;
+            var arg = call.b;
+            while (arg != none) : (arg = context.node(arg).next) {
+                try typeExpr(context, scope, arg);
+                count += 1;
+            }
+            const wanted = server_sets.arguments(which, count) orelse return error.UndefinedFunction;
+            if (count != 0) try bindSignature(context, call, wanted, .text, false);
+            call.integer = @intFromEnum(which);
+            call.ty = if (server_sets.fields(which) == null) .text else .record;
+        }
+
+        /// The same call in a select list.
+        fn serverSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, which: server_sets.Set) Error!bool {
+            if (n.window != none) return overNotWindow(context, n);
+            const seen = try setCallSlot(context, scope, n);
+            try bindServerSet(context, scope, n, which);
+            n.typmod = -1;
+            n.func = .srf_server_set;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -4988,6 +5003,14 @@ pub fn Binder(comptime config: types.Config) type {
                         else => error.UndefinedFunction,
                     };
                 },
+                .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => {
+                    const wanted: []const T = if (f != .pg_stat_file) &.{} else if (count == 2) &.{ .text, .boolean } else &.{.text};
+                    try builtinSignature(context, n, args[0..count], wanted, .record);
+                    n.typmod = -1;
+                },
+                .pg_log_backend_memory_contexts => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .boolean),
+                .pg_replication_origin_create, .pg_replication_origin_oid => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .oid),
+                .pg_replication_origin_drop => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .void),
                 .pg_current_logfile => {
                     // proisstrict false: a NULL format reads as none.
                     if (count > 1) return error.UndefinedFunction;
@@ -7375,7 +7398,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type, .srf_server_set => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -17216,6 +17239,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            if (n.kind == .function and n.func == .srf_server_set) {
+                const fields = server_sets.fields(@enumFromInt(n.integer)) orelse return null;
+                for (fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
             // json[b]_each[_text]'s OUT key, OUT value in a select list.
             if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .key_value) {
                 const index: usize = if (name) |wanted| (if (types.same(wanted, "key")) 0 else if (types.same(wanted, "value")) 1 else return null) else want;
@@ -24213,18 +24244,13 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSignature(context, call, &.{types.arrayType(.text).?}, .text, true);
                 series = .options_to_table;
                 ty = .text;
-            } else if (context.dialect == .postgres and !call.name.quoted and serverFileListing(name.slice()) != null and
+            } else if (context.dialect == .postgres and !call.name.quoted and server_sets.lookup(name.slice()) != null and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
             {
-                const which = serverFileListing(name.slice()).?;
-                if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
-                if (which == .replslot) {
-                    if (call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
-                    try typeExpr(context, &inner, call.b);
-                    try bindSignature(context, call, &.{.text}, .text, false);
-                } else if (call.b != none) return error.UndefinedFunction;
-                call.integer = @intFromEnum(which);
-                call.ty = .record;
+                const which = server_sets.lookup(name.slice()).?;
+                try bindServerSet(context, &inner, call, which);
+                if (server_sets.fields(which) != null and item.column_aliases != none and context.node(item.column_aliases).boolean)
+                    return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
                 series = .server_files;
                 ty = .text;
             } else if (context.dialect == .postgres and !call.name.quoted and types.same(name.slice(), "pg_get_keywords") and
@@ -24437,9 +24463,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.count = fields.len;
             }
-            if (series == .server_files) {
-                // proallargtypes' OUT columns (name, size, modification).
-                const fields = [_]FB.RecordField{ .{ .name = "name", .ty = .text }, .{ .name = "size", .ty = .int8 }, .{ .name = "modification", .ty = .timestamptz } };
+            if (series == .server_files) if (server_sets.fields(@enumFromInt(context.node(item.function).integer))) |fields| {
+                // proallargtypes' OUT columns; setof text is one column.
                 try roomColumns(context, p, fields.len);
                 for (fields, 0..) |field, column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
@@ -24448,7 +24473,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = fields.len;
-            }
+            };
             if (series == .keywords) {
                 const fields = [_]FB.RecordField{ .{ .name = "word", .ty = .text }, .{ .name = "catcode", .ty = .pg_internal_char }, .{ .name = "barelabel", .ty = .boolean }, .{ .name = "catdesc", .ty = .text }, .{ .name = "baredesc", .ty = .text } };
                 try roomColumns(context, p, fields.len);

@@ -174,6 +174,7 @@ pub const HashLoad = storage.HashLoad;
 pub const WordArena = @import("sql/schema_arena.sig").Arena;
 /// Caller-backed MVCC storage for PostgreSQL large-object payload pages.
 pub const large_object_pages = @import("sql/large_object_pages.sig");
+const server_sets = @import("sql/server_sets.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
 /// Out-of-line values (B12 wave 7, value-heap lane): the bounded value heap.
 pub const value_heap = @import("sql/value_heap.sig");
@@ -3486,7 +3487,7 @@ pub fn Database(comptime config: Config) type {
                         .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,.pg_get_function_arg_default,
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
-                        .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
+                        .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode,.srf_server_set=>return error.UnsupportedStatement,
                         .to_regoper,.to_regoperator,.to_regcollation,.to_regtypemod,.regx_in,.regx_out=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.pg_partition_root,.pg_get_partition_constraintdef,.satisfies_hash_partition,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         // pg_get_expr deparses through the catalog hook; a
@@ -11556,7 +11557,7 @@ pub fn Database(comptime config: Config) type {
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
-                .trigger_state => o.target == oid,
+                .trigger_state, .relation_state => o.target == oid,
                 .fk_clone => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
@@ -50779,16 +50780,20 @@ pub fn Database(comptime config: Config) type {
                     return self.denied("permission denied for function {s}", .{a});
                 },
                 .read_server_file => return self.readServerFile(a, x, y, flags & 1 != 0, out),
+                .server_rows => {
+                    const sink: *const server_sets.Sink(Cell) = @ptrCast(@alignCast(out.ptr));
+                    try ServerRows.run(self, x, a, y, flags, sink);
+                    return .{};
+                },
+                .log_memory => return .{ .integer = @intFromBool(try self.logMemory(x)) },
+                .replication_origin => return self.replicationOrigin(a, x),
             }
         }
 
-        /// genfile.c's convert_and_check_filename, then read_binary_file
-        /// through the server's file streams (setLargeObjectFiles): `path`
-        /// from byte `offset` (negative: from the end) for `length` bytes
-        /// (negative: to the end) into `out`. Without pg_read_server_files
-        /// a path must be relative and stay below the server's directory
-        /// (42501). A missing file is null_value with `missing_ok`.
-        noinline fn readServerFile(self: *Self, path: []const u8, offset: i64, length: i64, missing_ok: bool, out: []u8) Error!value_module.SessionReply {
+        /// convert_and_check_filename (genfile.c): without
+        /// pg_read_server_files a path must be relative and stay below the
+        /// server's directory (42501).
+        pub fn checkServerPath(self: *Self, path: []const u8) Error!void {
             var current = self.seq_snap;
             current.csn = @max(current.csn, self.csn);
             if (!self.privilegedRole(current) and !self.catalog_objects.memberOf(self.session.role, CO.role_pg_read_server_files, true, current)) {
@@ -50800,6 +50805,140 @@ pub fn Database(comptime config: Config) type {
                     std.mem.indexOf(u8, path, "/../") != null or std.mem.endsWith(u8, path, "/..");
                 if (parent) return self.raiseWith(error.InsufficientPrivilege).message("path must be in or below the data directory", .{}).raise();
             }
+        }
+
+        /// What server_sets.sig reads of the database.
+        const ServerRows = server_sets.Rows(Self, Cell);
+
+        pub fn serverRowText(text: []const u8) Error!Cell {
+            return objectTextCell(text);
+        }
+
+        pub fn serverSetting(self: *Self, name: []const u8, out: []u8) Error!usize {
+            return self.settingText(self.seq_slot, name, out);
+        }
+
+        pub fn nextTransaction(self: *const Self) Error!u64 {
+            return @as(u64, self.epoch) + 3;
+        }
+
+        pub fn nextObject(self: *const Self) i64 {
+            return @as(i64, change_log.first_oid) + self.oid_counter;
+        }
+
+        pub fn tablespaceExists(self: *const Self, oid: u32) bool {
+            for (&self.catalog_objects.items) |*object| if (object.kind == .tablespace and object.oid == oid and O.visible(object, self.seq_snap)) return true;
+            return false;
+        }
+
+        /// replorigin_create / _drop_by_name / _by_name: `which` 0 the new
+        /// origin's id, 1 none, 2 the id (null: no such origin).
+        noinline fn replicationOrigin(self: *Self, name: []const u8, which: i64) Error!value_module.SessionReply {
+            const slot = self.seq_slot;
+            const write = self.seq_snap;
+            // VOLATILE: earlier calls of the statement are seen.
+            const snap = try largeObjectView(write);
+            var latest = snap;
+            latest.csn = @max(latest.csn, self.csn);
+            const existing: ?usize = for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind == .replication_origin and O.visible(o, latest) and std.mem.eql(u8, o.textSlice(), name)) break index;
+            } else null;
+            if (which == 2) return if (existing) |index| .{ .integer = self.catalog_objects.items[index].target } else .{ .null_value = true };
+            if (self.txs[slot].read_only) return error.ReadOnlyTransaction;
+            if (which == 0) {
+                if (std.ascii.startsWithIgnoreCase(name, "pg_") or std.ascii.eqlIgnoreCase(name, "none") or std.ascii.eqlIgnoreCase(name, "any"))
+                    return self.raiseWith(error.ReservedName).message("replication origin name \"{s}\" is reserved", .{name})
+                        .detail("Origin names \"{s}\", \"{s}\", and names starting with \"pg_\" are reserved.", .{ "any", "none" }).raise();
+                if (name.len > CO.origin_name_bytes) return self.raiseWith(error.ProgramLimitExceeded).message("replication origin name is too long", .{})
+                    .detail("Replication origin names must be no longer than {d} bytes.", .{CO.origin_name_bytes}).raise();
+            }
+            // Another transaction's origin of this name decides first
+            // (create: the unique index; drop: LockSharedObject).
+            for (&self.catalog_objects.items) |*o| if (o.kind == .replication_origin and std.mem.eql(u8, o.textSlice(), name)) {
+                if (O.pendingOf(o, latest)) |other| return self.objectPark(slot, other);
+            };
+            if (which == 1) {
+                const index = existing orelse return self.raiseWith(error.UndefinedObject).message("replication origin \"{s}\" does not exist", .{name}).raise();
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, write);
+                return .{};
+            }
+            if (existing != null) return self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"pg_replication_origin_roname_index\"", .{})
+                .detail("Key (roname)=({s}) already exists.", .{name}).raise();
+            if (name.len > O.text_capacity) return error.TextCapacity;
+            var object: O.Object = .{ .kind = .replication_origin };
+            // SnapshotDirty: an id another transaction took is taken.
+            object.target = id: for (1..0xffff) |id| {
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.used and o.kind == .replication_origin and o.target == id and (O.visible(o, latest) or O.pendingOf(o, latest) != null)) continue :id;
+                }
+                break :id @intCast(id);
+            } else return self.raiseWith(error.ProgramLimitExceeded).message("could not find free replication origin ID", .{}).raise();
+            try object.setText(name, "");
+            object.split = 0;
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, false, write);
+            return .{ .integer = object.target };
+        }
+
+        /// pg_log_backend_memory_contexts: the server's memory regions as
+        /// lines of its log, in PostgreSQL's words. An unknown pid, or a
+        /// server without a log, is a WARNING and false.
+        noinline fn logMemory(self: *Self, pid: i64) Error!bool {
+            const Finder = struct {
+                pid: i64,
+                found: bool = false,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const finder: *@This() = @ptrCast(@alignCast(context));
+                    if (session.pid == finder.pid) finder.found = true;
+                }
+            };
+            var finder: Finder = .{ .pid = pid };
+            try self.eachSession(.{ .context = &finder, .each = &Finder.each });
+            if (!finder.found) {
+                self.notice(.warning).message("PID {d} is not a PostgreSQL server process", .{pid}).send();
+                return false;
+            }
+            var stats: activity.ServerStats = .{};
+            const registry = self.activity_registry;
+            if (registry) |r| if (r.server_stats) |fill| fill(r.ptr, &stats);
+            const log = stats.files.log orelse {
+                self.notice(.warning).message("could not send signal to process {d}: this server has no log", .{pid}).send();
+                return false;
+            };
+            const Logger = struct {
+                log: *const fn (line: []const u8) void,
+                used: i64 = 0,
+                total: i64 = 0,
+                count: usize = 0,
+                fn each(context: *anyopaque, region: *const activity.MemoryRegion) Error!void {
+                    const logger: *@This() = @ptrCast(@alignCast(context));
+                    var line: [512]u8 = undefined;
+                    logger.count += 1;
+                    logger.total +|= region.capacity_bytes;
+                    const text = if (region.used_bytes) |used| blk: {
+                        logger.used +|= used;
+                        break :blk std.fmt.bufPrint(&line, "level: 1; {s}: {d} total; {d} free; {d} used{s}{s}", .{ region.region, region.capacity_bytes, region.capacity_bytes - used, used, if (region.database.len != 0) "; database " else "", region.database });
+                    } else std.fmt.bufPrint(&line, "level: 1; {s}: {d} total{s}{s}", .{ region.region, region.capacity_bytes, if (region.database.len != 0) "; database " else "", region.database });
+                    logger.log(text catch region.region);
+                }
+            };
+            var logger: Logger = .{ .log = log };
+            var line: [128]u8 = undefined;
+            log(std.fmt.bufPrint(&line, "logging memory contexts of PID {d}", .{pid}) catch unreachable);
+            if (registry.?.memory) |regions| try regions(registry.?.ptr, .{ .context = &logger, .each = &Logger.each });
+            log(std.fmt.bufPrint(&line, "Grand total: {d} bytes in {d} regions; {d} used", .{ logger.total, logger.count, logger.used }) catch unreachable);
+            return true;
+        }
+
+        /// genfile.c's convert_and_check_filename, then read_binary_file
+        /// through the server's file streams (setLargeObjectFiles): `path`
+        /// from byte `offset` (negative: from the end) for `length` bytes
+        /// (negative: to the end) into `out`. Without pg_read_server_files
+        /// a path must be relative and stay below the server's directory
+        /// (42501). A missing file is null_value with `missing_ok`.
+        noinline fn readServerFile(self: *Self, path: []const u8, offset: i64, length: i64, missing_ok: bool, out: []u8) Error!value_module.SessionReply {
+            try self.checkServerPath(path);
             // MaxAllocSize - VARHDRSZ.
             if (length > 0x3fff_fffb) return self.raiseWith(error.InvalidParameterValue).message("requested length too large", .{}).raise();
             const files = self.large_object_files orelse
@@ -59424,9 +59563,9 @@ pub fn Database(comptime config: Config) type {
             if (class == .routine) {
                 const oid = self.objects.oidOf(class, index);
                 for (&self.catalog_objects.items, 0..) |*o, position| {
-                    if (o.kind != .routine_transform and o.kind != .transform) continue;
+                    if (o.kind != .routine_transform and o.kind != .transform and o.kind != .routine_support) continue;
                     if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
-                    if (if (o.kind == .routine_transform) o.target != oid else o.flags != oid and @as(u32, @bitCast(o.sub)) != oid) continue;
+                    if (if (o.kind != .transform) o.target != oid else o.flags != oid and @as(u32, @bitCast(o.sub)) != oid) continue;
                     try self.reserveWrites(slot, 1);
                     self.objectDelete(slot, position, snap);
                 }

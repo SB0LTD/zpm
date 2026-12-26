@@ -247,6 +247,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-trig", "tests/test_sql_routines_trig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-trigger-states", "tests/test_sql_trigger_states.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-server-internals", "tests/test_sql_server_internals.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Round 10 regress lane: PostgreSQL's regression-library functions as
     // test-only pure-Sig helpers (Config.regress_helpers).
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});

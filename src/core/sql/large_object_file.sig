@@ -64,11 +64,11 @@ pub const Access = struct {
                 Stream.close(handle) catch |err| return fileError(err);
             }
 
-            fn size(handle: usize) Error!u64 {
+            fn sizeOf(handle: usize) Error!u64 {
                 return Stream.size(handle) catch |err| return fileError(err);
             }
 
-            fn status(path: []const u8) Error!Status {
+            fn statusOf(path: []const u8) Error!Status {
                 const found = Stream.status(path) catch |err| return fileError(err);
                 return .{
                     .directory = found.directory, .regular = found.regular, .size = found.size,
@@ -77,7 +77,7 @@ pub const Access = struct {
                 };
             }
 
-            fn list(path: []const u8, visit: Visit) Error!void {
+            fn listOf(path: []const u8, visit: Visit) Error!void {
                 // The visitor's own error passes through unchanged.
                 const Walk = struct {
                     visit: Visit,
@@ -95,9 +95,9 @@ pub const Access = struct {
             }
 
             const more: More = .{
-                .size = if (@hasDecl(Stream, "size")) &size else null,
-                .status = if (@hasDecl(Stream, "status")) &status else null,
-                .list = if (@hasDecl(Stream, "list")) &list else null,
+                .size = if (@hasDecl(Stream, "size")) &sizeOf else null,
+                .status = if (@hasDecl(Stream, "status")) &statusOf else null,
+                .list = if (@hasDecl(Stream, "list")) &listOf else null,
             };
         };
         return .{ .open = &Adapter.open, .read = &Adapter.read, .write = &Adapter.write, .close = &Adapter.close, .more = &Adapter.more };

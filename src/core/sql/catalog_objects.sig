@@ -110,7 +110,7 @@ pub const priv_execute: u32 = 1 << 7;
 
 /// Built-in routines whose default ACL excludes PUBLIC.
 pub fn restrictedRoutine(oid: u32) bool {
-    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid) or readFileRoutine(oid);
+    return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid) or readFileRoutine(oid) or serverRoutine(oid);
 }
 
 /// pg_read_file and pg_read_binary_file, each signature (round 19, types
@@ -122,13 +122,24 @@ pub fn readFileRoutine(oid: u32) bool {
     };
 }
 
+/// pg_ls_dir, pg_stat_file, pg_log_backend_memory_contexts and
+/// pg_replication_origin_create / _drop / _oid: REVOKE ... FROM public
+/// only (round 22, internals lane).
+pub fn serverRoutine(oid: u32) bool {
+    return switch (oid) {
+        2625, 3297, 2623, 3307, 4543, 6003, 6004, 6005 => true,
+        else => false,
+    };
+}
+
 /// Restricted built-ins initdb also grants EXECUTE on to pg_monitor
 /// (system_functions.sql; round 19, types lane): pg_current_logfile()
-/// and (text), pg_ls_archive_statusdir, pg_ls_summariesdir,
+/// and (text), pg_ls_waldir, pg_ls_logdir, pg_ls_tmpdir,
+/// pg_ls_archive_statusdir, pg_ls_summariesdir,
 /// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and pg_ls_replslotdir.
 pub fn monitorRoutine(oid: u32) bool {
     return switch (oid) {
-        3800, 3801, 5031, 6400, 6270, 6271, 6272 => true,
+        3800, 3801, 3353, 3354, 5029, 5030, 5031, 6400, 6270, 6271, 6272 => true,
         else => false,
     };
 }
@@ -264,7 +275,24 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// pg_proc.protrftypes of a routine (CREATE FUNCTION ... TRANSFORM FOR
     /// TYPE): the routine in `target`, the type OIDs in text (4 bytes each).
     routine_transform = 164,
+    // Internals lane (round 22): kinds 180 to 182.
+    /// What a table or index (`target`) keeps outside its own version.
+    /// `grantee` 0: its pg_class.relfilenode in `flags`, once REINDEX (or
+    /// another rewrite) gave it a file number of its own; `sub` 1 and 2:
+    /// the one of the table's TOAST relation and of that relation's index.
+    /// `grantee` n: pg_attribute.attstattarget of the index's column n, in
+    /// `flags`. Absent: the OID, and the default target.
+    relation_state = 180,
+    /// CREATE / ALTER FUNCTION ... SUPPORT and PARALLEL: the routine in
+    /// `target`, prosupport in `grantee` (0: none), proparallel in `flags`.
+    routine_support = 181,
+    /// A replication origin (pg_replication_origin row): roident in
+    /// `target`, roname in text.
+    replication_origin = 182,
     _ };
+
+/// MAX_RONAME_LEN (replication/origin.h).
+pub const origin_name_bytes = 512;
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
     for (words, 0..) |word, index| std.mem.writeInt(u32, out[index * 4 ..][0..4], word, .little);
@@ -4432,7 +4460,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method, .subscription => a.oid == b.oid,
                 // One transform per type and language.
                 .transform => a.target == b.target and a.grantee == b.grantee,
-                .routine_transform => a.target == b.target,
+                .routine_transform, .routine_support, .replication_origin => a.target == b.target,
+                .relation_state => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
                 .trigger_state => a.target == b.target and a.grantee == b.grantee,
@@ -5049,6 +5078,7 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
                 raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or
                 (raw >= @intFromEnum(Kind.transform) and raw <= @intFromEnum(Kind.routine_transform)) or
+                (raw >= @intFromEnum(Kind.relation_state) and raw <= @intFromEnum(Kind.replication_origin)) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -5082,6 +5112,9 @@ pub fn Objects(comptime config: types.Config) type {
                 .access_method => o.oid != 0 and o.target == 0 and o.sub == 0,
                 .transform => o.oid >= first_oid and o.target != 0 and o.grantee != 0,
                 .routine_transform => o.oid == 0 and o.target >= first_oid and o.grantee == 0 and o.sub == 0,
+                .relation_state => o.oid == 0 and o.target >= first_oid and if (o.grantee == 0) o.sub >= 0 and o.sub <= 2 else o.sub == 0 and o.grantee <= 32,
+                .routine_support => o.oid == 0 and o.target >= first_oid and o.sub == 0,
+                .replication_origin => o.oid == 0 and o.target != 0 and o.target < 0xffff and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
@@ -5232,6 +5265,10 @@ pub fn Objects(comptime config: types.Config) type {
                 .transform => !has_name and o.owner == 0 and (o.sub != 0 or o.flags != 0) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .routine_transform => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     o.text_len != 0 and o.text_len % 4 == 0,
+                .relation_state => !has_name and o.owner == 0 and (if (o.grantee == 0) o.flags != 0 else o.flags <= 10000) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .routine_support => !has_name and o.owner == 0 and (o.flags == 'u' or o.flags == 'r' or o.flags == 's') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .replication_origin => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
+                    o.text_len != 0 and o.text_len <= origin_name_bytes,
                 .subscription => has_name and o.owner != 0 and o.flags & ~subscription_flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     subscriptionTextValid(&o),
                 // Column numbers (stxkeys) up to split, then the expressions
@@ -5786,6 +5823,7 @@ pub fn Objects(comptime config: types.Config) type {
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
                     .trigger_state => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
+                    .relation_state => if (!ctx.objectTableLive(target) and !ctx.objectIndexLive(target)) return error.ChangeRecordConflict,
                     .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);
