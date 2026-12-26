@@ -1,0 +1,99 @@
+# Versions of composite types
+
+ALTER TYPE ... ADD / DROP / ALTER ATTRIBUTE, and ALTER TABLE on a table whose
+row type is stored somewhere, work while values of the type exist, as in
+PostgreSQL 18.7 (`src/backend/catalog/README.attver.md`,
+`heap_datum_check`, `datum_attribute_version_ok`).
+
+## What PostgreSQL does
+
+- Every attribute of a row type has a version (`pg_attver` in
+  `pg_attribute.attoptions`). CREATE and ADD give the attribute a new one;
+  ALTER ... TYPE gives one to the attribute and to every later one. DROP
+  changes no version: the attribute stays as a dropped slot.
+- A composite value carries the version of the last attribute it was formed
+  with. It may be read when the type's version is the same, or when the value
+  has fewer attributes and the type's last attribute *the value has* still has
+  the value's version. Missing trailing attributes read as NULL.
+- Otherwise: `row type of datum tuple was altered after the datum's creation`
+  when the value is older, `using outdated tuple descriptor when deforming row
+  type` when it is newer (a rolled-back ALTER). `composite_type_mismatch`
+  (`error`, `warn`, `disabled`; superuser) sets the level.
+- A value without a version (from before versions) counts as version 0.
+
+RamSQL's record values describe their own fields (type and typmod per field),
+so a stale value can never be misread in memory. The version decides whether
+it is *right* to read it, and which attribute each field belongs to.
+
+## The type: an attribute history
+
+A type's history lists its attributes in creation order, dropped ones too, as
+runs of equal entries (`src/core/sql/row_versions.sig`):
+
+    count u8, flags u8 (1: dropped), version u32, [dropped-at u32]
+
+The numbers are stamps from the OID counter: it never goes back while the
+server runs (also not on ROLLBACK), and it is already durable. CREATE TYPE
+uses the type's own OID and takes no number. One ALTER takes one stamp.
+
+- Composite type: the history follows the attributes in the object's text;
+  `enum_width` (unused by this kind) says where it starts.
+- Table row type: a table that was never altered has no history at all: every
+  attribute counts as version 0. The first ALTER TABLE that adds, drops or
+  retypes a column writes a `row_history` catalogue object (kind 171, target:
+  the table). Neither `S.Table` nor `V.Column` changes.
+
+## The value: a stamp after the fields
+
+A record value of a named type whose version is not 0 ends with
+
+    version u32, [dropped-at u32]
+
+and says so in bits 1 and 2 of its first field's flag byte (bit 0 stays
+"present"). `dropped-at` is the newest drop the type had seen, present only
+after a DROP. With it, the fields of a value map to attributes exactly: the
+value holds the attributes of its version that were not dropped by then. The
+stamp is read in constant time from the end; readers stop at the field count
+and never see it. A record without fields has no stamp and is always readable.
+Cost: 4 bytes per composite value. Table rows carry nothing.
+
+## Reading
+
+`Io.currentRecord(bytes, session)` compares the stamp with the history: equal
+returns the bytes as they are; a readable older value is rebuilt with today's
+attributes (dropped ones out, new ones NULL); anything else raises.
+
+- A catalogue mask of altered types (`Objects.reshaped`) is 0 until a type is
+  altered. The binder asks it once per statement. Expressions over a type that
+  was never altered are bound exactly as before: no check per row.
+- Of an altered type, a column reference is bound under an implicit cast to
+  its own type, which makes the value current; so comparisons, sorting,
+  grouping and hashing see values of one shape.
+- `record_out`, JSON, PL/pgSQL assignment and the other places that take a
+  record apart check the value they are given. They already look the type up
+  per value.
+
+Plain scans, filters and joins of ordinary columns do nothing new.
+
+An index key is compared as stored bytes, without the catalogue. DROP
+ATTRIBUTE of a type that an index column stores therefore stays 0A000.
+
+## Change log and images (additive)
+
+- Object kind 12 (composite type): layout version 2 adds the byte length of
+  the attribute list (u16) after the attribute count; the text then carries
+  the history. Version 1 is still read: a type without history (version 0).
+- Object kind 171 (`row_history`).
+- Value tag 58: `flags u8, version u32, [dropped-at u32]`, then a tag 57 or 49
+  record. Records without a stamp keep their bytes.
+
+Old logs and images load unchanged: their types are version 0 and so are
+their values, which is PostgreSQL's own upgrade rule. The first ALTER after
+that gives the history a first run of version 0. Replay raises the OID counter
+above every stamp it reads.
+
+## Left out
+
+- `LOG` lines with the two versions (PostgreSQL's hint points at them).
+- A field changed by ALTER ... TYPE is not converted in stored values;
+  PostgreSQL refuses that ALTER while a column stores the type, and so do we.
