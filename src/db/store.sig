@@ -2729,6 +2729,15 @@ pub fn Store(comptime Raw: type) type {
                 return self.store.database.errorReport(err);
             }
 
+            /// The report that describes an error of formatting a result's
+            /// values: they are written after their statement, whose session
+            /// describes nothing any more.
+            pub fn outputReport(self: *Connection) ?*ErrorReport {
+                if (comptime ErrorReport == void) return null;
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| return &context.messages;
+                return &self.store.database.messages;
+            }
+
             /// Start describing an error the session raises itself: in the
             /// read context while answering on one (see clearMessages),
             /// else in the database's report.

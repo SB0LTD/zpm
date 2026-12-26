@@ -88,7 +88,6 @@ pub fn Types(comptime Result: type) type {
         const Send = Io.Send;
         pub const outOfLine = Send.outOfLine;
         pub const sendText = Send.sendText;
-        pub const outputError = Send.outputError;
         pub const binaryIntegerBytes = Send.binaryIntegerBytes;
         pub const writeBinaryInteger = Send.writeBinaryInteger;
         pub const sendBinary = Send.sendBinary;

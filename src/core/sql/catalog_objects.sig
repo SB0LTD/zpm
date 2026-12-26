@@ -4894,6 +4894,21 @@ pub fn Objects(comptime config: types.Config) type {
             return self.reshaped & reshapedBit(oid) != 0;
         }
 
+        /// Whether some version of row type `oid` (`of_table`: a table's)
+        /// has an attribute history. The planner asks: types share the bits
+        /// of `reshaped`, and a column of a type taken for altered is read
+        /// through a cast that no index serves.
+        pub fn typeAltered(self: *const Self, oid: u32, of_table: ?u32) bool {
+            if (!self.reshapedType(oid)) return false;
+            for (&self.items) |*o| {
+                if (!o.used or !o.altered()) continue;
+                if (o.kind == .row_history) {
+                    if (of_table != null and o.target == of_table.?) return true;
+                } else if (o.oid == oid) return true;
+            }
+            return false;
+        }
+
         /// The attribute history of row type `oid`: a composite type's, or
         /// (`of_table`) that of a table's row type. Null: as CREATE left it
         /// (a composite type's versions are its OID, a table's 0), told

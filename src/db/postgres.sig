@@ -1539,7 +1539,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
                 const format_index = if (formats.len == 2) 1 else index * 2 + 1;
                 const binary = formats.len != 0 and formats[format_index] == 1;
-                try self.dataCell(w, view.cell(index, &scratch), data_type, session, binary, null);
+                try self.dataCell(db, w, view.cell(index, &scratch), data_type, session, binary, null);
             }
             w.end(tag);
         }
@@ -3327,7 +3327,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const length = w.at;
                     try w.u32be(0);
                     const start = w.at;
-                    w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch |err| return T.outputError(session, err);
+                    w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch |err| return outputFailure(db, session, cell, err);
                     write32(w.bytes[length..][0..4], @intCast(w.at - start));
                     if (self.converting()) try self.clientField(db, w, length, cell, true, session);
                 }
@@ -3349,13 +3349,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     var value: []const u8 = undefined;
                     if (nominal == null and T.outOfLine(cell)) {
                         const free = whole[sink.at..];
-                        const length = T.sendText(cell, session, free) catch |err| return T.outputError(session, err);
+                        const length = T.sendText(cell, session, free) catch |err| return outputFailure(db, session, cell, err);
                         const tail = whole[whole.len - length ..];
                         std.mem.copyBackwards(u8, tail, free[0..length]);
                         value = tail;
                         sink.bytes = whole[0 .. whole.len - length];
                     } else {
-                        const length = nominal orelse (T.sendText(cell, session, &text) catch |err| return T.outputError(session, err));
+                        const length = nominal orelse (T.sendText(cell, session, &text) catch |err| return outputFailure(db, session, cell, err));
                         value = text[0..length];
                     }
                     if (options.format == .csv) {
@@ -4588,7 +4588,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 for (0..self.result.column_count) |i| {
                     const format_index = if (format_count == 1) 0 else i;
                     const binary = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
-                    try self.dataCell(w, &self.result.row(row)[i], self.result.column_types[i], session, binary, i);
+                    try self.dataCell(db, w, &self.result.row(row)[i], self.result.column_types[i], session, binary, i);
                 }
                 w.end(p);
             }
@@ -4608,7 +4608,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const binary = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
                     const at = w.at;
                     const cell = &self.result.row(row)[i];
-                    try self.dataCell(w, cell, self.result.column_types[i], session, binary, i);
+                    try self.dataCell(db, w, cell, self.result.column_types[i], session, binary, i);
                     try self.clientField(db, w, at, cell, binary, session);
                 }
                 w.end(p);
@@ -4626,7 +4626,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .none => return,
                 .whole => {},
                 .inside => {
-                    const length = T.sendText(cell, session, w.bytes[w.at..]) catch |err| return T.outputError(session, err);
+                    const length = T.sendText(cell, session, w.bytes[w.at..]) catch |err| return outputFailure(db, session, cell, err);
                     if (plainAscii(w.bytes[w.at..][0..length])) return;
                     _ = db.copyRaise(error.UnsupportedStatement).message("binary output of an array or composite value with text outside ASCII is not supported with client_encoding {s}", .{sql.encoding_names[self.client_encoding]});
                     return error.UnsupportedStatement;
@@ -4634,6 +4634,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             try clientSpan(db, w, start, self.client_encoding);
             write32(w.bytes[at..][0..4], @intCast(w.at - start));
+        }
+
+        /// A value's output failed. TypeMismatch is the value's own error (a
+        /// row whose type was altered since): it is formatted once more with
+        /// the connection's report to describe it. Anything else means the
+        /// text did not fit.
+        noinline fn outputFailure(db: *DB, session: *const T.Session, cell: anytype, err: anyerror) error{ BufferTooSmall, TypeMismatch } {
+            if (err != error.TypeMismatch) return error.BufferTooSmall;
+            if (comptime @hasDecl(DB, "outputReport")) if (db.outputReport()) |report| {
+                var describing = session.*;
+                describing.report = report;
+                var text: [DB.Result.ValueIo.format_bytes]u8 = undefined;
+                _ = T.sendText(cell, &describing, &text) catch {};
+            };
+            return error.TypeMismatch;
         }
 
         /// Where a value's binary form has text: it is text (after JSONB's
@@ -4839,7 +4854,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
-        fn dataCell(self: *const Self, w: *Writer, cell: anytype, data_type: @TypeOf(@as(DB.Result, undefined).column_types[0]), session: *const T.Session, binary: bool, nominal_column: ?usize) !void {
+        fn dataCell(self: *const Self, db: *DB, w: *Writer, cell: anytype, data_type: @TypeOf(@as(DB.Result, undefined).column_types[0]), session: *const T.Session, binary: bool, nominal_column: ?usize) !void {
             // When the length is known, reserve the prefix and payload
             // together and write directly into their final response offsets.
             switch (cell.*) {
@@ -4871,7 +4886,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 } else try w.number(n),
                 else => {
                     const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null;
-                    const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch |err| return T.outputError(session, err));
+                    const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch |err| return outputFailure(db, session, cell, err));
                     w.at += size;
                 },
             }

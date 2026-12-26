@@ -16746,7 +16746,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn reshapedRow(context: *const Context, oid: u32, depth: usize) bool {
             const objects = compositeCatalog(context) orelse return false;
             if (objects.reshaped == 0) return false;
-            if (objects.reshapedType(oid) or depth == 16) return true;
+            if (depth == 16 or objects.typeAltered(oid, row_types.relationOfRowType(oid))) return true;
             if (row_types.relationOfRowType(oid)) |relation| {
                 const table = &context.tables[findTableOid(context, relation) orelse return false];
                 for (table.columns[0..table.column_count]) |*column| {

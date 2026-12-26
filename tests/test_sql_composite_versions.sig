@@ -78,6 +78,15 @@ fn expect(source: []const u8, wanted: []const u8) !void {
     try answer(&db, source, wanted);
 }
 
+/// Some line of the answer holds `part`.
+fn contains(source: []const u8, part: []const u8) !void {
+    var result: DB.Result = .{};
+    result.bindValueMemory(&query_values);
+    db.messages.reset();
+    try db.execute(source, &result);
+    try check(std.mem.indexOf(u8, try render(&db, &result), part) != null);
+}
+
 /// The answer of the primary and of the replica its log made.
 fn both(source: []const u8, wanted: []const u8) !void {
     try answer(&db, source, wanted);
@@ -619,6 +628,20 @@ fn sentAndPrepared() !void {
     try fails("EXECUTE rta_stmt('(\\\\x46)', 1)", "22P07", altered);
     try expect("DEALLOCATE rta_stmt", "");
     try expect("DEALLOCATE rta_plain", "");
+
+    // An altered type leaves the indexes of every other type in use, also
+    // of those sharing its bit of the altered-types mask (OIDs modulo 32).
+    try expect("CREATE TYPE shaped AS (a int)", "");
+    try expect("ALTER TYPE shaped ADD ATTRIBUTE b text", "");
+    for (0..34) |i| {
+        var text: [160]u8 = undefined;
+        try expect(try std.fmt.bufPrint(&text, "CREATE TYPE plain_{d} AS (b text)", .{i}), "");
+        try expect(try std.fmt.bufPrint(&text, "CREATE TABLE of_plain (k plain_{d})", .{i}), "");
+        try expect("CREATE INDEX of_plain_k ON of_plain (k)", "");
+        try contains(try std.fmt.bufPrint(&text, "EXPLAIN SELECT 1 FROM of_plain WHERE k = '(a)'::plain_{d}", .{i}), "of_plain_k");
+        try expect("DROP TABLE of_plain", "");
+        try expect(try std.fmt.bufPrint(&text, "DROP TYPE plain_{d}", .{i}), "");
+    }
 
     // Parameters of a composite and of an enum type.
     try expect("CREATE TABLE par(id int)", "");

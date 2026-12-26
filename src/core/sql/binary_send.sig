@@ -41,20 +41,12 @@ pub fn Send(comptime Io: type) type {
                 (cell.* == .numeric and cell.numeric.long);
         }
 
-        /// A value's output failed: an error it described (a row whose type
-        /// was altered since) is the statement's; anything else means the
-        /// text did not fit.
-        pub fn outputError(session: *const Session, err: anyerror) error{ BufferTooSmall, TypeMismatch } {
-            if (err == error.TypeMismatch) if (session.report) |report| if (report.describes(err)) return error.TypeMismatch;
-            return error.BufferTooSmall;
-        }
-
         pub fn sendText(cell: *const Cell, session: *const Session, out: []u8) Error!usize {
             // Out-of-line values format straight into the output: jsonb
             // renders and bytea hex-encodes there.
-            if (outOfLine(cell)) return (Io.format(cell, false, session, out) catch |err| return outputError(session, err)).len;
+            if (outOfLine(cell)) return (Io.format(cell, false, session, out) catch |err| return if (err == error.TypeMismatch) error.TypeMismatch else error.BufferTooSmall).len;
             var buffer: [Io.format_bytes]u8 = undefined;
-            const text = Io.format(cell, false, session, &buffer) catch |err| return outputError(session, err);
+            const text = Io.format(cell, false, session, &buffer) catch |err| return if (err == error.TypeMismatch) error.TypeMismatch else error.BufferTooSmall;
             var at: usize = 0;
             try put(out, &at, text);
             return at;
