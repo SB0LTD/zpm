@@ -3378,6 +3378,7 @@ pub fn Database(comptime config: Config) type {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return null;
                 const snap = self.snapshot;
+                if (oid >= value_module.range_request) return db.rangeBoundsType(oid - value_module.range_request, snap);
                 if (oid & value_module.history_request != 0) return db.rowTypeHistory(oid & ~value_module.history_request, snap);
                 if (row_types.relationOfRowType(oid)) |relation| {
                     const slot = db.visibleTableSlot(relation, snap) orelse return null;
@@ -14771,29 +14772,39 @@ pub fn Database(comptime config: Config) type {
             var subtype_name: Name = .{};
             if (field.user_name.len != 0) {
                 subtype_name = identName(source, field.user_name);
-                const index = (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) orelse {
-                    if (try self.rowTypeNamed(source, field.user_schema, subtype_name.slice(), snap)) return error.UnsupportedStatement;
-                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{subtype_name.slice()}).raise();
-                };
-                const base = &self.catalog_objects.items[index];
-                if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
-                // USAGE on the subtype (DefineRange's aclcheck, 42501).
-                if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
-                // A composite type (round 15, types lane): record bounds of
-                // that type (the subtype OID gives their typmod). Arrays of
-                // user types and enums stay open.
-                if (field.spec.ty != .record) return error.UnsupportedStatement;
-                if (base.kind == .composite_type) {
+                const array = field.spec.ty != .record;
+                if (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) |index| {
+                    const base = &self.catalog_objects.items[index];
+                    if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
+                    // USAGE on the subtype (DefineRange's aclcheck, 42501).
+                    if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
+                    // A composite type (round 15, types lane): record bounds
+                    // of that type (the subtype OID gives their typmod), or
+                    // arrays of it (its array type). Arrays of domains and
+                    // enums stay open.
+                    if (base.kind == .composite_type) {
+                        subtype = .record;
+                    } else if (base.kind == .domain and !array) {
+                        subtype = base.domain.base;
+                    } else return error.UnsupportedStatement;
+                    info.subtype_oid = base.oid;
+                } else {
+                    // A table's row type, as a composite type (round 23).
+                    const relation = (try self.rowTypeRelationNamed(source, field.user_schema, subtype_name.slice(), snap)) orelse
+                        return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{subtype_name.slice()}).raise();
                     subtype = .record;
-                } else if (base.kind == .domain) {
-                    subtype = base.domain.base;
-                } else return error.UnsupportedStatement;
-                info.subtype_oid = base.oid;
+                    info.subtype_oid = row_types.rowTypeOf(relation);
+                }
+                if (array) {
+                    subtype = types.arrayType(.record).?;
+                    info.subtype_oid = row_types.recordArrayTypeOid(@intCast(info.subtype_oid));
+                }
             } else {
                 info.subtype_oid = types.typeOid(types.dataTypeOf(subtype));
                 subtype_name.len = 0;
             }
-            // Arrays: the ones user_range_extra_subtypes holds (int4[]).
+            // Arrays: the ones user_range_extra_subtypes holds (int4[] and
+            // arrays of composites).
             info.value = types.userRangeData(types.dataTypeOf(subtype), false) orelse return error.UnsupportedStatement;
             if (create.canonical != null) return error.UnsupportedStatement;
             // COLLATION: a collatable subtype's (42809 otherwise); the
@@ -15459,13 +15470,44 @@ pub fn Database(comptime config: Config) type {
 
         const StoredColumn = struct { table: *const S.Table, column: usize };
 
+        /// Whether a column stores composite values: a record, an array of
+        /// them, or a user range (or multirange) whose bounds are either.
+        fn holdsRows(column: *const V.Column) bool {
+            return column.data_type == .record or types.elementData(column.data_type) == .record or types.recordRangeType(types.typeOfData(column.data_type));
+        }
+
+        /// Whether a column's own type is over row type `oid`: the row type,
+        /// its array, or a range over either.
+        fn columnOverRow(self: *const Self, column: *const V.Column, oid: u32, snap: Snapshot) bool {
+            if (column.typmod <= 0) return false;
+            if (column.data_type == .record or types.elementData(column.data_type) == .record) return column.typmod == @as(i64, oid);
+            if (!types.recordRangeType(types.typeOfData(column.data_type))) return false;
+            const index = self.catalog_objects.byOid(.range_type, @intCast(column.typmod), snap) orelse return false;
+            return self.rowOfType(self.catalog_objects.items[index].rangeInfo().subtype_oid, snap) == oid;
+        }
+
+        /// The composite or row type behind type `oid`: an array type's
+        /// element, a domain's base, else `oid` itself.
+        fn rowOfType(self: *const Self, oid: u32, snap: Snapshot) u32 {
+            if (row_types.relationOfRowType(oid) != null) return oid;
+            if (row_types.relationOfArrayType(oid) != null) return row_types.elementOfArrayType(oid);
+            if (oid <= change_log.first_oid) return oid;
+            if (self.catalog_objects.byOid(.domain, oid, snap)) |index| {
+                const domain = &self.catalog_objects.items[index].domain;
+                const composite = domain.base == .record or types.recordArray(domain.base) or types.recordRangeType(domain.base);
+                return if (composite and domain.typmod > 0) @intCast(domain.typmod) else oid;
+            }
+            if (self.catalog_objects.byOid(.composite_type, oid - 1, snap) != null) return oid - 1;
+            return oid;
+        }
+
         /// The first column storing composite type `oid` that an index or a
         /// partition key reads: their keys are the values' stored bytes.
         fn compositeKeyed(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
             for (self.tables[0..]) |*table| {
                 if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (!holdsRows(column)) continue;
                     if (column.typmod <= 0 or !(self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true)) continue;
                     var keyed = column.primary_key or table.relkind == 'p';
                     for (table.constraints[0..table.constraint_count]) |*constraint| {
@@ -15488,7 +15530,7 @@ pub fn Database(comptime config: Config) type {
             for (self.tables[0..]) |*table| {
                 if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (!holdsRows(column)) continue;
                     if (column.typmod <= 0) continue;
                     if (self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true) return .{ .table = table, .column = position };
                 }
@@ -17236,8 +17278,8 @@ pub fn Database(comptime config: Config) type {
                 if (self.partitionKeyField(source, old.name.slice(), snap)) |user|
                     return self.raiseWith(error.InternalError).message("unexpected object depending on column: table {s}", .{self.tables[user].name.slice()}).raise();
             };
-            if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type) != null) {
-                if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
+            if ((reshaped or rewrite) and self.rowTypeColumnUser(slot, row_type, snap) != null) {
+                if (rewrite) if (self.rowTypeColumnUser(slot, row_type, snap)) |user| {
                     const table = &self.tables[user.table];
                     // A view's dependency is its _RETURN rule's (pg_depend).
                     if (table.relkind == 'v')
@@ -17490,7 +17532,7 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32) ?struct { table: usize, column: usize } {
+        fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32, snap: Snapshot) ?struct { table: usize, column: usize } {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or table.dead_csn != 0) continue;
@@ -17501,7 +17543,7 @@ pub fn Database(comptime config: Config) type {
                     if (dropped_here) continue;
                 }
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
-                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid) and
+                    if (self.columnOverRow(column, oid, snap) and
                         (table.relkind != 'v' or self.viewStoresType(table, oid))) return .{ .table = index, .column = position };
                 }
             }
@@ -17527,8 +17569,9 @@ pub fn Database(comptime config: Config) type {
                     fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
                 } else if (self.catalog_objects.byOid(.range_type, oid, snap)) |index| {
                     // A range leads to its subtype (round 15, types lane:
-                    // ranges over composites; CheckAttributeType).
-                    const subtype = self.catalog_objects.items[index].rangeInfo().subtype_oid;
+                    // ranges over composites; CheckAttributeType), an array's
+                    // element or a domain's base.
+                    const subtype = self.rowOfType(self.catalog_objects.items[index].rangeInfo().subtype_oid, snap);
                     if (types.typeFromOid(subtype) != null or std.mem.indexOfScalar(u32, queue[0..count], subtype) != null) continue;
                     if (count == queue.len) return error.StatementTooComplex;
                     queue[count] = subtype;
@@ -17537,7 +17580,9 @@ pub fn Database(comptime config: Config) type {
                 } else continue;
                 while (fields.next()) |field| {
                     // A record[] field leads to its element type (records lane).
-                    const nested: u32 = if (field.oid == types.record_array_oid and field.typmod > 0) @intCast(field.typmod) else field.oid;
+                    // A table's range column names its range type there too.
+                    const named = field.typmod > 0 and (field.oid == types.record_array_oid or field.oid == types.typeOid(.ur_record) or field.oid == types.typeOid(.umr_record));
+                    const nested: u32 = if (named) @intCast(field.typmod) else field.oid;
                     if (types.typeFromOid(nested) != null) continue;
                     if (std.mem.indexOfScalar(u32, queue[0..count], nested) != null) continue;
                     if (count == queue.len) return error.StatementTooComplex;
@@ -17969,6 +18014,52 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// DROP of a relation: the domains and range types over its row
+        /// type (or its array type) keep it (2BP01), or go first under
+        /// CASCADE with what depends on them, each a `drop cascades to`
+        /// line in OID order.
+        noinline fn dropTypesOverRow(self: *Self, slot: u16, table: *const S.Table, cascade: bool, snap: Snapshot) Error!void {
+            const row_type = row_types.rowTypeOf(table.oid);
+            const array_type = row_types.arrayTypeOf(table.oid);
+            var doomed: std.StaticBitSet(O.capacity) = .empty;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                const base = switch (o.kind) {
+                    .domain => if (o.domain.version == 1) 0 else o.domain.base_oid,
+                    .range_type => o.rangeInfo().subtype_oid,
+                    else => 0,
+                };
+                if ((base != row_type and base != array_type) or !O.visible(o, snap)) continue;
+                if (o.xmax.epoch != 0) {
+                    if (snap.own(o.xmax)) continue;
+                    return error.SerializationFailure;
+                }
+                doomed.set(index);
+            }
+            if (doomed.count() == 0) return;
+            var lines: usize = 0;
+            if (!cascade) {
+                _ = self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{self.relationLabel(table)})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                self.typeDependents(row_type, true, 0, .restrict, &lines, snap);
+                self.typeDependents(array_type, true, 0, .restrict, &lines, snap);
+                return error.DependentObjects;
+            }
+            var last: u32 = 0;
+            while (true) {
+                var next: ?*const O.Object = null;
+                var listed = doomed.iterator(.{});
+                while (listed.next()) |index| {
+                    const o = &self.catalog_objects.items[index];
+                    if (o.oid > last and (next == null or o.oid < next.?.oid)) next = o;
+                }
+                const o = next orelse break;
+                last = o.oid;
+                var buffer: [type_text_bytes]u8 = undefined;
+                self.noteCascade("type {s}", .{self.typeText(o.oid, o.name.slice(), &buffer)});
+            }
+            return self.dropDoomedTypes(slot, &doomed, true, snap);
+        }
+
         /// DROP of a relation ... CASCADE: the routines naming its row type
         /// (or the array type) go first, each a `drop cascades to function`
         /// line in OID order.
@@ -18061,6 +18152,12 @@ pub fn Database(comptime config: Config) type {
                 if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return error.InsufficientPrivilege;
                 doomed.set(index);
             }
+            return self.dropDoomedTypes(slot, &doomed, drop.cascade, snap);
+        }
+
+        /// dropTypes once the names are resolved to catalog entries.
+        fn dropDoomedTypes(self: *Self, slot: u16, list: *const std.StaticBitSet(O.capacity), cascade: bool, snap: Snapshot) Error!void {
+            var doomed = list.*;
             // A range type's multirange type goes with it (range types lane).
             self.doomMultiranges(&doomed, snap);
             const named = doomed;
@@ -18074,7 +18171,9 @@ pub fn Database(comptime config: Config) type {
                         const subtype = o.rangeInfo().subtype_oid;
                         var doomed_items = doomed.iterator(.{});
                         const depends = while (doomed_items.next()) |position| {
-                            if (self.catalog_objects.items[position].oid == subtype) break true;
+                            // Over the type or its array type.
+                            const doomed_oid = self.catalog_objects.items[position].oid;
+                            if (doomed_oid == subtype or doomed_oid +% 1 == subtype) break true;
                         } else false;
                         if (depends) {
                             doomed.set(index);
@@ -18096,7 +18195,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             self.doomMultiranges(&doomed, snap);
-            if (!drop.cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
+            if (!cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
             // A composite type another composite type's field uses (records
             // lane), unless the same statement drops that one too.
             var composites: [CO.list_capacity]usize = undefined;
@@ -18107,13 +18206,13 @@ pub fn Database(comptime config: Config) type {
                 composite_count += 1;
             };
             // The attributes of a doomed domain go, their types stay.
-            if (drop.cascade) for (composites[0..composite_count]) |index| {
+            if (cascade) for (composites[0..composite_count]) |index| {
                 const domain = &self.catalog_objects.items[index];
                 if (domain.kind == .domain) try self.dropDomainAttributes(slot, domain.oid, composites[0..composite_count], snap);
             };
             for (composites[0..composite_count]) |index| {
                 if (self.typeFieldUsed(self.catalog_objects.items[index].oid, composites[0..composite_count], snap))
-                    return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
+                    return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
@@ -18121,26 +18220,26 @@ pub fn Database(comptime config: Config) type {
                 // A cast using a composite type (composite lane); routines
                 // naming one go below with the domain and enum ones.
                 if (self.catalog_objects.items[index].kind == .composite_type and self.castUsesType(oid, snap))
-                    return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
+                    return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             // Routines naming a domain or enum type (domain-routines lane).
             const routines = try self.typedRoutines(&doomed, snap);
-            if (routines != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (routines != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             const columns = self.typedColumns(&doomed);
-            if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (columns != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             // Casts from or to a doomed base type (round 4, ddl lane).
             const base_casts = self.baseTypeCasts(&doomed, snap);
-            if (base_casts != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (base_casts != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
             // Typed tables of a doomed composite type (tableddl lane).
             const typed_tables = self.typedTablesOf(&doomed, snap);
-            if (typed_tables != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
-            if (drop.cascade) self.noteTypeCascade(&named, snap);
+            if (typed_tables != 0 and !cascade) return self.dropTypesRestricted(&named, snap);
+            if (cascade) self.noteTypeCascade(&named, snap);
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
                 var text: [type_text_bytes]u8 = undefined;
                 var label: [type_text_bytes + 8]u8 = undefined;
-                try self.dropTransformsOf(slot, object.oid, std.fmt.bufPrint(&label, "type {s}", .{self.typeText(object.oid, object.name.slice(), &text)}) catch "type", drop.cascade, snap);
+                try self.dropTransformsOf(slot, object.oid, std.fmt.bufPrint(&label, "type {s}", .{self.typeText(object.oid, object.name.slice(), &text)}) catch "type", cascade, snap);
             }
             if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
             if (base_casts != 0) try self.dropBaseTypeCasts(slot, &doomed, snap);
@@ -19057,9 +19156,8 @@ pub fn Database(comptime config: Config) type {
                 // over a composite type (typmod: the row type's OID).
                 const table_slot = (try self.rowTypeTableNamed(source, definition.user_type_schema, name.slice(), snap)) orelse
                     return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
-                // One over a temporary table's row type is refused, as a
-                // permanent column or composite field of that type is (0A000).
-                if (self.temporaryNamespace(self.tables[table_slot].namespace)) return error.UnsupportedStatement;
+                // One over a temporary table's row type goes with the table
+                // (temporaryTypeObject).
                 const relation = self.tables[table_slot].oid;
                 object.domain.base = .record;
                 object.domain.typmod = @intCast(row_types.rowTypeOf(relation));
@@ -34033,10 +34131,22 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[snap.slot];
                 if (tx.active and tx.epoch == snap.epoch) snap.cid = tx.cid +% 1;
             }
+            if (oid >= value_module.range_request) return self.rangeBoundsType(oid - value_module.range_request, snap);
             if (oid & value_module.history_request != 0) return self.rowTypeHistory(oid & ~value_module.history_request, snap);
             if (row_types.relationOfRowType(oid)) |relation| return self.tableRowLayout(relation, snap);
             const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
             return self.catalog_objects.items[index].compositeFields().bytes;
+        }
+
+        /// value.sig's range_request: the OID of user range type
+        /// `range_oid`'s subtype, or of a domain subtype's composite type,
+        /// as it stands in the catalog.
+        fn rangeBoundsType(self: *const Self, range_oid: u32, snap: Snapshot) ?[]const u8 {
+            const index = self.catalog_objects.byOid(.range_type, range_oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            if (self.catalog_objects.byOid(.domain, object.rangeInfo().subtype_oid, snap)) |domain|
+                return std.mem.asBytes(&self.catalog_objects.items[domain].domain.typmod);
+            return object.text[object.split..][0..4];
         }
 
         /// The attribute history of a composite or table row type.
@@ -41873,6 +41983,7 @@ pub fn Database(comptime config: Config) type {
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
                 const row_type = row_types.rowTypeOf(table.oid);
+                try self.dropTypesOverRow(slot, table, cascade, snap);
                 if (self.rowTypeColumnUsed(slot, row_type, index) or self.castUsesType(row_type, snap) or self.typeFieldUsed(row_type, &.{}, snap)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
                 // Routines naming the row type go with it under CASCADE
                 // (their triggers and casts too), as findDependentObjects
@@ -50735,7 +50846,10 @@ pub fn Database(comptime config: Config) type {
                 .collation => self.temporaryNamespace(object.target),
                 // Types of a temporary schema, with their constraints and
                 // grants (pg_temp.t; round 21).
-                .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => self.temporaryNamespace(object.target),
+                .enum_type, .composite_type, .base_type => self.temporaryNamespace(object.target),
+                // A domain or range type over a temporary table's row type
+                // goes with the table: it is no more durable than that.
+                .domain, .range_type, .multirange_type => self.temporaryTypeObject(object) != 0,
                 .domain_constraint, .type_acl => self.temporaryType(object.target) != 0,
                 // An operator of a temporary schema (pg_temp.@@; round 16).
                 .operator => self.temporaryNamespace(object.target),
@@ -50786,9 +50900,41 @@ pub fn Database(comptime config: Config) type {
                     if (item.oid == oid and item.target != oid) return self.temporaryType(item.target);
                     continue;
                 }
-                if (!CO.userType(item.kind) or !self.temporaryNamespace(item.target)) continue;
-                if (item.oid == oid or item.oid +% 1 == oid) return item.target;
+                if (!CO.userType(item.kind)) continue;
+                if (item.oid == oid or item.oid +% 1 == oid) {
+                    const namespace = self.temporaryTypeObject(item);
+                    if (namespace != 0) return namespace;
+                }
+                if (!self.temporaryNamespace(item.target)) continue;
                 if (item.kind == .composite_type and item.compositeRelationOid() == oid) return item.target;
+            }
+            return 0;
+        }
+
+        /// The temporary schema user type `item` goes with: its own, or
+        /// for a domain or range type in a permanent schema that of the
+        /// temporary table whose row type (or its array) it is over,
+        /// directly or through domains; 0: none.
+        fn temporaryTypeObject(self: *const Self, item: *const O.Object) u32 {
+            if (self.temporaryNamespace(item.target)) return item.target;
+            if (self.temp_space_end == 0) return 0;
+            var current = item;
+            var depth: usize = 0;
+            while (depth <= domain_chain) : (depth += 1) {
+                const base = switch (current.kind) {
+                    .domain => if (current.domain.version == 1) return 0 else current.domain.base_oid,
+                    .range_type => current.rangeInfo().subtype_oid,
+                    .multirange_type => current.multirangeRange(),
+                    else => return 0,
+                };
+                if (base < change_log.first_oid) return 0;
+                if (row_types.relationOfRowType(base) orelse row_types.relationOfArrayType(base)) |relation| {
+                    for (self.tables[0..]) |*table| if (table.live and table.oid == relation) return if (self.temporaryNamespace(table.namespace)) table.namespace else 0;
+                    return 0;
+                }
+                current = for (&self.catalog_objects.items) |*other| {
+                    if (other.used and (other.kind == .domain or other.kind == .range_type) and (other.oid == base or other.oid +% 1 == base)) break other;
+                } else return 0;
             }
             return 0;
         }
@@ -50860,7 +51006,7 @@ pub fn Database(comptime config: Config) type {
         /// temporary schema `namespace` (temporaryCollationUse's rule).
         fn temporaryTypeUse(self: *const Self, namespace: u32, snap: Snapshot) bool {
             const holds = for (&self.catalog_objects.items) |*item| {
-                if (item.used and CO.userType(item.kind) and item.target == namespace and O.visible(item, snap)) break true;
+                if (item.used and CO.userType(item.kind) and O.visible(item, snap) and self.temporaryTypeObject(item) == namespace) break true;
             } else false;
             if (!holds) return false;
             for (self.tables[0..]) |*table| {
@@ -50874,8 +51020,9 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*item| {
                 if (!item.used or item.xmax.epoch != 0 or self.temporaryNamespace(item.target)) continue;
                 switch (item.kind) {
-                    .domain => if (self.temporaryType(item.domain.base_oid) == namespace) return true,
-                    .range_type => if (self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
+                    // One over a temporary row type is temporary itself.
+                    .domain => if (self.temporaryTypeObject(item) == 0 and self.temporaryType(item.domain.base_oid) == namespace) return true,
+                    .range_type => if (self.temporaryTypeObject(item) == 0 and self.temporaryType(item.rangeInfo().subtype_oid) == namespace) return true,
                     .operator => for ([_]u32{ item.grantee, @bitCast(item.sub), item.flags }) |oid| if (self.temporaryType(oid) == namespace) return true,
                     .composite_type => {
                         var fields = item.compositeFields();
@@ -54007,7 +54154,8 @@ pub fn Database(comptime config: Config) type {
             // A domain or enum variable (domain-routines lane): its value
             // type; a domain's assignments pass its constraints.
             const typed = self.signatureType(oid, -1) orelse return null;
-            if (typed.scalarUser()) return .{ .oid = oid, .end = cursor.start(), .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
+            // So does a user range or multirange type (its typmod names it).
+            if (typed.scalarUser() or types.userRangeType(typed.ty)) return .{ .oid = oid, .end = cursor.start(), .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
             return .{ .oid = oid, .end = cursor.start() };
         }
 

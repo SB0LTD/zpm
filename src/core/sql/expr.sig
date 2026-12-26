@@ -3384,7 +3384,7 @@ pub fn Eval(comptime config: types.Config) type {
                 if (target.kind == .cast and target.cast_type != .unknown and !target.flat_record_cast) {
                     const ty = target.cast_type;
                     // A user base type's typmod is its OID (its input function's).
-                    const split = target.typmod >= 0 and !types.isArray(ty) and ty != .interval and ty != .record and !types.enumType(ty) and !types.userBaseType(ty);
+                    const split = target.typmod >= 0 and !types.isArray(ty) and ty != .interval and ty != .record and !types.enumType(ty) and !types.userBaseType(ty) and !types.recordRangeType(ty);
                     const parsed = Io.parse(ty, if (split) -1 else target.typmod, input, ctx.session) catch |err| break :blk err;
                     const converted = if (split) Io.applyTypmodIn(parsed, ty, target.typmod, Io.spillRegion(ctx.session)) catch |err| {
                         typmod_failure = true;
