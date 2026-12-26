@@ -25087,7 +25087,7 @@ pub fn Database(comptime config: Config) type {
         fn policyAttribute(rel: *const RU.Relation, index: usize) RU.Attribute {
             const table: *const S.Table = @ptrFromInt(rel.handle);
             const column = &table.columns[index];
-            return .{ .number = attributeNumber(table, index), .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)) };
+            return .{ .number = S.columnNumber(table, index), .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)) };
         }
 
         /// pg_get_expr of a policy's node tree (policyTree): the expression
@@ -35234,7 +35234,6 @@ pub fn Database(comptime config: Config) type {
             file: u32 = 0,
             /// relpages and reltuples of a table (activity.RelationSize).
             size: activity.RelationSize = .{},
-            /// relfilenode (0: the OID).
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
@@ -36195,7 +36194,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (table.relkind != 'p' and (view != .pg_stats or self.catalog_objects.ownsTable(role, table.oid, snapshot))) {
                     const scope = self.catalogScope(session_values, snapshot, pool);
-                    for (table.indexes[0..table.index_count]) |*index| try self.expressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
+                    for (table.indexes[0..table.index_count]) |*index| try self.indexExpressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
                 }
             }
             for (catalog_module.bootstrap_relations) |relation| {
@@ -36208,7 +36207,7 @@ pub fn Database(comptime config: Config) type {
         /// The rows of an index's expressions (compute_index_stats): of an
         /// index whose expressions are compiled, over the rows its
         /// predicate, if any and compiled too, lets in.
-        noinline fn expressionStatistics(self: *const Self, scope: *const CatalogScope, table: *const S.Table, index: *const S.Index, members: []const usize, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+        noinline fn indexExpressionStatistics(self: *const Self, scope: *const CatalogScope, table: *const S.Table, index: *const S.Index, members: []const usize, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             if (index.expressions.len == 0 or index.invalid() or !index.ordersExpressions()) return;
             if (index.predicate.len != 0 and !index.program.has_predicate) return;
             var expressions: []const u8 = index.expressions.slice();
@@ -37778,7 +37777,6 @@ pub fn Database(comptime config: Config) type {
         /// INCLUDE columns, which have no collation.
         noinline fn indexAttributeRows(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table) Error!void {
             var entries = IndexEntries.init(table);
-            const settings = self.rel_options.find(table.oid);
             while (entries.next()) |entry| {
                 var expressions = entry.expressions();
                 var names: [2 * config.columns]Name = undefined;
@@ -51934,7 +51932,7 @@ pub fn Database(comptime config: Config) type {
             const index = spec.reindex == .index;
             if (index and !named.index) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{name.slice()}).raise();
             if (!index and named.index) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{name.slice()}).raise();
-            const permitted = if (catalog_table) self.catalog_objects.superuser(role, snap) or self.catalog_objects.memberOf(role, CO.database_owner, true, snap) else self.maintainPermitted(role, &self.tables[at.?], snap);
+            const permitted = if (catalog_table) self.catalog_objects.superuser(role, snap) or self.catalog_objects.memberOf(role, self.catalog_objects.databaseOwner(snap), true, snap) else self.maintainPermitted(role, &self.tables[at.?], snap);
             if (!permitted) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (index) "index" else "table", name.slice() }).raise();
             if (catalog_table) {
                 if (spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
@@ -66500,15 +66498,16 @@ pub fn Database(comptime config: Config) type {
                 .delete => |*delete| if (delete.with != ast.none or delete.current_of != null) return null else
                     .{ .schema = delete.schema, .table = delete.table, .alias = delete.alias, .only = delete.only, .assignments = .{}, .where = delete.where, .from = delete.using, .returning = &delete.returning },
                 .merge => |*merge| blk: {
-                    if (merge.with != ast.none or merge.when_count != 1) return null;
-                    const when = &merge.whens[0];
+                    const whens = pool.mergeWhensOf(merge.whens);
+                    if (merge.with != ast.none or whens.len != 1) return null;
+                    const when = &whens[0];
                     if (!when.matched or when.by_source or (when.action != .update and when.action != .delete)) return null;
                     break :blk .{ .schema = merge.table.schema, .table = merge.table.name, .alias = merge.table.alias, .only = merge.only,
                         .assignments = if (when.action == .update) when.assignments else .{}, .where = merge.on, .also = when.condition, .from = merge.source, .returning = &merge.returning };
                 },
                 else => return null,
             };
-            const deletes = parsed.* == .delete or (parsed.* == .merge and parsed.merge.whens[0].action == .delete);
+            const deletes = parsed.* == .delete or (parsed.* == .merge and pool.mergeWhensOf(parsed.merge.whens)[0].action == .delete);
             if (view == null) {
                 const name = identName(original, named.table);
                 write.kind = CatalogWrite.kindOf(name.slice()) orelse return null;

@@ -14719,7 +14719,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (permanent) for (&toast.catalog_toasts) |*entry| if (entry.relation == named.relation) return toast.no_slot;
             const slot = findTableOid(context, named.relation) orelse return null;
             const table = &context.tables[slot];
-            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count], if (context.rel_options) |pool| pool.find(table.oid) else &.{})) return null;
             if (permanent == (context.temp_namespace != 0 and table.namespace == context.temp_namespace)) return null;
             return slot;
         }
