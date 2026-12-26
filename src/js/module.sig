@@ -74,8 +74,8 @@ fn request(vm: *Vm, l: *Object, name: *val.String) Error!Value {
     return Value.count(l.d.array.used - 1);
 }
 
-pub fn compile(vm: *Vm, src: []const u8, name: []const u8, line: u32, jsx: bool) Error!*Object {
-    const code = try vm.compile(src, name, line, .module, jsx);
+pub fn compile(vm: *Vm, src: []const u8, name: []const u8, line: u32, lang: parser.Lang) Error!*Object {
+    const code = try vm.compileAs(src, name, line, .module, lang);
     const m = vm.extra_roots[31].asObj();
     vm.extra_roots[31] = Value.undef;
     at(m, .code).* = Value.cell(code);

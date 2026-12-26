@@ -22,6 +22,7 @@ const IRect = v.IRect;
 const Space = @import("space.sig").Space;
 const Plane = @import("space.sig").Plane;
 const Oom = boxes.Oom;
+const Tape = @import("tape.sig").Tape;
 const inf = std.math.inf(f32);
 
 /// What a box cuts off from the boxes that hang on it.
@@ -60,6 +61,11 @@ pub const Paint = struct {
     dark: bool = false,
     /// Printing: no scrollbars.
     paper: bool = false,
+    /// Takes the words of a sheet; null where they are not painted right on it.
+    tape: ?*Tape = null,
+    /// How much is left of a color in the layers around; 0: they do more
+    /// than fade.
+    fade: f32 = 1,
     selection: Color = .{ 0.2, 0.55, 1, 0.45 },
     drawing: ?*const fn (p: *Paint, b: *Box, r: Rect) Oom!void = null,
     /// The picture behind an address, for backgrounds.
@@ -194,6 +200,7 @@ pub const Paint = struct {
         p.last_ok = false;
         p.space = .{};
         p.base = p.m;
+        p.fade = 1;
         if (p.probe == null) try p.ground();
         try p.context(p.root);
         try p.bars();
@@ -372,7 +379,10 @@ pub const Paint = struct {
         p.outer = .{ .r = area };
         p.stop = mine;
         p.last_ok = false;
+        const fade = p.fade;
+        p.fade = if (s.filter.len > 0) 0 else fade * s.opacity;
         try p.stack(b);
+        p.fade = fade;
         mine_canvas = p.canvas;
         p.canvas = under;
         const scale = p.m.meanScale();
@@ -639,7 +649,10 @@ pub const Paint = struct {
         const local = p.m;
         p.space = .{};
         p.base = p.m;
+        const tape = p.tape;
+        p.tape = null;
         try if (own) p.ownOf(b) else p.body(b);
+        p.tape = tape;
         p.canvas, p.outer, p.stop, p.m, p.space, p.base = keep;
         p.last_ok = false;
         const inv = h.mul(Plane.of(local.invert() orelse return)).invert() orelse return;
@@ -1613,7 +1626,7 @@ pub const Paint = struct {
                 }
                 const color = s.fill_text orelse s.color;
                 p.decorate(q, r.frame, b, x, y, f.w, reg, false);
-                if (color[3] > 0) p.words(q, ln, &f, s, x, y, color, reg, null);
+                if (!p.taken(q, ln, &f, s, x, y, color, reg) and color[3] > 0) p.words(q, ln, &f, s, x, y, color, reg, null);
                 if (s.text_stroke_w > 0) p.wordsStroke(q, ln, &f, s, x, y, reg);
                 p.decorate(q, r.frame, b, x, y, f.w, reg, true);
             }
@@ -1706,6 +1719,10 @@ pub const Paint = struct {
             },
         }
     }
+    fn taken(p: *Paint, q: *const lines.Para, ln: *const lines.Line, f: *const lines.Frag, s: *const Style, x0: f32, y: f32, c: Color, reg: Region) bool {
+        const t = p.tape orelse return false;
+        return p.probe == null and t.take(p, q, ln, f, s, x0, y, c, reg);
+    }
     /// The glyphs of a piece; into `into` as coverage when it is there.
     pub fn words(p: *Paint, q: *const lines.Para, ln: *const lines.Line, f: *const lines.Frag, s: *const Style, x0: f32, y: f32, c: Color, reg: Region, into: ?*v.Mask) void {
         if (f.dots) {
@@ -1728,7 +1745,7 @@ pub const Paint = struct {
         if (q.lines.len == 0) return;
         const ln = &q.lines[0];
         for (q.frags[ln.frag..][0..ln.n]) |f| if (q.runs[f.run].kind == .text) {
-            if (stroked) p.wordsStroke(q, ln, &f, b.style, x + f.x, y, reg) else p.words(q, ln, &f, b.style, x + f.x, y, c, reg, into);
+            if (stroked) p.wordsStroke(q, ln, &f, b.style, x + f.x, y, reg) else if (into != null or !p.taken(q, ln, &f, b.style, x + f.x, y, c, reg)) p.words(q, ln, &f, b.style, x + f.x, y, c, reg, into);
         };
     }
     fn wordsStroke(p: *Paint, q: *const lines.Para, ln: *const lines.Line, f: *const lines.Frag, s: *const Style, x0: f32, y: f32, reg: Region) void {

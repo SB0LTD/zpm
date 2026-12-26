@@ -172,6 +172,9 @@ pub const Options = struct {
     /// How much of the machine's stack scripts may use.
     native_stack: usize = 6 << 20,
     host: Host = .{},
+    /// False: the engine only reads programs, see read.sig. It has no
+    /// functions of the language then and must not run anything.
+    library: bool = true,
 };
 
 const stack_values = 512 << 10;
@@ -217,6 +220,8 @@ pub const Vm = struct {
     stack_low: usize = 0,
     native_stack: usize = 0,
     ready: bool = false,
+    /// It only reads programs; what they say need not work here.
+    reads: bool = false,
     rng: u64 = 0,
     syntax: struct { message: [200]u8 = undefined, len: usize = 0, line: u32 = 0, column: u32 = 0 } = .{},
 
@@ -224,7 +229,7 @@ pub const Vm = struct {
 
     /// `vm` must stay where it is, on the thread that called this.
     pub fn init(vm: *Vm, o: Options) error{ OutOfMemory, Broken }!void {
-        vm.* = .{ .host = o.host };
+        vm.* = .{ .host = o.host, .reads = !o.library };
         errdefer vm.deinit();
         try vm.heap.init(o.memory);
         vm.scratch.region = try heap.Region.reserve(o.memory);
@@ -233,7 +238,7 @@ pub const Vm = struct {
         vm.atoms = @as([*]?*String, @ptrCast(@alignCast(vm.atoms_mem[0].base)))[0..atoms_start];
         @memset(vm.atoms, null);
         vm.stack_mem = try heap.Region.reserve(stack_values * 8);
-        try vm.stack_mem.need(stack_values * 8);
+        if (o.library) try vm.stack_mem.need(stack_values * 8);
         vm.stack = @ptrCast(@alignCast(vm.stack_mem.base));
         vm.native_stack = o.native_stack;
         vm.enter();
@@ -254,8 +259,15 @@ pub const Vm = struct {
     pub fn enter(vm: *Vm) void {
         const here = @frameAddress();
         // Values may also lie in frames above, of those who called.
-        vm.stack_top = if (builtin.os.tag == .windows) @intFromPtr(std.os.windows.teb().NtTib.StackBase) else here + 4096;
+        vm.stack_top = here + 4096;
         vm.stack_low = here -| vm.native_stack;
+        if (builtin.os.tag == .windows) {
+            const teb = std.os.windows.teb();
+            vm.stack_top = @intFromPtr(teb.NtTib.StackBase);
+            // (where the thread's stack ends, whatever was asked for)
+            const end: *const usize = @ptrFromInt(@intFromPtr(teb) + 0x1478);
+            vm.stack_low = @max(vm.stack_low, end.* + (128 << 10));
+        }
     }
 
     fn setup(vm: *Vm) Error!void {
@@ -270,7 +282,8 @@ pub const Vm = struct {
         vm.symbols = try vm.bare(null);
         vm.jobs = try vm.newArray(0);
         vm.rejected = try vm.newArray(0);
-        try builtins.install(vm);
+        if (!vm.reads) return builtins.install(vm);
+        inline for (.{ &vm.iter_next, &vm.array_values, &vm.promise_then, &vm.callee }) |o| o.* = vm.global;
     }
 
     // ── Memory ──────────────────────────────────────────────────────────────
@@ -1046,6 +1059,9 @@ pub const Vm = struct {
     // ── Programs ────────────────────────────────────────────────────────────
 
     pub fn compile(vm: *Vm, src: []const u8, name: []const u8, line: u32, kind: parser.Kind, jsx: bool) Error!*val.Code {
+        return vm.compileAs(src, name, line, kind, if (jsx) .jsx else .js);
+    }
+    pub fn compileAs(vm: *Vm, src: []const u8, name: []const u8, line: u32, kind: parser.Kind, lang: parser.Lang) Error!*val.Code {
         const mark = vm.scratch.used;
         defer vm.scratch.used = mark;
         vm.heap.hold += 1;
@@ -1060,7 +1076,8 @@ pub const Vm = struct {
         s.line = line;
         @memcpy(@as([*]u8, @constCast(s.utf8))[0..src.len], src);
         var p = parser.Parser.init(vm, s.utf8[0..src.len]);
-        p.jsx = jsx;
+        p.jsx = lang == .jsx or lang == .tsx;
+        p.ts = lang == .ts or lang == .tsx;
         const made = blk: {
             p.program(kind, false) catch |e| break :blk e;
             if (kind == .module) vm.extra_roots[31] = Value.obj(@import("module.sig").describe(vm, &p) catch |e| break :blk e);

@@ -10,6 +10,8 @@
 //!     defer vm.deinit();
 //!     const v = vm.evaluate("1 + 1", "page", 1, .script) catch |e| …;
 //!     try vm.runJobs(); // promises
+//!
+//! `Reader` looks whether programs can be read, and runs nothing.
 const vm_ = @import("vm.sig");
 pub const heap = @import("heap.sig");
 pub const value = @import("value.sig");
@@ -23,6 +25,10 @@ pub const unicode = @import("unicode");
 pub const builtins = @import("builtins.sig");
 pub const run = @import("run.sig");
 pub const module = @import("module.sig");
+const read = @import("read.sig");
+pub const Reader = read.Reader;
+pub const Mistake = read.Mistake;
+pub const Lang = @import("parser.sig").Lang;
 pub const Vm = vm_.Vm;
 pub const Host = vm_.Host;
 pub const Options = vm_.Options;

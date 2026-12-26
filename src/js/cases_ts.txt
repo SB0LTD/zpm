@@ -1,0 +1,39 @@
+let a: number = 1, b: string | null = null, c!: number[]; c = [1]; a + String(b) + c
+= 1null1
+interface P { readonly x: number; y?: string; [k: string]: unknown; f(a: number): void; new (x: string): P; <T>(a: T): T; get z(): number; "q-r": 1 } type Q<T = {}> = T extends (infer U extends string)[] ? U : { [K in keyof T as `on${string & K}`]-?: T[K] }; declare const nothing: Q<P>; declare function g(a: string): asserts a is "x"; declare module "m" { export const a: `${string}`; } declare global { interface Window { a: 1 } } typeof nothing
+= undefined
+function f(x: string): string; function f(x: number): number; function f(x: any, y?: number, ...z: any[]): any { return [x, y, z.length].join() } f(1) + f("a", 2, 3, 4)
+= 1,,0a,2,2
+const id = <T,>(x: T): T => x, k = <T extends {}>(x?: T) => !x, l = async <T>(x: T): Promise<T> => x; const t = true ? (id) : (k), u = false ? (1) : (a: number): number => a + 1; id(3) + u(4) + String(k()) + typeof t
+= 8truefunction
+let a = 7, b = 1; const v = true ? (a) : b => 2, w = true ? (x: number): number => x : 3, z = [true ? [(x): any => x] : 1]; v + w(1) + z.length
+= 9
+const m = new Map<string, Array<Map<string, number>>>([["a", []]]); const p = [1, 2].map<number>(x => x * 2); let a = 1, b = 2, c = 3; String(m.size) + p + (a < b) + (a < b && b > (c)) + Math.max<number>(1, 2)
+= 12,4truefalse2
+const o = { a: { b: 1 } } as const; const q = (o as any).a!.b satisfies number; let z = <any>q; (z as number) = z! + 1; const s = "5" as unknown as number; (z! as number) + 1 + s
+= 35
+abstract class A<T> { static #n = 0; protected abstract x: T; declare y: string; abstract go(): void; constructor(public readonly a: T, private b = 2, c?: number) { A.#n++; } get sum(): number { return (this.a as any) + this.b; } static count(): number { return A.#n } } class B extends A<number> implements I, J<string> { x = 5; override z?: number; [k: string]: any; constructor(public w: string) { super(3); this.w += "!"; } go(this: B): void {} private async *gen<T>(t: T): AsyncGenerator<T> { yield t } } const b = new B("w"); [b.a, b.sum, b.w, b.x, "y" in b, "z" in b, A.count()].join()
+= 3,5,w!,5,false,true,1
+enum E { A, B = 5, C, D = "d", F = B | 8, G = E.B + 1, H } const enum K { X = "x", Y = X + "y" } enum E { Z = 99 } [E.A, E[6], E.C, E.F, E.G, E.H, E[0], K.Y, Object.keys(K).length, E.Z].join()
+= 0,G,6,13,6,7,A,xy,2,99
+class N { next?: N; v!: number; is(): this is N { return true } } const n: N | undefined = new N; function isS(x: unknown): x is string { return typeof x === "string" } const h = (x: any): asserts x => {}; try { (null as any).x } catch (e: unknown) { var msg = (e as Error).name } n?.next?.next; [isS("a"), msg, n!.v].join()
+= true,TypeError,
+let type = 1, declare = 2, namespace = 3, as = 4, of = 5; type = type + 1; declare; const abstract = { type, get: 1, readonly: 2, async<T>(x: T): T { return x }, set<T>(v: T) { return v } }; type + as + abstract.readonly + abstract.async(1) + abstract.set(2)
+= 11
+namespace T { export interface A {} export type B = new (...a: any[]) => A; namespace U { type C = typeof import("x").y<string>[] } } type F = abstract new () => [a: string, b?: number, ...c: T.A[]]; let f: ((a: number) => void) | null = null, g: (cb: (e: Error | null) => void, { a, b }: { a: 1; b: 2 }) => a is 1 = null!; let t: -1 | 1n | "s" | `a${number}b` | void[] | keyof typeof f = 1 as never; String(f) + g + t
+= nullnull1
+let x = 8 as number / 2, y = x! / 2 / 1; const r = <RegExp>/a\/b/g; type Z = string
+/x/.test("x") + [x, y, r.source].join()
+= true4,2,a\/b
+let o = { f<T>(x: T) { return x }, g: <T>(x: T) => x }; const s = String.raw<string>`a${1}`; let i = 0; for (let k: number = 0; k < 3; k++) i += k; for (const [a, b] of [[1, 2]] as [number, number][]) i += a + b; o?.f<number>(i) + o.g<string>(s)
+= 6a1
+enum X { A = "a", B }
+= SyntaxError: Enum member must have initializer
+@dec class X {}
+= SyntaxError: Decorators are not supported
+namespace N { export const a = 1 }
+= SyntaxError: A namespace with code in it is not supported: use a module
+let x: = 1
+= SyntaxError: Unexpected token '='
+class A { constructor(private a) { } } class B extends A { constructor(private b) { b++; } }
+= SyntaxError: A constructor with parameter properties needs a statement super(..)

@@ -3,6 +3,8 @@ const std = @import("std");
 const page = @import("page.sig");
 const st = @import("style.sig");
 const woff = @import("woff.sig");
+const pdf = @import("pdf.sig");
+const web_text = @import("text.sig");
 const v = @import("vector");
 const js = @import("js");
 
@@ -199,6 +201,20 @@ test "files from outside" {
     turn();
     try said("= field n.txt\n");
 }
+test "TypeScript in files" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load("<script type=module src=/a.ts></script>", "https://page.test/");
+    turn();
+    one.answer(.{ .id = Out.asked, .body = "import { f, type T } from './b';\nimport { U } from './types';\nconst t: T & U = f<number>(2);\nconsole.log(t);" });
+    turn();
+    one.answer(.{ .id = Out.asked, .status = 404 });
+    turn();
+    one.answer(.{ .id = Out.asked, .body = "export type T = number;\nexport const f = <A>(a: A) => a;" });
+    turn();
+    try said("= 2\n");
+}
 const search = @import("search.sig");
 test "words are found across elements and lines, and only what is shown" {
     try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
@@ -258,6 +274,65 @@ test "larger letters, and the page on paper" {
     try std.testing.expect(std.mem.indexOf(u8, b, "/Width 180 /Height 120 ") != null and std.mem.indexOf(u8, b, "/Width 180 /Height 100 ") != null);
     one.evaluate("say()");
     try said("= before\n= after\n= 15px 30px 24px 50 150\n");
+}
+test "words of the paper are text in their own font" {
+    const S = struct {
+        fn be(comptime list: []const u16) [list.len * 2]u8 {
+            var b: [list.len * 2]u8 = undefined;
+            for (list, 0..) |x, i| std.mem.writeInt(u16, b[2 * i ..][0..2], x, .big);
+            return b;
+        }
+    };
+    // A is a square, B is made of A, C is not used
+    const square = [_]u16{ 1, 100, 0, 800, 700, 3, 0, 0x0101, 0x0101, 100, 700, 0, 0xFD44, 0, 0, 700, 0 };
+    var a = js.heap.Arena{ .region = try js.heap.Region.reserve(256 << 20) };
+    defer a.region.release();
+    const font = try pdf.sfnt(&a, &.{
+        .{ "cmap", &S.be(&.{ 0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 67, 0xFFFF, 0, 65, 0xFFFF, 0xFFC0, 1, 0, 0 }) },
+        .{ "glyf", &S.be(&(square ++ [_]u16{ 0xFFFF, 100, 0, 800, 700, 2, 1, 0 } ++ square)) },
+        .{ "head", &S.be(&.{ 1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 800, 800, 0, 8, 2, 0, 0 }) },
+        .{ "hhea", &S.be(&.{ 1, 0, 800, 0xFF38, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4 }) },
+        .{ "hmtx", &S.be(&.{ 500, 0, 1000, 0, 1000, 0, 1000, 0 }) },
+        .{ "loca", &S.be(&.{ 0, 0, 17, 25, 42 }) },
+        .{ "maxp", &S.be(&.{ 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) },
+    });
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    one.addFont(.{ .family = "t", .bytes = font });
+    // The second line lies under something.
+    try one.load("<style>body{margin:0;font:20px/30px t}i{position:absolute;top:30px;left:0;width:100px;height:30px;background:lime}</style><div>AB A</div><div>BBA</div><i></i>", "https://page.test/");
+    turn();
+    const b = one.print(.{ .w = 200, .h = 200, .margin = 10, .dpr = 1 }, &a) orelse return error.NoPdf;
+    // (a blank is half as wide as a letter)
+    for ([_][]const u8{ "/F0 20.000 Tf 0 Tr", "[<00010002>-500<0001>] TJ", " 3 Tr", "[<000200020001>] TJ", "2 beginbfchar\n<0001> <0041>\n<0002> <0042>\n", "/W [1 [1000] 2 [1000] ]" }) |x| {
+        if (std.mem.indexOf(u8, b, x) == null) {
+            std.debug.print("not in the PDF: {s}\n", .{x});
+            return error.NotThere;
+        }
+    }
+    const inflate = @import("inflate");
+    const z = &(try a.alloc(inflate.Inflate, 1))[0];
+    const L = struct {
+        /// What is packed behind `key`.
+        fn bytes(all: []const u8, key: []const u8, how: *inflate.Inflate, to: []u8) ![]const u8 {
+            const at = std.mem.indexOf(u8, all, key) orelse return error.NotThere;
+            const n = std.mem.indexOfPos(u8, all, at, "/Length ").? + 8;
+            const size = try std.fmt.parseInt(usize, all[n..][0..10], 10);
+            how.* = .init();
+            const r = try how.decompress(all[n + 21 ..][2 .. size - 4], to);
+            return to[0..r.out_produced];
+        }
+    };
+    const back = try a.alloc(u8, 1 << 20);
+    // The picture has no words where they are text.
+    const bare = try L.bytes(b, "/Subtype /Image", z, back);
+    for (bare[0 .. 180 * 30 * 3]) |c| try std.testing.expectEqual(@as(u8, 255), c);
+    // The font has what is used, and nothing of the last glyph.
+    const f = web_text.Font{ .family = "", .bytes = try L.bytes(b, "/Length1 ", z, back) };
+    try std.testing.expectEqual(@as(usize, 16), pdf.part(&f, "loca").?.len);
+    try std.testing.expectEqualSlices(u8, S.be(&square)[0..], pdf.part(&f, "glyf").?[0..34]);
+    try std.testing.expectEqual(@as(usize, 36 + 16), pdf.part(&f, "glyf").?.len);
 }
 test "codes, and an end to the words" {
     try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);

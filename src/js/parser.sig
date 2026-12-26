@@ -1,6 +1,7 @@
-//! ECMAScript (2024, and JSX when asked) into a tree of small nodes, with
-//! every name resolved to its variable afterwards. All of it lies in the
-//! engine's scratch memory until the code is made.
+//! ECMAScript (2024, and JSX and TypeScript when asked) into a tree of small
+//! nodes, with every name resolved to its variable afterwards. All of it lies
+//! in the engine's scratch memory until the code is made. Types are read and
+//! dropped; whether they fit is not looked at.
 const std = @import("std");
 const val = @import("value.sig");
 const heap = @import("heap.sig");
@@ -109,6 +110,8 @@ pub const Var = struct {
     kind: Var.Kind,
     scope: u32,
     func: u32,
+    /// Where its name ends, or what lies before the name.
+    pos: u32 = 0,
     /// From here on it is initialised.
     ready: u32 = 0,
     captured: bool = false,
@@ -159,7 +162,9 @@ pub const Func = struct {
 pub const Import = struct { from: *String, name: ?*String, local: ?*String, pos: u32 };
 pub const Export = struct { name: ?*String, local: ?*String, from: ?*String, pos: u32 };
 
+/// `function`: what may stand inside an async function; only to be read.
 pub const Kind = enum { script, module, eval, function };
+pub const Lang = enum { js, jsx, ts, tsx };
 
 pub const Parser = struct {
     vm: *Vm,
@@ -168,6 +173,9 @@ pub const Parser = struct {
     t: lex.Token = .{},
     prev_end: u32 = 0,
     jsx: bool = false,
+    ts: bool = false,
+    /// Only the grammar counts: what cannot be run here passes too.
+    reading: bool = false,
     nodes: heap.List(Node) = .{},
     lists: heap.List(u32) = .{},
     tmp: heap.List(u32) = .{},
@@ -188,12 +196,29 @@ pub const Parser = struct {
     top_await: bool = false,
     is_module: bool = false,
     name_buf: [64]u8 = undefined,
+    /// Tokens read, and the most: reading some again must not go on forever.
+    count: usize = 0,
+    limit: usize,
+    // TypeScript
+    /// In `a ? here : b`: a colon after brackets may be that one.
+    cond: bool = false,
+    /// After `extends` in a type: a question mark is not this type's.
+    no_cond: bool = false,
+    /// In `declare`: things without values and bodies.
+    ambient: bool = false,
+    /// Asked for: a function may be without a body. Told: it was.
+    may_sig: bool = false,
+    no_body: bool = false,
+    /// Parameters of a constructor that are fields too.
+    props: heap.List(*String) = .{},
+    /// Names of interfaces and types.
+    types: heap.List(*String) = .{},
 
     pub const Outer = struct { names: []const Value, strict: bool, method: bool };
     const P = Parser;
 
     pub fn init(vm: *Vm, src: []const u8) Parser {
-        return .{ .vm = vm, .arena = &vm.scratch, .l = .{ .vm = vm, .src = src } };
+        return .{ .vm = vm, .arena = &vm.scratch, .l = .{ .vm = vm, .src = src }, .reading = vm.reads, .limit = 100_000 + 64 * src.len };
     }
     pub inline fn node(p: *const P, i: u32) *Node {
         return &p.nodes.items[i];
@@ -211,7 +236,13 @@ pub const Parser = struct {
     }
     fn next(p: *P) Error!void {
         p.prev_end = p.t.end;
+        p.count += 1;
+        if (p.count > p.limit) return p.l.fail(p.t.start, "Too much nesting", .{});
         p.t = try p.l.next();
+    }
+    /// A word that is none of the language's own.
+    fn word(p: *const P, w: []const u8) bool {
+        return p.t.t == .ident and !p.t.escaped and std.mem.eql(u8, p.l.src[p.t.start..p.t.end], w);
     }
     fn is(p: *const P, t: T) bool {
         return p.t.t == t;
@@ -281,7 +312,7 @@ pub const Parser = struct {
     }
     fn declare(p: *P, name: *String, kind: Var.Kind, scope: u32) Error!u32 {
         const s = &p.scopes.items[scope];
-        const i = try p.vars.add(p.arena, .{ .name = name, .kind = kind, .scope = scope, .func = s.func });
+        const i = try p.vars.add(p.arena, .{ .name = name, .kind = kind, .scope = scope, .func = s.func, .pos = p.prev_end });
         if (s.last == NONE) s.first = i else p.vars.items[s.last].next = i;
         s.last = i;
         return i;
@@ -318,13 +349,13 @@ pub const Parser = struct {
     // ── Programs ────────────────────────────────────────────────────────────
 
     pub fn program(p: *P, kind: Kind, strict: bool) Error!void {
-        _ = try p.funcs.add(p.arena, .{ .parent = NONE, .flags = .{ .strict = strict or kind == .module, .async = kind == .module } });
+        _ = try p.funcs.add(p.arena, .{ .parent = NONE, .flags = .{ .strict = strict or kind == .module, .async = kind == .module or kind == .function, .method = kind == .function } });
         _ = try p.scopes.add(p.arena, .{ .parent = NONE, .func = 0, .kind = .function });
         p.funcs.items[0].scope = 0;
         p.funcs.items[0].is_eval = kind == .eval;
         p.is_module = kind == .module;
         p.shared = kind == .script;
-        p.top_await = kind == .module;
+        p.top_await = kind == .module or kind == .function;
         try p.next();
         const from = p.tmp.n;
         try p.directives(0);
@@ -335,6 +366,7 @@ pub const Parser = struct {
         f.n_body = l[1];
         f.to = @intCast(p.l.src.len);
         try p.resolve();
+        if (p.ts and p.is_module) try p.dropTypes();
     }
 
     fn directives(p: *P, f: u32) Error!void {
@@ -350,9 +382,9 @@ pub const Parser = struct {
         }
     }
 
-    const Save = struct { i: usize, t: lex.Token, prev: u32, nodes: u32, lists: u32, tmp: u32, vars: u32, scopes: u32, funcs: u32, func: u32, scope: u32, depth: u32, last: u32, no_in: bool };
+    const Save = struct { i: usize, t: lex.Token, prev: u32, nodes: u32, lists: u32, tmp: u32, vars: u32, scopes: u32, funcs: u32, func: u32, scope: u32, depth: u32, last: u32, no_in: bool, cond: bool, no_cond: bool, props: u32 };
     fn save(p: *P) Save {
-        return .{ .i = p.l.i, .t = p.t, .prev = p.prev_end, .nodes = p.nodes.n, .lists = p.lists.n, .tmp = p.tmp.n, .vars = p.vars.n, .scopes = p.scopes.n, .funcs = p.funcs.n, .func = p.func, .scope = p.scope, .depth = p.depth, .last = p.scopes.items[p.scope].last, .no_in = p.no_in };
+        return .{ .i = p.l.i, .t = p.t, .prev = p.prev_end, .nodes = p.nodes.n, .lists = p.lists.n, .tmp = p.tmp.n, .vars = p.vars.n, .scopes = p.scopes.n, .funcs = p.funcs.n, .func = p.func, .scope = p.scope, .depth = p.depth, .last = p.scopes.items[p.scope].last, .no_in = p.no_in, .cond = p.cond, .no_cond = p.no_cond, .props = p.props.n };
     }
     fn restore(p: *P, s: Save) void {
         p.l.i = s.i;
@@ -382,6 +414,30 @@ pub const Parser = struct {
         p.scope = s.scope;
         p.depth = s.depth;
         p.no_in = s.no_in;
+        p.cond = s.cond;
+        p.no_cond = s.no_cond;
+        p.props.n = s.props;
+    }
+    /// Goes on here as if what was read since `s` had not been there.
+    fn forget(p: *P, s: Save) void {
+        const i = p.l.i;
+        const t = p.t;
+        const end = p.prev_end;
+        p.restore(s);
+        p.l.i = i;
+        p.t = t;
+        p.prev_end = end;
+    }
+    /// A place to go back to over tokens and types, which leave nothing.
+    const Mark = struct { i: usize, t: lex.Token, prev: u32, depth: u32 };
+    fn mark(p: *const P) Mark {
+        return .{ .i = p.l.i, .t = p.t, .prev = p.prev_end, .depth = p.depth };
+    }
+    fn back(p: *P, m: Mark) void {
+        p.l.i = m.i;
+        p.t = m.t;
+        p.prev_end = m.prev;
+        p.depth = m.depth;
     }
 
     // ── Statements ──────────────────────────────────────────────────────────
@@ -390,7 +446,12 @@ pub const Parser = struct {
         try p.enter();
         defer p.depth -= 1;
         const pos = p.t.start;
+        if (p.ts and p.is(.ident) and !p.t.escaped) if (try p.typeStatement(pos)) |n| return n;
         switch (p.t.t) {
+            .at => {
+                try p.decorators();
+                return p.statement(decls);
+            },
             .lbrace => return p.block(.block),
             .semi => {
                 try p.next();
@@ -556,12 +617,16 @@ pub const Parser = struct {
             const at = p.t.start;
             const first = p.vars.n;
             const target = try p.binding(kind);
+            if (p.ts) {
+                _ = try p.eat(.not);
+                try p.annotation();
+            }
             const last = p.vars.n;
             var value: u32 = NONE;
             if (try p.eat(.assign)) {
                 value = try p.assignment();
                 p.nameIt(value, target);
-            } else if (!p.no_in or !(p.isKw(.of) or p.isKw(.in))) {
+            } else if (!p.ambient and (!p.no_in or !(p.isKw(.of) or p.isKw(.in)))) {
                 if (kind == .@"const") return p.l.fail(p.t.start, "Missing initializer in const declaration", .{});
                 if (p.node(target).k != .ident) return p.l.fail(p.t.start, "Missing initializer in destructuring declaration", .{});
             }
@@ -649,6 +714,7 @@ pub const Parser = struct {
     }
 
     fn funcStatement(p: *P, async: bool, pos: u32) Error!u32 {
+        const before = p.save();
         try p.next();
         const gen = try p.eat(.mul);
         if (!p.is(.ident)) return p.unexpected();
@@ -659,7 +725,9 @@ pub const Parser = struct {
         const v = try p.declare(name, if (top) .@"var" else .func, p.scope);
         // Outside strict code the name is seen in the whole function too.
         if (!top and !p.cur().flags.strict) _ = try p.declareAs(name, .@"var");
+        p.may_sig = p.ts;
         const f = try p.function(.{ .async = async, .generator = gen }, pos, Value.str(name), false);
+        if (p.no_body) return p.gone(before, pos);
         p.vars.items[v].of = f;
         const id = try p.ident(name, at);
         return p.add(.{ .k = .func_decl, .a = f, .b = id, .flag = top, .pos = pos });
@@ -758,6 +826,7 @@ pub const Parser = struct {
             n.x = s;
             if (try p.eat(.lparen)) {
                 n.b = try p.binding(.@"catch");
+                if (p.ts) try p.annotation();
                 try p.want(.rparen);
             }
             n.c = try p.block(.block);
@@ -791,6 +860,18 @@ pub const Parser = struct {
         const first = p.imports.n;
         const none = try p.add(.{ .k = .empty, .pos = pos });
         const nobody = p.vm.empty;
+        if (p.ts and p.word("type")) {
+            const s = p.save();
+            try p.next();
+            if (p.is(.lbrace) or p.is(.mul) or (p.is(.ident) and !p.isKw(.from))) {
+                p.ts = false;
+                defer p.ts = true;
+                _ = try p.importStatement(pos);
+                p.imports.n = first;
+                return p.gone(s, pos);
+            }
+            p.restore(s);
+        }
         if (p.is(.string)) {
             const from = try p.moduleName();
             _ = try p.imports.add(p.arena, .{ .from = from, .name = null, .local = null, .pos = pos });
@@ -801,6 +882,13 @@ pub const Parser = struct {
             const name = p.t.v.asStr();
             try p.next();
             _ = try p.declare(name, .import, 0);
+            if (p.ts and p.is(.assign)) {
+                if (!p.reading) return p.l.fail(pos, "import .. = is not supported: use import .. from", .{});
+                try p.next();
+                _ = try p.expression();
+                try p.semicolon();
+                return none;
+            }
             _ = try p.imports.add(p.arena, .{ .from = nobody, .name = try p.atom("default"), .local = name, .pos = pos });
             if (try p.eat(.comma)) {} else {
                 try p.importEnd(first);
@@ -816,13 +904,26 @@ pub const Parser = struct {
             _ = try p.imports.add(p.arena, .{ .from = nobody, .name = try p.atom("*"), .local = name, .pos = pos });
         } else {
             try p.want(.lbrace);
+            var only_types = false;
             while (!try p.eat(.rbrace)) {
+                const drop = try p.typeWord();
+                only_types = only_types or drop;
                 const name = try p.exportName();
                 var local = name;
                 if (try p.eatKw(.as)) local = try p.exportName();
+                if (drop) {
+                    if (!p.is(.rbrace)) try p.want(.comma);
+                    continue;
+                }
                 _ = try p.declare(local, .import, 0);
                 _ = try p.imports.add(p.arena, .{ .from = nobody, .name = name, .local = local, .pos = pos });
                 if (!p.is(.rbrace)) try p.want(.comma);
+            }
+            if (only_types and p.imports.n == first) {
+                try p.wantKw(.from);
+                _ = try p.moduleName();
+                try p.semicolon();
+                return none;
             }
         }
         try p.importEnd(first);
@@ -839,18 +940,48 @@ pub const Parser = struct {
         const pos = p.t.start;
         try p.next();
         const none = try p.add(.{ .k = .empty, .pos = pos });
+        var only_types = false;
+        if (p.ts) {
+            const m = p.mark();
+            if (p.word("type")) {
+                try p.next();
+                only_types = p.is(.mul) or p.is(.lbrace);
+                if (!only_types) p.back(m);
+            } else if (p.isKw(.as)) {
+                // export as namespace X
+                try p.next();
+                try p.next();
+                if (!p.is(.ident)) return p.unexpected();
+                try p.next();
+                try p.semicolon();
+                return none;
+            } else if (p.is(.assign) or p.isKw(.import)) {
+                if (!p.reading) return p.l.fail(pos, "This kind of export is not supported: use export default or export {{ .. }}", .{});
+                if (try p.eatKw(.import)) return p.importStatement(pos);
+                try p.next();
+                _ = try p.expression();
+                try p.semicolon();
+                return none;
+            }
+        }
         if (try p.eat(.mul)) {
             const name = if (try p.eatKw(.as)) try p.exportName() else null;
             try p.wantKw(.from);
-            _ = try p.exports.add(p.arena, .{ .name = name, .local = null, .from = try p.moduleName(), .pos = pos });
+            const from = try p.moduleName();
+            if (!only_types) _ = try p.exports.add(p.arena, .{ .name = name, .local = null, .from = from, .pos = pos });
             try p.semicolon();
             return none;
         }
         if (try p.eat(.lbrace)) {
             const first = p.exports.n;
             while (!try p.eat(.rbrace)) {
+                const drop = only_types or try p.typeWord();
                 const local = try p.exportName();
                 const name = if (try p.eatKw(.as)) try p.exportName() else local;
+                if (drop) {
+                    if (!p.is(.rbrace)) try p.want(.comma);
+                    continue;
+                }
                 _ = try p.exports.add(p.arena, .{ .name = name, .local = local, .from = null, .pos = pos });
                 if (!p.is(.rbrace)) try p.want(.comma);
             }
@@ -862,6 +993,8 @@ pub const Parser = struct {
             return none;
         }
         if (try p.eatKw(.default)) {
+            if (p.ts and p.word("interface")) return p.statement(true);
+            if (p.ts and p.word("abstract")) try p.next();
             const star = try p.atom("*default*");
             const at = p.t.start;
             var value: u32 = undefined;
@@ -881,6 +1014,7 @@ pub const Parser = struct {
                     plain = false;
                     local = name.asStr();
                     value = try p.statement(true);
+                    if (p.node(value).k == .empty) return value;
                 }
             }
             if (plain) {
@@ -919,6 +1053,8 @@ pub const Parser = struct {
     fn function(p: *P, flags0: val.CodeFlags, from: u32, name: Value, own_name: bool) Error!u32 {
         var flags = flags0;
         flags.strict = p.cur().flags.strict or flags.strict;
+        const may_sig = p.may_sig;
+        p.may_sig = false;
         var outer: u32 = NONE;
         if (own_name) {
             outer = try p.open(.name);
@@ -931,11 +1067,20 @@ pub const Parser = struct {
         }
         p.funcs.items[f].name = name;
         const no_in = p.no_in;
+        const cond = p.cond;
+        const first = p.props.n;
         p.no_in = false;
+        p.cond = false;
+        if (p.ts and p.isAngle()) try p.typeParams();
         try p.want(.lparen);
         try p.params(f, .rparen);
-        try p.body(f);
+        if (p.ts and try p.eat(.colon)) try p.returnType();
+        const props = p.props.items[first..p.props.n];
+        if (props.len > 0 and !flags.class) return p.l.fail(from, "A parameter property is only allowed in a constructor", .{});
+        if (may_sig and !p.is(.lbrace)) p.no_body = true else try p.body(f, props);
+        p.props.n = first;
         p.no_in = no_in;
+        p.cond = cond;
         p.closeFunc(f);
         if (own_name) p.close(outer);
         return f;
@@ -946,16 +1091,35 @@ pub const Parser = struct {
         var simple = true;
         var counting = true;
         while (!p.is(end)) {
+            try p.decorators();
+            const field = p.ts and try p.paramWords();
+            if (p.ts and p.tmp.n == from and p.isKw(.this)) {
+                try p.next();
+                try p.annotation();
+                if (!p.is(end)) try p.want(.comma);
+                continue;
+            }
             const pos = p.t.start;
             const first = p.vars.n;
             const i = p.tmp.n - from;
             if (try p.eat(.ellipsis)) {
-                try p.push(try p.add(.{ .k = .pat_rest, .a = try p.binding(.param), .pos = pos }));
+                const rest = try p.binding(.param);
+                if (p.ts) try p.annotation();
+                try p.push(try p.add(.{ .k = .pat_rest, .a = rest, .pos = pos }));
                 simple = false;
                 if (!p.is(end)) return p.l.fail(p.t.start, "Rest parameter must be last formal parameter", .{});
                 break;
             }
-            const b = try p.bindingDefault(.param);
+            const target = try p.binding(.param);
+            if (p.ts) {
+                _ = try p.eat(.question);
+                try p.annotation();
+                if (field) {
+                    if (p.node(target).k != .ident) return p.l.fail(pos, "A parameter property needs a name", .{});
+                    _ = try p.props.add(p.arena, p.node(target).v.asStr());
+                }
+            }
+            const b = if (try p.eat(.assign)) try p.withDefault(target, pos) else target;
             const n = p.node(b);
             const direct = n.k == .ident or (n.k == .pat_default and p.node(n.a).k == .ident);
             if (direct) p.vars.items[first].of = i;
@@ -973,15 +1137,25 @@ pub const Parser = struct {
         x.length = length;
         x.flags.simple_params = simple;
     }
-    fn body(p: *P, f: u32) Error!void {
+    /// `props`: parameters that are fields too.
+    fn body(p: *P, f: u32, props: []const *String) Error!void {
         const from = p.tmp.n;
         if (!p.is(.lbrace)) return p.unexpected();
         try p.next();
         try p.directives(f);
+        const derived = p.funcs.items[f].flags.derived;
+        var left = props.len > 0 and derived;
+        if (props.len > 0 and !derived) try p.setProps(props);
         while (!p.is(.rbrace)) {
             if (p.is(.eof)) return p.unexpected();
-            try p.push(try p.statement(true));
+            const s = try p.statement(true);
+            try p.push(s);
+            if (left and p.node(s).k == .expr and p.node(p.node(s).a).k == .super_call) {
+                try p.setProps(props);
+                left = false;
+            }
         }
+        if (left) return p.l.fail(p.t.start, "A constructor with parameter properties needs a statement super(..)", .{});
         const l = try p.pop(from);
         const x = &p.funcs.items[f];
         x.body = l[0];
@@ -991,6 +1165,16 @@ pub const Parser = struct {
         if (x.flags.derived) _ = try p.ident(p.vm.a.this, p.t.start);
         // (the token after the brace may be a slash that divides)
         try p.next();
+    }
+
+    /// this.a = a
+    fn setProps(p: *P, props: []const *String) Error!void {
+        const pos = p.t.start;
+        for (props) |name| {
+            const this = try p.ident(p.vm.a.this, pos);
+            const m = try p.add(.{ .k = .member, .a = this, .v = Value.str(name), .pos = pos });
+            try p.pushSet(m, try p.ident(name, pos));
+        }
     }
 
     fn funcExpr(p: *P, async: bool, pos: u32) Error!u32 {
@@ -1011,7 +1195,11 @@ pub const Parser = struct {
         const msg = p.l.message_len;
         const f = try p.openFunc(.{ .arrow = true, .async = async, .strict = p.cur().flags.strict }, pos);
         const no_in = p.no_in;
+        const cond = p.cond;
+        const props = p.props.n;
+        p.cond = false;
         ok: {
+            var typed = false;
             if (p.is(.ident)) {
                 const b = p.binding(.param) catch |e| if (e == error.Syntax) break :ok else return e;
                 p.vars.items[p.vars.n - 1].of = 0;
@@ -1027,18 +1215,27 @@ pub const Parser = struct {
                 if (!try p.eat(.lparen)) break :ok;
                 p.params(f, .rparen) catch |e| if (e == error.Syntax) break :ok else return e;
                 p.no_in = no_in;
+                if (p.ts and p.is(.colon)) {
+                    typed = true;
+                    try p.next();
+                    p.returnType() catch |e| if (e == error.Syntax) break :ok else return e;
+                }
+                if (p.props.n != props) break :ok;
             }
             if (!p.is(.arrow) or p.t.nl) break :ok;
             // `=>` and then a slash is a regular expression: the parser reads it.
             try p.next();
             if (p.is(.lbrace)) {
                 p.no_in = false;
-                try p.body(f);
+                try p.body(f, &.{});
                 p.no_in = no_in;
             } else {
                 const e = try p.assignment();
                 p.funcs.items[f].expr = e;
             }
+            // a ? (b) : c => d
+            if (typed and cond and !p.is(.colon)) break :ok;
+            p.cond = cond;
             const to = p.funcs.items[f].to;
             p.closeFunc(f);
             if (to != 0) p.funcs.items[f].to = to;
@@ -1055,20 +1252,22 @@ pub const Parser = struct {
         const strict = p.cur().flags.strict;
         p.cur().flags.strict = true;
         const s = try p.open(.block);
-        if (p.is(.ident) and !p.isKw(.extends) and !p.t.kw.reserved()) {
+        if (p.is(.ident) and !p.isKw(.extends) and !p.t.kw.reserved() and !(p.ts and p.word("implements"))) {
             const at = p.t.start;
             const v = try p.declare(p.t.v.asStr(), .@"const", s);
             p.vars.items[v].check = true;
             name = try p.ident(p.t.v.asStr(), at);
             try p.next();
         }
+        if (p.ts and p.isAngle()) try p.typeParams();
         const base = if (try p.eatKw(.extends)) try p.leftSide() else NONE;
+        if (p.ts and p.word("implements")) try p.typeNames();
         try p.want(.lbrace);
         const from = p.tmp.n;
         while (!try p.eat(.rbrace)) {
             if (try p.eat(.semi)) continue;
             if (p.is(.eof)) return p.unexpected();
-            try p.push(try p.classMember(base != NONE));
+            if (try p.classMember(base != NONE)) |m| try p.push(m);
         }
         const l = try p.pop(from);
         p.close(s);
@@ -1079,12 +1278,17 @@ pub const Parser = struct {
     fn keyFollows(p: *const P) bool {
         return switch (p.t.t) {
             .lparen, .assign, .semi, .rbrace, .comma, .colon, .eof => false,
+            .lt, .question, .not => !p.ts,
             else => true,
         };
     }
 
-    fn classMember(p: *P, derived: bool) Error!u32 {
+    /// Null: one that is only there for the types.
+    fn classMember(p: *P, derived: bool) Error!?u32 {
+        const before = p.save();
+        try p.decorators();
         const pos = p.t.start;
+        var drop = p.ts and try p.memberWords();
         var n = Node{ .k = .member_def, .op = @intFromEnum(PropOp.method), .pos = pos };
         var flags = val.CodeFlags{ .method = true, .strict = true };
         // Words that may be names or say something.
@@ -1093,14 +1297,32 @@ pub const Parser = struct {
             try p.next();
             if (p.is(.lbrace)) {
                 const f = try p.openFunc(flags, pos);
-                try p.body(f);
+                try p.body(f, &.{});
                 p.closeFunc(f);
                 n.op = @intFromEnum(PropOp.static_block);
                 n.flag = true;
                 n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
-                return p.add(n);
+                return try p.add(n);
             }
             if (p.keyFollows()) n.flag = true else p.restore(s);
+        }
+        if (p.ts) {
+            if (n.flag and try p.memberWords()) drop = true;
+            if (p.is(.lbracket)) {
+                // [key: string]: T
+                const m = p.mark();
+                try p.next();
+                if (p.is(.ident)) try p.next();
+                if (p.is(.colon)) {
+                    try p.annotation();
+                    try p.want(.rbracket);
+                    try p.annotation();
+                    try p.semicolon();
+                    p.forget(before);
+                    return null;
+                }
+                p.back(m);
+            }
         }
         if (p.isKw(.async)) {
             const s = p.save();
@@ -1124,19 +1346,28 @@ pub const Parser = struct {
             n.a = try p.ident(name, pos);
             try p.next();
         } else n.a = try p.propKey(&n.computed);
-        if (p.is(.lparen)) {
+        if (p.ts and (p.is(.question) or p.is(.not))) try p.next();
+        if (p.is(.lparen) or (p.ts and p.isAngle())) {
             const is_ctor = !n.flag and !n.computed and n.op == @intFromEnum(PropOp.method) and key_token.t != .private and
                 key_token.v.isString() and key_token.v.asStr() == p.vm.a.constructor;
             if (is_ctor) {
                 flags.class = true;
                 flags.derived = derived;
             }
+            p.may_sig = p.ts;
             const f = try p.function(flags, pos, if (n.computed or is_ctor) Value.undef else p.node(n.a).v, false);
+            if (p.no_body or drop) {
+                if (p.no_body) try p.semicolon();
+                p.no_body = false;
+                p.forget(before);
+                return null;
+            }
             n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
-            return p.add(n);
+            return try p.add(n);
         }
         if (n.op != @intFromEnum(PropOp.method) or flags.async or flags.generator) return p.unexpected();
         n.op = @intFromEnum(PropOp.field);
+        if (p.ts) try p.annotation();
         if (try p.eat(.assign)) {
             const f = try p.openFunc(flags, p.t.start);
             const e = try p.assignment();
@@ -1146,7 +1377,11 @@ pub const Parser = struct {
             n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
         }
         try p.semicolon();
-        return p.add(n);
+        if (drop) {
+            p.forget(before);
+            return null;
+        }
+        return try p.add(n);
     }
 
     // ── Expressions ─────────────────────────────────────────────────────────
@@ -1198,6 +1433,8 @@ pub const Parser = struct {
                 try p.next();
                 if (!p.t.nl and (p.is(.lparen) or (p.is(.ident) and !p.t.kw.reserved()))) {
                     if (try p.arrow(true, pos)) |a| return a;
+                } else if (p.ts and !p.t.nl and p.isAngle()) {
+                    if (try p.genericArrow(true, pos)) |a| return a;
                 }
                 p.restore(s);
             }
@@ -1209,6 +1446,8 @@ pub const Parser = struct {
             }
         } else if (p.is(.lparen)) {
             if (try p.arrow(false, pos)) |a| return a;
+        } else if (p.ts and p.is(.lt)) {
+            if (try p.genericArrow(false, pos)) |a| return a;
         }
         const left = try p.conditional();
         const op = p.t.t;
@@ -1282,9 +1521,12 @@ pub const Parser = struct {
         if (!p.is(.question)) return test_;
         try p.next();
         const no_in = p.no_in;
+        const cond = p.cond;
         p.no_in = false;
+        p.cond = p.ts;
         const a = try p.assignment();
         p.no_in = no_in;
+        p.cond = cond;
         try p.want(.colon);
         const b = try p.assignment();
         return p.add(.{ .k = .cond, .a = test_, .b = a, .c = b, .pos = pos });
@@ -1323,6 +1565,11 @@ pub const Parser = struct {
             left = try p.add(.{ .k = .private_in, .a = id, .b = try p.binary(9), .pos = pos });
         } else left = try p.unary();
         while (true) {
+            if (p.ts and min < 8 and !p.t.nl and (p.isKw(.as) or p.word("satisfies"))) {
+                try p.next();
+                if (!try p.eatKw(.@"const")) try p.ty();
+                continue;
+            }
             const pr = p.precedence();
             if (pr == 0 or pr <= min) return left;
             const op: u8 = if (p.t.t == .ident) (if (p.isKw(.in)) op_in else op_instanceof) else @intFromEnum(p.t.t);
@@ -1348,6 +1595,14 @@ pub const Parser = struct {
             .add => .plus,
             .not => .not,
             .tilde => .tilde,
+            .lt => if (p.ts and !p.jsx) {
+                // <T>value
+                try p.openAngle();
+                if (!try p.eatKw(.@"const")) try p.ty();
+                try p.closeAngle();
+                try p.after();
+                return p.unary();
+            } else return p.postfix(),
             .inc, .dec => {
                 const op = p.t.t;
                 try p.next();
@@ -1407,8 +1662,11 @@ pub const Parser = struct {
 
     fn args(p: *P) Error![2]u32 {
         const no_in = p.no_in;
+        const cond = p.cond;
         p.no_in = false;
+        p.cond = false;
         defer p.no_in = no_in;
+        defer p.cond = cond;
         const from = p.tmp.n;
         while (!p.is(.rparen)) {
             const pos = p.t.start;
@@ -1466,6 +1724,7 @@ pub const Parser = struct {
                 const opt = p.is(.qdot);
                 chain = chain or opt;
                 try p.next();
+                if (opt and p.ts and p.isAngle()) try p.typeArgs();
                 if (opt and p.is(.lparen)) {
                     try p.next();
                     const l = try p.args();
@@ -1487,6 +1746,9 @@ pub const Parser = struct {
                 e = try p.add(.{ .k = .call, .a = e, .b = l[0], .c = l[1], .d = p.scope, .pos = pos });
             },
             .template => e = try p.tagged(e, pos),
+            // a! and a<T>
+            .not => if (p.ts and !p.t.nl) try p.next() else break,
+            .lt, .shl => if (!p.ts or !try p.callTypes()) break,
             else => break,
         };
         if (chain) e = try p.add(.{ .k = .chain, .a = e, .pos = pos });
@@ -1506,9 +1768,12 @@ pub const Parser = struct {
     fn indexed(p: *P, e: u32, opt: bool, pos: u32) Error!u32 {
         try p.next();
         const no_in = p.no_in;
+        const cond = p.cond;
         p.no_in = false;
+        p.cond = false;
         const i = try p.expression();
         p.no_in = no_in;
+        p.cond = cond;
         try p.want(.rbracket);
         const n = p.node(i);
         // a["name"] is a.name
@@ -1545,6 +1810,8 @@ pub const Parser = struct {
             },
             .lbracket => e = try p.indexed(e, false, pos),
             .template => e = try p.tagged(e, pos),
+            .not => if (p.ts and !p.t.nl) try p.next() else break,
+            .lt, .shl => if (!p.ts or !try p.callTypes()) break,
             else => break,
         };
         var l = [2]u32{ 0, 0 };
@@ -1651,9 +1918,12 @@ pub const Parser = struct {
             .lparen => {
                 try p.next();
                 const no_in = p.no_in;
+                const cond = p.cond;
                 p.no_in = false;
+                p.cond = false;
                 const e = try p.expression();
                 p.no_in = no_in;
+                p.cond = cond;
                 try p.want(.rparen);
                 p.node(e).paren = true;
                 return e;
@@ -1661,8 +1931,11 @@ pub const Parser = struct {
             .lbracket => {
                 try p.next();
                 const no_in = p.no_in;
+                const cond = p.cond;
                 p.no_in = false;
+                p.cond = false;
                 defer p.no_in = no_in;
+                defer p.cond = cond;
                 const from = p.tmp.n;
                 while (!p.is(.rbracket)) {
                     if (try p.eat(.comma)) {
@@ -1686,7 +1959,11 @@ pub const Parser = struct {
                 try p.next();
                 return e;
             },
-            .at => return p.l.fail(pos, "Decorators are not supported", .{}),
+            .at => {
+                try p.decorators();
+                if (!p.isKw(.class)) return p.unexpected();
+                return p.primary();
+            },
             else => {},
         }
         return p.unexpected();
@@ -1727,8 +2004,11 @@ pub const Parser = struct {
         const pos = p.t.start;
         try p.want(.lbrace);
         const no_in = p.no_in;
+        const cond = p.cond;
         p.no_in = false;
+        p.cond = false;
         defer p.no_in = no_in;
+        defer p.cond = cond;
         const from = p.tmp.n;
         while (!p.is(.rbrace)) {
             try p.push(try p.property());
@@ -1755,14 +2035,14 @@ pub const Parser = struct {
         if (try p.eat(.mul)) flags.generator = true;
         var op: PropOp = .method;
         if (!flags.async and !flags.generator and (p.isKw(.get) or p.isKw(.set))) {
-            const word: PropOp = if (p.isKw(.get)) .get else .set;
+            const kind: PropOp = if (p.isKw(.get)) .get else .set;
             const s = p.save();
             try p.next();
-            if (p.keyFollows()) op = word else p.restore(s);
+            if (p.keyFollows()) op = kind else p.restore(s);
         }
         const name = p.t;
         n.a = try p.propKey(&n.computed);
-        if (p.is(.lparen)) {
+        if (p.is(.lparen) or (p.ts and p.isAngle())) {
             n.op = @intFromEnum(op);
             const f = try p.function(flags, pos, if (n.computed) Value.undef else p.node(n.a).v, false);
             n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
@@ -1808,6 +2088,9 @@ pub const Parser = struct {
     /// An expression in braces; `l.i` is behind the opening one, afterwards
     /// behind the closing one.
     fn jsxHole(p: *P) Error!u32 {
+        const cond = p.cond;
+        p.cond = false;
+        defer p.cond = cond;
         try p.next();
         if (p.is(.rbrace)) return NONE;
         const spread = try p.eat(.ellipsis);
@@ -1839,6 +2122,10 @@ pub const Parser = struct {
             type_ = try p.add(.{ .k = .value, .v = Value.str(try p.atom(tag)), .pos = pos });
         } else type_ = try p.ident(try p.atom(tag), pos);
         try p.push(type_);
+        if (p.ts and p.jsxChar() == '<') {
+            try p.next();
+            try p.typeList();
+        }
         // Attributes
         const first = p.tmp.n;
         while (true) {
@@ -1967,6 +2254,655 @@ pub const Parser = struct {
         return if (any) try b.done() else null;
     }
 
+    // ── TypeScript ──────────────────────────────────────────────────────────
+
+    /// An empty statement in the place of what was read since `s`.
+    fn gone(p: *P, s: Save, pos: u32) Error!u32 {
+        if (p.no_body) try p.semicolon();
+        p.no_body = false;
+        p.forget(s);
+        return p.add(.{ .k = .empty, .pos = pos });
+    }
+    /// : T
+    fn annotation(p: *P) Error!void {
+        if (try p.eat(.colon)) try p.ty();
+    }
+    fn decorators(p: *P) Error!void {
+        while (p.is(.at)) {
+            if (!p.reading) return p.l.fail(p.t.start, "Decorators are not supported", .{});
+            try p.next();
+            _ = try p.leftSide();
+        }
+    }
+    /// At `type` before a name in braces: reads it, true.
+    fn typeWord(p: *P) Error!bool {
+        if (!p.ts or !p.word("type")) return false;
+        const m = p.mark();
+        try p.next();
+        if ((p.is(.ident) and !p.isKw(.as)) or p.is(.string)) return true;
+        p.back(m);
+        return false;
+    }
+    fn oneOf(p: *const P, words: []const []const u8) bool {
+        for (words) |w| if (p.word(w)) return true;
+        return false;
+    }
+    /// public and the like before a member; true: it is only declared.
+    fn memberWords(p: *P) Error!bool {
+        var drop = false;
+        while (true) {
+            const quiet = p.oneOf(&.{ "abstract", "declare" });
+            if (!quiet and !p.oneOf(&.{ "public", "private", "protected", "readonly", "override" })) return drop;
+            const m = p.mark();
+            try p.next();
+            if (!p.keyFollows()) {
+                p.back(m);
+                return drop;
+            }
+            drop = drop or quiet;
+        }
+    }
+    /// The same before a parameter; true: it is a field, too.
+    fn paramWords(p: *P) Error!bool {
+        var field = false;
+        while (p.oneOf(&.{ "public", "private", "protected", "readonly", "override" })) {
+            const m = p.mark();
+            try p.next();
+            if (!p.is(.ident) and !p.is(.lbrace) and !p.is(.lbracket)) {
+                p.back(m);
+                break;
+            }
+            field = true;
+        }
+        return field;
+    }
+
+    /// A statement that JavaScript does not have; null when it is none.
+    fn typeStatement(p: *P, pos: u32) Error!?u32 {
+        const first = p.t.kw;
+        if (first == .none) {
+            if (!p.oneOf(&.{ "type", "interface", "declare", "abstract", "namespace", "module" })) return null;
+        } else if (first != .@"enum" and first != .@"const") return null;
+        const before = p.save();
+        const m = p.mark();
+        const was = p.l.src[p.t.start..p.t.end];
+        try p.next();
+        if (first == .@"enum") return try p.enumeration(pos);
+        if (first == .@"const") {
+            if (try p.eatKw(.@"enum")) return try p.enumeration(pos);
+            p.back(m);
+            return null;
+        }
+        const named = p.is(.ident) and !p.t.nl and !p.t.kw.reserved();
+        switch (was[0]) {
+            't', 'i' => if (named) {
+                const name = p.t.v.asStr();
+                try p.next();
+                if (was[0] == 'i' or p.is(.assign) or p.isAngle()) {
+                    _ = try p.types.add(p.arena, name);
+                    if (p.isAngle()) try p.typeParams();
+                    if (was[0] == 'i') {
+                        if (p.isKw(.extends)) try p.typeNames();
+                        if (!p.is(.lbrace)) return p.unexpected();
+                        try p.typeMembers();
+                    } else {
+                        try p.want(.assign);
+                        try p.ty();
+                        try p.semicolon();
+                    }
+                    return try p.gone(before, pos);
+                }
+            },
+            'a' => if (p.isKw(.class) and !p.t.nl) return try p.statement(true),
+            'd' => if (!p.t.nl) {
+                if (p.oneOf(&.{ "global", "namespace", "module" })) {
+                    while (!p.is(.lbrace) and !p.is(.semi) and !p.is(.eof)) try p.next();
+                    if (p.is(.lbrace)) try p.skipBlock() else try p.semicolon();
+                    return try p.gone(before, pos);
+                }
+                if (p.oneOf(&.{ "const", "let", "var", "function", "async", "class", "abstract", "enum", "type", "interface" })) {
+                    const ambient = p.ambient;
+                    p.ambient = true;
+                    defer p.ambient = ambient;
+                    _ = try p.statement(true);
+                    return try p.gone(before, pos);
+                }
+            },
+            else => if (named or (was[0] == 'm' and p.is(.string) and !p.t.nl)) {
+                try p.next();
+                while (try p.eat(.dot)) try p.next();
+                if (p.is(.lbrace)) return try p.namespace(before, pos);
+            },
+        }
+        p.back(m);
+        return null;
+    }
+    /// One with nothing but types in it leaves nothing.
+    fn namespace(p: *P, before: Save, pos: u32) Error!u32 {
+        try p.next();
+        _ = try p.open(.block);
+        while (!p.is(.rbrace)) {
+            if (p.is(.eof)) return p.unexpected();
+            _ = try p.eatKw(.@"export");
+            const s = try p.statement(true);
+            if (p.node(s).k != .empty and !p.reading) return p.l.fail(pos, "A namespace with code in it is not supported: use a module", .{});
+        }
+        try p.next();
+        return p.gone(before, pos);
+    }
+    fn skipBlock(p: *P) Error!void {
+        try p.enter();
+        defer p.depth -= 1;
+        try p.next();
+        while (!p.is(.rbrace)) switch (p.t.t) {
+            .lbrace => try p.skipBlock(),
+            .template => try p.typeOperand(),
+            .eof => return p.unexpected(),
+            else => try p.next(),
+        };
+        try p.next();
+    }
+
+    /// At the name of an enum. It becomes
+    /// var E = ((E) => { E = { ...E }; const A = 0; E["A"] = A; E[A] = "A"; ..; return E; })(E);
+    fn enumeration(p: *P, pos: u32) Error!u32 {
+        if (!p.is(.ident) or p.t.kw.reserved()) return p.unexpected();
+        const name = p.t.v.asStr();
+        const at = p.t.start;
+        try p.next();
+        _ = try p.declareAs(name, .@"var");
+        const target = try p.ident(name, at);
+        const from = p.tmp.n;
+        const f = try p.openFunc(.{ .arrow = true, .strict = p.cur().flags.strict, .simple_params = true }, pos);
+        const own = try p.declare(name, .param, p.scope);
+        p.vars.items[own].of = 0;
+        try p.push(try p.ident(name, at));
+        const params_ = try p.pop(from);
+        const x = &p.funcs.items[f];
+        x.params = params_[0];
+        x.n_params = 1;
+        x.length = 1;
+        try p.push(try p.add(.{ .k = .prop, .op = @intFromEnum(PropOp.spread), .b = try p.ident(name, at), .pos = at }));
+        const copy = try p.pop(from);
+        try p.pushSet(try p.ident(name, at), try p.add(.{ .k = .object, .a = copy[0], .b = copy[1], .pos = at }));
+        try p.want(.lbrace);
+        var texts: heap.List(*String) = .{};
+        // The number of the member before, when it is known now.
+        var last: ?f64 = -1;
+        var prev: ?*String = null;
+        while (!p.is(.rbrace)) {
+            const here = p.t.start;
+            if (!p.is(.ident) and !p.is(.string)) return p.unexpected();
+            const key = try strings.intern(p.vm, p.t.v.asStr());
+            try p.next();
+            var value: u32 = undefined;
+            var text = false;
+            if (try p.eat(.assign)) {
+                value = try p.assignment();
+                const n = p.node(value);
+                last = if (n.k == .value and n.v.isNumber()) n.v.asNum() else null;
+                text = p.isText(value, texts.slice());
+                if (text) _ = try texts.add(p.arena, key);
+            } else if (last) |n| {
+                last = n + 1;
+                value = try p.add(.{ .k = .value, .v = Value.num(n + 1), .pos = here });
+            } else {
+                for (texts.slice()) |t| if (t == prev.?) return p.l.fail(here, "Enum member must have initializer", .{});
+                const a = try p.ident(prev.?, here);
+                const one = try p.add(.{ .k = .value, .v = Value.int(1), .pos = here });
+                value = try p.add(.{ .k = .binary, .op = @intFromEnum(T.add), .a = a, .b = one, .pos = here });
+            }
+            prev = key;
+            const end = p.prev_end;
+            if (key != name) {
+                const id = try p.ident(key, here);
+                const v = try p.declare(key, .@"const", p.scope);
+                p.vars.items[v].pos = here;
+                p.vars.items[v].ready = end;
+                const m = p.tmp.n;
+                try p.push(try p.add(.{ .k = .decl, .a = id, .b = value, .pos = here }));
+                const l = try p.pop(m);
+                try p.push(try p.add(.{ .k = .vars, .op = @intFromEnum(Var.Kind.@"const"), .a = l[0], .b = l[1], .pos = here }));
+                value = try p.ident(key, end);
+            }
+            const word_ = try p.add(.{ .k = .value, .v = Value.str(key), .pos = here });
+            const place = try p.add(.{ .k = .index, .a = try p.ident(name, end), .b = word_, .pos = here });
+            try p.pushSet(place, value);
+            if (!text and key != name) {
+                const back_ = try p.add(.{ .k = .index, .a = try p.ident(name, end), .b = try p.ident(key, end), .pos = here });
+                try p.pushSet(back_, word_);
+            }
+            if (!p.is(.rbrace)) try p.want(.comma);
+        }
+        try p.push(try p.add(.{ .k = .@"return", .a = try p.ident(name, p.t.start), .pos = pos }));
+        const l = try p.pop(from);
+        p.funcs.items[f].body = l[0];
+        p.funcs.items[f].n_body = l[1];
+        try p.next();
+        p.closeFunc(f);
+        const func = try p.add(.{ .k = .func, .a = f, .pos = pos });
+        try p.push(try p.ident(name, pos));
+        const given = try p.pop(from);
+        const made = try p.add(.{ .k = .call, .a = func, .b = given[0], .c = given[1], .d = p.scope, .pos = pos });
+        try p.push(try p.add(.{ .k = .decl, .a = target, .b = made, .pos = pos }));
+        const d = try p.pop(from);
+        return p.add(.{ .k = .vars, .op = @intFromEnum(Var.Kind.@"var"), .a = d[0], .b = d[1], .pos = pos });
+    }
+    /// The statement a = b.
+    fn pushSet(p: *P, a: u32, b: u32) Error!void {
+        const pos = p.node(a).pos;
+        const e = try p.add(.{ .k = .assign, .op = @intFromEnum(T.assign), .a = a, .b = b, .pos = pos });
+        try p.push(try p.add(.{ .k = .expr, .a = e, .pos = pos }));
+    }
+    fn isText(p: *P, i: u32, texts: []const *String) bool {
+        const n = p.node(i);
+        return switch (n.k) {
+            .value => n.v.isString(),
+            .template => true,
+            .binary => n.op == @intFromEnum(T.add) and (p.isText(n.a, texts) or p.isText(n.b, texts)),
+            .ident => for (texts) |t| {
+                if (t == n.v.asStr()) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// <T>(a: T) => ..; null when it is something else.
+    fn genericArrow(p: *P, async: bool, pos: u32) Error!?u32 {
+        const s = p.save();
+        ok: {
+            if (p.jsx and !(p.arrowTypes() catch |e| if (e == error.Syntax) false else return e)) break :ok;
+            p.back(.{ .i = s.i, .t = s.t, .prev = s.prev, .depth = s.depth });
+            p.typeParams() catch |e| if (e == error.Syntax) break :ok else return e;
+            if (!p.is(.lparen)) break :ok;
+            if (try p.arrow(async, pos)) |a| return a;
+        }
+        p.restore(s);
+        return null;
+    }
+    /// Beside JSX: <T, or <T extends X, but no element's attribute.
+    fn arrowTypes(p: *P) Error!bool {
+        try p.next();
+        if (p.isKw(.@"const")) return true;
+        if (!p.is(.ident)) return false;
+        try p.next();
+        if (!p.isKw(.extends)) return p.is(.comma) or p.is(.assign);
+        try p.next();
+        return !p.is(.assign) and !p.isClose() and !p.is(.div);
+    }
+    /// f<T>(..), new X<T> and the like; false when it is a comparison.
+    fn callTypes(p: *P) Error!bool {
+        const m = p.mark();
+        p.typeArgs() catch |e| {
+            if (e != error.Syntax) return e;
+            p.back(m);
+            return false;
+        };
+        if (p.t.nl) return true;
+        switch (p.t.t) {
+            .lparen, .template, .rparen, .rbracket, .rbrace, .lbrace, .colon, .semi, .comma, .dot, .qdot, .question, .eq, .ne, .seq, .sne, .land, .lor, .nullish, .band, .bor, .bxor, .eof => return true,
+            else => if (p.oneOf(&.{ "implements", "as", "satisfies" })) return true,
+        }
+        p.back(m);
+        return false;
+    }
+
+    // Types. They leave no nodes and no variables.
+
+    fn isAngle(p: *const P) bool {
+        return p.is(.lt) or p.is(.shl);
+    }
+    fn isClose(p: *const P) bool {
+        return switch (p.t.t) {
+            .gt, .ge, .shr, .ushr, .shr_as, .ushr_as => true,
+            else => false,
+        };
+    }
+    /// `<<` is two of them.
+    fn openAngle(p: *P) Error!void {
+        if (!p.isAngle()) return p.unexpected();
+        p.l.i = p.t.start + 1;
+        try p.next();
+    }
+    /// Behind a `>`, the first of `>>` too; what follows is not read yet,
+    /// for in JSX it may be text.
+    fn closeAngle(p: *P) Error!void {
+        if (!p.isClose()) return p.unexpected();
+        p.l.i = p.t.start + 1;
+        p.prev_end = p.t.start + 1;
+    }
+    fn after(p: *P) Error!void {
+        p.t = try p.l.next();
+    }
+    fn typeList(p: *P) Error!void {
+        try p.openAngle();
+        while (true) {
+            try p.freeType();
+            if (!try p.eat(.comma) or p.isClose()) break;
+        }
+        try p.closeAngle();
+    }
+    fn typeArgs(p: *P) Error!void {
+        try p.typeList();
+        try p.after();
+    }
+    /// <const T extends X = Y, ..>
+    fn typeParams(p: *P) Error!void {
+        try p.openAngle();
+        while (true) {
+            while (p.isKw(.@"const") or p.isKw(.in) or p.word("out")) {
+                const m = p.mark();
+                try p.next();
+                if (p.is(.ident) and !p.isKw(.extends)) continue;
+                p.back(m);
+                break;
+            }
+            if (!p.is(.ident) or p.t.kw.reserved()) return p.unexpected();
+            try p.next();
+            if (try p.eatKw(.extends)) try p.freeType();
+            if (try p.eat(.assign)) try p.freeType();
+            if (!try p.eat(.comma) or p.isClose()) break;
+        }
+        try p.closeAngle();
+        try p.after();
+    }
+    /// extends A, B<C>; implements ..
+    fn typeNames(p: *P) Error!void {
+        while (true) {
+            try p.next();
+            if (!p.is(.ident)) return p.unexpected();
+            try p.typeName();
+            if (!p.is(.comma)) return;
+        }
+    }
+
+    fn ty(p: *P) Error!void {
+        try p.enter();
+        defer p.depth -= 1;
+        if (try p.functionType()) return;
+        if (p.is(.bor) or p.is(.band)) try p.next();
+        while (true) {
+            try p.typeOperand();
+            if (!p.is(.bor) and !p.is(.band)) break;
+            try p.next();
+        }
+        if (p.no_cond or p.t.nl or !p.isKw(.extends)) return;
+        try p.next();
+        try p.boundType();
+        try p.want(.question);
+        try p.ty();
+        try p.want(.colon);
+        try p.ty();
+    }
+    /// One in brackets, where `extends` starts anew.
+    fn freeType(p: *P) Error!void {
+        const was = p.no_cond;
+        p.no_cond = false;
+        defer p.no_cond = was;
+        try p.ty();
+    }
+    fn boundType(p: *P) Error!void {
+        const was = p.no_cond;
+        p.no_cond = true;
+        defer p.no_cond = was;
+        try p.ty();
+    }
+    /// (a: T) => U and new () => T; false when it is something else.
+    fn functionType(p: *P) Error!bool {
+        const m = p.mark();
+        const new = p.isKw(.new) or p.word("abstract");
+        if (p.word("abstract")) {
+            try p.next();
+            if (!p.isKw(.new)) {
+                p.back(m);
+                return false;
+            }
+        }
+        if (new) try p.next();
+        const sure = new or p.isAngle();
+        if (p.isAngle()) try p.typeParams();
+        if (!p.is(.lparen)) {
+            if (sure) return p.unexpected();
+            return false;
+        }
+        p.typeSig() catch |e| {
+            if (sure or e != error.Syntax) return e;
+            p.back(m);
+            return false;
+        };
+        if (!p.is(.arrow)) {
+            if (sure) return p.unexpected();
+            p.back(m);
+            return false;
+        }
+        try p.next();
+        try p.returnType();
+        return true;
+    }
+    /// The parameters of a function's type.
+    fn typeSig(p: *P) Error!void {
+        const was = p.no_cond;
+        p.no_cond = false;
+        defer p.no_cond = was;
+        try p.want(.lparen);
+        while (!p.is(.rparen)) {
+            _ = try p.eat(.ellipsis);
+            if (p.is(.ident)) {
+                if (p.t.kw.reserved() and !p.isKw(.this)) return p.unexpected();
+                try p.next();
+            } else {
+                const s = p.save();
+                errdefer p.restore(s);
+                _ = try p.binding(.param);
+                p.forget(s);
+            }
+            _ = try p.eat(.question);
+            try p.annotation();
+            if (!p.is(.rparen)) try p.want(.comma);
+        }
+        try p.next();
+    }
+    /// A type, `a is T` or `asserts a is T`.
+    fn returnType(p: *P) Error!void {
+        if (p.word("asserts")) {
+            const m = p.mark();
+            try p.next();
+            if (p.is(.ident) and !p.t.nl and !p.word("is")) {
+                try p.next();
+                if (!p.word("is") or p.t.nl) return;
+                try p.next();
+                return p.ty();
+            }
+            p.back(m);
+        }
+        if (p.is(.ident)) {
+            const m = p.mark();
+            try p.next();
+            if (p.word("is") and !p.t.nl) try p.next() else p.back(m);
+        }
+        return p.ty();
+    }
+    fn typeOperand(p: *P) Error!void {
+        while (p.oneOf(&.{ "keyof", "unique", "readonly" })) try p.next();
+        if (p.word("infer")) {
+            try p.next();
+            if (!p.is(.ident) or p.t.kw.reserved()) return p.unexpected();
+            try p.next();
+            if (!p.isKw(.extends)) return;
+            const m = p.mark();
+            try p.next();
+            try p.boundType();
+            if (!p.no_cond and p.is(.question)) p.back(m);
+            return;
+        }
+        switch (p.t.t) {
+            .ident => try p.typeName(),
+            .string, .number, .bigint => try p.next(),
+            .sub => {
+                try p.next();
+                if (!p.is(.number) and !p.is(.bigint)) return p.unexpected();
+                try p.next();
+            },
+            .template => {
+                while (!p.t.tail) {
+                    try p.next();
+                    try p.freeType();
+                    if (!p.is(.rbrace)) return p.unexpected();
+                    try p.l.template(&p.t);
+                }
+                try p.next();
+            },
+            .lparen => {
+                try p.next();
+                try p.freeType();
+                try p.want(.rparen);
+            },
+            .lbracket => {
+                try p.next();
+                while (!p.is(.rbracket)) {
+                    _ = try p.eat(.ellipsis);
+                    if (p.is(.ident)) {
+                        // [name: T, other?: U]
+                        const m = p.mark();
+                        try p.next();
+                        _ = try p.eat(.question);
+                        if (!try p.eat(.colon)) p.back(m);
+                    }
+                    try p.freeType();
+                    _ = try p.eat(.question);
+                    if (!p.is(.rbracket)) try p.want(.comma);
+                }
+                try p.next();
+            },
+            .lbrace => try p.typeMembers(),
+            else => return p.unexpected(),
+        }
+        while (p.is(.lbracket) and !p.t.nl) {
+            try p.next();
+            if (!p.is(.rbracket)) try p.freeType();
+            try p.want(.rbracket);
+        }
+    }
+    /// A.B<C>, typeof a.b, import("x").A
+    fn typeName(p: *P) Error!void {
+        const query = try p.eatKw(.typeof);
+        if (!p.is(.ident)) return p.unexpected();
+        if (try p.eatKw(.import)) {
+            try p.want(.lparen);
+            try p.freeType();
+            if (try p.eat(.comma)) try p.freeType();
+            try p.want(.rparen);
+        } else {
+            if (p.t.kw.reserved()) switch (p.t.kw) {
+                .this => {},
+                .null, .true, .false, .void => if (query) return p.unexpected(),
+                else => return p.unexpected(),
+            };
+            try p.next();
+        }
+        while (try p.eat(.dot)) {
+            if (!p.is(.ident) and !p.is(.private)) return p.unexpected();
+            try p.next();
+        }
+        if (p.isAngle() and !p.t.nl) try p.typeArgs();
+    }
+    /// { a?: T; b(c: U): V; [key: string]: W }
+    fn typeMembers(p: *P) Error!void {
+        try p.enter();
+        defer p.depth -= 1;
+        try p.next();
+        while (!p.is(.rbrace)) {
+            try p.typeMember();
+            if (p.is(.semi) or p.is(.comma)) {
+                try p.next();
+            } else if (!p.is(.rbrace) and !p.t.nl) return p.unexpected();
+        }
+        try p.next();
+    }
+    fn typeMember(p: *P) Error!void {
+        if (p.is(.add) or p.is(.sub)) try p.next();
+        while (p.oneOf(&.{ "readonly", "get", "set" })) {
+            const m = p.mark();
+            try p.next();
+            if (p.keyFollows()) continue;
+            p.back(m);
+            break;
+        }
+        var key = !p.is(.lparen) and !p.isAngle();
+        if (p.isKw(.new)) {
+            const m = p.mark();
+            try p.next();
+            key = !p.is(.lparen) and !p.isAngle();
+            if (key) p.back(m);
+        }
+        if (key) {
+            if (try p.eat(.lbracket)) {
+                const m = p.mark();
+                if (p.is(.ident)) try p.next();
+                if (p.is(.colon) or p.isKw(.in)) {
+                    try p.next();
+                    try p.freeType();
+                    if (try p.eatKw(.as)) try p.freeType();
+                } else {
+                    p.back(m);
+                    const s = p.save();
+                    errdefer p.restore(s);
+                    _ = try p.expression();
+                    p.forget(s);
+                }
+                try p.want(.rbracket);
+                if (p.is(.add) or p.is(.sub)) try p.next();
+            } else switch (p.t.t) {
+                .ident, .string, .number, .bigint, .private => try p.next(),
+                else => return p.unexpected(),
+            }
+            _ = try p.eat(.question);
+        }
+        if (p.isAngle()) try p.typeParams();
+        if (p.is(.lparen)) {
+            try p.typeSig();
+            if (try p.eat(.colon)) try p.returnType();
+        } else if (try p.eat(.colon)) try p.freeType();
+    }
+
+    /// Imports that no code uses named types, or nothing that is needed;
+    /// exported names may be those of types.
+    fn dropTypes(p: *P) Error!void {
+        const used = try p.arena.alloc(bool, p.vars.n);
+        @memset(used, false);
+        for (p.nodes.slice()) |n| if (n.k == .ident and n.a != NONE) {
+            used[n.a] = true;
+        };
+        var n: u32 = 0;
+        for (p.exports.slice()) |e| {
+            if (e.from == null) {
+                const v = p.lookup(0, e.local.?);
+                if (v != NONE) used[v] = true else if (p.isType(e.local.?)) continue;
+            }
+            p.exports.items[n] = e;
+            n += 1;
+        }
+        p.exports.n = n;
+        if (p.funcs.items[0].has_eval) return;
+        n = 0;
+        for (p.imports.slice()) |i| {
+            if (i.local) |name| {
+                const v = p.lookup(0, name);
+                if (!used[v]) {
+                    p.vars.items[v].dead = true;
+                    continue;
+                }
+            }
+            p.imports.items[n] = i;
+            n += 1;
+        }
+        p.imports.n = n;
+    }
+    fn isType(p: *const P, name: *String) bool {
+        for (p.types.slice()) |t| if (t == name) return true;
+        return false;
+    }
+
     // ── Names to variables ──────────────────────────────────────────────────
 
     fn slotOf(p: *P, scope: u32, name: *String) u32 {
@@ -2001,7 +2937,7 @@ pub const Parser = struct {
             if (v.kind == .special) continue;
             if (v.lexical() or o.lexical() or v.kind == .import or o.kind == .import) {
                 if (v.kind == .param or o.kind == .special) continue;
-                return p.l.fail(if (v.ready > 0) p.declPos(v) else 0, "Identifier '{s}' has already been declared", .{p.nameText(v.name)});
+                return p.l.fail(p.declPos(v), "Identifier '{s}' has already been declared", .{p.nameText(v.name)});
             }
             // The later function or parameter of the same name counts.
             if (v.of != NONE and (v.kind == .param or o.kind != .param)) {
@@ -2023,11 +2959,13 @@ pub const Parser = struct {
             if (p.scopes.items[v.scope].eval) v.captured = true;
         }
     }
-    fn declPos(p: *P, v: *const Var) u32 {
-        for (p.nodes.items[0..p.nodes.n]) |n| {
-            if (n.k == .ident and n.b == v.scope and n.v.asStr() == v.name and n.end <= v.ready and n.pos + 400 > v.ready) return n.pos;
-        }
-        return v.ready;
+    fn declPos(p: *P, v: *const Var) usize {
+        const src = p.l.src;
+        const name = p.nameText(v.name);
+        if (std.mem.endsWith(u8, src[0..v.pos], name)) return v.pos - name.len;
+        var i: usize = v.pos;
+        while (i < src.len and std.ascii.isWhitespace(src[i])) i += 1;
+        return i;
     }
     pub fn nameText(p: *P, s: *String) []const u8 {
         return strings.toUtf8(s.chars(), &p.name_buf);

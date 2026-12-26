@@ -849,7 +849,11 @@ pub const Compiler = struct {
                     },
                 }
             },
-            .with => return p.l.fail(n.pos, "The with statement is not supported", .{}),
+            .with => if (c.vm.reads) {
+                try c.expr(n.a);
+                try c.op(.drop);
+                try c.statement(n.b);
+            } else return p.l.fail(n.pos, "The with statement is not supported", .{}),
             else => return p.l.fail(n.pos, "Not a statement", .{}),
         }
     }
@@ -1126,6 +1130,11 @@ pub const Compiler = struct {
                 try c.opn(.call_method, count, -@as(i32, @intCast(count)) - 1);
             },
             .regex => {
+                if (c.vm.reads) _ = @import("regexp.sig").create(c.vm, n.v.asStr(), p.node(n.a).v.asStr(), c.vm.proto.regexp) catch |e| {
+                    if (e != error.Throw) return e;
+                    var b: [160]u8 = undefined;
+                    return p.l.fail(n.pos, "{s}", .{try c.vm.utf8(try c.vm.getName(c.vm.exception, "message"), &b)});
+                };
                 try c.at(n.pos, 0);
                 try c.op1(.regexp, try c.konst(n.v));
                 try c.word(try c.konst(p.node(n.a).v));
@@ -1298,7 +1307,7 @@ pub const Compiler = struct {
                 if (n.a != NONE) try c.expr(n.a) else try c.op(.undef);
                 const async = p.funcs.items[c.fi].flags.async;
                 if (n.flag) {
-                    if (async) return p.l.fail(n.pos, "yield* is not supported in async generators", .{});
+                    if (async and !c.vm.reads) return p.l.fail(n.pos, "yield* is not supported in async generators", .{});
                     try c.here(n.a, NONE);
                     try c.op(.iter); // [iterator next mark]
                     try c.op(.undef);

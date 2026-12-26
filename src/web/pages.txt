@@ -79,3 +79,23 @@ p.style.color='color-mix(in srgb,'.repeat(n)+'red,blue)'.repeat(n);p.style.displ
 --- a large shadow with round corners
 <button style="border-radius:3px;box-shadow:0 0 9999px 9999px red">x</button><script>requestAnimationFrame(()=>console.log('drawn'))</script>
 = drawn
+--- TypeScript in a page, with and without JSX
+<script>window.React={createElement:(t,p,...c)=>typeof t=='function'?t({...p,children:c}):t+':'+c.join('')}</script>
+<script type="text/babel" data-presets="react,typescript">
+interface P { n: number; children?: any }
+const Box = <T,>({ n }: P & { t?: T }): string => <b>{n as number}</b>;
+console.log(<Box<string> n={1 + 1} t="x">It's</Box>);
+</script>
+<script type="text/typescript">enum Kind { A, B } console.log(Kind[1], Kind.A as number)</script>
+<script type="module" lang="ts">
+import { A, type B } from "data:text/javascript,export const A=1";
+import { OnlyType } from "data:text/javascript,";
+import type X from "nowhere";
+interface Local {}
+export type { B }; export { Local };
+const a: OnlyType = A;
+console.log(a);
+</script>
+= b:2
+= B 0
+= 1

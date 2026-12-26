@@ -23,6 +23,7 @@ const gif = @import("gif.sig");
 const woff = @import("woff.sig");
 const search = @import("search.sig");
 const pdf = @import("pdf.sig");
+const tape = @import("tape.sig");
 const bind = @import("bind.sig");
 const drawing = @import("drawing.sig");
 pub const Media = @import("media.sig").Media;
@@ -93,8 +94,10 @@ const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *N
 const Text = struct { url: []const u8, words: []const u8 = "", state: enum { loading, ready, failed } = .loading, media: []const u8 = "" };
 const Pic = struct { url: []const u8, m: Media = .{} };
 const Font = struct { url: []const u8, family: []const u8, state: enum { away, loading, done } = .away, weight: f32, italic: bool, id: usize };
-const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, jsx: bool = false, joined: bool = false, line: u32 = 1 };
-const Script = struct { node: *Node, how: enum { now, later, any, module }, state: enum { waiting, ready, failed } = .waiting, src: []const u8 = "", name: []const u8 = "", mod: u32 = 0 };
+const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, lang: js.Lang = .js, joined: bool = false, line: u32 = 1,
+    /// Asked for by TypeScript or JSX, which leave the ending away.
+    guess: bool = false, tries: u8 = 0 };
+const Script = struct { node: *Node, how: enum { now, later, any, module }, state: enum { waiting, ready, failed } = .waiting, src: []const u8 = "", name: []const u8 = "", mod: u32 = 0, lang: js.Lang = .js };
 const Entry = struct { from: []const u8, to: []const u8 };
 pub const Spot = struct { n: ?*Node = null, at: u32 = 0 };
 const Popup = struct { n: *Node, r: boxes.Rect, scroll: f32 = 0, hot: ?u32 = null, count: u32, row: f32 };
@@ -631,14 +634,14 @@ pub const Page = struct {
             return null;
         };
     }
-    fn runScript(p: *Page, src: []const u8, name: []const u8, line: u32, jsx: bool, n: ?*Node) void {
+    fn runScript(p: *Page, src: []const u8, name: []const u8, line: u32, lang: js.Lang, n: ?*Node) void {
         if (p.dead) return;
         p.begin();
         defer p.end();
         const was = p.script;
         p.script = n;
         defer p.script = was;
-        const code = p.vm.compile(src, name, line, .script, jsx) catch |e| return p.fail(e);
+        const code = p.vm.compileAs(src, name, line, .script, lang) catch |e| return p.fail(e);
         const f = p.vm.closure(code) catch |e| return p.fail(e);
         _ = p.vm.call(Value.obj(f), Value.obj(p.vm.global), &.{}) catch |e| return p.fail(e);
     }
@@ -823,6 +826,7 @@ pub const Page = struct {
             .module => |i| {
                 const m = &p.mods.items[i];
                 if (!ok) {
+                    if (p.nextEnding(i) catch return vm.outOfMemory()) return;
                     m.state = .failed;
                     p.missed("module", m.url, a);
                 } else p.moduleCame(i, a.body);
@@ -1326,27 +1330,28 @@ pub const Page = struct {
     pub fn takeScript(p: *Page, n: *Node, parsing: bool) Error!void {
         var tb: [60]u8 = undefined;
         const kind = css.trim(n.attrText("type", &tb) orelse "");
-        const jsx = css.is(kind, "text/babel") or css.is(kind, "text/jsx");
-        const module_ = css.is(kind, "module") or (jsx and n.attrIs("data-type", "module"));
+        const typed = isTyped(kind);
+        const module_ = css.is(kind, "module") or (typed and n.attrIs("data-type", "module"));
         if (css.is(kind, "importmap")) {
             n.is.started = true;
             return p.importMap(n);
         }
-        if (!(kind.len == 0 or jsx or module_ or std.ascii.findIgnoreCasePos(kind, 0, "javascript") != null or std.ascii.findIgnoreCasePos(kind, 0, "ecmascript") != null)) return;
+        if (!(kind.len == 0 or typed or module_ or std.ascii.findIgnoreCasePos(kind, 0, "javascript") != null or std.ascii.findIgnoreCasePos(kind, 0, "ecmascript") != null)) return;
         const src = n.attr("src");
         if (src == null and n.first == null) return;
         n.is.started = true;
         if (n.has("nomodule") and !module_) return;
 
-        var s = Script{ .node = n, .how = if (module_) .module else if (jsx) .later else .now };
+        var s = Script{ .node = n, .how = if (module_) .module else if (typed) .later else .now, .lang = langOf(n, kind, "") };
         if (src) |x| {
             const u = (p.whole(x) catch return p.vm.outOfMemory()) orelse {
                 p.say(.@"error", "A script has an address that leads nowhere.");
                 return;
             };
             s.name = u;
+            s.lang = langOf(n, kind, u);
             if (!module_) {
-                if (!parsing or n.has("async")) s.how = .any else if (n.has("defer") or jsx) s.how = .later;
+                if (!parsing or n.has("async")) s.how = .any else if (n.has("defer") or typed) s.how = .later;
                 if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
                     const d = (p.inside(u) catch return p.vm.outOfMemory());
                     s.src = if (d) |q| q.bytes else "";
@@ -1359,17 +1364,17 @@ pub const Page = struct {
             s.src = js.strings.toUtf8(c, b);
             s.name = p.url;
             s.state = .ready;
-            if (!parsing and !module_ and !jsx) s.how = .any;
+            if (!parsing and !module_ and !typed) s.how = .any;
         }
         if (module_) {
             const inline_ = src == null;
-            const i = p.mods.add(&p.mem, .{ .url = s.name, .jsx = jsx, .line = if (inline_) @intCast(@max(1, n.index)) else 1 }) catch return p.vm.outOfMemory();
+            const i = p.mods.add(&p.mem, .{ .url = s.name, .lang = s.lang, .line = if (inline_) @intCast(@max(1, n.index)) else 1 }) catch return p.vm.outOfMemory();
             if (inline_) {
                 p.moduleCame(i, s.src);
                 s.mod = i;
             } else {
                 p.mods.n -= 1;
-                s.mod = p.module(s.name) catch return p.vm.outOfMemory();
+                s.mod = p.moduleIn(s.name, s.lang) catch return p.vm.outOfMemory();
             }
             s.state = .waiting;
         }
@@ -1381,6 +1386,31 @@ pub const Page = struct {
             _ = p.want(.{ .script = n }, .{ .id = 0, .what = .script, .url = s.name }) catch return p.vm.outOfMemory();
         } else if (s.how == .now or s.how == .any) try p.runNow(q) else if (p.parsed) try p.runNow(q);
     }
+    fn has(s: []const u8, w: []const u8) bool {
+        return std.ascii.findIgnoreCasePos(s, 0, w) != null;
+    }
+    /// Types of scripts that browsers pass over and tools translate.
+    fn isTyped(kind: []const u8) bool {
+        return has(kind, "babel") or has(kind, "jsx") or has(kind, "tsx") or has(kind, "typescript") or css.is(kind, "text/ts");
+    }
+    /// The language of a script, from its type, its attributes or its address.
+    fn langOf(n: *const Node, kind: []const u8, address: []const u8) js.Lang {
+        var b: [80]u8 = undefined;
+        const by = langAt(address);
+        const ts = by == .ts or by == .tsx or has(kind, "typescript") or css.is(kind, "text/ts") or
+            has(n.attrText("data-presets", &b) orelse "", "typescript") or n.attrIs("lang", "ts");
+        if (has(kind, "tsx") or n.attrIs("lang", "tsx")) return .tsx;
+        const jsx = by == .jsx or by == .tsx or has(kind, "babel") or has(kind, "jsx");
+        return if (ts) (if (jsx) .tsx else .ts) else if (jsx) .jsx else .js;
+    }
+    fn langAt(address: []const u8) js.Lang {
+        const path = address[0 .. std.mem.findAny(u8, address, "?#") orelse address.len];
+        if (std.mem.startsWith(u8, path, "data:")) return .js;
+        if (std.mem.endsWith(u8, path, ".jsx")) return .jsx;
+        if (std.mem.endsWith(u8, path, ".tsx")) return .tsx;
+        if (std.mem.endsWith(u8, path, ".ts") or std.mem.endsWith(u8, path, ".mts")) return .ts;
+        return .js;
+    }
     fn runNow(p: *Page, s: *Script) Error!void {
         const n = s.node;
         const ok = s.state == .ready;
@@ -1389,10 +1419,7 @@ pub const Page = struct {
         s.state = .failed;
         s.src = "";
         if (ok) {
-            var tb: [60]u8 = undefined;
-            const kind = n.attrText("type", &tb) orelse "";
-            const jsx = std.mem.indexOf(u8, kind, "babel") != null or std.mem.indexOf(u8, kind, "jsx") != null;
-            p.runScript(src, s.name, if (outside) 1 else @intCast(@max(1, n.index)), jsx, n);
+            p.runScript(src, s.name, if (outside) 1 else @intCast(@max(1, n.index)), s.lang, n);
         }
         if (outside) p.simple(n, if (ok) "load" else "error", false);
     }
@@ -1431,8 +1458,11 @@ pub const Page = struct {
         return try p.mem.dupe(u);
     }
     fn module(p: *Page, u: []const u8) Oom!u32 {
+        return p.moduleIn(u, langAt(u));
+    }
+    fn moduleIn(p: *Page, u: []const u8, lang: js.Lang) Oom!u32 {
         for (p.mods.slice(), 0..) |m, i| if (std.mem.eql(u8, m.url, u) and !std.mem.eql(u8, u, p.url)) return @intCast(i);
-        const i = try p.mods.add(&p.mem, .{ .url = u, .jsx = std.mem.endsWith(u8, u, ".jsx") });
+        const i = try p.mods.add(&p.mem, .{ .url = u, .lang = lang });
         if (std.mem.startsWith(u8, u, "data:") or std.mem.startsWith(u8, u, "blob:")) {
             if (try p.inside(u)) |d| p.moduleCame(i, d.bytes) else p.mods.items[i].state = .failed;
         } else if (std.mem.startsWith(u8, u, "global:")) {
@@ -1444,6 +1474,21 @@ pub const Page = struct {
             } else p.mods.items[i].state = .failed;
         } else _ = try p.want(.{ .module = i }, .{ .id = 0, .what = .script, .url = u });
         return i;
+    }
+    /// import "./part" may mean part.ts: asks for the next of these.
+    fn nextEnding(p: *Page, i: u32) Oom!bool {
+        const m = &p.mods.items[i];
+        const endings = [_][]const u8{ ".ts", ".tsx", ".js", ".jsx" };
+        const from = if (std.mem.lastIndexOfScalar(u8, m.url, '/')) |k| k + 1 else 0;
+        const name = m.url[from..];
+        if (!m.guess or m.tries == endings.len or name.len == 0 or std.mem.findAny(u8, name, ".?#") != null) return false;
+        const u = try p.mem.alloc(u8, m.url.len + endings[m.tries].len);
+        @memcpy(u[0..m.url.len], m.url);
+        @memcpy(u[m.url.len..], endings[m.tries]);
+        m.tries += 1;
+        m.lang = langAt(u);
+        _ = try p.want(.{ .module = i }, .{ .id = 0, .what = .script, .url = u });
+        return true;
     }
     /// Libraries whose scripts leave a global object, as modules.
     const globals = [_][2][]const u8{ .{ "react", "React" }, .{ "react-dom", "ReactDOM" }, .{ "react-dom/client", "ReactDOM" }, .{ "recharts", "Recharts" }, .{ "lucide-react", "LucideReact" }, .{ "three", "THREE" }, .{ "chart.js", "Chart" }, .{ "d3", "d3" }, .{ "framer-motion", "Motion" } };
@@ -1464,8 +1509,8 @@ pub const Page = struct {
     }
     fn moduleCame(p: *Page, i: u32, src: []const u8) void {
         const vm = &p.vm;
-        const jsx = p.mods.items[i].jsx;
-        const o = js.module.compile(vm, src, p.mods.items[i].url, p.mods.items[i].line, jsx) catch |e| {
+        const lang = p.mods.items[i].lang;
+        const o = js.module.compile(vm, src, p.mods.items[i].url, p.mods.items[i].line, lang) catch |e| {
             p.mods.items[i].state = .failed;
             return p.fail(e);
         };
@@ -1481,7 +1526,8 @@ pub const Page = struct {
                 p.say(.@"error", std.fmt.bufPrint(&b, "The module \"{s}\" has no address: write a whole one, or give an import map.", .{name[0..@min(name.len, 400)]}) catch "A module has no address");
                 return;
             }
-            _ = p.module(u.?) catch return p.halt();
+            const d = p.module(u.?) catch return p.halt();
+            if (lang != .js) p.mods.items[d].guess = true;
         }
     }
     fn request(p: *Page, name: []const u8, from: []const u8) Oom!?[]const u8 {
@@ -3578,8 +3624,18 @@ pub const Page = struct {
         const r = p.root orelse return error.TooLarge;
         const w: u32 = @intFromFloat(@round(p.opt.w * p.opt.dpr));
         const h: u32 = @intFromFloat(@round(p.opt.h * p.opt.dpr));
-        const px = a.alloc(u8, @as(usize, w) * h * 4) catch return error.TooLarge;
-        var out = pdf.Writer.init(a, paper) catch return error.TooLarge;
+        const size = @as(usize, w) * h * 4;
+        // The page as it is; without the words that are real; those on top
+        const px = a.alloc(u8, size) catch return error.TooLarge;
+        const bare = a.alloc(u8, size) catch return error.TooLarge;
+        const all = a.alloc(u8, size) catch return error.TooLarge;
+        var fonts = Arena{ .region = js.heap.Region.reserve(1 << 30) catch return error.TooLarge };
+        defer fonts.region.release();
+        var words = Arena{ .region = js.heap.Region.reserve(1 << 30) catch return error.TooLarge };
+        defer words.region.release();
+        var out = pdf.Writer.init(a, &fonts, paper, &p.text) catch return error.TooLarge;
+        var t = tape.Tape{ .a = &words };
+        defer p.paint.tape = null;
         const tall = @max(1, r.sh);
         var y: f32 = 0;
         while (y < tall - 0.5) {
@@ -3588,17 +3644,41 @@ pub const Page = struct {
             p.scroll = .{ 0, y };
             p.unsettled = true;
             try p.flush();
-            @memset(px, 255);
-            p.paint_mem.reset();
             p.paint.dpr = p.opt.dpr;
             p.paint.dark = false;
             p.paint.root = r;
             const rows: u32 = std.math.clamp(@as(u32, @intFromFloat(@round((end_ - y) * p.opt.dpr))), 1, h);
-            p.paint.run(v.Canvas.init(px, w, h, @as(usize, w) * 4), .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(rows) }) catch return error.TooLarge;
-            out.page(px, w, rows) catch return error.TooLarge;
+            t.clear();
+            p.paint.tape = &t;
+            try p.sheetOnce(px, w, h, rows);
+            var real = false;
+            if (t.full) t.clear() else for (t.runs.slice()) |*x| {
+                x.real = x.c[3] >= 0.01 and (for (t.letters.items[x.from..x.to]) |l| {
+                    if (!l.pic and !out.keeps(l.g.face)) break false;
+                } else true);
+                real = real or x.real;
+            }
+            if (real) {
+                t.leave = true;
+                try p.sheetOnce(bare, w, h, rows);
+                @memcpy(all, bare);
+                const area = v.IRect.wh(w, rows);
+                t.lay(&p.paint, v.Canvas.init(all, w, h, @as(usize, w) * 4), area);
+                if (!t.check(px, bare, all, w, area)) {
+                    t.n = 0;
+                    try p.sheetOnce(bare, w, h, rows);
+                }
+            }
+            p.paint.tape = null;
+            out.page(if (real) bare else px, w, rows, &t) catch return error.TooLarge;
             y = end_;
         }
         return out.end() catch error.TooLarge;
+    }
+    fn sheetOnce(p: *Page, px: []u8, w: u32, h: u32, rows: u32) error{TooLarge}!void {
+        @memset(px, 255);
+        p.paint_mem.reset();
+        p.paint.run(v.Canvas.init(px, w, h, @as(usize, w) * 4), v.IRect.wh(w, rows)) catch return error.TooLarge;
     }
     /// The best place for the end of a sheet: no line and no picture is cut
     /// unless it is larger than the sheet.
