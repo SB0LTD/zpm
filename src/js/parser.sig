@@ -688,8 +688,16 @@ pub const Parser = struct {
         } else if (!p.is(.semi)) {
             const sv = p.save();
             const at = p.t.start;
-            head = try p.leftSide();
-            if (p.isKw(.of) or p.isKw(.in)) {
+            const left = switch (p.t.t) {
+                .ident => p.t.escaped or switch (p.t.kw) {
+                    .typeof, .void, .delete, .await, .yield, .function, .class => false,
+                    else => true,
+                },
+                .lparen, .lbracket, .lbrace => true,
+                else => false,
+            };
+            if (left) head = try p.leftSide();
+            if (left and (p.isKw(.of) or p.isKw(.in))) {
                 head = try p.toPattern(head);
             } else {
                 p.restore(sv);

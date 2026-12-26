@@ -1,0 +1,53 @@
+# Whole pages and what they write to the console ("= "). No fonts are there.
+--- the loop of an array that lies about its length ends
+<script>const a={length:3,0:1,2:3};console.log([].slice.call(a).length,[].slice.call([],0,0).length,[].unshift.call([]));</script>
+= 3 0 0
+--- for with odd beginnings
+<script>for(void 0;;)break;for(typeof x;;)break;function*g(){for(yield 1;;)break}console.log([...g()].length)</script>
+= 1
+--- a page nested too deep is still laid out
+<body><script>let h='';for(let i=0;i<2000;i++)h+='<div>';document.body.innerHTML=h;console.log(document.body.offsetWidth>0,document.querySelectorAll('div').length)</script>
+= More than 500 elements lie inside each other. The deepest are not shown.
+= true 2000
+--- calc in calc without end
+<div id=a style="width:10px"></div><script>a.style.width='calc('.repeat(5000)+'1px'+')'.repeat(5000);console.log(a.offsetWidth)</script>
+= 10
+--- 3D: half a turn mirrors, an eye makes near things large
+<style>body{margin:0}#a{width:100px;height:50px;transform:rotateY(180deg)}#p{perspective:100px;perspective-origin:0 0;width:100px;height:100px}#b{width:10px;height:10px;transform-origin:0 0;transform:translateZ(50px)}#s{transform-style:preserve-3d;transform:rotateY(90deg)}#t{width:40px;height:10px;transform:rotateY(-90deg)}</style><div id=a></div><div id=p><div id=b></div></div><div id=s><div id=t></div></div>
+<script>const r=x=>{const q=x.getBoundingClientRect();return [q.x,q.y,q.width,q.height].map(n=>Math.round(n)).join()};console.log(r(a),r(b));console.log(getComputedStyle(a).transform.slice(0,9),getComputedStyle(document.body).transform);console.log(document.elementFromPoint(5,60).id)</script>
+= 0,0,100,50 0,50,20,20
+= matrix3d( none
+= b
+--- shadow trees keep to themselves
+<style>p{width:11px}x-a::part(q){width:33px}x-a{width:300px;display:block}</style><p id=o></p><x-a><i id=l>light</i></x-a><script>
+const x=document.querySelector('x-a'),r=x.attachShadow({mode:'open'});r.innerHTML='<style>p{width:22px}:host{width:200px;height:9px}::slotted(i){display:block;width:44px}</style><p></p><b part=q style="display:block"></b><slot></slot><button>b</button>';
+const w=n=>n.offsetWidth;console.log(w(o),w(r.querySelector('p')),w(r.querySelector('b')),w(l),w(x),x.offsetHeight);
+console.log(document.querySelectorAll('p').length,l.assignedSlot===r.querySelector('slot'),x.children.length,x.innerHTML);
+document.onclick=e=>console.log('doc',e.target===x,e.composedPath().length>3);r.onclick=e=>console.log('root',e.target.localName);r.querySelector('button').click();
+r.querySelector('button').dispatchEvent(new Event('click',{bubbles:true}));
+l.slot='none';console.log(w(l));try{x.attachShadow({mode:'open'})}catch(e){console.log(e.name)}
+const s=new CSSStyleSheet;s.replaceSync('p{width:55px}');r.adoptedStyleSheets=[s];console.log(w(r.querySelector('p')),w(o));</script>
+= 11 22 33 44 300 9
+= 1 true 1 <i id="l">light</i>
+= root button
+= doc true true
+= root button
+= 0
+= NotSupportedError
+= 55 11
+--- a shadow tree that is written in the page
+<div id=d><template shadowrootmode=open><style>:host{width:70px}</style><slot name=a></slot></template><i slot=a id=i style="display:block;width:5px">x</i></div><script>console.log(d.offsetWidth,i.offsetWidth,d.shadowRoot.mode,d.childNodes.length)</script>
+= 70 5 open 1
+--- slotchange and closed roots
+<x-b></x-b><script>const b=document.querySelector('x-b'),r=b.attachShadow({mode:'closed'});r.innerHTML='<slot></slot>';r.addEventListener('slotchange',e=>console.log('change',e.target.assignedNodes().length));b.append('t');console.log(b.shadowRoot)</script>
+= null
+= change 1
+--- canvas filters and tones
+<canvas id=c width=20 height=20></canvas><script>const x=c.getContext('2d');x.fillStyle='#808080';x.fillRect(0,0,20,20);x.globalCompositeOperation='color';x.fillStyle='red';x.fillRect(0,0,20,20);const d=x.getImageData(5,5,1,1).data;console.log(x.globalCompositeOperation,d[0]>d[1]+50,d[1]===d[2]);
+x.globalCompositeOperation='source-over';x.filter='grayscale(1)';x.fillRect(0,0,20,20);const e=x.getImageData(5,5,1,1).data;console.log(x.filter,e[0]===e[1]&&e[1]===e[2]);x.filter='nonsense';console.log(x.filter)</script>
+= color true true
+= grayscale(1) true
+= grayscale(1)
+--- a click sets a box past what a library put on it, as React does
+<body><input type=checkbox id=c><script>const P=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked');let seen=c.checked;Object.defineProperty(c,'checked',{configurable:true,get(){return P.get.call(this)},set(v){seen=v;P.set.call(this,v)}});c.onclick=()=>console.log(seen,c.checked);c.click()</script>
+= false true

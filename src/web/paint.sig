@@ -11,6 +11,7 @@ const layout = @import("layout.sig");
 const text = @import("text.sig");
 const forms = @import("forms.sig");
 const css = @import("css.sig");
+const tone = @import("tone.sig");
 const Media = @import("media.sig").Media;
 const Box = boxes.Box;
 const Rect = boxes.Rect;
@@ -18,6 +19,8 @@ const Style = st.Style;
 const Color = st.Color;
 const Mat = v.Mat;
 const IRect = v.IRect;
+const Space = @import("space.sig").Space;
+const Plane = @import("space.sig").Plane;
 const Oom = boxes.Oom;
 const inf = std.math.inf(f32);
 
@@ -48,7 +51,10 @@ pub const Paint = struct {
     found_bar: ?struct { b: *Box, axis: u1 } = null,
     scrollers: js.heap.List(*Box) = .{},
     /// Turns out of the plane that the parent has already made.
-    turn: [2]f32 = .{ 0, 0 },
+    /// Where the box of the moment stands to the plane `base` that its
+    /// space belongs to.
+    space: Space = .{},
+    base: Mat = .{},
     focus: ?*const dom.Node = null,
     caret_on: bool = true,
     dark: bool = false,
@@ -184,7 +190,8 @@ pub const Paint = struct {
         p.outer = .{ .r = damage.meet(canvas.bounds()) };
         p.stop = null;
         p.last_ok = false;
-        p.turn = .{ 0, 0 };
+        p.space = .{};
+        p.base = p.m;
         if (p.probe == null) try p.ground();
         try p.context(p.root);
         try p.bars();
@@ -217,7 +224,7 @@ pub const Paint = struct {
         return null;
     }
 
-    const Sorted = struct { b: *Box, z: i32, whole: bool };
+    const Sorted = struct { b: *Box, z: i32, whole: bool, depth: f32 = 0 };
     const Collected = js.heap.List(Sorted);
     fn isItem(b: *const Box) bool {
         const u = b.parent orelse return false;
@@ -246,12 +253,14 @@ pub const Paint = struct {
         const keep_m = p.m;
         const keep_stop = p.stop;
         const keep_outer = p.outer;
-        const keep_turn = p.turn;
+        const keep_space = p.space;
+        const keep_base = p.base;
         defer {
             p.m = keep_m;
             p.stop = keep_stop;
             p.outer = keep_outer;
-            p.turn = keep_turn;
+            p.space = keep_space;
+            p.base = keep_base;
             p.last_ok = false;
         }
         if (p.probe == null) if (s.backdrop_el) |q| if (b.node) |n| if (n.is.modal) {
@@ -259,19 +268,81 @@ pub const Paint = struct {
             if (q.backdrop.len > 0) try p.changed(all, q.backdrop, null);
             p.fillPx(all, q.background, null);
         };
-        const flat = !(b.parent != null and b.parent.?.style.preserve_3d);
-        if (flat) p.turn = .{ 0, 0 };
-        if (s.moves()) {
+        const solid = if (b.parent) |u| u.style.deep() else false;
+        const base = if (solid) p.base else p.m;
+        var stand = if (solid) p.space else Space{};
+        if (solid or s.moves()) {
             const mine: ?*const Clip = @ptrCast(@alignCast(b.clip));
             p.outer = try p.region(mine);
             p.stop = mine;
             p.last_ok = false;
-            const t = p.transformOf(b);
-            if (s.back_hidden and @cos(p.turn[0] * std.math.pi / 180) * @cos(p.turn[1] * std.math.pi / 180) < 0) return;
-            p.m = p.m.mul(t);
-            if (@abs(p.m.det()) < 1e-9) return;
-        } else if (s.back_hidden and !flat and @cos(p.turn[0] * std.math.pi / 180) * @cos(p.turn[1] * std.math.pi / 180) < 0) return;
-        const alone = p.probe == null and (s.opacity < 1 or s.filter.len > 0 or s.blend != .normal or s.clip_path != .none or s.mask.len > 0);
+            if (b.parent) |u| stand = stand.mul(eyeOf(u));
+            if (s.moves()) stand = stand.mul(spaceOf(b));
+            const h = Plane.of(base).mul(stand.flat());
+            const r = borderRect(b);
+            const away = s.back_hidden and h.back(.{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 });
+            p.space = stand;
+            p.base = base;
+            const m = h.plain();
+            if (m) |q| p.m = q;
+            if (s.deep()) return p.solidIn(b, h, away);
+            if (away or @abs(h.det()) < 1e-9) return;
+            if (m == null) return p.slanted(b, h, false);
+        } else {
+            p.space = .{};
+            p.base = base;
+            if (s.deep()) return p.solidIn(b, Plane.of(base), false);
+        }
+        return p.body(b);
+    }
+    /// A box whose children stand in the same space: each for itself, those
+    /// far from the eye first.
+    fn solidIn(p: *Paint, b: *Box, h: Plane, away: bool) Oom!void {
+        var list = Collected{};
+        try p.collect(b, &list);
+        const r = borderRect(b);
+        const mine = p.space.depth(r.x + r.w / 2, r.y + r.h / 2);
+        for (list.slice()) |*x| {
+            const q = borderRect(x.b);
+            // (z-index decides between those that are equally far)
+            var m = p.space.mul(eyeOf(b));
+            if (x.b.parent == b and x.b.style.moves()) m = m.mul(spaceOf(x.b));
+            x.depth = @round((m.depth(q.x + q.w / 2, q.y + q.h / 2) - mine) * 64) / 64;
+        }
+        std.mem.sort(Sorted, list.slice(), {}, struct {
+            fn less(_: void, x: Sorted, y: Sorted) bool {
+                return x.depth < y.depth or x.depth == y.depth and x.z < y.z;
+            }
+        }.less);
+        const l = list.slice();
+        const keep = .{ p.m, p.space, p.base, p.outer, p.stop };
+        var i: usize = 0;
+        while (i < l.len and (l[i].depth < 0 or l[i].depth == 0 and l[i].z < 0)) : (i += 1) if (l[i].whole and l[i].b.parent == b) {
+            try p.context(l[i].b);
+            p.m, p.space, p.base, p.outer, p.stop = keep;
+        };
+        if (!away and @abs(h.det()) >= 1e-9) {
+            if (h.plain() == null) try p.slanted(b, h, true) else try p.ownOf(b);
+            p.m, p.space, p.base, p.outer, p.stop = keep;
+            p.last_ok = false;
+        }
+        while (i < l.len) : (i += 1) if (l[i].whole and l[i].b.parent == b) {
+            try p.context(l[i].b);
+            p.m, p.space, p.base, p.outer, p.stop = keep;
+        };
+    }
+    /// A box without those children.
+    fn ownOf(p: *Paint, b: *Box) Oom!void {
+        if (!b.style.visible and b.first == null) return;
+        try p.deco(b);
+        try p.inside(b);
+        var list = Collected{};
+        try p.collect(b, &list);
+        for (list.slice()) |x| if (!x.whole or x.b.parent != b) try p.one(x);
+    }
+    fn body(p: *Paint, b: *Box) Oom!void {
+        const s = b.style;
+        const alone = p.probe == null and (s.opacity < 1 or s.filter.len > 0 or s.mixes() or s.clip_path != .none or s.mask.len > 0);
         if (s.opacity <= 0 and p.probe == null) return;
         if (s.backdrop.len > 0 and p.probe == null) try p.behind(b);
         if (s.clip_path != .none and p.probe != null) {
@@ -323,11 +394,18 @@ pub const Paint = struct {
             c = p.canvas;
             p.canvas = keep;
             const q = try p.newMask(area);
-            v.alphaMask(&c, q, area);
+            // (not v.alphaMask: that clears from 0, 0, and these begin at the area)
+            var y = area.y0;
+            while (y < area.y1) : (y += 1) {
+                const from = c.px + @as(usize, @intCast(y)) * c.stride;
+                const to = maskRow(q, y);
+                var x: usize = @intCast(area.x0);
+                while (x < area.x1) : (x += 1) to[x] = from[x * 4 + 3];
+            }
             if (mask) |o| meetMask(q, o, area);
             mask = q;
         }
-        v.composite(&p.canvas, &mine_canvas, s.opacity, mask, s.blend, area);
+        if (s.tone) |t| tone.lay(&p.canvas, &mine_canvas, s.opacity, mask, t, area) else v.composite(&p.canvas, &mine_canvas, s.opacity, mask, s.blend, area);
     }
     fn stack(p: *Paint, b: *Box) Oom!void {
         var list = Collected{};
@@ -479,38 +557,128 @@ pub const Paint = struct {
 
     // ── Moving ──────────────────────────────────────────────────────────────
 
-    pub fn transformOf(p: *Paint, b: *Box) Mat {
+    pub fn transformOf(b: *Box) Mat {
+        const q = spaceOf(b).flat();
+        const r = borderRect(b);
+        return q.plain() orelse q.near(.{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 });
+    }
+    /// All that turns and moves a box.
+    pub fn spaceOf(b: *Box) Space {
         const s = b.style;
         const r = borderRect(b);
-        const o = v.Pt{ .x = r.x + s.origin[0].or0(r.w), .y = r.y + s.origin[1].or0(r.h) };
-        var m = Mat.translate(o.x, o.y);
-        if (s.translate) |t| m = m.mul(Mat.translate(t[0].or0(r.w), t[1].or0(r.h)));
-        if (s.rotate != 0) m = m.mul(Mat.rotate(s.rotate));
-        if (s.scale[0] != 1 or s.scale[1] != 1) m = m.mul(Mat.scaling(s.scale[0], s.scale[1]));
+        var m = Space{};
+        if (s.translate) |t| m = Space.translate(t[0].or0(r.w), t[1].or0(r.h), 0);
+        if (s.rotate != 0) m = m.mul(Space.rotate(0, 0, 1, s.rotate));
+        if (s.scale[0] != 1 or s.scale[1] != 1) m = m.mul(Space.scaling(s.scale[0], s.scale[1], 1));
         for (s.transform) |t| m = m.mul(switch (t) {
-            .translate => |x| Mat.translate(x[0].or0(r.w), x[1].or0(r.h)),
-            .scale => |x| Mat.scaling(x[0], x[1]),
-            .rotate => |x| Mat.rotate(x),
-            .skew => |x| Mat.skewX(x[0]).mul(Mat.skewY(x[1])),
-            .matrix => |x| Mat{ .a = x[0], .b = x[1], .c = x[2], .d = x[3], .e = x[4], .f = x[5] },
-            .rotate_x => |x| blk: {
-                const k = p.turned(0, x);
-                break :blk Mat.scaling(1, k);
-            },
-            .rotate_y => |x| blk: {
-                const k = p.turned(1, x);
-                break :blk Mat.scaling(k, 1);
-            },
-            .none => Mat{},
+            .translate => |x| Space.translate(x[0].or0(r.w), x[1].or0(r.h), x[2].or0(0)),
+            .scale => |x| Space.scaling(x[0], x[1], x[2]),
+            .rotate => |x| Space.rotate(x[0], x[1], x[2], x[3]),
+            .skew => |x| Space.of(Mat.skewX(x[0]).mul(Mat.skewY(x[1]))),
+            .matrix => |x| Space{ .m = x },
+            .eye => |d| Space.eye(d),
         });
-        return m.mul(Mat.translate(-o.x, -o.y));
+        return m.about(r.x + s.origin[0].or0(r.w), r.y + s.origin[1].or0(r.h), s.origin_z);
     }
-    /// How much shorter a side looks after one more turn.
-    fn turned(p: *Paint, i: usize, x: f32) f32 {
-        const before = @cos(p.turn[i] * std.math.pi / 180);
-        p.turn[i] += x;
-        const after = @cos(p.turn[i] * std.math.pi / 180);
-        return if (@abs(before) < 1e-3) after else after / before;
+    /// The eye that looks at what is inside of a box.
+    fn eyeOf(b: *Box) Space {
+        const s = b.style;
+        if (s.perspective <= 0) return .{};
+        const r = borderRect(b);
+        return Space.eye(s.perspective).about(r.x + s.eye_at[0].or0(r.w), r.y + s.eye_at[1].or0(r.h), 0);
+    }
+    const Stand = struct { base: Plane = .{}, space: Space = .{}, any: bool = false };
+    /// How a box stands to the page; null: no transforms around it.
+    pub fn standing(b: *Box) ?Plane {
+        const s = standIn(b);
+        return if (s.any) s.base.mul(s.space.flat()) else null;
+    }
+    fn standIn(b: *Box) Stand {
+        const u = b.parent orelse return .{};
+        var s = standIn(u);
+        const solid = u.style.deep();
+        if (b.kind == .text or b.kind == .br or !solid and !b.style.moves()) return s;
+        if (!solid) s = .{ .base = s.base.mul(s.space.flat()) };
+        s.any = true;
+        s.space = s.space.mul(eyeOf(u));
+        if (b.style.moves()) s.space = s.space.mul(spaceOf(b));
+        return s;
+    }
+
+    /// A box that is seen at an angle: painted flat, then put where it is.
+    fn slanted(p: *Paint, b: *Box, h: Plane, own: bool) Oom!void {
+        const r = p.boundsOf(b);
+        if (p.probe) |at_| {
+            const q = (h.invert() orelse return).apply(at_) orelse return;
+            if (h.apply(q) == null) return;
+            p.m = h.near(q);
+            return if (own) p.ownOf(b) else p.body(b);
+        }
+        const reg = p.outer;
+        const area = if (h.around(r)) |x| IRect.around(x).meet(reg.r) else reg.r;
+        if (area.empty()) return;
+        // As large as it is seen at its largest, within bounds
+        var k: f32 = 0.1;
+        for ([_]v.Pt{ .{ .x = r.x0, .y = r.y0 }, .{ .x = r.x1, .y = r.y0 }, .{ .x = r.x1, .y = r.y1 }, .{ .x = r.x0, .y = r.y1 }, .{ .x = (r.x0 + r.x1) / 2, .y = (r.y0 + r.y1) / 2 } }) |c| if (h.apply(c) != null) {
+            k = @max(k, h.near(c).maxScale());
+        };
+        k = @min(@min(k, 2 * p.dpr + 1), @sqrt(8e6 / @max(1, r.w() * r.h())));
+        const all = IRect{ .x1 = @intFromFloat(@ceil(r.w() * k) + 2), .y1 = @intFromFloat(@ceil(r.h() * k) + 2) };
+        const keep = .{ p.canvas, p.outer, p.stop, p.m, p.space, p.base };
+        const w: usize = @intCast(all.x1);
+        const px = try p.a.alloc(u32, w * @as(usize, @intCast(all.y1)));
+        @memset(px, 0);
+        const c = v.Canvas{ .px = @ptrCast(px.ptr), .w = @intCast(all.x1), .h = @intCast(all.y1), .stride = w * 4 };
+        p.canvas = c;
+        p.outer = .{ .r = all };
+        p.stop = @ptrCast(@alignCast(b.clip));
+        p.last_ok = false;
+        p.m = Mat.translate(1, 1).mul(Mat.scaling(k, k)).mul(Mat.translate(-r.x0, -r.y0));
+        const local = p.m;
+        p.space = .{};
+        p.base = p.m;
+        try if (own) p.ownOf(b) else p.body(b);
+        p.canvas, p.outer, p.stop, p.m, p.space, p.base = keep;
+        p.last_ok = false;
+        const inv = h.mul(Plane.of(local.invert() orelse return)).invert() orelse return;
+        // (w of a point there, to leave out what is behind the eye)
+        const back = h.mul(Plane.of(local.invert().?));
+        var y = area.y0;
+        while (y < area.y1) : (y += 1) {
+            const to = p.canvas.px + @as(usize, @intCast(y)) * p.canvas.stride;
+            const cover = if (reg.mask) |m| maskRow(m, y) else null;
+            var x = area.x0;
+            while (x < area.x1) : (x += 1) {
+                const cov = if (cover) |q| q[@intCast(x)] else 255;
+                if (cov == 0) continue;
+                const fx = @as(f32, @floatFromInt(x)) + 0.5;
+                const fy = @as(f32, @floatFromInt(y)) + 0.5;
+                const m = &inv.m;
+                const d = m[6] * fx + m[7] * fy + m[8];
+                if (@abs(d) < 1e-9) continue;
+                const q = v.Pt{ .x = (m[0] * fx + m[1] * fy + m[2]) / d, .y = (m[3] * fx + m[4] * fy + m[5]) / d };
+                if (!(q.x > 0 and q.y > 0 and q.x < @as(f32, @floatFromInt(all.x1)) and q.y < @as(f32, @floatFromInt(all.y1)))) continue;
+                if (back.m[6] * q.x + back.m[7] * q.y + back.m[8] < 1e-4) continue;
+                over(to + @as(usize, @intCast(x)) * 4, between4(&c, q.x - 0.5, q.y - 0.5), cov);
+            }
+        }
+    }
+    /// The pixel at a place between pixels.
+    fn between4(c: *const v.Canvas, x: f32, y: f32) [4]u8 {
+        const V = @Vector(4, f32);
+        const x0 = @floor(x);
+        const y0 = @floor(y);
+        const u = x - x0;
+        const t = y - y0;
+        var s: V = @splat(0);
+        for ([_]f32{ 0, 1 }) |j| for ([_]f32{ 0, 1 }) |i| {
+            const a = x0 + i;
+            const b = y0 + j;
+            if (a < 0 or b < 0 or a >= @as(f32, @floatFromInt(c.w)) or b >= @as(f32, @floatFromInt(c.h))) continue;
+            const at_: @Vector(4, u8) = (c.px + @as(usize, @intFromFloat(b)) * c.stride + @as(usize, @intFromFloat(a)) * 4)[0..4].*;
+            s += @as(V, @floatFromInt(at_)) * @as(V, @splat((if (i == 0) 1 - u else u) * (if (j == 0) 1 - t else t)));
+        };
+        return @as(@Vector(4, u8), @intFromFloat(s + @as(V, @splat(0.5))));
     }
     fn boundsOf(p: *Paint, b: *Box) v.Rect {
         var r = v.Rect.none;
@@ -538,11 +706,7 @@ pub const Paint = struct {
         while (c) |x| : (c = x.next) {
             var q = p.boundsOf(x);
             if (q.isVoid()) continue;
-            if (x.kind != .text and x.style.moves()) {
-                const keep = p.turn;
-                q = q.transform(p.transformOf(x));
-                p.turn = keep;
-            }
+            if (x.kind != .text and x.style.moves()) q = eyeOf(b).mul(spaceOf(x)).flat().around(q) orelse v.Rect.xywh(-1e5, -1e5, 2e5, 2e5);
             r = r.join(q);
         }
         return r;
@@ -1710,6 +1874,7 @@ pub const Paint = struct {
         var h = m.h;
         var k: f32 = 1;
         const full = p.m.mul(to);
+        @constCast(m).seen = true;
         if (!near) for (m.halves) |x| {
             if (full.meanScale() * k > 0.6) break;
             px = x orelse break;
@@ -1873,7 +2038,9 @@ pub const Paint = struct {
                 const lim = forms.limits(n);
                 const at_: f32 = if (lim.max > lim.min) @floatCast((forms.rangeAt(n) - lim.min) / (lim.max - lim.min)) else 0;
                 const th: f32 = if (s.range_thumb) |t| (t.width.get(null) orelse 16) else 16;
-                const track_h: f32 = if (s.range_track) |t| (t.height.get(null) orelse 6) else if (s.background[3] > 0 or s.bg.len > 0) 0 else 6;
+                const track_h: f32 = if (s.range_track) |t| (t.height.get(null) orelse 6) else if (s.background[3] > 0 or (for (s.bg) |g| {
+                    if (g.image != .none) break true;
+                } else false)) 0 else 6;
                 const y = r.y + r.h / 2;
                 const x = r.x + (r.w - th) * (if (s.rtl) 1 - at_ else at_);
                 if (track_h > 0) {

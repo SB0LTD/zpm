@@ -10,6 +10,7 @@ const cascade = @import("cascade.sig");
 const page = @import("page.sig");
 const dom = @import("dom.sig");
 const Page = page.Page;
+const Paint = @import("paint.sig").Paint;
 const Style = st.Style;
 const Prop = props.Prop;
 
@@ -201,9 +202,11 @@ const Out = struct {
                     b.w = x.w;
                     b.h = x.h;
                 }
-                const m = o.p.paint.transformOf(&b);
-                o.put("matrix(", .{});
-                for ([_]f32{ m.a, m.b, m.c, m.d, m.e, m.f }, 0..) |x, i| {
+                const all = Paint.spaceOf(&b).m;
+                const flat = all[2] == 0 and all[3] == 0 and all[6] == 0 and all[7] == 0 and all[8] == 0 and all[9] == 0 and all[10] == 1 and all[11] == 0 and all[14] == 0;
+                const six = [_]f32{ all[0], all[1], all[4], all[5], all[12], all[13] };
+                o.put("{s}(", .{if (flat) "matrix" else "matrix3d"});
+                for (if (flat) @as([]const f32, &six) else &all, 0..) |x, i| {
                     if (i > 0) o.put(", ", .{});
                     o.num(x);
                 }

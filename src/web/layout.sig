@@ -58,6 +58,9 @@ pub const Layout = struct {
     root: *Box = undefined,
     /// What percentages of inline boxes' edges count from.
     inline_w: f32 = 0,
+    /// The columns that are filled now, and how wide they are together.
+    many: ?*Box = null,
+    many_w: f32 = 0,
     depth: u32 = 0,
 
     pub fn page(l: *Layout, root: *Box) Oom!void {
@@ -416,7 +419,7 @@ pub const Layout = struct {
         }
         return m;
     }
-    fn blocks(l: *Layout, b: *Box, cw: f32, fl: *Floats, ox: f32, oy: f32) Oom!f32 {
+    fn blocks(l: *Layout, b: *Box, cw0: f32, fl: *Floats, ox: f32, oy: f32) Oom!f32 {
         const closed = b.closed() or b == l.root;
         const x0 = b.left();
         var y = b.head();
@@ -431,6 +434,7 @@ pub const Layout = struct {
         var c = b.first;
         while (c) |x| : (c = x.next) {
             x.up = b;
+            const cw = if (x.style.spans and l.many == b) l.many_w else cw0;
             if (x.out == .absolute) {
                 x.static = .{ x0, y + pending.sum() };
                 x.static_up = b;
@@ -558,18 +562,29 @@ pub const Layout = struct {
         _ = try fl.list.add(l.a, .{ .r = .{ .x = ox + x0 + at, .y = y, .w = w, .h = h }, .right = right });
     }
 
-    /// Columns side by side; a child block or a line is never cut.
-    fn columns(l: *Layout, b: *Box, cw: f32, _: *Floats) Oom!f32 {
-        const s = b.style;
+    /// How many columns, how wide, and what is between two.
+    pub fn across(s: *const Style, cw: f32) [3]f32 {
         const gap = if (s.col_gap.kind == .normal) s.size else s.col_gap.or0(cw);
         var n: f32 = @floatFromInt(@max(1, s.columns));
         if (s.column_w.kind == .px and s.column_w.px > 0) {
             const m = @max(1, @floor((cw + gap) / (s.column_w.px + gap)));
             n = if (s.columns > 0) @min(n, m) else m;
         }
-        const w = @max(1, (cw - gap * (n - 1)) / n);
+        return .{ n, @max(1, (cw - gap * (n - 1)) / n), gap };
+    }
+    /// Columns side by side; a child block or a line is never cut.
+    fn columns(l: *Layout, b: *Box, cw: f32, _: *Floats) Oom!f32 {
+        const n, const w, const gap = across(b.style, cw);
         var own: Floats = .{};
+        const many = .{ l.many, l.many_w };
+        l.many = b;
+        l.many_w = cw;
+        defer l.many, l.many_w = many;
         const total = if (b.lined) try lines.flow(l, b, w, b.left(), b.head(), &own, 0, 0) - b.head() else try l.blocks(b, w, &own, 0, 0);
+        if (!b.lined) {
+            var x = b.first;
+            while (x) |y| : (x = y.next) if (y.style.spans and y.out == .flow) return parts(b, n, w + gap, total);
+        }
         var h = b.known orelse total / n;
         for (0..60) |_| {
             var c = Cut{ .top = b.head(), .head = b.head(), .h = h };
@@ -580,6 +595,44 @@ pub const Layout = struct {
         var c = Cut{ .top = b.head(), .head = b.head(), .h = h, .step = w + gap, .do = true };
         c.walk(b, 0);
         return @min(h, total);
+    }
+    /// Columns above, between and below what lies across them all.
+    fn parts(b: *Box, n: f32, step: f32, total: f32) f32 {
+        var out = b.head();
+        var x = b.first;
+        while (x) |from| {
+            var e: ?*Box = from;
+            var top: ?f32 = null;
+            while (e) |y| : (e = y.next) if (y.out == .flow) {
+                if (y.style.spans) break;
+                if (top == null) top = y.y;
+            };
+            if (top) |y0| {
+                const size = (if (e) |y| y.y else b.head() + total) - y0;
+                var h = size / n;
+                for (0..60) |_| {
+                    var c = Cut{ .top = y0, .head = y0, .h = h };
+                    c.some(from, e, 0);
+                    if (c.col < n) break;
+                    h += @max(4, size / n / 20);
+                }
+                var c = Cut{ .top = y0, .head = y0, .h = h, .step = step, .do = true };
+                c.some(from, e, 0);
+                var k: ?*Box = from;
+                while (k != e) : (k = k.?.next) if (k.?.out == .flow) {
+                    k.?.y += out - y0;
+                };
+                out += @min(h, size);
+            }
+            const y = e orelse break;
+            var k = y.next;
+            while (k != null and k.?.out != .flow) k = k.?.next;
+            const down = (if (k) |q| q.y else b.head() + total) - y.y;
+            y.y = out;
+            out += down;
+            x = y.next;
+        }
+        return out - b.head();
     }
     /// Deals what lies in one long column out over several.
     const Cut = struct {
@@ -620,8 +673,14 @@ pub const Layout = struct {
                 }
                 return;
             }
-            var k = b.first;
-            while (k) |x| : (k = x.next) {
+            c.some(b.first, null, oy);
+        }
+        fn some(c: *Cut, from_: ?*Box, to: ?*Box, oy: f32) void {
+            const col0 = c.col;
+            const top0 = c.top;
+            var k = from_;
+            while (k != to) : (k = k.?.next) {
+                const x = k.?;
                 if (x.out != .flow) continue;
                 const y = oy + x.y;
                 const long = y + x.h - c.top > c.h + 0.5;

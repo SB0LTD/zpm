@@ -18,6 +18,58 @@ pub const Cursor = enum(u8) { auto, default, pointer, text, move, crosshair, wai
 pub const Role = enum(u8) { named, fallback, emoji };
 pub const Mods = packed struct(u8) { ctrl: bool = false, shift: bool = false, alt: bool = false, meta: bool = false, _: u4 = 0 };
 
+// For an agent that acts on a page: what things.sig says of its elements.
+pub const Kind = enum(u8) { other, link, button, field, area, checkbox, radio, toggle, select, slider, file, picker, tab, item, summary, editable };
+pub const Is = packed struct(u16) {
+    /// A person sees it now, and a click would reach it.
+    seen: bool = false,
+    /// It has a place, but one has to scroll for it.
+    away: bool = false,
+    /// Something else lies over it.
+    covered: bool = false,
+    disabled: bool = false,
+    checked: bool = false,
+    focused: bool = false,
+    required: bool = false,
+    readonly: bool = false,
+    /// Takes a password or a code; its value is never told.
+    secret: bool = false,
+    /// Takes the number of a card or an account, or sends such a form.
+    money: bool = false,
+    /// Sends its form.
+    sends: bool = false,
+    /// The name it gives itself is not what is written on it.
+    misnamed: bool = false,
+    _: u4 = 0,
+};
+pub const Thing = struct {
+    n: u32,
+    role: Kind,
+    is: Is,
+    /// In the window, in the units of the page.
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    name: []const u8,
+    value: []const u8,
+    /// What is written on it, when that is not its name.
+    words: []const u8,
+    /// Type of a field; choices of a select, one a line.
+    kind: []const u8,
+    choices: []const u8,
+    /// Where a link leads, or where its form goes.
+    to: []const u8,
+};
+/// What `act` can do. `words`: for type, set and choose the text, for check
+/// "on" or "off", for key its name ("Enter", "ctrl+a").
+pub const How = enum(u8) { click, double, right, hover, focus, type, set, choose, check, key, show };
+/// done; gone: no such element any more; changed: it is no longer what it was
+/// in the last list; hidden and covered: a person could not reach it (`by`:
+/// what lies over it); secret and money: only with `agreed`; wrong: it does
+/// not take that.
+pub const Why = enum(u8) { done, gone, changed, hidden, covered, disabled, secret, money, wrong };
+
 /// From the app to the page.
 pub const Down = union(enum(u8)) {
     /// Handles are ones that the page's process got when it was made.
@@ -49,6 +101,12 @@ pub const Down = union(enum(u8)) {
     ping: struct { n: u32 },
     /// Ends the script that runs now.
     stop: struct {},
+    /// Asks what is on the page; `Up.things` answers.
+    things: struct { id: u32 },
+    /// Does something with element `n` of the last list; `Up.did` answers.
+    /// Key with `n` 0 goes to what has the focus. `agreed`: the person said
+    /// yes to a password or a payment.
+    act: struct { id: u32, n: u32, how: How, words: []const u8 = "", agreed: bool = false },
 };
 
 /// From the page to the app.
@@ -70,6 +128,22 @@ pub const Up = union(enum(u8)) {
     caret: struct { x: f32, y: f32, h: f32 },
     loaded: struct {},
     pong: struct { n: u32 },
+    /// `items`: see Things. `words`: what a person can read on the page, with
+    /// [n] behind each element. `x`, `y`: how far it is scrolled; `tall`: its height.
+    things: struct { id: u32, address: []const u8, title: []const u8, x: f32, y: f32, w: f32, h: f32, tall: f32, words: []const u8, items: []const u8 },
+    did: struct { id: u32, why: Why, by: u32 },
+};
+
+/// Reads `Up.things.items`.
+pub const Things = struct {
+    b: []const u8,
+    pub fn next(l: *Things) ?Thing {
+        if (l.b.len == 0) return null;
+        return read(Thing, l.b, &l.b) catch {
+            l.b = "";
+            return null;
+        };
+    }
 };
 
 // ── Frames ──────────────────────────────────────────────────────────────────
@@ -81,32 +155,63 @@ fn sizeOf(x: anytype) usize {
         else => @sizeOf(@TypeOf(x)),
     };
 }
+/// Bytes that the fields of a struct take.
+pub fn room(x: anytype) usize {
+    var n: usize = 0;
+    inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| n += sizeOf(@field(x, f));
+    return n;
+}
 pub fn length(m: anytype) usize {
     switch (m) {
-        inline else => |x| {
-            var n: usize = 5;
-            inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| n += sizeOf(@field(x, f));
-            return n;
-        },
+        inline else => |x| return 5 + room(x),
     }
+}
+/// Writes the fields of a struct; `out` has `room(x)` bytes.
+pub fn write(x: anytype, out: []u8) void {
+    var i: usize = 0;
+    inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| {
+        const v = @field(x, f);
+        const T = @TypeOf(v);
+        if (T == []const u8) {
+            std.mem.writeInt(u32, out[i..][0..4], @intCast(v.len), .little);
+            @memcpy(out[i + 4 ..][0..v.len], v);
+        } else if (T == bool) out[i] = @intFromBool(v) else @memcpy(out[i..][0..@sizeOf(T)], std.mem.asBytes(&v));
+        i += sizeOf(v);
+    }
+}
+fn read(comptime P: type, b: []const u8, rest: *[]const u8) error{Garbled}!P {
+    var o: P = undefined;
+    var i: usize = 0;
+    const s = @typeInfo(P).@"struct";
+    inline for (s.field_names, s.field_types) |f, F| {
+        if (F == []const u8) {
+            if (b.len - i < 4) return error.Garbled;
+            const n = std.mem.readInt(u32, b[i..][0..4], .little);
+            i += 4;
+            if (b.len - i < n) return error.Garbled;
+            @field(o, f) = b[i..][0..n];
+            i += n;
+            continue;
+        }
+        const n = if (F == bool) 1 else @sizeOf(F);
+        if (b.len - i < n) return error.Garbled;
+        if (F == bool) {
+            @field(o, f) = b[i] != 0;
+        } else if (@typeInfo(F) == .@"enum") {
+            if (b[i] >= @typeInfo(F).@"enum".field_names.len) return error.Garbled;
+            @field(o, f) = @enumFromInt(b[i]);
+        } else @memcpy(std.mem.asBytes(&@field(o, f)), b[i..][0..n]);
+        i += n;
+    }
+    rest.* = b[i..];
+    return o;
 }
 /// `out` has `length(m)` bytes.
 pub fn encode(m: anytype, out: []u8) void {
     std.mem.writeInt(u32, out[0..4], @intCast(out.len - 4), .little);
     out[4] = @intFromEnum(m);
     switch (m) {
-        inline else => |x| {
-            var i: usize = 5;
-            inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |f| {
-                const v = @field(x, f);
-                const T = @TypeOf(v);
-                if (T == []const u8) {
-                    std.mem.writeInt(u32, out[i..][0..4], @intCast(v.len), .little);
-                    @memcpy(out[i + 4 ..][0..v.len], v);
-                } else if (T == bool) out[i] = @intFromBool(v) else @memcpy(out[i..][0..@sizeOf(T)], std.mem.asBytes(&v));
-                i += sizeOf(v);
-            }
-        },
+        inline else => |x| write(x, out[5..]),
     }
 }
 /// What stands in one frame, without its length. Texts are slices of it.
@@ -115,30 +220,8 @@ pub fn decode(comptime T: type, b: []const u8) error{Garbled}!T {
     if (b.len == 0) return error.Garbled;
     const u = @typeInfo(T).@"union";
     inline for (u.field_names, u.field_types, 0..) |name, P, k| if (b[0] == k) {
-        var o: P = undefined;
-        var i: usize = 1;
-        const s = @typeInfo(P).@"struct";
-        inline for (s.field_names, s.field_types) |f, F| {
-            if (F == []const u8) {
-                if (b.len - i < 4) return error.Garbled;
-                const n = std.mem.readInt(u32, b[i..][0..4], .little);
-                i += 4;
-                if (b.len - i < n) return error.Garbled;
-                @field(o, f) = b[i..][0..n];
-                i += n;
-                continue;
-            }
-            const n = if (F == bool) 1 else @sizeOf(F);
-            if (b.len - i < n) return error.Garbled;
-            if (F == bool) {
-                @field(o, f) = b[i] != 0;
-            } else if (@typeInfo(F) == .@"enum") {
-                if (b[i] >= @typeInfo(F).@"enum".field_names.len) return error.Garbled;
-                @field(o, f) = @enumFromInt(b[i]);
-            } else @memcpy(std.mem.asBytes(&@field(o, f)), b[i..][0..n]);
-            i += n;
-        }
-        return @unionInit(T, name, o);
+        var rest: []const u8 = "";
+        return @unionInit(T, name, try read(P, b[1..], &rest));
     };
     return error.Garbled;
 }
@@ -320,6 +403,7 @@ test "frames" {
         .{ .load = .{ .source = "<p>hi", .address = "about:blank" } },
         .{ .mouse = .{ .what = 1, .x = 3.5, .y = -2, .mods = .{ .shift = true } } },
         .{ .stop = .{} },
+        .{ .act = .{ .id = 4, .n = 7, .how = .set, .words = "Ann" } },
         .{ .font = .{ .family = "arial", .weight = 700, .italic = true, .index = 0, .role = .emoji, .handle = 0x1234, .size = 9 } },
     };
     var b: [1000]u8 = undefined;
@@ -337,4 +421,11 @@ test "frames" {
         _ = decode(Down, b[j..k]) catch continue;
     };
     try std.testing.expectError(error.Garbled, decode(Down, &.{ 99, 3 }));
+
+    const one = Thing{ .n = 3, .role = .field, .is = .{ .seen = true, .secret = true }, .x = 1, .y = 2, .w = 3, .h = 4, .name = "Password", .value = "", .words = "", .kind = "password", .choices = "", .to = "" };
+    write(one, b[0..room(one)]);
+    write(one, b[room(one)..][0..room(one)]);
+    var l = Things{ .b = b[0 .. 2 * room(one)] };
+    for (0..2) |_| try std.testing.expectEqualDeep(one, l.next().?);
+    try std.testing.expect(l.next() == null);
 }

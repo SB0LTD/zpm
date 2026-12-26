@@ -511,7 +511,7 @@ const Compiler = struct {
                     if (c.unicode() and x & 0xFC00 == 0xD800 and c.is("\\u")) {
                         const at = c.i;
                         c.i += 2;
-                        if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + ((x & 0x3FF) << 10 | y & 0x3FF);
+                        if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + ((x & 0x3FF) << 10 | (y & 0x3FF));
                         c.i = at;
                     }
                     return x;

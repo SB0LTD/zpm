@@ -1,6 +1,7 @@
 //! @zpm/web: a web page: its document, looks, scripts and pixels. It opens
 //! nothing itself; whatever comes from outside is asked for (`Outside`).
 pub const vector = @import("vector");
+pub const js = @import("js");
 pub const page = @import("page.sig");
 pub const Page = page.Page;
 pub const Options = page.Options;
@@ -14,7 +15,10 @@ pub const Answer = page.Page.Answer;
 pub const Mods = page.Mods;
 pub const Cursor = @import("style.sig").Cursor;
 pub const Font = @import("text.sig").Font;
+pub const things = @import("things.sig");
+pub const Prop = @import("props.sig").Prop;
 
 test {
     _ = @import("tests.sig");
+    _ = @import("page_tests.sig");
 }

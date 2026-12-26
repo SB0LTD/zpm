@@ -8,12 +8,16 @@ const Handle = wire.Handle;
 
 comptime {
     // Both sides count their names the same way.
-    for (.{ .{ web.Level, wire.Level }, .{ web.Go, wire.Go }, .{ web.What, wire.What }, .{ web.Dialog, wire.Dialog }, .{ web.Cursor, wire.Cursor }, .{ web.Font.Role, wire.Role } }) |x| {
+    for (.{ .{ web.Level, wire.Level }, .{ web.Go, wire.Go }, .{ web.What, wire.What }, .{ web.Dialog, wire.Dialog }, .{ web.Cursor, wire.Cursor }, .{ web.Font.Role, wire.Role }, .{ web.things.Role, wire.Kind }, .{ web.things.How, wire.How }, .{ web.things.Why, wire.Why } }) |x| {
         const a = @typeInfo(x[0]).@"enum".field_names;
         const b = @typeInfo(x[1]).@"enum".field_names;
         if (a.len != b.len) @compileError("wire.sig and page.sig differ");
         for (a, b) |p, q| if (!std.mem.eql(u8, p, q)) @compileError("wire.sig and page.sig differ: " ++ p);
     }
+}
+comptime {
+    const a = @typeInfo(web.things.Is).@"struct".field_names;
+    for (a, @typeInfo(wire.Is).@"struct".field_names) |p, q| if (!std.mem.eql(u8, p, q)) @compileError("wire.sig and things.sig differ: " ++ p);
 }
 fn same(comptime T: type, x: anytype) T {
     return @enumFromInt(@intFromEnum(x));
@@ -241,8 +245,36 @@ fn handle(m: wire.Down) void {
         .run => |x| page.evaluate(x.source),
         .ping => |x| tell(.{ .pong = .{ .n = x.n } }),
         .stop => stop.store(false, .release),
+        .things => |x| {
+            var l = Items{};
+            const words = web.things.list(&page, &l, Items.add) catch fail(3);
+            tell(.{ .things = .{ .id = x.id, .address = page.url, .title = if (page.title_n <= page.title.len) page.title[0..page.title_n] else "", .x = page.scroll[0], .y = page.scroll[1], .w = page.opt.w, .h = page.opt.h, .tall = if (page.root) |r| r.sh else 0, .words = words, .items = l.b[0..l.n] } });
+            if (l.b.len > 0) _ = wire.VirtualFree(l.b.ptr, 0, 0x8000);
+        },
+        .act => |x| {
+            const d = web.things.act(&page, x.n, same(web.things.How, x.how), x.words, x.agreed) catch fail(3);
+            tell(.{ .did = .{ .id = x.id, .why = same(wire.Why, d.why), .by = d.by } });
+        },
     }
 }
+const Items = struct {
+    b: []u8 = &.{},
+    n: usize = 0,
+    const most = 64 << 20;
+    fn add(l: *Items, t: web.things.Thing) void {
+        var x: wire.Thing = undefined;
+        inline for (@typeInfo(wire.Thing).@"struct".field_names) |f| @field(x, f) = switch (@TypeOf(@field(x, f))) {
+            wire.Kind => same(wire.Kind, t.role),
+            wire.Is => @bitCast(t.is),
+            else => @field(t, f),
+        };
+        if (l.b.len == 0) l.b = (wire.VirtualAlloc(null, most, 0x2000, 1) orelse return)[0..most];
+        const k = wire.room(x);
+        if (l.n + k > most or wire.VirtualAlloc(l.b.ptr, l.n + k, 0x1000, 4) == null) return;
+        wire.write(x, l.b[l.n..][0..k]);
+        l.n += k;
+    }
+};
 /// All that came. A row of moves of the mouse counts as its last.
 fn listen() void {
     var f = wire.Frames{ .b = queue.take() };

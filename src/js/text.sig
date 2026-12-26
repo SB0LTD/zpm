@@ -374,6 +374,8 @@ pub fn install(vm: *Vm) Error!void {
     try b.family(vm, p, search, Search, 1);
     try b.family(vm, p, cut, enum { slice, substring, substr }, 2);
     try b.family(vm, p, trim, enum { trim, trimStart, trimEnd }, 0);
+    // The old names are the same functions.
+    for ([_][2][]const u8{ .{ "trimLeft", "trimStart" }, .{ "trimRight", "trimEnd" } }) |n| try object.add(vm, p, try vm.key(n[0]), try object.get(vm, p, try vm.key(n[1]), Value.obj(p)), val.PropFlags.hidden);
     try b.family(vm, p, pad, enum { padStart, padEnd }, 1);
     try b.family(vm, p, case, enum { toLowerCase, toUpperCase, toLocaleLowerCase, toLocaleUpperCase }, 0);
     try b.family(vm, p, replace, enum { replace, replaceAll }, 2);

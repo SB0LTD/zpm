@@ -40,7 +40,7 @@ fn bufferSlice(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const x = try array.relative(vm, arg(args, 0), n, 0);
     const y = @max(x, try array.relative(vm, arg(args, 1), n, n));
     const r = try vm.newBuffer(y - x);
-    @memcpy(r.d.buffer.data.?[0 .. y - x], o.d.buffer.data.?[x..y]);
+    if (y > x) @memcpy(r.d.buffer.data.?[0 .. y - x], o.d.buffer.data.?[x..y]);
     return Value.obj(r);
 }
 fn isView(_: *Vm, _: Value, args: []const Value) Error!Value {
@@ -82,7 +82,7 @@ fn create(vm: *Vm, _: Value, args: []const Value) Error!Value {
             list = try vm.newArray(0);
             try iterate.into(vm, list, v);
         }
-        const n = try vm.lengthOf(list);
+        const n = if (list.class == .typed) object.typedLen(list) else try vm.lengthOf(list);
         const o = try new(vm, t, n);
         try fillFrom(vm, o, 0, list, n);
         break :blk o;
@@ -119,7 +119,7 @@ fn setAll(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try typedOf(vm, this);
     const src = try vm.toObject(arg(args, 0));
     const at = try vm.toInteger(arg(args, 1));
-    const n = try vm.lengthOf(src);
+    const n = if (src.class == .typed) object.typedLen(src) else try vm.lengthOf(src);
     if (at < 0 or at + @as(f64, @floatFromInt(n)) > @as(f64, @floatFromInt(object.typedLen(o)))) return vm.throw(.RangeError, "offset is out of bounds", .{});
     try fillFrom(vm, o, @intFromFloat(at), src, n);
     return Value.undef;

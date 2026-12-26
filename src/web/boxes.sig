@@ -195,8 +195,8 @@ pub const Builder = struct {
         if (n.kind != .element) return;
         const s = styleOf(n) orelse return;
         if (s.display == .none) {
-            var c = n.first;
-            while (c) |x| : (c = x.after(n)) x.box = null;
+            var c = n.every(n);
+            while (c) |x| : (c = x.every(n)) x.box = null;
             return;
         }
         u.count(s);
@@ -262,8 +262,8 @@ pub const Builder = struct {
     }
     fn children(u: *Builder, b: *Box, n: *Node, s: *const Style) Oom!void {
         _ = s;
-        var c = n.first;
-        while (c) |x| : (c = x.next) try u.node(b, x);
+        var c = n.firstSeen();
+        while (c) |x| : (c = x.nextSeen()) try u.node(b, x);
     }
     fn kindOf(d: st.Display) Kind {
         return switch (d) {

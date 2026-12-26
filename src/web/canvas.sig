@@ -11,6 +11,7 @@ const css = @import("css.sig");
 const boxes = @import("boxes.sig");
 const layout = @import("layout.sig");
 const paint = @import("paint.sig");
+const tone = @import("tone.sig");
 const Page = page.Page;
 const Media = page.Media;
 const Node = dom.Node;
@@ -24,7 +25,7 @@ const IRect = v.IRect;
 const Oom = boxes.Oom;
 const arg = js.builtins.arg;
 
-const Op = enum { source_over, source_in, source_out, source_atop, destination_over, destination_in, destination_out, destination_atop, lighter, copy, xor, multiply, screen, overlay, darken, lighten, color_dodge, color_burn, hard_light, soft_light, difference, exclusion };
+const Op = enum { source_over, source_in, source_out, source_atop, destination_over, destination_in, destination_out, destination_atop, lighter, copy, xor, multiply, screen, overlay, darken, lighten, color_dodge, color_burn, hard_light, soft_light, difference, exclusion, hue, saturation, color, luminosity };
 const Base = enum { alphabetic, top, hanging, middle, ideographic, bottom };
 const Side = enum { start, end, left, right, center };
 const State = struct {
@@ -51,6 +52,10 @@ const State = struct {
     side: Side = .start,
     base: Base = .alphabetic,
     smooth: bool = true,
+    filters: [6]st.Filter = undefined,
+    n_filters: usize = 0,
+    /// As it was written; a string.
+    filter: Value,
     clip: IRect = .{},
     mask: ?*v.Mask = null,
 };
@@ -72,6 +77,7 @@ pub fn trace(vm: *Vm, o: *Object) void {
         vm.markValue(s.fill);
         vm.markValue(s.stroke);
         vm.markValue(s.font);
+        vm.markValue(s.filter);
     }
 }
 
@@ -104,7 +110,7 @@ pub fn reset(p: *Page, n: *Node) Error!void {
 }
 fn fresh(vm: *Vm, m: *const Media) Error!State {
     const black = try vm.key("#000000");
-    return .{ .fill = black, .stroke = black, .font = try vm.key("10px sans-serif"), .clip = IRect.wh(m.w, m.h) };
+    return .{ .fill = black, .stroke = black, .font = try vm.key("10px sans-serif"), .filter = try vm.key("none"), .clip = IRect.wh(m.w, m.h) };
 }
 fn mediaOf(p: *Page, n: *Node) Error!*Media {
     if (n.extra) |x| return @ptrCast(@alignCast(x));
@@ -498,6 +504,21 @@ fn blendOf(op: Op) ?v.Blend {
 /// other ways; its shadow before.
 fn draw(w: *Work, ctx: anytype, f: fn (@TypeOf(ctx), *Work, *v.Canvas, paint.Region, f32, v.Blend) Error!void) Error!void {
     const s = w.s;
+    if (s.n_filters == 0) return drawn(w, ctx, f);
+    if (w.region().r.empty()) return;
+    const all = w.cv.bounds();
+    const q = &w.p.paint;
+    var l = q.layer(all, w.cv) catch return w.vm.outOfMemory();
+    try f(ctx, w, &l, .{ .r = all }, 1, .normal);
+    for (s.filters[0..s.n_filters]) |x| q.filter(&l, all, x, 1) catch return w.vm.outOfMemory();
+    return drawn(w, &l, struct {
+        fn put(c: *v.Canvas, _: *Work, cv: *v.Canvas, reg: paint.Region, a: f32, mode: v.Blend) Error!void {
+            v.composite(cv, c, a, reg.mask, mode, reg.r);
+        }
+    }.put);
+}
+fn drawn(w: *Work, ctx: anytype, f: fn (@TypeOf(ctx), *Work, *v.Canvas, paint.Region, f32, v.Blend) Error!void) Error!void {
+    const s = w.s;
     const reg = w.region();
     if (reg.r.empty()) return;
     const mode = blendOf(s.op);
@@ -509,7 +530,7 @@ fn draw(w: *Work, ctx: anytype, f: fn (@TypeOf(ctx), *Work, *v.Canvas, paint.Reg
     const all = w.cv.bounds();
     var l = w.p.paint.layer(all, w.cv) catch return w.vm.outOfMemory();
     try f(ctx, w, &l, .{ .r = all }, s.alpha, .normal);
-    mix(w, &l, s.op, reg);
+    if (std.meta.stringToEnum(st.Tone, @tagName(s.op))) |t| tone.lay(&w.cv, &l, 1, reg.mask, t, reg.r) else mix(w, &l, s.op, reg);
 }
 /// The ways to join two pictures that reach where nothing is drawn.
 fn mix(w: *Work, l: *const v.Canvas, op: Op, reg: paint.Region) void {
@@ -687,7 +708,7 @@ const Draw = struct {
         var w = try Work.open(vm, this);
         defer w.close();
         const s = w.s;
-        if (!s.fill.isObject() and s.op == .source_over and s.shadow[3] == 0 and s.m.b == 0 and s.m.c == 0) {
+        if (!s.fill.isObject() and s.op == .source_over and s.shadow[3] == 0 and s.n_filters == 0 and s.m.b == 0 and s.m.c == 0) {
             const t = v.Rect.xywh(b[0], b[1], b[2], b[3]).transform(s.m);
             if (whole(t.x0) and whole(t.y0) and whole(t.x1) and whole(t.y1)) {
                 var c = s.fill_c;
@@ -1131,7 +1152,7 @@ fn read(vm: *Vm, this: Value, _: []const Value) Error!Value {
         .direction => vm.key(if (s.style.rtl) "rtl" else "ltr"),
         .imageSmoothingEnabled => Value.boolean(s.smooth),
         .imageSmoothingQuality => vm.key("low"),
-        .filter => vm.key("none"),
+        .filter => s.filter,
         .letterSpacing => vm.str(blk: {
             var b: [30]u8 = undefined;
             break :blk std.fmt.bufPrint(&b, "{d}px", .{s.style.letter_space}) catch "0px";
@@ -1196,7 +1217,6 @@ fn put(vm: *Vm, this: Value, a: []const Value) Error!Value {
             const old = s.op;
             named(vm, Op, x, &s.op) catch {
                 s.op = old;
-                p.once(.warn, "The canvas blend modes hue, saturation, color and luminosity are not supported in this viewer.");
             };
         },
         .textAlign => named(vm, Side, x, &s.side) catch {},
@@ -1209,7 +1229,14 @@ fn put(vm: *Vm, this: Value, a: []const Value) Error!Value {
         .imageSmoothingQuality, .wordSpacing, .fontKerning => {},
         .filter => {
             const c = (try vm.toFlat(x)).chars();
-            if (!c.is("none") and c.len() > 0) p.once(.warn, "The filter of a canvas is not supported in this viewer.");
+            var b: [600]u8 = undefined;
+            if (c.len() > 200) return Value.undef;
+            var q = st.Ctx{ .a = &p.work, .em = s.style.size, .rem = 16, .vw = p.opt.w, .vh = p.opt.h, .parent = &s.style };
+            const l = (st.filters(css.trim(js.strings.toUtf8(c, &b)), &q) catch return vm.outOfMemory()) orelse return Value.undef;
+            if (l.len > s.filters.len) return Value.undef;
+            @memcpy(s.filters[0..l.len], l);
+            s.n_filters = l.len;
+            s.filter = Value.str(try js.strings.flat(vm, try vm.toFlat(x)));
         },
         .letterSpacing => {
             var b: [100]u8 = undefined;

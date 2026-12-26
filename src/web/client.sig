@@ -15,7 +15,7 @@
 //!
 //! Layer 1. Windows only. No allocator.
 const std = @import("std");
-const wire = @import("web_wire");
+pub const wire = @import("web_wire");
 const Handle = wire.Handle;
 
 pub const Event = wire.Up;

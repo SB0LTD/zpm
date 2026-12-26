@@ -67,6 +67,9 @@ pub const Node = extern struct {
     sel_start: u32,
     sel_end: u32,
     index: i32,
+    /// For things.sig: its number, and what it was when it was last told.
+    number: u32,
+    seal: u32,
     scroll_x: f32,
     scroll_y: f32,
     /// Listeners and other things the script side keeps.
@@ -78,6 +81,8 @@ pub const Node = extern struct {
     extra: ?*anyopaque,
     /// Content of a template; the host of a shadow root.
     content: ?*Node,
+    /// The shadow root of an element.
+    shade: ?*Node,
 
     pub const Is = packed struct(u32) {
         connected: bool = false,
@@ -144,6 +149,89 @@ pub const Node = extern struct {
         var o = o0;
         while (o) |x| : (o = x.parent) if (x == n) return true;
         return false;
+    }
+    /// Where its children are written: a template's lie in its content.
+    pub fn holder(n: *Node) *Node {
+        return if (n.kind == .element) n.content orelse n else n;
+    }
+
+    // What is seen of a page with shadow trees: an element that has one shows
+    // that instead of its children, and a <slot> in it shows those.
+
+    pub fn root(n0: *Node) *Node {
+        var n = n0;
+        while (n.parent) |p| n = p;
+        return n;
+    }
+    /// Whose child it is on the screen; null: nobody's.
+    pub fn over(n: *Node) ?*Node {
+        const p = n.parent orelse return null;
+        if (p.is.shadow) return p.content;
+        return if (p.shade != null) n.slotOf() else p;
+    }
+    /// The first slot of its name in the shadow tree it stands before.
+    pub fn slotOf(n: *Node) ?*Node {
+        const s = (n.parent orelse return null).shade orelse return null;
+        if (n.kind != .element and n.kind != .text) return null;
+        const name = if (n.kind == .element) n.attr("slot") else null;
+        var x: ?*Node = s.first;
+        while (x) |y| : (x = y.after(s)) if (y.isEl(.slot) and sameName(y.attr("name"), name)) return y;
+        return null;
+    }
+    fn sameName(a: ?*String, b: ?*String) bool {
+        const x = if (a) |q| q.len else 0;
+        if (x != if (b) |q| q.len else 0) return false;
+        return x == 0 or a.?.chars().eql(b.?.chars());
+    }
+    fn slotted(first: ?*Node, s: *Node) ?*Node {
+        var x = first;
+        while (x) |y| : (x = y.next) if (y.slotOf() == s) return y;
+        return null;
+    }
+    pub fn firstSeen(n: *Node) ?*Node {
+        if (n.shade) |s| return s.first;
+        if (n.isEl(.slot)) {
+            const r = n.root();
+            if (r.is.shadow) if (slotted(r.content.?.first, n)) |x| return x;
+        }
+        return n.first;
+    }
+    pub fn nextSeen(n: *Node) ?*Node {
+        const p = n.parent orelse return null;
+        return if (p.shade != null) slotted(n.next, n.slotOf() orelse return null) else n.next;
+    }
+    /// As after() and past(), of what is seen.
+    pub fn afterSeen(n: *Node, top: *Node) ?*Node {
+        return n.firstSeen() orelse n.pastSeen(top);
+    }
+    pub fn pastSeen(n0: *Node, top: *Node) ?*Node {
+        var n = n0;
+        while (n != top) {
+            if (n.nextSeen()) |x| return x;
+            n = n.over() orelse return null;
+        }
+        return null;
+    }
+    pub fn containsSeen(n: *Node, o0: ?*Node) bool {
+        var o = o0;
+        while (o) |x| : (o = x.over()) if (x == n) return true;
+        return false;
+    }
+    /// The next of all below `top`, shadow trees with their roots included.
+    pub fn every(n0: *Node, top: *Node) ?*Node {
+        if (n0.shade) |s| return s;
+        if (n0.first) |c| return c;
+        var n = n0;
+        while (n != top) {
+            if (n.is.shadow) {
+                n = n.content.?;
+                if (n.first) |c| return c;
+                continue;
+            }
+            if (n.next) |x| return x;
+            n = n.parent orelse return null;
+        }
+        return null;
     }
     /// The next node in tree order below `top`.
     pub fn after(n: *Node, top: *Node) ?*Node {
@@ -246,7 +334,7 @@ pub const Doc = struct {
 
     pub fn trace(vm: *Vm, o: *Object) void {
         const n: *Node = @ptrCast(@alignCast(o));
-        inline for (.{ "name", "data", "id", "parent", "first", "last", "prev", "next", "content" }) |f| vm.markPtr(@field(n, f));
+        inline for (.{ "name", "data", "id", "parent", "first", "last", "prev", "next", "content", "shade" }) |f| vm.markPtr(@field(n, f));
         vm.markBody(n.attrs);
         if (n.attrs) |l| for (l[0..n.n_attrs]) |a| {
             vm.heap.mark(@ptrCast(a.name));
@@ -275,7 +363,7 @@ pub const Doc = struct {
     }
     fn connect(d: *Doc, top: *Node, on: bool) void {
         var n: ?*Node = top;
-        while (n) |x| : (n = x.after(top)) {
+        while (n) |x| : (n = x.every(top)) {
             x.is.connected = on;
             if (!on) {
                 x.box = null;
@@ -442,7 +530,7 @@ pub const Doc = struct {
         return b.done();
     }
     fn writeChildren(b: *js.strings.Builder, n: *Node) Error!void {
-        var c = if (n.content) |t| t.first else n.first;
+        var c = n.holder().first;
         while (c) |x| : (c = x.next) try write(b, x);
     }
     fn write(b: *js.strings.Builder, n: *Node) Error!void {
@@ -504,12 +592,21 @@ pub const Doc = struct {
         c.is = .{ .checked = n.is.checked, .selected = n.is.selected, .dirty_value = n.is.dirty_value, .dirty_checked = n.is.dirty_checked };
         if (d.protos) |f| c.obj.proto = f(d, c);
         if (n.attrs) |l| for (0..n.n_attrs) |i| try d.setAttr(c, l[i].name, l[i].v);
-        if (n.content) |t| c.content = if (deep) try d.clone(t, true) else try d.new(.fragment, null);
+        if (n.isEl(.template)) if (n.content) |t| { c.content = if (deep) try d.clone(t, true) else try d.new(.fragment, null); };
         if (deep) {
             var k = n.first;
             while (k) |x| : (k = x.next) try d.append(c, try d.clone(x, true));
         }
         return c;
+    }
+    pub fn attachShade(d: *Doc, n: *Node) Error!*Node {
+        const s = try d.new(.fragment, null);
+        s.is = .{ .shadow = true, .connected = n.is.connected };
+        s.content = n;
+        if (d.protos) |f| s.obj.proto = f(d, s);
+        n.shade = s;
+        if (n.is.connected) d.soil(.style);
+        return s;
     }
     pub fn find(d: *Doc, t: Tag) ?*Node {
         var n: ?*Node = d.node;

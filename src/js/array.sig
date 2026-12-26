@@ -38,6 +38,9 @@ pub fn relative(vm: *Vm, v: Value, n: usize, default: usize) Error!usize {
 }
 fn has(vm: *Vm, o: *Object, i: usize) Error!bool {
     if (o.class == .array and i < o.d.array.used and !o.d.array.items.?[i].isHole()) return true;
+    // (a length may be a lie of any size)
+    vm.ticks -= 1;
+    if (vm.ticks < 0) try vm.tick();
     return object.has(vm, o, try vm.indexKey(i));
 }
 fn del(vm: *Vm, o: *Object, i: usize) Error!void {
@@ -142,7 +145,7 @@ fn shift(vm: *Vm, this: Value, _: []const Value) Error!Value {
 fn unshift(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(this);
     const n = try vm.lengthOf(o);
-    if (dense(o)) {
+    if (args.len > 0 and dense(o)) {
         try object.roomFor(vm, o, n + args.len);
         const p = o.d.array.items.?;
         std.mem.copyBackwards(Value, p[args.len .. n + args.len], p[0..n]);
@@ -168,7 +171,7 @@ fn slice(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const a = try relative(vm, arg(args, 0), n, 0);
     const e = @max(a, try relative(vm, arg(args, 1), n, n));
     const r = try result(vm, o, e - a);
-    if (object.hasItems(o) and e <= o.d.array.used) {
+    if (e > a and object.hasItems(o) and e <= o.d.array.used) {
         @memcpy(r.d.array.items.?[0 .. e - a], o.d.array.items.?[a..e]);
         r.d.array.used = @intCast(e - a);
         r.d.array.len = r.d.array.used;
@@ -185,7 +188,8 @@ fn splice(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const gone: usize = if (args.len == 0) 0 else if (args.len == 1) n - at else @intFromFloat(@max(0, @min(try vm.toInteger(args[1]), @as(f64, @floatFromInt(n - at)))));
     const new = if (args.len > 2) args[2..] else &.{};
     const r = try result(vm, o, gone);
-    if (dense(o)) {
+    // (Reading the numbers may have run a script that changed the array.)
+    if (dense(o) and o.d.array.used == n) {
         for (0..gone) |i| try object.append(vm, r, object.itemsOf(o)[at + i]);
         const end = n - gone + new.len;
         try object.roomFor(vm, o, end);
@@ -293,7 +297,11 @@ fn fill(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const n = try vm.lengthOf(o);
     const x = try relative(vm, arg(args, 1), n, 0);
     const y = try relative(vm, arg(args, 2), n, n);
-    for (x..@max(x, y)) |i| try vm.putIndex(o, i, arg(args, 0));
+    for (x..@max(x, y)) |i| {
+        vm.ticks -= 1;
+        if (vm.ticks < 0) try vm.tick();
+        try vm.putIndex(o, i, arg(args, 0));
+    }
     return Value.obj(o);
 }
 fn copyWithin(vm: *Vm, this: Value, args: []const Value) Error!Value {

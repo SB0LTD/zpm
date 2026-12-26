@@ -349,7 +349,7 @@ pub const Parser = struct {
                 while (i > 0) {
                     i -= 1;
                     const x = p.stack[i];
-                    if (x.isEl(.template)) return .{ .parent = x.content.?, .ref = null };
+                    if (x.isEl(.template)) return .{ .parent = x.holder(), .ref = null };
                     if (x.isEl(.table)) {
                         if (x.parent) |q| return .{ .parent = q, .ref = x };
                         return .{ .parent = p.stack[i - 1], .ref = null };
@@ -359,7 +359,7 @@ pub const Parser = struct {
             },
             else => {},
         };
-        return .{ .parent = c.content orelse c, .ref = null };
+        return .{ .parent = c.holder(), .ref = null };
     }
     fn add(p: *Parser, n: *Node) Error!void {
         const at_ = p.place();
@@ -727,7 +727,13 @@ pub const Parser = struct {
                 p.i = if (std.mem.indexOfScalarPos(u8, p.src, end, '>')) |x| x + 1 else p.src.len;
             },
             .template => {
-                _ = try p.start(t, .html);
+                const up = p.place().parent;
+                const n = try p.start(t, .html);
+                // A shadow tree that is written in the page
+                if (p.context == null and n.has("shadowrootmode") and up.kind == .element and up.shade == null) {
+                    n.content = try p.d.attachShade(up);
+                    try p.d.remove(n);
+                }
                 p.marker();
                 p.mode = .in_template;
             },

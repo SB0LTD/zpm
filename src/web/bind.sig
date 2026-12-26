@@ -264,7 +264,7 @@ const Set = struct {
         const mark = p.work.used;
         defer p.work.used = mark;
         const s = if (arg(a, 0).isNil()) "" else try argText(vm, a, 0);
-        const to = n.content orelse n;
+        const to = n.holder();
         if (n.isEl(.style) or n.isEl(.script) or n.isEl(.textarea) or n.isEl(.title)) {
             try p.doc.setText(n, try js.strings.utf8(vm, s));
             return Value.undef;
@@ -982,12 +982,34 @@ const Do = struct {
     }
     pub fn shadow(vm: *Vm, _: Value, a: []const Value) Error!Value {
         const n = try need(vm, arg(a, 0));
+        if (!arg(a, 1).truthy() or n.shade != null) return nodeOr(n.shade);
+        return (try Page.of(vm).doc.attachShade(n)).value();
+    }
+    /// Where an event goes next: the slot, the parent or the host.
+    pub fn above(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const n = try need(vm, arg(a, 0));
+        return nodeOr(n.slotOf() orelse if (n.is.shadow) n.content else n.parent);
+    }
+    /// Asks for a family of fonts; how many fonts are not there yet.
+    pub fn fonts(vm: *Vm, _: Value, a: []const Value) Error!Value {
         const p = Page.of(vm);
-        if (n.is.shadow) return n.value();
-        if (!arg(a, 1).truthy()) return Value.nil;
-        n.is.shadow = true;
-        p.once(.warn, "Shadow DOM has no walls in this viewer: its tree is that of its element, and its styles hold for the whole page.");
-        return n.value();
+        p.flush() catch |e| p.fail(e);
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        return Value.int(@intCast(p.fontsBusy(css.unquote(css.trim(try argText(vm, a, 0))))));
+    }
+    /// The slot that shows a node.
+    pub fn slotOf(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        return nodeOr((try need(vm, arg(a, 0))).slotOf());
+    }
+    /// Sheets of a shadow root that are no elements.
+    pub fn adopt(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const n = try need(vm, arg(a, 0));
+        n.data = try str(vm, a, 1);
+        const d = &Page.of(vm).doc;
+        d.sheets_dirty = true;
+        d.soil(.style);
+        return Value.undef;
     }
     pub fn focus(vm: *Vm, _: Value, a: []const Value) Error!Value {
         const p = Page.of(vm);

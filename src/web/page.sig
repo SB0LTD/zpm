@@ -20,6 +20,7 @@ const paint = @import("paint.sig");
 const forms = @import("forms.sig");
 const url = @import("url.sig");
 const gif = @import("gif.sig");
+const woff = @import("woff.sig");
 const bind = @import("bind.sig");
 const drawing = @import("drawing.sig");
 pub const Media = @import("media.sig").Media;
@@ -79,7 +80,7 @@ const Raf = struct { id: u32, f: Value };
 const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *Node, style: u32, picture: u32, font: u32, module: u32 } };
 const Text = struct { url: []const u8, words: []const u8 = "", state: enum { loading, ready, failed } = .loading, media: []const u8 = "" };
 const Pic = struct { url: []const u8, m: Media = .{} };
-const Font = struct { url: []const u8, family: []const u8, state: enum { loading, done } = .loading, weight: f32, italic: bool };
+const Font = struct { url: []const u8, family: []const u8, state: enum { away, loading, done } = .away, weight: f32, italic: bool, id: usize };
 const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, jsx: bool = false, joined: bool = false };
 const Script = struct { node: *Node, how: enum { now, later, any, module }, state: enum { waiting, ready, failed } = .waiting, src: []const u8 = "", name: []const u8 = "", mod: u32 = 0 };
 const Entry = struct { from: []const u8, to: []const u8 };
@@ -97,6 +98,8 @@ pub const Page = struct {
     /// Lives as long as the page; as long as a layout; as long as a frame.
     mem: Arena = .{},
     box_mem: Arena = .{},
+    told_deep: bool = false,
+    last_number: u32 = 0,
     paint_mem: Arena = .{},
     /// For work that is over at once.
     work: Arena = .{},
@@ -247,7 +250,7 @@ pub const Page = struct {
             p.opt = o;
             p.out = out;
             p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus = keep;
-            p.mem.used = 0;
+            p.mem.reset();
             if (p.text.n_fonts != n_fonts) p.text.cut(n_fonts);
             try p.start();
         }
@@ -352,7 +355,7 @@ pub const Page = struct {
             .text => .text,
             .comment => .comment,
             .doctype => .doctype,
-            .fragment => .fragment,
+            .fragment => if (n.is.shadow) .shadow else .fragment,
             .document => .document,
             .element => {
                 const name = n.name orelse return p.vm.proto.object;
@@ -567,7 +570,7 @@ pub const Page = struct {
             .inserted => {
                 if (n.is.connected) {
                     var x: ?*Node = n;
-                    while (x) |y| : (x = y.after(n)) if (y.kind == .element) try p.arrived(y);
+                    while (x) |y| : (x = y.every(n)) if (y.kind == .element) try p.arrived(y);
                 }
             },
             .removed => {
@@ -712,7 +715,7 @@ pub const Page = struct {
                 p.doc.sheets_dirty = true;
                 p.doc.soil(.style);
                 var n: ?*Node = p.doc.node;
-                while (n) |x| : (n = x.after(p.doc.node)) if (x.isEl(.link) and p.sheetOf(x) == t) p.simple(x, if (ok) "load" else "error", false);
+                while (n) |x| : (n = x.every(p.doc.node)) if (x.isEl(.link) and p.sheetOf(x) == t) p.simple(x, if (ok) "load" else "error", false);
             },
             .picture => |i| {
                 const q = p.pics.items[i];
@@ -722,10 +725,19 @@ pub const Page = struct {
             .font => |i| {
                 const q = &p.fonts.items[i];
                 q.state = .done;
-                if (!ok) return p.missed("font", q.url, a);
-                if (std.mem.startsWith(u8, a.body, "wOF2") or std.mem.startsWith(u8, a.body, "wOFF")) return p.say(.warn, "Fonts in WOFF files are not supported yet; another font is used instead.");
-                p.text.add(.{ .family = q.family, .weight = q.weight, .italic = q.italic, .bytes = p.mem.dupe(a.body) catch return vm.outOfMemory() });
+                const t = &p.text.fonts[q.id];
+                t.state = .bad;
+                defer p.text.changed();
                 p.doc.soil(.style);
+                if (!ok) return p.missed("font", q.url, a);
+                const bytes = (if (std.mem.startsWith(u8, a.body, "wOF")) woff.open(a.body, &p.mem, &p.work) else p.mem.dupe(a.body)) catch |e| {
+                    if (e == error.OutOfMemory) return vm.outOfMemory();
+                    var b: [500]u8 = undefined;
+                    return p.say(.@"error", std.fmt.bufPrint(&b, "The font {s} is damaged or of a kind that is not known here.", .{q.url[0..@min(q.url.len, 400)]}) catch unreachable);
+                };
+                t.bytes = bytes;
+                t.state = .new;
+                if (p.text.face(@intCast(q.id)) == null) p.say(.warn, "A font with outlines in the CFF format is not supported in this viewer; another font is used instead.");
             },
             .module => |i| {
                 const m = &p.mods.items[i];
@@ -784,7 +796,10 @@ pub const Page = struct {
         s.reset();
         try p.safe(s.add(@embedFile("ua.css"), .ua));
         var n: ?*Node = p.doc.node;
-        while (n) |x| : (n = x.after(p.doc.node)) {
+        s.tree = null;
+        defer s.tree = null;
+        while (n) |x| : (n = x.every(p.doc.node)) {
+            if (x.isEl(.link) or x.isEl(.style)) s.tree = if (x.root().is.shadow) x.root() else null;
             if (x.isEl(.link)) {
                 const t = p.sheetOf(x) orelse continue;
                 if (t.state == .ready and !x.has("disabled")) try p.oneSheet(t.words, x, 0);
@@ -796,6 +811,16 @@ pub const Page = struct {
                 try p.oneSheet(js.strings.toUtf8(c, b), x, 0);
             }
         }
+        // What a shadow tree adopted counts after its own sheets.
+        n = p.doc.node;
+        while (n) |x| : (n = x.every(p.doc.node)) if (x.is.shadow) if (x.data) |d| {
+            const w = d.chars();
+            s.tree = x;
+            const mark = p.work.used;
+            defer p.work.used = mark;
+            const b = p.work.alloc(u8, w.len() * 3) catch return p.vm.outOfMemory();
+            try p.oneSheet(js.strings.toUtf8(w, b), x, 0);
+        };
         try p.wantFonts();
     }
     fn oneSheet(p: *Page, words: []const u8, n: *Node, depth: u32) Error!void {
@@ -826,12 +851,18 @@ pub const Page = struct {
         for (s.fonts.slice()) |f| {
             var family: []const u8 = "";
             var src: []const u8 = "";
+            var range: []const u8 = "";
             var weight: f32 = 400;
             var italic = false;
             for (s.decls.items[f.decls..][0..f.n]) |d| {
-                if (css.is(d.name, "src")) src = d.value else switch (d.prop) {
+                if (d.prop == .src) src = d.value else if (d.prop == .@"unicode-range") range = d.value else switch (d.prop) {
                     .@"font-family" => family = css.unquote(css.trim(d.value)),
-                    .@"font-weight" => weight = if (css.is(d.value, "bold")) 700 else st.number(d.value[0 .. std.mem.indexOfScalar(u8, d.value, ' ') orelse d.value.len]) orelse 400,
+                    .@"font-weight" => {
+                        // (of two they are the ends of a range)
+                        var w = std.mem.tokenizeScalar(u8, d.value, ' ');
+                        weight = if (css.is(d.value, "bold")) 700 else st.number(w.next() orelse "") orelse 400;
+                        if (w.next()) |x| weight = std.math.clamp(400, weight, @max(weight, st.number(x) orelse 400));
+                    },
                     .@"font-style" => italic = !css.is(d.value, "normal"),
                     else => {},
                 }
@@ -848,18 +879,61 @@ pub const Page = struct {
             }
             if (pick.len == 0) continue;
             const u = (p.whole(try js.strings.utf8(&p.vm, pick)) catch return p.vm.outOfMemory()) orelse continue;
-            p.wantFont(u, family, weight, italic) catch return p.vm.outOfMemory();
+            p.wantFont(u, family, weight, italic, range) catch return p.vm.outOfMemory();
         }
     }
-    fn wantFont(p: *Page, u: []const u8, family: []const u8, weight: f32, italic: bool) Oom!void {
+    fn wantFont(p: *Page, u: []const u8, family: []const u8, weight: f32, italic: bool, range: []const u8) Oom!void {
         for (p.fonts.slice()) |f| if (std.mem.eql(u8, f.url, u) and f.weight == weight and f.italic == italic and css.is(f.family, family)) return;
         const lower = try p.mem.dupe(family);
         for (lower) |*c| c.* = std.ascii.toLower(c.*);
-        const i = try p.fonts.add(&p.mem, .{ .url = u, .family = lower, .weight = weight, .italic = italic });
-        if (std.mem.startsWith(u8, u, "data:")) {
-            const d = try p.inside(u) orelse return;
-            p.take(.{ .font = i }, .{ .id = 0, .body = d.bytes }, true) catch {};
-        } else _ = try p.want(.{ .font = i }, .{ .id = 0, .what = .font, .url = u });
+        if (p.text.n_fonts == text.max_fonts) return p.once(.warn, "This page has too many fonts; some are left out.");
+        var l: [300][2]u32 = undefined;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, range, ',');
+        while (it.next()) |x| if (n < l.len) {
+            l[n] = unicodes(css.trim(x)) orelse continue;
+            n += 1;
+        };
+        _ = try p.fonts.add(&p.mem, .{ .url = u, .family = lower, .weight = weight, .italic = italic, .id = p.text.n_fonts });
+        const r = try p.mem.alloc([2]u32, n);
+        @memcpy(r, l[0..n]);
+        p.text.add(.{ .family = lower, .weight = weight, .italic = italic, .bytes = "", .state = .away, .range = r });
+    }
+    /// U+26, U+0-7F, U+4??
+    fn unicodes(s: []const u8) ?[2]u32 {
+        if (s.len < 3 or s.len > 20 or s[1] != '+') return null;
+        const t = s[2..];
+        const cut = std.mem.indexOfScalar(u8, t, '-') orelse t.len;
+        var a: [20]u8 = undefined;
+        var b: [20]u8 = undefined;
+        for (t, 0..) |c, i| {
+            a[i] = if (c == '?') '0' else c;
+            b[i] = if (c == '?') 'F' else c;
+        }
+        const lo = std.fmt.parseInt(u32, a[0..cut], 16) catch return null;
+        return .{ lo, std.fmt.parseInt(u32, if (cut < t.len) b[cut + 1 .. t.len] else b[0..cut], 16) catch return null };
+    }
+    /// Fetches the fonts that letters asked for.
+    fn askFonts(p: *Page) Oom!void {
+        for (p.fonts.slice(), 0..) |*f, i| {
+            if (f.state != .away or !p.text.fonts[f.id].wanted) continue;
+            f.state = .loading;
+            if (std.mem.startsWith(u8, f.url, "data:") or std.mem.startsWith(u8, f.url, "blob:")) {
+                const d = try p.inside(f.url);
+                p.take(.{ .font = @intCast(i) }, .{ .id = 0, .body = if (d) |x| x.bytes else "", .why = "nothing there" }, d != null) catch {};
+            } else _ = try p.want(.{ .font = @intCast(i) }, .{ .id = 0, .what = .font, .url = f.url });
+        }
+    }
+    /// A script wants a family before letters ask for it; all when empty.
+    /// How many are still on their way.
+    pub fn fontsBusy(p: *Page, family: []const u8) u32 {
+        var n: u32 = 0;
+        for (p.fonts.slice()) |*f| {
+            const t = &p.text.fonts[f.id];
+            if (family.len > 0 and css.is(f.family, family) and t.covers('a')) t.wanted = true;
+            if (f.state == .loading or f.state == .away and t.wanted) n += 1;
+        }
+        return n;
     }
 
     // Addresses that hold their content
@@ -1044,7 +1118,15 @@ pub const Page = struct {
         if (std.mem.startsWith(u8, data, "GIF8")) {
             const i = try gif.info(data);
             m.px = try p.pixelRoom(i.w * i.h * 4);
-            try gif.decode(data, m.px, &p.work);
+            var k = gif.Movie{ .d = data };
+            const t = try k.next(m.px, &p.work);
+            if (t != null and k.at < data.len and data[k.at] != 0x3B) {
+                k.d = try p.mem.dupe(data);
+                k.due = p.now + @as(f64, @floatFromInt(t.?));
+                k.kept = try p.pixelRoom(m.px.len);
+                m.movie = &(try p.mem.alloc(gif.Movie, 1))[0];
+                m.movie.?.* = k;
+            }
             m.w = @intCast(i.w);
             m.h = @intCast(i.h);
         } else if (std.mem.startsWith(u8, data, "\x89PNG")) {
@@ -1079,7 +1161,7 @@ pub const Page = struct {
             if (w < 32 or h < 32) break;
             const nw = w / 2;
             const nh = h / 2;
-            const to = try p.pixelRoom(@as(usize, nw) * nh * 4);
+            const to = o.* orelse try p.pixelRoom(@as(usize, nw) * nh * 4);
             for (0..nh) |y| for (0..nw) |x| {
                 var s: @Vector(4, u32) = @splat(0);
                 for (0..2) |j| for (0..2) |i| {
@@ -1604,7 +1686,23 @@ pub const Page = struct {
         for (p.timers.slice()) |x| w = @min(w orelse 1e12, @max(0, x.due - now));
         if (p.caretShown()) w = @min(w orelse 1e12, @max(0, p.blink + 500 - now));
         if (p.bubble) |b| w = @min(w orelse 1e12, @max(0, b.until - now));
+        for (p.pics.slice()) |q| if (q.m.movie) |x| if (q.m.seen) {
+            w = @min(w orelse 1e12, @max(0, x.due - now));
+        };
         return w;
+    }
+    /// The next frames of pictures that move.
+    fn turnPages(p: *Page) void {
+        for (p.pics.slice()) |q| if (q.m.movie) |x| if (q.m.seen and p.now >= x.due) {
+            q.m.seen = false;
+            const t = x.next(q.m.px, &p.work) catch null orelse {
+                q.m.movie = null;
+                continue;
+            };
+            x.due = @max(x.due + @as(f64, @floatFromInt(t)), p.now + 10);
+            p.halve(&q.m) catch {};
+            p.doc.soil(.paint);
+        };
     }
     /// Whether the next frame should come as soon as the screen can show it.
     pub fn moving(p: *Page) bool {
@@ -1622,11 +1720,17 @@ pub const Page = struct {
             if (p.doc.sheets_dirty) try p.readSheets();
             p.cas.now = p.now;
             p.doc.dirty = .layout;
-            p.cas.restyle() catch |e| switch (e) {
-                error.OutOfMemory => return p.vm.outOfMemory(),
-                else => |x| return x,
+            p.cas.restyle() catch |e| {
+                // The boxes point at styles that are gone.
+                p.root = null;
+                if (e == error.OutOfMemory) return p.vm.outOfMemory();
+                return @errorCast(e);
             };
             if (p.doc.dirty != .style) p.doc.dirty = .layout;
+            if (p.cas.too_deep and !p.told_deep) {
+                p.told_deep = true;
+                p.say(.warn, "More than 500 elements lie inside each other. The deepest are not shown.");
+            }
         }
         if (p.doc.dirty == .layout) {
             p.place() catch return p.vm.outOfMemory();
@@ -1642,7 +1746,7 @@ pub const Page = struct {
         }
     }
     fn place(p: *Page) Oom!void {
-        p.box_mem.used = 0;
+        p.box_mem.reset();
         p.root = null;
         const s = p.cas.root orelse return;
         var u = boxes.Builder{ .a = &p.box_mem, .doc = &p.doc, .natural = natural, .ctx = p };
@@ -1683,6 +1787,7 @@ pub const Page = struct {
         // The style sheets of a page that is just coming are waited for.
         if (!p.painted and p.now - p.first_wait < 3000) for (p.wants.slice()) |w| if (w.for_ == .style) return false;
         p.flush() catch |e| p.fail(e);
+        p.askFonts() catch return false;
         p.looked = false;
         if (p.watches()) {
             var n: u32 = 0;
@@ -1699,6 +1804,7 @@ pub const Page = struct {
             p.paint.caret_on = !p.paint.caret_on;
             p.doc.soil(.paint);
         }
+        p.turnPages();
         if (p.bubble) |b| if (p.now >= b.until) {
             p.bubble = null;
             p.doc.soil(.paint);
@@ -1710,7 +1816,7 @@ pub const Page = struct {
         if (p.doc.dirty == .clean) return false;
         if (p.doc.dirty != .paint) p.flush() catch |e| p.fail(e);
         const r = p.root orelse return false;
-        p.paint_mem.used = 0;
+        p.paint_mem.reset();
         p.paint.dpr = p.opt.dpr;
         p.paint.dark = false;
         p.showMarks();
@@ -1895,20 +2001,14 @@ pub const Page = struct {
         return .{ .x = b.ax, .y = b.ay, .w = b.w, .h = b.h };
     }
     pub fn moved(p: *Page, b: *Box, r0: boxes.Rect) boxes.Rect {
-        const m = p.matrixOf(b) orelse return r0;
-        const r = v.Rect.xywh(r0.x, r0.y, r0.w, r0.h).transform(m);
+        _ = p;
+        const m = paint.Paint.standing(b) orelse return r0;
+        const r = m.around(v.Rect.xywh(r0.x, r0.y, r0.w, r0.h)) orelse return r0;
         return .{ .x = r.x0, .y = r.y0, .w = r.x1 - r.x0, .h = r.y1 - r.y0 };
     }
-    /// The transforms around a box; null: none.
-    pub fn matrixOf(p: *Page, b0: *Box) ?v.Mat {
-        var m: ?v.Mat = null;
-        var b: ?*Box = b0;
-        while (b) |x| : (b = x.parent) if (x.kind != .text and x.kind != .br and x.style.moves()) {
-            p.paint.turn = .{ 0, 0 };
-            const t = p.paint.transformOf(x);
-            m = if (m) |q| t.mul(q) else t;
-        };
-        return m;
+    /// The transforms around a box, as they are at its middle; null: none.
+    pub fn matrixOf(_: *Page, b: *Box) ?v.Mat {
+        return (paint.Paint.standing(b) orelse return null).near(.{ .x = b.ax + b.w / 2, .y = b.ay + b.h / 2 });
     }
 
     // ── What the person does ────────────────────────────────────────────────
@@ -1916,7 +2016,7 @@ pub const Page = struct {
     /// The element that is seen at a point of the window.
     pub fn at(p: *Page, x: f32, y: f32) ?*Node {
         p.flush() catch |e| p.fail(e);
-        p.paint_mem.used = 0;
+        p.paint_mem.reset();
         p.paint.root = p.root orelse return null;
         p.paint.dpr = p.opt.dpr;
         var b: ?*Box = p.paint.at(x, y) catch null;
@@ -2058,7 +2158,7 @@ pub const Page = struct {
         if (button != 0) return;
         // The focus goes to the nearest that takes it.
         var f: ?*Node = n;
-        while (f) |z| : (f = z.parent) if (z.kind == .element and canFocus(z)) break;
+        while (f) |z| : (f = z.over()) if (z.kind == .element and canFocus(z)) break;
         if (n.up(.label)) |l| if (f == null) {
             f = p.cas.state.focus;
             _ = l;
@@ -2121,7 +2221,7 @@ pub const Page = struct {
         if (dragged_ or d == null or n == null) return p.hover();
         // A click belongs to what holds both ends of it.
         var c: ?*Node = d;
-        while (c) |z| : (c = z.parent) if (z.contains(n)) break;
+        while (c) |z| : (c = z.over()) if (z.containsSeen(n)) break;
         const to = c orelse return;
         if (to.kind != .element or !to.is.connected) return;
         if (css.isDisabled(to) and css.isField(to)) return;
@@ -2167,7 +2267,7 @@ pub const Page = struct {
         const sx = if (m.shift and dx == 0) dy else dx;
         const sy = if (m.shift and dx == 0) 0 else dy;
         var u: ?*Node = n;
-        while (u) |z| : (u = z.parent) {
+        while (u) |z| : (u = z.over()) {
             if (p.isWindow(z)) break;
             const b = boxes.of(z) orelse continue;
             const s = b.style;
@@ -2246,7 +2346,7 @@ pub const Page = struct {
         // tabindex above 0 comes first; the rest in the order of the page
         var top_ = p.doc.node;
         var k: ?*Node = p.doc.node;
-        while (k) |x| : (k = x.after(p.doc.node)) if (x.is.modal and x.isEl(.dialog)) {
+        while (k) |x| : (k = x.every(p.doc.node)) if (x.is.modal and x.isEl(.dialog)) {
             top_ = x;
         };
         var best: ?*Node = null;
@@ -2257,7 +2357,7 @@ pub const Page = struct {
         var best_t: i32 = 0;
         var first_t: i32 = 0;
         var x: ?*Node = top_;
-        while (x) |n| : (x = n.after(top_)) {
+        while (x) |n| : (x = n.afterSeen(top_)) {
             if (n == cur) {
                 past = true;
                 continue;
@@ -2332,8 +2432,8 @@ pub const Page = struct {
     /// A point of the window in the coordinates of a box's lines.
     fn local(p: *Page, b: *Box, x: f32, y: f32) v.Pt {
         var q = v.Pt{ .x = x, .y = y };
-        if (p.matrixOf(b)) |m| if (m.invert()) |i| {
-            q = i.apply(q);
+        if (paint.Paint.standing(b)) |m| if (m.invert()) |i| {
+            q = i.apply(q) orelse q;
         };
         var ox = b.ax;
         var oy = b.ay;
@@ -2507,7 +2607,7 @@ pub const Page = struct {
         const l = forms.limits(n);
         p.setRange(n, forms.snap(l, l.min + (l.max - l.min) * k));
     }
-    fn setRange(p: *Page, n: *Node, x: f64) void {
+    pub fn setRange(p: *Page, n: *Node, x: f64) void {
         if (x == forms.rangeAt(n) and n.is.dirty_value) return;
         n.data = p.vm.toFlat(Value.num(x)) catch return p.halt();
         n.is.dirty_value = true;
@@ -2562,7 +2662,7 @@ pub const Page = struct {
         const i: u32 = @intFromFloat(@max(0, (y - q.r.y - 1 + q.scroll) / q.row));
         return if (i < q.count) i else null;
     }
-    fn choose(p: *Page, n: *Node, i: u32) void {
+    pub fn choose(p: *Page, n: *Node, i: u32) void {
         const o = optionAt(n, i) orelse return;
         if (css.isDisabled(o) or forms.chosen(n) == o) return;
         setChosen(n, o);
@@ -2650,7 +2750,7 @@ pub const Page = struct {
         var first: ?*Node = null;
         var last: ?*Node = null;
         var x: ?*Node = top_;
-        while (x) |y| : (x = y.after(top_)) if (y.kind == .text and boxes.of(y) != null) {
+        while (x) |y| : (x = y.afterSeen(top_)) if (y.kind == .text and boxes.of(y) != null) {
             if (first == null) first = y;
             last = y;
         };
@@ -2728,7 +2828,7 @@ pub const Page = struct {
         var out: js.heap.List(u8) = .{};
         var n: ?*Node = e[0].n;
         var block: ?*Box = null;
-        while (n) |x| : (n = x.after(p.doc.node)) {
+        while (n) |x| : (n = x.afterSeen(p.doc.node)) {
             if (x.kind == .text and boxes.of(x) != null) {
                 const c = x.data.?.chars();
                 const from: usize = if (x == e[0].n) @min(e[0].at, c.len()) else 0;
@@ -2755,7 +2855,7 @@ pub const Page = struct {
     // Keys
 
     pub fn copy(p: *Page, cut: bool) void {
-        p.work.used = 0;
+        p.work.reset();
         const n = p.cas.state.focus orelse p.doc.find(.body) orelse return;
         const r = p.call(.copy, &.{ n.value(), Value.boolean(cut) });
         // The page may give its own words.
@@ -2785,7 +2885,7 @@ pub const Page = struct {
     /// `words`: what the key would write; may be empty.
     pub fn key(p: *Page, up: bool, name: []const u8, code: []const u8, m: Mods, again: bool, words: []const u8) void {
         p.now = p.out.mono(p.out.ctx);
-        p.work.used = 0;
+        p.work.reset();
         if (p.popup) |*q| if (!up) {
             if (eq(name, "Escape") or eq(name, "Tab")) p.popup = null else if (eq(name, "Enter") or eq(name, " ")) {
                 const n = q.n;
@@ -2924,7 +3024,7 @@ pub const Page = struct {
                 var next: ?*Node = null;
                 var past = false;
                 var x: ?*Node = p.doc.node;
-                while (x) |y| : (x = y.after(p.doc.node)) {
+                while (x) |y| : (x = y.every(p.doc.node)) {
                     if (!y.isEl(.input) or forms.typeOf(y) != .radio or forms.formOf(y) != f or css.isDisabled(y)) continue;
                     const o = y.attr("name") orelse continue;
                     if (!o.chars().eql(nm.chars())) continue;
@@ -2949,7 +3049,7 @@ pub const Page = struct {
         var by: ?*Node = null;
         var fields: u32 = 0;
         var x: ?*Node = p.doc.node;
-        while (x) |y| : (x = y.after(p.doc.node)) {
+        while (x) |y| : (x = y.every(p.doc.node)) {
             if (y.kind != .element or forms.formOf(y) != f) continue;
             if (by == null and forms.submits(y)) by = y;
             if (forms.isText(y) and y.isEl(.input)) fields += 1;
@@ -3087,7 +3187,7 @@ pub const Page = struct {
         const d: [2]f32 = if (eq(name, "ArrowDown")) .{ 0, 40 } else if (eq(name, "ArrowUp")) .{ 0, -40 } else if (eq(name, "ArrowRight")) .{ 40, 0 } else if (eq(name, "ArrowLeft")) .{ -40, 0 } else if (eq(name, "PageDown") or (eq(name, " ") and !m.shift)) .{ 0, h } else if (eq(name, "PageUp") or eq(name, " ")) .{ 0, -h } else if (eq(name, "End")) .{ 0, 1e7 } else if (eq(name, "Home")) .{ 0, -1e7 } else return;
         p.flush() catch |e| p.fail(e);
         var u: ?*Node = n;
-        while (u) |z| : (u = z.parent) {
+        while (u) |z| : (u = z.over()) {
             if (p.isWindow(z)) break;
             const b = boxes.of(z) orelse continue;
             const axis: u1 = if (d[0] != 0) 0 else 1;

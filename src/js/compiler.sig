@@ -243,6 +243,7 @@ pub const Compiler = struct {
             if (f.name_scope != NONE) {
                 const v = p.scopes.items[f.name_scope].first;
                 try c.slot(v);
+                if (p.vars.items[v].captured) try c.newBox(v, false);
                 try c.op(.callee);
                 try c.store(v, true);
             }

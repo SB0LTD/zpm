@@ -14,6 +14,8 @@ const Error = js.Error || error{OutOfMemory};
 
 const Match = struct { rank: u64, decls: u32, n: u32 };
 const max_matches = 512;
+/// Elements inside each other; what lies deeper is not shown.
+const max_depth = 500;
 
 const Running = struct {
     node: *Node,
@@ -42,6 +44,8 @@ pub const Cascade = struct {
     /// Values of the frame of the moment.
     tick_mem: Arena = .{},
     state: css.State = .{},
+    /// The shadow root that the element of the moment stands in.
+    tree: ?*Node = null,
     media: css.Media = .{},
     now: f64 = 0,
     rem: f32 = 16,
@@ -56,6 +60,7 @@ pub const Cascade = struct {
     /// Rank of each layer.
     matches: [max_matches]Match = undefined,
     n_matches: usize = 0,
+    too_deep: bool = false,
 
     pub fn init(c: *Cascade, d: *dom.Doc) error{OutOfMemory}!void {
         c.* = .{ .doc = d };
@@ -81,7 +86,7 @@ pub const Cascade = struct {
     pub fn restyle(c: *Cascade) Error!void {
         c.which ^= 1;
         const a = c.mem();
-        a.used = 0;
+        a.reset();
         c.sheets.check(c.media);
         for (c.running[0..c.n_running]) |*r| r.seen = false;
         const base = &(try a.alloc(Style, 1))[0];
@@ -102,7 +107,9 @@ pub const Cascade = struct {
         c.root = null;
         c.rem = 16;
         var n = c.doc.node.first;
-        while (n) |x| : (n = x.next) if (x.kind == .element) try c.walk(x, base);
+        c.too_deep = false;
+        c.tree = null;
+        while (n) |x| : (n = x.next) if (x.kind == .element) try c.walk(x, base, 0);
         // Those whose element or rule is gone
         var k: usize = 0;
         for (c.running[0..c.n_running]) |r| if (r.seen) {
@@ -112,8 +119,7 @@ pub const Cascade = struct {
         c.n_running = k;
         try c.tick();
     }
-    fn walk(c: *Cascade, n: *Node, parent: *const Style) Error!void {
-        try c.doc.vm.deep();
+    fn walk(c: *Cascade, n: *Node, parent: *const Style, depth: u32) Error!void {
         const old: ?*Style = if (n.style) |p| @ptrCast(@alignCast(p)) else null;
         const s = try c.compute(n, parent);
         if (c.root == null) {
@@ -122,12 +128,35 @@ pub const Cascade = struct {
         }
         n.style = s;
         try c.follow(n, if (old) |o| o.base orelse o else null, s);
-        var k = n.first;
+        var k = n.firstSeen();
+        if (depth == max_depth and k != null) {
+            s.display = .none;
+            c.too_deep = true;
+        }
         if (s.display == .none) {
-            while (k) |x| : (k = x.after(n)) x.style = null;
+            var x = n.every(n);
+            while (x) |y| : (x = y.every(n)) y.style = null;
             return;
         }
-        while (k) |x| : (k = x.next) if (x.kind == .element) try c.walk(x, s);
+        // Those that no slot shows, and what a slot shows when it has none
+        if (n.shade != null or n.isEl(.slot) and k != n.first) {
+            var x = n.first;
+            while (x) |y| : (x = y.next) if (n.shade == null or y.slotOf() == null) forget(y);
+        }
+        const tree = c.tree;
+        defer c.tree = tree;
+        if (n.shade) |x| c.tree = x else if (k) |x| if (x.parent != n) {
+            const r = x.root();
+            c.tree = if (r.is.shadow) r else null;
+        };
+        while (k) |x| : (k = x.nextSeen()) if (x.kind == .element) try c.walk(x, s, depth + 1);
+    }
+    fn forget(n: *Node) void {
+        var x: ?*Node = n;
+        while (x) |y| : (x = y.every(n)) {
+            y.style = null;
+            y.box = null;
+        }
     }
     pub fn of(n: *const Node) ?*Style {
         return @ptrCast(@alignCast(n.style orelse return null));
@@ -141,6 +170,8 @@ pub const Cascade = struct {
         if (s.el != l.el and (l.el != .none or l.others.contains(s.el))) return;
         const r = c.sheets.rules.items[s.rule - 1];
         if (!c.sheets.holds(r.cond)) return;
+        if (r.origin != .ua and r.tree != c.tree and !s.far) return;
+        c.state.tree = r.tree;
         if (!c.sheets.matches(s.*, l.n, &c.state)) return;
         if (s.el != l.el) {
             l.others.insert(s.el);
@@ -148,13 +179,14 @@ pub const Cascade = struct {
         }
         if (c.n_matches == max_matches) return;
         const layer: u64 = if (r.layer == css.NONE) 0xFFF else @min(r.layer, 0xFFE);
-        c.matches[c.n_matches] = .{ .rank = @as(u64, @intFromEnum(r.origin)) << 62 | layer << 50 | @as(u64, @min(s.spec, 0x3FFFFFF)) << 24 | (r.order & 0xFFFFFF), .decls = r.decls, .n = r.n_decls };
+        c.matches[c.n_matches] = .{ .rank = @as(u64, @intFromEnum(r.origin)) << 62 | @as(u64, @intFromBool(r.tree == c.tree or r.tree == null)) << 60 | layer << 48 | @as(u64, @min(s.spec, 0xFFFFFF)) << 24 | (r.order & 0xFFFFFF), .decls = r.decls, .n = r.n_decls };
         c.n_matches += 1;
     }
     fn gather(c: *Cascade, n: *Node, el: css.PseudoEl) Error!std.enums.EnumSet(css.PseudoEl) {
         c.n_matches = 0;
         var l = Look{ .c = c, .n = n, .el = el };
         try c.sheets.candidates(n, &l, take);
+        c.state.tree = null;
         std.mem.sort(Match, c.matches[0..c.n_matches], {}, struct {
             fn less(_: void, x: Match, y: Match) bool {
                 return x.rank < y.rank;
@@ -466,9 +498,17 @@ pub const Cascade = struct {
     /// The style a node would have with this selector's element, for scripts
     /// that ask while nothing is laid out.
     pub fn alone(c: *Cascade, n: *Node) Error!*Style {
-        const p: *const Style = if (n.parent) |q| (if (q.kind == .element) try c.alone(q) else &.{ .display = .block }) else &.{ .display = .block };
+        try c.doc.vm.deep();
+        const p: *const Style = if (n.parent) |q| (if (q.kind == .element) try c.alone(q) else if (q.is.shadow) try c.alone(q.content.?) else &.{ .display = .block }) else &.{ .display = .block };
         if (of(n)) |s| return s;
-        return c.compute(n, p);
+        if (n.kind == .element) {
+            const r = n.root();
+            c.tree = if (r.is.shadow) r else null;
+            return c.compute(n, p);
+        }
+        const s = &(try c.mem().alloc(Style, 1))[0];
+        s.* = p.child();
+        return s;
     }
 
     // ── Motion ──────────────────────────────────────────────────────────────
@@ -579,7 +619,7 @@ pub const Cascade = struct {
     /// is what has to be done anew.
     pub fn tick(c: *Cascade) Error!void {
         if (c.n_running == 0) return;
-        c.tick_mem.used = 0;
+        c.tick_mem.reset();
         const a = &c.tick_mem;
         var how = dom.Dirty.clean;
         for (c.running[0..c.n_running]) |*r| {
@@ -606,7 +646,8 @@ pub const Cascade = struct {
                 const t: f32 = @floatCast(c.now - r.start - r.how.delay);
                 if (r.done) continue;
                 const was = s.color;
-                st.blendIn(a, r.prop, s, r.from, r.to, c.progress(r));
+                // (at the end nothing may lie in the memory of this moment)
+                if (t >= r.how.dur) st.copy(r.prop, s, r.to) else st.blendIn(a, r.prop, s, r.from, r.to, c.progress(r));
                 if (r.prop == .color) handDown(r.node, was, s.color);
                 how = worse(how, if (st.paintOnly(r.prop)) .paint else .layout);
                 if (t >= r.how.dur) {
@@ -690,14 +731,14 @@ pub const Cascade = struct {
     /// Those inside that have the colour from n change with it.
     fn handDown(n: *Node, was: st.Color, now: st.Color) void {
         if (std.meta.eql(was, now)) return;
-        var x = n.first;
+        var x = n.firstSeen();
         while (x) |y| {
             if (of(y)) |s| if (std.meta.eql(s.color, was)) {
                 s.color = now;
-                x = y.after(n);
+                x = y.afterSeen(n);
                 continue;
             };
-            x = if (y.kind == .element) y.past(n) else y.after(n);
+            x = y.pastSeen(n);
         }
     }
     fn firstOf(c: *Cascade, r: *const Running) bool {

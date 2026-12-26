@@ -19,4 +19,7 @@ pub const Media = struct {
     drawn_w: u32 = 0,
     drawn_h: u32 = 0,
     used: u64 = 0,
+    /// Of a picture that moves; its next frame waits until this one was seen.
+    movie: ?*@import("gif.sig").Movie = null,
+    seen: bool = false,
 };

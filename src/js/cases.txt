@@ -26,6 +26,10 @@ function tf2() { for (const x of [1,2,3]) { try { if (x == 2) return x; continue
 = a2b1,2
 const o1 = { a: { b: null } }; [o1?.a?.b?.c, o1.x?.y.z.w, o1.a.b ?? "d"].join("|")
 = ||d
+let fo = "", fi = 0; for (void 0 !== fi && (fi = 2); fi--;) fo += fi; for (typeof fi == "number" && (fi = 0), fo += "-"; fi < 2; fi++) fo += fi; for (!fi; fi < 3; fi++) fo += "!"; for ([fi] of [[7]]) fo += fi; for (fi in { k: 1 }) fo += fi; fo
+= 10-01!7k
+function* fy() { for (yield 1; false;); return 2; } [...fy()].join()
+= 1
 null.foo
 = TypeError: Cannot read properties of null (reading 'foo')
 const u1 = {}; u1.foo.bar()
@@ -175,3 +179,7 @@ function thrower(n) { if (n == 0) throw new Error("deep"); return thrower(n - 1)
 = 123,1,215
 function Pt(x) { this.x = x; if (x == 2) return { x: "other" }; } Pt.prototype.get = function () { return this.x; }; new Pt(1).get() + new Pt(2).x + new (class { constructor() { this.k = [...arguments].length } })(1, 2).k
 = 1other2
+(function me(a, b) { var s; return (() => { s = a + b; return typeof me + me.length + s; })(); })(5, 6)
+= function211
+/^\ud83d\ude00$/u.test("\u{1f600}") + " " + " a ".trimLeft() + "|" + " a ".trimRight() + "|" + (String.prototype.trimRight === String.prototype.trimEnd)
+= true a | a|true

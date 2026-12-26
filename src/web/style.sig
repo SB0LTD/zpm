@@ -4,6 +4,7 @@ const std = @import("std");
 const js = @import("js");
 const svg = @import("svg");
 const css = @import("css.sig");
+const Space = @import("space.sig").Space;
 const props = @import("props.sig");
 const Prop = props.Prop;
 const Arena = js.heap.Arena;
@@ -75,6 +76,7 @@ pub const Place = enum(u8) { auto, normal, start, end, center, stretch, baseline
 pub const Align = enum(u8) { start, end, left, right, center, justify, auto };
 pub const White = enum(u8) { normal, nowrap, pre, pre_wrap, pre_line, break_spaces };
 pub const Blend = @import("vector").Blend;
+pub const Tone = @import("tone.sig").Tone;
 pub const Cursor = enum(u8) { auto, default, pointer, text, move, crosshair, wait, progress, help, not_allowed, grab, grabbing, none, ew, ns, nesw, nwse, col, row, zoom_in, zoom_out, cell, copy };
 pub const Radius = [2]Len;
 pub const Stop = struct { color: Color, at: ?Len = null, hint: bool = false };
@@ -146,15 +148,13 @@ pub const Animation = struct {
     paused: bool = false,
 };
 pub const Move = union(enum) {
-    translate: [2]Len,
-    scale: [2]f32,
-    rotate: f32, // degrees
+    translate: [3]Len,
+    scale: [3]f32,
+    /// An axis and degrees.
+    rotate: [4]f32,
     skew: [2]f32,
-    matrix: [6]f32,
-    /// Turns out of the plane.
-    rotate_x: f32,
-    rotate_y: f32,
-    none,
+    matrix: [16]f32,
+    eye: f32,
 };
 pub const Filter = struct {
     kind: enum { blur, brightness, contrast, grayscale, hue, invert, opacity, saturate, sepia, shadow },
@@ -244,7 +244,9 @@ pub const Style = struct {
     translate: ?[2]Len = null,
     rotate: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
+    origin_z: f32 = 0,
     perspective: f32 = 0,
+    eye_at: [2]Len = .{ .{ .pct = 50 }, .{ .pct = 50 } },
     preserve_3d: bool = false,
     back_hidden: bool = false,
     transitions: []const Transition = &.{},
@@ -253,6 +255,7 @@ pub const Style = struct {
     filter: []const Filter = &.{},
     backdrop: []const Filter = &.{},
     blend: Blend = .normal,
+    tone: ?Tone = null,
     isolate: bool = false,
     clip_path: Clip = .none,
     clip: bool = false,
@@ -281,6 +284,8 @@ pub const Style = struct {
     column_w: Len = Len.auto,
     /// Is not cut at the end of a column.
     whole: bool = false,
+    /// Lies across all columns.
+    spans: bool = false,
     column_rule_w: f32 = 3,
     column_rule_s: Line = .none,
     column_rule_c: ?Color = null,
@@ -377,12 +382,19 @@ pub const Style = struct {
     pub fn moves(s: *const Style) bool {
         return s.transform.len > 0 or s.translate != null or s.rotate != 0 or s.scale[0] != 1 or s.scale[1] != 1;
     }
+    pub fn mixes(s: *const Style) bool {
+        return s.blend != .normal or s.tone != null;
+    }
+    /// Its children stand in the same space as it does.
+    pub fn deep(s: *const Style) bool {
+        return s.preserve_3d and s.opacity >= 1 and s.filter.len == 0 and !s.mixes() and !s.isolate and s.clip_path == .none and s.mask.len == 0 and !s.clips();
+    }
     /// Everything in it is painted together, at one place in the order.
     pub fn stacks(s: *const Style) bool {
-        return (s.z != null and s.position != .static) or s.position == .fixed or s.position == .sticky or s.opacity < 1 or s.moves() or s.filter.len > 0 or s.backdrop.len > 0 or s.blend != .normal or s.isolate or s.clip_path != .none or s.mask.len > 0 or s.will_change;
+        return (s.z != null and s.position != .static) or s.position == .fixed or s.position == .sticky or s.opacity < 1 or s.moves() or s.filter.len > 0 or s.backdrop.len > 0 or s.mixes() or s.isolate or s.clip_path != .none or s.mask.len > 0 or s.will_change or s.preserve_3d or s.perspective > 0;
     }
     pub fn holdsAbsolute(s: *const Style) bool {
-        return s.position != .static or s.moves() or s.filter.len > 0 or s.will_change or s.contain;
+        return s.position != .static or s.moves() or s.filter.len > 0 or s.will_change or s.contain or s.preserve_3d or s.perspective > 0;
     }
     pub fn clips(s: *const Style) bool {
         return s.overflow_x != .visible or s.overflow_y != .visible;
@@ -555,7 +567,6 @@ fn between(m: *Arena, a: anytype, b: @TypeOf(a), t: f32) @TypeOf(a) {
                 const y = if (i < b.len) b[i] else rest(a[i]);
                 if (std.meta.activeTag(x) != std.meta.activeTag(y)) return late;
                 q.* = switch (x) {
-                    .none => .none,
                     inline else => |v, tag| @unionInit(Move, @tagName(tag), between(m, v, @field(y, @tagName(tag)), t)),
                 };
             }
@@ -594,14 +605,12 @@ fn between(m: *Arena, a: anytype, b: @TypeOf(a), t: f32) @TypeOf(a) {
 }
 fn rest(v: Move) Move {
     return switch (v) {
-        .translate => .{ .translate = .{ .{}, .{} } },
-        .scale => .{ .scale = .{ 1, 1 } },
-        .rotate => .{ .rotate = 0 },
-        .rotate_x => .{ .rotate_x = 0 },
-        .rotate_y => .{ .rotate_y = 0 },
+        .translate => .{ .translate = @splat(.{}) },
+        .scale => .{ .scale = .{ 1, 1, 1 } },
+        .rotate => |r| .{ .rotate = .{ r[0], r[1], r[2], 0 } },
         .skew => .{ .skew = .{ 0, 0 } },
-        .matrix => .{ .matrix = .{ 1, 0, 0, 1, 0, 0 } },
-        .none => .none,
+        .matrix => .{ .matrix = (Space{}).m },
+        .eye => .{ .eye = 0 },
     };
 }
 fn noFilter(f: Filter) Filter {
@@ -645,6 +654,8 @@ pub fn paintOnly(p: Prop) bool {
 
 pub const Ctx = struct {
     a: *Arena,
+    /// Brackets around the calculation of the moment.
+    inside: u8 = 0,
     /// Sizes that units are made of.
     em: f32 = 16,
     rem: f32 = 16,
@@ -801,6 +812,9 @@ fn plain(l: Len) bool {
 }
 /// Terms joined by + and -.
 fn sum(s: []const u8, c: *Ctx) ?Len {
+    if (c.inside == 64) return null;
+    c.inside += 1;
+    defer c.inside -= 1;
     var acc: ?Len = null;
     var sign: f32 = 1;
     var i: usize = 0;
@@ -1165,7 +1179,7 @@ fn shadow(s: []const u8, c: *Ctx) ?Shadow {
     if (n < 2) return null;
     r.x = v[0];
     r.y = v[1];
-    r.blur = @max(0, v[2]);
+    r.blur = std.math.clamp(v[2], 0, 300);
     r.spread = v[3];
     return r;
 }
@@ -1530,24 +1544,42 @@ fn transforms(s: []const u8, c: *Ctx) error{OutOfMemory}!?[]const Move {
         if (n + 1 >= tmp.len) return null;
         const z = Len{};
         const m: Move = if (is(f.name, "translate") or is(f.name, "translate3d"))
-            .{ .translate = .{ length(a[0], c) orelse return null, if (k > 1) length(a[1], c) orelse return null else z } }
-        else if (is(f.name, "translatex")) .{ .translate = .{ length(a[0], c) orelse return null, z } } else if (is(f.name, "translatey")) .{ .translate = .{ z, length(a[0], c) orelse return null } } else if (is(f.name, "translatez") or is(f.name, "perspective") or is(f.name, "scalez")) .none else if (is(f.name, "scale") or is(f.name, "scale3d"))
-            .{ .scale = .{ percent(a[0]) orelse return null, percent(if (k > 1) a[1] else a[0]) orelse return null } }
-        else if (is(f.name, "scalex")) .{ .scale = .{ percent(a[0]) orelse return null, 1 } } else if (is(f.name, "scaley")) .{ .scale = .{ 1, percent(a[0]) orelse return null } } else if (is(f.name, "rotate") or is(f.name, "rotatez")) .{ .rotate = angle(a[0]) orelse return null } else if (is(f.name, "rotatex")) .{ .rotate_x = angle(a[0]) orelse return null } else if (is(f.name, "rotatey")) .{ .rotate_y = angle(a[0]) orelse return null } else if (is(f.name, "rotate3d")) blk: {
+            .{ .translate = .{ length(a[0], c) orelse return null, if (k > 1) length(a[1], c) orelse return null else z, if (k > 2) length(a[2], c) orelse return null else z } }
+        else if (is(f.name, "translatex"))
+            .{ .translate = .{ length(a[0], c) orelse return null, z, z } }
+        else if (is(f.name, "translatey"))
+            .{ .translate = .{ z, length(a[0], c) orelse return null, z } }
+        else if (is(f.name, "translatez"))
+            .{ .translate = .{ z, z, length(a[0], c) orelse return null } }
+        else if (is(f.name, "perspective"))
+            .{ .eye = if (is(a[0], "none")) 0 else pixels(a[0], c) orelse return null }
+        else if (is(f.name, "scale") or is(f.name, "scale3d"))
+            .{ .scale = .{ percent(a[0]) orelse return null, percent(if (k > 1) a[1] else a[0]) orelse return null, if (k > 2) percent(a[2]) orelse return null else 1 } }
+        else if (is(f.name, "scalex"))
+            .{ .scale = .{ percent(a[0]) orelse return null, 1, 1 } }
+        else if (is(f.name, "scaley"))
+            .{ .scale = .{ 1, percent(a[0]) orelse return null, 1 } }
+        else if (is(f.name, "scalez"))
+            .{ .scale = .{ 1, 1, percent(a[0]) orelse return null } }
+        else if (is(f.name, "rotate") or is(f.name, "rotatez"))
+            .{ .rotate = .{ 0, 0, 1, angle(a[0]) orelse return null } }
+        else if (is(f.name, "rotatex"))
+            .{ .rotate = .{ 1, 0, 0, angle(a[0]) orelse return null } }
+        else if (is(f.name, "rotatey"))
+            .{ .rotate = .{ 0, 1, 0, angle(a[0]) orelse return null } }
+        else if (is(f.name, "rotate3d")) blk: {
             if (k != 4) return null;
-            const d = angle(a[3]) orelse return null;
-            if ((number(a[2]) orelse 0) != 0) break :blk Move{ .rotate = d };
-            break :blk if ((number(a[0]) orelse 0) != 0) Move{ .rotate_x = d } else Move{ .rotate_y = d };
+            break :blk .{ .rotate = .{ number(a[0]) orelse return null, number(a[1]) orelse return null, number(a[2]) orelse return null, angle(a[3]) orelse return null } };
         } else if (is(f.name, "skew")) .{ .skew = .{ angle(a[0]) orelse return null, if (k > 1) angle(a[1]) orelse return null else 0 } } else if (is(f.name, "skewx")) .{ .skew = .{ angle(a[0]) orelse return null, 0 } } else if (is(f.name, "skewy")) .{ .skew = .{ 0, angle(a[0]) orelse return null } } else if (is(f.name, "matrix")) blk: {
             if (k != 6) return null;
-            var v: [6]f32 = undefined;
-            for (&v, 0..) |*q, i| q.* = number(a[i]) orelse return null;
-            break :blk Move{ .matrix = v };
+            var q = (Space{}).m;
+            for ([_]usize{ 0, 1, 4, 5, 12, 13 }, 0..) |to, i| q[to] = number(a[i]) orelse return null;
+            break :blk .{ .matrix = q };
         } else if (is(f.name, "matrix3d")) blk: {
             if (k != 16) return null;
-            var v: [6]f32 = undefined;
-            for (&v, [_]usize{ 0, 1, 4, 5, 12, 13 }) |*q, i| q.* = number(a[i]) orelse return null;
-            break :blk Move{ .matrix = v };
+            var q: [16]f32 = undefined;
+            for (&q, 0..) |*to, i| to.* = number(a[i]) orelse return null;
+            break :blk .{ .matrix = q };
         } else return null;
         tmp[n] = m;
         n += 1;
@@ -1556,7 +1588,7 @@ fn transforms(s: []const u8, c: *Ctx) error{OutOfMemory}!?[]const Move {
     @memcpy(l, tmp[0..n]);
     return l;
 }
-fn filters(s: []const u8, c: *Ctx) error{OutOfMemory}!?[]const Filter {
+pub fn filters(s: []const u8, c: *Ctx) error{OutOfMemory}!?[]const Filter {
     if (is(s, "none")) return &.{};
     var tmp: [12]Filter = undefined;
     var n: usize = 0;
@@ -1568,7 +1600,7 @@ fn filters(s: []const u8, c: *Ctx) error{OutOfMemory}!?[]const Filter {
         const k = word(K, f.name, .{ .{ "blur", .blur }, .{ "brightness", .brightness }, .{ "contrast", .contrast }, .{ "grayscale", .grayscale }, .{ "hue-rotate", .hue }, .{ "invert", .invert }, .{ "opacity", .opacity }, .{ "saturate", .saturate }, .{ "sepia", .sepia }, .{ "drop-shadow", .shadow } }) orelse return null;
         tmp[n] = .{ .kind = k };
         switch (k) {
-            .blur => tmp[n].x = if (f.args.len == 0) 0 else pixels(f.args, c) orelse return null,
+            .blur => tmp[n].x = if (f.args.len == 0) 0 else @min(300, pixels(f.args, c) orelse return null),
             .hue => tmp[n].x = if (f.args.len == 0) 0 else angle(f.args) orelse return null,
             .shadow => tmp[n].shadow = shadow(f.args, c) orelse return null,
             else => tmp[n].x = if (f.args.len == 0) 1 else percent(f.args) orelse return null,
@@ -2000,6 +2032,7 @@ pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool
             _ = w.next();
             _ = w.next();
             o.origin = position(v[0..w.i], c) orelse return false;
+            o.origin_z = if (w.next()) |z| pixels(z, c) orelse return false else 0;
         },
         .translate => {
             if (is(v, "none")) {
@@ -2020,6 +2053,7 @@ pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool
             o.scale = .{ x, if (w.next()) |y| percent(y) orelse return false else x };
         },
         .perspective => o.perspective = if (is(v, "none")) 0 else pixels(v, c) orelse return false,
+        .@"perspective-origin" => o.eye_at = position(v, c) orelse return false,
         .@"transform-style" => o.preserve_3d = is(v, "preserve-3d"),
         .@"backface-visibility" => o.back_hidden = is(v, "hidden"),
         .transition => o.transitions = try list(Transition, v, c, transition) orelse return false,
@@ -2030,7 +2064,10 @@ pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool
         .@"text-shadow" => o.text_shadows = try list(Shadow, v, c, shadow) orelse return false,
         .filter => o.filter = try filters(v, c) orelse return false,
         .@"backdrop-filter" => o.backdrop = try filters(v, c) orelse return false,
-        .@"mix-blend-mode" => o.blend = blendOf(v) orelse return false,
+        .@"mix-blend-mode" => {
+            o.tone = word(Tone, v, .{ .{ "hue", .hue }, .{ "saturation", .saturation }, .{ "color", .color }, .{ "luminosity", .luminosity } });
+            o.blend = if (o.tone != null) .normal else blendOf(v) orelse return false;
+        },
         .isolation => o.isolate = is(v, "isolate"),
         .@"clip-path" => o.clip_path = try clipPath(v, c) orelse return false,
         .clip => o.clip = !is(v, "auto"),
@@ -2093,6 +2130,7 @@ pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool
             };
         },
         .@"column-count" => o.columns = if (is(v, "auto")) 0 else @intFromFloat(std.math.clamp(number(v) orelse return false, 0, 100)),
+        .@"column-span" => o.spans = is(v, "all"),
         .@"break-inside", .@"page-break-inside" => o.whole = !is(v, "auto"),
         .@"column-width" => o.column_w = size(v, c) orelse return false,
         .@"column-rule-width" => o.column_rule_w = lineWidth(v, c) orelse return false,

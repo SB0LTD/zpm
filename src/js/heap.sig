@@ -58,6 +58,10 @@ pub const Arena = struct {
         const p: [*]T = @ptrCast(@alignCast(a.region.base + at));
         return p[0..n];
     }
+    pub fn reset(a: *Arena) void {
+        if (strict) @memset(a.region.base[0..a.used], 0xAA);
+        a.used = 0;
+    }
     pub fn dupe(a: *Arena, b: []const u8) error{OutOfMemory}![]u8 {
         const d = try a.alloc(u8, b.len);
         @memcpy(d, b);
@@ -108,6 +112,9 @@ pub const Cell = extern struct {
     b: u8 = 0,
     n: u32 = 0,
 };
+
+/// For tests: collects often and overwrites what is freed.
+pub var strict = false;
 
 const block_bits = 14;
 pub const block_size = 1 << block_bits;
@@ -334,6 +341,7 @@ pub const Heap = struct {
                             used += 1;
                             continue;
                         }
+                        if (strict) @memset((base + k * size)[0..size], 0xAA);
                         const f: *Free = @ptrCast(cell);
                         f.* = .{ .cell = .{ .kind = .free }, .next = h.lists[b.class] };
                         h.lists[b.class] = f;
@@ -352,6 +360,7 @@ pub const Heap = struct {
                         cell.mark = 0;
                         h.live += @as(usize, n) << block_bits;
                     } else {
+                        if (strict) @memset(h.blockAt(i)[0 .. @as(usize, n) << block_bits], 0xAA);
                         for (0..n) |k| h.blocks[i + k].state = 0;
                         h.free_blocks += n;
                     }
@@ -360,6 +369,6 @@ pub const Heap = struct {
             }
         }
         h.collections += 1;
-        h.trigger = @max(24 << 20, h.live + h.live / 2 + (8 << 20));
+        h.trigger = if (strict) h.live + (16 << 10) else @max(24 << 20, h.live + h.live / 2 + (8 << 20));
     }
 };

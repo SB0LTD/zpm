@@ -9,6 +9,7 @@ const st = @import("style.sig");
 const dom = @import("dom.sig");
 const boxes = @import("boxes.sig");
 const paint = @import("paint.sig");
+const tone = @import("tone.sig");
 const canvas = @import("canvas.sig");
 const cascade = @import("cascade.sig");
 const page = @import("page.sig");
@@ -191,8 +192,7 @@ const Walk = struct {
                 r = k;
             };
             var b = boxes.Box{ .kind = .block, .style = s, .ax = r.x, .ay = r.y, .w = r.w, .h = r.h };
-            w.q.turn = .{ 0, 0 };
-            m = m.mul(w.q.transformOf(&b));
+            m = m.mul(@TypeOf(w.q.*).transformOf(&b));
         }
         return m;
     }
@@ -356,7 +356,7 @@ const Walk = struct {
         };
         const fx = attr(w.p, n, "filter");
         const has_mask = n.has("mask");
-        if (w.look == null and w.into == null and ((s.opacity < 1 and group) or s.filter.len > 0 or fx != null or has_mask or s.blend != .normal)) {
+        if (w.look == null and w.into == null and ((s.opacity < 1 and group) or s.filter.len > 0 or fx != null or has_mask or s.mixes())) {
             const area = reg.r.meet(w.q.canvas.bounds());
             if (area.empty()) return;
             const keep = w.q.canvas;
@@ -371,7 +371,7 @@ const Walk = struct {
             if (has_mask) if (w.target(n, "mask")) |x| {
                 mask = try w.maskOf(x, n, s, m, area, mask);
             };
-            v.composite(&w.q.canvas, &l, s.opacity * alpha, mask, s.blend, area);
+            if (s.tone) |t| tone.lay(&w.q.canvas, &l, s.opacity * alpha, mask, t, area) else v.composite(&w.q.canvas, &l, s.opacity * alpha, mask, s.blend, area);
             return;
         }
         alpha *= s.opacity;

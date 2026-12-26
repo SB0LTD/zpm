@@ -21,7 +21,11 @@ pub const Font = struct {
     index: u32 = 0,
     bytes: []const u8,
     role: Role = .named,
-    state: enum { new, open, bad } = .new,
+    /// away: a page's own that was not fetched; `wanted` once a letter asks.
+    state: enum { new, open, bad, away } = .new,
+    wanted: bool = false,
+    /// The characters it is for; none: all.
+    range: []const [2]u32 = &.{},
     face: Face = undefined,
     pub const Role = enum(u8) {
         /// Shown only where its name is asked for.
@@ -30,8 +34,14 @@ pub const Font = struct {
         fallback,
         emoji,
     };
+    pub fn covers(f: *const Font, cp: u32) bool {
+        for (f.range) |r| {
+            if (cp >= r[0] and cp <= r[1]) return true;
+        }
+        return f.range.len == 0;
+    }
 };
-pub const max_fonts = 96;
+pub const max_fonts = 250;
 
 /// The names that pages use, and what stands for them here. The first one
 /// that is there counts.
@@ -71,7 +81,7 @@ pub const Char = struct {
     src: u32 = 0,
 };
 pub const Metrics = struct { ascent: f32, descent: f32, gap: f32, x_height: f32 };
-const Chain = struct { family: []const u8 = "", hash: u64 = 0, weight: u16 = 0, italic: bool = false, ids: [10]u8 = undefined, n: u8 = 0 };
+const Chain = struct { family: []const u8 = "", hash: u64 = 0, weight: u16 = 0, italic: bool = false, ids: [32]u8 = undefined, n: u8 = 0 };
 
 pub const Cached = struct { key: u64 = 0, at: u32 = 0, w: u16 = 0, h: u16 = 0, left: i16 = 0, top: i16 = 0 };
 
@@ -101,6 +111,9 @@ pub const Text = struct {
         if (t.n_fonts == max_fonts) return;
         t.fonts[t.n_fonts] = f;
         t.n_fonts += 1;
+        t.changed();
+    }
+    pub fn changed(t: *Text) void {
         t.n_chains = 0;
         t.picks = @splat(.{});
     }
@@ -112,16 +125,33 @@ pub const Text = struct {
         t.picks = @splat(.{});
         t.cache = @splat(.{});
         t.n_cached = 0;
-        t.pixels.used = 0;
+        t.pixels.reset();
+    }
+    /// The font reader adds these numbers without a look, and a page's font
+    /// may hold anything.
+    fn sound(x: *const Face) bool {
+        const f = &x.font;
+        if (f.cmap_format != 12) return true;
+        var at: usize = f.cmap_sub + 12;
+        if (at + 4 > f.data.len) return false;
+        const n = std.mem.readInt(u32, f.data[at..][0..4], .big);
+        at += 4;
+        for (0..n) |_| {
+            if (at + 12 > f.data.len) return true;
+            const g = std.mem.readInt(u32, f.data[at + 8 ..][0..4], .big);
+            if (g > 0xffff) return false;
+            at += 12;
+        }
+        return true;
     }
     pub fn face(t: *Text, id: u8) ?*const Face {
         const f = &t.fonts[id];
         if (f.state == .new) {
             f.state = .bad;
-            if (Face.open(f.bytes, f.index)) |x| {
+            if (Face.open(f.bytes, f.index)) |x| if (sound(&x)) {
                 f.face = x;
                 f.state = .open;
-            }
+            };
         }
         return if (f.state == .open) &f.face else null;
     }
@@ -159,8 +189,8 @@ pub const Text = struct {
         c.* = .{ .hash = h, .weight = w, .italic = s.italic };
         var it = std.mem.splitScalar(u8, s.family, ',');
         while (it.next()) |p| t.link(c, css.unquote(css.trim(p)));
-        if (c.n == 0) t.link(c, "times new roman");
-        if (c.n == 0) t.link(c, "sans-serif");
+        if (t.firstOf(c) == null) t.link(c, "times new roman");
+        if (t.firstOf(c) == null) t.link(c, "sans-serif");
         return c;
     }
     fn link(t: *Text, c: *Chain, name: []const u8) void {
@@ -172,16 +202,23 @@ pub const Text = struct {
             return;
         };
         t.put(c, id);
+        // Pages split a font by the characters that are in it.
+        const f = &t.fonts[id];
+        if (f.range.len == 0) return;
+        for (t.fonts[0..t.n_fonts], 0..) |*g, i| if (i != id and g.weight == f.weight and g.italic == f.italic and css.is(g.family, f.family)) t.put(c, @intCast(i));
     }
     fn put(t: *Text, c: *Chain, id: u8) void {
-        if (c.n == c.ids.len or t.fonts[id].role == .emoji or t.face(id) == null) return;
+        if (c.n == c.ids.len or t.fonts[id].role == .emoji or t.fonts[id].state != .away and t.face(id) == null) return;
         c.ids[c.n] = id;
         c.n += 1;
     }
     /// The main face of a style.
     pub fn first(t: *Text, s: *const Style) ?u8 {
-        const c = t.chain(s);
-        return if (c.n > 0) c.ids[0] else null;
+        return t.firstOf(t.chain(s));
+    }
+    fn firstOf(t: *Text, c: *const Chain) ?u8 {
+        for (c.ids[0..c.n]) |id| if (t.fonts[id].covers(' ') and t.face(id) != null) return id;
+        return null;
     }
     pub fn pick(t: *Text, s: *const Style, cp: u32) Glyph {
         const c = t.chain(s);
@@ -195,7 +232,10 @@ pub const Text = struct {
     }
     fn look(t: *Text, c: *const Chain, cp: u32) Glyph {
         for (c.ids[0..c.n]) |id| {
-            const g = t.face(id).?.font.glyphIndex(cp);
+            const f = &t.fonts[id];
+            if (!f.covers(cp)) continue;
+            if (f.state == .away) f.wanted = true;
+            const g = (t.face(id) orelse continue).font.glyphIndex(cp);
             if (g != 0) return .{ .face = id, .id = g };
         }
         for ([_]Font.Role{ .fallback, .emoji }) |role| {
@@ -211,7 +251,7 @@ pub const Text = struct {
             }
             if (other) |g| return g;
         }
-        return .{ .face = if (c.n > 0) c.ids[0] else 0, .id = 0 };
+        return .{ .face = t.firstOf(c) orelse 0, .id = 0 };
     }
     fn emojiFace(t: *Text) ?u8 {
         for (t.fonts[0..t.n_fonts], 0..) |*f, i| if (f.role == .emoji and t.face(@intCast(i)) != null) return @intCast(i);
@@ -255,8 +295,7 @@ pub const Text = struct {
                     c.g = try o.glyphs.add(o.a, g);
                     c.n = 1;
                 }
-                if (!spaced) if (last) |p| if (p.face == g.face and p.at + 1 == i and c.level & 1 == 0) {
-                    const f = t.face(g.face).?;
+                if (!spaced) if (last) |p| if (p.face == g.face and p.at + 1 == i and c.level & 1 == 0) if (t.face(g.face)) |f| {
                     const k = f.kerning(p.glyph, g.id);
                     if (k != 0) chars[p.at].adv += @as(f32, @floatFromInt(k)) * s.size / f.em();
                 };
@@ -520,7 +559,7 @@ pub const Text = struct {
         if (t.n_cached > t.cache.len * 3 / 4 or t.pixels.used > 60 << 20) {
             t.cache = @splat(.{});
             t.n_cached = 0;
-            t.pixels.used = 0;
+            t.pixels.reset();
             i = (key *% 0x9E37_79B9_7F4A_7C15) >> 50;
         }
         var r = v.Raster.init(t.edges);
