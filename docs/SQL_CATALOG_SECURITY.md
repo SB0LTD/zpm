@@ -216,6 +216,16 @@ type). Every other write is 42501, as for an ordinary role. Two catalog
 objects keep these changes across a restart: `catalog_size` (190) and
 `depend_removed` (191).
 
+**pg_database.datacl (round 23).** A superuser may also write a database's
+whole privilege list: `UPDATE pg_database SET datacl = ...`, for any database
+of the cluster, NULL included. The entries become the database's grants, so
+has_database_privilege and CONNECT follow them, and GRANT and REVOKE go on from
+there. Equal entries share one stored grant that counts them, so a list of
+500,000 equal ones costs one row; the list reads back with equal entries next
+to each other. The value itself must fit `--max-value-bytes`. Refused (0A000):
+an entry without privileges, a grant option for PUBLIC, and two different
+entries for one grantee and grantor.
+
 **Policies (round 22).** pg_policy.polqual and polwithcheck hold
 PostgreSQL's node text for expressions built from operators, AND, OR, NOT,
 columns, text, integer and boolean constants and built-in collations; other
