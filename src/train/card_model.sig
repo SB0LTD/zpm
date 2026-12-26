@@ -38,6 +38,11 @@ pub const Plan = struct {
     /// Layers whose work stays on the card until their way back; that of the
     /// others is done again. From 1, the last layer, to all.
     kept: usize = 1,
+    /// Layers, from the first, whose frozen matrices wait in RAM and come to
+    /// the card when it is their turn.
+    away: usize = 0,
+    /// Most of them that are fetched before their turn.
+    ahead: usize = 2,
     dropout: bool,
     states: optimizer.Kind,
 };
@@ -76,6 +81,15 @@ pub const Engine = struct {
     params: []State = &.{},
     turns: u64 = 0,
     between: []u64 = &.{},
+    /// Where a matrix of a layer lies in its slot, and the size of a slot.
+    offsets: [model.module_count]usize = @splat(0),
+    layer_bytes: usize = 0,
+    slots: [card.most_slots]u64 = undefined,
+    slot_count: usize = 0,
+    /// The layer in each slot.
+    holds: [card.most_slots]usize = @splat(nobody),
+    ahead: usize = 0,
+    ram: []u8 = &.{},
     rooms: []Work = &.{},
     work: []Work = &.{},
     // Rooms that every layer uses.
@@ -120,6 +134,7 @@ pub const Engine = struct {
     words: []f32 = &.{},
     numbers: []u32 = &.{},
 
+    const nobody = std.math.maxInt(usize);
     const Linear = struct { weight: u64 = 0, bias: u64 = 0 };
     const Layer = struct {
         linear: [model.module_count]Linear = @splat(.{}),
@@ -147,7 +162,25 @@ pub const Engine = struct {
         e.gradient_bytes = bytes;
         e.numbers = try memory.take(u32, @max(bytes / 4 / square_part * 2 + 2, plan.most * 3));
         e.stage = try memory.take(u8, stage_bytes);
+        e.ahead = @min(plan.ahead, card.most_slots - 1);
         try e.place();
+    }
+    /// After `init`: lets so many layers wait in RAM.
+    pub fn putAway(e: *Engine, layers: usize) Error!void {
+        e.plan.away = if (e.layer_bytes == 0) 0 else @min(layers, e.m.shape.layers);
+        try e.placed(e.work.len);
+    }
+    /// After `init`: as few layers as must be wait in RAM. False when it is
+    /// too much for the card even so.
+    pub fn fit(e: *Engine, room: u64) Error!bool {
+        while (e.d.used > room) {
+            if (e.layer_bytes == 0 or e.plan.away == e.m.shape.layers) return false;
+            try e.putAway(e.plan.away + 1);
+        }
+        return true;
+    }
+    pub fn ramBytes(e: *const Engine) usize {
+        return e.plan.away * e.layer_bytes;
     }
     /// After `init`: keeps the work of as many layers as `room` bytes hold.
     pub fn keepMore(e: *Engine, room: u64) Error!void {
@@ -166,12 +199,16 @@ pub const Engine = struct {
     fn matrixBytes(rows: usize, cols: usize) usize {
         return rows * lineOf(cols) * 2;
     }
-    fn frozen(e: *Engine, w: *const model.Weight(f32), rows: usize, cols: usize) Error!u64 {
+    fn frozenBytes(w: *const model.Weight(f32), rows: usize, cols: usize) usize {
         return switch (w.*) {
-            .plain => e.d.take(matrixBytes(rows, cols)),
-            .packed_rows => e.d.take(rows * (cols / 32 * 18)),
+            .plain => matrixBytes(rows, cols),
+            .packed_rows => rows * (cols / 32 * 18),
             .param => 0,
         };
+    }
+    fn frozen(e: *Engine, w: *const model.Weight(f32), rows: usize, cols: usize) Error!u64 {
+        const bytes = frozenBytes(w, rows, cols);
+        return if (bytes == 0) 0 else e.d.take(bytes);
     }
     fn vector(e: *Engine, x: []const f32) Error!u64 {
         return if (x.len == 0) 0 else e.d.take(x.len * 4);
@@ -188,15 +225,23 @@ pub const Engine = struct {
         if (s.tied) e.table = try e.frozen(&m.table, s.vocab, s.width);
         if (!s.tied) e.out = try e.frozen(&m.out, s.vocab, s.width);
         e.last = try e.vector(m.last.gain);
+        // Layers are alike, so that one fits in the place of another.
+        e.layer_bytes = 0;
+        for (&m.layers[0].linear, &e.offsets) |*x, *o| {
+            o.* = e.layer_bytes;
+            e.layer_bytes += std.mem.alignForward(usize, frozenBytes(&x.weight, x.out, x.in), 256);
+        }
+        e.slot_count = @min(e.plan.away, @min(e.plan.ahead + 1, card.most_slots));
+        for (e.slots[0..e.slot_count]) |*x| x.* = try d.take(e.layer_bytes);
         var widest: usize = 0;
         var longest: usize = 0;
         var ranks: [model.module_count]bool = @splat(false);
-        for (m.layers, e.layers) |*from, *to| {
+        for (m.layers, e.layers, 0..) |*from, *to, l| {
             for (&from.linear, &to.linear, &ranks) |*x, *o, *r| {
                 if (x.a != model.no_param) for ([_]u32{ x.a, x.b }) |i| {
                     e.params[i].w16 = try d.take(matrixBytes(m.params[i].rows, m.params[i].cols));
                 };
-                o.weight = try e.frozen(&x.weight, x.out, x.in);
+                o.weight = if (l < e.plan.away) 0 else try e.frozen(&x.weight, x.out, x.in);
                 o.bias = try e.vector(x.bias);
                 if (x.weight != .plain) widest = @max(widest, matrixBytes(x.out, x.in));
                 longest = @max(longest, x.in);
@@ -283,19 +328,21 @@ pub const Engine = struct {
     // ── To the card and back ────────────────────────────────────────────
 
     /// Takes the real device and sends the weights there. The device has the
-    /// bytes that `init` counted.
-    pub fn fill(e: *Engine, d: Device) Error!void {
+    /// bytes that `init` counted; `ram` has `ramBytes`.
+    pub fn fill(e: *Engine, d: Device, ram: []u8) Error!void {
         e.d = d;
+        e.ram = ram;
+        std.debug.assert(ram.len >= e.ramBytes());
         try e.place();
         const m = e.m;
         const s = &m.shape;
-        if (s.tied) try e.send(&m.table, null, e.table, s.vocab, s.width);
-        if (!s.tied) try e.send(&m.out, null, e.out, s.vocab, s.width);
+        if (s.tied) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
+        if (!s.tied) try e.send(&m.out, null, .{ .card = e.out }, s.vocab, s.width);
         try e.d.put(e.last, std.mem.sliceAsBytes(m.last.gain));
-        for (m.layers, e.layers) |*from, *to| {
-            for (&from.linear, &to.linear) |*x, *o| {
+        for (m.layers, e.layers, 0..) |*from, *to, l| {
+            for (&from.linear, &to.linear, e.offsets) |*x, *o, offset| {
                 try e.check();
-                try e.send(&x.weight, x.source, o.weight, x.out, x.in);
+                try e.send(&x.weight, x.source, if (l < e.plan.away) .{ .ram = ram[l * e.layer_bytes + offset ..] } else .{ .card = o.weight }, x.out, x.in);
                 try e.d.put(o.bias, std.mem.sliceAsBytes(x.bias));
             }
             inline for (.{ "first", "second", "q", "k" }) |name| try e.d.put(@field(to, name), std.mem.sliceAsBytes(@field(from, name).gain));
@@ -310,12 +357,19 @@ pub const Engine = struct {
         try e.d.put(e.turns, std.mem.sliceAsBytes(turns[0 .. e.plan.most * s.head]));
         try e.forget();
     }
+    const To = union(enum) { card: u64, ram: []u8 };
+    fn store(e: *Engine, to: To, at: usize, bytes: []const u8) Error!void {
+        switch (to) {
+            .card => |start_at| try e.d.put(start_at + at, bytes),
+            .ram => |room| @memcpy(room[at..][0..bytes.len], bytes),
+        }
+    }
     /// A frozen matrix, some rows at a time.
-    fn send(e: *Engine, w: *const model.Weight(f32), source: ?matrix.Rows(f32), to: u64, rows: usize, cols: usize) Error!void {
+    fn send(e: *Engine, w: *const model.Weight(f32), source: ?matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
         const plain = switch (w.*) {
             .param => return,
             .plain => |r| r,
-            .packed_rows => |p| return if (p.bytes.len > 0) e.d.put(to, p.bytes) else e.pack(source.?, to, rows, cols),
+            .packed_rows => |p| return if (p.bytes.len > 0) e.store(to, 0, p.bytes) else e.pack(source.?, to, rows, cols),
         };
         const line = lineOf(cols);
         const some = e.stage.len / (line * 2);
@@ -324,7 +378,7 @@ pub const Engine = struct {
         while (row < rows) : (row += some) {
             const now = @min(some, rows - row);
             e.m.pool.each(now, &Brain{ .from = plain, .first = row, .cols = cols, .line = line, .to = room });
-            try e.d.put(to + row * line * 2, e.stage[0 .. now * line * 2]);
+            try e.store(to, row * line * 2, e.stage[0 .. now * line * 2]);
         }
     }
     const Brain = struct {
@@ -344,7 +398,7 @@ pub const Engine = struct {
             @memset(out[b.cols..], 0);
         }
     };
-    fn pack(e: *Engine, from: matrix.Rows(f32), to: u64, rows: usize, cols: usize) Error!void {
+    fn pack(e: *Engine, from: matrix.Rows(f32), to: To, rows: usize, cols: usize) Error!void {
         const size = cols / 32 * 18;
         const some = e.stage.len / size;
         var row: usize = 0;
@@ -353,7 +407,7 @@ pub const Engine = struct {
             var part = from;
             part.ptr += row * from.stride * @as(usize, if (from.kind == .real) 4 else 2);
             if (!load.pack(e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
-            try e.d.put(to + row * size, e.stage[0 .. now * size]);
+            try e.store(to, row * size, e.stage[0 .. now * size]);
         }
     }
     /// What learns: the weights and the optimizer's memories, to the card.
@@ -426,6 +480,37 @@ pub const Engine = struct {
         if (o.w16 != 0) try e.convert(.f32, o.w, o.w16, p.rows, p.cols, false);
     }
 
+    // ── Layers that wait in RAM ─────────────────────────────────────────
+
+    fn slotOf(e: *const Engine, l: usize) usize {
+        return l % e.slot_count;
+    }
+    fn fetch(e: *Engine, l: usize) Error!void {
+        const slot = e.slotOf(l);
+        if (e.holds[slot] == l) return;
+        try e.d.fetch(slot, e.slots[slot], e.ram[l * e.layer_bytes ..][0..e.layer_bytes]);
+        e.holds[slot] = l;
+    }
+    /// It is the turn of layer `l`; the next ones are on their way.
+    fn begin(e: *Engine, l: usize, way: enum { down, up }) Error!void {
+        if (l < e.plan.away) {
+            try e.fetch(l);
+            try e.d.begin(e.slotOf(l));
+        }
+        for (1..@min(e.ahead, e.slot_count -| 1) + 1) |i| {
+            if (way == .down and i > l) break;
+            const next = if (way == .up) l + i else l - i;
+            if (next < e.plan.away) try e.fetch(next);
+        }
+    }
+    fn end(e: *Engine, l: usize) Error!void {
+        if (l < e.plan.away) try e.d.end(e.slotOf(l));
+    }
+    fn weightOf(e: *const Engine, l: usize, module: model.Module) u64 {
+        const i = @backingInt(module);
+        return if (l < e.plan.away) e.slots[e.slotOf(l)] + e.offsets[i] else e.layers[l].linear[i].weight;
+    }
+
     // ── Parts of a layer ────────────────────────────────────────────────
 
     const Multiply = struct { rows: usize, cols: usize, inner: usize, x: u64, x_line: usize, w: u64, w_line: usize, out: u64, out_line: usize, scale: f32 = 1, to: enum { put, add, brain } = .put, bias: u64 = 0, x2: u64 = 0, w2: u64 = 0, w2_line: usize = 0, inner2: usize = 0 };
@@ -481,7 +566,7 @@ pub const Engine = struct {
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product, .{ .rows = n, .cols = r, .inner = at.in, .x = from, .x_line = line, .w = e.params[at.a].w16, .w_line = line, .out = ranks, .out_line = thin, .scale = e.m.scale, .to = .brain });
         }
-        const w = try e.ready(&at.weight, own.weight, at.out, at.in);
+        const w = try e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
         const bias = if (at.bias_param == model.no_param) own.bias else e.params[at.bias_param].w;
         try e.multiply(.product, .{ .rows = n, .cols = at.out, .inner = at.in, .x = x, .x_line = line, .w = w, .w_line = line, .out = y, .out_line = if (to == .f32) at.out else lineOf(at.out), .to = if (to == .f32) .put else .brain, .bias = bias, .x2 = ranks, .w2 = if (adapter) e.params[at.b].w16 else 0, .w2_line = thin, .inner2 = if (adapter) r else 0 });
     }
@@ -504,7 +589,7 @@ pub const Engine = struct {
             const from = try e.droppedOf(l, module, at.in, x, n, learn);
             try e.multiply(.product_grad, .{ .rows = r, .cols = at.in, .inner = n, .x = e.ranks16, .x_line = thin, .w = from, .w_line = in, .out = a.g, .out_line = at.in, .to = .add });
         }
-        const w = try e.ready(&at.weight, e.layers[l].linear[@backingInt(module)].weight, at.out, at.in);
+        const w = try e.ready(&at.weight, e.weightOf(l, module), at.out, at.in);
         try e.multiply(.product_back, .{ .rows = n, .cols = at.in, .inner = at.out, .x = dy, .x_line = out, .w = w, .w_line = in, .out = dx, .out_line = at.in, .to = if (add) .add else .put, .x2 = e.ranks16, .w2 = if (adapter) e.params[at.a].w16 else 0, .w2_line = in, .inner2 = if (adapter and keep) r else 0 });
         if (at.weight == .param) try e.multiply(.product_grad, .{ .rows = at.out, .cols = at.in, .inner = n, .x = dy, .x_line = out, .w = x, .w_line = in, .out = e.params[at.weight.param].g, .out_line = at.in, .to = .add });
         if (at.bias_param != model.no_param) try e.d.run(.column_sums, at.out, args(.{ dy, e.params[at.bias_param].g }, .{ out, n }, .{}));
@@ -636,7 +721,7 @@ pub const Engine = struct {
         const w = e.m.shape.width;
         try e.d.run(.take, rows * w, args(.{ x, index, out }, .{w}, .{}));
     }
-    fn begin(e: *Engine, line: *const model.Line, learn: ?*const model.Learn) Error!void {
+    fn start(e: *Engine, line: *const model.Line, learn: ?*const model.Learn) Error!void {
         const n = line.tokens.len;
         std.debug.assert(n <= e.plan.most);
         const w = e.m.shape.width;
@@ -709,10 +794,12 @@ pub const Engine = struct {
     }
 
     pub fn loss(e: *Engine, line: *const model.Line) Error!f64 {
-        try e.begin(line, null);
+        try e.start(line, null);
         for (0..e.m.shape.layers) |l| {
             try e.check();
+            try e.begin(l, .up);
             try e.forwardLayer(l, &e.work[0], line.tokens.len, e.between[l], e.between[l + 1], null);
+            try e.end(l);
         }
         return e.wordLoss(line, e.between[e.m.shape.layers], null);
     }
@@ -721,19 +808,23 @@ pub const Engine = struct {
     pub fn train(e: *Engine, line: *const model.Line, how: *const model.Learn) Error!f64 {
         const count = e.m.shape.layers;
         const n = line.tokens.len;
-        try e.begin(line, how);
+        try e.start(line, how);
         for (0..count) |l| {
             try e.check();
+            try e.begin(l, .up);
             try e.forwardLayer(l, e.workOf(l), n, e.between[l], e.between[l + 1], how);
+            try e.end(l);
         }
         const total = try e.wordLoss(line, e.between[count], how);
         var l = count;
         while (l > 0) {
             l -= 1;
             try e.check();
+            try e.begin(l, .down);
             // The first room holds the work of the first layer that is kept.
             if (l + e.work.len < count) try e.forwardLayer(l, e.workOf(l), n, e.between[l], e.dh, how);
             try e.backLayer(l, e.workOf(l), n, how);
+            try e.end(l);
         }
         if (e.m.table == .param) try e.tableBack(line);
         return total;

@@ -97,6 +97,23 @@ pub const Device = struct {
             .played => @memcpy(bytes, @as([*]const u8, @ptrFromInt(from))[0..bytes.len]),
         }
     }
+    /// A layer that waits in RAM comes to its slot beside the running work,
+    /// after the slot's last use. `from` stays as it is.
+    pub fn fetch(d: *Device, slot: usize, to: u64, from: []const u8) Error!void {
+        switch (d.kind) {
+            .counted => unreachable,
+            .played => try d.put(to, from),
+            .card => |c| try c.fetch(slot, to, from),
+        }
+    }
+    /// What is started from here on waits until the slot is filled.
+    pub fn begin(d: *Device, slot: usize) Error!void {
+        if (d.kind == .card) try d.kind.card.begin(slot);
+    }
+    /// What was started up to here was the slot's last use.
+    pub fn end(d: *Device, slot: usize) Error!void {
+        if (d.kind == .card) try d.kind.card.check("cuEventRecord", d.kind.card.driver.cuEventRecord(d.kind.card.aside.slots[slot].used, null));
+    }
     pub fn wait(d: *Device) Error!void {
         d.given = 0;
         if (d.kind == .card) try d.kind.card.check("cuCtxSynchronize", d.kind.card.driver.cuCtxSynchronize());
@@ -135,6 +152,17 @@ const Driver = struct {
     cuModuleLoadDataEx: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int,
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
+    cuMemHostAlloc: *const fn (*?*anyopaque, usize, u32) callconv(.c) c_int,
+    cuMemFreeHost: *const fn (*anyopaque) callconv(.c) c_int,
+    cuStreamCreate: *const fn (*?*anyopaque, u32) callconv(.c) c_int,
+    cuStreamDestroy_v2: *const fn (?*anyopaque) callconv(.c) c_int,
+    cuStreamWaitEvent: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) c_int,
+    cuEventCreate: *const fn (*?*anyopaque, u32) callconv(.c) c_int,
+    cuEventRecord: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+    cuEventQuery: *const fn (?*anyopaque) callconv(.c) c_int,
+    cuEventElapsedTime_v2: *const fn (*f32, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+    cuEventDestroy_v2: *const fn (?*anyopaque) callconv(.c) c_int,
+    cuMemcpyHtoDAsync_v2: *const fn (u64, *const anyopaque, usize, ?*anyopaque) callconv(.c) c_int,
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
 };
 const out_of_memory = 2;
@@ -142,6 +170,29 @@ const attribute_major = 75;
 const jit_error_log = 5;
 const jit_error_log_bytes = 6;
 const blocking_sync = 4;
+/// A stream that does not wait for what runs without one.
+const stream_of_its_own = 1;
+/// Slots for layers that wait in RAM.
+pub const most_slots = 9;
+
+/// Copies beside the running work, and how long they and the waiting took.
+const Aside = struct {
+    const Slot = struct { ready: ?*anyopaque = null, used: ?*anyopaque = null };
+    /// A piece of time. The card is behind with what it was told, so they are
+    /// read much later.
+    const Span = struct {
+        from: ?*anyopaque = null,
+        to: ?*anyopaque = null,
+        what: enum { nothing, copy, wait } = .nothing,
+    };
+    stream: ?*anyopaque = null,
+    slots: [most_slots]Slot = @splat(.{}),
+    spans: [256]Span = @splat(.{}),
+    next: usize = 0,
+    /// Milliseconds so far.
+    copying: f64 = 0,
+    waiting: f64 = 0,
+};
 pub const ptx: [:0]const u8 = @embedFile("card_kernels.ptx");
 
 pub const Card = struct {
@@ -152,6 +203,9 @@ pub const Card = struct {
     functions: [std.enums.values(Kernel).len]?*anyopaque = undefined,
     teams: [std.enums.values(Team).len]?*anyopaque = undefined,
     memory: u64 = 0,
+    pinned: ?*anyopaque = null,
+    pinned_bytes: u64 = 0,
+    aside: Aside = .{},
     /// The last call that failed, and what it said.
     call: []const u8 = "",
     code: c_int = 0,
@@ -197,8 +251,57 @@ pub const Card = struct {
             inline for (comptime std.enums.values(Kernel), &c.functions) |k, *f| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(f, c.module, "train_" ++ @tagName(k)));
             inline for (comptime std.enums.values(Team), &c.teams) |k, *f| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(f, c.module, "train_" ++ @tagName(k)));
         }
+        if (c.aside.stream == null) try c.openAside();
         try c.check("cuMemAlloc", d.cuMemAlloc_v2(&c.memory, bytes));
         return .{ .kind = .{ .card = c }, .base = c.memory, .size = bytes };
+    }
+    /// Memory of the computer that copies fast; null when there is none left.
+    pub fn pin(c: *Card, bytes: usize) ?[]u8 {
+        if (c.driver.cuMemHostAlloc(&c.pinned, bytes, 0) != 0) c.pinned = null;
+        c.pinned_bytes = if (c.pinned == null) 0 else bytes;
+        return @as([*]u8, @ptrCast(c.pinned orelse return null))[0..bytes];
+    }
+    fn openAside(c: *Card) Error!void {
+        const d = &c.driver;
+        try c.check("cuStreamCreate", d.cuStreamCreate(&c.aside.stream, stream_of_its_own));
+        for (&c.aside.slots) |*x| for ([_]*?*anyopaque{ &x.ready, &x.used }) |event| try c.check("cuEventCreate", d.cuEventCreate(event, 0));
+        for (&c.aside.spans) |*x| for ([_]*?*anyopaque{ &x.from, &x.to }) |event| try c.check("cuEventCreate", d.cuEventCreate(event, 0));
+    }
+    /// Adds up the times that are known by now.
+    pub fn addTimes(c: *Card) void {
+        for (&c.aside.spans) |*x| c.known(x);
+    }
+    fn known(c: *Card, x: *Aside.Span) void {
+        var ms: f32 = 0;
+        if (x.what == .nothing or c.driver.cuEventQuery(x.to) != 0 or c.driver.cuEventElapsedTime_v2(&ms, x.from, x.to) != 0) return;
+        (if (x.what == .copy) &c.aside.copying else &c.aside.waiting).* += @max(0, ms);
+        x.what = .nothing;
+    }
+    fn span(c: *Card) *Aside.Span {
+        const x = &c.aside.spans[c.aside.next % c.aside.spans.len];
+        c.aside.next += 1;
+        c.known(x);
+        return x;
+    }
+    fn fetch(c: *Card, slot: usize, to: u64, from: []const u8) Error!void {
+        const d = &c.driver;
+        const at = &c.aside.slots[slot];
+        const s = c.aside.stream;
+        const x = c.span();
+        try c.check("cuStreamWaitEvent", d.cuStreamWaitEvent(s, at.used, 0));
+        try c.check("cuEventRecord", d.cuEventRecord(x.from, s));
+        try c.check("cuMemcpyHtoDAsync", d.cuMemcpyHtoDAsync_v2(to, from.ptr, from.len, s));
+        try c.check("cuEventRecord", d.cuEventRecord(x.to, s));
+        try c.check("cuEventRecord", d.cuEventRecord(at.ready, s));
+        x.what = .copy;
+    }
+    fn begin(c: *Card, slot: usize) Error!void {
+        const d = &c.driver;
+        const x = c.span();
+        try c.check("cuEventRecord", d.cuEventRecord(x.from, null));
+        try c.check("cuStreamWaitEvent", d.cuStreamWaitEvent(null, c.aside.slots[slot].ready, 0));
+        try c.check("cuEventRecord", d.cuEventRecord(x.to, null));
+        x.what = .wait;
     }
     pub fn give(c: *Card) void {
         if (c.memory != 0) _ = c.driver.cuMemFree_v2(c.memory);
@@ -206,7 +309,20 @@ pub const Card = struct {
     }
     pub fn close(c: *Card) void {
         if (c.context == null) return;
+        // Copies that still run read from memory that is given back here.
+        _ = c.driver.cuCtxSynchronize();
+        for (&c.aside.slots) |*x| for ([_]?*anyopaque{ x.ready, x.used }) |event| if (event != null) {
+            _ = c.driver.cuEventDestroy_v2(event);
+        };
+        for (&c.aside.spans) |*x| for ([_]?*anyopaque{ x.from, x.to }) |event| if (event != null) {
+            _ = c.driver.cuEventDestroy_v2(event);
+        };
+        if (c.aside.stream) |s| _ = c.driver.cuStreamDestroy_v2(s);
+        c.aside = .{};
         c.give();
+        if (c.pinned) |p| _ = c.driver.cuMemFreeHost(p);
+        c.pinned = null;
+        c.pinned_bytes = 0;
         if (c.module) |m| _ = c.driver.cuModuleUnload(m);
         _ = c.driver.cuDevicePrimaryCtxRelease_v2(c.device);
         c.module = null;

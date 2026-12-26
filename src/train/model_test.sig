@@ -17,6 +17,8 @@ pub const Case = struct {
     recompute: model.Recompute = .on,
     /// For the card: layers whose work it keeps.
     kept: usize = 1,
+    /// And whose frozen matrices wait in RAM.
+    away: usize = 0,
     /// Frozen weights in 4 bits.
     small: bool = false,
     /// Longest line.

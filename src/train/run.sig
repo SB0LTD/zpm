@@ -23,7 +23,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":false,"adapters":false,"parameters":{"method":["qlora","lora","full","pretrain"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_kind":["lora","rslora"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":false,"adapters":false,"parameters":{"method":["qlora","lora","full","pretrain"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_kind":["lora","rslora"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
 
 /// The way to the studio and back.
@@ -80,6 +80,10 @@ const Settings = struct {
     log_every: u64 = 1,
     /// Bytes of graphics memory at most; 0: all.
     budget: u64 = 0,
+    offload: enum { off, auto, count } = .auto,
+    offload_layers: u64 = 8,
+    /// 0: found out while it runs.
+    prefetch: u64 = 2,
 };
 
 pub const Run = struct {
@@ -93,6 +97,7 @@ pub const Run = struct {
     why: []const u8 = "",
     text: [64 << 10]u8 = undefined,
     reason: [600]u8 = undefined,
+    said: [700]u8 = undefined,
     config: files.Map = .{},
     loaded: load.Loaded = .{},
     words: words.Words = .{},
@@ -108,6 +113,8 @@ pub const Run = struct {
     gauge: ?card.Gauge = null,
     gauge_at: u64 = 0,
     on_card: bool = false,
+    copying: f64 = 0,
+    waiting: f64 = 0,
     engine: card_model.Engine = undefined,
     wish: Wish = .go_on,
     wish_at: u64 = 0,
@@ -153,6 +160,7 @@ pub const Run = struct {
         if (r.gauge) |*g| {
             const now = r.studio.now(r.studio.context);
             if (now -% r.gauge_at >= 1000) {
+                if (r.engine.plan.away > 0) r.sayLayers(@floatFromInt(@max(1, now -| r.gauge_at)));
                 r.gauge_at = now;
                 const x = g.read();
                 r.say("{{\"type\":\"gpu\",\"index\":0{f}{f}{f}{f}{f}}}", .{
@@ -167,6 +175,20 @@ pub const Run = struct {
             if (w != .go_on) r.wish = w;
         }
         return r.wish;
+    }
+    /// About the layers in RAM, over the last `ms`.
+    fn sayLayers(r: *Run, ms: f64) void {
+        r.card.addTimes();
+        const a = &r.card.aside;
+        const e = &r.engine;
+        const copying = @min(100, (a.copying - r.copying) * 100 / ms);
+        const waiting = @min(100, (a.waiting - r.waiting) * 100 / ms);
+        r.copying = a.copying;
+        r.waiting = a.waiting;
+        const all = r.loaded.model.shape.layers;
+        r.say("{{\"type\":\"layers\",\"on_card\":{d},\"in_ram\":{d},\"copying\":{d:.0},\"running\":{d:.0},\"waiting\":{d:.0},\"pinned\":{d},\"ahead\":{d}}}", .{ all - e.plan.away, e.plan.away, copying, 100 - waiting, waiting, r.card.pinned_bytes, e.ahead });
+        // The card had to wait: one more is fetched ahead.
+        if (r.s.prefetch == 0 and waiting > 5 and e.ahead + 1 < e.slot_count) e.ahead += 1;
     }
     /// The model asks this between layers.
     fn enough(raw: *anyopaque) bool {
@@ -229,6 +251,9 @@ pub const Run = struct {
         s.evaluate_every = number(t, "evaluate_every", 0);
         s.patience = whole(t, "patience", 0);
         s.budget = @intFromFloat(std.math.clamp(number(t, "memory_budget", 0), 0, 1024) * (1 << 30));
+        if (t.get("offload").there()) s.offload = std.meta.stringToEnum(@TypeOf(s.offload), t.get("offload").word()) orelse return r.refuse("This way to keep layers in RAM is not known");
+        s.offload_layers = whole(t, "offload_layers", 8);
+        s.prefetch = @min(8, whole(t, "prefetch", 2));
         s.log_every = @max(1, whole(all.get("logging"), "log_every", 1));
         s.want = .{ .adapter = null, .seed = s.seed };
         if (method == .full) return;
@@ -310,7 +335,7 @@ pub const Run = struct {
         const joined: usize = if (s.packing) @intCast(@max(longest, @min(s.context, r.learn.total))) else 0;
         const most = @max(longest, joined);
         m.stop = .{ .context = r, .ask = enough };
-        const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else r.blame(e);
+        const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
         if (!r.on_card) {
             r.loaded.here() catch |e| {
                 r.why = r.loaded.why;
@@ -442,7 +467,7 @@ pub const Run = struct {
     }
     /// The run goes to the card when there is one that holds it. Otherwise
     /// the text says why not.
-    fn toCard(r: *Run, most: usize) card_model.Error![]const u8 {
+    fn toCard(r: *Run, most: usize) (card_model.Error || error{Refused})![]const u8 {
         const s = &r.s;
         const m = &r.loaded.model;
         if (r.where == .processor) return "as it was told to";
@@ -452,35 +477,50 @@ pub const Run = struct {
             error.TooOld => "the NVIDIA card is older than the RTX 30 series",
             else => r.card.trouble(),
         }});
-        const plan: card_model.Plan = .{ .most = most, .dropout = s.dropout > 0, .states = s.kind };
+        const plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind };
         try r.engine.init(&r.memory, m, plan);
         var room = (r.card.free() catch 0) -| card_reserve;
         if (s.budget > 0) room = @min(room, s.budget);
+        const e = &r.engine;
+        const whole_run = e.d.used;
+        if (s.offload == .count) try e.putAway(@intCast(@min(s.offload_layers, m.shape.layers)));
+        if (e.d.used > room and (s.offload != .auto or !try e.fit(room))) {
+            const need = e.d.used;
+            r.card.close();
+            return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; {s}a shorter context, a lower rank or QLoRA need less", .{ need >> 20, room >> 20, if (s.offload == .auto) "" else "more layers in RAM, " });
+        }
         // Recomputing makes the run fit; what is free is still used, as it is
         // faster and gives the same numbers.
-        try r.engine.keepMore(if (s.recompute == .off) room else room -| card_spare);
-        const need = r.engine.d.used;
-        if (need > room) {
-            r.card.close();
-            return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; a shorter context, a lower rank or QLoRA need less", .{ need >> 20, room >> 20 });
+        try e.keepMore(if (s.recompute == .off) room else room -| card_spare);
+        if (s.prefetch == 0) e.ahead = 1;
+        const bytes = e.ramBytes();
+        var ram: []u8 = &.{};
+        if (bytes > 0) {
+            // Memory that copies fast cannot be moved out, so not all is taken.
+            if (r.memory.used + bytes > r.memory.limit) return error.NotEnoughMemory;
+            if (r.card.pin(bytes)) |x| {
+                ram = x;
+                r.memory.limit -= bytes;
+            } else ram = try r.memory.take(u8, bytes);
+            r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, bytes >> 20, whole_run >> 20, room >> 20 });
         }
-        const device = r.card.load(need) catch {
+        const device = r.card.load(e.d.used) catch {
             const why = r.stay("{s}", .{r.card.trouble()});
             r.card.close();
             return why;
         };
-        try r.engine.fill(device);
+        try e.fill(device, ram);
         r.on_card = true;
         const kept = r.engine.work.len;
         if (kept < m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, m.shape.layers });
         r.gauge = card.Gauge.open(&r.card);
         return "";
     }
-    fn stay(r: *Run, comptime f: []const u8, args: anytype) error{CardFailed}![]const u8 {
+    fn stay(r: *Run, comptime f: []const u8, args: anytype) error{Refused}![]const u8 {
         const why = std.fmt.bufPrint(&r.reason, f, args) catch "the card cannot be used";
         if (r.where != .card) return why;
-        r.why = why;
-        return error.CardFailed;
+        r.why = std.fmt.bufPrint(&r.said, "The run was told to use the graphics card, and it cannot: {s}", .{why}) catch why;
+        return error.Refused;
     }
     /// The card stopped working: says what it said.
     fn blame(r: *Run, e: card_model.Error) Error {

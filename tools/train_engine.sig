@@ -100,7 +100,9 @@ fn run(init: std.process.Init) !u8 {
     job.go(from) catch |e| {
         const known = train.run.explain(e);
         const own = e == error.Refused and job.why.len > 0;
-        return fail(if (own) job.why else known, if (own) "" else job.why);
+        // What has no words of its own is at least named.
+        const why = if (job.why.len == 0 and std.mem.startsWith(u8, known, "A file could not")) @errorName(e) else job.why;
+        return fail(if (own) job.why else known, if (own) "" else why);
     };
     return 0;
 }

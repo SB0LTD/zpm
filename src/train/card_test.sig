@@ -417,6 +417,8 @@ pub const Bench = struct {
             .{ "Qwen3, smoothing", .{ .shape = qwen, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
             .{ "all weights with noise", .{ .shape = model_test.base, .learn = .{ .scale = 1, .noise = 5, .key = 3 } } },
             .{ "adapters, dropout, noise, 4 bits", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } } },
+            .{ "adapters, all layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .away = 3 } },
+            .{ "adapters, two layers wait in RAM, two kept", .{ .shape = model_test.base, .full = false, .adapter = true, .away = 2, .kept = 2 } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
             .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
             .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
@@ -442,11 +444,11 @@ pub const Bench = struct {
         try Own.made.make(c);
         const m = &Own.made.m;
         const line = if (c.most == long.n) &long.line else &model_test.line;
-        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .dropout = c.learn.dropout > 0, .states = .full });
+        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .ahead = 1, .dropout = c.learn.dropout > 0, .states = .full });
         const bytes = Own.engine.d.used;
         const mark = b.d.used;
         defer b.d.used = mark;
-        try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes });
+        try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes }, try b.memory.take(u8, Own.engine.ramBytes()));
         const states = try b.memory.take(optimizer.State, m.params.len);
         for (states, m.params) |*s, *p| s.* = try .init(.full, b.memory, p.w.len);
         try Own.engine.push(states);

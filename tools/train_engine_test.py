@@ -7,13 +7,13 @@ own in numpy), again (a run that goes on ends with the same bytes), stop,
 full (all weights, by epochs, with evaluation); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
-import json, os, shutil, subprocess, sys, time
+import re, json, os, shutil, subprocess, sys, time
 import numpy as np
 
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full"] + ["usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -127,6 +127,19 @@ def full():
     assert e[-1] < e[0] and os.listdir(os.path.join(d, "checkpoints")) == [str(only(out, "step")[-1]["step"])]
     a, b = tensors(os.path.join(d, "result", "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
     assert a.keys() == b.keys() and all(a[k].shape == b[k].shape for k in a) and os.path.exists(os.path.join(d, "result", "config.json"))
+def ram():
+    # Layers that wait in RAM change where they lie and no byte of the result.
+    def go(*how, **more):
+        code, out = run(make("ram", dict(max_steps=3) | more), *how); f = os.path.join(work, "ram", "result", "adapter_model.safetensors")
+        if code == 0: print("  ", more, [x["text"] for x in only(out, "log")][1:], only(out, "layers")[-1:])
+        return code, out, code == 0 and open(f, "rb").read()
+    first = go(offload="off")[2]
+    code, out, same = go(offload="count", offload_layers=1000, prefetch=0, max_steps=3); assert same == first and "wait in RAM" in str(only(out, "log"))
+    need = float(re.search("with ([0-9]+) MB of its", str(only(out, "log"))).group(1))
+    code, out, same = go(offload="auto", memory_budget=(need - 1) / 1024, recompute="on"); assert same == first
+    few = go(offload="auto", memory_budget=0.187); assert few[2] == first
+    code, out, _ = go("--device", "card", offload="off", memory_budget=0.05); assert code == 1; print("  ", out[-1]); assert "was told to use" in str(out[-1])
+    code, out, same = go("--device", "best", memory_budget=0.05); assert code == 0 and "on the processor" in str(only(out, "log"))
 def usual():
     d = make("usual", dict(max_steps=6, context=2048, batch_size=4, accumulation=8, packing=True, learning_rate=2e-4, optimizer="adamw_8bit"), dict(lora_rank=16, lora_alpha=32))
     said = [dict(text=" ".join(f"Item {i * 97 % 1000} of list {i} weighs {i * 31 % 77} pounds." for i in range(k, k + 60 + k % 90))) for k in range(400)]
