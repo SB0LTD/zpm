@@ -17708,16 +17708,10 @@ pub fn Database(comptime config: Config) type {
                     return;
                 } else |_| {}
             }
-            // INSERT / UPDATE / DELETE: the nested statement parser ends at
-            // a closing parenthesis (routineSqlBody's INSERT).
-            var closed: [config.text_bytes + 1]u8 = undefined;
-            if (end - start >= closed.len) return;
-            @memcpy(closed[0 .. end - start], source[start..end]);
-            closed[end - start] = ')';
-            const text = closed[0 .. end - start + 1];
+            // INSERT / UPDATE / DELETE / MERGE.
             const mark = markPool(pool);
             defer resetPool(pool, mark);
-            const parsed = P.parseNested(text, 0, pool) catch return;
+            const parsed = P.parseStatementAt(source, start, end, pool) catch return;
             // INSERT and UPDATE depend on each target column too.
             var assigned: [config.columns]ast.Ident = undefined;
             const dml_target: ?DependTarget = switch (parsed) {
@@ -17745,9 +17739,10 @@ pub fn Database(comptime config: Config) type {
                     break :blk .{ .schema = update.schema, .name = update.table, .columns = assigned[0..count] };
                 },
                 .delete => |*delete| .{ .schema = delete.schema, .name = delete.table },
+                .merge => |*merge| .{ .schema = merge.table.schema, .name = merge.table.name },
                 else => null,
             };
-            self.collectDepends(text, mark.len, mark.query_len, dml_target, own, pool, snap, out);
+            self.collectDepends(source, mark.len, mark.query_len, dml_target, own, pool, snap, out);
         }
 
         /// A DML body statement's target: its explicit columns, or the
@@ -31862,15 +31857,9 @@ pub fn Database(comptime config: Config) type {
             var start: usize = 0;
             for (ends[0..count], 0..) |end, index| {
                 const root = P.parseQueryAt(source, start, end, pool) catch {
-                    // A data-modifying statement: the nested statement
-                    // parser ends at a closing parenthesis.
-                    var closed: [config.text_bytes + 1]u8 = undefined;
-                    if (end - start >= closed.len) return null;
-                    @memcpy(closed[0 .. end - start], source[start..end]);
-                    closed[end - start] = ')';
-                    const text_source = closed[0 .. end - start + 1];
-                    const parsed = P.parseNestedStatement(text_source, 0, pool) catch return null;
-                    RU.functionDml(&env, pool, text_source, &parsed, &body_fn, &text) catch |err| {
+                    // A data-modifying statement.
+                    const parsed = P.parseStatementAt(source, start, end, pool) catch return null;
+                    RU.functionDml(&env, pool, source, &parsed, &body_fn, &text) catch |err| {
                         if (err == error.TextCapacity) return err;
                         return null;
                     };

@@ -371,7 +371,7 @@ fn functionSettings() !void {
         \\    SET local_preload_libraries TO "Mixed/Case", 'c:/''a"/path', '', '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
         \\    IMMUTABLE STRICT;
     );
-    try text("select pg_get_functiondef('func_with_set_params()'::regprocedure)", 
+    try text("select pg_get_functiondef('func_with_set_params()'::regprocedure)",
         \\CREATE OR REPLACE FUNCTION public.func_with_set_params()
         \\ RETURNS integer
         \\ LANGUAGE sql
@@ -386,14 +386,91 @@ fn functionSettings() !void {
     try again(null, "", "select pg_get_functiondef('func_with_set_params()'::regprocedure)");
 }
 
-fn mergeBodies() !void {
-    try run(
+/// `source` is refused with 2BP01.
+fn dependent(source: []const u8) !void {
+    var result: DB.Result = .{};
+    assertions += 1;
+    if (db.execute(source, &result)) |_| {} else |err| if (err == error.DependentObjects) return;
+    failed += 1;
+    std.debug.print("{s}\n  not refused as other objects depend on it\n", .{source});
+}
+
+const Wide = struct {
+    const run = printing.run;
+    const text = printing.text;
+    const again = printing.again;
+    const dependent = printing.dependent;
+};
+const printing = @This();
+
+/// The server's inline text size (RamSQL's default -Dtext-bytes): every
+/// body below is longer than a cell, and its printed text is in value memory.
+const ServerDB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 16, .work_rows = 128, .name_bytes = 63, .text_bytes = 128,
+    .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 4096, .result_rows = 64,
+    .relations = 8, .routine_args = 16, .routine_bytes = 4096, .subqueries = 24, .ctes = 8, .rules = 8 });
+var server_db: ServerDB = .{};
+var server_heap: [1 << 20]u8 align(16) = undefined;
+var server_scratch: [1 << 20]u8 align(16) = undefined;
+var server_values: [1 << 18]u8 = undefined;
+
+const Server = struct {
+    fn execute(source: []const u8, result: *ServerDB.Result) !void {
+        result.bindValueMemory(&server_values);
+        try server_db.execute(source, result);
+    }
+
+    fn report(source: []const u8, err: anyerror) void {
+        failed += 1;
+        std.debug.print("text_bytes 128: {s}\n  {s}\n", .{ source, @errorName(err) });
+    }
+
+    fn run(source: []const u8) !void {
+        var result: ServerDB.Result = .{};
+        assertions += 1;
+        execute(source, &result) catch |err| report(source, err);
+    }
+
+    /// The one text `source` selects.
+    fn text(source: []const u8, wanted: []const u8) !void {
+        var result: ServerDB.Result = .{};
+        assertions += 1;
+        execute(source, &result) catch |err| return report(source, err);
+        const got = result.row(0)[0].text.slice();
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, got, "\n"), std.mem.trimEnd(u8, wanted, "\n"))) return;
+        failed += 1;
+        std.debug.print("text_bytes 128: {s}\n--- got\n{s}\n--- want\n{s}\n---\n", .{ source, got, wanted });
+    }
+
+    fn again(before: ?[]const u8, prefix: []const u8, query: []const u8) !void {
+        var result: ServerDB.Result = .{};
+        try execute(query, &result);
+        const cell = result.row(0)[0].text.slice();
+        @memcpy(printed[0..prefix.len], prefix);
+        @memcpy(printed[prefix.len..][0..cell.len], cell);
+        const definition = printed[prefix.len..][0..cell.len];
+        if (before) |statement| try Server.run(statement);
+        try Server.run(printed[0 .. prefix.len + cell.len]);
+        try Server.text(query, definition);
+    }
+
+    fn dependent(source: []const u8) !void {
+        var result: ServerDB.Result = .{};
+        assertions += 1;
+        if (execute(source, &result)) |_| {} else |err| if (err == error.DependentObjects) return;
+        failed += 1;
+        std.debug.print("text_bytes 128: {s}\n  not refused as other objects depend on it\n", .{source});
+    }
+};
+
+/// rules.sql's merge_sf_test and merge_sf_test2, with the drops after them.
+fn mergeBodies(comptime on: type) !void {
+    try on.run(
         \\CREATE TABLE rule_merge1 (a int, b text)
     );
-    try run(
+    try on.run(
         \\CREATE TABLE sf_target(id int, data text, filling int[])
     );
-    try run(
+    try on.run(
         \\CREATE FUNCTION merge_sf_test()
         \\ RETURNS TABLE(action text, a int, b text,
         \\               id int, data text, filling int[],
@@ -441,7 +518,7 @@ fn mergeBodies() !void {
         \\   merge_action() AS action, *, o.*, n.*;
         \\END;
     );
-    try text("select pg_get_functiondef('merge_sf_test()'::regprocedure)", 
+    try on.text("select pg_get_functiondef('merge_sf_test()'::regprocedure)",
         \\CREATE OR REPLACE FUNCTION public.merge_sf_test()
         \\ RETURNS TABLE(action text, a integer, b text, id integer, data text, filling integer[], old_id integer, old_data text, old_filling integer[], new_id integer, new_data text, new_filling integer[])
         \\ LANGUAGE sql
@@ -495,8 +572,8 @@ fn mergeBodies() !void {
         \\     n.filling;
         \\END
     );
-    try again(null, "", "select pg_get_functiondef('merge_sf_test()'::regprocedure)");
-    try run(
+    try on.again(null, "", "select pg_get_functiondef('merge_sf_test()'::regprocedure)");
+    try on.run(
         \\CREATE FUNCTION merge_sf_test2()
         \\ RETURNS void
         \\ LANGUAGE sql
@@ -513,7 +590,7 @@ fn mergeBodies() !void {
         \\   THEN DELETE;
         \\END;
     );
-    try text("select pg_get_functiondef('merge_sf_test2()'::regprocedure)", 
+    try on.text("select pg_get_functiondef('merge_sf_test2()'::regprocedure)",
         \\CREATE OR REPLACE FUNCTION public.merge_sf_test2()
         \\ RETURNS void
         \\ LANGUAGE sql
@@ -530,14 +607,20 @@ fn mergeBodies() !void {
         \\     THEN DELETE;
         \\END
     );
-    try again(null, "", "select pg_get_functiondef('merge_sf_test2()'::regprocedure)");
+    try on.again(null, "", "select pg_get_functiondef('merge_sf_test2()'::regprocedure)");
+    // The bodies depend on the tables they read and write.
+    try on.dependent("DROP TABLE sf_target");
+    try on.dependent("DROP TABLE rule_merge1");
+    try on.run("DROP FUNCTION merge_sf_test");
+    try on.dependent("DROP TABLE sf_target");
+    try on.run("DROP FUNCTION merge_sf_test2");
+    try on.run("DROP TABLE sf_target");
 }
 
-fn dmlBodies() !void {
-    try run(
-        \\CREATE TABLE foo (f1 int, f2 text, f4 int8)
-    );
-    try run(
+/// returning.sql's foo_update over the table `foo` that `setup` makes.
+fn dmlBodies(comptime on: type, setup: []const []const u8) !void {
+    for (setup) |statement| try on.run(statement);
+    try on.run(
         \\CREATE FUNCTION foo_update()
         \\  RETURNS void
         \\  LANGUAGE sql
@@ -559,7 +642,7 @@ fn dmlBodies() !void {
         \\              (SELECT count(*) FROM foo WHERE foo = n);
         \\END;
     );
-    try text("select pg_get_functiondef('foo_update()'::regprocedure)", 
+    try on.text("select pg_get_functiondef('foo_update()'::regprocedure)",
         \\CREATE OR REPLACE FUNCTION public.foo_update()
         \\ RETURNS void
         \\ LANGUAGE sql
@@ -615,7 +698,10 @@ fn dmlBodies() !void {
         \\           WHERE (foo_1.* = n.*)) AS count;
         \\END
     );
-    try again(null, "", "select pg_get_functiondef('foo_update()'::regprocedure)");
+    try on.again(null, "", "select pg_get_functiondef('foo_update()'::regprocedure)");
+    try on.dependent("DROP TABLE foo");
+    try on.run("DROP FUNCTION foo_update");
+    try on.run("DROP TABLE foo");
 }
 
 fn fieldOfCall() !void {
@@ -649,8 +735,16 @@ pub fn main() !void {
     try usingKeys();
     try ruleWithDml();
     try functionSettings();
-    try mergeBodies();
-    try dmlBodies();
+    try mergeBodies(Wide);
+    try dmlBodies(Wide, &.{"CREATE TABLE foo (f1 int, f2 text, f4 int8)"});
+    try server_db.bindValueMemory(&server_heap, &server_scratch, 1 << 18);
+    try mergeBodies(Server);
+    // returning.sql's own table, temporary and altered.
+    try dmlBodies(Server, &.{
+        "CREATE TEMP TABLE foo (f1 serial, f2 text, f3 int default 42)",
+        "ALTER TABLE foo ADD COLUMN f4 int8 DEFAULT 99",
+        "ALTER TABLE foo DROP COLUMN f3 CASCADE",
+    });
     try fieldOfCall();
     if (failed != 0) {
         std.debug.print("printing contract: {d} of {d} assertions failed\n", .{ failed, assertions });
