@@ -12,7 +12,7 @@ const sql = @import("sql");
 
 // work_rows 192: pg_class lists the system catalogs and pg_toast relations
 // and pg_attribute a table's system columns, more than 32 rows per scan.
-const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 320, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};

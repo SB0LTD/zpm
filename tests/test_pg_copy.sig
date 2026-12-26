@@ -679,7 +679,7 @@ const Files = struct {
         return entries[handles[handle].entry].len;
     }
 
-    const access: sql.LargeObjectFiles = .{ .open = &open, .read = &read, .write = &write, .close = &close, .size = &size };
+    const access: sql.LargeObjectFiles = .{ .open = &open, .read = &read, .write = &write, .close = &close, .more = &.{ .size = &size } };
 };
 
 /// The 'M' field of the first ErrorResponse.

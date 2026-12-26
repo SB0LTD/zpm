@@ -127,6 +127,14 @@ pub const Heap = struct {
         return state & magic_mask == magic and state & used_bit != 0 and read32(h, 4) == payload.len;
     }
 
+    /// A stored value's identity: the unit its payload starts at. Blocks do
+    /// not move, so it stays the value's while the value lives. Null for
+    /// bytes that are no value of this heap.
+    pub fn identity(self: *const Heap, payload: []const u8) ?u32 {
+        if (!self.owns(payload)) return null;
+        return @intCast((@intFromPtr(payload.ptr) - @intFromPtr(self.bytes.ptr)) / unit);
+    }
+
     /// The next statement epoch: blocks of earlier epochs become collectable
     /// once no version marks them.
     pub fn advance(self: *Heap) void {

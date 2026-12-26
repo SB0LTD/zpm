@@ -14,7 +14,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 24, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 2048, .routines = 64, .triggers = 2, .rules = 1, .casts = 4,
-    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 96 });
+    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 640, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 96 });
 
 var assertions: usize = 0;
 var db: DB = .{};

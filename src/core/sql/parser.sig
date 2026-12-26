@@ -1490,6 +1490,17 @@ pub fn Parser(comptime config: types.Config) type {
                         dest.* = .{ .alter_table = out };
                         return;
                     }
+                    // ALTER INDEX name SET / RESET (storage parameters).
+                    if (self.tokens.dialect == .postgres and (self.isWord("SET") or self.rawWord("reset"))) {
+                        const reset = self.rawWord("reset");
+                        try self.advance();
+                        if (!self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                        try self.relOptionList(&out.options, &out.option_count, !reset);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = reset, .first = 0, .count = out.option_count } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
                     if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
                     try self.expectWord("TO");
                     try self.pushAction(&out, .{ .rename_table = try self.identifier() });
@@ -10061,7 +10072,7 @@ pub fn Parser(comptime config: types.Config) type {
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
                     types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
-                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type")) return true;
+                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type") or @import("server_sets.sig").lookup(name) != null) return true;
             }
             return false;
         }

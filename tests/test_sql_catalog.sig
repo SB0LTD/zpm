@@ -219,7 +219,7 @@ fn typeDiscovery() !void {
 }
 
 fn indexOperatorDiscovery() !void {
-    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass WHERE opcmethod = 403", "26|21");
+    try expect("SELECT COUNT(*),COUNT(DISTINCT opcfamily) FROM pg_opclass WHERE opcmethod = 403", "27|22");
     // Other access methods' classes (psql \dAc brin pg*.oid*, \dAf spgist).
     try expect("SELECT c.opcname, c.opcdefault, f.opfname, pg_opclass_is_visible(c.oid) FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily "
         ++ "WHERE c.opcmethod = 3580 AND c.opcintype = 26 ORDER BY 1",
@@ -582,8 +582,8 @@ fn relationMetadata() !void {
     try expect("SELECT to_regproc('pg_catalog.bthandler')::oid, '-'::regproc::text, (NULL::regproc)::oid, to_regproc('nonexistent')::oid",
         "330|-|NULL|NULL");
     try rejects("SELECT 'nonexistent'::regproc", error.UndefinedFunction);
-    try expect("SELECT c.relname,c.relkind,c.relchecks,c.relhasindex,c.relhasrules,a.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am a ON c.relam=a.oid WHERE c.relnamespace <> 11 ORDER BY c.relname", "t|r|1|t|f|heap;t_amount|i|0|f|f|btree;t_pkey|i|0|f|f|btree;v|v|0|f|t|NULL");
-    try expect("SELECT relname,relpersistence,relreplident,reltablespace,reloftype,reltoastrelid FROM pg_class WHERE relnamespace <> 11 ORDER BY relname", "t|p|d|0|0|0;t_amount|p|n|0|0|0;t_pkey|p|n|0|0|0;v|p|n|0|0|0");
+    try expect("SELECT c.relname,c.relkind,c.relchecks,c.relhasindex,c.relhasrules,a.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am a ON c.relam=a.oid WHERE c.relnamespace NOT IN (11, 99) ORDER BY c.relname", "t|r|1|t|f|heap;t_amount|i|0|f|f|btree;t_pkey|i|0|f|f|btree;v|v|0|f|t|NULL");
+    try expect("SELECT relname,relpersistence,relreplident,reltablespace,reloftype,reltoastrelid FROM pg_class WHERE relnamespace NOT IN (11, 99) ORDER BY relname", "t|p|d|0|0|0;t_amount|p|n|0|0|0;t_pkey|p|n|0|0|0;v|p|n|0|0|0");
     try expect("SELECT relhastriggers,relrowsecurity,relforcerowsecurity,relispartition,relispopulated FROM pg_class WHERE relname='t'", "f|f|f|f|t");
     const writer = try db.begin();
     var result: DB.Result = .{};

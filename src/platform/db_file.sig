@@ -30,6 +30,24 @@ const Win = struct {
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
     extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*anyopaque) callconv(.winapi) u32;
+    extern "kernel32" fn GetFileAttributesExW([*:0]const u16, u32, *AttributeData) callconv(.winapi) c_int;
+    extern "kernel32" fn FindFirstFileW([*:0]const u16, *FindData) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FindNextFileW(?*anyopaque, *FindData) callconv(.winapi) c_int;
+    extern "kernel32" fn FindClose(?*anyopaque) callconv(.winapi) c_int;
+    /// 100 ns ticks since 1601, low word first (so 4-byte aligned).
+    const FileTime = extern struct {
+        low: u32,
+        high: u32,
+
+        fn unixUs(self: FileTime) i64 {
+            const ticks = @as(u64, self.high) << 32 | self.low;
+            return @as(i64, @intCast(ticks / 10)) - 11644473600 * 1000000;
+        }
+    };
+    /// WIN32_FILE_ATTRIBUTE_DATA.
+    const AttributeData = extern struct { attributes: u32, created: FileTime, accessed: FileTime, modified: FileTime, size_high: u32, size_low: u32 };
+    /// WIN32_FIND_DATAW.
+    const FindData = extern struct { attributes: u32, created: FileTime, accessed: FileTime, modified: FileTime, size_high: u32, size_low: u32, reserved: [2]u32, name: [260]u16, short_name: [14]u16 };
     extern "kernel32" fn SetFileInformationByHandle(?*anyopaque, u32, *const anyopaque, u32) callconv(.winapi) c_int;
 };
 const path_capacity = 4096;
@@ -517,10 +535,10 @@ pub const StreamFile = struct {
                 .ISDIR, .NXIO => return error.NotRegularFile,
                 else => return error.FileOpenFailed,
             }
-            var status: linux.Statx = undefined;
-            const info = linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &status);
-            if (linux.errno(info) != .SUCCESS or !status.mask.TYPE) return error.FileOpenFailed;
-            if (!linux.S.ISREG(status.mode)) return error.NotRegularFile;
+            var opened: linux.Statx = undefined;
+            const info = linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &opened);
+            if (linux.errno(info) != .SUCCESS or !opened.mask.TYPE) return error.FileOpenFailed;
+            if (!linux.S.ISREG(opened.mode)) return error.NotRegularFile;
             // PostgreSQL exports new files as 0644 even with a restrictive umask.
             if (created and linux.errno(linux.fchmod(file.handle, 0o644)) != .SUCCESS) return error.FilePermissionDenied;
         } else if (builtin.os.tag == .macos) {
@@ -541,9 +559,9 @@ pub const StreamFile = struct {
                 else => error.FileOpenFailed,
             };
             file.handle = fd;
-            var status: darwin.Stat = undefined;
-            if (darwin.fstat(fd, &status) != 0) return error.FileOpenFailed;
-            if (!darwin.S.ISREG(status.mode)) return error.NotRegularFile;
+            var opened: darwin.Stat = undefined;
+            if (darwin.fstat(fd, &opened) != 0) return error.FileOpenFailed;
+            if (!darwin.S.ISREG(opened.mode)) return error.NotRegularFile;
             if (created and darwin.fchmod(fd, 0o644) != 0) return error.FilePermissionDenied;
         } else if (sb0) {
             try validatePath(path);
@@ -597,6 +615,16 @@ pub const StreamFile = struct {
         return bytes;
     }
 
+    /// The status of a path and the entries of a directory (pathStatus,
+    /// listDirectory), for the SQL layer's server-file functions.
+    pub fn status(path: []const u8) Error!Status {
+        return pathStatus(path);
+    }
+
+    pub fn list(path: []const u8, context: anytype, each: *const fn (@TypeOf(context), []const u8) anyerror!bool) anyerror!void {
+        return listDirectory(path, context, each);
+    }
+
     pub fn write(token: usize, input: []const u8) Error!void {
         var file: File = .{ .handle = handle(token) };
         try file.writeAll(input);
@@ -616,6 +644,160 @@ pub const StreamFile = struct {
         } else return error.UnsupportedPlatform;
     }
 };
+
+/// What the file system says about one path (following symbolic links).
+/// Times are microseconds of the Unix epoch; null: the system does not
+/// record them (a change time on Windows, a creation time elsewhere).
+pub const Status = struct {
+    directory: bool = false,
+    regular: bool = false,
+    size: u64 = 0,
+    accessed_us: ?i64 = null,
+    modified_us: ?i64 = null,
+    changed_us: ?i64 = null,
+    created_us: ?i64 = null,
+};
+
+/// The status of `path`. FileNotFound when it does not exist.
+pub fn pathStatus(path: []const u8) Error!Status {
+    if (windows) {
+        var buffer: [path_capacity]u16 = undefined;
+        const name = try widePath(path, &buffer);
+        var data: Win.AttributeData = undefined;
+        if (Win.GetFileAttributesExW(name.ptr, 0, &data) == 0) return windowsPathError();
+        const directory = data.attributes & 0x10 != 0;
+        return .{
+            .directory = directory, .regular = !directory,
+            .size = @as(u64, data.size_high) << 32 | data.size_low,
+            .accessed_us = data.accessed.unixUs(), .modified_us = data.modified.unixUs(), .created_us = data.created.unixUs(),
+        };
+    } else if (builtin.os.tag == .linux) {
+        var buffer: [path_capacity]u8 = undefined;
+        const name = try narrowPath(path, &buffer);
+        var info: linux.Statx = undefined;
+        switch (linux.errno(linux.statx(linux.AT.FDCWD, name.ptr, 0, linux.STATX.BASIC_STATS, &info))) {
+            .SUCCESS => {},
+            .NOENT, .NOTDIR => return error.FileNotFound,
+            .ACCES, .PERM => return error.FilePermissionDenied,
+            else => return error.FileOpenFailed,
+        }
+        const stamp = struct {
+            fn us(at: linux.statx_timestamp) i64 {
+                return at.sec *| 1000000 +| @divFloor(@as(i64, at.nsec), 1000);
+            }
+        }.us;
+        return .{
+            .directory = linux.S.ISDIR(info.mode), .regular = linux.S.ISREG(info.mode), .size = info.size,
+            .accessed_us = stamp(info.atime), .modified_us = stamp(info.mtime), .changed_us = stamp(info.ctime),
+        };
+    } else if (builtin.os.tag == .macos) {
+        var buffer: [path_capacity]u8 = undefined;
+        const name = try narrowPath(path, &buffer);
+        var info: darwin.Stat = undefined;
+        const rc = darwin.fstatat(darwin.AT.FDCWD, name.ptr, &info, 0);
+        if (rc != 0) return switch (darwin.errno(rc)) {
+            .NOENT, .NOTDIR => error.FileNotFound,
+            .ACCES, .PERM => error.FilePermissionDenied,
+            else => error.FileOpenFailed,
+        };
+        const stamp = struct {
+            fn us(at: darwin.timespec) i64 {
+                return @as(i64, at.sec) *| 1000000 +| @divFloor(@as(i64, at.nsec), 1000);
+            }
+        }.us;
+        return .{
+            .directory = darwin.S.ISDIR(info.mode), .regular = darwin.S.ISREG(info.mode), .size = @intCast(@max(info.size, 0)),
+            .accessed_us = stamp(info.atime()), .modified_us = stamp(info.mtime()), .changed_us = stamp(info.ctime()),
+        };
+    } else return error.UnsupportedPlatform;
+}
+
+fn windowsPathError() Error {
+    return switch (Win.GetLastError()) {
+        2, 3 => error.FileNotFound,
+        5 => error.FilePermissionDenied,
+        267 => error.NotRegularFile, // ERROR_DIRECTORY: not a directory
+        else => error.FileOpenFailed,
+    };
+}
+
+/// Every entry of directory `path` in the system's order, `.` and `..`
+/// included, each name (UTF-8) passed to `each` until it returns false.
+/// Nothing is buffered beyond one stack block, and the directory is closed
+/// on every way out.
+pub fn listDirectory(path: []const u8, context: anytype, each: *const fn (@TypeOf(context), []const u8) anyerror!bool) anyerror!void {
+    if (windows) {
+        var buffer: [path_capacity]u16 = undefined;
+        const name = try widePath(path, &buffer);
+        // FindFirstFileW takes a pattern; a missing or plain-file `path`
+        // must not read as an empty directory.
+        const info = try pathStatus(path);
+        if (!info.directory) return error.NotRegularFile;
+        var end = name.len;
+        if (end + 3 > buffer.len) return error.PathTooLong;
+        if (buffer[end - 1] != '/' and buffer[end - 1] != '\\') {
+            buffer[end] = '\\';
+            end += 1;
+        }
+        buffer[end] = '*';
+        buffer[end + 1] = 0;
+        var data: Win.FindData = undefined;
+        const found = Win.FindFirstFileW(buffer[0 .. end + 1 :0].ptr, &data);
+        if (found == invalid) return if (Win.GetLastError() == 2) {} else windowsPathError();
+        defer _ = Win.FindClose(found);
+        while (true) {
+            const length = std.mem.indexOfScalar(u16, &data.name, 0) orelse data.name.len;
+            var text: [3 * data.name.len]u8 = undefined;
+            const used = std.unicode.wtf16LeToWtf8(&text, data.name[0..length]);
+            if (!try each(context, text[0..used])) return;
+            if (Win.FindNextFileW(found, &data) == 0) return if (Win.GetLastError() == 18) {} else error.FileReadFailed;
+        }
+    } else if (builtin.os.tag == .linux) {
+        var buffer: [path_capacity]u8 = undefined;
+        const name = try narrowPath(path, &buffer);
+        const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotRegularFile,
+            .ACCES, .PERM => return error.FilePermissionDenied,
+            else => return error.FileOpenFailed,
+        }
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        var block: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
+        while (true) {
+            const got = linux.getdents64(fd, &block, block.len);
+            switch (linux.errno(got)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.FileReadFailed,
+            }
+            if (got == 0) return;
+            var at: usize = 0;
+            while (at < got) {
+                const entry: *align(1) const linux.dirent64 = @ptrCast(&block[at]);
+                const text = block[at + @offsetOf(linux.dirent64, "name") .. at + entry.reclen];
+                if (!try each(context, text[0 .. std.mem.indexOfScalar(u8, text, 0) orelse text.len])) return;
+                at += entry.reclen;
+            }
+        }
+    } else if (builtin.os.tag == .macos) {
+        var buffer: [path_capacity]u8 = undefined;
+        const name = try narrowPath(path, &buffer);
+        const directory = darwin.opendir(name.ptr) orelse return switch (darwin.errno(@as(c_int, -1))) {
+            .NOENT => error.FileNotFound,
+            .NOTDIR => error.NotRegularFile,
+            .ACCES, .PERM => error.FilePermissionDenied,
+            else => error.FileOpenFailed,
+        };
+        defer _ = darwin.closedir(directory);
+        while (darwin.readdir(directory)) |entry| {
+            const text: []const u8 = &entry.name;
+            if (!try each(context, text[0 .. std.mem.indexOfScalar(u8, text, 0) orelse text.len])) return;
+        }
+    } else return error.UnsupportedPlatform;
+}
 
 /// Call after temporary.sync() and temporary.close(). Caller must hold a
 /// SEPARATE database lock for the whole checkpoint protocol: replacing a file

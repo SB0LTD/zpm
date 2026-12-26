@@ -12,7 +12,7 @@ const std = @import("std");
 const sql = @import("sql");
 const VH = sql.value_heap;
 
-const config: sql.Config = .{ .tables = 6, .columns = 6, .rows_per_table = 64, .text_bytes = 32, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .result_rows = 64, .work_rows = 256, .expr_nodes = 1024, .tx_writes = 256 };
+const config: sql.Config = .{ .tables = 6, .columns = 6, .rows_per_table = 64, .text_bytes = 32, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .result_rows = 64, .work_rows = 512, .expr_nodes = 1024, .tx_writes = 256 };
 const DB = sql.Database(config);
 
 var assertions: usize = 0;

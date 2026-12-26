@@ -173,40 +173,6 @@ pub fn columnPrefix(buffer: *[16]u8, tag: u8, attnum: usize) []const u8 {
     return buffer[0 .. 1 + digits.len];
 }
 
-const index_statistics_tag = 5;
-
-/// The key of the statistics target of column `attnum` of index `oid`.
-fn indexStatisticsKey(buffer: *[24]u8, oid: u32, attnum: usize) []const u8 {
-    buffer[0] = index_statistics_tag;
-    return buffer[0 .. 1 + (std.fmt.bufPrint(buffer[1..], "{d}:{d}", .{ oid, attnum }) catch unreachable).len];
-}
-
-/// attstattarget of column `attnum` (from 1) of index `oid`.
-pub fn indexStatistics(bytes: []const u8, oid: u32, attnum: usize) ?i64 {
-    if (bytes.len == 0) return null;
-    var buffer: [24]u8 = undefined;
-    const value = find(bytes, indexStatisticsKey(&buffer, oid, attnum)) orelse return null;
-    return std.fmt.parseInt(i64, value, 10) catch null;
-}
-
-/// Puts (or removes) an index column's statistics target; the targets of
-/// indexes not in `live` go.
-pub fn putIndexStatistics(bytes: []const u8, oid: u32, attnum: usize, value: ?[]const u8, live: []const u32, out: *Builder) Error!void {
-    var buffer: [24]u8 = undefined;
-    const key = indexStatisticsKey(&buffer, oid, attnum);
-    var items: Items = .{ .bytes = bytes };
-    while (items.next()) |item| {
-        if (item.len != 0 and item[0] == index_statistics_tag) {
-            if (keyIs(key, item)) continue;
-            const colon = std.mem.indexOfScalar(u8, item, ':') orelse continue;
-            const other = std.fmt.parseInt(u32, item[1..colon], 10) catch continue;
-            if (std.mem.indexOfScalar(u32, live, other) == null) continue;
-        }
-        try out.add(&.{item});
-    }
-    if (value) |text| try out.add(&.{ key, "=", text });
-}
-
 /// The attoptions items of column `attnum` ("name=value"), in order.
 pub const ColumnOptions = struct {
     items: Items,
@@ -300,16 +266,6 @@ pub fn remapColumns(bytes: []const u8, sources: anytype, old_count: usize, out: 
         const prefix = columnPrefix(&buffer, item[0], position + 1);
         try out.add(&.{ prefix, item[colon + 1 ..] });
     }
-}
-
-test "index statistics targets" {
-    var storage: [120]u8 = undefined;
-    var first: Builder = .{ .out = &storage };
-    try putIndexStatistics("fillfactor=50\x00\x059:1=7\x00", 12, 2, "1000", &.{12}, &first);
-    try std.testing.expectEqualStrings("fillfactor=50\x00\x0512:2=1000\x00", first.slice());
-    try std.testing.expectEqual(@as(?i64, 1000), indexStatistics(first.slice(), 12, 2));
-    try std.testing.expectEqual(@as(?i64, null), indexStatistics(first.slice(), 12, 1));
-    try std.testing.expectEqual(@as(usize, 1), publicCount(first.slice()));
 }
 
 test "relation settings round trip" {

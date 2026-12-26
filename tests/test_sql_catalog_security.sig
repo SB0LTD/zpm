@@ -13,7 +13,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 16, .rows_per_table = 32, .result_rows = 128, .work_rows = 128, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 8, .columns = 16, .rows_per_table = 32, .result_rows = 128, .work_rows = 256, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024 });
 /// Four object versions, 16 text bytes, one role per policy.
 const Small = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 8, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .catalog_objects = 4, .object_text_bytes = 16, .policy_roles = 1 });
 
@@ -520,7 +520,7 @@ fn namespacesAndExtensions() !void {
     try expect("SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", "information_schema;pg_catalog;pg_toast;public");
     // pg_toast is not writable (42501, heap_create: "permission denied to
     // create", as pg_catalog) and never dropped.
-    try rejects("CREATE TABLE pg_toast.t (id INT)", error.InsufficientPrivilege, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
+    try rejects("CREATE TABLE pg_toast.t (id INT)", error.InsufficientPrivilege, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99 AND relname = 't'", "0");
     try rejects("DROP SCHEMA pg_toast", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_namespace", "4");
     // pg_ names are reserved (42939; native PostgreSQL 18.7).
     try rejects("CREATE SCHEMA pg_toast", error.ReservedName, "SELECT COUNT(*) FROM pg_namespace", "4");

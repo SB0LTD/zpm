@@ -38,6 +38,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const jsonpath = @import("jsonpath.sig");
@@ -52,6 +53,7 @@ const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
 const operator_catalog = @import("operator_catalog.sig");
+const server_sets = @import("server_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -1093,7 +1095,13 @@ pub fn Binder(comptime config: types.Config) type {
             control: ast.Control,
             truncate: Truncate,
             alter_table: *AlterTable,
-            legacy_attribute_options: struct { table: usize, validation: ?Error, foreign: bool = false },
+            /// `index` not 0: ALTER INDEX ... ALTER COLUMN `column` SET
+            /// STATISTICS `value` (-1: the default).
+            legacy_attribute_options: struct { table: usize, validation: ?Error, index: u32 = 0, column: u16 = 0, value: i32 = -1,
+                /// ALTER INDEX ... SET / RESET (storage parameters).
+                with: IndexOptions = .{}, reset: bool = false,
+                /// Written ALTER FOREIGN TABLE.
+                foreign: bool = false },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
             drop_schema: DropSchema,
@@ -1194,6 +1202,8 @@ pub fn Binder(comptime config: types.Config) type {
             command: types.CommandTag = .alter_table,
             /// Written ALTER FOREIGN TABLE (its command tag).
             foreign: bool = false,
+            /// CREATE INDEX ... WITH (storage parameters).
+            with: IndexOptions = .{},
             /// CREATE UNIQUE INDEX: existing rows are checked for this index.
             check_index: ?usize = null,
             /// How many indexes at the end of `extras.indexes` this
@@ -2193,26 +2203,11 @@ pub fn Binder(comptime config: types.Config) type {
             // an integer node, the table index, or -1 - the catalog view.
             // Only a block that names a system column reads it.
             heap_rows,
-            // pg_ls_archive_statusdir / pg_ls_summariesdir /
-            // pg_ls_logicalsnapdir / pg_ls_logicalmapdir /
-            // pg_ls_replslotdir (round 19, types lane): `function` is the
-            // call, its `integer` the ServerFiles.
+            // pg_ls_dir, pg_ls_waldir, pg_timezone_names and their kin:
+            // `function` is the call, its `integer` the server_sets.Set.
             server_files,
             // pg_get_keywords(): the rows of keywords.sig.
             keywords };
-
-        /// The server-directory listings of genfile.c a FROM item may call.
-        pub const ServerFiles = enum(u8) { archive_status, summaries, logical_snapshots, logical_mappings, replslot };
-
-        fn serverFileListing(name: []const u8) ?ServerFiles {
-            if (types.same(name, "pg_ls_archive_statusdir")) return .archive_status;
-            if (types.same(name, "pg_ls_summariesdir")) return .summaries;
-            if (types.same(name, "pg_ls_logicalsnapdir")) return .logical_snapshots;
-            if (types.same(name, "pg_ls_logicalmapdir")) return .logical_mappings;
-            if (types.same(name, "pg_ls_replslotdir")) return .replslot;
-            return null;
-        }
-
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -4178,10 +4173,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn selectSetBuiltin(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.kind != .function or n.func != .none or n.name.quoted or context.dialect != .postgres) return false;
             if (try expandArrayCall(context, scope, n)) return true;
+            if (try indexPositionCall(context, scope, n)) return true;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             if (types.same(name.slice(), "ts_token_type")) return tokenTypeCall(context, scope, n);
+            if (server_sets.lookup(name.slice())) |which| return serverSetCall(context, scope, n, which);
             if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n, .pg_listening_channels, .text);
             if (types.same(name.slice(), "pg_tablespace_databases")) return listeningChannelsCall(context, scope, n, .pg_tablespace_databases, .oid);
@@ -4254,6 +4251,15 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// information_schema._pg_index_position(oid, smallint).
+        fn indexPositionCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+            if (!types.same(toName(context, n.name).slice(), "_pg_index_position")) return false;
+            if (n.window != none) return overNotWindow(context, n);
+            try typeBuiltinScalar(context, scope, n, .index_position);
+            return true;
+        }
+
         /// information_schema._pg_expandarray(anyarray): a set-returning
         /// call of a select list returning the anonymous record (x
         /// anyelement, n int4); the element type is in `cast_type`.
@@ -4312,6 +4318,34 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = .record;
             n.typmod = -1;
             n.func = .srf_token_type;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// The arguments of a server_sets.sig function; the call's type is
+        /// record, or text for pg_ls_dir.
+        fn bindServerSet(context: *const Context, scope: *const Scope, call: *ast.Node, which: server_sets.Set) Error!void {
+            if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+            var count: usize = 0;
+            var arg = call.b;
+            while (arg != none) : (arg = context.node(arg).next) {
+                try typeExpr(context, scope, arg);
+                count += 1;
+            }
+            const wanted = server_sets.arguments(which, count) orelse return error.UndefinedFunction;
+            if (count != 0) try bindSignature(context, call, wanted, .text, false);
+            call.integer = @intFromEnum(which);
+            call.ty = if (server_sets.fields(which) == null) .text else .record;
+        }
+
+        /// The same call in a select list.
+        fn serverSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, which: server_sets.Set) Error!bool {
+            if (n.window != none) return overNotWindow(context, n);
+            const seen = try setCallSlot(context, scope, n);
+            try bindServerSet(context, scope, n, which);
+            n.typmod = -1;
+            n.func = .srf_server_set;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -5058,6 +5092,32 @@ pub fn Binder(comptime config: types.Config) type {
                         else => error.UndefinedFunction,
                     };
                 },
+                .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => {
+                    const wanted: []const T = if (f != .pg_stat_file) &.{} else if (count == 2) &.{ .text, .boolean } else &.{.text};
+                    try builtinSignature(context, n, args[0..count], wanted, .record);
+                    n.typmod = -1;
+                },
+                .pg_column_toast_chunk_id => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .oid, true);
+                    // The table column it reads: its storage and its
+                    // table's toast_tuple_target decide (`text.len` its
+                    // table's slot + 1, `column` its attribute number).
+                    const read = context.node(args[0]);
+                    if (read.kind == .column) {
+                        var owner: ?*const Scope = scope;
+                        for (0..read.level) |_| owner = if (owner) |o| o.parent else null;
+                        if (owner) |o| if (read.relation < o.rel_count) if (o.rels[read.relation].table orelse o.rels[read.relation].read_table) |slot| {
+                            n.text.len = slot + 1;
+                            n.column = read.column + 1;
+                        };
+                    }
+                },
+                .index_position => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .int2 }, .int4),
+                .pg_log_backend_memory_contexts => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .boolean),
+                .pg_replication_origin_create, .pg_replication_origin_oid => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .oid),
+                .pg_replication_origin_drop => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .void),
                 .pg_current_logfile => {
                     // proisstrict false: a NULL format reads as none.
                     if (count > 1) return error.UndefinedFunction;
@@ -7449,7 +7509,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type, .srf_server_set => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -14644,6 +14704,26 @@ pub fn Binder(comptime config: types.Config) type {
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
         }
 
+        /// The slot of the table whose TOAST table `schema.name` is
+        /// (toast.sig), Source.sequence of a `.toast_chunks` source;
+        /// toast.no_slot for a catalog's.
+        fn toastTableNamed(context: *const Context, schema: ?ast.Ident, name: ast.Ident) ?usize {
+            const qualifier = schema orelse return null;
+            if (context.dialect != .postgres) return null;
+            const wanted = toName(context, name);
+            const named = toast.parseName(wanted.slice()) orelse return null;
+            if (named.index) return null;
+            const schema_name = toName(context, qualifier);
+            const permanent = types.same(schema_name.slice(), "pg_toast");
+            if (!permanent and !std.mem.startsWith(u8, schema_name.slice(), "pg_toast_temp_")) return null;
+            if (permanent) for (&toast.catalog_toasts) |*entry| if (entry.relation == named.relation) return toast.no_slot;
+            const slot = findTableOid(context, named.relation) orelse return null;
+            const table = &context.tables[slot];
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            if (permanent == (context.temp_namespace != 0 and table.namespace == context.temp_namespace)) return null;
+            return slot;
+        }
+
         fn inlinedText(context: *const Context, at: usize) bool {
             for (context.inline_text) |range| if (at >= range[0] and at < range[1]) return true;
             return false;
@@ -14686,6 +14766,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (err != error.TableNotFound) return err;
                 if (viewOf(context, schema, name)) |view| if (catalog.bootstrapRelationOid(view) != null)
                     return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{@tagName(view)}).raise();
+                // A TOAST table's rows are nobody's to change either
+                // (CheckValidResultRel names a superuser's attempt).
+                if (toastTableNamed(context, schema, name) != null) {
+                    if (context.namespace_usage) |usage| usage.check(usage.ptr, context.session.role, catalog.toast_namespace, context.snapshot) catch |failure| return amendAt(context, failure, identStart(schema.?));
+                    if (context.session.role == catalog_objects.bootstrap_role) return fail(context, error.WrongObjectType).message("cannot change TOAST relation \"{s}\"", .{toName(context, name).slice()}).raise();
+                    return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{toName(context, name).slice()}).raise();
+                }
                 return relationMissing(context, schema, name);
             };
             if (found.kind == 'S') return error.TableNotFound;
@@ -15136,26 +15223,32 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
-        /// index_reloptions of CREATE INDEX ... WITH (...): each access
-        /// method's parameters (reloptions.c), their kinds and bounds;
-        /// anything else is 22023. The values are accepted, not kept.
-        noinline fn indexReloptions(context: *const Context, create: *const Ast.CreateIndex) Error!void {
+        /// The storage parameters a statement gives an index: spans of
+        /// `source`, both the statement's own.
+        pub const IndexOptions = struct { source: []const u8 = "", options: []const Ast.RelOption = &.{} };
+
+        /// index_reloptions of an index's WITH (...) or SET (...): each
+        /// access method's parameters (reloptions.c), their kinds and
+        /// bounds; anything else is 22023.
+        noinline fn indexReloptions(context: *const Context, hash: bool, method: u8, options: []const Ast.RelOption) Error!void {
             const Kind = enum { int, boolean, buffering };
             const Known = struct { name: []const u8, kind: Kind, low: i64 = 0, high: i64 = 0 };
             const fillfactor: Known = .{ .name = "fillfactor", .kind = .int, .low = 10, .high = 100 };
-            const known: []const Known = if (create.hash) &.{fillfactor} else switch (create.method) {
+            const known: []const Known = if (hash) &.{fillfactor} else switch (method) {
                 @intFromEnum(IC.Method.gin) => &.{ .{ .name = "fastupdate", .kind = .boolean }, .{ .name = "gin_pending_list_limit", .kind = .int, .low = 64, .high = 2097151 } },
                 @intFromEnum(IC.Method.gist) => &.{ fillfactor, .{ .name = "buffering", .kind = .buffering } },
                 @intFromEnum(IC.Method.brin) => &.{ .{ .name = "pages_per_range", .kind = .int, .low = 1, .high = 131072 }, .{ .name = "autosummarize", .kind = .boolean } },
                 @intFromEnum(IC.Method.spgist) => &.{fillfactor},
                 else => &.{ fillfactor, .{ .name = "deduplicate_items", .kind = .boolean } },
             };
-            for (create.options[0..create.option_count]) |*option| {
+            for (options, 0..) |*option, at| {
                 if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
                 const name = toName(context, option.name);
                 const spec = for (known) |candidate| {
                     if (std.mem.eql(u8, candidate.name, name.slice())) break candidate;
                 } else return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                for (options[0..at]) |*earlier| if (std.mem.eql(u8, toName(context, earlier.name).slice(), name.slice()))
+                    return fail(context, error.InvalidParameterValue).message("parameter \"{s}\" specified more than once", .{spec.name}).raise();
                 // transformRelOptions: a bare name is "true".
                 var buffer: [72]u8 = undefined;
                 var raw: []const u8 = "true";
@@ -15246,7 +15339,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
             }
-            try indexReloptions(context, create);
+            try indexReloptions(context, create.hash, create.method, create.options[0..create.option_count]);
             var expressions: DefinitionBuilder = .{ .session = context.session };
             var siglens: [S.key_capacity]u16 = @splat(0);
             for (context.pool.indexElementsOf(create.elements)) |*element| {
@@ -15342,6 +15435,7 @@ pub fn Binder(comptime config: types.Config) type {
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
+            out.with = .{ .source = context.source, .options = create.options[0..create.option_count] };
             try indexOpclassOptions(context, entry, definition.name.slice(), null, siglens[0..definition.key_count], out);
             if (create.unique) out.check_index = out.extras.index_count;
             out.concurrently = create.concurrently;
@@ -17385,6 +17479,14 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (n.kind == .function and n.func == .srf_token_type) {
                 for (token_type_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
+            if (n.kind == .function and n.func == .srf_server_set) {
+                const fields = server_sets.fields(@enumFromInt(n.integer)) orelse return null;
+                for (fields, 0..) |field, index| {
                     const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
                     if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
                 }
@@ -24452,18 +24554,13 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSignature(context, call, &.{types.arrayType(.text).?}, .text, true);
                 series = .options_to_table;
                 ty = .text;
-            } else if (context.dialect == .postgres and !call.name.quoted and serverFileListing(name.slice()) != null and
+            } else if (context.dialect == .postgres and !call.name.quoted and server_sets.lookup(name.slice()) != null and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
             {
-                const which = serverFileListing(name.slice()).?;
-                if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
-                if (which == .replslot) {
-                    if (call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
-                    try typeExpr(context, &inner, call.b);
-                    try bindSignature(context, call, &.{.text}, .text, false);
-                } else if (call.b != none) return error.UndefinedFunction;
-                call.integer = @intFromEnum(which);
-                call.ty = .record;
+                const which = server_sets.lookup(name.slice()).?;
+                try bindServerSet(context, &inner, call, which);
+                if (server_sets.fields(which) != null and item.column_aliases != none and context.node(item.column_aliases).boolean)
+                    return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
                 series = .server_files;
                 ty = .text;
             } else if (context.dialect == .postgres and !call.name.quoted and types.same(name.slice(), "pg_get_keywords") and
@@ -24676,9 +24773,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.count = fields.len;
             }
-            if (series == .server_files) {
-                // proallargtypes' OUT columns (name, size, modification).
-                const fields = [_]FB.RecordField{ .{ .name = "name", .ty = .text }, .{ .name = "size", .ty = .int8 }, .{ .name = "modification", .ty = .timestamptz } };
+            if (series == .server_files) if (server_sets.fields(@enumFromInt(context.node(item.function).integer))) |fields| {
+                // proallargtypes' OUT columns; setof text is one column.
                 try roomColumns(context, p, fields.len);
                 for (fields, 0..) |field, column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
@@ -24687,7 +24783,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = fields.len;
-            }
+            };
             if (series == .keywords) {
                 const fields = [_]FB.RecordField{ .{ .name = "word", .ty = .text }, .{ .name = "catcode", .ty = .pg_internal_char }, .{ .name = "barelabel", .ty = .boolean }, .{ .name = "catdesc", .ty = .text }, .{ .name = "baredesc", .ty = .text } };
                 try roomColumns(context, p, fields.len);
@@ -26435,6 +26531,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect == .postgres) rel.catalog_oid = catalog.bootstrapRelationOid(view) orelse 0;
                     rel.name = literalName(@tagName(view));
                     source.view = view;
+                } else if (toastTableNamed(context, item.schema, item.name)) |slot| {
+                    rel.view = .toast_chunks;
+                    rel.name = toName(context, item.name);
+                    source.view = .toast_chunks;
+                    source.sequence = slot;
                 } else {
                     const found = lookupRelation(context, item.schema, item.name) catch |err| {
                         if (err != error.TableNotFound) return err;
@@ -28733,7 +28834,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         if (err != error.TableNotFound or context.dialect != .postgres) return err;
                         const ref = q.from orelse return err;
-                        if ((try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
+                        if (toastTableNamed(context, ref.schema, ref.name) == null and (try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
                         if (context.plans == null or q.lock.strength != .none) return error.UnsupportedStatement;
                         const root = try bindPlan(context, index, null, null, false);
                         try resolveUnknown(context, root);
@@ -30178,6 +30279,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// index's name, or its constraint's for a UNIQUE / PRIMARY KEY /
         /// EXCLUDE index (the constraint renames with it). False when no
         /// index of the schema has the name.
+        /// Whether `name` is the index of a primary key, unique or exclusion
+        /// constraint in `namespace`.
+        fn constraintIndexNamed(context: *const Context, namespace: u32, name: []const u8) bool {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*constraint| switch (constraint.kind) {
+                    .primary, .unique, .exclusion => if (types.same(constraint.name.slice(), name)) return true,
+                    else => {},
+                };
+                if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
+            }
+            return false;
+        }
+
         const IndexAt = struct { slot: usize, position: usize };
 
         /// A secondary index named `name` in `namespace`.
@@ -30194,8 +30312,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
         /// range check, then ATExecSetStatistics): only an expression
-        /// column takes a target, kept with the table's settings
-        /// (rel_settings.putIndexStatistics; -1: none).
+        /// column takes a target.
         fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
             const number = try indexColumnNumber(context, option.column);
             const at = secondaryIndexNamed(context, namespace, name) orelse return false;
@@ -30213,27 +30330,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (key != S.expression_key)
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
-            // PostgreSQL lowers a higher one with a warning.
-            const target = @min(option.value, 10000);
-            var live: [S.index_capacity]u32 = undefined;
-            for (entry.indexes[0..entry.index_count], 0..) |*other, slot| live[slot] = other.oid;
-            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
-            var digits: [8]u8 = undefined;
-            var bytes: [2 * S.reloptions_capacity]u8 = undefined;
-            var list: RS.Builder = .{ .out = &bytes };
-            try RS.putIndexStatistics(current, index.oid, position + 1, if (target < 0) null else std.fmt.bufPrint(&digits, "{d}", .{target}) catch unreachable, live[0..entry.index_count], &list);
-            const final = list.slice();
-            if (std.mem.eql(u8, final, current)) {
-                bound.* = .{ .noop = .alter_table };
-                return true;
-            }
-            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
-            const out = (try ddlSlot(context)).alter();
-            bound.* = .{ .alter_table = out };
-            alterOfInto(context, at.slot, .alter_table, out);
-            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
-            out.extras.reloptions.len = @intCast(final.len);
-            out.settings = true;
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .column = @intCast(number), .value = @intCast(@min(option.value, 10001)) } };
+            return true;
+        }
+
+        /// ALTER INDEX ... SET / RESET (storage parameters)
+        /// (ATExecSetRelOptions): RESET takes any name.
+        fn bindIndexOptions(context: *const Context, namespace: u32, name: []const u8, options: []const Ast.RelOption, reset: bool, bound: *Bound) Error!bool {
+            const at = secondaryIndexNamed(context, namespace, name) orelse return false;
+            const index = &context.tables[at.slot].indexes[at.position];
+            if (!reset) try indexReloptions(context, index.hash, index.method, options);
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .with = .{ .source = context.source, .options = options }, .reset = reset } };
             return true;
         }
 
@@ -30463,6 +30570,11 @@ pub fn Binder(comptime config: types.Config) type {
                     .attach_partition => |attach| if (try bindIndexAttach(context, alter, index_namespace, wanted.slice(), attach.table, bound)) return,
                     .column_option => |*option| if (option.option == .index_statistics) {
                         if (try bindIndexStatistics(context, index_namespace, wanted.slice(), option, bound)) return;
+                    },
+                    .table_options => |*list| {
+                        if (try bindIndexOptions(context, index_namespace, wanted.slice(), alter.options[list.first..][0..list.count], list.reset, bound)) return;
+                        // A constraint's index: no parameters of its own yet.
+                        if (constraintIndexNamed(context, index_namespace, wanted.slice())) return error.UnsupportedStatement;
                     },
                     .detach_partition => if (secondaryIndexNamed(context, index_namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
@@ -35035,7 +35147,7 @@ pub fn Binder(comptime config: types.Config) type {
                 @memcpy(out.extras.query.bytes[0..text.len], text);
             }
             for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
-                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0) {
+                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0 and source.view == .sequence_state) {
                     if (context.catalog.sequenceNamespace(sequence_slot, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
                 };
                 const table = source.table orelse heapRowsTable(context, source.plan) orelse continue;

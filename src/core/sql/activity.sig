@@ -130,6 +130,30 @@ pub const ServerStats = struct {
     checkpoint_last_duration_us: ?i64 = null,
     checkpoint_last_stall_us: ?i64 = null,
     memory_refusals: i64 = 0,
+    /// What pg_ls_waldir, pg_timezone_names, pg_control_* and
+    /// pg_log_backend_memory_contexts read (server_sets.sig).
+    files: ServerFiles = .{},
+};
+
+/// The server's own files and state; empty or null: not told. Paths are
+/// as the server's file streams open them, and stay valid while the
+/// statement runs.
+pub const ServerFiles = struct {
+    /// The write-ahead log written now ("": none).
+    wal_path: []const u8 = "",
+    /// The zoneinfo directory of named time zones ("": none).
+    zone_directory: []const u8 = "",
+    /// Appends one line to the server's log.
+    log: ?*const fn (line: []const u8) void = null,
+    control: Control = .{},
+
+    pub const Control = struct {
+        system_identifier: ?i64 = null,
+        /// PostgreSQL-epoch microseconds.
+        modified_us: ?i64 = null,
+        checkpoint_lsn: ?u64 = null,
+        checkpoint_us: ?i64 = null,
+    };
 };
 
 /// One memory region (ramsql_stat_memory). Slices stay valid during the

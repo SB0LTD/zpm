@@ -338,6 +338,8 @@ const internal_routines = [_]Internal{
     .{ .symbol = "float8_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2, CASE WHEN $1[1] > 0 THEN $1[3] + ($2 * ($1[1] + 1) - ($1[2] + $2)) * ($2 * ($1[1] + 1) - ($1[2] + $2)) / ($1[1] * ($1[1] + 1)) ELSE 0 END]::float8[]" },
     .{ .symbol = "float8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2] / $1[1] END" },
     .{ .symbol = "array_append", .body = "SELECT array_append($1, $2)" },
+    .{ .symbol = "generate_series_int4", .body = "SELECT generate_series($1, $2)" }, .{ .symbol = "generate_series_step_int4", .body = "SELECT generate_series($1, $2, $3)" },
+    .{ .symbol = "generate_series_int8", .body = "SELECT generate_series($1, $2)" }, .{ .symbol = "generate_series_step_int8", .body = "SELECT generate_series($1, $2, $3)" },
     // array_cmp's order: the larger / smaller whole array.
     .{ .symbol = "array_larger", .body = "SELECT greatest($1, $2)" },
     .{ .symbol = "array_smaller", .body = "SELECT least($1, $2)" },
@@ -509,6 +511,9 @@ pub fn Catalog(comptime config: types.Config) type {
             }
         };
 
+        /// proparallel of Routine.parallel: UNSAFE, RESTRICTED, SAFE.
+        pub const parallel_letters = "urs";
+
         pub const Routine = struct {
             live: bool = false,
             stamp: Stamp = .{},
@@ -530,6 +535,9 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.procost as COST wrote it (0: the language's default,
             /// procost()).
             cost: f32 = 0,
+            /// pg_proc.proparallel, a place in parallel_letters (bits 4-5
+            /// of the logged strictness byte).
+            parallel: u8 = 0,
             /// A SQL-standard body's form (prosqlbody; bits 2-3 of the
             /// logged strictness byte): 0 none (prosrc), 1 RETURN, 2 BEGIN
             /// ATOMIC, 3 BEGIN ATOMIC ending with a RETURN statement.
@@ -1291,8 +1299,8 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2) | (if (item.cost != 0) @as(u8, 16) else 0));
-            // COST, when the definition gave one (bit 4).
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2) | (item.parallel << 4) | (if (item.cost != 0) @as(u8, 64) else 0));
+            // COST, when the definition gave one (bit 6).
             if (item.cost != 0) try out.int(u32, @bitCast(item.cost));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
@@ -1537,18 +1545,19 @@ pub fn Catalog(comptime config: types.Config) type {
             out.language = try reader.int(u8);
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
-            if (strict & 16 != 0) {
+            if (strict & 64 != 0) {
                 out.cost = @bitCast(try reader.int(u32));
                 if (!(out.cost > 0)) return error.InvalidChangeRecord;
             }
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 31 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 111 or strict >> 4 & 3 == 3 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
             out.strict = strict & 1 != 0;
             out.leakproof = strict & 2 != 0;
-            out.sql_form = strict >> 2 & 3;
+            out.sql_form = (strict >> 2) & 3;
+            out.parallel = (strict >> 4) & 3;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.

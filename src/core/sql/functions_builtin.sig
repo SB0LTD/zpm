@@ -44,6 +44,7 @@ const catalog = @import("catalog.sig");
 const catalog_ids = @import("catalog_ids.sig");
 const guc_flags = @import("guc_flags.sig");
 const functions_types = @import("functions_types.sig");
+const server_sets = @import("server_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -155,6 +156,14 @@ pub const Fn = enum(u8) {
     // pg_read_file / pg_read_binary_file(text [, int8, int8] [, bool])
     // (genfile.c; round 19 types): through the server's file streams.
     pg_read_file, pg_read_binary_file,
+    // Records of server_sets.sig: pg_stat_file(text [, bool]) and the
+    // control data (round 22, internals lane).
+    pg_stat_file, pg_control_checkpoint, pg_control_init, pg_control_recovery, pg_control_system,
+    // mcxtfuncs.c, replication/logical/origin.c.
+    pg_column_toast_chunk_id,
+    // information_schema._pg_index_position (binder.indexPositionCall).
+    index_position,
+    pg_log_backend_memory_contexts, pg_replication_origin_create, pg_replication_origin_drop, pg_replication_origin_oid,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -263,6 +272,14 @@ const entries = [_]Entry{
     .{ .name = "pg_current_logfile", .f = .pg_current_logfile },
     .{ .name = "pg_read_file", .f = .pg_read_file },
     .{ .name = "pg_read_binary_file", .f = .pg_read_binary_file },
+    .{ .name = "pg_stat_file", .f = .pg_stat_file },
+    .{ .name = "pg_control_checkpoint", .f = .pg_control_checkpoint }, .{ .name = "pg_control_init", .f = .pg_control_init },
+    .{ .name = "pg_control_recovery", .f = .pg_control_recovery },     .{ .name = "pg_control_system", .f = .pg_control_system },
+    .{ .name = "pg_column_toast_chunk_id", .f = .pg_column_toast_chunk_id },
+    .{ .name = "pg_log_backend_memory_contexts", .f = .pg_log_backend_memory_contexts },
+    .{ .name = "pg_replication_origin_create", .f = .pg_replication_origin_create },
+    .{ .name = "pg_replication_origin_drop", .f = .pg_replication_origin_drop },
+    .{ .name = "pg_replication_origin_oid", .f = .pg_replication_origin_oid },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -286,6 +303,19 @@ pub fn recordFields(f: Fn) ?[]const RecordField {
         .pg_split_walfile_name => &.{ .{ .name = "segment_number", .ty = .numeric }, .{ .name = "timeline_id", .ty = .int8 } },
         .pg_walfile_name_offset => &.{ .{ .name = "file_name", .ty = .text }, .{ .name = "file_offset", .ty = .int4 } },
         .pg_sequence_parameters => &sequence_data.parameter_fields,
+        .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => server_sets.recordFields(serverRecord(f).?),
+        else => null,
+    };
+}
+
+/// The server_sets.sig record a built-in returns.
+pub fn serverRecord(f: Fn) ?server_sets.Record {
+    return switch (f) {
+        .pg_stat_file => .stat_file,
+        .pg_control_checkpoint => .checkpoint,
+        .pg_control_init => .init,
+        .pg_control_recovery => .recovery,
+        .pg_control_system => .system,
         else => null,
     };
 }
@@ -322,6 +352,9 @@ pub fn volatility(f: Fn) u8 {
         .pg_relation_is_updatable, .pg_column_is_updatable => 's',
         .pg_tablespace_databases => 's',
         .pg_current_logfile, .pg_read_file, .pg_read_binary_file => 'v',
+        .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => 'v',
+        .pg_log_backend_memory_contexts, .pg_replication_origin_create, .pg_replication_origin_drop => 'v',
+        .pg_replication_origin_oid, .pg_column_toast_chunk_id, .index_position => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1485,6 +1518,11 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),
                 .pg_get_object_address => return objectAddress(ctx, n),
+                .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => return serverRecordCall(ctx, n, serverRecord(of(n)).?),
+                .pg_column_toast_chunk_id => return toastChunk(ctx, n),
+                .index_position => return indexPosition(ctx, n),
+                .pg_log_backend_memory_contexts => return logMemoryContexts(ctx, n),
+                .pg_replication_origin_create, .pg_replication_origin_drop, .pg_replication_origin_oid => return replicationOrigin(ctx, n, of(n)),
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
                 .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
                 .pg_sequence_parameters => {
@@ -2917,6 +2955,87 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (bytes.len > config.text_bytes) region.?.used += bytes.len;
             const text = V.Text.fromValueBytes(bytes);
             return if (binary) .{ .bytea = text } else .{ .text = text };
+        }
+
+        /// pg_stat_file and pg_control_*: EXECUTE first where PUBLIC has
+        /// none, a NULL argument gives NULL (strict), then the Database's
+        /// one row as a record (none: NULL).
+        noinline fn serverRecordCall(ctx: *const E.Context, n: *const ast.Node, record: server_sets.Record) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var scratch: [1]u8 = undefined;
+            if (record == .stat_file) _ = try hook.call(hook.ptr, .builtin_execute, "pg_stat_file", "", if (args.count == 1) 2623 else 3307, 0, 0, &scratch);
+            if (args.any_null) return .null_value;
+            const Taker = struct {
+                ctx: *const E.Context,
+                record: server_sets.Record,
+                out: V.Cell = .null_value,
+                fn row(context: *anyopaque, values: []const V.Cell) Error!bool {
+                    const taker: *@This() = @ptrCast(@alignCast(context));
+                    var out: V.Text = .{};
+                    var builder = try Io.recordBuilder(&out, types.record_oid, taker.ctx.session);
+                    errdefer builder.discard();
+                    for (server_sets.recordFields(taker.record), values) |field, *value| try builder.append(types.dataTypeOf(field.ty), -1, value);
+                    try Io.finishRecord(&builder, taker.ctx.session);
+                    taker.out = .{ .record = out };
+                    return false;
+                }
+            };
+            var taker: Taker = .{ .ctx = ctx, .record = record };
+            var sink: server_sets.Sink(V.Cell) = .{ .context = &taker, .row = &Taker.row };
+            _ = try hook.call(hook.ptr, .server_rows, if (args.count != 0) textOf(&cells[0]) else "", "", server_sets.record_base + @intFromEnum(record), 0, @intFromBool(args.count == 2 and cells[1].boolean), std.mem.asBytes(&sink));
+            return taker.out;
+        }
+
+        /// pg_column_toast_chunk_id: a value kept out of its row is known by
+        /// its place in the value heap (toast.sig).
+        noinline fn toastChunk(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const cell = try E.eval(ctx, n.b);
+            const bytes = V.outOfLine(&cell) orelse return .null_value;
+            const hook = ctx.session.engine orelse return .null_value;
+            var scratch: [1]u8 = undefined;
+            const reply = try hook.call(hook.ptr, .toast_chunk, bytes, "", @intCast(n.text.len), n.column, 0, &scratch);
+            return if (reply.null_value) .null_value else .{ .integer = reply.integer };
+        }
+
+        /// The place of a column in an index's indkey.
+        noinline fn indexPosition(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return .null_value;
+            if (args.any_null) return .null_value;
+            var scratch: [1]u8 = undefined;
+            const reply = try hook.call(hook.ptr, .index_position, "", "", cells[0].integer, cells[1].integer, 0, &scratch);
+            return if (reply.null_value) .null_value else .{ .integer = reply.integer };
+        }
+
+        noinline fn logMemoryContexts(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var scratch: [1]u8 = undefined;
+            _ = try hook.call(hook.ptr, .builtin_execute, "pg_log_backend_memory_contexts", "", 4543, 0, 0, &scratch);
+            if (args.any_null) return .null_value;
+            return .{ .boolean = (try hook.call(hook.ptr, .log_memory, "", "", cells[0].integer, 0, 0, &scratch)).integer != 0 };
+        }
+
+        noinline fn replicationOrigin(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            const which: i64 = switch (f) {
+                .pg_replication_origin_create => 0,
+                .pg_replication_origin_drop => 1,
+                else => 2,
+            };
+            const names = [_][]const u8{ "pg_replication_origin_create", "pg_replication_origin_drop", "pg_replication_origin_oid" };
+            var scratch: [1]u8 = undefined;
+            _ = try hook.call(hook.ptr, .builtin_execute, names[@intCast(which)], "", 6003 + which, 0, 0, &scratch);
+            if (args.any_null) return .null_value;
+            const reply = try hook.call(hook.ptr, .replication_origin, textOf(&cells[0]), "", which, 0, 0, &scratch);
+            if (which == 1) return .{ .text = .{} };
+            return if (reply.null_value) .null_value else .{ .integer = reply.integer };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

@@ -711,7 +711,22 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // (negative: to its end) into `out`; flags 1 missing_ok (null_value
     // for a missing file). The Database checks the path for roles without
     // pg_read_server_files and reads through its server file streams.
-    read_server_file };
+    read_server_file,
+    // The rows of a server_sets.sig function (`x`: which; `a`, `y` and
+    // the flags: its arguments) into the server_sets.Sink at `out`.
+    server_rows,
+    // pg_log_backend_memory_contexts of pid `x`; integer 1: logged.
+    log_memory,
+    // pg_column_toast_chunk_id: the out-of-line bytes in `a`, of column `y`
+    // of the table in slot `x` - 1 (0: no column of a table); null_value
+    // for a value that is not out of line.
+    toast_chunk,
+    // pg_replication_origin_create (`x` 0; the id), _drop (1) and _oid (2;
+    // null_value: none) of the origin named `a`.
+    replication_origin,
+    // information_schema._pg_index_position: the 1-based place of column
+    // `y` in the indkey of index `x`; null_value: none.
+    index_position };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
