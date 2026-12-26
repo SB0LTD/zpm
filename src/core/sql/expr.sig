@@ -1809,6 +1809,9 @@ pub fn Eval(comptime config: types.Config) type {
                 .and_op => {
                     const left = try truth(ctx, n.a);
                     if (left == false) return false;
+                    // A WHERE's own conjuncts (binder Quals.write): a NULL
+                    // drops the row as FALSE does, before the next one runs.
+                    if (left == null and n.distinct) return null;
                     const right = try truth(ctx, n.b);
                     if (right == false) return false;
                     if (left == null or right == null) return null;

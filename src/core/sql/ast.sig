@@ -2085,6 +2085,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// wave 6): the statement's column reads of the item are that
             /// table's, its policy quals' are not checked.
             secured_table: u16 = none,
+            /// The table's policies stand at the end of the block's WHERE
+            /// (Database.expandBlocks merged them).
+            policed: bool = false,
             // Query composition (B11). NATURAL join: USING over every common
             // column name of the two operands.
             natural: bool = false,

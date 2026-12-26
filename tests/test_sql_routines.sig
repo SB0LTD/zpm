@@ -1847,7 +1847,27 @@ fn viewReturnRuleDiscovery() !void {
     try expect("SELECT count(*) FROM pg_rewrite", "0");
 }
 
+/// COST is stored, shown, kept by the change record and orders a WHERE's
+/// conditions (order_qual_clauses).
+fn routineCosts() !void {
+    reset();
+    try run("CREATE FUNCTION cost_plain(x INT) RETURNS BOOL LANGUAGE SQL AS 'SELECT x > 0'");
+    try run("CREATE FUNCTION cost_low(x INT) RETURNS BOOL COST 0.0000001 LANGUAGE plpgsql AS 'BEGIN RETURN x > 0; END'");
+    try run("CREATE FUNCTION cost_set(x INT) RETURNS BOOL LANGUAGE plpgsql COST 5 AS 'BEGIN RETURN x > 0; END'");
+    const costs = "SELECT proname, procost FROM pg_proc WHERE proname LIKE 'cost%' ORDER BY proname";
+    try expect(costs, "cost_low|1e-07;cost_plain|100;cost_set|5");
+    try sameState(&.{costs});
+    const shown = "SELECT pg_get_functiondef('cost_set(int)'::regprocedure) LIKE '%COST 5%', pg_get_functiondef('cost_plain(int)'::regprocedure) LIKE '%COST%'";
+    try expect(shown, "t|f");
+    try run("ALTER FUNCTION cost_plain(INT) COST 7");
+    try run("CREATE OR REPLACE FUNCTION cost_set(x INT) RETURNS BOOL LANGUAGE plpgsql AS 'BEGIN RETURN x > 0; END'");
+    try expect(costs, "cost_low|1e-07;cost_plain|7;cost_set|100");
+    try sameState(&.{ costs, shown });
+    try rejects("ALTER FUNCTION cost_plain(INT) COST 0", error.InvalidParameterValue, costs, "cost_low|1e-07;cost_plain|7;cost_set|100");
+}
+
 pub fn main() !void {
+    try routineCosts();
     try routineDiscovery();
     try executeLists();
     try routineDelegation();
