@@ -14,7 +14,7 @@ const sql = @import("sql");
 const DB = sql.Database(.{ .tables = 32, .columns = 12, .rows_per_table = 64, .result_rows = 128, .work_rows = 256, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .schemas = 6, .sequences = 6, .expr_nodes = 4096, .relations = 12, .subqueries = 48, .ctes = 8, .routines = 32, .triggers = 40, .rules = 8, .catalog_objects = 96 });
 
 /// `notes`: the notices, one per line. `rows`: `a|b;c|d`, NULL as nothing.
-const Case = struct { sql: []const u8, notes: []const u8 = "", rows: ?[]const u8 = null, fails: bool = false };
+const Case = struct { sql: []const u8, notes: []const u8 = "", rows: ?[]const u8 = null, fails: ?[]const u8 = null };
 
 const select_views = [_]Case{
     .{ .sql = "CREATE ROLE regress_alice" },
@@ -127,8 +127,8 @@ const row_security_view = [_]Case{
     .{ .sql = "GRANT ALL ON bv1 TO regress_rls_carol" },
     .{ .sql = "SET SESSION AUTHORIZATION regress_rls_carol" },
     .{ .sql = "SELECT * FROM bv1 WHERE f_leak(b)", .notes = "f_leak => d4735e3a265e16eee03f59718b9b5d03\nf_leak => 4b227777d4dd1fc61c6f884f48641d02\nf_leak => e7f6c011776e8db7cd330b54174fd76f\nf_leak => 2c624232cdd221771294dfbb310aca00\nf_leak => 4a44dc15364204a80fe80e9039455cc1", .rows = "2|d4735e3a265e16eee03f59718b9b5d03;4|4b227777d4dd1fc61c6f884f48641d02;6|e7f6c011776e8db7cd330b54174fd76f;8|2c624232cdd221771294dfbb310aca00;10|4a44dc15364204a80fe80e9039455cc1" },
-    .{ .sql = "INSERT INTO bv1 VALUES (-1, 'xxx')", .fails = true },
-    .{ .sql = "INSERT INTO bv1 VALUES (11, 'xxx')", .fails = true },
+    .{ .sql = "INSERT INTO bv1 VALUES (-1, 'xxx')", .fails = "new row violates row-level security policy for table \"b1\"" },
+    .{ .sql = "INSERT INTO bv1 VALUES (11, 'xxx')", .fails = "new row violates row-level security policy for table \"b1\"" },
     .{ .sql = "INSERT INTO bv1 VALUES (12, 'xxx')" },
     .{ .sql = "UPDATE bv1 SET b = 'yyy' WHERE a = 4 AND f_leak(b)", .notes = "f_leak => 4b227777d4dd1fc61c6f884f48641d02" },
     .{ .sql = "DELETE FROM bv1 WHERE a = 6 AND f_leak(b)", .notes = "f_leak => e7f6c011776e8db7cd330b54174fd76f" },
@@ -157,7 +157,7 @@ const row_security_view = [_]Case{
     .{ .sql = "GRANT ALL ON y1, y2 TO regress_rls_bob" },
     .{ .sql = "CREATE POLICY p1 ON y1 FOR ALL USING (a % 2 = 0)" },
     .{ .sql = "CREATE POLICY p2 ON y1 FOR SELECT USING (a > 2)" },
-    .{ .sql = "CREATE POLICY p1 ON y1 FOR SELECT USING (a % 2 = 1)", .fails = true },
+    .{ .sql = "CREATE POLICY p1 ON y1 FOR SELECT USING (a % 2 = 1)", .fails = "policy \"p1\" for table \"y1\" already exists" },
     .{ .sql = "CREATE POLICY p1 ON y2 FOR ALL USING (a % 2 = 0)" },
     .{ .sql = "ALTER TABLE y1 ENABLE ROW LEVEL SECURITY" },
     .{ .sql = "ALTER TABLE y2 ENABLE ROW LEVEL SECURITY" },
@@ -273,7 +273,7 @@ const self_change = [_]Case{
     .{ .sql = "insert into self_ref_trigger values (5, 3, 'grandchild 2')" },
     .{ .sql = "update self_ref_trigger set data = 'root!' where id = 1" },
     .{ .sql = "select * from self_ref_trigger", .rows = "2|1|root child A|1;4|2|grandchild 1|0;3|1|root child B|1;5|3|grandchild 2|0;1||root!|2" },
-    .{ .sql = "delete from self_ref_trigger", .fails = true },
+    .{ .sql = "delete from self_ref_trigger", .fails = "tuple to be updated was already modified by an operation triggered by the current command" },
     .{ .sql = "select * from self_ref_trigger", .rows = "2|1|root child A|1;4|2|grandchild 1|0;3|1|root child B|1;5|3|grandchild 2|0;1||root!|2" },
     .{ .sql = "drop table self_ref_trigger" },
     .{ .sql = "drop function self_ref_trigger_ins_func()" },
@@ -461,11 +461,11 @@ fn section(name: []const u8, cases: []const Case) !void {
         result = .{};
         result.bindValueMemory(&values);
         const failed = if (db.execute(case.sql, &result)) |_| false else |err| failed: {
-            if (!case.fails) std.debug.print("---- {s}: {s}: {s} {s}\n", .{ name, case.sql, @errorName(err), db.messages.text(.message) });
+            if (case.fails) |wanted| same(name, case.sql, db.messages.text(.message), wanted) else std.debug.print("---- {s}: {s}: {s} {s}\n", .{ name, case.sql, @errorName(err), db.messages.text(.message) });
             break :failed true;
         };
         assertions += 1;
-        if (failed != case.fails) failures += 1;
+        if (failed != (case.fails != null)) failures += 1;
         same(name, case.sql, notices[0..noticed], case.notes);
         if (!failed) if (case.rows) |wanted| sameRows(name, case.sql, try render(), wanted);
     }
