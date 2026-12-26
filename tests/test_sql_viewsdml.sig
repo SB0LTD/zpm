@@ -422,6 +422,18 @@ fn mergeReturning() !void {
         "WHEN NOT MATCHED THEN INSERT (id) VALUES (k) RETURNING merge_action(), mw.id, mw.v",
         "UPDATE|1|101;UPDATE|2|102;UPDATE|3|103;UPDATE|4|104;UPDATE|5|105;UPDATE|6|106;DELETE|7|70;UPDATE|9|109;INSERT|10|110;INSERT|11|NULL;INSERT|12|NULL");
     try expect("SELECT id, v, l FROM mw WHERE id > 7 ORDER BY id", "8|80|NULL;9|109|NULL;10|110|NULL;11|NULL|{11,22};12|NULL|NULL");
+    // A row trigger that runs its own MERGE leaves the outer one's clauses
+    // as they were.
+    try run("CREATE TABLE mlog (id int, n int)");
+    try run("CREATE FUNCTION mlog_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " ++
+        "MERGE INTO mlog USING (SELECT NEW.id AS k) q ON mlog.id = q.k WHEN MATCHED AND n > 100 THEN DELETE WHEN MATCHED THEN UPDATE SET n = n + 1 " ++
+        "WHEN NOT MATCHED AND k < 0 THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (k, 1); RETURN NEW; END $$");
+    try run("CREATE TRIGGER mw_log BEFORE INSERT OR UPDATE ON mw FOR EACH ROW EXECUTE FUNCTION mlog_row()");
+    try run("MERGE INTO mw USING generate_series(1, 14) AS s(k) ON mw.id = s.k WHEN MATCHED AND k = 1 THEN UPDATE SET v = 1 " ++
+        "WHEN MATCHED AND k = 2 THEN UPDATE SET v = 2 WHEN MATCHED AND k = 9 THEN UPDATE SET v = 9 WHEN MATCHED THEN DO NOTHING " ++
+        "WHEN NOT MATCHED AND k = 13 THEN INSERT (id, v) VALUES (k, 13) WHEN NOT MATCHED AND k = 14 THEN INSERT (v, id) VALUES (14, k)");
+    try expect("SELECT id, v FROM mw WHERE id IN (1, 2, 3, 9, 13, 14) ORDER BY id", "1|1;2|2;3|103;9|9;13|13;14|14");
+    try expect("SELECT id, n FROM mlog ORDER BY id", "1|1;2|1;9|1;13|1;14|1");
     try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
     try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
         "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);

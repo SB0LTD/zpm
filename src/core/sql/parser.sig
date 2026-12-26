@@ -1918,6 +1918,8 @@ pub fn Parser(comptime config: types.Config) type {
             out.source = block;
             try self.expectWord("ON");
             out.on = try self.expression();
+            var whens: [Ast.merge_clauses]Ast.MergeWhen = undefined;
+            var when_count: usize = 0;
             while (try self.takeWord("WHEN")) {
                 var when: Ast.MergeWhen = .{};
                 if (try self.takeWord("NOT")) {
@@ -1987,9 +1989,12 @@ pub fn Parser(comptime config: types.Config) type {
                         when.values = row;
                     }
                 }
-                try self.pool.pushMergeWhen(&out.whens, when);
+                if (when_count == whens.len) return self.pool.mergeFull();
+                whens[when_count] = when;
+                when_count += 1;
             }
-            if (out.whens.len == 0) return error.Syntax;
+            if (when_count == 0) return error.Syntax;
+            out.whens = try self.pool.keepMergeWhens(whens[0..when_count]);
             try self.returningClause(&out.returning);
             try self.finish();
             return out;
@@ -8068,7 +8073,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
             }
             const op = self.source[start..end];
-            for (Ast.using_operators, 0..) |known, index| {
+            for (Ast.using_operators[0..Ast.written_operators], 0..) |known, index| {
                 if (types.same(known, op)) key.using = @intCast(index + 1);
             }
             if (key.using == 0) return error.Syntax;
@@ -8083,7 +8088,7 @@ pub fn Parser(comptime config: types.Config) type {
                     target.collation = collation_module.c_oid;
                     target.collation_state = .explicit;
                     target.collate_clause = true;
-                    key.pattern = true;
+                    key.using = @intCast(Ast.written_operators + 1 + @as(usize, @intFromBool(key.descending)));
                 }
             }
             // Any other operator is refused by the binder once the key's

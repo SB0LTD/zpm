@@ -1087,23 +1087,20 @@ pub fn Binder(comptime config: types.Config) type {
             by_source: bool,
             condition: u16 = none,
             action: Ast.MergeAction,
-            /// Where Merge.slots keeps the values, defaults and generated
-            /// expressions an UPDATE or INSERT writes.
-            first: u32 = 0,
+            /// The values, defaults and generated expressions an UPDATE or
+            /// INSERT writes, a list each of the target's columns (kept in
+            /// the statement's pool, Pool.keep).
+            written: [*]u16 = undefined,
         };
         pub const Merge = struct {
             table: usize,
             source: u16,
             offsets: [config.relations]u16 = @splat(0),
             on: u16,
-            whens: [Ast.merge_clauses]MergeWhen = undefined,
+            /// In the statement's pool (Pool.keep).
+            whens: []MergeWhen = &.{},
             when_count: usize = 0,
-            /// The writing clauses' lists: `width` (the target's columns)
-            /// values, then as many defaults and generated expressions, per
-            /// clause. Eight clauses fit whatever the target's width, more
-            /// of a narrower one.
-            slots: [merge_slots]u16 = undefined,
-            slot_count: usize = 0,
+            /// The target's columns.
             width: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
             /// Target rows outside it are neither matched nor unmatched by
@@ -1116,28 +1113,22 @@ pub fn Binder(comptime config: types.Config) type {
             returning: Returning = .{},
             images: u8 = 0,
 
-            pub const merge_slots: usize = 8 * 3 * config.columns;
-
             /// The value a writing clause gives each column (none: not set).
             pub fn valuesOf(self: *const Merge, when: *const MergeWhen) []const u16 {
-                return self.slots[when.first..][0..self.width];
+                return when.written[0..self.width];
             }
             /// The clause's lists, one entry per possible column.
             pub fn lists(self: *const Merge, when: *const MergeWhen, values: *[config.columns]u16, defaults: *[config.columns]u16, generated: *[config.columns]u16) void {
                 for ([_]*[config.columns]u16{ values, defaults, generated }, 0..) |list, at| {
-                    @memcpy(list[0..self.width], self.slots[when.first + at * self.width ..][0..self.width]);
+                    @memcpy(list[0..self.width], when.written[at * self.width ..][0..self.width]);
                     @memset(list[self.width..], none);
                 }
             }
-            /// A new clause's lists; false when they do not fit.
-            fn keep(self: *Merge, when: *MergeWhen, values: *const [config.columns]u16, defaults: *const [config.columns]u16, generated: *const [config.columns]u16) bool {
-                if (self.slots.len - self.slot_count < 3 * self.width) return false;
-                when.first = @intCast(self.slot_count);
-                for ([_]*const [config.columns]u16{ values, defaults, generated }) |list| {
-                    @memcpy(self.slots[self.slot_count..][0..self.width], list[0..self.width]);
-                    self.slot_count += self.width;
-                }
-                return true;
+            /// A new clause's lists.
+            fn keep(self: *const Merge, pool: *Ast.Pool, when: *MergeWhen, values: *const [config.columns]u16, defaults: *const [config.columns]u16, generated: *const [config.columns]u16) Error!void {
+                const written = pool.keptOf(u16, try pool.keep(u16, 3 * self.width));
+                for ([_]*const [config.columns]u16{ values, defaults, generated }, 0..) |list, at| @memcpy(written[at * self.width ..][0..self.width], list[0..self.width]);
+                when.written = written.ptr;
             }
         };
 
@@ -34505,6 +34496,7 @@ pub fn Binder(comptime config: types.Config) type {
             by_source_scope.hidden_end = scope.rel_count;
             by_source_scope.rel_count = 1;
             out.width = entry.column_count;
+            out.whens = context.pool.keptOf(MergeWhen, try context.pool.keep(MergeWhen, clauses.len));
             for (clauses) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
                 var values: [config.columns]u16 = @splat(none);
@@ -34573,7 +34565,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .delete, .nothing => {},
                 }
                 if (when.action == .update or when.action == .insert) {
-                    if (!out.keep(&bound, &values, &defaults, &generated)) return overList(context, "writing WHEN clauses in one MERGE of this table", out.when_count, error.StatementTooComplex);
+                    try out.keep(context.pool, &bound, &values, &defaults, &generated);
                 }
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;

@@ -2770,7 +2770,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// Takes the COLLATE "C" the parser gives a `USING ~<~` key off it:
         /// the text prints the key as written, with its operator.
         fn writtenKey(self: *Self, key: *Ast.OrderKey) void {
-            if (!key.pattern) return;
+            if (key.using <= Ast.written_operators) return;
             const n = self.node(key.expr);
             n.collate_clause = false;
             n.collation_state = .none;
