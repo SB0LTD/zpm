@@ -37,7 +37,9 @@ pub const Is = packed struct(u16) {
     sends: bool = false,
     /// The name it gives itself is not what is written on it.
     misnamed: bool = false,
-    _: u4 = 0,
+    /// Takes a code that is good once (then `secret` too).
+    code: bool = false,
+    _: u3 = 0,
 };
 pub const Thing = struct {
     n: u32,
@@ -64,11 +66,16 @@ pub const Did = struct { why: Why, by: u32 = 0 };
 /// Tells `out` every element that one can do something with, and writes down
 /// what the page says in the order of its document; `[n]` marks an element.
 pub fn list(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void) Oom![]const u8 {
+    return (try listTo(p, ctx, out, 400_000)).words;
+}
+pub const Said = struct { words: []const u8, cut: bool };
+/// The words end after `most` bytes; the elements come all the same.
+pub fn listTo(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void, most: usize) Oom!Said {
     p.vm.enter();
     p.now = p.out.mono(p.out.ctx);
     p.flush() catch |e| p.fail(e);
     p.work.reset();
-    var w = Words{ .a = &p.work, .all = try p.work.alloc(u8, 400_000) };
+    var w = Words{ .a = &p.work, .all = try p.work.alloc(u8, most) };
     const top = p.doc.node;
     var n: ?*Node = top.first;
     while (n) |x| {
@@ -111,7 +118,12 @@ pub fn list(p: *Page, ctx: anytype, out: fn (@TypeOf(ctx), Thing) void) Oom![]co
         // (what is written in a field is its value)
         n = if (css.isField(x) and !x.isEl(.button)) x.pastSeen(top) else x.afterSeen(top);
     }
-    return std.mem.trim(u8, w.all[0..w.n], " \n");
+    // (no half character at the end)
+    const cut = w.n == most;
+    var k = w.n;
+    while (cut and k > 0 and w.all[k - 1] & 0xC0 == 0x80) k -= 1;
+    if (cut and k > 0 and w.all[k - 1] >= 0xC0 and w.n - k + 1 < std.unicode.utf8ByteSequenceLength(w.all[k - 1]) catch 1) w.n = k - 1;
+    return .{ .words = std.mem.trim(u8, w.all[0..w.n], " \n"), .cut = cut };
 }
 
 const Words = struct {
@@ -298,13 +310,24 @@ fn nameOf(p: *Page, n: *Node) Oom![]const u8 {
 
 fn secret(n: *const Node) bool {
     if (!n.isEl(.input)) return false;
-    return forms.typeOf(n) == .password or has(n, "autocomplete", &.{ "current-password", "new-password", "one-time-code" });
+    return forms.typeOf(n) == .password or has(n, "autocomplete", &.{ "current-password", "new-password" });
+}
+/// Fields for codes that are good once.
+fn once(p: *Page, n: *Node) Oom!bool {
+    if (!n.isEl(.input) or (roleOf(n) orelse return false) != .field) return false;
+    if (has(n, "autocomplete", &.{"one-time-code"})) return true;
+    return saysOf(p, n, &.{ "otp", "totp", "2fa", "mfa", "onetimecode", "onetimepass", "verificationcode", "verifycode", "authcode", "authenticationcode", "authenticatorcode", "smscode", "twofactor", "passcode", "6digitcode", "confirmationcode" });
 }
 /// Fields for paying, by what they say of themselves in any of the usual ways.
 fn money(p: *Page, n: *Node) Oom!bool {
     if (!(n.isEl(.input) or n.isEl(.select) or n.isEl(.textarea))) return false;
     const auto = try attr(p, n, "autocomplete");
     if (std.ascii.findIgnoreCase(auto, "cc-") != null) return true;
+    return saysOf(p, n, &.{ "cardnum", "cardno", "creditcard", "debitcard", "ccnum", "cvc", "cvv", "csc", "securitycode", "iban", "accountnumber", "routingnumber", "sortcode", "cardexp", "expirydate", "ccexp", "nameoncard", "cardholder", "swiftcode" });
+}
+/// Whether one of the texts that name a field has one of these in it; of
+/// short ones only at the ends of a short text.
+fn saysOf(p: *Page, n: *Node, one: []const []const u8) Oom!bool {
     for ([_][]const u8{ "name", "id", "placeholder", "aria-label", "label" }) |a| {
         const s = if (std.mem.eql(u8, a, "label")) (if (labelOf(p, n)) |l| try written(p, l, false) else "") else try attr(p, n, a);
         // Letters and digits alone, so that card_number, cardNumber and "Card number" are one.
@@ -315,7 +338,7 @@ fn money(p: *Page, n: *Node) Oom!bool {
             k += 1;
         };
         const t = b[0..k];
-        for ([_][]const u8{ "cardnum", "cardno", "creditcard", "debitcard", "ccnum", "cvc", "cvv", "csc", "securitycode", "iban", "accountnumber", "routingnumber", "sortcode", "cardexp", "expirydate", "ccexp", "nameoncard", "cardholder", "swiftcode" }) |q| {
+        for (one) |q| {
             if (q.len <= 4 and k <= 8 and (std.mem.startsWith(u8, t, q) or std.mem.endsWith(u8, t, q)) or q.len > 4 and std.mem.indexOf(u8, t, q) != null) return true;
         }
     }
@@ -349,7 +372,8 @@ fn thingOf(p: *Page, n: *Node, role: Role) Oom!Thing {
     t.is.focused = p.cas.state.focus == n;
     t.is.required = n.has("required");
     t.is.readonly = n.has("readonly");
-    t.is.secret = secret(n);
+    t.is.code = try once(p, n);
+    t.is.secret = t.is.code or secret(n);
     t.is.money = try inMoney(p, n);
     t.is.checked = switch (role) {
         .checkbox, .radio => if (n.isEl(.input)) n.is.checked else has(n, "aria-checked", &.{"true"}),
@@ -450,7 +474,7 @@ pub fn act(p: *Page, number: u32, how: How, words: []const u8, agreed: bool) Oom
     p.work.reset();
     if (how == .key and number == 0) {
         if (p.cas.state.focus) |f| if (!agreed) {
-            if (secret(f)) return .{ .why = .secret };
+            if (secret(f) or try once(p, f)) return .{ .why = .secret };
             if (try money(p, f) or try sendsMoney(p, f, words)) return .{ .why = .money };
         };
         press(p, words);

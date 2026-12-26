@@ -1190,6 +1190,8 @@ const Do = struct {
         const p = Page.of(vm);
         const mark = p.work.used;
         defer p.work.used = mark;
+        // The page that comes next may be of the same site.
+        p.keepStored(.now);
         p.out.go(p.out.ctx, try argText(vm, a, 0), @enumFromInt(std.math.clamp(try int(vm, a, 1), 0, 4)), try bytesOf(vm, arg(a, 2)));
         return Value.undef;
     }
@@ -1503,7 +1505,20 @@ const Do = struct {
         const p = Page.of(vm);
         const mark = p.work.used;
         defer p.work.used = mark;
-        p.out.copy(p.out.ctx, try argText(vm, a, 0));
+        // Somebody waits for the answer.
+        const id = if (arg(a, 1).truthy()) p.next_id else 0;
+        if (id > 0) p.next_id += 1;
+        p.out.copy(p.out.ctx, id, try argText(vm, a, 0));
+        return Value.count(id);
+    }
+    /// What the outside kept of localStorage (0) or sessionStorage (1).
+    pub fn given(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        return vm.str(Page.of(vm).given[if (arg(a, 0).truthy()) 1 else 0]);
+    }
+    pub fn keep(vm: *Vm, _: Value, a: []const Value) Error!Value {
+        const p = Page.of(vm);
+        const at_ = &p.keep_at[if (arg(a, 0).truthy()) 1 else 0];
+        if (p.site.len > 0) at_.* = @min(at_.*, p.out.mono(p.out.ctx) + 250);
         return Value.undef;
     }
     pub fn random(vm: *Vm, _: Value, _: []const Value) Error!Value {
@@ -1693,7 +1708,7 @@ const Do = struct {
         if (c.is("copy") or c.is("cut")) {
             const t = p.markedText();
             if (t.len == 0) return Value.no;
-            p.out.copy(p.out.ctx, t);
+            p.out.copy(p.out.ctx, 0, t);
             if (c.is("cut")) p.typeText("");
         } else if (c.is("selectall")) {
             p.markAll(Page.editRoot(p.cas.state.focus) orelse p.doc.node);

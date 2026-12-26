@@ -15,13 +15,26 @@ const Out = struct {
     }
     fn title(_: ?*anyopaque, _: []const u8) void {}
     fn go(_: ?*anyopaque, _: []const u8, _: page.Go, _: []const u8) void {}
-    fn fetch(_: ?*anyopaque, _: page.Request) void {}
+    var asked: u32 = 0;
+    fn fetch(_: ?*anyopaque, r: page.Request) void {
+        asked = r.id;
+    }
     fn cancel(_: ?*anyopaque, _: u32) void {}
     fn cursor(_: ?*anyopaque, _: st.Cursor) void {}
     fn dialog(_: ?*anyopaque, _: page.Dialog, _: []const u8, _: []const u8, _: []u8) ?[]const u8 {
         return null;
     }
-    fn copy(_: ?*anyopaque, _: []const u8) void {}
+    var copied: u32 = 0;
+    fn copy(_: ?*anyopaque, id: u32, _: []const u8) void {
+        copied = id;
+    }
+    var kept: [200]u8 = undefined;
+    var kept_n: usize = 0;
+    fn keep(_: ?*anyopaque, site: []const u8, session: bool, stored: []const u8) void {
+        if (session or !std.mem.eql(u8, site, "https://page.test") or stored.len > kept.len) return;
+        @memcpy(kept[0..stored.len], stored);
+        kept_n = stored.len;
+    }
     fn download(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8) void {}
     fn pick(_: ?*anyopaque, _: bool, _: []const u8) void {}
     fn time(_: ?*anyopaque) f64 {
@@ -37,7 +50,7 @@ const Out = struct {
     fn stopping(_: ?*anyopaque) bool {
         return false;
     }
-    const all = page.Outside{ .console = console, .title = title, .go = go, .fetch = fetch, .cancel = cancel, .cursor = cursor, .dialog = dialog, .copy = copy, .download = download, .pick = pick, .wall = time, .mono = time, .random = random, .offset = offset, .stopping = stopping };
+    const all = page.Outside{ .console = console, .title = title, .go = go, .fetch = fetch, .cancel = cancel, .cursor = cursor, .dialog = dialog, .copy = copy, .download = download, .pick = pick, .keep = keep, .wall = time, .mono = time, .random = random, .offset = offset, .stopping = stopping };
 };
 var one: page.Page = undefined;
 var px: [400 * 300 * 4]u8 = undefined;
@@ -107,6 +120,95 @@ test "a page can't lie to whoever acts on it" {
     _ = try things.list(&one, {}, L.add);
     try std.testing.expect(L.l[1].is.checked);
     try std.testing.expectEqualStrings("Ann", L.l[4].value);
+}
+fn turn() void {
+    const cv = v.Canvas.init(&px, 400, 300, 1600);
+    for (0..30) |_| {
+        while (one.step()) {}
+        _ = one.frame(cv);
+        Out.clock += 16;
+    }
+}
+fn said(want: []const u8) !void {
+    try std.testing.expectEqualStrings(want, Out.b[0..Out.n]);
+    Out.n = 0;
+}
+test "what the app answers" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<script>const w=s=>navigator.clipboard.writeText(s).then(()=>console.log('taken'),e=>console.log(e.name));w('a');
+        \\localStorage.setItem('k','v:1');localStorage.b='\u00e92';localStorage.gone=1;delete localStorage.gone</script><script src="/s.js"></script>
+    , "https://page.test/");
+    turn();
+    one.copied(Out.copied, false);
+    try said("= NotAllowedError\n");
+    one.answer(.{ .id = Out.asked, .status = 0, .why = "not allowed" });
+    turn();
+    try said("= Failed to load the script https://page.test/s.js: not allowed\n");
+    try std.testing.expectEqualStrings("1:3:kv:11:2:b\u{e9}2", Out.kept[0..Out.kept_n]);
+    const next = "<script>console.log(localStorage.k,localStorage.length,localStorage.b,sessionStorage.length,localStorage.c);try{localStorage.setItem('x','y'.repeat(5e6))}catch(e){console.log(e.name)}localStorage.c=7</script>";
+    one.restore(Out.kept[0..Out.kept_n], "");
+    try one.load(next, "https://page.test/two");
+    while (one.step()) {}
+    try said("= v:1 2 \u{e9}2 0 undefined\n= QuotaExceededError\n");
+    // What was not given away yet is there all the same; another site has nothing.
+    try one.load(next, "https://page.test/three");
+    while (one.step()) {}
+    try said("= v:1 3 \u{e9}2 0 7\n= QuotaExceededError\n");
+    try one.load(next, "https://other.test/");
+    while (one.step()) {}
+    try said("= undefined 0 undefined 0 undefined\n= QuotaExceededError\n");
+}
+test "files from outside" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<style>body{margin:0}</style><div id=a style="height:100px"></div><input type=file id=f style="display:block;height:50px;width:200px">
+        \\<script>a.ondragover=e=>{e.preventDefault();console.log(e.dataTransfer.types.join(),e.dataTransfer.files.length)};
+        \\a.ondragleave=()=>console.log('left');a.ondrop=e=>{e.preventDefault();const g=e.dataTransfer.files[0];g.text().then(t=>console.log(g.name,g.type,t))};
+        \\f.onchange=()=>console.log('field',f.files[0].name)</script>
+    , "https://page.test/");
+    turn();
+    const files = [_][3][]const u8{.{ "n.txt", "text/plain", "hi" }};
+    try std.testing.expect(one.drag(.over, 10, 10, .{}, &.{}));
+    try said("= Files 0\n");
+    try std.testing.expect(!one.drag(.left, 0, 0, .{}, &.{}));
+    try said("= left\n");
+    try std.testing.expect(!one.drag(.over, 390, 290, .{}, &.{}));
+    try std.testing.expect(one.drag(.drop, 10, 10, .{}, &files));
+    turn();
+    try said("= Files 0\n= n.txt text/plain hi\n");
+    try std.testing.expect(one.drag(.over, 10, 110, .{}, &.{}));
+    try std.testing.expect(one.drag(.drop, 10, 110, .{}, &files));
+    turn();
+    try said("= field n.txt\n");
+}
+test "codes, and an end to the words" {
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load("<p>\u{e9}\u{e9}\u{e9}\u{e9}</p><input autocomplete=one-time-code><input name=otp_code><input name=option><input type=password>", "https://page.test/");
+    turn();
+    const L = struct {
+        var l: [4]things.Thing = undefined;
+        var n: usize = 0;
+        fn add(_: void, t: things.Thing) void {
+            l[n] = t;
+            n += 1;
+        }
+    };
+    const s = try things.listTo(&one, {}, L.add, 5);
+    try std.testing.expect(s.cut);
+    try std.testing.expectEqualStrings("\u{e9}\u{e9}", s.words);
+    try std.testing.expectEqual(@as(usize, 4), L.n);
+    for (L.l, [4]bool{ true, true, false, false }, [4]bool{ true, true, false, true }) |t, code, secret| {
+        try std.testing.expectEqual(code, t.is.code);
+        try std.testing.expectEqual(secret, t.is.secret);
+    }
+    try std.testing.expectEqual(things.Why.secret, (try things.act(&one, L.l[1].n, .type, "123456", false)).why);
+    try std.testing.expectEqual(things.Why.done, (try things.act(&one, L.l[1].n, .type, "123456", true)).why);
 }
 test {
     _ = woff;

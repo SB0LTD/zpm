@@ -766,6 +766,28 @@ pub const Paint = struct {
         if (!(b.node != null and b == p.groundBox())) try p.background(b, q, q, rad, reg, true);
         try p.shadows(b, q, rad, reg, true);
         try p.borders(b, q, rad, reg, b.legend);
+        if (b.kind == .block and b.style.column_rule_s != .none and b.style.column_rule_w > 0 and (b.style.columns > 0 or b.style.column_w.kind == .px)) try p.rules(b, reg);
+    }
+    /// The lines between columns, broken by what lies across them.
+    fn rules(p: *Paint, b: *Box, reg: Region) Oom!void {
+        const s = b.style;
+        const n, const w, const gap = layout.Layout.across(s, b.w - b.edges(0));
+        const color = s.column_rule_c orelse s.color;
+        const end = b.ay + b.h - b.b[2] - b.p[2];
+        var y = b.ay + b.head();
+        var x = b.first;
+        while (true) {
+            while (x) |q| : (x = q.next) if (q.style.spans and q.out == .flow) break;
+            const to = if (x) |q| q.ay else end;
+            var i: f32 = 1;
+            while (to > y and i < n) : (i += 1) {
+                const at_ = b.ax + b.left() + i * (w + gap) - gap / 2 - s.column_rule_w / 2;
+                try p.frame(.{ .x = at_, .y = y, .w = s.column_rule_w, .h = to - y }, @splat(.{ 0, 0 }), .{ 0, 0, 0, s.column_rule_w }, @splat(s.column_rule_s), @splat(color), reg);
+            }
+            const q = x orelse return;
+            y = q.ay + q.h;
+            x = q.next;
+        }
     }
     fn background(p: *Paint, b: *Box, r: Rect, area: Rect, rad: [4][2]f32, reg: Region, words_: bool) Oom!void {
         const s = b.style;

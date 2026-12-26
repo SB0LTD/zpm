@@ -40,7 +40,9 @@ pub const Is = packed struct(u16) {
     sends: bool = false,
     /// The name it gives itself is not what is written on it.
     misnamed: bool = false,
-    _: u4 = 0,
+    /// Takes a code that is good once (then `secret` too).
+    code: bool = false,
+    _: u3 = 0,
 };
 pub const Thing = struct {
     n: u32,
@@ -75,7 +77,8 @@ pub const Down = union(enum(u8)) {
     /// Handles are ones that the page's process got when it was made.
     hello: struct { version: u32 = version, pixels: u64, half: u64, memory: u64, script_ms: u32, w: f32, h: f32, dpr: f32, dark: bool, still: bool },
     font: struct { family: []const u8, weight: f32, italic: bool, index: u32, role: Role, handle: u64, size: u64 },
-    load: struct { source: []const u8, address: []const u8 },
+    /// `kept`, `session`: what `Up.keep` gave last for the site of the address.
+    load: struct { source: []const u8, address: []const u8, kept: []const u8 = "", session: []const u8 = "" },
     size: struct { w: f32, h: f32, dpr: f32 },
     theme: struct { dark: bool, still: bool },
     /// Whether anybody sees it; hidden pages draw nothing.
@@ -102,11 +105,18 @@ pub const Down = union(enum(u8)) {
     /// Ends the script that runs now.
     stop: struct {},
     /// Asks what is on the page; `Up.things` answers.
-    things: struct { id: u32 },
+    /// `most`: so many bytes of words at most.
+    things: struct { id: u32, most: u32 = 400_000 },
     /// Does something with element `n` of the last list; `Up.did` answers.
     /// Key with `n` 0 goes to what has the focus. `agreed`: the person said
     /// yes to a password or a payment.
     act: struct { id: u32, n: u32, how: How, words: []const u8 = "", agreed: bool = false },
+    /// To an `Up.copy` with an id: whether the person's clipboard has it now.
+    copied: struct { id: u32, yes: bool },
+    /// The person holds files over the page: 0 over, 1 gone again, 2 let go.
+    /// Before a 2 each of them comes as `file`, with `last` false. The page
+    /// answers with `Up.drag`.
+    drag: struct { what: u8, x: f32, y: f32, mods: Mods = .{} },
 };
 
 /// From the page to the app.
@@ -121,17 +131,25 @@ pub const Up = union(enum(u8)) {
     cursor: struct { shape: Cursor },
     /// The page waits for a reply.
     dialog: struct { how: Dialog, words: []const u8, value: []const u8 },
-    copy: struct { words: []const u8 },
+    /// `id` 0: nobody waits. Otherwise a script waits for `Down.copied`.
+    copy: struct { words: []const u8, id: u32 = 0 },
     download: struct { name: []const u8, mime: []const u8, bytes: []const u8 },
     pick: struct { many: bool, accept: []const u8 },
     /// Where the pages wants the box for typed words of other scripts.
     caret: struct { x: f32, y: f32, h: f32 },
     loaded: struct {},
     pong: struct { n: u32 },
-    /// `items`: see Things. `words`: what a person can read on the page, with
+    /// `cut`: the words were longer. `items`: see Things. `words`: what a person can read on the page, with
     /// [n] behind each element. `x`, `y`: how far it is scrolled; `tall`: its height.
-    things: struct { id: u32, address: []const u8, title: []const u8, x: f32, y: f32, w: f32, h: f32, tall: f32, words: []const u8, items: []const u8 },
+    things: struct { id: u32, address: []const u8, title: []const u8, x: f32, y: f32, w: f32, h: f32, tall: f32, words: []const u8, items: []const u8, cut: bool = false },
     did: struct { id: u32, why: Why, by: u32 },
+    /// All that a site stored (localStorage, or sessionStorage of this tab),
+    /// up to 5 million characters. It takes the place of what was kept
+    /// before; the next `load` of the site brings it back as it is. It comes
+    /// a quarter of a second after a change, and before `go`.
+    keep: struct { site: []const u8, session: bool, stored: []const u8 },
+    /// Whether the page would take the files, or took them.
+    drag: struct { takes: bool },
 };
 
 /// Reads `Up.things.items`.
@@ -403,6 +421,8 @@ test "frames" {
         .{ .load = .{ .source = "<p>hi", .address = "about:blank" } },
         .{ .mouse = .{ .what = 1, .x = 3.5, .y = -2, .mods = .{ .shift = true } } },
         .{ .stop = .{} },
+        .{ .copied = .{ .id = 3, .yes = true } },
+        .{ .drag = .{ .what = 2, .x = 1, .y = 2 } },
         .{ .act = .{ .id = 4, .n = 7, .how = .set, .words = "Ann" } },
         .{ .font = .{ .family = "arial", .weight = 700, .italic = true, .index = 0, .role = .emoji, .handle = 0x1234, .size = 9 } },
     };

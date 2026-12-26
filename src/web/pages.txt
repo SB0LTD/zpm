@@ -51,3 +51,21 @@ x.globalCompositeOperation='source-over';x.filter='grayscale(1)';x.fillRect(0,0,
 --- a click sets a box past what a library put on it, as React does
 <body><input type=checkbox id=c><script>const P=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked');let seen=c.checked;Object.defineProperty(c,'checked',{configurable:true,get(){return P.get.call(this)},set(v){seen=v;P.set.call(this,v)}});c.onclick=()=>console.log(seen,c.checked);c.click()</script>
 = false true
+--- errors name the line of the page
+<script>window.onerror=(m,f,l)=>{console.log(l);return true}</script><p>
+<script>
+x.y
+</script>
+<script>document.write('<i>\n\n</i>')</script>
+<script>
+q.r
+</script>
+<script type=module>
+a.b
+</script>
+= 3
+= 7
+= 10
+--- what spans all columns lies between them
+<style>body{margin:0}#p{columns:2;column-gap:20px;width:220px;column-rule:2px solid red}#p div{height:10px}#s{column-span:all}</style><div id=p><div id=a></div><div id=b></div><div id=s></div><div id=c></div><div id=d></div></div><script>console.log([a,b,s,c,d].map(n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join(' '),p.offsetHeight)</script>
+= 0,0,100 120,0,100 0,10,220 0,20,100 120,20,100 30

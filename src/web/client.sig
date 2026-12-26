@@ -337,6 +337,14 @@ pub const Client = struct {
     pub fn load(c: *Client, source: []const u8, address: []const u8) bool {
         return c.send(.{ .load = .{ .source = source, .address = address } });
     }
+    /// With what `Up.keep` gave last for the site: of the site, and of the tab.
+    pub fn loadKept(c: *Client, source: []const u8, address: []const u8, kept: []const u8, session: []const u8) bool {
+        return c.send(.{ .load = .{ .source = source, .address = address, .kept = kept, .session = session } });
+    }
+    /// The answer to an `Up.copy` with an id.
+    pub fn copied(c: *Client, id: u32, yes: bool) void {
+        _ = c.send(.{ .copied = .{ .id = id, .yes = yes } });
+    }
     pub fn resize(c: *Client, w: f32, h: f32, dpr: f32) void {
         _ = c.send(.{ .size = .{ .w = w, .h = h, .dpr = dpr } });
     }

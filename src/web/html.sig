@@ -29,6 +29,9 @@ pub const Parser = struct {
     d: *dom.Doc,
     src: []const u8,
     i: usize = 0,
+    /// Line of src[lined].
+    line: i32 = 1,
+    lined: usize = 0,
     /// Where everything goes: the document, or a fragment.
     root: *Node,
     context: ?*Node = null,
@@ -375,9 +378,19 @@ pub const Parser = struct {
     fn start(p: *Parser, t: Start, ns: dom.Namespace) Error!*Node {
         const n = try p.d.element(if (ns == .svg) svgName(t.name) else t.name, ns);
         for (t.attrs) |a| try p.d.setAttr(n, a.name, a.v);
+        // A script tells where its errors are.
+        if (n.tag == .script) n.index = p.lineNow();
         try p.add(n);
         p.push(n);
         return n;
+    }
+    pub fn lineNow(p: *Parser) i32 {
+        const to = @min(p.i, p.src.len);
+        if (to > p.lined) {
+            p.line += @intCast(std.mem.count(u8, p.src[p.lined..to], "\n"));
+            p.lined = to;
+        }
+        return p.line;
     }
     fn text(p: *Parser, s: []const u8) Error!void {
         if (s.len == 0) return;

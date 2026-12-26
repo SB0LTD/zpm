@@ -1371,16 +1371,37 @@ class FormData {
   forEach(f, t) { for (const [k, v] of this.#l) f.call(t, v, k, this); } *entries() { for (const x of this.#l) yield [...x]; } *keys() { for (const x of this.#l) yield x[0]; } *values() { for (const x of this.#l) yield x[1]; } [Symbol.iterator]() { return this.entries(); }
 }
 
-// ── Kept only while the page is shown ──
-const storage = () => {
-  const m = new Map(), size = () => { let n = 0; for (const [k, v] of m) n += k.length + v.length; return n; };
+// ── Storage; the app keeps it ──
+const stores = [];
+const storage = (which) => {
+  const m = new Map();
+  let used = 0;
+  // An entry: length of the name, length of the value, both.
+  for (let s = $.given(which), i = 0; i < s.length;) {
+    const a = s.indexOf(":", i), b = s.indexOf(":", a + 1);
+    if (a < 0 || b < 0) break;
+    const k = b + 1 + +s.slice(i, a), v = k + +s.slice(a + 1, b);
+    if (!(k > b && v >= k && v <= s.length)) break;
+    m.set(s.slice(b + 1, k), s.slice(k, v));
+    used += v - b - 1; i = v;
+  }
+  stores[which] = () => { let s = ""; for (const [k, v] of m) s += `${k.length}:${v.length}:${k}${v}`; return s; };
   const api = {
-    getItem(k) { return m.get(str(k)) ?? null; }, removeItem(k) { m.delete(str(k)); }, clear() { m.clear(); }, key(i) { return [...m.keys()][i] ?? null; },
-    setItem(k, v) { k = str(k); v = str(v); if (v.length > 1e5 && size() + v.length > 5e6) throw new DOMException(`Failed to execute 'setItem' on 'Storage': Setting the value of '${k}' exceeded the quota.`, "QuotaExceededError"); m.set(k, v); },
+    getItem(k) { return m.get(str(k)) ?? null; }, key(i) { return [...m.keys()][i] ?? null; },
+    removeItem(k) { k = str(k); const v = m.get(k); if (v === undefined) return; m.delete(k); used -= k.length + v.length; $.keep(which); },
+    clear() { if (m.size) { m.clear(); used = 0; $.keep(which); } },
+    setItem(k, v) {
+      k = str(k); v = str(v);
+      const was = m.get(k);
+      if (was === v) return;
+      const n = used + v.length + (was === undefined ? k.length : -was.length);
+      if (n > 5e6) throw new DOMException(`Failed to execute 'setItem' on 'Storage': Setting the value of '${k}' exceeded the quota.`, "QuotaExceededError");
+      m.set(k, v); used = n; $.keep(which);
+    },
   };
   Object.setPrototypeOf(api, Storage.prototype);
   return new Proxy(api, {
-    get: (t, k) => (k === "length" ? m.size : typeof k === "symbol" || k in t ? t[k] : m.get(k)), set: (t, k, v) => (api.setItem(k, v), true), deleteProperty: (t, k) => (m.delete(k), true), has: (t, k) => k in t || m.has(k),
+    get: (t, k) => (k === "length" ? m.size : typeof k === "symbol" || k in t ? t[k] : m.get(k)), set: (t, k, v) => (api.setItem(k, v), true), deleteProperty: (t, k) => (api.removeItem(k), true), has: (t, k) => k in t || m.has(k),
     ownKeys: () => [...m.keys()], getOwnPropertyDescriptor: (t, k) => (m.has(k) ? { value: m.get(k), writable: true, enumerable: true, configurable: true } : undefined),
   });
 };
@@ -1485,9 +1506,11 @@ const start = $.now();
 const performance = { now: () => $.now() - start, get timeOrigin() { return Date.now() - this.now(); }, timing: { navigationStart: Date.now() }, mark(name) { const m = { name, entryType: "mark", startTime: this.now(), duration: 0 }; perf.push(m); return m; }, measure(name, a, b) { const t = (k, d) => perf.findLast((x) => x.name === k)?.startTime ?? d, s = t(a, 0), m = { name, entryType: "measure", startTime: s, duration: t(b, this.now()) - s }; perf.push(m); return m; }, getEntriesByName: (n) => perf.filter((x) => x.name === n), getEntriesByType: (t) => perf.filter((x) => x.entryType === t), getEntries: () => perf.slice(), clearMarks() { perf.length = 0; }, clearMeasures() { perf.length = 0; }, memory: { usedJSHeapSize: 0, totalJSHeapSize: 0, jsHeapSizeLimit: 0 }, toJSON() { return {}; } };
 const perf = [];
 const timer = (f, ms, args, every) => $.timer(typeof f === "function" ? (args.length ? () => f.apply(window, args) : f) : () => $.eval(str(f)), +ms || 0, every);
+// The app says whether it took the words.
+const clips = new Map(), clip = (s) => new Promise((ok, no) => { clips.set($.copy(s, true), (yes) => (yes ? ok() : no(new DOMException("Write permission denied.", "NotAllowedError")))); });
 const navigator = {
   userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) sig-web/1.0 Safari/537.36", appName: "Netscape", appVersion: "5.0", platform: "Win32", vendor: "", product: "Gecko", language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, doNotTrack: null, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [],
-  clipboard: { writeText: (s) => { $.copy(str(s)); return Promise.resolve(); }, write: async (l) => { for (const i of l) for (const t of i.types) if (t === "text/plain") $.copy(await (await i.getType(t)).text()); else missing(`Copying ${t}`); }, readText: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")), read: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")) },
+  clipboard: { writeText: (s) => clip(str(s)), write: async (l) => { for (const i of l) for (const t of i.types) if (t === "text/plain") await clip(await (await i.getType(t)).text()); else missing(`Copying ${t}`); }, readText: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")), read: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")) },
   permissions: { query: () => Promise.resolve({ state: "denied", addEventListener() {} }) }, vibrate: () => false, sendBeacon: (u, d) => { fetch(u, { method: "POST", body: d }).catch(() => {}); return true; }, geolocation: { getCurrentPosition(_, no) { missing("Geolocation"); setTimeout(() => no?.({ code: 1, message: "User denied Geolocation" }), 0); }, watchPosition(_, no) { this.getCurrentPosition(_, no); return 0; }, clearWatch() {} }, getGamepads: () => [], userActivation: { isActive: true, hasBeenActive: true },
 };
 class ClipboardItem { #m; constructor(m) { this.#m = m; this.types = Object.keys(m); } async getType(t) { const v = await this.#m[t]; return v instanceof Blob ? v : new Blob([v], { type: t }); } }
@@ -1500,10 +1523,11 @@ const came = (family = "") => new Promise((ok) => { let n = 0; const f = () => n
 class FontFace { constructor(family, src, o = {}) { this.family = family; this.src = src; this.o = o; this.status = "unloaded"; this.loaded = new Promise((ok, no) => { this.ok = ok; this.no = no; }); this.loaded.catch(() => {}); } load() { if (this.status === "unloaded") { this.status = "loading"; const n = $.element("style", 0); n.textContent = `@font-face{font-family:"${this.family}";src:${typeof this.src === "string" ? this.src : `url(data:font/ttf;base64,${$.base64(bytes(this.src))})`};${Object.entries(this.o).map(([k, v]) => `font-${kebab(k)}:${v}`).join(";")}}`; document.head.appendChild(n); came(this.family).then(() => { this.status = "loaded"; this.ok(this); }); } return this.loaded; } }
 const fonts = Object.assign(new EventTarget(), { ready: null, status: "loaded", add(f) { f.load(); return this; }, load: (f) => came(str(f).replace(/^.*\d\S*\s+/, "").split(",")[0]).then(() => []), check: () => !$.fonts(""), forEach() {}, delete() {}, clear() {}, size: 0 });
 Object.defineProperty(fonts, "ready", { get: () => came().then(() => fonts) });
+const bringing = new WeakSet();
 class DataTransfer {
   #m = new Map();
   constructor() { this.dropEffect = "none"; this.effectAllowed = "all"; this.files = $.fixed(FileList.prototype, []); }
-  setData(t, v) { this.#m.set(this.#t(t), str(v)); } getData(t) { return this.#m.get(this.#t(t)) ?? ""; } clearData(t) { t === undefined ? this.#m.clear() : this.#m.delete(this.#t(t)); } get types() { return [...this.#m.keys()]; } get items() { return [...this.#m].map(([type, v]) => ({ kind: "string", type, getAsString: (f) => f(v), getAsFile: () => null })); } setDragImage() {}
+  setData(t, v) { this.#m.set(this.#t(t), str(v)); } getData(t) { return this.#m.get(this.#t(t)) ?? ""; } clearData(t) { t === undefined ? this.#m.clear() : this.#m.delete(this.#t(t)); } get types() { return [...this.#m.keys(), ...(bringing.has(this) ? ["Files"] : [])]; } get items() { return [...[...this.files].map((f) => ({ kind: "file", type: f.type, getAsString() {}, getAsFile: () => f })), ...[...this.#m].map(([type, v]) => ({ kind: "string", type, getAsString: (f) => f(v), getAsFile: () => null }))]; } setDragImage() {}
   #t(t) { t = str(t).toLowerCase(); return t === "text" ? "text/plain" : t === "url" ? "text/uri-list" : t; }
 }
 class MessagePort extends EventTarget { postMessage(d) { const o = this.other; setTimeout(() => fire(o, events.MessageEvent, "message", { data: structuredClone(d) }), 0); } start() {} close() {} }
@@ -1521,7 +1545,7 @@ show({
   NodeList, RadioNodeList, HTMLCollection, HTMLOptionsCollection, HTMLFormControlsCollection, DOMTokenList, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMMatrix, DOMMatrixReadOnly, SVGMatrix: DOMMatrix, WebKitCSSMatrix: DOMMatrix, CSSStyleDeclaration, CSSStyleSheet, CSSRule, StyleSheet: CSSStyleSheet, CSS, MediaQueryList, Animation, Range, Selection,
   MutationObserver, ResizeObserver, IntersectionObserver, customElements, URL, URLSearchParams, webkitURL: URL, Blob, File, FileList, FileReader, TextEncoder, TextDecoder, TextDecoderStream, ReadableStream, TransformStream, btoa, atob, crypto, structuredClone, AbortController, AbortSignal, Headers, Request, Response, fetch, XMLHttpRequest, FormData, Storage,
   CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, OffscreenCanvas, createImageBitmap, AudioContext, webkitAudioContext: AudioContext, performance, navigator, ClipboardItem, WebSocket, EventSource, Worker, Notification, FontFace, DataTransfer, MessageChannel, MessagePort, BroadcastChannel, speechSynthesis: speech, SpeechSynthesisUtterance, history, console,
-  localStorage: storage(), sessionStorage: storage(),
+  localStorage: storage(0), sessionStorage: storage(1),
   Image: function Image(w, h) { const i = $.element("img", 0); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
   Audio: function Audio(s) { const a = $.element("audio", 0); if (s !== undefined) a.src = s; return a; },
   Option: function Option(t = "", v, d, s) { const o = $.element("option", 0); o.textContent = t; if (v !== undefined) o.value = v; if (d) o.setAttribute("selected", ""); if (s) o.selected = true; return o; },
@@ -1549,7 +1573,7 @@ Object.defineProperty(window, "document", { get: () => document, enumerable: tru
 
 // ── Said by the engine ──
 const mouse = { button: 0, buttons: 0 };
-let drag = null, down = null;
+let drag = null, down = null, held = null;
 const at2 = (x, y, m, o) => ({ bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, ctrlKey: !!(m & 1), shiftKey: !!(m & 2), altKey: !!(m & 4), metaKey: !!(m & 8), ...o });
 let last = [0, 0], lastOver = null;
 const pair = (t, name, o, pointer = "pointer" + name, mouse_ = "mouse" + name) => { const a = fire(t, PointerEvent, pointer, { ...o, pressure: o.buttons ? 0.5 : 0 }); return fire(t, MouseEvent, mouse_, o) && a; };
@@ -1561,7 +1585,7 @@ const over = (n, o) => {
   if (was) { pair(was, "out", { ...o, relatedTarget: n }); for (const x of a) if (!same.has(x)) pair(x, "leave", { ...o, bubbles: false, cancelable: false, relatedTarget: n }); }
   if (n) { pair(n, "over", { ...o, relatedTarget: was }); for (const x of b.reverse()) if (!same.has(x)) pair(x, "enter", { ...o, bubbles: false, cancelable: false, relatedTarget: was }); }
 };
-const dragging = (type, t, o, may = true) => fire(t, DragEvent, type, { ...o, cancelable: may, dataTransfer: drag.data });
+const dragging = (type, t, o, may = true) => fire(t, DragEvent, type, { ...o, cancelable: may, dataTransfer: (drag ?? held).data });
 return {
   classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, Node, Element, CharacterData, CanvasRenderingContext2D, CSSStyleDeclaration, change,
   /** kind: 0 move, 1 down, 2 up, 3 click, 4 double click, 5 right click, 6 left the window; true: the page did not object. */
@@ -1609,6 +1633,20 @@ return {
     if (!what && go && key === "Escape") { for (const p of [...pop]) if (p.popover !== "manual") p.hidePopover(); const d = $.all(document, "dialog[open]").filter((d) => $.isModal(d)).at(-1); if (d && simple(d, "cancel", { cancelable: true })) d.close(); }
     return go;
   },
+  /** Files from outside. what: 0 over the page, 1 gone, 2 let go; true: the page takes them there. */
+  drop(what, n, x, y, m, l) {
+    const o = at2(x, y, m, {});
+    if (drag) return false;
+    if (!n) { if (held?.over?.isConnected) dragging("dragleave", held.over, o, false); held = null; return false; }
+    if (!held) { held = { data: new DataTransfer(), over: null }; bringing.add(held.data); }
+    if (held.over !== n) { if (held.over?.isConnected) dragging("dragleave", held.over, { ...o, relatedTarget: n }, false); held.over = n; dragging("dragenter", n, o); }
+    held.data.dropEffect = "copy";
+    const ok = !dragging("dragover", n, o);
+    if (what === 0) return ok;
+    if (ok) { held.data.files = $.fixed(FileList.prototype, l.map(([name, type, b]) => new File([b], name, { type }))); dragging("drop", n, o); } else dragging("dragleave", n, o, false);
+    held = null;
+    return ok;
+  },
   input(n, before, type, data) { return fire(n, InputEvent, before ? "beforeinput" : "input", { bubbles: true, cancelable: before, composed: true, inputType: type, data }); },
   changed: (n) => simple(n, "change", { bubbles: true }), both: changed,
   focus(out, into) { if (out) { fire(out, FocusEvent, "blur", { relatedTarget: into }); fire(out, FocusEvent, "focusout", { bubbles: true, relatedTarget: into }); } if (into) { fire(into, FocusEvent, "focus", { relatedTarget: out }); fire(into, FocusEvent, "focusin", { bubbles: true, relatedTarget: out }); } },
@@ -1623,6 +1661,8 @@ return {
   blob: (u) => blobs.get(u)?.[B] ?? null, toHash,
   files(n, l) { n.files = $.fixed(FileList.prototype, l.map(([name, type, b]) => new File([b], name, { type }))); changed(n); },
   paste(n, text) { const d = new DataTransfer(); d.setData("text", text); return fire(n, events.ClipboardEvent, "paste", { bubbles: true, cancelable: true, clipboardData: d }); },
+  copied(id, yes) { const f = clips.get(id); clips.delete(id); f?.(yes); },
+  stored: (which) => stores[which](),
   copy(n, cut) { const d = new DataTransfer(); return fire(n, events.ClipboardEvent, cut ? "cut" : "copy", { bubbles: true, cancelable: true, clipboardData: d }) ? null : d.getData("text"); },
 };
 })

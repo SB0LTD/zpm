@@ -49,10 +49,14 @@ pub const Outside = struct {
     cursor: *const fn (ctx: ?*anyopaque, c: st.Cursor) void,
     /// Waits for the person. null: cancelled.
     dialog: *const fn (ctx: ?*anyopaque, how: Dialog, words: []const u8, value: []const u8, out: []u8) ?[]const u8,
-    copy: *const fn (ctx: ?*anyopaque, words: []const u8) void,
+    /// `id` 0: nobody waits; otherwise `copied` says whether it was done.
+    copy: *const fn (ctx: ?*anyopaque, id: u32, words: []const u8) void,
     download: *const fn (ctx: ?*anyopaque, name: []const u8, mime: []const u8, bytes: []const u8) void,
     /// The person shall choose files for a field; `chosen` takes them.
     pick: *const fn (ctx: ?*anyopaque, many: bool, accept: []const u8) void,
+    /// What a site stored, all of it: to be given back with `restore`.
+    /// `session`: only for as long as the tab is there.
+    keep: *const fn (ctx: ?*anyopaque, site: []const u8, session: bool, stored: []const u8) void,
     /// Milliseconds: since 1970, and of a clock that only goes on.
     wall: *const fn (ctx: ?*anyopaque) f64,
     mono: *const fn (ctx: ?*anyopaque) f64,
@@ -72,7 +76,7 @@ pub const Options = struct {
 };
 
 /// Functions of web.js that the engine calls.
-pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, toHash };
+pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, toHash };
 
 const Timer = struct { id: u32, due: f64, every: f64, f: Value, depth: u8 };
 const Raf = struct { id: u32, f: Value };
@@ -81,7 +85,7 @@ const Want = struct { id: u32, for_: union(enum) { free, call: Value, script: *N
 const Text = struct { url: []const u8, words: []const u8 = "", state: enum { loading, ready, failed } = .loading, media: []const u8 = "" };
 const Pic = struct { url: []const u8, m: Media = .{} };
 const Font = struct { url: []const u8, family: []const u8, state: enum { away, loading, done } = .away, weight: f32, italic: bool, id: usize };
-const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, jsx: bool = false, joined: bool = false };
+const Module = struct { url: []const u8, obj: Value = Value.undef, state: enum { loading, ready, failed } = .loading, jsx: bool = false, joined: bool = false, line: u32 = 1 };
 const Script = struct { node: *Node, how: enum { now, later, any, module }, state: enum { waiting, ready, failed } = .waiting, src: []const u8 = "", name: []const u8 = "", mod: u32 = 0 };
 const Entry = struct { from: []const u8, to: []const u8 };
 pub const Spot = struct { n: ?*Node = null, at: u32 = 0 };
@@ -144,6 +148,12 @@ pub const Page = struct {
     imports: js.heap.List(Entry) = .{},
     pixels: js.heap.List([]u8) = .{},
     next_id: u32 = 1,
+    /// Whose storage it is; empty: nobody's, nothing is kept.
+    site: []const u8 = "",
+    /// Storage of the site and of the tab, for the start of a page.
+    given: [2][]const u8 = @splat(""),
+    /// When it goes outside.
+    keep_at: [2]f64 = @splat(std.math.inf(f64)),
     custom: bool = false,
 
     now: f64 = 0,
@@ -233,24 +243,60 @@ pub const Page = struct {
         p.paint.drawing = drawing.paintBox;
     }
 
+    /// What `keep` gave for the site, for the page that `load` begins next:
+    /// it must stay where it is until then.
+    pub fn restore(p: *Page, site: []const u8, session: []const u8) void {
+        p.given = .{ site, session };
+    }
+    /// Gives changed storage to the outside. Not for every change: a script
+    /// may store a hundred things in a row.
+    /// `staying`: the next page is of the same site and begins with it.
+    pub fn keepStored(p: *Page, when: enum { due, now, staying }) void {
+        for (&p.keep_at, 0..) |*at_, i| {
+            if (at_.* == std.math.inf(f64) or when == .due and p.now < at_.*) continue;
+            at_.* = std.math.inf(f64);
+            const v0 = p.call(.stored, &.{Value.int(@intCast(i))}) orelse continue;
+            const c = (p.vm.toFlat(v0) catch continue).chars();
+            const mark = p.work.used;
+            const b = p.work.alloc(u8, c.len() * 3) catch continue;
+            const s = js.strings.toUtf8(c, b);
+            p.out.keep(p.out.ctx, p.site, i == 1, s);
+            if (when == .staying) p.given[i] = s else p.work.used = mark;
+        }
+    }
+    /// Scheme, host and port of an address of the web.
+    fn siteOf(p: *Page, a: []const u8) Oom![]const u8 {
+        const u = url.cut(a) orelse return "";
+        if (!std.mem.eql(u8, u.protocol, "http:") and !std.mem.eql(u8, u.protocol, "https:")) return "";
+        const b = try p.mem.alloc(u8, a.len + 2);
+        return std.fmt.bufPrint(b, "{s}//{s}", .{ u.protocol, a[u.host_from..u.host_end] }) catch "";
+    }
     /// Shows a document. What was there before is gone.
     pub fn load(p: *Page, src: []const u8, address: []const u8) error{ OutOfMemory, Broken }!void {
         if (p.parser != null) {
             const o = p.opt;
             const out = p.out;
+            p.vm.enter();
+            const same = p.site.len > 0 and std.mem.eql(u8, p.site, p.siteOf(address) catch "");
+            const mark = p.work.used;
+            p.keepStored(if (same) .staying else .now);
             p.vm.deinit();
             for ([_]*Arena{ &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
             // Fonts, the glyphs made from them and the regions stay.
             const n_fonts = p.own_fonts;
-            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus };
+            const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given };
             inline for (@typeInfo(Page).@"struct".field_names) |f| {
                 if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "parser_space")) continue;
                 resetField(p, f);
             }
             p.opt = o;
             p.out = out;
-            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus = keep;
+            p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given = keep;
             p.mem.reset();
+            if (same) for (&p.given) |*g| {
+                g.* = try p.mem.dupe(g.*);
+            };
+            p.work.used = mark;
             if (p.text.n_fonts != n_fonts) p.text.cut(n_fonts);
             try p.start();
         }
@@ -260,6 +306,8 @@ pub const Page = struct {
         p.first_wait = p.now;
         p.url = try p.mem.dupe(address);
         p.base = p.url;
+        p.site = try p.siteOf(p.url);
+        defer p.given = @splat("");
         p.vm.heap.hold += 1;
         bind.install(p) catch |e| {
             p.vm.heap.hold -= 1;
@@ -400,8 +448,12 @@ pub const Page = struct {
             const s = p.mem.alloc(u8, q.src.len - q.i + words.len) catch return p.vm.outOfMemory();
             @memcpy(s[0..words.len], words);
             @memcpy(s[words.len..], q.src[q.i..]);
+            // (its lines are not lines of the page)
+            _ = q.lineNow();
+            q.line -= @intCast(std.mem.count(u8, words, "\n"));
             q.src = s;
             q.i = 0;
+            q.lined = 0;
             return;
         }
         // It comes after all of the page: it takes its place.
@@ -751,7 +803,10 @@ pub const Page = struct {
     }
     fn missed(p: *Page, what: []const u8, address: []const u8, a: Answer) void {
         var b: [800]u8 = undefined;
-        p.say(.@"error", std.fmt.bufPrint(&b, "Failed to load the {s} {s}: {s} {d}", .{ what, address[0..@min(address.len, 400)], a.why[0..@min(200, a.why.len)], a.status }) catch "Failed to load something");
+        var sb: [10]u8 = undefined;
+        const status = if (a.status > 0) std.fmt.bufPrint(&sb, "{d}", .{a.status}) catch "" else "";
+        const why = a.why[0..@min(200, a.why.len)];
+        p.say(.@"error", std.fmt.bufPrint(&b, "Failed to load the {s} {s}: {s}{s}{s}", .{ what, address[0..@min(address.len, 400)], why, if (why.len > 0 and status.len > 0) " " else "", status }) catch "Failed to load something");
     }
     pub fn simple(p: *Page, n: ?*Node, name: []const u8, bubbles: bool) void {
         _ = p.call(.simple, &.{ if (n) |x| x.value() else Value.nil, p.vm.str(name) catch return, Value.boolean(bubbles), Value.boolean(false) });
@@ -1279,7 +1334,7 @@ pub const Page = struct {
         }
         if (module_) {
             const inline_ = src == null;
-            const i = p.mods.add(&p.mem, .{ .url = s.name, .jsx = jsx }) catch return p.vm.outOfMemory();
+            const i = p.mods.add(&p.mem, .{ .url = s.name, .jsx = jsx, .line = if (inline_) @intCast(@max(1, n.index)) else 1 }) catch return p.vm.outOfMemory();
             if (inline_) {
                 p.moduleCame(i, s.src);
                 s.mod = i;
@@ -1381,7 +1436,7 @@ pub const Page = struct {
     fn moduleCame(p: *Page, i: u32, src: []const u8) void {
         const vm = &p.vm;
         const jsx = p.mods.items[i].jsx;
-        const o = js.module.compile(vm, src, p.mods.items[i].url, 1, jsx) catch |e| {
+        const o = js.module.compile(vm, src, p.mods.items[i].url, p.mods.items[i].line, jsx) catch |e| {
             p.mods.items[i].state = .failed;
             return p.fail(e);
         };
@@ -1582,6 +1637,7 @@ pub const Page = struct {
     pub fn step(p: *Page) bool {
         p.vm.enter();
         p.now = p.out.mono(p.out.ctx);
+        p.keepStored(.due);
         if (!p.parsed) return p.parse();
         p.dueTimers();
         if (!p.loaded) p.finishLoad();
@@ -1684,6 +1740,9 @@ pub const Page = struct {
         const now = p.out.mono(p.out.ctx);
         var w: ?f64 = null;
         for (p.timers.slice()) |x| w = @min(w orelse 1e12, @max(0, x.due - now));
+        for (p.keep_at) |t| if (t < std.math.inf(f64)) {
+            w = @min(w orelse 1e12, @max(0, t - now));
+        };
         if (p.caretShown()) w = @min(w orelse 1e12, @max(0, p.blink + 500 - now));
         if (p.bubble) |b| w = @min(w orelse 1e12, @max(0, b.until - now));
         for (p.pics.slice()) |q| if (q.m.movie) |x| if (q.m.seen) {
@@ -2861,11 +2920,11 @@ pub const Page = struct {
         // The page may give its own words.
         if (r) |x| if (x.isString()) {
             const c = (p.vm.toFlat(x) catch return).chars();
-            return p.out.copy(p.out.ctx, js.strings.toUtf8(c, p.work.alloc(u8, c.len() * 3) catch return));
+            return p.out.copy(p.out.ctx, 0, js.strings.toUtf8(c, p.work.alloc(u8, c.len() * 3) catch return));
         };
         const t = p.markedText();
         if (t.len == 0) return;
-        p.out.copy(p.out.ctx, t);
+        p.out.copy(p.out.ctx, 0, t);
         if (cut) if (p.cas.state.focus) |f| {
             if (forms.isText(f)) p.replace(f, "", "deleteByCut") else if (editRoot(f)) |e| p.edit(e, "", "deleteByCut");
         };
@@ -3419,7 +3478,32 @@ pub const Page = struct {
         defer p.end();
         p.chosenIn(n, list) catch |e| p.fail(e);
     }
-    fn chosenIn(p: *Page, n: *Node, list: []const [3][]const u8) Error!void {
+    /// Whether the words of `copy` with this id were taken.
+    pub fn copied(p: *Page, id: u32, yes: bool) void {
+        _ = p.call(.copied, &.{ Value.count(id), Value.boolean(yes) });
+    }
+    pub const Drag = enum(u8) { over, left, drop };
+    /// Files from outside are held over the page or let go; only then it gets
+    /// them. Whether it takes them there.
+    pub fn drag(p: *Page, what: Drag, x: f32, y: f32, m: Mods, list: []const [3][]const u8) bool {
+        p.vm.enter();
+        p.now = p.out.mono(p.out.ctx);
+        p.begin();
+        defer p.end();
+        const n = if (what == .left) null else p.at(x, y);
+        const at_ = [_]Value{ if (n) |q| q.value() else Value.nil, Value.num(x), Value.num(y), modsOf(m) };
+        const r = p.call(.drop, &.{ Value.count(@intFromEnum(what)), at_[0], at_[1], at_[2], at_[3], if (what == .drop) Value.obj(p.filesOf(list) catch |e| {
+            p.fail(e);
+            return false;
+        }) else Value.nil }) orelse return false;
+        if (r.truthy()) return true;
+        // A field for files takes them by itself.
+        const f = n orelse return false;
+        if (!f.isEl(.input) or forms.typeOf(f) != .file or css.isDisabled(f)) return false;
+        if (what == .drop and list.len > 0) p.chosenIn(f, if (f.has("multiple")) list else list[0..1]) catch |e| p.fail(e);
+        return true;
+    }
+    fn filesOf(p: *Page, list: []const [3][]const u8) Error!*Object {
         const vm = &p.vm;
         const all = try vm.newArray(0);
         for (list) |f| {
@@ -3427,6 +3511,11 @@ pub const Page = struct {
             @memcpy(js.object.typedBytes(b), f[2]);
             try js.object.append(vm, all, Value.obj(try vm.arrayOf(&.{ try vm.str(f[0]), try vm.str(f[1]), Value.obj(b) })));
         }
+        return all;
+    }
+    fn chosenIn(p: *Page, n: *Node, list: []const [3][]const u8) Error!void {
+        const vm = &p.vm;
+        const all = try p.filesOf(list);
         if (list.len == 1) n.data = try js.strings.utf8(vm, list[0][0]) else {
             var b: [40]u8 = undefined;
             n.data = try js.strings.utf8(vm, std.fmt.bufPrint(&b, "{d} files", .{list.len}) catch "");
