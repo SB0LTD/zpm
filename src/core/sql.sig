@@ -22204,7 +22204,8 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObjectGone(slot, .routine, index, snap);
+            // The routine keeps its OID, comment, TRANSFORM and SUPPORT.
+            try self.dropObject(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -25733,6 +25734,88 @@ pub fn Database(comptime config: Config) type {
                 self.noteCascade("transform {s}", .{described});
                 try self.dropTransformAt(slot, index, true, snap);
             }
+        }
+
+        /// interpret_func_support: the function of one internal argument
+        /// SUPPORT names.
+        noinline fn supportFunction(self: *Self, wanted: *const R.OperatorName, snap: Snapshot) Error!u32 {
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = try self.routineSearch(wanted.has_schema, wanted.schema, snap, &path);
+            const name = wanted.name.slice();
+            const found: struct { oid: u32, result: u32 } = for (path[0..path_len]) |namespace| {
+                if (self.objects.findRoutine(namespace, name, &.{catalog_module.internal_type_oid}, snap)) |index|
+                    break .{ .oid = self.objects.routines[index].oid, .result = self.objects.routines[index].return_oid };
+                if (namespace != catalog_module.catalog_namespace) continue;
+                const callback = for (&catalog_module.builtin_callbacks) |*entry| {
+                    if (entry.args.len == 1 and entry.args[0] == catalog_module.internal_type_oid and types.same(entry.name, name)) break entry;
+                } else continue;
+                break .{ .oid = callback.oid, .result = callback.result };
+            } else return self.raiseWith(error.UndefinedFunction).message("function {s}{s}{s}(internal) does not exist", .{ wanted.schema.slice(), if (wanted.has_schema) "." else "", name }).raise();
+            if (found.result != catalog_module.internal_type_oid) return self.raiseWith(error.InvalidObjectDefinition)
+                .message("support function {s}{s}{s} must return type internal", .{ wanted.schema.slice(), if (wanted.has_schema) "." else "", name }).raise();
+            if (!self.privilegedRole(snap)) return self.denied("must be superuser to specify a support function", .{});
+            return found.oid;
+        }
+
+        /// A routine's prosupport (0: none).
+        fn routineSupport(self: *const Self, oid: u32, snap: Snapshot) u32 {
+            const key: O.Object = .{ .kind = .routine_support, .target = oid };
+            return self.catalog_objects.items[self.catalog_objects.findKey(&key, snap) orelse return 0].grantee;
+        }
+
+        /// generate_function_name: qualified when the search path does not
+        /// find it.
+        fn writeSupportName(self: *const Self, oid: u32, writer: *CatalogTextWriter) void {
+            const snap = self.seq_snap;
+            const index = self.objects.routineByOid(oid, snap) orelse {
+                for (&catalog_module.builtin_callbacks) |*entry| if (entry.oid == oid) writer.ident(entry.name);
+                return;
+            };
+            const routine = &self.objects.routines[index];
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = self.routinePath(snap, &path);
+            const visible = for (path[0..path_len]) |namespace| {
+                if (self.objects.findRoutine(namespace, routine.name.slice(), routine.args(), snap)) |found| break found == index;
+            } else false;
+            if (!visible) {
+                writer.ident(self.namespaceName(routine.namespace));
+                writer.add(".");
+            }
+            writer.ident(routine.name.slice());
+        }
+
+        fn storeSupport(self: *Self, slot: u16, oid: u32, support: u32, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .routine_support, .target = oid, .grantee = support };
+            const existing = self.catalog_objects.findKey(&object, snap);
+            if ((if (existing) |index| self.catalog_objects.items[index].grantee else 0) == support) return;
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| if (self.catalog_objects.items[index].xmax.epoch == 0) self.objectDelete(slot, index, snap);
+            if (support != 0) _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
+        /// DROP FUNCTION of a support function: 2BP01 for the functions it
+        /// supports, or they go with it.
+        noinline fn dropSupported(self: *Self, slot: u16, routine: *const RC.Routine, cascade: bool, snap: Snapshot) Error!void {
+            const oid = routine.oid;
+            var lines: usize = 0;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .routine_support or o.grantee != oid or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                const position = self.objects.routineByOid(o.target, snap) orelse continue;
+                var signature: [2 * type_text_bytes]u8 = undefined;
+                var writer: ContextWriter = .{ .out = &signature };
+                self.writeRoutineSignature(&writer, position);
+                if (cascade) {
+                    self.noteCascade("function {s}", .{signature[0..writer.len]});
+                    try self.dropRoutineAt(slot, position, snap);
+                    continue;
+                }
+                var text: [2 * type_text_bytes]u8 = undefined;
+                const label = self.procedureText(routine, &text);
+                if (lines == 0) _ = self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{label})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                self.dependentLine(&lines, "function {s} depends on function {s}", .{ signature[0..writer.len], label });
+            }
+            if (lines != 0) return error.DependentObjects;
         }
 
         /// CREATE FUNCTION ... TRANSFORM FOR TYPE: each type's element type
@@ -30575,13 +30658,19 @@ pub fn Database(comptime config: Config) type {
                     }
                     if (transform_at != 0) writer.add("\n");
                     writer.add(" LANGUAGE ");
-                    writer.add(if (routine.language == 0) "sql" else "plpgsql");
+                    writer.add(if (routine.language == 0) "sql" else if (routine.language == R.internal_language) "internal" else "plpgsql");
                     writer.add("\n");
                     const options = writer.len;
                     if (routine.volatility == 'i') writer.add(" IMMUTABLE") else if (routine.volatility == 's') writer.add(" STABLE");
+                    if (routine.parallel != 0) writer.add(if (routine.parallel == 2) " PARALLEL SAFE" else " PARALLEL RESTRICTED");
                     if (routine.strict) writer.add(" STRICT");
                     if (routine.security_definer) writer.add(" SECURITY DEFINER");
                     if (routine.leakproof) writer.add(" LEAKPROOF");
+                    const support = self.routineSupport(routine.oid, self.seq_snap);
+                    if (support != 0) {
+                        writer.add(" SUPPORT ");
+                        self.writeSupportName(support, &writer);
+                    }
                     if (routine.retset) writer.add(" ROWS 1000");
                     if (writer.len != options) {
                         // ROWS 1000 is the default for set-returning functions.
@@ -53461,6 +53550,7 @@ pub fn Database(comptime config: Config) type {
             const language_oid = if (definition.language == 1) CO.language_plpgsql else CO.language_sql;
             if (!self.languageUsage(self.session.role, language_oid, language_view)) return self.denied("permission denied for language {s}", .{languageName(language_oid)});
             if (definition.transform_count != 0) try self.storeTransforms(slot, source, definition, language_oid, 0, language_view);
+            const support = if (definition.support) |*wanted| try self.supportFunction(wanted, language_view) else 0;
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
@@ -53537,6 +53627,7 @@ pub fn Database(comptime config: Config) type {
             item.acl = acl;
             self.createdObject(slot, .routine, index, snap);
             if (definition.transform_count != 0 or (existing != null and self.routineTransforms(oid, snap).len != 0)) try self.storeTransforms(slot, source, definition, language_oid, oid, snap);
+            if (support != 0 or existing != null) try self.storeSupport(slot, oid, support, snap);
             // ProcedureCreate validates after the row is in (CCI): a body
             // may call the routine itself (round 2, routines lane). A
             // failure undoes the statement.
@@ -53585,7 +53676,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .parallel = definition.parallel, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -54715,7 +54806,8 @@ pub fn Database(comptime config: Config) type {
             try acl.assignGraph(graph);
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObjectGone(slot, .routine, index, snap);
+            // The routine keeps its OID, comment, TRANSFORM and SUPPORT.
+            try self.dropObject(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].acl = acl;
             self.createdObject(slot, .routine, next, snap);
@@ -54751,7 +54843,8 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObjectGone(slot, .routine, index, snap);
+            // The routine keeps its OID, comment, TRANSFORM and SUPPORT.
+            try self.dropObject(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -54800,6 +54893,7 @@ pub fn Database(comptime config: Config) type {
                         if (leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
                         updated.leakproof = leakproof;
                     }
+                    if (change.parallel) |parallel| updated.parallel = parallel;
                     if (change.reset_all) {
                         updated.setting_count = 0;
                         updated.settings_len = 0;
@@ -54824,11 +54918,14 @@ pub fn Database(comptime config: Config) type {
                     }
                 },
             }
+            const support = if (change.support) |*name| try self.supportFunction(name, snap) else 0;
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObjectGone(slot, .routine, index, snap);
+            // The routine keeps its OID, comment, TRANSFORM and SUPPORT.
+            try self.dropObject(slot, .routine, index, snap);
             self.objects.routines[next] = updated;
             self.createdObject(slot, .routine, next, snap);
+            if (support != 0) try self.storeSupport(slot, updated.oid, support, snap);
         }
 
         /// Drops setting `name` from a routine's proconfig list.
@@ -54875,6 +54972,7 @@ pub fn Database(comptime config: Config) type {
                 var label: [2 * type_text_bytes + 16]u8 = undefined;
                 try self.dropTransformsOf(slot, routine.oid, std.fmt.bufPrint(&label, "function {s}", .{self.procedureText(routine, &text)}) catch "function", drop.cascade, snap);
             }
+            try self.dropSupported(slot, routine, drop.cascade, snap);
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
@@ -64700,7 +64798,7 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_proc, pg_trigger, pg_rewrite and pg_rules rows.
         fn procRow(sink: *X.RowSink, base: *const [13]Cell) Error!void {
-            return procRowWith(sink, base, false, false, .null_value, null, "");
+            return procRowWith(sink, base, false, false, .null_value, null, "", 0);
         }
 
         /// An array cell of `element` values.
@@ -64715,7 +64813,7 @@ pub fn Database(comptime config: Config) type {
         /// proallargtypes / proargmodes / proargnames / provariadic of a
         /// user routine, in declaration order (NULL when every parameter
         /// is an unnamed or plain IN one, as in PostgreSQL).
-        const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0, transforms: Cell = .null_value };
+        const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0, transforms: Cell = .null_value, parallel: u8 = 'u', support: u32 = 0 };
 
         noinline fn procParameters(routine: *const RC.Routine, types_text: *V.Text, modes_text: *V.Text, names_text: *V.Text) Error!ProcParameters {
             var out: ProcParameters = .{ .defaults = @intCast(routine.default_count) };
@@ -64750,11 +64848,13 @@ pub fn Database(comptime config: Config) type {
         /// A user routine's row also reports RETURNS SETOF (proretset,
         /// prorows 1000), SECURITY DEFINER (B11 wave 4) and its SET clauses
         /// (proconfig, wave 5).
-        noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine, transforms: []const u8) Error!void {
+        noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine, transforms: []const u8, support: u32) Error!void {
             var all_types: V.Text = .{};
             var modes: V.Text = .{};
             var names: V.Text = .{};
             var parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            if (routine) |item| parameters.parallel = RC.parallel_letters[item.parallel];
+            parameters.support = support;
             var transform_text: V.Text = .{};
             if (transforms.len != 0) {
                 var cells: [R.transform_capacity]Cell = undefined;
@@ -64789,7 +64889,7 @@ pub fn Database(comptime config: Config) type {
             // proleakproof is pg_proc.dat's.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
-                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), parameters.transforms, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
+                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), parameters.transforms, .{ .pg_internal_char = parameters.parallel }, .{ .regproc = parameters.support } };
             try sink.add(&cells);
         }
 
@@ -64825,7 +64925,7 @@ pub fn Database(comptime config: Config) type {
                 };
                 if (callback.outs.len != 0 or callback.names.len != 0) {
                     try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names, callback.retset);
-                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null, "");
+                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null, "", 0);
             }
         }
 
@@ -64952,7 +65052,7 @@ pub fn Database(comptime config: Config) type {
                 const aggregate = routine.kind == 'a';
                 const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else if (regressNative(routine.language)) c_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine, if (sink.referencesColumn(20)) self.routineTransforms(routine.oid, snapshot) else "");
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine, if (sink.referencesColumn(20)) self.routineTransforms(routine.oid, snapshot) else "", if (sink.referencesColumn(22)) self.routineSupport(routine.oid, snapshot) else 0);
             }
         }
 

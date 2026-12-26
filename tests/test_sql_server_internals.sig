@@ -574,6 +574,37 @@ fn routines() !void {
     try expect("SELECT array_length(proallargtypes, 1), array_length(proargmodes, 1), proargnames[1], proargnames[18] FROM pg_proc WHERE proname = 'pg_control_checkpoint'", "18|18|checkpoint_lsn|checkpoint_time");
 }
 
+/// PARALLEL and SUPPORT of a routine (pg_proc.proparallel, prosupport).
+fn supported() !void {
+    try run("CREATE FUNCTION my_int_eq(int, int) RETURNS bool LANGUAGE internal STRICT IMMUTABLE PARALLEL SAFE AS $$int4eq$$");
+    try run("CREATE FUNCTION sup(internal) RETURNS internal LANGUAGE internal STRICT AS $$now$$");
+    try run("CREATE FUNCTION not_sup(internal) RETURNS int LANGUAGE internal STRICT AS $$pg_backend_pid$$");
+    const state = "SELECT proname, proparallel, prosupport::text FROM pg_proc WHERE proname IN ('my_int_eq', 'my_gen_series') ORDER BY 1";
+    try expect(state, "my_int_eq|s|-");
+    try run("COMMENT ON FUNCTION my_int_eq(int, int) IS 'kept'");
+    try run("ALTER FUNCTION my_int_eq(int, int) SUPPORT sup");
+    try expect(state, "my_int_eq|s|sup");
+    try run("CREATE FUNCTION my_gen_series(int, int) RETURNS SETOF integer LANGUAGE internal STRICT IMMUTABLE PARALLEL RESTRICTED AS $$generate_series_int4$$ SUPPORT sup");
+    try expect(state, "my_gen_series|r|sup;my_int_eq|s|sup");
+    try expect("SELECT my_int_eq(42, 42), array(SELECT g FROM my_gen_series(1, 4) g)::text", "t|{1,2,3,4}");
+    try expect("SELECT pg_get_functiondef('my_gen_series'::regproc)", "CREATE OR REPLACE FUNCTION public.my_gen_series(integer, integer)\n RETURNS SETOF integer\n LANGUAGE internal\n IMMUTABLE PARALLEL RESTRICTED STRICT SUPPORT sup\nAS $function$generate_series_int4$function$\n");
+    try run("ALTER FUNCTION my_int_eq(int, int) PARALLEL UNSAFE COST 5");
+    try sameState(&.{ state, "SELECT obj_description('my_int_eq'::regproc, 'pg_proc')" });
+    try expect(state, "my_gen_series|r|sup;my_int_eq|u|sup");
+    try expect("SELECT obj_description('my_int_eq'::regproc, 'pg_proc')", "kept");
+    try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT nothere", error.UndefinedFunction, "function nothere(internal) does not exist", "");
+    try refuses("ALTER FUNCTION my_int_eq(int, int) SUPPORT not_sup", error.InvalidObjectDefinition, "support function not_sup must return type internal", "");
+    try refuses("DROP FUNCTION sup(internal)", error.DependentObjects, "cannot drop function sup(internal) because other objects depend on it", "function my_int_eq(integer,integer) depends on function sup(internal)\nfunction my_gen_series(integer,integer) depends on function sup(internal)");
+    // CREATE OR REPLACE without the clauses takes both defaults.
+    try run("CREATE OR REPLACE FUNCTION my_int_eq(int, int) RETURNS bool LANGUAGE internal STRICT IMMUTABLE AS $$int4eq$$");
+    try sameState(&.{state});
+    try expect(state, "my_gen_series|r|sup;my_int_eq|u|-");
+    try run("DROP FUNCTION sup(internal) CASCADE");
+    try sameState(&.{state});
+    try expect(state, "my_int_eq|u|-");
+    try run("DROP FUNCTION my_int_eq(int, int), not_sup(internal)");
+}
+
 /// ALTER INDEX ... SET STATISTICS and ANALYZE of index expressions; what a
 /// REINDEX may not do to itself; TOAST relations of the catalogs.
 fn indexState() !void {
@@ -633,6 +664,7 @@ pub fn main() !void {
     try replicationOrigins();
     try toasted();
     try routines();
+    try supported();
     try reindexed();
     try indexState();
     std.debug.print("{{\"suite\":\"sql_server_internals\",\"pass\":true,\"assertions\":{d},\"records_replayed\":{d}}}\n", .{ assertions, records_applied });

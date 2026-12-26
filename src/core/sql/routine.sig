@@ -163,6 +163,9 @@ pub fn Routines(comptime config: types.Config) type {
             security_definer: bool = false,
             /// [NOT] LEAKPROOF (proleakproof; round 4, ddl lane).
             leakproof: bool = false,
+            /// PARALLEL (Routine.parallel) and SUPPORT.
+            parallel: u8 = 0,
+            support: ?OperatorName = null,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
             /// Its form (Routine.sql_form): 1 RETURN, 2 BEGIN ATOMIC, 3
@@ -395,6 +398,8 @@ pub fn Routines(comptime config: types.Config) type {
             /// none): 42P13 once the target is known to be a procedure.
             procedure_attribute: usize = 0,
             leakproof: ?bool = null,
+            parallel: ?u8 = null,
+            support: ?OperatorName = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
             /// (`name=` with an empty value) and RESET ALL.
@@ -1441,7 +1446,7 @@ pub fn Routines(comptime config: types.Config) type {
             while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
                 if (out.procedure and procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or
                     cursor.is("strict") or cursor.is("called") or cursor.is("leakproof") or cursor.is("not") or
-                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window"))) procedure_attribute = cursor.start() + 1;
+                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window") or cursor.is("support"))) procedure_attribute = cursor.start() + 1;
                 if (try cursor.take("returns")) {
                     if (cursor.is("null")) {
                         // RETURNS NULL ON NULL INPUT.
@@ -1560,7 +1565,7 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("set")) {
                     try settingClause(cursor, out);
                 } else if (try cursor.take("parallel")) {
-                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                    out.parallel = if (try cursor.take("safe")) 2 else if (try cursor.take("restricted")) 1 else if (try cursor.take("unsafe")) 0 else return error.Syntax;
                 } else if (cursor.is("cost") or cursor.is("rows")) {
                     try cursor.advance();
                     if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
@@ -1593,7 +1598,9 @@ pub fn Routines(comptime config: types.Config) type {
                     out.sql_body = true;
                     try sqlBody(cursor, out);
                     break;
-                } else if (cursor.is("window") or cursor.is("transform") or cursor.is("support")) {
+                } else if (cursor.is("support")) {
+                    out.support = try supportName(cursor);
+                } else if (cursor.is("window") or cursor.is("transform")) {
                     if (cursor.is("window")) {
                         if (procedure_attribute == 0) out.window = true;
                         try cursor.advance();
@@ -1898,7 +1905,7 @@ pub fn Routines(comptime config: types.Config) type {
             while (true) {
                 if (out.procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or cursor.is("strict") or
                     cursor.is("called") or cursor.is("returns") or cursor.is("leakproof") or cursor.is("not") or cursor.is("parallel") or
-                    cursor.is("cost") or cursor.is("rows"))) out.procedure_attribute = cursor.start() + 1;
+                    cursor.is("cost") or cursor.is("rows") or cursor.is("support"))) out.procedure_attribute = cursor.start() + 1;
                 if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
                     try cursor.advance();
@@ -1925,7 +1932,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (!definer) try cursor.expect("invoker");
                     out.security_definer = definer;
                 } else if (try cursor.take("parallel")) {
-                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                    out.parallel = if (try cursor.take("safe")) 2 else if (try cursor.take("restricted")) 1 else if (try cursor.take("unsafe")) 0 else return error.Syntax;
+                } else if (cursor.is("support")) {
+                    out.support = try supportName(cursor);
                 } else if (cursor.is("cost") or cursor.is("rows")) {
                     try cursor.advance();
                     if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
@@ -1952,6 +1961,14 @@ pub fn Routines(comptime config: types.Config) type {
             if (!any) return error.Syntax;
             _ = try cursor.take("restrict");
             try finish(cursor);
+        }
+
+        /// SUPPORT any_name.
+        fn supportName(cursor: *Cursor) Error!OperatorName {
+            try cursor.advance();
+            var out: OperatorName = .{ .start = cursor.start() };
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
         }
 
         fn wordAt(cursor: *Cursor, word: []const u8) bool {

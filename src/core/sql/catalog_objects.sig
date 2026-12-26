@@ -283,8 +283,8 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// `grantee` n: pg_attribute.attstattarget of the index's column n, in
     /// `flags`. Absent: the OID, and the default target.
     relation_state = 180,
-    /// CREATE / ALTER FUNCTION ... SUPPORT and PARALLEL: the routine in
-    /// `target`, prosupport in `grantee` (0: none), proparallel in `flags`.
+    /// CREATE / ALTER FUNCTION ... SUPPORT: the routine in `target`,
+    /// prosupport in `grantee`.
     routine_support = 181,
     /// A replication origin (pg_replication_origin row): roident in
     /// `target`, roname in text.
@@ -5121,7 +5121,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .transform => o.oid >= first_oid and o.target != 0 and o.grantee != 0,
                 .routine_transform => o.oid == 0 and o.target >= first_oid and o.grantee == 0 and o.sub == 0,
                 .relation_state => o.oid == 0 and o.target >= first_oid and if (o.grantee == 0) o.sub >= 0 and o.sub <= 2 else o.sub == 0 and o.grantee <= 32,
-                .routine_support => o.oid == 0 and o.target >= first_oid and o.sub == 0,
+                .routine_support => o.oid == 0 and o.target >= first_oid and o.grantee != 0 and o.sub == 0,
                 .replication_origin => o.oid == 0 and o.target != 0 and o.target < 0xffff and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
@@ -5274,7 +5274,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .routine_transform => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     o.text_len != 0 and o.text_len % 4 == 0,
                 .relation_state => !has_name and o.owner == 0 and (if (o.grantee == 0) o.flags != 0 else o.flags <= 10000) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
-                .routine_support => !has_name and o.owner == 0 and (o.flags == 'u' or o.flags == 'r' or o.flags == 's') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .routine_support => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .replication_origin => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     o.text_len != 0 and o.text_len <= origin_name_bytes,
                 .subscription => has_name and o.owner != 0 and o.flags & ~subscription_flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
