@@ -146,13 +146,16 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16"):
     width = g.get("embedding_length")
     size = g.get("attention.key_length") or width // heads
     eps, base = g.get("attention.layer_norm_rms_epsilon"), g.get("rope.freq_base") or 10000.0
-    neighbours = arch == "llama" and trained is None
+    neighbours = arch in ("llama", "granitemoe") and trained is None
+    scale = lambda name, usual: (g.get(name) or usual) if arch == "granitemoe" else usual
+    ahead, joined = scale("attention.scale", size ** -0.5), scale("residual_scale", 1.0)
     gemma = arch == "gemma3"
     plain = (lambda n: trained[n]) if trained else g.weight
     weight = lambda n: plain(n) + adapter[n] if adapter and n in adapter else plain(n)
     has = (lambda n: n in trained) if trained else (lambda n: n in g.tensors)
-    def times(x, name):
-        both = x, weight(name)
+    def times(x, m):
+        """`m`: a matrix or its name."""
+        both = x, weight(m) if isinstance(m, str) else m
         if coarse:
             both = [np.ldexp(np.round(np.ldexp(m, 8)), e) for m, e in ((m, e - 8) for m, e in map(np.frexp, both))]
         return both[0] @ both[1].T
@@ -208,7 +211,7 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16"):
         return apart(y, count)
 
     words = weight("token_embd.weight")
-    x = words[ids] * (np.sqrt(width) if gemma else 1)
+    x = words[ids] * (np.sqrt(width) if gemma else scale("embedding_scale", 1.0))
     for i in range(g.get("block_count")):
         b = "blk.%d." % i
         y = norm(x, weight(b + "attn_norm.weight"))
@@ -224,34 +227,37 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16"):
         if kept != "f16":
             k, v = keep(k), keep(v)
         k, v = np.repeat(k, heads // groups, 0), np.repeat(v, heads // groups, 0)
-        s = q @ k.transpose(0, 2, 1) / np.sqrt(size)
+        s = q @ k.transpose(0, 2, 1) * ahead
         s = np.where((dist >= 0) & (whole | (dist < window)), s, -np.inf)
         s = np.exp(s - s.max(-1, keepdims=True))
         s /= s.sum(-1, keepdims=True)
-        x = x + after(times((s @ v).transpose(1, 0, 2).reshape(n, -1), b + "attn_output.weight"), b + "post_attention_norm.weight")
+        x = x + joined * after(times((s @ v).transpose(1, 0, 2).reshape(n, -1), b + "attn_output.weight"), b + "post_attention_norm.weight")
         y = norm(x, weight(b + "ffn_norm.weight"))
         if has(b + "ffn_gate_inp.weight"):
-            share = y @ weight(b + "ffn_gate_inp.weight").T
-            gate, up, down = (weight(b + "ffn_%s_exps.weight" % w) for w in ("gate", "up", "down"))
+            share = times(y, b + "ffn_gate_inp.weight")
+            least = -np.sort(-share, 1)[:, [g.get("expert_used_count") - 1]]
+            share = np.where(share >= least, np.exp(share - share.max(1, keepdims=True)), 0)
+            share /= share.sum(1, keepdims=True)
             out = np.zeros_like(x)
-            for t in range(n):
-                best = np.argsort(-share[t])[:g.get("expert_used_count")]
-                p = np.exp(share[t][best] - share[t].max())
-                for e, w in zip(best, p / p.sum()):
-                    out[t] += w * (down[e] @ (silu(gate[e] @ y[t]) * (up[e] @ y[t])))
+            for e, (gate, up, down) in enumerate(zip(*(weight(b + "ffn_%s_exps.weight" % w) for w in ("gate", "up", "down")))):
+                to = share[:, e] > 0
+                out[to] += share[to, e, None] * times(silu(times(y[to], gate)) * times(y[to], up), down)
         else:
             up = times(y, b + "ffn_up.weight")
             gate, up = np.split(up, 2, 1) if arch == "phi3" else (times(y, b + "ffn_gate.weight"), up)
             out = times(bend(gate) * up, b + "ffn_down.weight")
-        x = x + after(out, b + "post_ffw_norm.weight")
+        x = x + joined * after(out, b + "post_ffw_norm.weight")
     x = norm(x, weight("output_norm.weight"))
-    return x @ (weight("output.weight") if has("output.weight") else words).T
+    return x @ (weight("output.weight") if has("output.weight") else words).T / scale("logit_scale", 1.0)
 
 
 # -- Models of noise -------------------------------------------------------------
 
 def make_noise(path, arch, seed=1):
-    """A small model of random numbers in halves; its tokens are bytes."""
+    """A small model of random numbers in halves; its tokens are bytes.
+    "mixtral" is what llama's files are called that hold experts."""
+    made_of_experts = arch in ("qwen3moe", "granitemoe", "mixtral")
+    arch = "llama" if arch == "mixtral" else arch
     r = np.random.default_rng(seed)
     width, layers, heads, groups, inner = 128, 7, 4, 2, 192
     size = 256 if arch == "gemma3" else 64 if arch == "qwen3moe" else 32
@@ -280,13 +286,13 @@ def make_noise(path, arch, seed=1):
         for w, c in ("q", heads), ("k", groups), ("v", groups):
             mats[b + "attn_%s.weight" % w] = (width, c * size)
         for w in "q", "k":
-            if arch != "llama" and arch != "qwen2":
+            if arch not in ("llama", "qwen2", "granitemoe"):
                 vectors[b + "attn_%s_norm.weight" % w] = size
         if arch == "qwen2":
             vectors.update({b + "attn_%s.bias" % w: c * size for w, c in (("q", heads), ("k", groups), ("v", groups))})
         if arch == "gemma3":
             vectors[b + "post_attention_norm.weight"] = vectors[b + "post_ffw_norm.weight"] = width
-        if arch == "qwen3moe" and i != 2:
+        if made_of_experts and i != 2:
             mats[b + "ffn_gate_inp.weight"] = (width, 8)
             mats.update({b + "ffn_gate_exps.weight": (width, 96, 8), b + "ffn_up_exps.weight": (width, 96, 8), b + "ffn_down_exps.weight": (96, width, 8)})
             del mats[b + "ffn_down.weight"]
@@ -300,8 +306,10 @@ def make_noise(path, arch, seed=1):
     if arch == "gemma3":
         own.update({"attention.sliding_window": 16, "rope.scaling.type": "linear", "rope.scaling.factor": 8.0})
         del mats["output.weight"]
-    if arch == "qwen3moe":
+    if made_of_experts:
         own.update({"expert_count": 8, "expert_used_count": 3, "expert_feed_forward_length": 96})
+    if arch == "granitemoe":
+        own.update({"embedding_scale": 3.0, "residual_scale": 0.4, "attention.scale": 0.05, "logit_scale": 5.0})
     for name, x in own.items():
         num(arch + "." + name, x)
     num("tokenizer.ggml.model", "gpt2")
@@ -347,7 +355,7 @@ def make_adapters(folder, g, rank=6, alpha=9):
         full = "base_model.model.model.layers.%s.%s.lora_%%s.weight" % (p[1], names[p[2]])
         theirs[full % "A"], theirs[full % "B"] = a, b
         heads = {"attn_q": g.get("attention.head_count"), "attn_k": g.get("attention.head_count_kv")}.get(p[2])
-        if arch == "llama" and heads:
+        if arch in ("llama", "granitemoe") and heads:
             b = b.reshape(heads, 2, rows // heads // 2, rank).swapaxes(1, 2).reshape(rows, rank)
         tensors += [(name + ".lora_a", (cols, rank), a), (name + ".lora_b", (rank, rows), b)]
         added[name] = alpha / rank * b.astype(np.float64) @ a.astype(np.float64)
@@ -421,7 +429,10 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), give
     card = os.environ.get("CARD_RUN")
     ways = [["--exact"], ["--card", "0"]]
     if card:
-        ways += [[], ["--step", "3"], ["--layers", str(g.get("block_count") // 2)]]
+        half = str(g.get("block_count") // 2)
+        ways += [[], ["--step", "3"], ["--layers", half]]
+        if g.get("expert_count"):
+            ways += [["--experts-on-processor", half], ["--experts-on-processor", "999"], ["--experts-on-processor", "999", "--step", "3"]]
     for way in ways:
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "scores")
@@ -778,7 +789,7 @@ def main():
         sys.exit(len(failed))
     if what == "noise":
         good = True
-        for arch in sys.argv[3:] or ("llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma3"):
+        for arch in sys.argv[3:] or ("llama", "qwen2", "qwen3", "qwen3moe", "granitemoe", "mixtral", "phi3", "gemma3"):
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
                 path = os.path.join(d, "noise.gguf")
                 make_noise(path, arch)

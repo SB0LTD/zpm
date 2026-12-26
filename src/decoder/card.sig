@@ -138,7 +138,7 @@ pub const Card = struct {
 };
 
 fn argsOf(p: anytype, n: anytype, f: f32) Args {
-    var a: Args = .{ .f = .{ f, 0 } };
+    var a: Args = .{ .f = .{ f, 1 } };
     inline for (0..p.len) |i| a.p[i] = p[i];
     inline for (0..n.len) |i| a.n[i] = @intCast(n[i]);
     return a;
@@ -180,6 +180,8 @@ const Layer = struct {
     gate: Held,
     up: Held,
     down: Held,
+    /// Empty in a plain layer, and when the processor has the experts.
+    router: Held,
     attention_norm: u64,
     forward_norm: u64,
     after_attention: u64,
@@ -240,6 +242,15 @@ pub const Part = struct {
     normed: [2]u64 = .{ 0, 0 },
     mixed: [2]u64 = .{ 0, 0 },
     bent: [2]u64 = .{ 0, 0 },
+    /// For experts: the router's scores; which experts each row goes to and
+    /// their shares; the pairs of a row and an expert in the order of the
+    /// experts, and the place of each pair there; what each pair gives.
+    votes: u64 = 0,
+    chosen: u64 = 0,
+    parts: u64 = 0,
+    order: u64 = 0,
+    answers: u64 = 0,
+    lists: []u32 = &.{},
 
     const staging_bytes = 16 << 20;
     pub const staging = staging_bytes;
@@ -250,13 +261,17 @@ pub const Part = struct {
     fn aligned(bytes: u64) u64 {
         return std.mem.alignForward(u64, bytes, 256);
     }
-    fn layerBytes(p: *const Part, l: *const model.Layer) u64 {
+    fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
+        const l: *const model.Layer = &m.layers[index];
+        const without = decoder.expertsHere(m, p.plan, index);
         var all: u64 = aligned(p.plan.slots * p.shape.slotBytes());
         inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
-                all += bytesOf(x);
-                for (x.added) |*a| all += bytesOf(&a.down) + bytesOf(&a.up);
+                if (!(model.ofExperts(name) and without)) {
+                    all += bytesOf(x);
+                    for (x.added) |*a| all += bytesOf(&a.down) + bytesOf(&a.up);
+                }
             } else all += aligned(4 * x.len);
         }
         return all;
@@ -270,7 +285,6 @@ pub const Part = struct {
         p.lines = decoder.Decoder.linesOf(plan);
         p.batch = @max(@min(plan.batch, batch), p.lines);
         p.shape = .of(plan.kind, m.head, m.groups, plan.context);
-        if (m.experts > 0) return p.not("a model made of experts runs on the processor");
         if (p.shape.size > 512 or m.width % 4 != 0 or m.head % 4 != 0) return p.not("its heads have a length the kernels do not know");
         p.card.open() catch |err| return p.not(switch (err) {
             error.NoDriver, error.NoCard => "there is no NVIDIA card",
@@ -296,6 +310,7 @@ pub const Part = struct {
                 if (@FieldType(Layer, name) == Held) count += @field(l, name).added.len;
             };
             p.pairs = try space.take(Pair, count);
+            p.lists = try space.take(u32, 3 * p.batch * p.usedOf(m));
             p.room = p.used;
             p.used = 0;
             p.m = m;
@@ -320,11 +335,15 @@ pub const Part = struct {
         p.used = p.buffers(m) + bytesOf(&m.out) + aligned(4 * m.width);
         var n: usize = 0;
         while (n < @min(most, m.layers.len)) : (n += 1) {
-            const more = p.layerBytes(&m.layers[m.layers.len - 1 - n]);
+            const more = p.layerBytes(m, m.layers.len - 1 - n);
             if (p.used + more > p.room) break;
             p.used += more;
         }
         return if (p.used > p.room) 0 else n;
+    }
+    /// How many experts a row goes to on the card.
+    fn usedOf(p: *const Part, m: *const model.Model) usize {
+        return if (p.plan.experts_here < m.layers.len) m.experts_used else 0;
     }
     /// Gives the working rooms their places after `used`; returns their bytes.
     fn buffers(p: *Part, m: *const model.Model) u64 {
@@ -332,7 +351,8 @@ pub const Part = struct {
         const width = kernels.lineOf(m.width);
         const wide = kernels.lineOf(m.heads * m.head);
         const narrow = kernels.lineOf(m.groups * m.head);
-        const inner = kernels.lineOf(m.inner);
+        const used = p.usedOf(m);
+        const inner = @max(kernels.lineOf(m.inner), used * kernels.lineOf(m.expert_inner));
         const n = p.batch;
         const loose = if (p.plan.kind == .f16) 0 else 2 * n * m.groups * p.shape.size;
         const list = .{
@@ -360,6 +380,11 @@ pub const Part = struct {
             .{ &p.small[0], 4 * p.lines * p.rank },
             .{ &p.small[1], 2 * n * p.rank },
             .{ &p.gained, 4 * n * p.large },
+            .{ &p.votes, if (used > 0) 4 * n * m.experts else 0 },
+            .{ &p.chosen, 4 * n * used },
+            .{ &p.parts, 4 * n * used },
+            .{ &p.order, 2 * 4 * n * used },
+            .{ &p.answers, 4 * n * used * width },
         };
         inline for (list) |one| {
             one[0].* = p.card.memory + p.used;
@@ -378,11 +403,13 @@ pub const Part = struct {
     pub fn weightBytes(p: *const Part) u64 {
         const m = p.m orelse return 0;
         var all: u64 = m.out.bytes.len;
-        for (m.layers[p.first..]) |*l| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
+        for (m.layers[p.first..], p.first..) |*l, i| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) {
-                const w = &@field(l, name);
-                all += w.bytes.len;
-                for (w.added) |*a| all += a.down.bytes.len + a.up.bytes.len;
+                if (!(model.ofExperts(name) and decoder.expertsHere(m, p.plan, i))) {
+                    const w = &@field(l, name);
+                    all += w.bytes.len;
+                    for (w.added) |*a| all += a.down.bytes.len + a.up.bytes.len;
+                }
             }
         };
         return all;
@@ -397,15 +424,17 @@ pub const Part = struct {
         p.pair_count = 0;
         p.norm = try p.vector(m.norm);
         p.out = try p.matrix(&m.out, &.{}, pool, room, progress);
-        for (m.layers[p.first..], p.layers) |*from, *to| {
+        for (m.layers[p.first..], p.layers, p.first..) |*from, *to, i| {
+            const without = decoder.expertsHere(m, p.plan, i);
             to.* = .{
                 .q = try p.matrix(&from.q, from.q_bias, pool, room, progress),
                 .k = try p.matrix(&from.k, from.k_bias, pool, room, progress),
                 .v = try p.matrix(&from.v, from.v_bias, pool, room, progress),
                 .o = try p.matrix(&from.o, from.o_bias, pool, room, progress),
-                .gate = try p.matrix(&from.gate, &.{}, pool, room, progress),
-                .up = try p.matrix(&from.up, &.{}, pool, room, progress),
-                .down = try p.matrix(&from.down, &.{}, pool, room, progress),
+                .gate = if (without) .{} else try p.matrix(&from.gate, &.{}, pool, room, progress),
+                .up = if (without) .{} else try p.matrix(&from.up, &.{}, pool, room, progress),
+                .down = if (without) .{} else try p.matrix(&from.down, &.{}, pool, room, progress),
+                .router = if (without) .{} else try p.matrix(&from.router, &.{}, pool, room, progress),
                 .attention_norm = try p.vector(from.attention_norm),
                 .forward_norm = try p.vector(from.forward_norm),
                 .after_attention = try p.vector(from.after_attention),
@@ -423,6 +452,7 @@ pub const Part = struct {
         return to;
     }
     fn matrix(p: *Part, w: *const model.Matrix, bias: model.Vector, pool: *Pool, room: []u8, progress: anytype) !Held {
+        if (w.out == 0) return .{};
         var h: Held = .{ .at = p.hold(bytesOf(w)), .kind = kindOf(w.type), .out = w.out, .in = w.in, .bias = try p.vector(bias) };
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
@@ -473,8 +503,9 @@ pub const Part = struct {
 
     /// Takes what stands in `x` (a row of numbers for each token) through the
     /// layers, with the cosines and sines of `turns`, whose second table
-    /// begins `table_line` rows later. The scores go to `to`.
-    pub fn read(p: *Part, x: []const f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+    /// begins `table_line` rows later. The scores go to `to`. `x` is then free
+    /// for rows on their way to `host`, which has the experts that are not here.
+    pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
         const n = ask.rows.len;
@@ -489,9 +520,7 @@ pub const Part = struct {
         const neighbours = @intFromBool(m.family.turn == .neighbours);
         const size = p.shape.size;
         const both = 2 * m.groups;
-        if (width == m.width) {
-            try c.put(p.x, std.mem.sliceAsBytes(x));
-        } else for (0..n) |i| try c.put(p.x + 4 * i * width, std.mem.sliceAsBytes(x[i * m.width ..][0..m.width]));
+        try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
         for (0..tables) |i| try c.put(p.turns + 8 * i * p.batch * turned, std.mem.sliceAsBytes(turns[i * table_line * turned ..][0 .. n * turned]));
@@ -515,7 +544,7 @@ pub const Part = struct {
             const sees = if (near) m.window else 1 << 30;
             const values = l.memory + m.groups * p.shape.groupBytes();
             const pairs = n * m.head / 2;
-            try c.team(.norm, argsOf(.{ p.x, l.attention_norm, p.normed[how], given }, .{ m.width, n, 1, width, width, kind }, m.eps));
+            try p.join(p.x, given, l.attention_norm, p.normed[how], n, kind);
             try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.q, .to = p.q, .line = wide }, .{ .h = &l.k, .to = p.k, .line = narrow }, .{ .h = &l.v, .to = p.v, .line = narrow } });
             if (l.q_norm != 0) {
                 try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.head, n * m.heads, m.heads, wide, wide, 0 }, m.eps));
@@ -536,10 +565,21 @@ pub const Part = struct {
             try p.times(&work, p.mixed[how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
             if (l.after_attention != 0) try c.team(.norm, argsOf(.{ p.fresh, l.after_attention, p.fresh }, .{ m.width, n, 1, width, width, 0 }, m.eps));
 
-            try c.team(.norm, argsOf(.{ p.x, l.forward_norm, p.normed[how], p.fresh }, .{ m.width, n, 1, width, width, kind }, m.eps));
-            try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
-            try c.each(.gated, n * inner, argsOf(.{ p.gate, p.up, p.bent[how] }, .{ kind, bend }, 0));
-            try p.times(&work, p.bent[how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
+            if (decoder.expertsHere(m, p.plan, p.first + i)) {
+                try p.join(p.x, p.fresh, l.forward_norm, p.fresh, n, 0);
+                try p.fetch(x, p.fresh);
+                host.experts(p.first + i, x);
+                try p.bring(p.fresh, x);
+            } else {
+                try p.join(p.x, p.fresh, l.forward_norm, p.normed[how], n, kind);
+                if (l.router.out > 0) {
+                    try p.experts(&work, l);
+                } else {
+                    try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
+                    try c.each(.gated, n * inner, argsOf(.{ p.gate, p.up, p.bent[how] }, .{ kind, bend }, 0));
+                    try p.times(&work, p.bent[how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
+                }
+            }
             if (l.after_forward != 0) try c.team(.norm, argsOf(.{ p.fresh, l.after_forward, p.fresh }, .{ m.width, n, 1, width, width, 0 }, m.eps));
             given = p.fresh;
         }
@@ -551,7 +591,7 @@ pub const Part = struct {
         var done: usize = 0;
         while (i < n) {
             const now = @min(p.lines, n - i);
-            try c.team(.norm, argsOf(.{ p.x + 4 * i * width, p.norm, p.normed[0], given + 4 * i * width }, .{ m.width, now, 1, width, width, 0 }, m.eps));
+            try p.join(p.x + 4 * i * width, given + 4 * i * width, p.norm, p.normed[0], now, 0);
             const last: Work = .{ .n = now, .prompt = false };
             try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = m.vocabulary }});
             try c.get(std.mem.sliceAsBytes(to[done * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
@@ -559,6 +599,95 @@ pub const Part = struct {
             done += now;
         }
         if (stop.now()) return error.Cancelled;
+    }
+    /// Rows as the processor has them, with nothing past the end of each.
+    fn bring(p: *Part, to: u64, x: []const f32) Error!void {
+        const width = p.m.?.width;
+        const line = kernels.lineOf(width);
+        if (line == width) return p.card.put(to, std.mem.sliceAsBytes(x));
+        for (0..x.len / width) |i| try p.card.put(to + 4 * i * line, std.mem.sliceAsBytes(x[i * width ..][0..width]));
+    }
+    fn fetch(p: *Part, x: []f32, from: u64) Error!void {
+        const width = p.m.?.width;
+        const line = kernels.lineOf(width);
+        if (line == width) return p.card.get(std.mem.sliceAsBytes(x), from);
+        for (0..x.len / width) |i| try p.card.get(std.mem.sliceAsBytes(x[i * width ..][0..width]), from + 4 * i * line);
+    }
+    /// Adds what a part of a layer gave to the `n` rows at `x`; their norm
+    /// goes to `to`, which may be `given`.
+    fn join(p: *Part, x: u64, given: u64, gain: u64, to: u64, n: usize, kind: u32) Error!void {
+        const m = p.m.?;
+        const width = kernels.lineOf(m.width);
+        var a = argsOf(.{ x, gain, to, given }, .{ m.width, n, 1, width, width, kind }, m.eps);
+        a.f[1] = m.part_gain;
+        try p.card.team(.norm, a);
+    }
+    /// Each row at `normed` goes to the few experts that its router likes
+    /// most; their answers, by their shares, go to `fresh`.
+    fn experts(p: *Part, w: *const Work, l: *const Layer) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const used = m.experts_used;
+        const pairs = w.n * used;
+        const width = kernels.lineOf(m.width);
+        const inner = kernels.lineOf(l.down.in);
+        const bend: u32 = @backingInt(m.family.bend);
+        const how = @intFromBool(w.prompt);
+        try p.times(w, p.normed[how], width, &.{.{ .h = &l.router, .to = p.votes, .line = m.experts }});
+        try c.each(.choose, w.n, argsOf(.{ p.votes, p.chosen, p.parts }, .{ m.experts, used }, 0));
+        var where: u64 = 0;
+        if (w.prompt) {
+            // The rows of one expert go together: the processor sorts the
+            // pairs by expert.
+            const chosen = p.lists[0..pairs];
+            const order = p.lists[pairs..][0..pairs];
+            const places = p.lists[2 * pairs ..][0..pairs];
+            try c.get(std.mem.sliceAsBytes(chosen), p.chosen);
+            var first: [model.most_experts + 1]u32 = @splat(0);
+            for (chosen) |e| first[e + 1] += 1;
+            for (1..m.experts + 1) |e| first[e] += first[e - 1];
+            var next = first;
+            for (chosen, places, 0..) |e, *to, pair| {
+                to.* = next[e];
+                order[next[e]] = @intCast(pair);
+                next[e] += 1;
+            }
+            try c.put(p.order, std.mem.sliceAsBytes(p.lists[pairs..][0 .. 2 * pairs]));
+            where = p.order + 4 * pairs;
+            for (0..m.experts) |e| {
+                const from: usize = first[e];
+                const n = first[e + 1] - from;
+                if (n == 0) continue;
+                try p.expert(&l.gate, e, p.normed[1], width, p.order + 4 * from, n, p.gate + 4 * from * inner, inner);
+                try p.expert(&l.up, e, p.normed[1], width, p.order + 4 * from, n, p.up + 4 * from * inner, inner);
+            }
+            try c.each(.gated, pairs * inner, argsOf(.{ p.gate, p.up, p.bent[1] }, .{ @backingInt(kernels.Store.bf16), bend }, 0));
+            for (0..m.experts) |e| {
+                const from: usize = first[e];
+                const n = first[e + 1] - from;
+                if (n > 0) try p.expert(&l.down, e, p.bent[1] + 2 * from * inner, inner, 0, n, p.answers + 4 * from * width, width);
+            }
+        } else {
+            try p.pairTimes(&l.gate, p.normed[0], width, pairs, used, p.gate, inner);
+            try p.pairTimes(&l.up, p.normed[0], width, pairs, used, p.up, inner);
+            try c.each(.gated, pairs * inner, argsOf(.{ p.gate, p.up, p.bent[0] }, .{ @backingInt(kernels.Store.f32), bend }, 0));
+            try p.pairTimes(&l.down, p.bent[0], inner, pairs, 1, p.answers, width);
+        }
+        try c.each(.blend, w.n * width, argsOf(.{ p.answers, where, p.parts, p.fresh }, .{ width, used }, 0));
+    }
+    /// The product of `n` rows with the matrix of one expert. `order`: which
+    /// pairs they are, when `x` has a line for each row of the prompt.
+    fn expert(p: *Part, h: *const Held, e: usize, x: u64, x_line: usize, order: u64, n: usize, to: u64, line: usize) Error!void {
+        const m = p.m.?;
+        const some = h.out / m.experts;
+        try p.card.team(teamOf("product_", h.kind), argsOf(.{ h.at + e * some * h.line(), x, 0, to, order }, .{ h.in, some, n, h.line(), x_line, line, m.experts_used }, 0));
+    }
+    /// The product of each pair with the matrix of its own expert; `same`
+    /// pairs one after the other share a line of `x`.
+    fn pairTimes(p: *Part, h: *const Held, x: u64, x_line: usize, pairs: usize, same: usize, to: u64, line: usize) Error!void {
+        var a = argsOf(.{ x, h.at, 0, to }, .{ h.in, h.line(), h.out / p.m.?.experts, 0, 0, x_line, line, 0, 0, 1, pairs, same }, 0);
+        a.p[7] = p.chosen;
+        try p.card.team(teamOf("expert_", h.kind), a);
     }
     /// Rows that go through the products together, and which adapters any of
     /// them asks for.

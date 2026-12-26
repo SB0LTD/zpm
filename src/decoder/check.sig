@@ -94,6 +94,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.threads = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--layers")) {
             options.card_layers = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--experts-on-processor")) {
+            options.experts_here = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--step")) {
             step = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--card")) {

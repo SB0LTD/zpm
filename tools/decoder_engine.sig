@@ -17,6 +17,10 @@
 //!   --card MB            how much of an NVIDIA card may be taken; 0 leaves it
 //!                        alone (what is free)
 //!   --card-layers N      how many layers may go there (as many as fit)
+//!   --experts-on-processor N  of a model made of experts: those of its first
+//!                        N layers stay with the processor, while the rest of
+//!                        these layers may go to the card, so that more layers
+//!                        fit there (0)
 //!   --cache-type T       f16, q8 or q4: numbers of the memory of what was
 //!                        read (f16)
 //!   --batch N            tokens of a prompt read at once (512; the processor
@@ -107,7 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, @"guess-always", exact };
+        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, @"guess-always", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -130,6 +134,7 @@ pub fn main(init: std.process.Init) !u8 {
             .threads => options.threads = Given.number(value, "--threads"),
             .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
+            .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),
             .@"cache-type" => options.kind = std.meta.stringToEnum(@TypeOf(options.kind), value) orelse wrong("--cache-type is f16, q8 or q4"),
             .batch => options.batch = Given.number(value, "--batch"),
             .lora => {
@@ -229,6 +234,11 @@ fn ready(options: *const engine.Options) protocol.Ready {
 
     const on = @min(options.card_layers, m.layers.len);
     if (options.card > 0 and card.layers.len < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers.len }, .reason = card.why });
+    if (options.experts_here > 0) {
+        var count: usize = 0;
+        for (m.layers.len - card.layers.len..m.layers.len) |i| count += @intFromBool(decoder.decoder.expertsHere(m, plan.*, i));
+        _ = out.notes.add(.{ .code = "experts_on_processor", .value = .{ .number = count }, .reason = if (m.experts == 0) "this model is not made of experts" else "so many layers of the card have their experts on the processor" });
+    }
     if (plan.context < options.context) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
     if (it.slowType()) |label| _ = out.notes.add(.{ .code = "slow_weights", .value = .{ .name = label }, .reason = "this type is slow on the processor" });
     if (it.decoder.batch < options.batch and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });

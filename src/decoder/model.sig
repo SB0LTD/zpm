@@ -29,13 +29,18 @@ pub const Family = struct {
     /// Every so many layers one sees all; the others see `window` places.
     /// 0: all are the same.
     wide_every: usize = 0,
+    /// Files of this family may hold layers made of experts.
+    experts: bool = false,
+    /// The header may give factors for words, layers and scores.
+    scaled: bool = false,
 };
 pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
-    .{ .name = "llama", .turn = .neighbours },
+    .{ .name = "llama", .turn = .neighbours, .experts = true },
     .{ .name = "qwen2" },
     .{ .name = "qwen3" },
-    .{ .name = "qwen3moe" },
+    .{ .name = "qwen3moe", .experts = true },
+    .{ .name = "granitemoe", .turn = .neighbours, .experts = true, .scaled = true },
     .{ .name = "phi3", .joined = true },
     .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
 };
@@ -92,6 +97,15 @@ pub const Layer = struct {
     after_forward: Vector,
 };
 
+/// Whether the matrix of a layer with this name belongs to its experts, when
+/// it has any.
+pub fn ofExperts(comptime name: []const u8) bool {
+    const all = [_][]const u8{ "gate", "up", "down", "router" };
+    return for (all) |x| {
+        if (std.mem.eql(u8, x, name)) break true;
+    } else false;
+}
+
 pub const most_parts = 64;
 pub const most_experts = 1024;
 
@@ -120,6 +134,13 @@ pub const Model = struct {
     experts: usize,
     /// How many of them a token goes to.
     experts_used: usize,
+    /// What `inner` is for one of them.
+    expert_inner: usize,
+    /// Factors of the words that go in, of what each part of a layer gives,
+    /// and of the scores that come out.
+    word_gain: f32,
+    part_gain: f32,
+    out_gain: f32,
     layers: []Layer,
     words: Matrix,
     norm: Vector,
@@ -218,16 +239,29 @@ pub const Model = struct {
         if (try m.countOr("attention.value_length", m.head) != m.head) return m.no("its keys and values differ in length", .{});
         m.experts = 0;
         m.experts_used = 0;
+        m.expert_inner = 0;
         if (m.own("expert_count")) |k| if (k.unsigned() orelse 0 != 0) {
-            if (!std.mem.eql(u8, m.family.name, "qwen3moe")) return m.no("a {s} model made of experts is not run here", .{m.family.name});
+            if (!m.family.experts) return m.no("a {s} model made of experts is not run here", .{m.family.name});
             m.experts = try m.count("expert_count");
             m.experts_used = try m.count("expert_used_count");
+            m.expert_inner = try m.countOr("expert_feed_forward_length", m.inner);
+            if (m.expert_inner > m.inner) return error.Damaged;
             if (m.experts > most_experts or m.experts_used > m.experts) return m.no("it has more than {d} experts", .{most_experts});
         };
         m.window = try m.countOr("attention.sliding_window", 0);
         // The largest Gemma 3 is the one that differs in this.
         const scaled = if (m.family.wide_every != 0 and layers == 62) m.width / m.heads else m.head;
         m.score_scale = 1 / @sqrt(@as(f32, @floatFromInt(scaled)));
+        m.word_gain = if (m.family.long_words) @sqrt(@as(f32, @floatFromInt(m.width))) else 1;
+        m.part_gain = 1;
+        m.out_gain = 1;
+        if (m.family.scaled) {
+            m.word_gain = @floatCast(m.real("embedding_scale") orelse 1);
+            m.part_gain = @floatCast(m.real("residual_scale") orelse 1);
+            if (m.real("attention.scale")) |x| m.score_scale = @floatCast(x);
+            m.out_gain = @floatCast(1 / (m.real("logit_scale") orelse 1));
+            if (!std.math.isFinite(m.out_gain)) return error.Damaged;
+        }
         m.eps = @floatCast(m.real("attention.layer_norm_rms_epsilon") orelse return m.no("the header lacks attention.layer_norm_rms_epsilon", .{}));
 
         const words = m.tensor("token_embd.weight") orelse return m.no("the table of words is not in the file", .{});
@@ -253,8 +287,8 @@ pub const Model = struct {
             const all: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "attn_qkv.weight"), wide + 2 * narrow, m.width) else .{};
             const both: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "ffn_up.weight"), 2 * m.inner, m.width) else .{};
             const router: Matrix = if (m.experts > 0 and m.tensor(N.of(&b, i, "ffn_gate_inp.weight")) != null) try m.matrix(N.of(&b, i, "ffn_gate_inp.weight"), m.experts, m.width) else .{};
-            const inner = if (router.out > 0) try m.count("expert_feed_forward_length") else m.inner;
-            if (inner > m.inner) return error.Damaged;
+            const inner = if (router.out > 0) m.expert_inner else m.inner;
+            if (router.out > 0 and m.tensor(N.of(&b, i, "ffn_up_shexp.weight")) != null) return m.no("its layers also have experts that all tokens share, which are not known here", .{});
             const end = if (router.out > 0) "_exps.weight" else ".weight";
             const times = @max(1, router.out);
             l.* = .{

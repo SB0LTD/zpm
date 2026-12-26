@@ -67,3 +67,30 @@ test "the card's kernels open packed weights as the processor does" {
         }
     }
 }
+
+test "the card chooses experts by their scores and adds their answers by their shares" {
+    const kernels = @import("card_kernels.sig");
+    // Of two that are alike the first comes first.
+    var scores = [_]f32{ 1, 3, -2, 3, 0, -1, -4, -1, -9, -1 };
+    var chosen: [6]u32 = undefined;
+    var shares: [6]f32 = undefined;
+    var a: kernels.Args = .{};
+    a.p[0..3].* = .{ @intFromPtr(&scores), @intFromPtr(&chosen), @intFromPtr(&shares) };
+    a.n[0..2].* = .{ 5, 3 };
+    for (0..2) |row| kernels.list.choose(@intCast(row), a);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 0, 0, 2, 4 }, &chosen);
+    const low = @exp(@as(f32, -2));
+    for ([_]f32{ 1, 1, low }, shares[0..3], shares[3..6]) |want, first, second| {
+        try std.testing.expectApproxEqAbs(want / (2 + low), first, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), second, 1e-6);
+    }
+    // The answers of the second row's experts, two numbers each, lie turned.
+    var answers = [_]f32{ 1, 2, 3, 4, 5, 6, 90, 9, 60, 6, 30, 3 };
+    var places = [_]u32{ 0, 1, 2, 5, 4, 3 };
+    var even: [6]f32 = .{ 1, 0, 0, 0.5, 0, 0.5 };
+    var out: [4]f32 = undefined;
+    a.p[0..4].* = .{ @intFromPtr(&answers), @intFromPtr(&places), @intFromPtr(&even), @intFromPtr(&out) };
+    a.n[0] = 2;
+    for (0..4) |i| kernels.list.blend(@intCast(i), a);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 60, 6 }, &out);
+}

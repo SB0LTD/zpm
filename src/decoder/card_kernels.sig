@@ -370,6 +370,55 @@ pub const list = struct {
         };
         store(a.n[0], a.p[2], i, bent * at(f32, a.p[1])[i]);
     }
+    /// The experts that a row's router scores highest, the highest first, and
+    /// the share of each: exp(score), so that those of a row make 1.
+    /// An item is a row. p: scores (f32), where the experts' numbers go (u32),
+    /// and their shares (f32). n: experts, how many are chosen.
+    pub fn choose(i: u32, a: Args) void {
+        const scores = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        const to = at(u32, a.p[1] + 4 * @as(u64, i) * a.n[1]);
+        const shares = at(f32, a.p[2] + 4 * @as(u64, i) * a.n[1]);
+        var top: f32 = 0;
+        var last: f32 = 0;
+        var before: u32 = 0;
+        var sum: f32 = 0;
+        var k: u32 = 0;
+        while (k < a.n[1]) : (k += 1) {
+            var best: u32 = 0;
+            var most: f32 = -3.0e38;
+            var e: u32 = 0;
+            while (e < a.n[0]) : (e += 1) {
+                const x = scores[e];
+                const left = k == 0 or x < last or (x == last and e > before);
+                if (left and x > most) {
+                    most = x;
+                    best = e;
+                }
+            }
+            if (k == 0) top = most;
+            last = most;
+            before = best;
+            to[k] = best;
+            shares[k] = exp(most - top);
+            sum += shares[k];
+        }
+        k = 0;
+        while (k < a.n[1]) : (k += 1) shares[k] /= sum;
+    }
+    /// out = the sum of what a row's experts gave, each times its share.
+    /// p: what they gave (f32, a line for each expert of each row), the line
+    /// of each or 0 when they lie in order, shares, out. n: length of a line,
+    /// experts of a row.
+    pub fn blend(i: u32, a: Args) void {
+        var sum: f32 = 0;
+        var j = i / a.n[0] * a.n[1];
+        const end = j + a.n[1];
+        while (j < end) : (j += 1) {
+            const line = if (a.p[1] != 0) at(u32, a.p[1])[j] else j;
+            sum += at(f32, a.p[0] + 4 * @as(u64, line) * a.n[0])[i % a.n[0]] * at(f32, a.p[2])[j];
+        }
+        at(f32, a.p[3])[i] = sum;
+    }
 };
 pub const Kernel = std.meta.DeclEnum(list);
 
@@ -450,7 +499,8 @@ const Hold = struct {
 
 pub const teams = struct {
     /// x / sqrt(mean of squares + f0) * gain. A block makes one row.
-    /// Width: a multiple of 4. p: x, gain, out, or 0 and what is added to x first. n: width, rows, rows side by side in a line, length of
+    /// Width: a multiple of 4. p: x, gain, out, and 0 or what is added to x
+    /// first, times f1. n: width, rows, rows side by side in a line, length of
     /// a line of x, a line of out, how `out` is stored.
     pub const norm = struct {
         pub const words = 4;
@@ -477,7 +527,7 @@ pub const teams = struct {
                     z[j] = if (a.p[3] != 0) at(Four, a.p[3] + start)[piece] else @splat(0);
                 }
                 inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                    const all = y[j] + z[j];
+                    const all = y[j] + z[j] * @as(Four, @splat(a.f[1]));
                     if (a.p[3] != 0) x[i + j * threads] = all;
                     sum += @reduce(.Add, all * all);
                 };
@@ -601,10 +651,42 @@ pub const teams = struct {
     pub const vector_q6_k = Vector(.q6_k, 1);
     pub const vectors_q6_k = Vector(.q6_k, together);
 
-    /// The same for many x at once, on the tensor cores. A block makes 128
+    /// The same for the experts that rows have chosen, whose matrices lie one
+    /// below the other in one. A pair is one of the experts of one row.
+    /// p: x, w, 0, out (a line for each pair); p7: the expert of each pair
+    /// (u32). n as above for a single matrix, whose rows are those of one
+    /// expert; n10: pairs, n11: how many follow each other for the same x.
+    fn Expert(comptime kind: Kind) type {
+        const One = Vector(kind, 1);
+        return struct {
+            pub const words = One.words;
+            pub fn blocks(a: Args) u32 {
+                return One.blocks(a) * a.n[10];
+            }
+            inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
+                const each = One.blocks(a);
+                const pair = group / each;
+                var b = a;
+                b.p[0] += 4 * @as(u64, pair / a.n[11]) * a.n[5];
+                b.p[1] += @as(u64, at(u32, a.p[7])[pair]) * a.n[2] * a.n[1];
+                b.p[3] += 4 * @as(u64, pair) * a.n[6];
+                One.run(t, group % each, b, s);
+            }
+        };
+    }
+    pub const expert_f16 = Expert(.f16);
+    pub const expert_bf16 = Expert(.bf16);
+    pub const expert_q4_0 = Expert(.q4_0);
+    pub const expert_q8_0 = Expert(.q8_0);
+    pub const expert_q4_k = Expert(.q4_k);
+    pub const expert_q5_k = Expert(.q5_k);
+    pub const expert_q6_k = Expert(.q6_k);
+
+    /// Vector's work for many x at once, on the tensor cores. A block makes 128
     /// rows (of x) and 128 columns (rows of w) and goes along the inner side.
-    /// p: w, x (bf16), bias or 0, out (f32). n: inner size, columns, rows,
-    /// bytes of a line of w, length of a line of x, of out.
+    /// p: w, x (bf16), bias or 0, out (f32), 0 or a list (u32) that says which
+    /// line of x each row takes, once divided by n6. n: inner size, columns,
+    /// rows, bytes of a line of w, length of a line of x, of out.
     fn Product(comptime kind: Kind) type {
         return struct {
             const side = 128;
@@ -618,10 +700,10 @@ pub const teams = struct {
             }
             const Load = struct { x: [8]Eight, w: Raw };
 
-            inline fn bring(t: u32, row: u32, column: u32, a: Args, k: u32) Load {
+            inline fn bring(t: u32, x_line: u32, column: u32, a: Args, k: u32) Load {
                 var l: Load = undefined;
                 const line = lineOf(a.n[0]);
-                const from = a.p[1] + 2 * (@as(u64, @min(row + t, a.n[2] - 1)) * a.n[4] + k);
+                const from = a.p[1] + 2 * (@as(u64, x_line) * a.n[4] + k);
                 inline for (UpTo(8).all) |i| l.x[i] = eight(from + 16 * i);
                 const w = a.p[0] + @as(u64, @min(column + t, a.n[1] - 1)) * a.n[3];
                 l.w = fetch(kind, w, line, k);
@@ -633,7 +715,9 @@ pub const teams = struct {
                 const column = group / down * side;
                 const line = lineOf(a.n[0]);
                 var c: [4][8][4]f32 = @splat(@splat(@splat(0)));
-                var next = bring(t, row, column, a, 0);
+                const mine = @min(row + t, a.n[2] - 1);
+                const x_line = if (a.p[4] != 0) at(u32, a.p[4])[mine] / a.n[6] else mine;
+                var next = bring(t, x_line, column, a, 0);
                 var k: u32 = 0;
                 while (k < line) : (k += depth) {
                     inline for (UpTo(8).all) |i| putEight(s, t * pitch + i * 4, next.x[i]);
@@ -645,7 +729,7 @@ pub const teams = struct {
                     }
                     // While the tensor cores work on this piece the next is on
                     // its way.
-                    if (k + depth < line) next = bring(t, row, column, a, k + depth);
+                    if (k + depth < line) next = bring(t, x_line, column, a, k + depth);
                     wait();
                     inline for (UpTo(depth / 16).all) |step| {
                         var r: [8][2]u32 = undefined;
@@ -999,7 +1083,7 @@ pub const teams = struct {
     pub const attend_q8 = Attend(.q8);
     pub const attend_q4 = Attend(.q4);
 };
-pub const Team = enum { norm, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
+pub const Team = enum { norm, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {

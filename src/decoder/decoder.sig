@@ -29,7 +29,14 @@ pub const Plan = struct {
     batch: usize = card.batch,
     /// Tokens of an answer that are guessed at once.
     ahead: usize = 0,
+    /// The experts of this many of the first layers stay with the processor,
+    /// also when the rest of the layer is on the card.
+    experts_here: usize = 0,
 };
+/// Whether a layer that may be on the card has its experts here.
+pub fn expertsHere(m: *const Model, plan: Plan, layer: usize) bool {
+    return layer < plan.experts_here and m.layers[layer].router.out > 0;
+}
 pub const Ask = struct {
     tokens: []const u32,
     rows: []const Row,
@@ -163,13 +170,14 @@ pub const Decoder = struct {
         std.debug.assert(n > 0 and n == ask.rows.len and n <= if (ask.prompt) d.batch else linesOf(d.plan));
         // The types were checked when the file was opened.
         for (ask.tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), d.x[i * m.width ..][0..m.width]) catch unreachable;
-        if (m.family.long_words) for (d.x[0 .. n * m.width]) |*x| {
-            x.* *= @sqrt(@as(f32, @floatFromInt(m.width)));
+        if (m.word_gain != 1) for (d.x[0 .. n * m.width]) |*x| {
+            x.* *= m.word_gain;
         };
         for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
             const a = @as(f64, @floatFromInt(row.place)) * speed;
             to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };
         };
+        const scored = ask.to orelse d.logits;
         var from: usize = 0;
         while (from < n) : (from += batch) {
             const some: Some = .{ .d = d, .rows = ask.rows[from..@min(n, from + batch)], .turns = d.turns[from * half ..], .line = line * half, .x = d.x[from * m.width ..] };
@@ -180,11 +188,37 @@ pub const Decoder = struct {
             if (d.card.m != null or ask.scores == .none or ask.scores == .last and from + batch < n) continue;
             const first = if (ask.scores == .last) some.rows.len - 1 else 0;
             some.normAll(m.norm);
-            const to = ask.to orelse d.logits;
-            d.engine.product(&m.out, some.rows.len - first, d.normed[first * m.width ..], &.{}, to[if (ask.scores == .last) 0 else from * m.vocabulary..]);
+            d.engine.product(&m.out, some.rows.len - first, d.normed[first * m.width ..], &.{}, scored[if (ask.scores == .last) 0 else from * m.vocabulary..]);
         }
-        if (d.card.m != null) return d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, stop, ask.to orelse d.logits);
+        if (d.card.m != null) try d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, Host{ .d = d }, stop, scored);
+        const lines: usize = switch (ask.scores) {
+            .none => 0,
+            .last => 1,
+            .each => n,
+        };
+        if (m.out_gain != 1) for (scored[0 .. lines * m.vocabulary]) |*x| {
+            x.* *= m.out_gain;
+        };
     }
+    /// Whether the processor multiplies with this matrix of a layer.
+    pub fn needs(d: *const Decoder, layer: usize, comptime name: []const u8) bool {
+        return layer < d.own or model.ofExperts(name) and expertsHere(d.m, d.plan, layer);
+    }
+    /// What the card asks for when it does not have a layer's experts.
+    const Host = struct {
+        d: *Decoder,
+        /// `x`: rows after the norm, and then what the experts gave them.
+        pub fn experts(h: Host, layer: usize, x: []f32) void {
+            const width = h.d.m.width;
+            var from: usize = 0;
+            while (from < x.len) : (from += batch * width) {
+                const some = x[from..@min(x.len, from + batch * width)];
+                @memcpy(h.d.normed[0..some.len], some);
+                h.d.toExperts(&h.d.m.layers[layer], some.len / width);
+                @memcpy(some, h.d.normed[0..some.len]);
+            }
+        }
+    };
 
     fn remembered(d: *const Decoder, layer: usize, slot: usize, group: usize) kept.Group {
         const size = d.shape.groupBytes();
@@ -198,6 +232,53 @@ pub const Decoder = struct {
     pub fn put(d: *Decoder, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) card.Error!void {
         if (layer >= d.own) return d.card.put(layer - d.own, slot, group, at, from);
         @memcpy(d.remembered(layer, slot, group).bytes[at..][0..from.len], from);
+    }
+
+    /// Each of the `count` rows in `normed` goes to the few experts its router
+    /// likes most, and is replaced by their answers, by their shares. Rows of
+    /// one expert go together.
+    fn toExperts(d: *Decoder, l: *const model.Layer, count: usize) void {
+        const m = d.m;
+        const width = m.width;
+        const inner = l.down.in;
+        const scores = d.up[0 .. count * m.experts];
+        d.engine.product(&l.router, count, d.normed[0 .. count * width], &.{}, scores);
+        for (0..count) |i| {
+            const row = scores[i * m.experts ..][0..m.experts];
+            var chosen: [model.most_experts]f32 = @splat(0);
+            var sum: f32 = 0;
+            var most: f32 = 0;
+            for (0..m.experts_used) |k| {
+                const best = std.mem.findMax(f32, row);
+                if (k == 0) most = row[best];
+                chosen[best] = @exp(row[best] - most);
+                sum += chosen[best];
+                row[best] = -std.math.inf(f32);
+            }
+            for (row, chosen[0..m.experts]) |*to, x| to.* = x / sum;
+        }
+        const shares = d.shares[0 .. count * m.experts];
+        @memcpy(shares, scores);
+        const all = d.summed[0 .. count * width];
+        @memset(all, 0);
+        for (0..m.experts) |e| {
+            var list: [batch]usize = undefined;
+            var n: usize = 0;
+            for (0..count) |i| if (shares[i * m.experts + e] > 0) {
+                @memcpy(d.gathered[n * width ..][0..width], d.normed[i * width ..][0..width]);
+                list[n] = i;
+                n += 1;
+            };
+            if (n == 0) continue;
+            const x = d.gathered[0 .. n * width];
+            d.engine.product(&l.gate.some(e * inner, inner), n, x, &.{}, d.gate);
+            d.engine.product(&l.up.some(e * inner, inner), n, x, &.{}, d.up);
+            const bend: Bend = .{ .d = d, .inner = inner };
+            for (0..n) |i| bend.run(i);
+            d.engine.product(&l.down.some(e * width, width), n, d.gate, &.{}, d.gathered);
+            for (list[0..n], 0..) |i, k| matrix.add(all[i * width ..][0..width], d.gathered[k * width ..][0..width], shares[i * m.experts + e]);
+        }
+        @memcpy(d.normed[0..all.len], all);
     }
 
     /// Tokens that the processor takes through its layers together.
@@ -228,7 +309,7 @@ pub const Decoder = struct {
 
             s.normAll(l.forward_norm);
             if (l.router.out > 0) {
-                s.experts(l);
+                d.toExperts(l, n);
             } else {
                 s.product(&l.gate, normed, &.{}, d.gate);
                 s.product(&l.up, normed, &.{}, d.up);
@@ -262,54 +343,8 @@ pub const Decoder = struct {
             for (0..s.rows.len) |i| {
                 const row = s.d.normed[i * m.width ..][0..m.width];
                 if (gain.len > 0) matrix.norm(row, gain, m.eps, row);
-                matrix.add(s.x[i * m.width ..][0..m.width], row, 1);
+                matrix.add(s.x[i * m.width ..][0..m.width], row, m.part_gain);
             }
-        }
-        /// Each token goes to the few experts its router likes most, and gets
-        /// their answers by their shares. Tokens of one expert go together.
-        fn experts(s: *const Some, l: *const model.Layer) void {
-            const d = s.d;
-            const m = d.m;
-            const width = m.width;
-            const inner = l.down.in;
-            const scores = d.up[0 .. s.rows.len * m.experts];
-            d.engine.product(&l.router, s.rows.len, d.normed[0 .. s.rows.len * width], &.{}, scores);
-            for (0..s.rows.len) |i| {
-                const row = scores[i * m.experts ..][0..m.experts];
-                var chosen: [model.most_experts]f32 = @splat(0);
-                var sum: f32 = 0;
-                var most: f32 = 0;
-                for (0..m.experts_used) |k| {
-                    const best = std.mem.findMax(f32, row);
-                    if (k == 0) most = row[best];
-                    chosen[best] = @exp(row[best] - most);
-                    sum += chosen[best];
-                    row[best] = -std.math.inf(f32);
-                }
-                for (row, chosen[0..m.experts]) |*to, x| to.* = x / sum;
-            }
-            const shares = d.shares[0 .. s.rows.len * m.experts];
-            @memcpy(shares, scores);
-            const all = d.summed[0 .. s.rows.len * width];
-            @memset(all, 0);
-            for (0..m.experts) |e| {
-                var list: [batch]usize = undefined;
-                var n: usize = 0;
-                for (0..s.rows.len) |i| if (shares[i * m.experts + e] > 0) {
-                    @memcpy(d.gathered[n * width ..][0..width], d.normed[i * width ..][0..width]);
-                    list[n] = i;
-                    n += 1;
-                };
-                if (n == 0) continue;
-                const x = d.gathered[0 .. n * width];
-                d.engine.product(&l.gate.some(e * inner, inner), n, x, &.{}, d.gate);
-                d.engine.product(&l.up.some(e * inner, inner), n, x, &.{}, d.up);
-                const bend: Bend = .{ .d = d, .inner = inner };
-                for (0..n) |i| bend.run(i);
-                d.engine.product(&l.down.some(e * width, width), n, d.gate, &.{}, d.gathered);
-                for (list[0..n], 0..) |i, k| matrix.add(all[i * width ..][0..width], d.gathered[k * width ..][0..width], shares[i * m.experts + e]);
-            }
-            @memcpy(d.normed[0..all.len], all);
         }
         fn normAll(s: *const Some, gain: []const f32) void {
             const width = s.d.m.width;

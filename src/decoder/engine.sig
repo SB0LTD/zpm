@@ -32,6 +32,9 @@ pub const Options = struct {
     card: u64 = std.math.maxInt(u64),
     /// Layers that may go there.
     card_layers: usize = std.math.maxInt(usize),
+    /// The experts of this many of the first layers stay with the processor
+    /// while the rest of those layers may go to the card.
+    experts_here: usize = 0,
     /// Conversations at once; each has all of `context`.
     slots: usize = 1,
     /// Numbers of the memory of what was read.
@@ -173,6 +176,7 @@ pub const Engine = struct {
             .slots = slots,
             .kind = options.kind,
             .batch = @max(1, options.batch),
+            .experts_here = options.experts_here,
             // No more rows at once than for the most answers.
             .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
         };
@@ -212,16 +216,19 @@ pub const Engine = struct {
                 try c.to.at(@min(1, c.from + (1 - c.from) * part));
             }
         };
-        const own = m.layers[0..e.decoder.own];
         const head: []const u8 = if (e.card.m != null or m.out.bytes.ptr == m.words.bytes.ptr) "" else m.out.bytes;
         var counted: Counted = .{ .to = progress, .from = if (is_folder) folder.share else 0, .total = e.card.weightBytes() + m.words.bytes.len + head.len };
-        for (own) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) counted.total += @field(l, name).bytes.len;
+        for (m.layers, 0..) |*l, i| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                if (e.decoder.needs(i, name)) counted.total += @field(l, name).bytes.len;
+            }
         };
         try e.touch(m.words.bytes, &counted);
         try e.touch(head, &counted);
-        for (own) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) try e.touch(@field(l, name).bytes, &counted);
+        for (m.layers, 0..) |*l, i| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                if (e.decoder.needs(i, name)) try e.touch(@field(l, name).bytes, &counted);
+            }
         };
         if (e.card.m != null) {
             var bytes = try page_region.reserve(card.Part.staging);
@@ -264,10 +271,10 @@ pub const Engine = struct {
 
     /// A type of the processor's weights that is slow there.
     pub fn slowType(e: *const Engine) ?[]const u8 {
-        for (e.model.layers[0..e.decoder.own]) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
+        for (e.model.layers, 0..) |*l, i| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             if (@FieldType(model.Layer, name) == model.Matrix) {
                 const w = &@field(l, name);
-                if (w.out > 0 and @import("rows.sig").Engine.slow(w)) return w.type.label();
+                if (w.out > 0 and e.decoder.needs(i, name) and @import("rows.sig").Engine.slow(w)) return w.type.label();
             }
         };
         return null;
@@ -278,22 +285,26 @@ pub const Engine = struct {
     fn settle(e: *Engine, how: Options.Weights) !void {
         const m = &e.model;
         const tied = m.out.bytes.ptr == m.words.bytes.ptr;
-        for (m.layers[e.decoder.own..]) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) e.release(@field(l, name).bytes);
+        for (m.layers, 0..) |*l, i| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                if (!e.decoder.needs(i, name)) e.release(@field(l, name).bytes);
+            }
         };
         if (e.card.m != null and !tied) e.release(m.out.bytes);
         if (how == .mapped or how == .read and e.made.bytes.len > 0) return;
-        const list = try e.space.take(*[]const u8, 2 + e.decoder.own * @typeInfo(model.Layer).@"struct".field_names.len);
+        const list = try e.space.take(*[]const u8, 2 + m.layers.len * @typeInfo(model.Layer).@"struct".field_names.len);
         list[0] = &m.words.bytes;
         var n: usize = 1;
         if (e.card.m == null and !tied) {
             list[1] = &m.out.bytes;
             n = 2;
         }
-        for (m.layers[0..e.decoder.own]) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix and @field(l, name).bytes.len > 0) {
-                list[n] = &@field(l, name).bytes;
-                n += 1;
+        for (m.layers, 0..) |*l, i| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                if (@field(l, name).bytes.len > 0 and e.decoder.needs(i, name)) {
+                    list[n] = &@field(l, name).bytes;
+                    n += 1;
+                }
             }
         };
         var all: usize = 0;
