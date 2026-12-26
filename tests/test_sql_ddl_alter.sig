@@ -2386,6 +2386,168 @@ fn detachedChecks() !void {
     try sameState(&.{ checks, "SELECT a FROM dh1" });
 }
 
+/// ALTER TABLE statements under a lock weaker than ACCESS EXCLUSIVE
+/// (alter_table.sql, "lock levels"): what pg_locks shows, that readers and
+/// writers go on meanwhile, and that an abort puts everything back.
+fn alterLocks() !void {
+    reset();
+    const held = "SELECT CASE WHEN c.relname LIKE 'pg_toast%' THEN 'pg_toast' ELSE c.relname::text END, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.locktype = 'relation' AND c.relnamespace <> 11 ORDER BY 1, 2";
+    const options = "SELECT reloptions FROM pg_class WHERE relname = 'la'";
+    const clustered = "SELECT indisclustered FROM pg_index WHERE indexrelid = 'la_pkey'::regclass";
+    try run("CREATE TABLE la (f1 int PRIMARY KEY, f2 text)");
+    try run("INSERT INTO la VALUES (1, 'foo')");
+    try run("CREATE TABLE lb (f3 int PRIMARY KEY, f1 int)");
+    try run("INSERT INTO lb VALUES (1, 1)");
+    // SET STATISTICS: the transaction has an xid, as in PostgreSQL.
+    const stats = try db.begin();
+    try statement(stats, "ALTER TABLE la ALTER COLUMN f2 SET STATISTICS 150");
+    try same(try rows(stats, held), "la|ShareUpdateExclusiveLock");
+    try same(try rows(stats, "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid'"), "1");
+    db.abort(stats);
+    // CLUSTER ON: another transaction reads and writes the table, and a
+    // second ALTER waits.
+    const tx = try db.begin();
+    try statement(tx, "ALTER TABLE la CLUSTER ON la_pkey");
+    try same(try rows(tx, held), "la|ShareUpdateExclusiveLock;la_pkey|ShareUpdateExclusiveLock");
+    const writer = try db.begin();
+    try statement(writer, "INSERT INTO la VALUES (2, 'bar')");
+    try statement(writer, "UPDATE la SET f2 = 'baz' WHERE f1 = 1");
+    try same(try rows(writer, "SELECT f1, f2 FROM la ORDER BY f1"), "1|baz;2|bar");
+    const other = try db.begin();
+    try parks(other, "ALTER TABLE la SET (autovacuum_enabled = off)");
+    db.abort(other);
+    try commit(writer);
+    try commit(tx);
+    try expect("SELECT f1, f2 FROM la ORDER BY f1", "1|baz;2|bar");
+    try expect(clustered, "t");
+    try sameState(&.{ "SELECT f1, f2 FROM la ORDER BY f1", clustered });
+    // The writer may be the first to end up aborted, or the ALTER.
+    const undone = try db.begin();
+    try statement(undone, "ALTER TABLE la SET WITHOUT CLUSTER");
+    try same(try rows(undone, held), "la|ShareUpdateExclusiveLock");
+    try run("INSERT INTO la VALUES (3, 'kept')");
+    db.abort(undone);
+    try expect(clustered, "t");
+    try expect("SELECT count(*) FROM la", "3");
+    try run("ALTER TABLE la SET WITHOUT CLUSTER");
+    try expect(clustered, "f");
+    try sameState(&.{ "SELECT f1, f2 FROM la ORDER BY f1", clustered, options });
+    // Storage parameters lock the TOAST table too; a savepoint goes back to
+    // the list before it.
+    const set = try db.begin();
+    try statement(set, "ALTER TABLE la SET (autovacuum_enabled = off)");
+    try same(try rows(set, held), "la|ShareUpdateExclusiveLock;pg_toast|ShareUpdateExclusiveLock");
+    try db.savepoint(set, "s");
+    try statement(set, "ALTER TABLE la SET (autovacuum_enabled = on, toast_tuple_target = 200)");
+    try same(try rows(set, options), "{autovacuum_enabled=on,toast_tuple_target=200}");
+    _ = try db.rollbackTo(set, "s");
+    try same(try rows(set, options), "{autovacuum_enabled=off}");
+    db.abort(set);
+    try expect(options, "NULL");
+    try run("ALTER TABLE la SET (autovacuum_enabled = off)");
+    try expect(options, "{autovacuum_enabled=off}");
+    try sameState(&.{options});
+    // The list may become empty again (a record of its own).
+    try run("ALTER TABLE la RESET (autovacuum_enabled)");
+    try expect(options, "NULL");
+    try sameState(&.{options});
+    // The fillfactor a table has already changes no ctid; another one does,
+    // and waits for everybody.
+    const fill = try db.begin();
+    try statement(fill, "ALTER TABLE la SET (fillfactor = 100)");
+    try same(try rows(fill, held), "la|ShareUpdateExclusiveLock;pg_toast|ShareUpdateExclusiveLock");
+    db.abort(fill);
+    const reader = try db.begin();
+    try same(try rows(reader, "SELECT count(ctid) FROM la"), "3");
+    const refill = try db.begin();
+    try parks(refill, "ALTER TABLE la SET (fillfactor = 20)");
+    db.abort(refill);
+    db.abort(reader);
+    const distinct = try db.begin();
+    try statement(distinct, "ALTER TABLE la ALTER COLUMN f2 SET (n_distinct = 1)");
+    try same(try rows(distinct, held), "la|ShareUpdateExclusiveLock");
+    db.abort(distinct);
+    // Settings and a rewrite in one transaction.
+    const both = try db.begin();
+    try statement(both, "ALTER TABLE la SET (autovacuum_enabled = off)");
+    try statement(both, "ALTER TABLE la ADD COLUMN f4 int DEFAULT 4");
+    try statement(both, "ALTER TABLE la SET (toast_tuple_target = 200)");
+    try commit(both);
+    try expect(options, "{autovacuum_enabled=off,toast_tuple_target=200}");
+    try expect("SELECT count(f4) FROM la", "3");
+    try sameState(&.{ options, "SELECT * FROM la ORDER BY f1" });
+    try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
+}
+
+/// ADD FOREIGN KEY locks the referenced table against writers, and VALIDATE
+/// CONSTRAINT lets them go on.
+fn foreignKeyLocks() !void {
+    reset();
+    const held = "SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.locktype = 'relation' AND c.relnamespace <> 11 AND l.mode <> 'AccessExclusiveLock' ORDER BY 1, 2";
+    const state = "SELECT convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'nv'";
+    const pending = "f|FOREIGN KEY (f1) REFERENCES la(f1) NOT VALID";
+    const valid = "t|FOREIGN KEY (f1) REFERENCES la(f1)";
+    try run("CREATE TABLE la (f1 int PRIMARY KEY, f2 text)");
+    try run("INSERT INTO la VALUES (1, 'one'), (2, 'two')");
+    try run("CREATE TABLE lb (f3 int PRIMARY KEY, f1 int)");
+    try run("INSERT INTO lb VALUES (1, 1), (2, 2)");
+    // A referenced row somebody deletes while the key is added: the ALTER
+    // waits for the table, then finds the row gone.
+    const add = "ALTER TABLE lb ADD CONSTRAINT nv FOREIGN KEY (f1) REFERENCES la (f1)";
+    const deleter = try db.begin();
+    try statement(deleter, "DELETE FROM la WHERE f1 = 2");
+    const adder = try db.begin();
+    try parks(adder, add);
+    try commit(deleter);
+    if (resumed(adder, add)) |_| return error.InvalidStatementAccepted else |err| try check(err == error.ForeignKeyViolation);
+    db.abort(adder);
+    try run("DELETE FROM lb WHERE f1 = 2");
+    // The other way round the DELETE waits, and then knows the key.
+    const first = try db.begin();
+    try statement(first, add);
+    try same(try rows(first, held), "la|AccessShareLock;la|ShareRowExclusiveLock;la_pkey|AccessShareLock;lb_pkey|AccessShareLock");
+    const late = try db.begin();
+    try parks(late, "DELETE FROM la WHERE f1 = 1");
+    try commit(first);
+    if (resumed(late, "DELETE FROM la WHERE f1 = 1")) |_| return error.InvalidStatementAccepted else |err| try check(err == error.ForeignKeyViolation);
+    db.abort(late);
+    try run("ALTER TABLE lb DROP CONSTRAINT nv");
+    // NOT VALID reads no row of the altered table.
+    const unchecked = try db.begin();
+    try statement(unchecked, add ++ " NOT VALID");
+    try same(try rows(unchecked, held), "la|ShareRowExclusiveLock;la_pkey|AccessShareLock");
+    try commit(unchecked);
+    try expect(state, pending);
+    // VALIDATE: writers of both tables go on; the others see the mark gone
+    // when it commits.
+    const validator = try db.begin();
+    try statement(validator, "ALTER TABLE lb VALIDATE CONSTRAINT nv");
+    try same(try rows(validator, held), "la|AccessShareLock;la|RowShareLock;la_pkey|AccessShareLock;lb|ShareUpdateExclusiveLock;lb_pkey|AccessShareLock");
+    try same(try rows(validator, state), valid);
+    try expect(state, pending);
+    try run("INSERT INTO la VALUES (3, 'three')");
+    try run("INSERT INTO lb VALUES (3, 3)");
+    db.abort(validator);
+    try expect(state, pending);
+    const again = try db.begin();
+    try statement(again, "ALTER TABLE lb VALIDATE CONSTRAINT nv");
+    try run("INSERT INTO lb VALUES (4, 3)");
+    try commit(again);
+    try expect(state, valid);
+    try sameState(&.{ state, "SELECT * FROM lb ORDER BY f3" });
+    // A CHECK, with a later change of the table in the same transaction.
+    try run("ALTER TABLE lb ADD CONSTRAINT positive CHECK (f3 > 1) NOT VALID");
+    try rejects("ALTER TABLE lb VALIDATE CONSTRAINT positive", error.CheckViolation, "SELECT convalidated FROM pg_constraint WHERE conname = 'positive'", "f");
+    try run("DELETE FROM lb WHERE f3 = 1");
+    const mixed = try db.begin();
+    try statement(mixed, "ALTER TABLE lb VALIDATE CONSTRAINT positive");
+    try statement(mixed, "ALTER TABLE lb ADD COLUMN f5 int DEFAULT 5");
+    try commit(mixed);
+    try expect("SELECT convalidated FROM pg_constraint WHERE conname = 'positive'", "t");
+    try sameState(&.{ "SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'lb'::regclass ORDER BY 1", "SELECT * FROM lb ORDER BY f3" });
+    try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
+}
+
 /// Generated columns: rules, functions they call, families (generated_stored.sql).
 fn round20Generated() !void {
     reset();
@@ -2694,6 +2856,8 @@ pub fn main() !void {
     try round20RowTypes();
     try round20Attach();
     try detachedChecks();
+    try alterLocks();
+    try foreignKeyLocks();
     try round20Generated();
     try round20Families();
     try round20Near();

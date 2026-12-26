@@ -1259,13 +1259,29 @@ pub fn Binder(comptime config: types.Config) type {
             family_type: bool = false,
             /// extras.reloptions holds the table's settings list after the
             /// statement (rel_settings.sig): the engine records it.
-            settings: bool = false,
+            settings: Settings = .{},
             /// ALTER INDEX ... RENAME of a constraint's index: a non-owner
             /// is told the index's name (RangeVarCallbackForAlterRelation).
             index_rename: bool = false,
             /// ALTER INDEX parent ATTACH PARTITION child: the child and
             /// parent index OIDs; the table is left as it is (round 7).
             attach_index: ?[2]u32 = null,
+
+            pub const Settings = packed struct(u8) {
+                /// The settings list is recorded.
+                recorded: bool = false,
+                /// The statement changes no row and no column: it is done on
+                /// the table itself under SHARE UPDATE EXCLUSIVE
+                /// (Database.alterInPlace), not on a copy of it.
+                in_place: bool = false,
+                /// CLUSTER ON: the index is locked too.
+                cluster_index: bool = false,
+                /// SET / RESET (...): the TOAST table is locked too.
+                toast: bool = false,
+                /// VALIDATE CONSTRAINT of CHECKs and foreign keys.
+                validate: bool = false,
+                _: u3 = 0,
+            };
         };
 
         /// Storage of one Bound.create_table or Bound.alter_table.
@@ -15672,7 +15688,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
             @memcpy(out.extras.reloptions.bytes[0..final.len], final);
             out.extras.reloptions.len = @intCast(final.len);
-            out.settings = true;
+            out.settings = .{ .recorded = true };
         }
 
         /// parse_int (guc.c) without units: an integer in base 10, 16
@@ -31995,6 +32011,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.name.slice(), out.columns[0..out.count]);
             if (context.family_target == null) try bindSettings(context, alter, entry, out);
+            if (validatesInPlace(context, alter, entry, out)) out.settings = .{ .in_place = true, .validate = true };
             return;
         }
 
@@ -32235,7 +32252,43 @@ pub fn Binder(comptime config: types.Config) type {
             if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
             @memcpy(out.extras.reloptions.bytes[0..final.len], final);
             out.extras.reloptions.len = @intCast(final.len);
-            out.settings = true;
+            out.settings = settingsLock(context, alter, current, final);
+        }
+
+        /// Whether the settings `alter` writes need only PostgreSQL's SHARE
+        /// UPDATE EXCLUSIVE (AlterTableGetLockLevel): CLUSTER ON, SET WITHOUT
+        /// CLUSTER, storage parameters and a column's n_distinct. No scan,
+        /// key check or write reads any of them; ANALYZE, CLUSTER and the
+        /// planner's estimates do, so concurrent readers and writers get the
+        /// same rows with the old list and the new. Not so:
+        /// - a new fillfactor: ctid is computed from it
+        ///   (Storage.heapTuplesPerPage), so a transaction that read a ctid
+        ///   would find another row there. It keeps ACCESS EXCLUSIVE.
+        /// - user_catalog_table: ACCESS EXCLUSIVE in PostgreSQL too.
+        fn settingsLock(context: *const Context, alter: *const Ast.AlterTable, before: []const u8, after: []const u8) AlterTable.Settings {
+            var out: AlterTable.Settings = .{ .recorded = true, .in_place = true };
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .cluster_on => out.cluster_index = true,
+                .without_cluster, .column_settings => {},
+                .table_options => |options| {
+                    out.toast = true;
+                    for (alter.options[options.first..][0..options.count]) |*option| {
+                        if (option.space == null and types.same(toName(context, option.name).slice(), "user_catalog_table")) return .{ .recorded = true };
+                    }
+                },
+                else => return .{ .recorded = true },
+            };
+            if (RS.fillfactor(before) != RS.fillfactor(after)) return .{ .recorded = true };
+            return out;
+        }
+
+        /// VALIDATE CONSTRAINT alone, of CHECKs and foreign keys of a plain
+        /// table outside every family: Database.validateInPlace.
+        fn validatesInPlace(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table, out: *const AlterTable) bool {
+            if (context.family_target != null or entry.relkind != 'r' or entry.parent != 0) return false;
+            for (context.pool.actionsOf(alter.actions)) |*action| if (action.* != .validate_constraint) return false;
+            for (out.check_not_null[0..out.count]) |flagged| if (flagged) return false;
+            return !hasChildren(context, entry.oid);
         }
 
         /// SET LOGGED needs every table its foreign keys reference to be

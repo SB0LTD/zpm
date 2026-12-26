@@ -100,6 +100,13 @@ pub fn find(bytes: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The fillfactor a list asks for (100 without one), as
+/// Table.heap_layout keeps it.
+pub fn fillfactor(bytes: []const u8) u8 {
+    const text = find(bytes, "fillfactor") orelse return 100;
+    return @min(@max(std.fmt.parseInt(u8, text, 10) catch 100, 10), 100);
+}
+
 /// Public reloptions items.
 pub fn publicCount(bytes: []const u8) usize {
     var count: usize = 0;

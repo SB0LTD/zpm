@@ -6186,7 +6186,9 @@ pub fn Database(comptime config: Config) type {
                 try envelope.addLock(.{ .table_oid = table.oid, .rowid = 0, .mode = mode });
             }
             for (&self.locks.rows) |*lock| {
-                if (!lock.used) continue;
+                // An index's lock (lockIndex) names no row to lock again;
+                // its table's lock, recorded above, stands for it.
+                if (!lock.used or lock.rowid & index_lock_tag != 0) continue;
                 for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
                     try envelope.addLock(.{ .table_oid = self.tables[lock.table].oid, .rowid = lock.rowid, .mode = @intFromEnum(holder.mode) });
                     break;
@@ -7826,6 +7828,12 @@ pub fn Database(comptime config: Config) type {
                         try self.attachIndex(slot, pair[0], pair[1], snap);
                         break :blk 0;
                     }
+                    // A table this transaction created or rewrote is its
+                    // own already: VALIDATE CONSTRAINT works on a copy.
+                    if (definition.settings.in_place and !(definition.settings.validate and self.tables[definition.table].pending_create)) {
+                        try self.alterInPlace(slot, definition, snap);
+                        break :blk 0;
+                    }
                     const altered_oid = self.tables[definition.table].oid;
                     // DROP INDEX in the partitioned index hierarchy.
                     var attached_drops: [64]u32 = undefined;
@@ -7835,7 +7843,7 @@ pub fn Database(comptime config: Config) type {
                         try self.detachForeignKeyRefs(definition.table, snap);
                         try self.detachTriggerStates(slot, definition.table, snap);
                     }
-                    if (definition.settings) try self.alterAccessMethod(definition, snap);
+                    if (definition.settings.recorded) try self.alterAccessMethod(definition, snap);
                     self.alterTable(slot, definition, snap) catch |err| return if (definition.concurrently) self.keepInvalidIndex(slot, definition, null, err) else err;
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     // CREATE INDEX: the partitions that kept an equivalent
@@ -7858,6 +7866,9 @@ pub fn Database(comptime config: Config) type {
                 .legacy_attribute_options => |options| blk: {
                     try self.lockTable(slot, options.table, .share_update_exclusive);
                     if (options.validation) |err| return err;
+                    // PostgreSQL's pg_attribute / pg_index update gives the
+                    // transaction its xid.
+                    self.txs[slot].xid_assigned = true;
                     if (options.with.options.len != 0) try self.setIndexOptions(slot, options.index, &options.with, options.reset, snap) else if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
                     break :blk 0;
                 },
@@ -28302,7 +28313,7 @@ pub fn Database(comptime config: Config) type {
                         try self.columnTypeUsage(column, snap);
                     }
                     // ALTER TABLE ... OF type (ATExecAddOf): USAGE on the type.
-                    if (alter.settings) {
+                    if (alter.settings.recorded) {
                         const wanted = rel_settings.find(alter.extras.reloptions.slice(), rel_settings.of_type_key);
                         const oid = if (wanted) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                         if (oid != 0 and oid != self.typedTableType(table.oid)) try self.needTypeUsage(oid, snap);
@@ -35540,6 +35551,8 @@ pub fn Database(comptime config: Config) type {
             tables: []const S.Table,
             pub fn has(self: LiveTables, oid: u32) bool {
                 if (oid & settings_shadow != 0) {
+                    // Its write's end takes it away (alterInPlace).
+                    if (oid & in_place_settings != 0) return true;
                     const copy = oid & ~settings_shadow;
                     return copy < self.tables.len and self.tables[copy].live and self.tables[copy].pending_create;
                 }
@@ -38560,7 +38573,7 @@ pub fn Database(comptime config: Config) type {
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;
-            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced else true;
+            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced and !self.validatedElsewhere(item.oid, snapshot) else true;
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
             const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique or kind == .exclusion) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
@@ -40833,7 +40846,7 @@ pub fn Database(comptime config: Config) type {
             if (constraint) |item| {
                 if (item.deferrable) text.add(" DEFERRABLE");
                 if (item.initially_deferred) text.add(" INITIALLY DEFERRED");
-                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid) text.add(" NOT VALID");
+                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid or self.validatedElsewhere(item.oid, self.seq_snap)) text.add(" NOT VALID");
             }
             if (text.shortened) return error.TextCapacity;
             return text.len;
@@ -41159,6 +41172,32 @@ pub fn Database(comptime config: Config) type {
             }
             if (self.locks.grantTable(table, slot, mode)) try M.recordLock(self, slot, .{ .kind = .table, .table = @intCast(table), .mode = @intFromEnum(mode) });
             self.setTableWait(slot, null);
+        }
+
+        /// The locks on indexes and TOAST tables a statement takes besides
+        /// its table's: entries of the row-lock table under the relation's
+        /// OID and this bit, which no rowid has. The row modes stand for
+        /// table modes that conflict alike: KEY SHARE for ACCESS SHARE, NO
+        /// KEY UPDATE for SHARE UPDATE EXCLUSIVE.
+        const index_lock_tag: u64 = 1 << 63;
+
+        /// Locks relation `oid` (an index or the TOAST table of `table`)
+        /// until the transaction ends. The caller holds `table` in at least
+        /// the same strength, and every statement that uses an index locks
+        /// its table first, so nothing conflicts here that did not wait
+        /// there. With the row-lock table full the index goes without its
+        /// own lock (pg_locks then shows none): the table's protects it.
+        fn lockIndex(self: *Self, slot: u16, table: usize, oid: u32, mode: locks_module.RowMode) Error!void {
+            const key = index_lock_tag | oid;
+            if (oid == 0 or !self.locks.rowEntryAvailable(table, key, slot)) return;
+            if (try self.locks.grantRow(table, key, slot, mode)) |granted| try M.recordLock(self, slot, granted);
+        }
+
+        /// ACCESS SHARE on every index of a table, as planning a query over
+        /// it takes (get_relation_info).
+        noinline fn lockIndexes(self: *Self, slot: u16, table: usize) Error!void {
+            var entries = IndexEntries.init(&self.tables[table]);
+            while (entries.next()) |entry| try self.lockIndex(slot, table, entry.oid, .key_share);
         }
 
         const Target = union(enum) { skip, authored, wait, ready: u32 };
@@ -42213,6 +42252,106 @@ pub fn Database(comptime config: Config) type {
             for (truncate.tables[0..truncate.count]) |index| try self.truncateSlot(slot, index, snap, .truncate);
         }
 
+        /// ALTER TABLE statements that leave the rows and columns as they
+        /// are (B.AlterTable.Settings.in_place), done on the table itself
+        /// under SHARE UPDATE EXCLUSIVE. alterTable's copy could not take a
+        /// weaker lock: what a concurrent writer adds to the old slot would
+        /// be missing from the new one. Here the slot stays, so writers and
+        /// readers go on in it. SHARE UPDATE EXCLUSIVE conflicts with itself
+        /// and with every lock DDL, VACUUM and ANALYZE take, so the
+        /// definition and the list bound above are still the table's, and
+        /// only one transaction at a time has a change to undo.
+        noinline fn alterInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const index = alter.table;
+            const table = &self.tables[index];
+            try self.checkNotInUse(index, "ALTER TABLE", snap);
+            try checkPendingLatePrimary(table);
+            try self.lockTable(slot, index, .share_update_exclusive);
+            // An older snapshot's table, altered since: the lock is on a
+            // slot nobody else uses now.
+            if (table.dead_csn != 0) return error.SerializationFailure;
+            if (alter.settings.validate) return self.validateInPlace(slot, alter, snap);
+            // The settings: see B.settingsLock for why readers and writers
+            // may go on. Like the copy's they are not versioned: a catalog
+            // query of another session sees them before the commit.
+            const list = alter.extras.reloptions.slice();
+            if (alter.settings.cluster_index) if (rel_settings.find(list, rel_settings.cluster_key)) |name| {
+                try self.lockIndex(slot, index, tableIndexOid(table, name), .no_key_update);
+            };
+            if (alter.settings.toast and toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid)))
+                try self.lockIndex(slot, index, toast.toastOf(table.oid), .no_key_update);
+            try self.reserveWrites(slot, 1);
+            var key: u32 = in_place_settings;
+            while (self.rel_options.find(settings_shadow | key).len != 0) key += 1;
+            try self.recordSettings(key, table.oid, list);
+            self.txs[slot].push(.{ .kind = .alter_settings, .table = @intCast(index), .new = key }) catch unreachable;
+        }
+
+        /// VALIDATE CONSTRAINT under SHARE UPDATE EXCLUSIVE, and ROW SHARE
+        /// on the table a foreign key references. Every writer already checks
+        /// a NOT VALID constraint for the rows it writes, and the constraint
+        /// was added under ACCESS EXCLUSIVE, so no open transaction holds an
+        /// unchecked row from before it: the committed rows the scan sees
+        /// are all that is left to check. A referenced row somebody is
+        /// deleting is waited for, and whoever deletes one later checks this
+        /// table. The constraint then only loses its NOT VALID mark, which
+        /// the catalogs show to others once this transaction has committed
+        /// (validatedElsewhere); an abort puts it back.
+        noinline fn validateInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            try self.lockReferenced(slot, alter, snap);
+            // Rows committed after an older snapshot are checked too.
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.validateAltered(slot, alter.table, alter, latest);
+            try self.reserveWrites(slot, alter.constraint_count);
+            for (table.constraints[0..table.constraint_count], 0..) |*constraint, at| {
+                if (!alter.check_constraint[at] or !constraint.not_valid) continue;
+                constraint.not_valid = false;
+                self.txs[slot].push(.{ .kind = .validate_constraint, .table = @intCast(alter.table), .old = @intCast(at) }) catch unreachable;
+            }
+        }
+
+        /// Whether another open transaction validated constraint `oid`: it
+        /// is still NOT VALID for `snap`.
+        fn validatedElsewhere(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == snap.slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    if (entry.kind == .validate_constraint and self.tables[entry.table].constraints[entry.old].oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
+        /// The tables the foreign keys `alter` adds or validates reference,
+        /// with their partitions: SHARE ROW EXCLUSIVE for a new key
+        /// (ATAddForeignKeyConstraint), as a DELETE or key UPDATE running
+        /// now does not know the key and would leave rows without the one
+        /// they reference; ROW SHARE for a VALIDATE. Taken before the
+        /// statement changes anything. The check's join uses the indexes of
+        /// both tables.
+        noinline fn lockReferenced(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            for (alter.constraints[0..alter.constraint_count], 0..) |*constraint, at| {
+                if (constraint.kind != .foreign or constraint.ref_oid == 0 or constraint.ref_oid == source.oid) continue;
+                const before: ?*const S.Constraint = for (source.constraints[0..source.constraint_count]) |*own| {
+                    if (constraint.oid != 0 and own.oid == constraint.oid) break own;
+                } else null;
+                if (before != null and !alter.check_constraint[at]) continue;
+                // One NOT ENFORCED until now is as new to a DELETE.
+                const known = if (before) |own| !own.not_enforced else false;
+                const parent = self.visibleTableSlot(constraint.ref_oid, snap) orelse continue;
+                var members: [config.tables]usize = undefined;
+                const count = self.familyMembers(parent, snap, &members);
+                for (members[0..count]) |member| {
+                    try self.lockTable(slot, member, if (known) .row_share else .share_row_exclusive);
+                    try self.lockIndexes(slot, member);
+                }
+                if (alter.check_constraint[at]) try self.lockIndexes(slot, alter.table);
+            }
+        }
+
         /// ALTER TABLE (copy on write): AccessExclusive on the table, then
         /// every row slot and version is copied into a free table slot with
         /// the new definition and the same OID. The catalog swaps the
@@ -42267,7 +42406,7 @@ pub fn Database(comptime config: Config) type {
                             return error.UnsupportedStatement;
                         fresh_definition = entry.table;
                     },
-                    .update, .delete, .truncate, .refresh_rows, .drop_table => {
+                    .update, .delete, .truncate, .refresh_rows, .drop_table, .validate_constraint => {
                         if (self.tables[entry.table].oid == source.oid) return error.UnsupportedStatement;
                     },
                     else => {},
@@ -42285,6 +42424,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
+            if (alter.command == .alter_table) try self.lockReferenced(slot, alter, snap);
             // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
             if (alter.namespace) |to_namespace| if (to_namespace != source.namespace) try self.moveOwnedSequences(slot, source.oid, to_namespace, snap);
             // Views using a dropped or retyped column, and foreign keys of
@@ -42461,7 +42601,7 @@ pub fn Database(comptime config: Config) type {
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
             try self.alterRowHistory(slot, source, alter, snap);
-            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42661,6 +42801,8 @@ pub fn Database(comptime config: Config) type {
         /// until the ALTER commits or aborts. Without room for it the ALTER
         /// is refused (54000): a rollback could not undo it.
         const settings_shadow: u32 = 0x8000_0000;
+        /// The key bit of a list alterInPlace replaced: no copy's slot.
+        const in_place_settings: u32 = 0x4000_0000;
         fn recordSettings(self: *Self, copy_slot: usize, oid: u32, bytes: []const u8) Error!void {
             const previous = self.rel_options.find(oid);
             var shadow: [S.reloptions_capacity]u8 = undefined;
@@ -42678,11 +42820,7 @@ pub fn Database(comptime config: Config) type {
         /// Table.heap_layout's fillfactor from the table's reloptions (the
         /// VACUUM / ANALYZE bit kept).
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
-            var fill: u8 = 100;
-            if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| {
-                const value = std.fmt.parseInt(u8, text, 10) catch 100;
-                fill = @min(@max(value, 10), 100);
-            }
+            const fill = rel_settings.fillfactor(self.rel_options.find(oid));
             if (oid == 0) return;
             for (self.tables[0..]) |*table| if (table.oid == oid) {
                 table.heap_layout = (table.heap_layout & 0x80) | fill;
@@ -49389,6 +49527,14 @@ pub fn Database(comptime config: Config) type {
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
                     .catalog_insert, .catalog_delete, .event_role, .event_when => {},
+                    .alter_settings => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeSettings(writer, table, self.rel_options.find(table.oid));
+                    },
+                    .validate_constraint => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeConstraintsAdded(writer, table, self.rel_options.find(table.oid));
+                    },
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),
                     .object_insert => {
                         try writer.op(.object_create);
@@ -51160,7 +51306,7 @@ pub fn Database(comptime config: Config) type {
         /// nowhere (catalog rows ride on their DDL entry).
         fn temporaryWrite(self: *const Self, entry: M.Write) bool {
             return switch (entry.kind) {
-                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table => self.temporaryNamespace(self.tables[entry.table].namespace),
+                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table, .alter_settings, .validate_constraint => self.temporaryNamespace(self.tables[entry.table].namespace),
                 .create_sequence, .drop_sequence, .alter_sequence => self.temporaryNamespace(self.seqs[entry.table].namespace),
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
@@ -59977,7 +60123,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
             // Another access method (AT_REWRITE_ACCESS_METHOD): 8.
-            if (alter.settings) {
+            if (alter.settings.recorded) {
                 const method = if (rel_settings.find(alter.extras.reloptions.slice(), rel_settings.access_method_key)) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                 if (method != self.relationAccessMethod(source.oid)) reason |= 8;
             }
@@ -67455,8 +67601,8 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
-        /// pg_locks: every transaction's virtualxid lock, the table locks
-        /// held and awaited, and advisory locks (row locks live on rows, as
+        /// pg_locks: every transaction's virtualxid lock, the table and
+        /// index locks held, the table locks awaited, and advisory locks (row locks live on rows, as
         /// in PostgreSQL). The registry maps transactions and sessions to
         /// backend pids.
         noinline fn lockRows(self: *Self, sink: *X.RowSink) Error!void {
@@ -67500,6 +67646,16 @@ pub fn Database(comptime config: Config) type {
                             .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
                             boolCell(true), boolCell(false), .null_value });
                     }
+                }
+                // Locks on indexes and TOAST tables (lockIndex).
+                for (self.locks.rows[0..self.locks.row_high]) |*lock| {
+                    if (!lock.used or lock.rowid & index_lock_tag == 0) continue;
+                    for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
+                        const mode: locks_module.TableMode = if (holder.mode == .key_share) .access_share else .share_update_exclusive;
+                        try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(@as(u32, @truncate(lock.rowid))), .null_value, .null_value, .null_value,
+                            .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(mode))),
+                            boolCell(true), boolCell(false), .null_value });
+                    };
                 }
                 if (tx.table_wait) |waiting| {
                     try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[waiting.table].oid), .null_value, .null_value, .null_value,

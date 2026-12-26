@@ -105,11 +105,14 @@
 //!                     schema where its name is free, and so may one of a
 //!                     plain table (ALTER TABLE SET SCHEMA, round 16: records
 //!                     older replicas refused) or foreign table (round 22); 126 stays reserved.
-//!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
+//!    157 table_options (regression dml lane): oid u32, len u8 (0-120) and
 //!                     the table's storage parameters ("name=value" items,
 //!                     each ended by a zero byte), written after the
 //!                     definition of a table created WITH (...). Tables
 //!                     without them keep their records byte for byte.
+//!                     Alone (round 23) it is an ALTER TABLE that changes
+//!                     only settings; length 0, which older replicas
+//!                     refuse, leaves the table none.
 //!    166 rename_sequence (regression security lane, round 12): oid u32 and
 //!                     the new name (len u8 + bytes), written after the op 14
 //!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
@@ -910,6 +913,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Also written after the rows of an op 105 (round 22).
         pub fn encodeTableOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             if (reloptions.len == 0) return;
+            try encodeSettings(writer, table, reloptions);
+        }
+
+        /// Op 157 of an ALTER TABLE done in place: the whole list after it,
+        /// also an empty one.
+        pub fn encodeSettings(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             try writer.op(.table_options);
             try writer.int(u32, table.oid);
             try writer.int(u8, @intCast(reloptions.len));
@@ -3888,7 +3897,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const index = try findVTable(scratch, try reader.int(u32));
                         if (scratch.tables[index].relkind == 'v') return error.InvalidChangeRecord;
                         const len = try reader.int(u8);
-                        if (len == 0 or len > S.reloptions_capacity) return error.InvalidChangeRecord;
+                        if (len > S.reloptions_capacity) return error.InvalidChangeRecord;
                         var last: u8 = 0;
                         for (0..len) |_| last = try reader.int(u8);
                         if (last != 0) return error.InvalidChangeRecord;
