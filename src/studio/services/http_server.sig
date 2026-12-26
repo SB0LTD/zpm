@@ -225,6 +225,9 @@ pub fn Server(comptime config: Config) type {
             access: Access = .inference,
             headers: []const Header,
             slot: *Slot,
+            /// A body that is here already, for a request that one handler
+            /// puts to another: `readBody` gives it.
+            given: ?[]const u8 = null,
 
             pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
                 for (self.headers) |h| if (text.eqlFold(h.name, name)) return h.value;
@@ -233,6 +236,13 @@ pub fn Server(comptime config: Config) type {
 
             /// The next piece of a streamed body; 0 at its end.
             pub fn readBody(self: *Request, out: []u8) Error!usize {
+                if (self.given) |rest| {
+                    const n = @min(out.len, rest.len);
+                    if (rest.len != 0 and n == 0) return error.BodyTooLarge;
+                    @memcpy(out[0..n], rest[0..n]);
+                    self.given = rest[n..];
+                    return n;
+                }
                 return self.slot.readBody(out);
             }
 
@@ -262,6 +272,9 @@ pub fn Server(comptime config: Config) type {
             /// What a browser may do with the answer; only a page of the
             /// server's own needs more.
             policy: []const u8 = "default-src 'none'; frame-ancestors 'none'",
+            /// The body goes here, and nothing to the client: for a request
+            /// that one handler puts to another.
+            hold: ?*text.Builder = null,
 
             /// A whole answer.
             pub fn send(self: *Response, status: u16, content_type: []const u8, body: []const u8) Error!void {
@@ -298,7 +311,7 @@ pub fn Server(comptime config: Config) type {
                 self.head(&b, content_type, length) catch return error.BadResponse;
                 self.mode = if (length != null) .exact else if (self.http10) .until_close else .chunked;
                 self.left = length orelse 0;
-                try self.slot.write(b.text());
+                if (self.hold == null) try self.slot.write(b.text());
             }
 
             fn head(self: *Response, b: *text.Builder, content_type: []const u8, length: ?u64) text.Builder.Error!void {
@@ -341,6 +354,7 @@ pub fn Server(comptime config: Config) type {
                 }
                 if (self.head_only) return;
                 self.sent += bytes.len;
+                if (self.hold) |h| return h.put(bytes) catch error.BadResponse;
                 if (self.mode != .chunked) return self.slot.write(bytes);
                 var size: [20]u8 = undefined;
                 try self.slot.write(std.fmt.bufPrint(&size, "{x}\r\n", .{bytes.len}) catch unreachable);
@@ -391,7 +405,7 @@ pub fn Server(comptime config: Config) type {
                 if (self.finished) return;
                 if (self.mode == .none or (self.mode == .exact and self.left != 0)) return error.BadResponse;
                 self.finished = true;
-                if (self.mode == .chunked and !self.head_only) try self.slot.write("0\r\n\r\n");
+                if (self.mode == .chunked and !self.head_only and self.hold == null) try self.slot.write("0\r\n\r\n");
             }
         };
 

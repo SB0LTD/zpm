@@ -62,6 +62,21 @@ fn endless(_: ?*anyopaque, req: *S.Request, res: *S.Response) anyerror!void {
     }
     saw_cancel.store(true, .release);
 }
+/// Puts its request to another handler, and gives what came back in brackets.
+fn inner(ctx: ?*anyopaque, req: *S.Request, res: *S.Response) anyerror!void {
+    var buf: [256]u8 = undefined;
+    var b: @import("text.sig").Builder = .{ .buf = &buf };
+    var r = req.*;
+    r.given = "0123456789";
+    var out: S.Response = .{ .slot = req.slot, .head_only = false, .keep_alive = false, .http10 = false, .hold = &b };
+    try b.put("[");
+    try upload(ctx, &r, &out);
+    out = .{ .slot = req.slot, .head_only = false, .keep_alive = false, .http10 = false, .hold = &b };
+    try sse(ctx, &r, &out);
+    try out.finish();
+    try b.put("]");
+    try res.send(200, "text/plain", b.text());
+}
 fn observe(_: ?*anyopaque, _: http_server.Event) void {
     _ = events.fetchAdd(1, .acq_rel);
 }
@@ -71,6 +86,7 @@ const routes = [_]S.Route{
     .{ .method = .POST, .path = "/echo", .handler = echo },
     .{ .method = .GET, .path = "/v1/models/*", .handler = model },
     .{ .method = .GET, .path = "/sse", .handler = sse },
+    .{ .method = .GET, .path = "/inner", .handler = inner },
     .{ .method = .GET, .path = "/broken", .handler = broken },
     .{ .method = .GET, .path = "/halfway", .handler = halfway },
     .{ .method = .GET, .path = "/endless", .handler = endless },
@@ -316,4 +332,14 @@ test "http_server: slow clients, idle slots, shutdown" {
     try testing.expect(events.load(.acquire) > 0);
     stream2.close();
     try testing.expectError(error.ConnectFailed, stream.connect("127.0.0.1", server.port(), 1500));
+}
+
+test "http_server: one handler asks another, and the client sees only the one answer" {
+    try begin(.{});
+    defer server.stop(500);
+    streamed.store(0, .release);
+    const got = try talk("GET /inner HTTP/1.1\r\n@H@KConnection: close\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n[{}data: {\"a\":1}\n\nevent: note\ndata: two\ndata: lines\ndata: event: forged\n\ndata: [DONE]\n\n]"));
+    try testing.expectEqual(1, std.mem.count(u8, got, "HTTP/1.1 "));
+    try testing.expectEqual(10, streamed.load(.acquire));
 }
