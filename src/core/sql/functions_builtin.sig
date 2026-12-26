@@ -158,6 +158,7 @@ pub const Fn = enum(u8) {
     // control data (round 22, internals lane).
     pg_stat_file, pg_control_checkpoint, pg_control_init, pg_control_recovery, pg_control_system,
     // mcxtfuncs.c, replication/logical/origin.c.
+    pg_column_toast_chunk_id,
     pg_log_backend_memory_contexts, pg_replication_origin_create, pg_replication_origin_drop, pg_replication_origin_oid,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
@@ -269,6 +270,7 @@ const entries = [_]Entry{
     .{ .name = "pg_stat_file", .f = .pg_stat_file },
     .{ .name = "pg_control_checkpoint", .f = .pg_control_checkpoint }, .{ .name = "pg_control_init", .f = .pg_control_init },
     .{ .name = "pg_control_recovery", .f = .pg_control_recovery },     .{ .name = "pg_control_system", .f = .pg_control_system },
+    .{ .name = "pg_column_toast_chunk_id", .f = .pg_column_toast_chunk_id },
     .{ .name = "pg_log_backend_memory_contexts", .f = .pg_log_backend_memory_contexts },
     .{ .name = "pg_replication_origin_create", .f = .pg_replication_origin_create },
     .{ .name = "pg_replication_origin_drop", .f = .pg_replication_origin_drop },
@@ -344,7 +346,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_current_logfile, .pg_read_file, .pg_read_binary_file => 'v',
         .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => 'v',
         .pg_log_backend_memory_contexts, .pg_replication_origin_create, .pg_replication_origin_drop => 'v',
-        .pg_replication_origin_oid => 's',
+        .pg_replication_origin_oid, .pg_column_toast_chunk_id => 's',
         .pg_settings_get_flags, .pg_describe_object, .pg_get_statisticsobjdef, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -1508,6 +1510,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),
                 .pg_get_object_address => return objectAddress(ctx, n),
                 .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => return serverRecordCall(ctx, n, serverRecord(of(n)).?),
+                .pg_column_toast_chunk_id => return toastChunk(ctx, n),
                 .pg_log_backend_memory_contexts => return logMemoryContexts(ctx, n),
                 .pg_replication_origin_create, .pg_replication_origin_drop, .pg_replication_origin_oid => return replicationOrigin(ctx, n, of(n)),
                 .pg_split_walfile_name => return splitWalfileName(ctx, n),
@@ -2952,6 +2955,17 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             var sink: server_sets.Sink(V.Cell) = .{ .context = &taker, .row = &Taker.row };
             _ = try hook.call(hook.ptr, .server_rows, if (args.count != 0) textOf(&cells[0]) else "", "", server_sets.record_base + @intFromEnum(record), 0, @intFromBool(args.count == 2 and cells[1].boolean), std.mem.asBytes(&sink));
             return taker.out;
+        }
+
+        /// pg_column_toast_chunk_id: a value kept out of its row is known by
+        /// its place in the value heap (toast.sig).
+        noinline fn toastChunk(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const cell = try E.eval(ctx, n.b);
+            const bytes = V.outOfLine(&cell) orelse return .null_value;
+            const hook = ctx.session.engine orelse return .null_value;
+            var scratch: [1]u8 = undefined;
+            const reply = try hook.call(hook.ptr, .toast_chunk, bytes, "", @intCast(n.text.len), n.column, 0, &scratch);
+            return if (reply.null_value) .null_value else .{ .integer = reply.integer };
         }
 
         noinline fn logMemoryContexts(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {

@@ -58,7 +58,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_roles, pg_authid, pg_auth_members, pg_policy, pg_policies, pg_description, pg_shdescription, pg_foreign_data_wrapper, pg_foreign_server, pg_publication, pg_extension, pg_tables, table_privileges, pg_enum, pg_database, pg_am, pg_collation, pg_constraint, pg_statistic_ext,
     pg_publication_rel, pg_publication_namespace, pg_settings, pg_depend, pg_tablespace, pg_foreign_table,
     pg_init_privs, pg_cast, pg_transform, pg_language, pg_operator, pg_opclass, pg_opfamily, pg_ts_parser, pg_ts_template, pg_ts_dict, pg_ts_config, pg_default_acl, pg_conversion, pg_range, pg_event_trigger, pg_partitioned_table, pg_subscription,
-    pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
+    pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, toast_chunks, pg_parameter_acl,
     // Role views over pg_authid (roles lane, 0.5.0).
     pg_user, pg_shadow, pg_group,
     // User aggregates (round 2, routines lane).
@@ -1190,6 +1190,7 @@ const monitor_callbacks = [_]BuiltinCallback{
     .{ .oid = 3297, .name = "pg_ls_dir", .args = &.{ 25, 16, 16 }, .result = 25, .volatility = 'v', .retset = true, .owner_execute_only = true },
     .{ .oid = 2623, .name = "pg_stat_file", .args = &.{25}, .outs = &.{ 20, 1184, 1184, 1184, 1184, 16 }, .names = &.{ "filename", "size", "access", "modification", "change", "creation", "isdir" }, .result = 2249, .volatility = 'v', .source = "pg_stat_file_1arg", .owner_execute_only = true },
     .{ .oid = 3307, .name = "pg_stat_file", .args = &.{ 25, 16 }, .outs = &.{ 20, 1184, 1184, 1184, 1184, 16 }, .names = &.{ "filename", "missing_ok", "size", "access", "modification", "change", "creation", "isdir" }, .result = 2249, .volatility = 'v', .owner_execute_only = true },
+    .{ .oid = 6316, .name = "pg_column_toast_chunk_id", .args = &.{2276}, .result = 26, .volatility = 's' },
     .{ .oid = 4543, .name = "pg_log_backend_memory_contexts", .args = &.{23}, .result = 16, .volatility = 'v', .owner_execute_only = true },
     .{ .oid = 6003, .name = "pg_replication_origin_create", .args = &.{25}, .result = 26, .volatility = 'v', .owner_execute_only = true },
     .{ .oid = 6004, .name = "pg_replication_origin_drop", .args = &.{25}, .result = 2278, .volatility = 'v', .owner_execute_only = true },
@@ -1536,6 +1537,8 @@ const pg_statistic_ext_columns = [_]ViewColumn{
 };
 const pg_attrdef_columns = [_]ViewColumn{ col("oid", .oid), col("adrelid", .oid), col("adnum", .int2), nodeTree("adbin") };
 const pg_sequence_columns = [_]ViewColumn{ col("seqrelid", .oid), col("seqtypid", .oid), col("seqstart", .int8), col("seqincrement", .int8), col("seqmax", .int8), col("seqmin", .int8), col("seqcache", .int8), col("seqcycle", .boolean) };
+/// A TOAST table (create_toast_table).
+const toast_chunks_columns = [_]ViewColumn{ col("chunk_id", .oid), col("chunk_seq", .int4), col("chunk_data", .bytea) };
 const sequence_state_columns = [_]ViewColumn{ col("last_value", .int8), col("log_cnt", .int8), col("is_called", .boolean) };
 const pg_indexes_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("indexname", .name), col("tablespace", .name), col("indexdef", .text) };
 const pg_views_columns = [_]ViewColumn{ col("schemaname", .name), col("viewname", .name), col("viewowner", .name), col("definition", .text) };
@@ -1946,6 +1949,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_attrdef => &pg_attrdef_columns,
         .pg_sequence => &pg_sequence_columns,
         .sequence_state => &sequence_state_columns,
+        .toast_chunks => &toast_chunks_columns,
         .pg_indexes => &pg_indexes_columns,
         .pg_views => &pg_views_columns,
         .pg_matviews => &pg_matviews_columns,

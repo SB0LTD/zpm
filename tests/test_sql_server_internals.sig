@@ -10,7 +10,12 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 20, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 1024, .catalog_objects = 96, .object_text_bytes = 600, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .relations = 8, .subqueries = 32, .ctes = 8, .routines = 16, .triggers = 12, .rules = 4, .routine_depth = 16, .nested_statements = 8, .work_rows = 256, .schemas = 6 });
 
+const trace = false;
 var assertions: usize = 0;
+var value_memory: [1 << 18]u8 align(16) = undefined;
+var value_scratch: [1 << 17]u8 align(16) = undefined;
+var replica_memory: [1 << 18]u8 align(16) = undefined;
+var replica_scratch: [1 << 17]u8 align(16) = undefined;
 var db: DB = .{};
 var replica: DB = .{};
 var scratch: DB.ReplayScratch = .{};
@@ -63,6 +68,7 @@ fn query(target: *DB, source: []const u8) ![]const u8 {
     const result = &result_slot;
     result.* = .{};
     result.bindValueMemory(&query_values);
+    if (trace) std.debug.print("{s}\n", .{source});
     target.execute(source, result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -81,6 +87,7 @@ fn replicate(source: []const u8) !*DB.Result {
     result.* = .{};
     result.bindValueMemory(&query_values);
     var used: usize = 0;
+    if (trace) std.debug.print("{s}\n", .{source});
     db.executeChanges(source, result, &record, &used, null, null) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -436,8 +443,71 @@ fn replicationOrigins() !void {
     try sameState(&.{"SELECT pg_replication_origin_oid('regress_two'), pg_replication_origin_oid('regress_four')"});
 }
 
+/// A TOAST table shows the values kept out of their rows (toast.sig): the
+/// sizes, chunk ids and chunks of one storage.
+fn toasted() !void {
+    var name: [160]u8 = undefined;
+    const Of = struct {
+        fn relation(out: []u8, comptime text: []const u8) ![]const u8 {
+            const oid = try query(&db, "SELECT oid FROM pg_class WHERE relname = 'wide'");
+            var kept: [16]u8 = undefined;
+            @memcpy(kept[0..oid.len], oid);
+            return std.fmt.bufPrint(out, text, .{kept[0..oid.len]});
+        }
+    };
+    const empty = "SELECT pg_relation_size(reltoastrelid) = 0 FROM pg_class WHERE relname = 'wide'";
+    try run("CREATE TABLE wide (f1 text)");
+    try expect(empty, "t");
+    try expect("SELECT pg_relation_size('wide'), pg_table_size('wide'), pg_total_relation_size('wide'), pg_indexes_size('wide')", "0|8192|8192|0");
+    for (0..4) |_| try run("INSERT INTO wide VALUES (repeat('1234567890', 300))");
+    try expect(empty, "f");
+    try expect("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'wide'", "16384");
+    try expect("SELECT count(DISTINCT pg_column_toast_chunk_id(f1)) FROM wide", "4");
+    try expect("SELECT pg_column_toast_chunk_id('x'), pg_column_toast_chunk_id(NULL), pg_column_toast_chunk_id(7)", "NULL|NULL|NULL");
+    try expect(try Of.relation(&name, "SELECT count(*), count(DISTINCT chunk_id), min(chunk_seq), max(chunk_seq), sum(length(chunk_data)) FROM pg_toast.pg_toast_{s}"), "8|4|0|1|12000");
+    try expect(try Of.relation(&name, "SELECT count(*) FROM wide WHERE pg_column_toast_chunk_id(f1) IN (SELECT chunk_id FROM pg_toast.pg_toast_{s})"), "4");
+    // A wider target keeps the values in their tuples; so does PLAIN.
+    try run("TRUNCATE wide");
+    try run("ALTER TABLE wide SET (toast_tuple_target = 4080)");
+    for (0..4) |_| try run("INSERT INTO wide VALUES (repeat('1234567890', 300))");
+    try expect(empty, "t");
+    try expect("SELECT count(pg_column_toast_chunk_id(f1)), pg_relation_size('wide') FROM wide", "0|16384");
+    try run("ALTER TABLE wide RESET (toast_tuple_target)");
+    try expect("SELECT count(pg_column_toast_chunk_id(f1)) FROM wide", "4");
+    try run("ALTER TABLE wide ALTER f1 SET STORAGE PLAIN");
+    try expect("SELECT count(pg_column_toast_chunk_id(f1)) FROM wide", "0");
+    try run("ALTER TABLE wide ALTER f1 SET STORAGE EXTERNAL");
+    // Its owner reads it, with USAGE on the schema.
+    try expect(try Of.relation(&name, "SELECT count(*) FROM pg_toast.pg_toast_{s}"), "8");
+    try run("CREATE ROLE toaster");
+    try run("GRANT SELECT ON wide TO toaster");
+    try run("SET ROLE toaster");
+    try refuses(try Of.relation(&name, "SELECT * FROM pg_toast.pg_toast_{s}"), error.InsufficientPrivilege, "permission denied for schema pg_toast", "");
+    try refuses("SELECT * FROM pg_toast.pg_toast_1213", error.InsufficientPrivilege, "permission denied for schema pg_toast", "");
+    try run("RESET ROLE");
+    try run("GRANT USAGE ON SCHEMA pg_toast TO toaster");
+    try expect("SELECT has_schema_privilege('toaster', 'pg_toast', 'USAGE')", "t");
+    try run("SET ROLE toaster");
+    const oid = try query(&db, "SELECT oid FROM pg_class WHERE relname = 'wide'");
+    var message: [64]u8 = undefined;
+    const denied = try std.fmt.bufPrint(&message, "permission denied for table pg_toast_{s}", .{oid});
+    try refuses(try Of.relation(&name, "SELECT * FROM pg_toast.pg_toast_{s}"), error.InsufficientPrivilege, denied, "");
+    try run("RESET ROLE");
+    try run("ALTER TABLE wide OWNER TO toaster");
+    try run("SET ROLE toaster");
+    try expect(try Of.relation(&name, "SELECT count(*) FROM pg_toast.pg_toast_{s}"), "8");
+    try run("RESET ROLE");
+    try run("REVOKE USAGE ON SCHEMA pg_toast FROM toaster");
+    try run("DROP TABLE wide");
+    try run("DROP ROLE toaster");
+    try expect("SELECT count(*) FROM pg_toast.pg_toast_1262", "0");
+}
+
 pub fn main() !void {
+    try db.bindValueMemory(&value_memory, &value_scratch, 1 << 16);
+    try replica.bindValueMemory(&replica_memory, &replica_scratch, 1 << 16);
     try serverFiles();
     try replicationOrigins();
+    try toasted();
     std.debug.print("{{\"suite\":\"sql_server_internals\",\"pass\":true,\"assertions\":{d},\"records_replayed\":{d}}}\n", .{ assertions, records_applied });
 }

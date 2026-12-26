@@ -37,6 +37,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const jsonpath = @import("jsonpath.sig");
@@ -5007,6 +5008,23 @@ pub fn Binder(comptime config: types.Config) type {
                     const wanted: []const T = if (f != .pg_stat_file) &.{} else if (count == 2) &.{ .text, .boolean } else &.{.text};
                     try builtinSignature(context, n, args[0..count], wanted, .record);
                     n.typmod = -1;
+                },
+                .pg_column_toast_chunk_id => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .oid, true);
+                    // The table column it reads: its storage and its
+                    // table's toast_tuple_target decide (`text.len` its
+                    // table's slot + 1, `column` its attribute number).
+                    const read = context.node(args[0]);
+                    if (read.kind == .column) {
+                        var owner: ?*const Scope = scope;
+                        for (0..read.level) |_| owner = if (owner) |o| o.parent else null;
+                        if (owner) |o| if (read.relation < o.rel_count) if (o.rels[read.relation].table orelse o.rels[read.relation].read_table) |slot| {
+                            n.text.len = slot + 1;
+                            n.column = read.column + 1;
+                        };
+                    }
                 },
                 .pg_log_backend_memory_contexts => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .boolean),
                 .pg_replication_origin_create, .pg_replication_origin_oid => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .oid),
@@ -14548,6 +14566,26 @@ pub fn Binder(comptime config: types.Config) type {
             else if (publicLookup(context, name)) catalog.public_namespace else return error.TableNotFound;
             const wanted = toName(context, name);
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
+        }
+
+        /// The slot of the table whose TOAST table `schema.name` is
+        /// (toast.sig), Source.sequence of a `.toast_chunks` source;
+        /// toast.no_slot for a catalog's.
+        fn toastTableNamed(context: *const Context, schema: ?ast.Ident, name: ast.Ident) ?usize {
+            const qualifier = schema orelse return null;
+            if (context.dialect != .postgres) return null;
+            const wanted = toName(context, name);
+            const named = toast.parseName(wanted.slice()) orelse return null;
+            if (named.index) return null;
+            const schema_name = toName(context, qualifier);
+            const permanent = types.same(schema_name.slice(), "pg_toast");
+            if (!permanent and !std.mem.startsWith(u8, schema_name.slice(), "pg_toast_temp_")) return null;
+            if (permanent) for (&toast.catalog_toasts) |*entry| if (entry.relation == named.relation) return toast.no_slot;
+            const slot = findTableOid(context, named.relation) orelse return null;
+            const table = &context.tables[slot];
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            if (permanent == (context.temp_namespace != 0 and table.namespace == context.temp_namespace)) return null;
+            return slot;
         }
 
         fn inlinedText(context: *const Context, at: usize) bool {
@@ -25777,6 +25815,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect == .postgres) rel.catalog_oid = catalog.bootstrapRelationOid(view) orelse 0;
                     rel.name = literalName(@tagName(view));
                     source.view = view;
+                } else if (toastTableNamed(context, item.schema, item.name)) |slot| {
+                    rel.view = .toast_chunks;
+                    rel.name = toName(context, item.name);
+                    source.view = .toast_chunks;
+                    source.sequence = slot;
                 } else {
                     const found = lookupRelation(context, item.schema, item.name) catch |err| {
                         if (err != error.TableNotFound) return err;
@@ -27926,7 +27969,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         if (err != error.TableNotFound or context.dialect != .postgres) return err;
                         const ref = q.from orelse return err;
-                        if ((try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
+                        if (toastTableNamed(context, ref.schema, ref.name) == null and (try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
                         if (context.plans == null or q.lock.strength != .none) return error.UnsupportedStatement;
                         const root = try bindPlan(context, index, null, null, false);
                         try resolveUnknown(context, root);
@@ -34123,7 +34166,7 @@ pub fn Binder(comptime config: types.Config) type {
                 @memcpy(out.extras.query.bytes[0..text.len], text);
             }
             for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
-                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0) {
+                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0 and source.view == .sequence_state) {
                     if (context.catalog.sequenceNamespace(sequence_slot, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
                 };
                 const table = source.table orelse heapRowsTable(context, source.plan) orelse continue;

@@ -482,6 +482,8 @@ pub const monitor_members = [_]u32{ 3374, 3375, 3377 };
 pub const monitor_member_oids = [_]u32{ 10308, 10309, 10310 };
 /// The built-in public schema.
 pub const public_namespace: u32 = 2200;
+/// pg_toast (catalog.sig), whose USAGE can be granted too.
+pub const toast_namespace: u32 = 99;
 
 pub fn predefinedRole(oid: u32) bool {
     for (predefined_oids) |known| if (known == oid) return true;
@@ -5866,12 +5868,12 @@ pub fn Objects(comptime config: types.Config) type {
                     .schema_acl => {
                         // The public schema (owned by pg_database_owner)
                         // carries grants since the privileges lane.
-                        const original = if (target == public_namespace) role_pg_database_owner else ctx.objectPrivateSchemaOwner(target) orelse return error.ChangeRecordConflict;
+                        const original = if (target == public_namespace) role_pg_database_owner else if (target == toast_namespace) bootstrap_role else ctx.objectPrivateSchemaOwner(target) orelse return error.ChangeRecordConflict;
                         if (v.sub == 0 and self.schemaOwner(target, original) != v.owner) return error.ChangeRecordConflict;
                         if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
                     },
                     .schema_acl_state => {
-                        const original = if (target == public_namespace) role_pg_database_owner else ctx.objectPrivateSchemaOwner(target) orelse return error.ChangeRecordConflict;
+                        const original = if (target == public_namespace) role_pg_database_owner else if (target == toast_namespace) bootstrap_role else ctx.objectPrivateSchemaOwner(target) orelse return error.ChangeRecordConflict;
                         if (self.schemaOwner(target, original) != v.owner) return error.ChangeRecordConflict;
                     },
                     .column_acl => {

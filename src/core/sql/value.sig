@@ -694,6 +694,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     server_rows,
     // pg_log_backend_memory_contexts of pid `x`; integer 1: logged.
     log_memory,
+    // pg_column_toast_chunk_id: the out-of-line bytes in `a`, of column `y`
+    // of the table in slot `x` - 1 (0: no column of a table); null_value
+    // for a value that is not out of line.
+    toast_chunk,
     // pg_replication_origin_create (`x` 0; the id), _drop (1) and _oid (2;
     // null_value: none) of the origin named `a`.
     replication_origin };

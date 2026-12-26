@@ -1746,7 +1746,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn checkNamespaceUsage(self: *const Self, role: u32, namespace: u32, snap: Snapshot) Error!void {
-            if (namespace < change_log.first_oid or role == CO.bootstrap_role) return;
+            if (role == CO.bootstrap_role) return;
+            if (namespace < change_log.first_oid) {
+                // initdb grants USAGE on every built-in schema but pg_toast.
+                if (namespace != catalog_module.toast_namespace) return;
+                var authority = snap;
+                authority.csn = self.csn;
+                if (self.catalog_objects.superuser(role, authority) or self.catalog_objects.schemaUsage(role, namespace, CO.bootstrap_role, authority)) return;
+                return self.denied("permission denied for schema pg_toast", .{});
+            }
             for (&self.schemas) |*schema| {
                 if (!schema.live or schema.oid != namespace) continue;
                 if (!schema.private_usage) return;
@@ -22526,6 +22534,8 @@ pub fn Database(comptime config: Config) type {
                     .schema_acl => {
                         if (object_oid == CO.public_namespace) {
                             try self.grantSchema(slot, &grant, object_oid, CO.role_pg_database_owner, "public", &roles, true, s);
+                        } else if (object_oid == catalog_module.toast_namespace) {
+                            try self.grantSchema(slot, &grant, object_oid, CO.bootstrap_role, "pg_toast", &roles, true, s);
                         } else for (&self.schemas) |*schema| {
                             if (schema.live and schema.oid == object_oid) {
                                 try self.grantSchema(slot, &grant, object_oid, self.schemaOwner(schema, s), schema.name.slice(), &roles, true, s);
@@ -23163,7 +23173,7 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database, language: u32,
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, toast_schema, user_type: usize, database, language: u32,
             /// A system catalog or view: a superuser's grant keeps no ACL
             /// (its rows are built-in), as pg_dump's non-initial privileges.
             system_relation };
@@ -23255,6 +23265,7 @@ pub fn Database(comptime config: Config) type {
                     .sequence => |seq_slot| try self.grantSequence(slot, grant, seq_slot, grantees, revoke, grant.object == .table, snap),
                     .schema => |schema_slot| try self.grantSchema(slot, grant, self.schemas[schema_slot].oid, self.schemaOwner(&self.schemas[schema_slot], latest), self.schemas[schema_slot].name.slice(), grantees, revoke, snap),
                     .public_schema => try self.grantSchema(slot, grant, CO.public_namespace, CO.role_pg_database_owner, "public", grantees, revoke, snap),
+                    .toast_schema => try self.grantSchema(slot, grant, catalog_module.toast_namespace, CO.bootstrap_role, "pg_toast", grantees, revoke, snap),
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
                     .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
                     .language => |oid| try self.grantLanguage(slot, grant, oid, grantees, revoke, snap),
@@ -23288,6 +23299,7 @@ pub fn Database(comptime config: Config) type {
             const name = objectName(source, ident);
             if (namespaceFor(&self.catalog, name.slice(), snap)) |oid| {
                 if (oid == CO.public_namespace) return .public_schema;
+                if (oid == catalog_module.toast_namespace) return .toast_schema;
                 if (oid < change_log.first_oid) return error.UnsupportedStatement;
             }
             const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
@@ -28388,6 +28400,10 @@ pub fn Database(comptime config: Config) type {
                         return privilegeGranted(mode, self.catalog_objects.schemaPrivilegeMask(role, namespace, CO.role_pg_database_owner, snap),
                             self.objectOptions(.schema_acl, namespace, CO.role_pg_database_owner, role, snap));
                     }
+                    if (namespace == catalog_module.toast_namespace) {
+                        const mask = if (superuser) CO.schema_privileges else self.catalog_objects.schemaPrivilegeMask(role, namespace, CO.bootstrap_role, snap);
+                        return privilegeGranted(mode, mask, self.objectOptions(.schema_acl, namespace, CO.bootstrap_role, role, snap));
+                    }
                     for (catalog_module.namespaces) |known| if (known.oid == namespace) {
                         const owner_rights: u32 = if (superuser or role == CO.bootstrap_role) CO.schema_privileges else CO.priv_usage;
                         return privilegeGranted(mode, owner_rights, if (superuser or role == CO.bootstrap_role) CO.schema_privileges else 0);
@@ -33208,6 +33224,119 @@ pub fn Database(comptime config: Config) type {
             return @as(i64, @intCast(blocks)) * size_block;
         }
 
+        const StoredSizes = struct { heap: u64 = 0, toast: u64 = 0, chunks: u64 = 0 };
+
+        /// The bytes of a table's stored row versions as heap tuples
+        /// (24-byte header, 4-byte line pointer, the columns), and of the
+        /// values its TOAST table shows. A table of fixed-width columns
+        /// answers from its version count; otherwise the versions are read,
+        /// as only the size functions do.
+        fn storedSizes(self: *const Self, table: *const S.Table) StoredSizes {
+            var out: StoredSizes = .{};
+            var fixed: u64 = 28;
+            var varying = false;
+            for (table.columns[0..table.column_count]) |*column| {
+                if (types.typeInfo(column.data_type).len > 0) fixed += columnBytes(column.data_type) else varying = true;
+            }
+            if (!varying) {
+                out.heap = @as(u64, table.version_used) * fixed;
+                return out;
+            }
+            const limit = self.toastTarget(table.oid);
+            const plain = self.rel_options.find(table.oid).len == 0;
+            for (0..table.version_high) |version| {
+                if (table.versions[version].rowLink() == 0) continue;
+                var width = fixed;
+                var scratch: Cell = undefined;
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (types.typeInfo(column.data_type).len > 0) continue;
+                    const cell = S.borrowVersionCell(table, version, position, &scratch);
+                    if (cell.* == .null_value) continue;
+                    const letter = if (plain) 0 else self.columnStorageSetting(table.oid, position + 1);
+                    if (toastBytes(cell, column.data_type, letter, limit)) |bytes| {
+                        width += 18;
+                        const chunks = (bytes.len + toast.chunk_bytes - 1) / toast.chunk_bytes;
+                        out.chunks += chunks;
+                        // oid, int4 and the varlena header after the
+                        // tuple's own overhead.
+                        out.toast += bytes.len + chunks * (28 + 12);
+                        continue;
+                    }
+                    const payload = storedBytes(cell);
+                    width += payload + @as(u64, if (payload < 127) 1 else 4);
+                }
+                out.heap += (width + 7) & ~@as(u64, 7);
+            }
+            return out;
+        }
+
+        /// A varlena cell's payload bytes; 15 for a value stored in a
+        /// binary form of the engine's own.
+        fn storedBytes(cell: *const Cell) u64 {
+            return switch (cell.*) {
+                inline else => |*payload| if (@TypeOf(payload.*) == V.Text) payload.slice().len else 15,
+            };
+        }
+
+        /// The table's toast_tuple_target.
+        fn toastTarget(self: *const Self, oid: u32) usize {
+            const text = self.relSetting(oid, "toast_tuple_target") orelse return toast.toast_tuple_threshold;
+            return std.fmt.parseInt(usize, text, 10) catch toast.toast_tuple_threshold;
+        }
+
+        /// The bytes of a value the TOAST table shows: kept out of its row
+        /// (value_heap.sig), of a column whose storage may leave it, and
+        /// too wide for a tuple of `limit` bytes. `letter` is the column's
+        /// attstorage setting (0: the type's).
+        fn toastBytes(cell: *const Cell, data_type: DataType, letter: u8, limit: usize) ?[]const u8 {
+            const bytes = V.outOfLine(cell) orelse return null;
+            const kept = if (letter != 0) letter else types.typeStorage(data_type);
+            if (kept == 'p') return null;
+            return if (24 + 4 + bytes.len > (if (kept == 'm') @max(limit, toast.main_target) else limit)) bytes else null;
+        }
+
+        /// pg_column_toast_chunk_id (value.sig SessionCall.toast_chunk).
+        noinline fn toastChunk(self: *Self, bytes: []const u8, table_slot: i64, attnum: i64) value_module.SessionReply {
+            var limit: usize = toast.toast_tuple_threshold;
+            var letter: u8 = 'x';
+            if (table_slot > 0) {
+                const table = &self.tables[@intCast(table_slot - 1)];
+                limit = self.toastTarget(table.oid);
+                letter = self.columnStorageSetting(table.oid, attnum);
+                if (letter == 0) letter = types.typeStorage(table.columns[@intCast(attnum - 1)].data_type);
+            }
+            const cell: Cell = .{ .bytea = V.Text.fromValueBytes(bytes) };
+            _ = toastBytes(&cell, .bytea, letter, limit) orelse return .{ .null_value = true };
+            return .{ .integer = self.value_heap.identity(bytes) orelse return .{ .null_value = true } };
+        }
+
+        /// SELECT from a TOAST table: the chunks of the visible rows' values.
+        /// Its owner reads it, with USAGE on the schema pg_toast.
+        noinline fn toastRows(self: *const Self, slot: usize, sink: *X.RowSink) Error!void {
+            if (slot == toast.no_slot) return if (self.privilegedRole(self.seq_snap)) {} else self.denied("permission denied for a catalog's TOAST table", .{});
+            const table = &self.tables[slot];
+            if (!self.privilegedRole(self.seq_snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, self.seq_snap)) return self.denied("permission denied for table pg_toast_{d}", .{table.oid});
+            const limit = self.toastTarget(table.oid);
+            var scan = S.PhysicalScan.init(table, false);
+            while (scan.next(table, table.row_high)) |range| for (range.start..range.end) |row| {
+                const version = S.visibleAt(table, row, self.seq_snap) orelse continue;
+                var scratch: Cell = undefined;
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (types.typeInfo(column.data_type).len > 0) continue;
+                    const cell = S.borrowVersionCell(table, version, position, &scratch);
+                    const bytes = toastBytes(cell, column.data_type, self.columnStorageSetting(table.oid, position + 1), limit) orelse continue;
+                    const id = self.value_heap.identity(bytes) orelse continue;
+                    var at: usize = 0;
+                    var seq: i64 = 0;
+                    while (at < bytes.len) : (seq += 1) {
+                        const end = @min(bytes.len, at + toast.chunk_bytes);
+                        try sink.add(&.{ intCell(id), intCell(seq), .{ .bytea = V.Text.fromValueBytes(bytes[at..end]) } });
+                        at = end;
+                    }
+                }
+            };
+        }
+
         /// A stored column's bytes in a heap tuple: the type's fixed
         /// length, 16 for variable-length values.
         fn columnBytes(data_type: DataType) u64 {
@@ -33225,27 +33354,33 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_relation_size and friends, from RamSQL's storage in
         /// PostgreSQL's 8192-byte blocks: a table's main fork is its
-        /// stored row versions (live and not yet vacuumed) times the
-        /// heap tuple width (24-byte header, 4-byte line pointer, the
-        /// columns' bytes); an index is its metapage plus one entry per
+        /// stored row versions (live and not yet vacuumed) as heap
+        /// tuples (storedSizes); an index is its metapage plus one entry per
         /// live row (8-byte tuple header and pointer plus 8 bytes a key
         /// column). Views and partitioned tables have no storage (0); a
         /// sequence is one block.
         fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             if (kind == .filenode or kind == .filenode_relation) return self.relationFilenode(kind, oid);
-            // A derived TOAST table holds nothing here (long values stay in
-            // the engine's value storage); its index is a metapage.
             if (toast.derived(oid)) {
                 var name: Name = .{};
                 _ = self.toastIdentity(oid, &name) orelse return null;
-                const index = toast.relationOfToastIndex(oid) != null;
+                const index = toast.relationOfToastIndex(oid);
+                const slot = self.visibleTableSlot(index orelse toast.relationOfToast(oid).?, self.seq_snap) orelse return null;
+                const stored = self.storedSizes(&self.tables[slot]);
+                if (index != null) return if (kind == .indexes) 0 else indexSize(stored.chunks, 2);
                 return switch (kind) {
-                    .relation, .table => if (index) size_block else 0,
-                    .indexes => if (index) 0 else size_block,
-                    else => size_block,
+                    .relation => sizeBlocks(stored.toast),
+                    .indexes => indexSize(stored.chunks, 2),
+                    else => sizeBlocks(stored.toast) + indexSize(stored.chunks, 2),
                 };
             }
+            // A catalog's TOAST table is empty: its index is a metapage.
+            if (toast.catalogToast(oid)) |entry| return switch (kind) {
+                .relation => if (entry.index == oid) size_block else 0,
+                .indexes => if (entry.index == oid) 0 else size_block,
+                else => size_block,
+            };
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -33257,19 +33392,18 @@ pub fn Database(comptime config: Config) type {
                 const stored = table.relkind == 'r' or table.relkind == 'm';
                 const rows: u64 = if (stored) S.liveRows(table) else 0;
                 if (table.oid == oid) {
-                    var heap: i64 = 0;
-                    if (stored) {
-                        var width: u64 = 28;
-                        for (table.columns[0..table.column_count]) |*column| width += columnBytes(column.data_type);
-                        heap = sizeBlocks(@as(u64, table.version_used) * width);
-                    }
+                    const sizes: StoredSizes = if (stored) self.storedSizes(table) else .{};
+                    const heap = sizeBlocks(sizes.heap);
+                    // calculate_table_size: the TOAST table with its index.
+                    const long = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) sizeBlocks(sizes.toast) + indexSize(sizes.chunks, 2) else 0;
                     var indexes: i64 = 0;
                     var entries = IndexEntries.init(table);
                     while (entries.next()) |entry| indexes += if (stored) indexSize(rows, entry.keys.len) else 0;
                     return switch (kind) {
-                        .relation, .table => heap,
+                        .relation => heap,
+                        .table => heap + long,
                         .indexes => indexes,
-                        else => heap + indexes,
+                        else => heap + long + indexes,
                     };
                 }
                 var entries = IndexEntries.init(table);
@@ -34323,8 +34457,9 @@ pub fn Database(comptime config: Config) type {
         /// FirstUnpinnedObjectId: objects below it are pinned (no pg_depend rows).
         const first_unpinned_oid: u32 = 12000;
 
-        fn sequenceRows(ptr: *anyopaque, slot: usize, sink: *X.RowSink) Error!void {
+        fn sequenceRows(ptr: *anyopaque, view: catalog_module.View, slot: usize, sink: *X.RowSink) Error!void {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (view == .toast_chunks) return self.toastRows(slot, sink);
             const seq = &self.seqs[slot];
             try sink.add(&.{ intCell(seq.last_value), intCell(seq.log_cnt), boolCell(seq.is_called) });
         }
@@ -34429,7 +34564,8 @@ pub fn Database(comptime config: Config) type {
                     for (catalog_module.namespaces) |namespace| {
                         // public belongs to pg_database_owner (PostgreSQL 15+).
                         const public = namespace.oid == CO.public_namespace;
-                        const acl = if (!include_acl or namespace.oid == catalog_module.toast_namespace) .null_value else if (public)
+                        const acl = if (!include_acl) .null_value else if (namespace.oid == catalog_module.toast_namespace)
+                            try self.namespaceAcl(namespace.oid, CO.bootstrap_role, snapshot, sink.valueBytes()) else if (public)
                             try self.namespaceAcl(namespace.oid, CO.role_pg_database_owner, snapshot, sink.valueBytes()) else
                             try @import("sql/catalog_acl.sig").Acl(V).ownerAndPublic(CO.bootstrap_name, "UC", "U");
                         try sink.add(&.{ intCell(namespace.oid), nameCell(namespace.name), intCell(if (public) CO.role_pg_database_owner else CO.bootstrap_role), acl });
@@ -34835,7 +34971,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
             if (view == .pg_settings or view == .pg_cursors or view == .pg_prepared_statements) return error.UnsupportedStatement;
             if (monitorView(view)) return error.UnsupportedStatement;
-            if (view == .sequence_state) return error.UnsupportedStatement;
+            if (view == .sequence_state or view == .toast_chunks) return error.UnsupportedStatement;
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
             if (view == .pg_parameter_acl) return true;
@@ -50785,6 +50921,7 @@ pub fn Database(comptime config: Config) type {
                     try ServerRows.run(self, x, a, y, flags, sink);
                     return .{};
                 },
+                .toast_chunk => return self.toastChunk(a, x, y),
                 .log_memory => return .{ .integer = @intFromBool(try self.logMemory(x)) },
                 .replication_origin => return self.replicationOrigin(a, x),
             }

@@ -651,7 +651,9 @@ pub fn Exec(comptime config: types.Config) type {
         pub const ViewHook = struct {
             ptr: *anyopaque,
             rows: *const fn (ptr: *anyopaque, view: catalog.View, sink: *RowSink) Error!void,
-            sequence_rows: ?*const fn (ptr: *anyopaque, slot: usize, sink: *RowSink) Error!void = null,
+            /// A sequence's state (`.sequence_state`, its slot) or a TOAST
+            /// table's chunks (`.toast_chunks`, its table's slot).
+            sequence_rows: ?*const fn (ptr: *anyopaque, view: catalog.View, slot: usize, sink: *RowSink) Error!void = null,
         };
 
         /// Appends rows of `width` cells to a workspace row list.
@@ -2609,7 +2611,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if (source.sequence) |slot| {
                         const scan = hook.sequence_rows orelse return error.UnsupportedStatement;
-                        try scan(hook.ptr, slot, &sink);
+                        try scan(hook.ptr, view, slot, &sink);
                     } else try hook.rows(hook.ptr, view, &sink);
                     return sink.list;
                 }
