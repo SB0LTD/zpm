@@ -22357,6 +22357,37 @@ pub fn Binder(comptime config: types.Config) type {
             return left == none and right == none;
         }
 
+        /// The aggregate before `at` (from 1; 0: none) whose transition
+        /// state user aggregate `at` reads too (find_compatible_trans): the
+        /// same transition function, state type and initial value over the
+        /// same input, and no final function that writes the state.
+        noinline fn sharedState(context: *const Context, p: *const Plan, at: usize) u8 {
+            const agg = &p.aggs[at];
+            const def = aggregateOf(context, agg.host) orelse return 0;
+            if (def.finalfn != 0 and def.final_modify == 'w') return 0;
+            if (varies(context, agg.arg) or varies(context, agg.filter)) return 0;
+            for (p.aggs[0..at], 1..) |*other, position| {
+                if (position > 255) return 0;
+                if (other.kind != .user or other.variant != 0 or other.distinct != agg.distinct or other.arg_ty != agg.arg_ty) continue;
+                const theirs = aggregateOf(context, other.host) orelse continue;
+                if (theirs.finalfn != 0 and theirs.final_modify == 'w') continue;
+                if (theirs.kind != def.kind or theirs.transfn != def.transfn or theirs.transtype != def.transtype or theirs.transtypmod != def.transtypmod) continue;
+                if ((theirs.initval == null) != (def.initval == null)) continue;
+                if (def.initval) |text| if (!std.mem.eql(u8, text, theirs.initval.?)) continue;
+                if (!sameExpr(context, other.arg, agg.arg) or !sameExpr(context, other.filter, agg.filter)) continue;
+                return @intCast(position);
+            }
+            return 0;
+        }
+
+        fn aggregateOf(context: *const Context, index: u16) ?aggregate_def.Definition {
+            const objects = context.routines orelse return null;
+            if (index >= objects.routines_end) return null;
+            const routine = &objects.routines[index];
+            if (!routine.live or routine.kind != 'a') return null;
+            return aggregate_def.decode(routine.body.slice()) catch null;
+        }
+
         /// The text of a parenthesized sub-select whose "(" is at 1-based
         /// `at`, through its matching ")" (quotes and comments skipped).
         fn sublinkText(source: []const u8, at: usize) ?[]const u8 {
@@ -22395,11 +22426,12 @@ pub fn Binder(comptime config: types.Config) type {
             const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else 0;
             const host: u16 = if (n.agg == .host or n.agg == .user) @intCast(n.integer) else 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
-                if (agg.kind == n.agg and agg.variant == variant and agg.host == host and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
+                if (agg.kind == n.agg and (agg.variant == variant or agg.kind == .user) and agg.host == host and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == p.aggs.len) return over(context, .aggregates, error.StatementTooComplex);
             p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
                 .indeterminate = n.input_ctype == .indeterminate, .host = host };
+            if (n.agg == .user) p.aggs[p.agg_count].variant = sharedState(context, p, p.agg_count);
             p.agg_count += 1;
             return p.agg_count - 1;
         }

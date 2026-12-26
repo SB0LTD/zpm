@@ -5885,6 +5885,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const lazy = p.order_count == 0 and p.distinct == .none;
                 const wanted: u64 = if (p.limit > 0xffffffffffffffff - p.offset) 0xffffffffffffffff else p.offset + p.limit;
+                const users = self.userGroup(p);
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
                 var first: usize = 0;
                 while (first < n or (first == 0 and key_width == 0)) {
@@ -5898,7 +5899,9 @@ pub fn Exec(comptime config: types.Config) type {
                         const source_row = keys + self.work.refs[order + first] * key_width;
                         for (0..p.key_count) |column| self.work.cells[group_row + column] = self.work.cells[source_row + column];
                     }
+                    if (users) try self.userAggregates(p, group_row, tuples, order, first, end, outer);
                     for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                        if (users and agg.kind == .user and p.aggregate_required[index]) continue;
                         self.work.cells[group_row + p.key_count + index] = if(p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                     }
                     var group_ctx = self.context(outer);
@@ -15698,11 +15701,107 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn collectAggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
+                return self.collectInputs(p, agg, tuples, order, first, end, outer, null);
+            }
+
+            /// The inputs of one user aggregate, kept for userAggregates:
+            /// each row's values, then the step it is aggregated at.
+            const UserInput = struct {
+                rows: List = .{ .start = 0 },
+                members: [31]u16 = undefined,
+                width: usize = 0,
+                values: usize = 0,
+                next: u32 = 0,
+                state: V.Cell = .null_value,
+            };
+
+            /// Whether two or more of `p`'s aggregates are user ones whose
+            /// transitions PostgreSQL runs side by side, row by row
+            /// (advance_aggregates), sharing states (B.sharedState).
+            fn userGroup(self: *const Query, p: *const B.Plan) bool {
+                var count: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (agg.kind != .user or !p.aggregate_required[index]) continue;
+                    if (self.inputNode(agg.arg)) {
+                        const layout = ast.AggregateInput.decode(self.pool.nodes[agg.arg].integer);
+                        if (layout.values + layout.keys > 31) return false;
+                    }
+                    count += 1;
+                }
+                return count > 1 and count <= 8;
+            }
+
+            /// The user aggregates of one group into its row (userGroup).
+            noinline fn userAggregates(self: *Query, p: *const B.Plan, group_row: u32, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!void {
+                const hook = self.session.routines orelse return error.UnsupportedStatement;
+                const step = hook.aggregate orelse return error.UnsupportedStatement;
+                const at = self.mark();
+                defer self.release(at);
+                var inputs: [8]UserInput = undefined;
+                var aggs: [8]u8 = undefined;
+                var owners: [8]u8 = undefined;
+                var count: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (agg.kind != .user or !p.aggregate_required[index]) continue;
+                    aggs[count] = @intCast(index);
+                    owners[count] = @intCast(count);
+                    inputs[count] = .{};
+                    if (agg.variant != 0) for (aggs[0..count], 0..) |other, position| {
+                        if (other == agg.variant - 1) owners[count] = @intCast(position);
+                    };
+                    if (owners[count] == count) _ = try self.collectInputs(p, agg, tuples, order, first, end, outer, &inputs[count]);
+                    count += 1;
+                }
+                var args: [32]V.Cell = undefined;
+                var arg_types: [32]polymorphic.Arg = undefined;
+                for (inputs[0..count], owners[0..count], 0..) |*input, owner, index| if (owner == index) {
+                    self.userTypes(input, &arg_types);
+                    try step(hook.ptr, p.aggs[aggs[index]].host, 0, &args, 0, &arg_types, input.values, &input.state);
+                };
+                // One input row at a time through every state it reaches.
+                var position: i64 = 0;
+                while (true) {
+                    try self.session.checkpoint();
+                    var following: ?i64 = null;
+                    for (inputs[0..count], owners[0..count], 0..) |*input, owner, index| {
+                        if (owner != index or input.next == input.rows.count) continue;
+                        const handle = self.handles(input.rows)[input.next];
+                        if (self.work.cells[handle + input.width].integer == position) {
+                            self.userTypes(input, &arg_types);
+                            args[0] = input.state;
+                            for (0..input.values) |column| args[1 + column] = self.work.cells[handle + column];
+                            var next: V.Cell = .null_value;
+                            try step(hook.ptr, p.aggs[aggs[index]].host, 1, &args, input.values + 1, &arg_types, input.values, &next);
+                            input.state = next;
+                            input.next += 1;
+                            if (input.next == input.rows.count) continue;
+                        }
+                        const after = self.work.cells[self.handles(input.rows)[input.next] + input.width].integer;
+                        following = if (following) |known| @min(known, after) else after;
+                    }
+                    position = following orelse break;
+                }
+                for (aggs[0..count], owners[0..count]) |index, owner| {
+                    const input = &inputs[owner];
+                    self.userTypes(input, &arg_types);
+                    args[0] = input.state;
+                    for (0..input.values) |column| args[1 + column] = .null_value;
+                    var out: V.Cell = .null_value;
+                    try step(hook.ptr, p.aggs[index].host, 2, &args, input.values + 1, &arg_types, input.values, &out);
+                    self.work.cells[group_row + p.key_count + index] = out;
+                }
+            }
+
+            fn userTypes(self: *const Query, input: *const UserInput, out: *[32]polymorphic.Arg) void {
+                for (input.members[0..input.values], 0..) |id, index| out[index] = polymorphic.known(self.pool.nodes[id].ty, self.pool.nodes[id].typmod);
+            }
+
+            fn collectInputs(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context, kept_input: ?*UserInput) Error!V.Cell {
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
                 const at = self.mark();
-                defer self.release(at);
+                defer if (kept_input == null) self.release(at);
                 // Up to 24 values (a hypothetical-set aggregate's direct
                 // arguments) and 24 keys (the binder's bounds; RB-31).
                 var members: [48]u16 = undefined;
@@ -15736,8 +15835,9 @@ pub fn Exec(comptime config: types.Config) type {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, self.work.refs[order + position]);
                     if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
                     passed += 1;
-                    const slot = try self.cells(width);
+                    const slot = try self.cells(if (kept_input == null) width else width + 1);
                     for (members[direct..][0..width], 0..) |id, column| self.work.cells[slot + column] = try E.eval(&ctx, id);
+                    if (kept_input != null) self.work.cells[slot + width] = .{ .integer = @intCast(position - first) };
                     const first_cell = &self.work.cells[slot];
                     const skip = switch (agg.kind) {
                         .array_agg => false,
@@ -15784,6 +15884,10 @@ pub fn Exec(comptime config: types.Config) type {
                         _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &images);
                     } else _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
                 }
+                // Sorted input is aggregated in its own order.
+                if (kept_input != null and sort_count != 0) for (self.handles(rows), 0..) |handle, index| {
+                    self.work.cells[handle + width] = .{ .integer = @intCast(index) };
+                };
                 if (agg.distinct and rows.count > 1) {
                     const items = self.handles(rows);
                     var kept: u32 = 1;
@@ -15810,6 +15914,11 @@ pub fn Exec(comptime config: types.Config) type {
                         kept += 1;
                     }
                     rows.count = kept;
+                }
+                if (kept_input) |input| {
+                    input.* = .{ .rows = rows, .width = width, .values = layout.values };
+                    @memcpy(input.members[0..layout.values], members[0..layout.values]);
+                    return .null_value;
                 }
                 const sorted: C.Rows = .{ .cells = self.work.cells[0..], .handles = self.handles(rows) };
                 const node_ty = struct {
@@ -16483,6 +16592,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records_at = try self.refs(record_room[0]);
                 const records = self.work.refs[records_at..][0..record_room[0]];
                 var group_total: usize = 0;
+                const users = self.userGroup(p);
                 var set_node = p.grouping_sets;
                 for (0..set_total) |set| {
                     // Included keys (bit i: key i) and GROUPING()'s mask.
@@ -16518,7 +16628,9 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         self.grouping_omitted = ~mask;
                         defer self.grouping_omitted = 0;
+                        if (users) try self.userAggregates(p, group_row, tuples, order, first, end, outer);
                         for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                            if (users and agg.kind == .user and p.aggregate_required[index]) continue;
                             self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                         }
                         self.work.cells[group_row + p.key_count + p.agg_count] = .{ .integer = @intCast(set) };
