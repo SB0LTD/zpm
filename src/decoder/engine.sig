@@ -52,6 +52,8 @@ pub const Options = struct {
     look_up: bool = false,
     draft: ?Draft = null,
     ahead: usize = 8,
+    /// For tests: also guesses that do not pay.
+    guess_always: bool = false,
 
     pub const Draft = struct { engine: *Engine, path: []const u8, card_layers: usize = std.math.maxInt(usize) };
     pub const Given = struct { path: []const u8, strength: f32 = 1 };
@@ -73,6 +75,7 @@ pub const Engine = struct {
     /// The small model that guesses.
     draft: ?*Engine = null,
     look_up: bool = false,
+    guess_always: bool = false,
     head: page_region.Region = undefined,
     body: page_region.Region = undefined,
     maps: [model.most_parts]std.Io.File.MemoryMap = undefined,
@@ -174,6 +177,7 @@ pub const Engine = struct {
             .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
         };
         e.look_up = options.look_up;
+        e.guess_always = options.guess_always;
         e.workers = &e.pool;
         if (big) |b| e.workers = b.workers else try e.pool.start(options.threads);
         // The small model comes first: it gains only when it is fast.

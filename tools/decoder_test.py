@@ -663,7 +663,7 @@ def options(args):
         want = plain.ask(**copy)[0]
         close(plain)
         for more in ["--look-up"], ["--draft", path], ["--look-up", "--draft", path, "--guesses", "16", "--parallel", "3"]:
-            e = Engine(*args, *more)
+            e = Engine(*args, *more, "--guess-always")
             said, _, end = e.ask(**copy)
             expect(" ".join(more[:1] + more[2:]) + " says the same", said == want and end.get("guessed_right", 0) > 0, (end, e.ready.get("guesses"), e.ready.get("draft")))
             expect("with a seed too", [e.ask(**a)[0] for a in asks] == alone)
@@ -738,6 +738,8 @@ def guesses(args):
                 if not guess:
                     expect("%s, warmth %s, the same" % (name, warmth), said[True] == said[False])
             fast, slow = (1000 * wrote[g] / max(1, took[g]) for g in (True, False))
+            # The aim is 0.99; the clocks of the card alone move by more.
+            expect("%s, warmth %s, no slower" % (name, warmth), fast >= 0.97 * slow)
             print("%-8s warmth %.1f: %.1f tokens/s, without guesses %.1f: %.2f times; %d of %d guesses right" % (name, warmth, fast, slow, fast / slow, *right))
     close(e)
     sys.exit(len(failed))

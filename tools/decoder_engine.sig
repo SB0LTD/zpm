@@ -35,7 +35,9 @@
 //!   --draft PATH         guesses them with a small model that has the same
 //!                        tokens
 //!   --draft-card-layers N  how many of its layers may go to the card (all)
-//!   --guesses N          tokens guessed at once (8, up to 16)
+//!   --guesses N          tokens guessed at once (8, up to 16); only as many
+//!                        are read as pay by the measured times
+//!   --guess-always       for tests: all of them are
 //!
 //!   decoder_engine --check-template FILE
 //!
@@ -105,11 +107,15 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, exact };
+        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, @"guess-always", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
             options.exact = true;
+            continue;
+        }
+        if (option == .@"guess-always") {
+            options.guess_always = true;
             continue;
         }
         if (option == .@"look-up") {
@@ -148,7 +154,7 @@ pub fn main(init: std.process.Init) !u8 {
             .draft => draft.path = Given.keep(value),
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .guesses => options.ahead = Given.number(value, "--guesses"),
-            .exact, .@"look-up" => unreachable,
+            .exact, .@"look-up", .@"guess-always" => unreachable,
         }
     }
     if (draft.path.len > 0) options.draft = draft;
@@ -178,7 +184,7 @@ pub fn main(init: std.process.Init) !u8 {
     const plan = &it.decoder.plan;
     var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context)) catch return failed("there is not enough memory for that many answers at once");
     var space: decoder.Storage = .init(region.bytes);
-    try server.init(&it, &codec, &host, &space);
+    server.init(&it, &codec, &host, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
     var facts = ready(&options);
     facts.load_ms = (host.nowNs() -| start) / std.time.ns_per_ms;
     try server.emit(.{ .ready = facts });

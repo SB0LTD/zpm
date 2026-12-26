@@ -45,8 +45,15 @@ const Slot = struct {
     strengths: decoder.Strengths = @splat(0),
 
     /// What the next tokens may be, and how many the small model has read.
+    /// Of those found only `guess_count` are read with the next token.
     guesses: [guess.most]u32 = undefined,
+    kinds: [guess.most]u8 = undefined,
+    chances: [guess.most]f32 = undefined,
+    found: usize = 0,
     guess_count: usize = 0,
+    /// The small model was asked, and what that took, in passes.
+    asked: bool = false,
+    spent: f32 = 0,
     drafted: usize = 0,
     trust: guess.Trust = .{},
     /// Guesses made for this answer, and those that were right.
@@ -80,6 +87,9 @@ pub const Server = struct {
     closing_len: usize,
     turn: u64,
     ended: bool,
+    cost: guess.Cost,
+    /// Of the last answer that the small model guessed for.
+    known: guess.Trust,
     lines: protocol.Lines(protocol.max_line + 2),
     store: protocol.RequestStore,
     line: [256 << 10]u8,
@@ -105,6 +115,41 @@ pub const Server = struct {
         try sink.literal(chat.thinkingEnd(&e.chat));
         try sink.flush();
         s.closing_len = sink.count;
+        s.known = .{};
+        s.cost = .{ .always = e.guess_always };
+        if (e.decoder.plan.ahead > 0) try s.measure();
+    }
+    /// How long passes with more and more tokens take. No conversation is
+    /// there yet that this could disturb.
+    fn measure(s: *Server) !void {
+        const plan = &s.e.decoder.plan;
+        const all = @min(@min(plan.slots * (1 + plan.ahead), guess.Cost.most_rows), plan.context - 1);
+        var points: [8]guess.Cost.Point = undefined;
+        var n: usize = 0;
+        var rows: usize = 1;
+        while (true) : (rows = @min(all, if (rows == 1) 2 else 2 * rows - 1)) {
+            points[n] = .{ .rows = rows, .ns = std.math.inf(f32) };
+            n += 1;
+            if (rows == all) break;
+        }
+        // The largest goes first, only to wake the card up.
+        _ = try s.time(s.e, all);
+        for (0..3) |turn| {
+            for (points[0..n]) |*x| x.ns = @min(x.ns, try s.time(s.e, x.rows));
+            if (turn == 0 and points[0].ns > 100 * std.time.ns_per_ms) break;
+        }
+        s.cost.set(points[0..n]);
+        if (s.e.draft) |small| {
+            _ = try s.time(small, 1);
+            s.cost.small = @min(try s.time(small, 1), try s.time(small, 1));
+        }
+    }
+    fn time(s: *Server, e: *engine.Engine, rows: usize) !f32 {
+        var pass: Rows = .{};
+        for (0..rows) |i| pass.add(0, i, 0);
+        const start = s.host.nowNs();
+        try e.write(pass.tokens[0..rows], pass.rows[0..rows]);
+        return @floatFromInt(s.host.nowNs() -| start);
     }
 
     /// Until quit or the end of input.
@@ -272,7 +317,9 @@ pub const Server = struct {
         slot.guess_count = 0;
         slot.guessed = 0;
         slot.right = 0;
-        slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0);
+        slot.found = 0;
+        slot.asked = false;
+        slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0, &s.known);
         @memcpy(slot.next[0..n], tokens);
         // Until its turn `strengths` says what its memory was made with.
         s.askedOf(slot).* = strengths;
@@ -408,7 +455,12 @@ pub const Server = struct {
             for (slot.guesses[0..slot.guess_count], slot.read + 1..) |token, spot| pass.add(i, spot, token);
         };
         if (pass.n == 0) return;
+        const start = s.host.nowNs();
         try s.e.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
+        var answers: usize = 0;
+        for (s.slots) |*slot| answers += @intFromBool(slot.state == .writing);
+        s.cost.saw(pass.n, pass.n - answers, @floatFromInt(s.host.nowNs() -| start));
+        const worth = s.cost.worth(answers);
         for (s.slots, first[0..s.slots.len]) |*slot, at| if (slot.state == .writing) {
             if (slot.write_start == null) slot.write_start = s.host.nowNs();
             const made = slot.guess_count;
@@ -421,12 +473,22 @@ pub const Server = struct {
                 slot.read += 1;
                 // The words that close its thinking are read before it goes on.
                 if (slot.read == slot.len) try s.go(slot, at + right);
-                if (slot.state != .writing or right == made or slot.tokens[slot.read] != slot.guesses[right]) break;
+                if (slot.state != .writing) break;
+                // The first is held against the answer also when it was not
+                // read: so its kind earns trust.
+                const hit = right < slot.found and slot.tokens[slot.read] == slot.guesses[right];
+                if (right < made or right == 0 and slot.found > 0) slot.trust.learn(slot.kinds[right], hit);
+                if (right == made or !hit) break;
                 right += 1;
                 slot.right += 1;
             }
             slot.drafted = @min(slot.drafted, slot.read);
-            slot.trust.learn(made, right);
+            slot.found = 0;
+            if (slot.asked) {
+                slot.asked = false;
+                slot.trust.asked(@as(f32, @floatFromInt(right)) * worth - slot.spent - s.cost.more(pass.n - made, made));
+                s.known = slot.trust;
+            }
         };
     }
 
@@ -434,24 +496,45 @@ pub const Server = struct {
 
     fn guessAll(s: *Server) !void {
         var wants: [engine.most_slots]usize = undefined;
+        var answers: usize = 0;
+        for (s.slots) |*slot| answers += @intFromBool(slot.state == .writing);
         var some = false;
         for (s.slots, wants[0..s.slots.len]) |*slot, *want| {
             want.* = 0;
             if (slot.state != .writing or slot.read + 1 != slot.len) continue;
             // One token comes without a guess.
-            want.* = @min(slot.trust.wanted(), slot.limit - slot.written() - 1);
-            if (want.* == 0) continue;
-            if (s.e.look_up) slot.guess_count = guess.lookUp(slot.tokens[0..slot.len], slot.guesses[0..want.*]);
-            if (slot.guess_count > 0) want.* = 0 else some = true;
+            const most = @min(slot.trust.most, slot.limit - slot.written() - 1);
+            if (most == 0) continue;
+            if (s.e.look_up) {
+                const same = guess.lookUp(slot.tokens[0..slot.len], slot.guesses[0..most]);
+                if (same > 0) {
+                    slot.found = most;
+                    for (slot.kinds[0..most], slot.chances[0..most], same..) |*kind, *chance, n| {
+                        kind.* = guess.kindOfMatch(n);
+                        chance.* = slot.trust.chance(kind.*);
+                    }
+                    if (s.cost.best(answers, answers, slot.chances[0..most]) > 0) continue;
+                }
+            }
+            if (s.e.draft == null or !(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always) continue;
+            slot.found = 0;
+            want.* = most;
+            some = true;
         }
-        if (some) if (s.e.draft) |small| try s.draft(small, wants[0..s.slots.len]);
+        if (some) try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
+        var rows = answers;
+        for (s.slots) |*slot| if (slot.found > 0) {
+            slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
+            rows += slot.guess_count;
+        };
     }
     /// The small model writes on, for all slots that want guesses at once.
-    fn draft(s: *Server, small: *engine.Engine, wants: []usize) !void {
+    fn draft(s: *Server, small: *engine.Engine, wants: []usize, answers: usize) !void {
         const plan = &small.decoder.plan;
         var newest: [engine.most_slots]usize = undefined;
+        var sure: [engine.most_slots]f32 = undefined;
         var pass: Rows = .{};
-        for (s.slots, wants, newest[0..wants.len], 0..) |*slot, *want, *at, i| if (want.* > 0) {
+        for (s.slots, wants, newest[0..wants.len], sure[0..wants.len], 0..) |*slot, *want, *at, *all, i| if (want.* > 0) {
             if (slot.len + want.* > plan.context) {
                 want.* = 0;
                 continue;
@@ -470,21 +553,37 @@ pub const Server = struct {
             for (slot.tokens[slot.drafted..slot.len], slot.drafted..) |token, spot| pass.add(i, spot, token);
             slot.drafted = slot.len;
             at.* = pass.n - 1;
+            all.* = 1;
+            slot.asked = true;
+            slot.spent = 0;
         };
         while (pass.n > 0) {
+            const start = s.host.nowNs();
             try small.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
+            const took: f32 = @floatFromInt(s.host.nowNs() -| start);
+            s.cost.sawSmall(took);
             pass.n = 0;
-            for (s.slots, wants, newest[0..wants.len], 0..) |*slot, *want, *at, i| if (want.* > 0) {
+            for (s.slots, wants, newest[0..wants.len], sure[0..wants.len], 0..) |*slot, *want, *at, *all, i| if (want.* > 0) {
+                slot.spent += took / s.cost.unit;
                 const next = guess.likeliest(small.scores(at.*));
-                // Not sure enough, or the end: the large model says it alone.
-                if (next.share < 0.4 or next.token >= s.e.text.texts.len or small.text.isEnd(next.token)) {
+                // The end is for the large model alone to say.
+                if (next.token >= s.e.text.texts.len or small.text.isEnd(next.token)) {
                     want.* = 0;
                     continue;
                 }
-                slot.guesses[slot.guess_count] = next.token;
-                slot.guess_count += 1;
+                const kind = guess.kindOfShare(next.share);
+                const chance = slot.trust.chance(kind);
+                slot.guesses[slot.found] = next.token;
+                slot.kinds[slot.found] = kind;
+                slot.chances[slot.found] = chance;
+                slot.found += 1;
+                all.* *= chance;
                 want.* -= 1;
                 if (want.* == 0) continue;
+                if (!s.cost.another(answers, answers, slot.found + want.*, all.*)) {
+                    want.* = 0;
+                    continue;
+                }
                 at.* = pass.n;
                 pass.add(i, slot.drafted, next.token);
                 slot.drafted += 1;
