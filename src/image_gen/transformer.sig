@@ -10,6 +10,7 @@ const weights = @import("weights.sig");
 const nn = @import("nn.sig");
 const text = @import("text_encoder.sig");
 const lora = @import("lora.sig");
+const control = @import("control.sig");
 const Device = device.Device;
 const Error = nn.Error;
 
@@ -22,7 +23,7 @@ pub const refiners = 2;
 pub const blocks = refiners * 2 + main_layers;
 /// Numbers of a token of the picture: 2 by 2 places of 16 channels.
 pub const patch = 64;
-const time_width = 256;
+pub const time_width = 256;
 const epsilon = 1e-5;
 /// Tokens come in groups of this many.
 const group = 32;
@@ -35,7 +36,7 @@ pub fn padded(n: usize) usize {
     return std.mem.alignForward(usize, n, group);
 }
 
-const Block = struct {
+pub const Block = struct {
     qkv: nn.Matrix,
     out: nn.Matrix,
     w1: nn.Matrix,
@@ -53,10 +54,68 @@ const Block = struct {
     fn matrices(self: *Block) [5]*nn.Matrix {
         return .{ &self.qkv, &self.out, &self.w1, &self.w2, &self.w3 };
     }
+
+    /// x[n][width] f32, changed in place.
+    pub fn run(b: *const Block, d: *Device, x: u64, n: u64, turned: u64, now: ?*const Turned) Error!void {
+        const kind = device.width(d.operand);
+        const mark = d.used;
+        defer d.used = mark;
+        var scale1: u64 = 0;
+        var gate1: u64 = 0;
+        var scale2: u64 = 0;
+        var gate2: u64 = 0;
+        if (now) |t| {
+            scale1 = try d.take(@sizeOf(Turned));
+            gate1 = scale1 + width * 4;
+            scale2 = gate1 + width * 4;
+            gate2 = scale2 + width * 4;
+            try d.put(scale1, std.mem.asBytes(t));
+        }
+        {
+            const inside = d.used;
+            defer d.used = inside;
+            const q = try d.take(3 * n * width * kind);
+            const k = q + n * width * kind;
+            const v = k + n * width * kind;
+            {
+                const deeper = d.used;
+                defer d.used = deeper;
+                const y = try d.take(n * 3 * width * 4);
+                const rms = try d.take(n * heads * 4);
+                const in = try d.take(n * width * kind);
+                try nn.normed(d, x, n, width, epsilon, b.norm1, scale1, in);
+                try b.qkv.apply(d, in, n, y, 0);
+                for ([_]u64{ q, k }, [_]u64{ b.q_norm, b.k_norm }, 0..) |to, gain, i| {
+                    try d.run(.row_rms, n * heads, .{ .p = .{ y + i * width * 4, rms, 0, 0, 0, 0 }, .n = .{ lanes, heads, 3 * width, 0, 0, 0, 0, 0, 0, 0 }, .f = .{ epsilon, 0 } });
+                    try d.run(.sort_heads, n * width, .{ .p = .{ y, rms, gain, turned, to, 0 }, .n = .{ lanes, heads, @intCast(i * width), 3 * width, @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
+                }
+                try d.run(.sort_heads, n * width, .{ .p = .{ y, 0, 0, 0, v, 0 }, .n = .{ lanes, heads, 2 * width, 3 * width, @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
+            }
+            const y = try d.take(n * width * 4);
+            try (nn.Attention{ .q = q, .k = k, .v = v, .heads = heads, .lanes = lanes, .queries = n, .keys = n }).run(d, y);
+            try d.run(.convert, n * width, .{ .p = .{ y, q, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try b.out.apply(d, q, n, y, 0);
+            try nn.addNormed(d, x, y, n, width, epsilon, b.norm2, gate1);
+        }
+        const w1 = try b.w1.unpack(d);
+        const w3 = try b.w3.unpack(d);
+        const w2 = try b.w2.unpack(d);
+        const some: u64 = @min(n, forward_rows);
+        const in = try d.take(some * width * kind);
+        const y = try d.take(some * width * 4);
+        var row: u64 = 0;
+        while (row < n) : (row += some) {
+            const rows: u64 = @min(some, n - row);
+            const here = x + row * width * 4;
+            try nn.normed(d, here, rows, width, epsilon, b.forward1, scale2, in);
+            try nn.feedForward(d, in, rows, width, hidden, w1, w3, w2, y);
+            try nn.addNormed(d, here, y, rows, width, epsilon, b.forward2, gate2);
+        }
+    }
 };
 
 /// The four rows by which the time changes a block.
-const Turned = extern struct {
+pub const Turned = extern struct {
     scale1: [width]f32,
     gate1: [width]f32,
     scale2: [width]f32,
@@ -223,6 +282,7 @@ pub const Transformer = struct {
     pub const Time = struct {
         blocks: [count]Turned = undefined,
         last: [width]f32 = undefined,
+        embedded: [time_width]f32 = undefined,
     };
 
     /// `t`: 0 for noise, 1 for the finished picture.
@@ -252,6 +312,7 @@ pub const Transformer = struct {
         for (&embedded, 0..) |*y, o| {
             y.* += w2.dot(o * middle, &between);
         }
+        out.embedded = embedded;
         var bent: [time_width]f32 = undefined;
         for (&bent, embedded) |*y, x| y.* = x / (1 + @exp(-x));
         const last = try f.tensor("final_layer.adaLN_modulation.1.weight", &.{ width, time_width });
@@ -259,25 +320,29 @@ pub const Transformer = struct {
         for (&out.last, 0..) |*y, o| {
             y.* += 1 + last.dot(o * time_width, &bent);
         }
+        turnAll(pool, &self.blocks, &embedded, &self.changes, &out.blocks);
+    }
+    /// What the time does to each of `list`.
+    pub fn turnAll(pool: anytype, list: []const Block, embedded: *const [time_width]f32, changes: ?*const lora.Set, out: []Turned) void {
         const Job = struct {
             blocks: []const Block,
-            out: *Time,
+            out: []Turned,
             in: *const [time_width]f32,
-            changes: *const lora.Set,
+            changes: ?*const lora.Set,
             pub fn run(j: *const @This(), i: usize) void {
                 const w = j.blocks[i].turn orelse return;
-                const all: *[4 * width]f32 = @ptrCast(&j.out.blocks[i]);
+                const all: *[4 * width]f32 = @ptrCast(&j.out[i]);
                 j.blocks[i].turn_bias.?.read(0, all);
                 for (all, 0..) |*y, o| y.* += w.dot(o * time_width, j.in);
-                j.changes.turn(i, j.in, all);
-                const turned = &j.out.blocks[i];
+                if (j.changes) |c| c.turn(i, j.in, all);
+                const turned = &j.out[i];
                 for (&turned.scale1) |*x| x.* += 1;
                 for (&turned.scale2) |*x| x.* += 1;
                 for (&turned.gate1) |*x| x.* = std.math.tanh(x.*);
                 for (&turned.gate2) |*x| x.* = std.math.tanh(x.*);
             }
         };
-        pool.each(count, &Job{ .blocks = &self.blocks, .out = out, .in = &embedded, .changes = &self.changes });
+        pool.each(list.len, &Job{ .blocks = list, .out = out, .in = embedded, .changes = changes });
     }
 
     /// A picture's shape in tokens, and the prompt's.
@@ -344,17 +409,17 @@ pub const Transformer = struct {
         try d.run(.bias, s.words * width, .{ .p = .{ out, self.text_bias, 0, 0, 0, 0 }, .n = .{ width, 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
         try fill(d, out, s.words, n, self.text_pad);
         for (0..refiners) |i| {
-            try self.runBlock(d, refiners + i, out, n, turned + s.picture() * lanes / 2 * 8, null);
+            try self.blocks[refiners + i].run(d, out, n, turned + s.picture() * lanes / 2 * 8, null);
             try d.breathe();
         }
     }
-    fn fill(d: *Device, x: u64, from: usize, to: usize, row: u64) Error!void {
+    pub fn fill(d: *Device, x: u64, from: usize, to: usize, row: u64) Error!void {
         for (from..to) |i| try d.run(.convert, width, .{ .p = .{ row, x + i * width * 4, 0, 0, 0, 0 } });
     }
 
     /// One look at the picture: x[token][patch] on the processor to
     /// out[token][patch], the way from the picture to the noise.
-    pub fn step(self: *Transformer, d: *Device, latents: []const f32, s: Shape, now: *const Time, turned: u64, words: u64, out: []f32) Error!void {
+    pub fn step(self: *Transformer, d: *Device, latents: []const f32, s: Shape, now: *const Time, turned: u64, words: u64, guide: ?*control.Control.Run, out: []f32) Error!void {
         const mark = d.used;
         defer d.used = mark;
         const tokens = s.tokens();
@@ -372,13 +437,18 @@ pub const Transformer = struct {
             try d.run(.bias, tokens * width, .{ .p = .{ x, self.x_bias, 0, 0, 0, 0 }, .n = .{ width, 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
             try fill(d, x, tokens, picture, self.x_pad);
         }
+        if (guide) |g| try g.begin(d, s, self.x_pad);
         for (0..refiners) |i| {
-            try self.runBlock(d, i, x, picture, turned, &now.blocks[i]);
+            if (guide) |g| try g.ahead(d, i, x, picture, picture, turned);
+            try self.blocks[i].run(d, x, picture, turned, &now.blocks[i]);
+            if (guide) |g| try g.behind(d, i, x, picture);
             try d.breathe();
         }
         try d.run(.convert, padded(s.words) * width, .{ .p = .{ words, x + picture * width * 4, 0, 0, 0, 0 } });
         for (2 * refiners..count) |i| {
-            try self.runBlock(d, i, x, s.all(), turned, &now.blocks[i]);
+            if (guide) |g| try g.ahead(d, i, x, s.all(), picture, turned);
+            try self.blocks[i].run(d, x, s.all(), turned, &now.blocks[i]);
+            if (guide) |g| try g.behind(d, i, x, s.all());
             try d.breathe();
         }
         const moments = try d.take(tokens * 8);
@@ -393,62 +463,4 @@ pub const Transformer = struct {
         try d.get(std.mem.sliceAsBytes(out[0 .. tokens * patch]), y);
     }
 
-    /// x[n][width] f32, changed in place.
-    pub fn runBlock(self: *Transformer, d: *Device, index: usize, x: u64, n: u64, turned: u64, now: ?*const Turned) Error!void {
-        const b = &self.blocks[index];
-        const kind = device.width(d.operand);
-        const mark = d.used;
-        defer d.used = mark;
-        var scale1: u64 = 0;
-        var gate1: u64 = 0;
-        var scale2: u64 = 0;
-        var gate2: u64 = 0;
-        if (now) |t| {
-            scale1 = try d.take(@sizeOf(Turned));
-            gate1 = scale1 + width * 4;
-            scale2 = gate1 + width * 4;
-            gate2 = scale2 + width * 4;
-            try d.put(scale1, std.mem.asBytes(t));
-        }
-        {
-            const inside = d.used;
-            defer d.used = inside;
-            const q = try d.take(3 * n * width * kind);
-            const k = q + n * width * kind;
-            const v = k + n * width * kind;
-            {
-                const deeper = d.used;
-                defer d.used = deeper;
-                const y = try d.take(n * 3 * width * 4);
-                const rms = try d.take(n * heads * 4);
-                const in = try d.take(n * width * kind);
-                try nn.normed(d, x, n, width, epsilon, b.norm1, scale1, in);
-                try b.qkv.apply(d, in, n, y, 0);
-                for ([_]u64{ q, k }, [_]u64{ b.q_norm, b.k_norm }, 0..) |to, gain, i| {
-                    try d.run(.row_rms, n * heads, .{ .p = .{ y + i * width * 4, rms, 0, 0, 0, 0 }, .n = .{ lanes, heads, 3 * width, 0, 0, 0, 0, 0, 0, 0 }, .f = .{ epsilon, 0 } });
-                    try d.run(.sort_heads, n * width, .{ .p = .{ y, rms, gain, turned, to, 0 }, .n = .{ lanes, heads, @intCast(i * width), 3 * width, @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
-                }
-                try d.run(.sort_heads, n * width, .{ .p = .{ y, 0, 0, 0, v, 0 }, .n = .{ lanes, heads, 2 * width, 3 * width, @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
-            }
-            const y = try d.take(n * width * 4);
-            try (nn.Attention{ .q = q, .k = k, .v = v, .heads = heads, .lanes = lanes, .queries = n, .keys = n }).run(d, y);
-            try d.run(.convert, n * width, .{ .p = .{ y, q, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
-            try b.out.apply(d, q, n, y, 0);
-            try nn.addNormed(d, x, y, n, width, epsilon, b.norm2, gate1);
-        }
-        const w1 = try b.w1.unpack(d);
-        const w3 = try b.w3.unpack(d);
-        const w2 = try b.w2.unpack(d);
-        const some: u64 = @min(n, forward_rows);
-        const in = try d.take(some * width * kind);
-        const y = try d.take(some * width * 4);
-        var row: u64 = 0;
-        while (row < n) : (row += some) {
-            const rows: u64 = @min(some, n - row);
-            const here = x + row * width * 4;
-            try nn.normed(d, here, rows, width, epsilon, b.forward1, scale2, in);
-            try nn.feedForward(d, in, rows, width, hidden, w1, w3, w2, y);
-            try nn.addNormed(d, here, y, rows, width, epsilon, b.forward2, gate2);
-        }
-    }
 };

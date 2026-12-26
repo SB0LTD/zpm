@@ -32,6 +32,8 @@ pub const added_room = 2 * added_rows * 10240 * 4 + 512;
 /// each time it is used.
 pub const Matrix = struct {
     from: weights.Tensor = .{},
+    /// Where the file has the outputs in three equal parts, the other two.
+    rest: ?[2]weights.Tensor = null,
     outputs: u64 = 0,
     inputs: u64 = 0,
     /// 0: not on the device.
@@ -57,7 +59,14 @@ pub const Matrix = struct {
         return to;
     }
     fn unpackTo(self: *const Matrix, d: *Device, to: u64) Error!void {
+        if (self.rest) |rest| {
+            const some = self.outputs / 3 * self.inputs * device.width(d.operand);
+            for ([_]weights.Tensor{ self.from, rest[0], rest[1] }, 0..) |t, i| try (Matrix{ .from = t, .outputs = self.outputs / 3, .inputs = self.inputs }).unpackTo(d, to + i * some);
+            return;
+        }
         const values = self.outputs * self.inputs;
+        // As the products read it already.
+        if (d.card != null and self.place == 0 and self.added.len == 0 and self.from.kind == d.operand) return d.put(to, self.from.bytes);
         const mark = d.used;
         defer d.used = mark;
         var raw = if (d.card == null) @intFromPtr(self.from.bytes.ptr) else self.place;

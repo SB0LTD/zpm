@@ -134,6 +134,7 @@ const Loaded = struct {
     /// What the run asked for when they were opened.
     lora_text: [4096]u8 = undefined,
     lora_len: usize = 0,
+    guide: ?Map = null,
     maps: [3]Map = undefined,
     map_count: usize = 0,
     memory: ?[]align(4096) u8 = null,
@@ -160,6 +161,8 @@ const Loaded = struct {
         self.memory = null;
         for (self.maps[0..self.map_count]) |*m| m.destroy(io);
         self.map_count = 0;
+        if (self.guide) |*m| m.destroy(io);
+        self.guide = null;
         self.dropLoras();
     }
     /// The model no longer uses them.
@@ -313,12 +316,36 @@ fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_l
     return out[0..count];
 }
 
+fn folderOf(job: *const Job, m: *const media.Model, room: []u8) ![]const u8 {
+    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(room, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+}
+
+/// Opens the control model, which only some runs need.
+fn guided(job: *Job, m: *const media.Model) !void {
+    if (loaded.guide != null) return;
+    const name = "controlnet\\union-lite.safetensors";
+    var room: [4200]u8 = undefined;
+    var full: [4400]u8 = undefined;
+    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ try folderOf(job, m, &room), name }) catch return job.refuse(.internal, "The folder's name is too long.");
+    loaded.guide = gen.mapFile(io, path) catch |err| {
+        std.debug.print("image_engine: {s}: {t}\n", .{ path, err });
+        return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, if (err == error.FileNotFound) "The file " ++ name ++ " is missing; pictures to go by need it." else "The file " ++ name ++ " can not be read.");
+    };
+    errdefer {
+        loaded.guide.?.destroy(io);
+        loaded.guide = null;
+    }
+    const from = now();
+    Static.line.guided(loaded.guide.?.memory) catch |err| return if (err == error.WrongModel) broken(job) else err;
+    std.debug.print("image_engine: the control model was opened in {d} ms\n", .{(now() - from) / std.time.ns_per_ms});
+}
+
 /// The LoRA files the run asks for, unless they are in use already.
 fn changed(job: *Job, m: *const media.Model) !void {
     const all = Static.options.loras;
     if (std.mem.eql(u8, all, loaded.lora_text[0..loaded.lora_len])) return;
     var folder_buf: [4200]u8 = undefined;
-    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&folder_buf, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const folder = try folderOf(job, m, &folder_buf);
     var list: [limits.max_loras]Lora = undefined;
     const loras = try readLoras(job, all, folder, &list, &Static.lora_words);
     const from = now();
@@ -433,6 +460,12 @@ const Options = struct {
     /// Files that change the model a little; see readLoras.
     loras: []const u8 = "",
     memory: []const u8 = "",
+    /// `reference`: what is taken from the picture, how much it counts and
+    /// on which part of the way.
+    guide: []const u8 = "",
+    guide_strength: f64 = 0.8,
+    guide_from: f64 = 0,
+    guide_until: f64 = 1,
 };
 /// Whether every member of an object without inner ones is an option; the
 /// parser passes over others.
@@ -453,6 +486,7 @@ fn known(object: []const u8) bool {
 }
 const samplers = [_]struct { []const u8, limits.Sampler }{ .{ "Euler", .euler }, .{ "Euler a", .euler_a }, .{ "DPM++ 2M", .dpm_2m } };
 const keeps = [_]struct { []const u8, limits.Keep }{ .{ "Automatic", .all }, .{ "Low", .none } };
+const guides = [_]struct { []const u8, gen.outline.Kind }{ .{ "Edges", .edges }, .{ "Lines of a drawing", .drawing }, .{ "Light and dark", .grey }, .{ "Ready made", .as_it_is } };
 const spreads = [_]struct { []const u8, gen.schedule.Plan.Spread }{ .{ "Even", .even }, .{ "More at both ends", .ends } };
 
 /// The first is the usual one.
@@ -489,7 +523,9 @@ fn work(job: *Job) !void {
     // Everything that can be wrong with the run first: loading takes time.
     if (std.mem.trim(u8, r.negative, " \r\n\t").len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
     if (r.guidance) |g| if (g != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");
-    if (r.references.n != 0) return job.refuse(.unsupported_option, "This model does not take further pictures.");
+    const guided_by: usize = if (r.workflow == .reference) 1 else 0;
+    if (r.references.n > guided_by) return job.refuse(.unsupported_option, if (guided_by == 1) "This model takes one picture to go by." else "This model does not take further pictures.");
+    if (r.references.n < guided_by) return job.refuse(.input_invalid, "There is no picture to go by.");
     const o = &Static.options;
     o.* = .{};
     if (r.options.json.len != 0) {
@@ -505,6 +541,9 @@ fn work(job: *Job) !void {
     if (!(o.redraw > 0 and o.redraw <= 1)) return job.refuse(.unsupported_option, "How much is drawn anew lies above 0 and is at most 1.");
     if (o.larger != 1 and r.workflow != .create) return job.refuse(.unsupported_option, "The second pass that makes a picture larger is only for new pictures.");
     if (o.closer and r.workflow != .inpaint) return job.refuse(.unsupported_option, "Working on the marked place alone needs a marked place.");
+    if (!(o.guide_strength >= 0 and o.guide_strength <= 2)) return job.refuse(.unsupported_option, "The picture to go by counts 0 to 2.");
+    if (!(o.guide_from >= 0 and o.guide_from < o.guide_until and o.guide_until <= 1)) return job.refuse(.unsupported_option, "The part of the way on which the picture counts lies between 0 and 1, and its end after its beginning.");
+    const outline = choice(guides, o.guide) orelse return job.refuse(.unsupported_option, "The model has no such way to go by a picture.");
     wish.variation = @floatCast(o.variation);
     wish.variation_seed = @intFromFloat(o.variation_seed);
     wish.sampler = choice(samplers, o.sampler) orelse return job.refuse(.unsupported_option, "The model has no such sampler.");
@@ -512,9 +551,9 @@ fn work(job: *Job) !void {
     wish.plan = .{ .steps = if (r.steps == 0) limits.usual_steps else r.steps, .shift = @floatCast(o.shift), .spread = choice(spreads, o.schedule) orelse return job.refuse(.unsupported_option, "The model has no such schedule.") };
     if (wish.plan.steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model takes at most {d} steps.", .{limits.max_steps}));
     if (r.count == 0 or r.count > max_count) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This engine makes 1 to {d} pictures at a time.", .{max_count}));
-    if (std.mem.trim(u8, r.prompt, " \r\n\t").len == 0 and (r.workflow == .create or r.workflow == .inpaint)) return job.refuse(.input_invalid, "There are no words that say what to make.");
+    if (std.mem.trim(u8, r.prompt, " \r\n\t").len == 0 and (r.workflow == .create or r.workflow == .inpaint or r.workflow == .reference)) return job.refuse(.input_invalid, "There are no words that say what to make.");
     if (r.prompt.len > gen.text.max_prompt / 2) return job.refuse(.input_too_large, "The text is too long for a picture.");
-    if (r.workflow != .create) {
+    if (r.workflow != .create and r.workflow != .reference) {
         if (r.source.len == 0) return job.refuse(.input_invalid, "There is no picture to start from.");
         const s = r.strength orelse if (r.workflow == .transform) m.strength else 1;
         if (!(s > 0 and s <= 1)) return job.refuse(.unsupported_option, "The strength lies above 0 and is at most 1.");
@@ -525,7 +564,7 @@ fn work(job: *Job) !void {
     var cropped = false;
     var todo: Work = .{ .size = .{ .wide = if (r.width == 0) 1024 else r.width, .high = if (r.height == 0) 1024 else r.height }, .wish = wish, .redraw = @floatCast(o.redraw) };
     switch (r.workflow) {
-        .create, .transform => {
+        .create, .transform, .reference => {
             const most = @min(limits.max_pixels, if (m.max_pixels == 0) limits.usual_pixels else m.max_pixels);
             if (!limits.sizeFits(todo.size.wide, todo.size.high) or todo.size.count() > most) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model makes pictures with sides of {d} to {d} pixels in steps of {d}, and at most {d} pixels in all.", .{ limits.min_side, limits.max_side, limits.grid, most }) catch unreachable);
             if (r.workflow == .create and o.larger > 1) {
@@ -534,6 +573,13 @@ fn work(job: *Job) !void {
             if (r.workflow == .transform) {
                 _ = try open(job, r.source, "The picture", null, todo.size, Static.rgba[0 .. todo.size.count() * 3], &cropped);
                 floats(Static.rgba[0 .. todo.size.count() * 3], &Static.source);
+            }
+            if (r.workflow == .reference) {
+                const rgb = Static.rgba[0 .. todo.size.count() * 3];
+                _ = try open(job, r.references.items[0], "The picture to go by", null, todo.size, rgb, &cropped);
+                gen.outline.make(outline, rgb, todo.size.wide, &Static.source);
+                floats(rgb, &Static.source);
+                if (o.guide_strength != 0) todo.wish.guide = .{ .pixels = Static.source[0..rgb.len], .strength = @floatCast(o.guide_strength), .from = @floatCast(o.guide_from), .until = @floatCast(o.guide_until) };
             }
         },
         .upscale => {
@@ -565,6 +611,20 @@ fn work(job: *Job) !void {
     _ = try readLoras(job, Static.options.loras, "", &loras, &Static.lora_words);
     try ready(job, which, how);
     try changed(job, m);
+    if (todo.wish.guide) |g| {
+        try guided(job, m);
+        // What was found in the picture, to look at while the first step runs.
+        if (r.preview and outline != .as_it_is) {
+            for (0..todo.size.count()) |i| {
+                for (0..3) |c| Static.rgba[i * 4 + c] = @intFromFloat(@round((g.pixels[i * 3 + c] + 1) * 127.5));
+                Static.rgba[i * 4 + 3] = 255;
+            }
+            var path: [2048]u8 = undefined;
+            const name = std.fmt.bufPrint(&path, "{s}\\preview-guide.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+            try save(job, name, todo.size.wide, todo.size.high);
+            try say(.{ .preview = .{ .id = r.id, .item = 1, .path = name } });
+        }
+    }
     if (cropped) try say(.{ .note = .{ .id = r.id, .text = "The picture had another shape: its edges were left out." } });
     make(job, &todo) catch |err| switch (err) {
         error.OutOfMemory => {

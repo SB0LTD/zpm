@@ -13,6 +13,8 @@ pub const weights = @import("weights.sig");
 pub const nn = @import("nn.sig");
 pub const text = @import("text_encoder.sig");
 pub const transformer = @import("transformer.sig");
+pub const control = @import("control.sig");
+pub const outline = @import("outline.sig");
 pub const vae = @import("vae.sig");
 pub const lora = @import("lora.sig");
 pub const schedule = @import("schedule.sig");
@@ -48,5 +50,6 @@ test {
     _ = pipeline;
     _ = lora;
     _ = weights;
+    _ = outline;
     _ = @import("tests.sig");
 }

@@ -8,6 +8,7 @@ const text = @import("text_encoder.sig");
 const transformer = @import("transformer.sig");
 const vae = @import("vae.sig");
 const lora = @import("lora.sig");
+const control = @import("control.sig");
 const weights = @import("weights.sig");
 const schedule = @import("schedule.sig");
 const Device = device.Device;
@@ -75,6 +76,23 @@ pub const Wish = struct {
     /// Where it may change, [high][wide], 255 for yes. Needs a source.
     mask: ?[]const u8 = null,
     join: Join = .{},
+    guide: ?Guide = null,
+};
+
+/// A control picture; `guided` must have been called before.
+pub const Guide = struct {
+    /// As large as the result, -1 to 1, [high][wide][3].
+    pixels: []const f32,
+    strength: f32 = 1,
+    /// The parts of the way on which it counts, 0 to 1.
+    from: f32 = 0,
+    until: f32 = 1,
+
+    /// Whether it does at step `i` of `n`.
+    fn at(g: Guide, i: usize, n: usize) bool {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+        return g.strength != 0 and t >= g.from - 1e-4 and t < g.until - 1e-4;
+    }
 };
 
 pub const Sampler = enum {
@@ -151,6 +169,9 @@ pub const Pipeline = struct {
     encoder: text.Encoder = .{},
     model: Transformer = .{},
     vae: vae.Vae = .{},
+    beside: control.Control = .{},
+    has_beside: bool = false,
+    beside_now: [control.layers]transformer.Turned = undefined,
 
     // On the device.
     encoded: u64 = 0,
@@ -194,6 +215,8 @@ pub const Pipeline = struct {
     /// What the last step took for the finished picture.
     before: [max_places * deep]f32 = undefined,
     plain: [max_places * deep]f32 = undefined,
+    /// The control picture, as the source.
+    guide: [max_places * deep]f32 = undefined,
     pixels: [max_pixels * 3]f32 = undefined,
 
     /// Card memory without which the smallest picture can not be made.
@@ -207,6 +230,7 @@ pub const Pipeline = struct {
         self.encoder = .{};
         self.model = .{};
         self.vae = .{};
+        self.has_beside = false;
         self.how = how;
         self.checked = false;
         weights.file_name = "transformer.gguf";
@@ -228,6 +252,13 @@ pub const Pipeline = struct {
         try self.model.place(&self.d);
         self.whole = self.d.size;
         self.settle();
+    }
+    /// The file of the control model; it stays open until `close`.
+    pub fn guided(self: *Pipeline, bytes: []const u8) Error!void {
+        weights.file_name = "union-lite.safetensors";
+        try self.beside.open(bytes);
+        try self.beside.file.check(self.d.pool);
+        self.has_beside = true;
     }
     fn settle(self: *Pipeline) void {
         self.work = self.model.keep(&self.d, if (self.how == .all) transformer.blocks else 0, least_work);
@@ -332,7 +363,7 @@ pub const Pipeline = struct {
             self.seen.wide = self.across.side;
         }
         self.d.used = self.work;
-        if (self.d.size - self.work < self.model.stepBytes(&self.d, self.seen)) return error.OutOfMemory;
+        if (self.d.size - self.work < self.model.stepBytes(&self.d, self.seen) + @as(u64, if (wish.guide != null) control.Control.stepBytes(self.seen) else 0)) return error.OutOfMemory;
         self.redraws = 0;
         const start = if (wish.source == null) 1 else wish.first orelse schedule.first(wish.strength, @as(u64, wish.wide) * wish.high);
         if (wish.mask != null) {
@@ -356,6 +387,13 @@ pub const Pipeline = struct {
             try self.vae.encode(&self.d, pixels, high, wide, self.plain[0..n]);
             try self.back();
             toTokens(self.plain[0..n], self.source[0..n], high, wide);
+        }
+        if (wish.guide) |g| {
+            std.debug.assert(self.has_beside and self.seen.tokens() == self.shape.tokens());
+            try self.clear(vae.Vae.encodeBytes(&self.d, high, wide));
+            try self.vae.encode(&self.d, g.pixels, high, wide, self.plain[0..n]);
+            try self.back();
+            toTokens(self.plain[0..n], self.guide[0..n], high, wide);
         }
         if (wish.mask) |m| {
             // A place changes if any of its pixels may, and those around it
@@ -395,7 +433,12 @@ pub const Pipeline = struct {
         };
         self.d.used = self.work;
         if (self.seen.tokens() == self.shape.tokens()) {
-            try self.model.step(&self.d, self.x[0..n], self.shape, time, self.turned, self.words, self.way[0..n]);
+            var beside: ?control.Control.Run = null;
+            if (self.wish.guide) |g| if (g.at(i, self.steps())) {
+                Transformer.turnAll(self.d.pool, &self.beside.blocks, &time.embedded, null, &self.beside_now);
+                beside = .{ .control = &self.beside, .latents = self.guide[0..n], .strength = g.strength, .now = &self.beside_now };
+            };
+            try self.model.step(&self.d, self.x[0..n], self.shape, time, self.turned, self.words, if (beside) |*b| b else null, self.way[0..n]);
         } else {
             const one = transformer.patch;
             const wide = self.shape.wide;
@@ -407,7 +450,7 @@ pub const Pipeline = struct {
                 const left = self.across.start(u);
                 for (0..p.high) |y| @memcpy(self.part_x[y * p.wide * one ..][0 .. p.wide * one], self.x[((top + y) * wide + left) * one ..][0 .. p.wide * one]);
                 self.d.used = self.work;
-                try self.model.step(&self.d, self.part_x[0..count], p, time, self.turned, self.words, self.part_way[0..count]);
+                try self.model.step(&self.d, self.part_x[0..count], p, time, self.turned, self.words, null, self.part_way[0..count]);
                 for (0..p.high) |y| for (0..p.wide) |x| {
                     const w = self.down.weight(v, top + y) * self.across.weight(u, left + x);
                     for (self.way[((top + y) * wide + left + x) * one ..][0..one], self.part_way[(y * p.wide + x) * one ..][0..one]) |*sum, d| sum.* += w * d;

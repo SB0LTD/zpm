@@ -18,6 +18,8 @@ var card: gen.device.Card = .{};
 var encoder: gen.text.Encoder = undefined;
 var transformer: gen.transformer.Transformer = undefined;
 var vae: gen.vae.Vae = undefined;
+var beside: gen.control.Control = undefined;
+var beside_now: [gen.control.layers]gen.transformer.Turned = undefined;
 var now: gen.transformer.Transformer.Time = undefined;
 var argv: [32768]u8 = undefined;
 var a_buf: [16 << 20]f32 = undefined;
@@ -27,7 +29,7 @@ var folder_bufs: [2][1024]u8 = undefined;
 var half = false;
 var failed = false;
 
-const Part = enum { tokens, text, time, blocks, step, decode, encode, speed, all };
+const Part = enum { tokens, text, time, blocks, step, control, decode, encode, speed, all };
 
 fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.f32", .{ folder, name });
@@ -144,7 +146,7 @@ const Turn = struct {
         defer d.spent = null;
         d.waited = 0;
         const start = gen.device.now();
-        try transformer.step(d, a_buf[0..n], t.shape, &now, t.turned, t.words, b_buf[0..n]);
+        try transformer.step(d, a_buf[0..n], t.shape, &now, t.turned, t.words, null, b_buf[0..n]);
         const whole = (gen.device.now() - start) / 1_000_000;
         const mhz = t.clocks / @max(1, t.samples);
         std.debug.print("  {d}x{d} {t}: {d} ms at {d} MHz and {d} C = {d} million clocks; waited for the card {d} ms", .{ t.shape.high * 16, t.shape.wide * 16, way, whole, mhz, t.gauge.heat(), whole * mhz / 1000, d.waited / 1_000_000 });
@@ -273,7 +275,7 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
                 for (0..2) |round| for (0..3) |i| try turn.run(@enumFromInt((i + 2 * round) % 3));
             }
         },
-        .time, .blocks, .step => {
+        .time, .blocks, .step, .control => {
             transformer = .{};
             try transformer.open(opened.memory);
             const shape: gen.transformer.Transformer.Shape = .{ .high = 16, .wide = 12, .words = (try reference(refs, "text", &b_buf)).len / gen.text.width };
@@ -293,8 +295,20 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             if (part == .blocks) return;
             const latent = try reference(refs, "latent", a_buf[0 .. 1 << 20]);
             const out = a_buf[1 << 20 ..][0..latent.len];
+            if (part == .control) {
+                const path = try std.fmt.bufPrint(&path_buf, "{s}/controlnet/union-lite.safetensors", .{models});
+                var map = try gen.mapFile(io, path);
+                defer map.destroy(io);
+                try beside.open(map.memory);
+                gen.transformer.Transformer.turnAll(&pool, &beside.blocks, &now.embedded, null, &beside_now);
+                var guide: gen.control.Control.Run = .{ .control = &beside, .latents = try reference(refs, "control_latent", a_buf[2 << 20 ..][0..1 << 20]), .strength = 0.8, .now = &beside_now };
+                try transformer.step(&d, latent, shape, &now, turned, words, &guide, out);
+                const wanted = try reference(refs, "control_way", &b_buf);
+                for (out) |*x| x.* = -x.*;
+                return compare("first step with a control picture", out, wanted, if (loose) 0.05 else 1e-3);
+            }
             d.peak = 0;
-            try transformer.step(&d, latent, shape, &now, turned, words, out);
+            try transformer.step(&d, latent, shape, &now, turned, words, null, out);
             const want = try reference(refs, "way_0", &b_buf);
             // The reference file holds the way as the scheduler takes it.
             for (out) |*x| x.* = -x.*;
@@ -304,7 +318,7 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             const s4 = sigmas[4];
             const before = reference(refs, "after_3", a_buf[0 .. 1 << 20]) catch return;
             try transformer.time(&pool, 1 - s4, &now);
-            try transformer.step(&d, before, shape, &now, turned, words, out);
+            try transformer.step(&d, before, shape, &now, turned, words, null, out);
             for (out) |*x| x.* = -x.*;
             compare("fifth step", out, try reference(refs, "way_4", &b_buf), 2e-3);
         },
