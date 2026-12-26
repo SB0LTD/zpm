@@ -81,7 +81,39 @@ attributes (dropped ones out, new ones NULL); anything else raises.
 Plain scans, filters and joins of ordinary columns do nothing new.
 
 A cell a FETCH returns is checked before the statement ends, so that the error
-is the statement's own (`checkVersions`; nothing while the mask is 0).
+is the statement's own (`checkVersions`; nothing while the mask is 0). Such a
+FETCH leaves the cursor usable, as PostgreSQL's portal is once its rows are in
+the tuplestore; an error while the query runs marks it failed. A statement
+whose own functions altered a type is checked the same way at its end (one
+comparison of `stamp_counter` per statement).
+
+## Cursors
+
+- The bare output columns of a cursor's query, and of a PL/pgSQL query whose
+  rows go to variables, are handed over unread (`Context.raw_query`,
+  `unreadRow`): the value keeps the stamp it was stored with, and the FETCH or
+  the variable's reader judges it. Not with ORDER BY, DISTINCT, GROUP BY or a
+  set operation, which compare values.
+- PostgreSQL forms a query's constants when it plans it, at DECLARE or OPEN,
+  and computes rows at FETCH. Here rows may be computed earlier. So a cursor
+  that keeps its rows notes `stamp_counter` and its snapshot; a FETCH in the
+  same transaction after an ALTER looks up the types its text casts to
+  (`cursorTypes`) and raises 22P07 when one's attributes were altered. ADD and
+  DROP ATTRIBUTE raise nothing.
+
+## PL/pgSQL variables
+
+- `a := b` between composite variables, a SELECT INTO and a FOR row keep the
+  value's stamp. A variable already used with another definition of its type
+  refuses the row: 55000 `assigned value is incompatible with the variable's
+  type`. A variable assigned to itself is left alone.
+- An assignment coerces like PostgreSQL's `COERCION_PLPGSQL`: a string or an
+  array of another type goes through its text form. A DECLARE default does not.
+- `INSERT ... VALUES (v)` stores a bare variable of the column's type unread.
+- RETURN of the result's own type hands the value over unread; the caller
+  finds out. Another type is converted `while casting return value to
+  function's return type`; a trigger's row expression is read `during function
+  exit`.
 
 An index key is compared as stored bytes, without the catalogue. Changing a
 type that an index, a key or a partitioned table's column stores is therefore

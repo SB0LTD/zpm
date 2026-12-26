@@ -584,7 +584,7 @@ pub fn compositeHistory(session: *const Session, oid: u32) ?[]const u8 {
 
 /// The stamp of a row type never altered: a composite type's OID; a table's
 /// columns have version 0 until an ALTER TABLE.
-fn originalStamp(oid: u32) row_versions.Stamp {
+pub fn originalStamp(oid: u32) row_versions.Stamp {
     return .{ .version = if (row_types.relationOfRowType(oid) == null) oid else 0 };
 }
 
@@ -2526,7 +2526,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// heap_datum_version_mismatch_error at composite_type_mismatch's
         /// level.
-        fn recordMismatch(session: *const Session, message: []const u8) Error!void {
+        pub fn recordMismatch(session: *const Session, message: []const u8) Error!void {
             const hint = "See server log for additional details.";
             switch (session.composite_mismatch) {
                 .disabled => {},

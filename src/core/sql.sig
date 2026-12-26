@@ -574,6 +574,9 @@ pub fn Database(comptime config: Config) type {
             /// the first row of the latest read, and of the row the cursor
             /// is on (WHERE CURRENT OF).
             last_rowid: ?u64 = null,
+            /// A cursor without a stream: the last ALTER's stamp
+            /// (stamp_counter) at its DECLARE or OPEN, whose snapshot is
+            /// `scan.snapshot` (cursorTypes).
             first_rowid: ?u64 = null,
             current_rowid: ?u64 = null,
         };
@@ -7229,7 +7232,9 @@ pub fn Database(comptime config: Config) type {
             return .{ .source = source, .pool = self.workspace.pool(), .session = &self.session };
         }
 
-        const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null };
+        /// `raw_rows`: a cursor or a PL/pgSQL variable keeps the rows
+        /// (Binder.Context.raw_query).
+        const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null, raw_rows: bool = false };
 
         /// `dest.* = source.*`, copying only the active variant: a statement
         /// is as large as its largest variant (CREATE TABLE's columns and
@@ -7486,6 +7491,10 @@ pub fn Database(comptime config: Config) type {
                 .query => |query| context.cursor_query = query,
                 // One the general engine runs all the same (system columns).
                 .select => |query| context.cursor_query = query,
+                else => {},
+            };
+            if (execution_options.raw_rows) switch (statement_copy) {
+                .query, .select => |query| context.raw_query = query,
                 else => {},
             };
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
@@ -52497,7 +52506,7 @@ pub fn Database(comptime config: Config) type {
             self.result_scan_capture = null;
             defer self.result_scan_capture = saved_capture;
             const writes = tx.write_len;
-            self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode }) catch |err| {
+            self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode, .raw_rows = true }) catch |err| {
                 self.releaseCursorStream(stream);
                 // An error in a row the query computed belongs to the FETCH
                 // that reaches it: the query runs again at the first one.
@@ -52549,8 +52558,8 @@ pub fn Database(comptime config: Config) type {
             self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = @intCast(tx.userSavepoints()), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             cursor.locking = locking;
-            // Which changes came after it (lockedRowsLeft).
-            if (locking) stream.scan.snapshot = snap;
+            // Which changes came after it (lockedRowsLeft, cursorTypes).
+            self.noteCursorTypes(index, snap);
             cursor.carried = carried;
             cursor.binary = declare.binary;
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
@@ -52688,7 +52697,7 @@ pub fn Database(comptime config: Config) type {
             // MarkPortalActive: a portal that failed cannot run again.
             if (self.cursors.slots[index].failed) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("portal \"{s}\" cannot be run", .{name.slice()}).raise();
             const serial = self.cursors.slots[index].serial;
-            self.fetchCurrent(slot, index, fetch, result) catch |err| {
+            self.fetchFromCursor(slot, index, fetch, result) catch |err| {
                 // PortalRunFetch marks the portal failed on any error (a
                 // parked statement runs again). A refused scroll direction
                 // (55000, NO SCROLL) is checked before the portal runs and
@@ -52697,11 +52706,88 @@ pub fn Database(comptime config: Config) type {
                 if (err != error.WouldBlock and err != error.ObjectNotInPrerequisiteState and after.used and after.serial == serial) after.failed = true;
                 return err;
             };
+            // The rows come from the portal's tuplestore: one that cannot be
+            // printed leaves the portal as it is.
+            try self.checkVersions(result);
         }
 
-        fn fetchCurrent(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
-            try self.fetchFromCursor(slot, index, fetch, result);
-            try self.checkVersions(result);
+        /// Notes what the row types were when cursor `index`, which keeps
+        /// its rows or has not run yet, was declared (cursorTypes).
+        fn noteCursorTypes(self: *Self, index: usize, snap: Snapshot) void {
+            const stream = &self.cursor_streams[index];
+            stream.scan.snapshot = snap;
+            stream.first_rowid = self.stamp_counter;
+        }
+
+        /// PostgreSQL plans a cursor's query at DECLARE / OPEN: constants of
+        /// a row type are formed then, and read by the FETCH that computes a
+        /// row. A FETCH after an ALTER of such a type's attributes in the
+        /// cursor's own transaction is 22P07, also where the rows were
+        /// computed ahead here (docs/SQL_COMPOSITE_VERSIONS.md). One
+        /// comparison until a type is altered.
+        fn cursorTypes(self: *Self, slot: u16, index: usize) Error!void {
+            const stream = &self.cursor_streams[index];
+            const noted = stream.first_rowid orelse return;
+            if (stream.active or noted == self.stamp_counter) return;
+            return self.cursorTypesSince(slot, index, stream.scan.snapshot);
+        }
+
+        noinline fn cursorTypesSince(self: *Self, slot: u16, index: usize, declared: Snapshot) Error!void {
+            if (!self.active(slot) or declared.slot != slot or declared.epoch != self.txs[slot].epoch) return;
+            const cursor = &self.cursors.slots[index];
+            const text = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
+            // The types the query casts to: `::name`, `CAST(x AS name)`.
+            var c = R.Cursor.init(text, 0) catch return;
+            // The open parentheses, innermost lowest: CAST's have a 1.
+            var parens: u64 = 0;
+            var cast_word = false;
+            while (!c.atEnd()) {
+                const operator = c.symbol(.cast);
+                const named = operator or (parens & 1 != 0 and c.is("as"));
+                if (c.symbol(.lparen)) parens = parens << 1 | @intFromBool(cast_word) else if (c.symbol(.rparen)) parens >>= 1;
+                cast_word = c.is("cast");
+                c.advance() catch return;
+                if (!named or (c.current.kind != .word and c.current.kind != .quoted_word)) continue;
+                const start = c.start();
+                var end = c.tokens.position;
+                c.advance() catch return;
+                while (c.symbol(.dot)) {
+                    c.advance() catch return;
+                    end = c.tokens.position;
+                    c.advance() catch return;
+                }
+                const oid = (self.namedTypeOid(text[start..end]) catch continue) orelse continue;
+                try self.typeSince(oid, declared);
+            }
+        }
+
+        /// heap_datum_check of a value of row type `oid` (or of a domain
+        /// over one) formed at `then`, read now.
+        fn typeSince(self: *Self, named: u32, then: Snapshot) Error!void {
+            var oid = named;
+            if (self.catalog_objects.byOid(.domain, named, then)) |index| {
+                const domain = &self.catalog_objects.items[index].domain;
+                if (domain.base != .record or domain.typmod <= 0) return;
+                oid = @intCast(domain.typmod);
+            }
+            const history = value_module.compositeHistory(&self.session, oid) orelse return;
+            var fields: usize = 0;
+            if (row_types.relationOfRowType(oid)) |relation| {
+                fields = self.tables[self.visibleTableSlot(relation, then) orelse return].column_count;
+            } else {
+                const index = self.catalog_objects.byOid(.composite_type, oid, then) orelse return;
+                var former = self.catalog_objects.items[index].compositeFields();
+                while (former.next()) |_| fields += 1;
+            }
+            const stamp = if (self.rowTypeHistory(oid, then)) |before| row_versions.stampOf(before) else value_module.originalStamp(oid);
+            var live: usize = 0;
+            var today: CO.CompositeFields = .{ .bytes = value_module.compositeLayout(&self.session, oid) orelse return };
+            while (today.next()) |_| live += 1;
+            switch (row_versions.check(history, live, stamp, fields)) {
+                .current, .older => {},
+                .altered => try Io.recordMismatch(&self.session, "row type of datum tuple was altered after the datum's creation"),
+                .outdated => try Io.recordMismatch(&self.session, "using outdated tuple descriptor when deforming row type"),
+            }
         }
 
         /// The record values a FETCH returns to the client, read with their
@@ -52718,7 +52804,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn fetchFromCursor(self: *Self, slot: u16, index: usize, fetch: anytype, result: *Result) Error!void {
-            if (self.cursors.slots[index].pending) try self.openPendingCursor(slot, index, result);
+            if (self.cursors.slots[index].pending) {
+                if (!fetch.move) try self.cursorTypes(slot, index);
+                try self.openPendingCursor(slot, index, result);
+            }
             const cursor = &self.cursors.slots[index];
             if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
             if (cursor.locking and cursor.table != null and cursor.position < cursor.count) self.lockedRowsLeft(slot, index, if (fetch.all or fetch.count < 0) std.math.maxInt(usize) else switch (fetch.direction) {
@@ -52731,6 +52820,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
+            if (step.rows != 0) try self.cursorTypes(slot, index);
             if (step.rows > result.rowCapacityFor(cursor.column_count)) {
                 // Forward rows past the result stream in batches.
                 if (!step.backward and self.streamingFetch()) return self.startFetchStream(slot, index, step.rows, result);
@@ -53017,7 +53107,7 @@ pub fn Database(comptime config: Config) type {
             const stream = &self.cursor_streams[index];
             if (stream.active) self.releaseCursorStream(stream);
             stream.* = .{ .always = !scroll, .mode = mode, .query_offset = declare.body };
-            stream.scan.snapshot = snap;
+            self.noteCursorTypes(index, snap);
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
         }
@@ -53051,7 +53141,7 @@ pub fn Database(comptime config: Config) type {
             const saved_capture = self.result_scan_capture;
             self.result_scan_capture = null;
             defer self.result_scan_capture = saved_capture;
-            self.body(slot, inner_source, &inner, pending.scan.snapshot, result, .{ .mode = pending.mode }) catch |err| {
+            self.body(slot, inner_source, &inner, pending.scan.snapshot, result, .{ .mode = pending.mode, .raw_rows = true }) catch |err| {
                 self.releaseCursorStream(stream);
                 // A parked statement runs again: the cursor stays pending.
                 if (err == error.WouldBlock) stream.* = pending;
@@ -53112,6 +53202,8 @@ pub fn Database(comptime config: Config) type {
             self.cursors.used_rows += rows;
             self.cursors.used_cells += rows * columns;
             self.cursors.value_used = values.used;
+            stream.scan.snapshot = pending.scan.snapshot;
+            stream.first_rowid = pending.first_rowid;
             result.clear(0);
         }
 
@@ -53231,7 +53323,7 @@ pub fn Database(comptime config: Config) type {
                 self.result_scan_resumed = saved_resumed;
                 self.seq_snap = saved_snap;
             }
-            try self.body(slot, text, &inner, stream.scan.snapshot, result, .{ .mode = stream.mode });
+            try self.body(slot, text, &inner, stream.scan.snapshot, result, .{ .mode = stream.mode, .raw_rows = true });
             if (!self.result_scan_resumed) return error.ObjectNotInPrerequisiteState;
             const got = result.row_count;
             if (got != 0) {
@@ -55196,9 +55288,10 @@ pub fn Database(comptime config: Config) type {
         /// Binds a routine's query and returns its root plan. Out of line:
         /// the Bound union (the size of its largest DDL variant) lives only
         /// while binding, not under the query's nested routine calls.
-        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot) Error!u16 {
+        noinline fn bindQueryRoot(self: *Self, source: []const u8, stored_source_start: usize, parsed: *const A.Statement, snap: Snapshot, raw_rows: bool) Error!u16 {
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = stored_source_start;
+            if (raw_rows and parsed.* == .query) context.raw_query = parsed.query;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
@@ -55206,6 +55299,18 @@ pub fn Database(comptime config: Config) type {
             return switch (bound) {
                 .query => |root| root,
                 else => error.UnsupportedStatement,
+            };
+        }
+
+        /// A statement or query expression of a PL/pgSQL body: its row
+        /// values go to variables and portals, which keep them as they were
+        /// formed (Binder.Context.raw_query). A SQL function's rows go on
+        /// into the calling expression.
+        fn rawRows(self: *const Self) bool {
+            if (self.context_len == 0) return false;
+            return switch (self.context_items[self.context_len - 1].kind) {
+                .statement, .expression => true,
+                else => false,
             };
         }
 
@@ -55299,7 +55404,7 @@ pub fn Database(comptime config: Config) type {
             try self.session.checkpoint();
             // Routine statements run with the invoker's privileges (SECURITY INVOKER).
             const source = try expandRelations(self, &self.workspace, text, snap, parsed, self.session.role, &self.session);
-            const root = try self.bindQueryRoot(source, text.len, parsed, snap);
+            const root = try self.bindQueryRoot(source, text.len, parsed, snap, staging == null and self.rawRows());
             const plans = &self.workspace.plans;
             self.use_tables = @splat(0);
             for (plans.items[0..plans.len]) |*plan| {
@@ -55357,7 +55462,7 @@ pub fn Database(comptime config: Config) type {
             var rowids: CursorCapture = .{ .rowids = self.cursors.rowids[self.cursors.used_rows..] };
             if (portal != null) self.cursor_capture = &rowids;
             defer self.cursor_capture = null;
-            try self.body(slot, text, parsed, snap, result, .{ .mode = .standard });
+            try self.body(slot, text, parsed, snap, result, .{ .mode = .standard, .raw_rows = staging == null and self.rawRows() });
             defer result.clear(0);
             const rows = result.row_count;
             const columns = result.column_count;
@@ -57662,7 +57767,7 @@ pub fn Database(comptime config: Config) type {
             const bound = try B.bindRoutineExpression(&context, id, null);
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
-            const cell: V.Cell = if (evaluate) try E.eval(&ctx, bound) else .null_value;
+            const cell: V.Cell = if (evaluate) try Io.currentValue(try E.eval(&ctx, bound), &self.session) else .null_value;
             return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown, .typmod = pool.nodes[bound].typmod, .nominal = pool.nodes[bound].nominal };
         }
 
@@ -58111,7 +58216,7 @@ pub fn Database(comptime config: Config) type {
                 if (routine.retset) return;
                 if (routine.out_count != 0) {
                     for (0..routine.out_count) |output| row[output] = frame.cells[outputVariable(routine, output)];
-                } else row[0] = if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else interpreter.result;
+                } else row[0] = if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else try Io.currentValue(interpreter.result, &self.session);
                 return emit(sink, &row);
             }
             // A void SQL function runs its statements and gives NULL.
@@ -58452,7 +58557,7 @@ pub fn Database(comptime config: Config) type {
                     return;
                 }
                 // PL/pgSQL returns void as an empty, non-NULL value.
-                out.* = if (outputs) frame.cells[outputVariable(routine, 0)] else if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else interpreter.result;
+                out.* = if (outputs) frame.cells[outputVariable(routine, 0)] else if (routine.return_oid == tg.void_oid) V.Cell{ .text = .{} } else try Io.currentValue(interpreter.result, &self.session);
                 return;
             }
             if (routine.out_count > 1) {
@@ -58845,14 +58950,16 @@ pub fn Database(comptime config: Config) type {
             while (index != 0) {
                 index -= 1;
                 const item = &self.context_items[index];
+                if (item.kind == .plpgsql and item.current.?.hidden) continue;
                 if (writer.len != 0) writer.add("\n");
                 switch (item.kind) {
                     .plpgsql => {
                         writer.add("PL/pgSQL function ");
                         if (item.routine) |routine| self.writeRoutineSignature(&writer, routine) else writer.add("inline_code_block");
                         const current = item.current.?;
-                        if (current.casting) {
-                            writer.add(" while casting return value to function's return type");
+                        if (current.err_text.len != 0) {
+                            writer.add(" ");
+                            writer.add(current.err_text);
                             continue;
                         }
                         if (current.outside) continue;
@@ -58975,7 +59082,11 @@ pub fn Database(comptime config: Config) type {
                 state.source = source;
             }
             if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
+            const stamps = self.stamp_counter;
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
+            // A function the query called altered a row type: the rows
+            // formed before that are printed after it.
+            if (self.stamp_counter != stamps) try self.checkVersions(result);
             if (tag) |name| if (options.event_end) {
                 // reportDependentObjects' NOTICE goes out as the objects are
                 // deleted, before the command's sql_drop triggers fire.
@@ -66113,6 +66224,9 @@ pub fn Database(comptime config: Config) type {
             self.cursors.used_rows += count;
             self.cursors.used_cells += count * width;
             self.cursors.value_used = values.used;
+            const stream = &self.cursor_streams[index];
+            if (stream.active) self.releaseCursorStream(stream);
+            self.noteCursorTypes(index, self.routine_snap);
             out.done = true;
             out.index = index;
         }
@@ -66163,6 +66277,8 @@ pub fn Database(comptime config: Config) type {
             if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
             if (cursor.pending) return self.pendingCursorRefused(cursor);
             const step = cursorStep(cursor, direction, count, all) catch |err| return self.scrollRefused(err);
+            // (A FOR loop fetches its rows ahead.)
+            if (capture != null and step.rows != 0 and !cursor.pinned) try self.cursorTypes(self.routine_slot, index);
             cursor.position = step.position;
             if (capture) |out| {
                 out.count = cursor.column_count;
