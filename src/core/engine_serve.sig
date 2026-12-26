@@ -19,6 +19,9 @@
 //!            logits() ![]const f32         after the last token read
 //!            extends(tokens: usize) bool   optional: false when reading so
 //!                                          many more is slower than all
+//!            ends_thinking = true          optional: prefill may also continue an
+//!                                          answer, so the server can end the
+//!                                          thinking when its budget is used
 //!            loadPicture(first: bool, source: protocol.Picture.Source) ![2]u32
 //!                                          optional: a picture's tokens, the
 //!                                          first and how many, counting up,
@@ -66,6 +69,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
     return struct {
         const Self = @This();
         const max_spans = 512;
+        const ends_thinking = @hasDecl(Backend, "ends_thinking") and Backend.ends_thinking;
         /// An answer in the prompt, as the model wrote it.
         const Span = struct { start: usize, len: usize, key: u64, thinking: bool };
 
@@ -74,6 +78,9 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         host: *Host,
         info: Info,
         ends: [2]?u32,
+        /// Closes the thinking of a request that used its budget.
+        closing: [128]u32,
+        closing_len: usize,
 
         lines: protocol.Lines(protocol.max_line + 2),
         store: protocol.RequestStore,
@@ -107,13 +114,20 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         pictures: [protocol.max_pictures][2]u32,
 
         /// The backend must be loaded and its state empty.
-        pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: Info) error{ContextTooLong}!void {
+        pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: Info) !void {
             if (info.context == 0 or info.context > max_context) return error.ContextTooLong;
             self.backend = backend;
             self.codec = codec;
             self.host = host;
             self.info = info;
             self.ends = .{ codec.special("<|im_end|>"), codec.special("<|endoftext|>") };
+            self.closing_len = 0;
+            if (ends_thinking) {
+                var sink: chat.TokenSink(Codec, chat.NoOwnTokens) = .{ .codec = codec, .own = .{}, .out = &self.closing, .text = &self.text };
+                try sink.literal(chat.thinkingEnd(info.dialect));
+                try sink.flush();
+                self.closing_len = sink.count;
+            }
             self.lines.reset();
             self.read = 0;
             self.known = true;
@@ -127,7 +141,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
-                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true, .vision = self.sees() },
+                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true, .vision = self.sees(), .thinking_budget = ends_thinking, .presence_penalty = true },
             } });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
@@ -229,6 +243,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             try finder.init(request.stop);
             const room = self.info.context - count;
             const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
+            const budget = if (request.thinking) thinkingBudget(request.thinking_budget, limit, self.closing_len) else null;
 
             const next = self.next_tokens[0..count];
             self.reused = 0;
@@ -262,6 +277,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 token = try self.pick();
             }
             const decode_start = self.host.nowNs();
+            var thought = budget;
 
             self.reasoning_len = 0;
             self.answer_len = 0;
@@ -270,6 +286,32 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             var emitted: usize = 0;
             var cut = false;
             const reason: protocol.Reason = writing: while (true) {
+                if (thought) |most| if (writer.splitter.state != .reasoning) {
+                    thought = null;
+                } else if (emitted >= most and writer.joiner.len == 0 and limit - emitted > self.closing_len) {
+                    // Used up. What the model would have written next is let
+                    // go, it has not read it; the closing is its own words
+                    // from here on, for it and for the app.
+                    thought = null;
+                    const closing = self.closing[0..self.closing_len];
+                    @memcpy(self.tokens[count + emitted ..][0..closing.len], closing);
+                    emitted += closing.len;
+                    for (closing) |one| {
+                        if (!greedy) self.sampler.saw(one);
+                        _ = try self.write(&writer, one);
+                    }
+                    while (self.read < count + emitted) {
+                        if (try self.stopping()) break :writing .cancelled;
+                        const chunk = self.backend.prefill(self.tokens[self.read .. count + emitted], .{ .context = self, .call = closingStops }) catch |err| {
+                            if (@as(anyerror, err) != error.Cancelled) return err;
+                            try self.startOver();
+                            return self.done(.cancelled, start, decode_start, emitted);
+                        };
+                        self.read += chunk.read;
+                        token = chunk.token;
+                    }
+                    if (!greedy) token = try self.pick();
+                };
                 if (self.isEnd(token)) break .stop;
                 self.tokens[count + emitted] = token;
                 emitted += 1;
@@ -305,6 +347,20 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             if (!cut) try self.flush(&writer);
             if (!cut) self.remember(count, emitted, request.thinking);
             return self.done(reason, start, decode_start, emitted);
+        }
+
+        /// Tokens of thinking for an answer of at most `limit` tokens: half of
+        /// them unless the request says, and always so few that the closing
+        /// and an eighth of the answer still fit. Null when they never do.
+        fn thinkingBudget(asked: ?u32, limit: usize, closing: usize) ?usize {
+            const kept = closing + @max(1, limit / 8);
+            if (closing == 0 or limit <= kept) return null;
+            return @min(asked orelse limit / 2, limit - kept);
+        }
+
+        fn closingStops(context: *anyopaque, _: usize) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            return self.stopping() catch true;
         }
 
         fn extends(self: *Self, tokens: usize) bool {
@@ -499,29 +555,35 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
 }
 
 /// Chooses a token through zpm's sampling. Only tokens that can still win
-/// are handed to it: with a top-k those are the k likeliest and the ones the
-/// repeat penalty moves. Its later filters go by the share of what top-k
+/// are handed to it: with a top-k those are the k likeliest and the ones a
+/// penalty moves. Its later filters go by the share of what top-k
 /// left, so the odds are those of the whole vocabulary, for less work.
 pub fn Sampler(comptime max_vocabulary: usize) type {
     return struct {
         const Self = @This();
         settings: protocol.Sampling,
         random: sampling.Rng,
-        /// Tokens the conversation holds, each penalized once.
+        /// Tokens a penalty may move, each penalized once: the answer's, and
+        /// the prompt's when repeats are penalized.
         seen: std.StaticBitSet(max_vocabulary),
+        /// Those of them that the answer has.
+        written: std.StaticBitSet(max_vocabulary),
         ids: [max_vocabulary]u32,
         values: [max_vocabulary]f32,
-        repeated: [max_vocabulary]u32,
 
         pub fn begin(self: *Self, settings: protocol.Sampling, history: []const u32) void {
             self.settings = settings;
             self.random = .init(settings.seed);
             self.seen = .empty;
-            for (history) |token| self.saw(token);
+            // The prompt only matters to the repeat penalty.
+            if (settings.repeat_penalty != 1) for (history) |token| self.saw(token);
+            self.written = .empty;
         }
 
         pub fn saw(self: *Self, token: u32) void {
-            if (token < max_vocabulary) self.seen.set(token);
+            if (token >= max_vocabulary) return;
+            self.seen.set(token);
+            self.written.set(token);
         }
 
         const Word = @TypeOf(@as(std.StaticBitSet(max_vocabulary), undefined).masks[0]);
@@ -533,10 +595,9 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             const settings = self.settings;
             const n = @min(logits.len, max_vocabulary);
             if (n == 0) return error.InvalidLogits;
-            const penalize = settings.repeat_penalty != 1;
+            const penalize = settings.repeat_penalty != 1 or settings.presence_penalty != 0;
             const wanted: usize = if (settings.temperature == 0) 1 else settings.top_k;
             var count: usize = 0;
-            var repeated: usize = 0;
             // `isSet` takes the set by value: asking it for every token of a
             // vocabulary copied gigabytes. The words are read in place.
             if (penalize) for (&self.seen.masks, 0..) |word, w| {
@@ -545,12 +606,15 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                     const id = w * @bitSizeOf(Word) + @ctz(left);
                     if (id >= n) break;
                     self.ids[count] = @intCast(id);
-                    self.values[count] = logits[id];
-                    self.repeated[count] = @intCast(count);
+                    // As transformers and vLLM: first the one that scales,
+                    // then the one that subtracts.
+                    var value = logits[id];
+                    if (settings.repeat_penalty != 1) value = if (value > 0) value / settings.repeat_penalty else value * settings.repeat_penalty;
+                    if (self.written.masks[w] >> @intCast(id % @bitSizeOf(Word)) & 1 != 0) value -= settings.presence_penalty;
+                    self.values[count] = value;
                     count += 1;
                 }
             };
-            repeated = count;
             if (wanted == 0 or wanted > 1024 or wanted >= n) {
                 for (logits[0..n], 0..) |value, id| {
                     if (penalize and self.has(id)) continue;
@@ -583,8 +647,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                 .top_k = settings.top_k,
                 .top_p = settings.top_p,
                 .min_p = settings.min_p,
-                .repetition_penalty = settings.repeat_penalty,
-            }, &self.random, self.repeated[0..repeated]);
+            }, &self.random, &.{});
             return self.ids[chosen];
         }
 

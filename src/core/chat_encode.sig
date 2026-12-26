@@ -144,6 +144,17 @@ pub fn answerStart(dialect: Dialect, thinking: bool) []const u8 {
     };
 }
 
+/// What an engine writes when the thinking has used its budget. The sentence
+/// is Qwen's own for this (Qwen3, docs/source/getting_started/quickstart.md,
+/// "Thinking Budget"); how the marker stands is the template's.
+pub fn thinkingEnd(dialect: Dialect) []const u8 {
+    const sentence = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.";
+    return switch (dialect) {
+        .qwen35 => sentence ++ "\n</think>\n\n",
+        .qwen4 => sentence ++ "</think>",
+    };
+}
+
 /// Walk the conversation as the model's template does, prompt for the next
 /// answer included. The sink gets
 ///   literal(text)  the template's own text: markers in it are tokens

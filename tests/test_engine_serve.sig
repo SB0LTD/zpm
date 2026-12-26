@@ -113,6 +113,67 @@ fn chatLine(comptime id: []const u8, comptime messages: []const u8) []const u8 {
     return "{\"op\":\"generate\",\"id\":" ++ id ++ ",\"thinking\":true,\"messages\":[" ++ messages ++ "]}\n";
 }
 
+const closing = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.";
+
+fn thinkLine(comptime id: []const u8, comptime budget: []const u8, comptime more: []const u8) []const u8 {
+    return user(id, "/think 3000", ",\"thinking\":true,\"thinking_budget\":" ++ budget ++ more);
+}
+
+test "thinking that uses its budget is closed, and the answer follows from the same state" {
+    const penalties = ",\"temperature\":0.9,\"presence_penalty\":1.5,\"seed\":4";
+    inline for (.{ "", penalties }) |more| {
+        try run(.{ .waits = &.{ thinkLine("1", "101", more), thinkLine("2", "0", more), thinkLine("3", "null", more), thinkLine("4", "3500", more), thinkLine("5", "9999999", more) } }, 4096);
+        try t.expect(std.mem.indexOf(u8, host.out[0..host.len], "\"thinking_budget\",\"presence_penalty\"") != null);
+        const a = try turn(1);
+        // To the end of the character it was in.
+        try t.expectEqualStrings("\u{1F600}" ** 26 ++ closing, a.reasoning);
+        try t.expectEqualStrings("You said: /think 3000", a.text);
+        try t.expectEqual(p.Reason.stop, a.done.?.reason);
+        // What is counted is what is in the model: thinking, closing, marker
+        // and answer.
+        try t.expectEqual(104 + closing.len + 1 + a.text.len, a.done.?.output_tokens);
+        try t.expectEqualStrings(closing[2..], (try turn(2)).reasoning); // no empty lines first
+        try t.expectEqualStrings("You said: /think 3000", (try turn(2)).text);
+        // Without a number, half of what the context has left.
+        const c = try turn(3);
+        const half = (4096 - c.done.?.prompt_tokens) / 2;
+        try t.expectEqual((half + 3) / 4 * 4 + closing.len, c.reasoning.len);
+        try t.expectEqualStrings("You said: /think 3000", c.text);
+        // Enough: the model closes its thinking itself.
+        for ([_]u64{ 4, 5 }) |id| {
+            const d = try turn(id);
+            try t.expectEqualStrings("\u{1F600}" ** 750, d.reasoning);
+            try t.expectEqualStrings("You said: /think 3000", d.text);
+        }
+    }
+}
+
+test "a budget leaves room for an answer, and a closed answer is kept for the next turn" {
+    // 3,000 tokens of thinking do not fit: any budget is cut to leave an
+    // eighth and the closing.
+    try run(.{ .waits = &.{thinkLine("1", "100000", ",\"max_tokens\":800")} }, 4096);
+    const a = try turn(1);
+    try t.expectEqualStrings("You said: /think 3000", a.text);
+    try t.expect(a.done.?.output_tokens <= 800);
+    // No room even for the closing: as without a budget.
+    try run(.{ .waits = &.{thinkLine("1", "10", ",\"max_tokens\":60")} }, 4096);
+    try t.expectEqual(p.Reason.length, (try turn(1)).done.?.reason);
+    try t.expectEqual(60, (try turn(1)).done.?.output_tokens);
+    // The answer comes back as the app showed it.
+    const ask = "{\"role\":\"user\",\"content\":\"/think 3000\"}";
+    const said = "{\"role\":\"assistant\",\"reasoning\":\"" ++ "\u{1F600}" ** 5 ++ "\\n\\n" ++ closing[2..] ++ "\",\"content\":\"You said: /think 3000\"}";
+    try run(.{ .waits = &.{ thinkLine("1", "20", ""), chatLine("2", ask ++ "," ++ said ++ "," ++ second) } }, 4096);
+    const one = (try turn(1)).done.?;
+    try t.expectEqual(one.prompt_tokens + one.output_tokens, (try turn(2)).done.?.reused_tokens);
+    try t.expectEqual(0, backend.resets);
+}
+
+test "cancel while the thinking is being closed" {
+    try run(.{ .waits = &.{ thinkLine("1", "40", ""), user("2", "hi", "") }, .during = "{\"op\":\"cancel\",\"id\":1}\n", .during_after = 14 }, 4096);
+    try t.expectEqual(p.Reason.cancelled, (try turn(1)).done.?.reason);
+    try t.expectEqualStrings("You said: hi", (try turn(2)).text);
+}
+
 test "a second turn reads only what is new, an edited one starts over" {
     try run(.{ .waits = &.{
         chatLine("1", first),
@@ -265,6 +326,31 @@ test "the shortened candidate list keeps the odds of the whole vocabulary" {
         try t.expect(@abs(@as(f64, @floatFromInt(a)) - @as(f64, @floatFromInt(b))) < 0.015 * rounds);
     }
     try t.expect(kinds > 3 and kinds <= 12);
+}
+
+test "the presence penalty counts the answer once, after the repeat penalty, and never the prompt" {
+    var logits: [500]f32 = @splat(-9);
+    logits[4] = 5;
+    logits[9] = 4;
+    logits[7] = 3.4;
+    for ([_]u32{ 0, 5 }) |top_k| {
+        sampler.begin(.{ .presence_penalty = 1.5, .top_k = top_k }, &.{4});
+        try t.expectEqual(4, try sampler.pick(&logits)); // in the prompt: free
+        for (0..3) |_| sampler.saw(4); // 3.5, not 0.5
+        try t.expectEqual(9, try sampler.pick(&logits));
+        sampler.saw(9); // 2.5
+        try t.expectEqual(4, try sampler.pick(&logits));
+        // 5 / 1.25 - 1.5 = 2.5 against 3.4; the other order gives 2.8.
+        sampler.begin(.{ .presence_penalty = 1.5, .repeat_penalty = 1.25, .top_k = top_k }, &.{9});
+        sampler.saw(4);
+        logits[12] = 2.6;
+        logits[7] = -9;
+        logits[9] = -9;
+        try t.expectEqual(12, try sampler.pick(&logits));
+        logits[12] = -9;
+        logits[7] = 3.4;
+        logits[9] = 4;
+    }
 }
 
 test "sampler: greedy with a penalty, seeds, and broken numbers" {

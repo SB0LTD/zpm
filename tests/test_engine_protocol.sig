@@ -22,8 +22,9 @@ test "a generate request survives the trip with every field" {
         .id = std.math.maxInt(u64),
         .messages = &messages,
         .max_tokens = 77,
-        .sampling = .{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .seed = std.math.maxInt(u64) },
+        .sampling = .{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 1.5, .seed = std.math.maxInt(u64) },
         .thinking = true,
+        .thinking_budget = 500,
         .stop = &.{ "\n\n", "END" },
         .tools = "[{\"name\":\"f\"}]",
     } });
@@ -39,11 +40,35 @@ test "a generate request survives the trip with every field" {
     }
     try t.expectEqualStrings("[{\"id\":\"a\", \"function\":{\"name\":\"f\",\"arguments\":{}}}]", g.messages[2].tool_calls);
     try t.expectEqual(77, g.max_tokens);
-    try t.expectEqual(p.Sampling{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .seed = std.math.maxInt(u64) }, g.sampling);
+    try t.expectEqual(p.Sampling{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 1.5, .seed = std.math.maxInt(u64) }, g.sampling);
     try t.expect(g.thinking);
+    try t.expectEqual(500, g.thinking_budget.?);
     try t.expectEqualStrings("\n\n", g.stop[0]);
     try t.expectEqualStrings("END", g.stop[1]);
     try t.expectEqualStrings("[{\"name\":\"f\"}]", g.tools);
+}
+
+test "the fields of thinking and presence are optional and checked" {
+    const start = "{\"op\":\"generate\",\"id\":1,\"messages\":[]";
+    // A request of an app that knows neither, and one that gives no number.
+    for ([_][]const u8{ start ++ "}", start ++ ",\"thinking_budget\":null}" }) |line|
+        try t.expectEqual(null, (try p.decodeRequest(line, &store)).generate.thinking_budget);
+    try t.expectEqual(0, (try p.decodeRequest(start ++ ",\"thinking_budget\":0}", &store)).generate.thinking_budget.?);
+    for ([_][]const u8{ "-1", "1.5", "true", "\"9\"" }) |bad| {
+        var line: [128]u8 = undefined;
+        try refused(error.BadField, try std.fmt.bufPrint(&line, "{s},\"thinking_budget\":{s}}}", .{ start, bad }));
+    }
+    // An engine that knows neither sees nothing new.
+    const plain = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .thinking = true } });
+    try t.expect(std.mem.indexOf(u8, plain, "budget") == null and std.mem.indexOf(u8, plain, "presence") == null);
+    try t.expect((p.Sampling{ .presence_penalty = 2.5 }).problem() != null);
+    try t.expect((p.Sampling{ .presence_penalty = std.math.nan(f32) }).problem() != null);
+    try t.expect(!(p.Sampling{ .presence_penalty = 1.5 }).greedy());
+    var text: [64]u8 = undefined;
+    const ready = (try p.decodeEvent("{\"ev\":\"ready\",\"model\":\"m\",\"context\":1,\"load_ms\":1,\"features\":[\"thinking_budget\",\"new\"]}", &text)).ready;
+    try t.expect(ready.features.thinking_budget and !ready.features.presence_penalty and !ready.features.thinking);
+    const line = try p.writeEvent(&line_buffer, .{ .ready = ready });
+    try t.expectEqualDeep(ready.features, (try p.decodeEvent(line[0 .. line.len - 1], &text)).ready.features);
 }
 
 test "cancel, quit, missing fields and unknown fields" {

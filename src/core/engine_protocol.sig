@@ -66,6 +66,9 @@ pub const Sampling = struct {
     top_k: u32 = 0,
     min_p: f32 = 0,
     repeat_penalty: f32 = 1,
+    /// Taken from the score of every token the answer already has, thinking
+    /// included and the prompt not, as OpenAI and vLLM count it.
+    presence_penalty: f32 = 0,
     seed: u64 = 0,
 
     /// Why an engine must refuse these values, or null when it can use them.
@@ -74,12 +77,13 @@ pub const Sampling = struct {
         if (!(self.top_p > 0 and self.top_p <= 1)) return "top_p must be above 0 and at most 1";
         if (!(self.min_p >= 0 and self.min_p <= 1)) return "min_p must be from 0 to 1";
         if (!(self.repeat_penalty >= 0.01 and self.repeat_penalty <= 100)) return "repeat_penalty must be from 0.01 to 100";
+        if (!(self.presence_penalty >= -2 and self.presence_penalty <= 2)) return "presence_penalty must be from -2 to 2";
         return null;
     }
 
     /// The likeliest token every time: an engine may draft ahead.
     pub fn greedy(self: Sampling) bool {
-        return self.temperature == 0 and self.repeat_penalty == 1;
+        return self.temperature == 0 and self.repeat_penalty == 1 and self.presence_penalty == 0;
     }
 };
 
@@ -90,6 +94,10 @@ pub const Generate = struct {
     max_tokens: u32 = 0,
     sampling: Sampling = .{},
     thinking: bool = false,
+    /// Most tokens of thinking; 0 ends it at once. The engine then closes it
+    /// and goes on with the answer. Null: the engine chooses. Either way an
+    /// engine whose features name "thinking_budget" keeps room for an answer.
+    thinking_budget: ?u32 = null,
     stop: []const []const u8 = &.{},
     /// Raw JSON array of tool definitions, or empty.
     tools: []const u8 = "",
@@ -175,7 +183,7 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, seed, thinking, stop, tools };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -187,12 +195,14 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .top_k => out.sampling.top_k = try integer(u32, reader, value),
         .min_p => out.sampling.min_p = try real(reader, value),
         .repeat_penalty => out.sampling.repeat_penalty = try real(reader, value),
+        .presence_penalty => out.sampling.presence_penalty = try real(reader, value),
         .seed => out.sampling.seed = try integer(u64, reader, value),
         .thinking => out.thinking = switch (value.kind) {
             .true_ => true,
             .false_ => false,
             else => return error.BadField,
         },
+        .thinking_budget => out.thinking_budget = if (value.kind == .null_) null else try integer(u32, reader, value),
         .stop => {
             if (value.kind == .null_) return;
             if (value.kind != .begin_array) return error.BadField;
@@ -373,9 +383,11 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             number(&w, "top_k", g.sampling.top_k);
             float(&w, "min_p", g.sampling.min_p);
             float(&w, "repeat_penalty", g.sampling.repeat_penalty);
+            if (g.sampling.presence_penalty != 0) float(&w, "presence_penalty", g.sampling.presence_penalty);
             number(&w, "seed", g.sampling.seed);
             w.key("thinking");
             w.boolean(g.thinking);
+            if (g.thinking_budget) |budget| number(&w, "thinking_budget", budget);
             if (g.stop.len != 0) {
                 w.key("stop");
                 w.beginArray();
@@ -461,7 +473,7 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
-pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false };
 pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features };
 /// `done` and `total` count the prompt's tokens, those `reused` from the
 /// last turn included.
@@ -524,6 +536,8 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.thinking) w.string("thinking");
             if (ready.features.tools) w.string("tools");
             if (ready.features.vision) w.string("vision");
+            if (ready.features.thinking_budget) w.string("thinking_budget");
+            if (ready.features.presence_penalty) w.string("presence_penalty");
             w.endArray();
         },
         .prefill => |prefill| {
@@ -597,12 +611,14 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                     const item = reader.next();
                     if (item.kind == .end_array) break;
                     if (item.kind != .string) return error.BadField;
-                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision }, reader.str(item)) orelse continue) {
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty }, reader.str(item)) orelse continue) {
                         .cancel => out.cancel = true,
                         .sampling => out.sampling = true,
                         .thinking => out.thinking = true,
                         .tools => out.tools = true,
                         .vision => out.vision = true,
+                        .thinking_budget => out.thinking_budget = true,
+                        .presence_penalty => out.presence_penalty = true,
                     }
                 }
                 break :features out;

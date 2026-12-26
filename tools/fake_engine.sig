@@ -10,6 +10,7 @@
 //!
 //!   (anything)      reasoning when asked for, then the message back
 //!   /long N         N tokens of text
+//!   /think N        with thinking on, N tokens of it before the answer
 //!   /say TEXT       TEXT as the model's raw output, markers included
 //!   /tool           a call of the first tool offered
 //!   /steps A        A, B and so on, divided by lines of three hyphens, as
@@ -81,6 +82,7 @@ pub const Codec = struct {
 /// Plays a script picked from the prompt. It checks what it is given the
 /// way a recurrent model would suffer from it: every token once, in order.
 pub const Backend = struct {
+    pub const ends_thinking = true;
     host: ?*stdio.Host = null,
     /// To open pictures with; null: no eyes.
     io: ?std.Io = null,
@@ -232,7 +234,6 @@ pub const Backend = struct {
         const seen = self.history[0..self.len];
         const open = "\xf8user\n";
         const thinking = std.mem.endsWith(u8, seen, "\xfa") or std.mem.endsWith(u8, seen, "\xfa\n");
-        if (thinking) self.say("Let me think: \u{e9}\u{1F600}.</think>\n\n");
         const from = if (std.mem.lastIndexOf(u8, seen, open)) |at| at + open.len else seen.len;
         const to = std.mem.indexOfScalarPos(u8, seen, from, 0xf9) orelse seen.len;
         // The pictures' numbers apart from the text.
@@ -253,6 +254,13 @@ pub const Backend = struct {
         const message = self.message[0..kept];
         const argument = if (std.mem.indexOfScalar(u8, message, ' ')) |at| message[at + 1 ..] else "";
         const count = std.fmt.parseInt(usize, argument[0 .. std.mem.indexOfScalar(u8, argument, ' ') orelse argument.len], 10) catch 0;
+        if (thinking) {
+            if (std.mem.startsWith(u8, message, "/think ")) {
+                // Four-byte characters, for a budget that ends inside one.
+                while (self.script_len + 4 <= count) self.say("\u{1F600}");
+                self.say("</think>\n\n");
+            } else self.say("Let me think: \u{e9}\u{1F600}.</think>\n\n");
+        }
         if (toolStep(seen)) |text| return self.say(text);
         if (std.mem.startsWith(u8, message, "/long")) {
             self.long = self.script_len + count;
