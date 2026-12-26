@@ -31,8 +31,15 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
+
+/// And the kinds of models it teaches, inside the brackets of JSON.
+pub const kinds = blk: {
+    var s: []const u8 = "";
+    for (std.enums.values(load.Kind)) |kind| s = s ++ (if (s.len == 0) "\"" else ",\"") ++ @tagName(kind) ++ "\"";
+    break :blk s;
+};
 
 pub const Studio = run_parts.Studio;
 pub const Wish = run_parts.Wish;
@@ -54,7 +61,7 @@ const most_held = 64;
 /// Questions with their texts in a step, and in an evaluation.
 const most_pairs = 4096;
 const most_pairs_held = 1024;
-/// Answers that the judge has at a time, and how long it may take for one.
+/// Answers that the judge has at a time, and how long it may be silent.
 const most_judged = 16;
 const judge_ms = 300_000;
 
@@ -153,6 +160,8 @@ pub const Run = struct {
     ends: [16]u32 = undefined,
     ends_n: usize = 0,
     judged: u64 = 0,
+    /// The judge did not answer in time.
+    silent: bool = false,
     warned: bool = false,
     /// What the adapter is compared with.
     reference: model.With = .none,
@@ -420,6 +429,11 @@ pub const Run = struct {
         if (t.get("fast_sampling").yes(false)) g.share = std.math.clamp(number(t, "sampling_memory", 0.5), 0.1, 0.95);
         const from = given.get("answer_from");
         if (from.there()) g.from = std.meta.stringToEnum(rewards.From, from.word()) orelse return r.refuse("This place of the answer is not known");
+        const tag = t.get("answer_tag");
+        const name: []const u8 = if (tag.isString()) tag.text(try r.memory.take(u8, tag.raw.len)) catch return r.refuse("The name of the answer's tags cannot be read") else "";
+        if (name.len > rewards.most_tag) return r.refuse("The name of the answer's tags is too long");
+        const strict = t.get("match_case").yes(false);
+        const part = !t.get("full_match").yes(true);
         const rules = try r.memory.take(rewards.Rule, most_rules);
         var n: usize = 0;
         var any = false;
@@ -428,7 +442,7 @@ pub const Run = struct {
             if (n == rules.len) return r.refuse("There are more than 8 rewards");
             const kind = std.meta.stringToEnum(rewards.Kind, x.get("kind").word()) orelse return r.refuse("One of the rewards is not known");
             const text = x.get(if (kind == .judge) "wants" else "pattern");
-            rules[n] = .{ .kind = kind, .weight = number(x, "weight", 1), .value = number(x, "value", 0), .text = if (text.there()) text.text(try r.memory.take(u8, text.raw.len)) catch return r.refuse("The text of a reward cannot be read") else "" };
+            rules[n] = .{ .kind = kind, .weight = number(x, "weight", 1), .value = number(x, "value", 0), .text = if (text.there()) text.text(try r.memory.take(u8, text.raw.len)) catch return r.refuse("The text of a reward cannot be read") else "", .strict = strict, .part = part, .tag = name };
             any = any or rules[n].weight != 0;
             if (kind == .pattern and rules[n].text.len == 0) return r.refuse("A reward needs its pattern");
             if (kind == .length and !(rules[n].value > 0)) return r.refuse("The reward for short answers needs a length above 0");
@@ -694,6 +708,7 @@ pub const Run = struct {
             if (s.grpo != null) r.tryOut(&stream, &room, step, joined) catch |e| {
                 if (e != error.Stopped) return r.blame(e);
                 stream.given = before;
+                if (r.silent) return r.unjudged(saved);
                 return if (r.wish == .stop) r.bye() else r.finish(saved);
             };
             if (s.form == .pairs) {
@@ -775,6 +790,7 @@ pub const Run = struct {
                 r.phase("evaluating", "");
                 const now = (if (s.grpo != null) r.exam(step) else r.evaluation(&held.?, &room)) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
+                    if (r.silent) return r.unjudged(saved);
                     if (r.wish == .stop) return r.bye();
                     break;
                 };
@@ -1105,12 +1121,9 @@ pub const Run = struct {
                 r.say("{{\"type\":\"judge\",\"id\":{d},\"wants\":\"{f}\",\"question\":\"{f}\",\"right\":\"{f}\",\"answer\":\"{f}\"}}", .{ id + k, Escaped{ .text = clip(rule.text, 2000) }, Escaped{ .text = clip(from.asked[row], some) }, Escaped{ .text = clip(from.right[row], some) }, Escaped{ .text = clip(r.saidIn(from, first + k), some) } });
             }
             for (part, 0..) |*w, k| {
-                const began = r.studio.now(r.studio.context);
-                const x = while (true) {
-                    if (r.studio.judged(r.studio.context, id + k)) |score| break score;
-                    if (enough(r)) return error.Stopped;
-                    if (r.studio.now(r.studio.context) -| began > judge_ms) break std.math.nan(f64);
-                    r.studio.rest(r.studio.context);
+                const x = run_parts.hear(&r.studio, id + k, judge_ms, r, enough) catch |e| {
+                    r.silent = e == error.Silent;
+                    return error.Stopped;
                 };
                 if (!std.math.isFinite(x)) {
                     r.warnOnce("The judge gave no number for an answer, which gets nothing for it", .{});
@@ -1121,6 +1134,16 @@ pub const Run = struct {
                 total.* += fair;
             }
         }
+    }
+    /// The judge is gone. Without it the run would learn something else than
+    /// was asked, or nothing: it ends, and can go on from its checkpoint.
+    fn unjudged(r: *Run, saved: ?u64) Error!void {
+        const step = r.head.step;
+        if (step == 0) return r.refuse("The judge has not answered for 5 minutes, so the answers cannot be rewarded. Start its model, then begin again");
+        try r.settle();
+        if (saved != step) try r.save(false);
+        r.why = std.fmt.bufPrint(&r.said, "The judge has not answered for 5 minutes, so the answers cannot be rewarded. Step {d} is saved: start the judge's model, then go on from there", .{step}) catch unreachable;
+        return error.Refused;
     }
     /// The answers of a step, and the lines to learn from them.
     fn tryOut(r: *Run, stream: *rows.Stream, room: *const rows.Room, step: u64, joined: usize) card_model.Error!void {

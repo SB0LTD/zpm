@@ -121,6 +121,8 @@ pub fn Model(comptime F: type) type {
         adapted: bool = true,
         /// Asked between blocks; true ends the pass with error.Stopped.
         stop: ?struct { context: *anyopaque, ask: *const fn (*anyopaque) bool } = null,
+        /// Is shown every step within a block, to compare it.
+        watch: ?struct { context: *anyopaque, see: *const fn (*anyopaque, []const u8, []const F) void } = null,
 
         // What the last way there was about: tokens of the picture, the same
         // in whole groups, and words in whole groups.
@@ -428,7 +430,10 @@ pub fn Model(comptime F: type) type {
             if (l < 2 * r) return .{ .n = m.words, .first = m.picture };
             return .{ .n = m.picture + m.words, .first = 0 };
         }
-        fn blockThere(m: *Self, l: usize, y: []F, how: *const How) void {
+        fn show(m: *Self, name: []const u8, x: []const F) void {
+            if (m.watch) |w| w.see(w.context, name, x);
+        }
+        pub fn blockThere(m: *Self, l: usize, y: []F, how: *const How) void {
             const s = &m.shape;
             const b = &m.blocks[l];
             const w = &m.w;
@@ -452,10 +457,16 @@ pub fn Model(comptime F: type) type {
             m.each(n, &GateRows{ .m = m });
             m.there(l, .w2, w.z, w.o2, n, how);
             m.norm(w.o2, gains[3], y, w.mid, n);
+            if (m.watch == null) return;
+            const all = n * s.width;
+            inline for (.{ "h", "q0", "k0", "q", "k", "v", "seen", "o", "mid", "h2" }) |name| m.show(name, @field(w, name)[0..all]);
+            inline for (.{ "g", "u", "z" }) |name| m.show(name, @field(w, name)[0 .. n * s.inner]);
+            m.show("o2", w.o2[0..all]);
+            m.show("gives", y[0..all]);
         }
         /// d_x holds the pull on what the block gave, and then that on what it
         /// took. `w` is still that of this block.
-        fn blockBack(m: *Self, l: usize, how: *const How) void {
+        pub fn blockBack(m: *Self, l: usize, how: *const How) void {
             const s = &m.shape;
             const b = &m.blocks[l];
             const w = &m.w;
@@ -466,21 +477,30 @@ pub fn Model(comptime F: type) type {
             // The feed-forward half.
             @memset(m.d_o[0..all], 0);
             m.normBack(w.o2, gains[3], m.d_x, m.d_o, n);
+            m.show("pull on o2", m.d_o[0..all]);
             @memset(m.d_inner[2][0 .. n * s.inner], 0);
             m.back(l, .w2, w.z, m.d_o, m.d_inner[2], n, how);
+            m.show("pull on z", m.d_inner[2][0 .. n * s.inner]);
             m.each(n, &GateRows{ .m = m, .back = true });
+            m.show("pull on g", m.d_inner[0][0 .. n * s.inner]);
+            m.show("pull on u", m.d_inner[1][0 .. n * s.inner]);
             const dh = m.d_y;
             @memset(dh[0..all], 0);
             m.back(l, .w1, w.h2, m.d_inner[0], dh, n, how);
             m.back(l, .w3, w.h2, m.d_inner[1], dh, n, how);
+            m.show("pull on h2", dh[0..all]);
             m.normBack(w.mid, gains[2], dh, m.d_x, n);
+            m.show("pull on mid", m.d_x[0..all]);
             // The attention half.
             @memset(m.d_o[0..all], 0);
             m.normBack(w.o, gains[1], m.d_x, m.d_o, n);
+            m.show("pull on o", m.d_o[0..all]);
             @memset(m.d_seen[0..all], 0);
             m.back(l, .out, w.seen, m.d_o, m.d_seen, n, how);
+            m.show("pull on seen", m.d_seen[0..all]);
             for (m.d_heads) |d| @memset(d[0..all], 0);
             m.pool.each(s.heads, &Look{ .m = m, .n = n, .back = true });
+            for (m.d_heads, [_][]const u8{ "pull on q", "pull on k", "pull on v" }) |d, name| m.show(name, d[0..all]);
             @memset(dh[0..all], 0);
             m.back(l, .v, w.h, m.d_heads[2], dh, n, how);
             for ([_]Module{ .q, .k }, m.d_heads[0..2], [_][]const F{ w.q0, w.k0 }, [_][]const F{ b.q, b.k }) |module, d, before, gain| {
@@ -488,9 +508,12 @@ pub fn Model(comptime F: type) type {
                 // Before the norm: d_o is free again.
                 @memset(m.d_o[0..all], 0);
                 m.normBack(before, gain, d, m.d_o, n * s.heads);
+                m.show(if (module == .q) "pull on q0" else "pull on k0", m.d_o[0..all]);
                 m.back(l, module, w.h, m.d_o, dh, n, how);
             }
+            m.show("pull on h", dh[0..all]);
             m.normBack(m.inputs[l], gains[0], dh, m.d_x, n);
+            m.show("pull on its input", m.d_x[0..all]);
         }
 
         // ── The whole ───────────────────────────────────────────────────────
@@ -499,7 +522,7 @@ pub fn Model(comptime F: type) type {
             if (m.stop) |s| if (s.ask(s.context)) return error.Stopped;
         }
         /// Where what block `l` gives is taken up.
-        fn next(m: *Self, l: usize) []F {
+        pub fn next(m: *Self, l: usize) []F {
             const r = m.shape.refiners;
             if (l + 1 == m.blocks.len) return m.end;
             if (l + 1 == r) return m.inputs[2 * r];
@@ -573,13 +596,17 @@ pub fn Model(comptime F: type) type {
         /// From the noise to the picture, [token][patch]; valid until the next
         /// call.
         pub fn see(m: *Self, item: *const Item, how: *const How) error{Stopped}![]const F {
-            const s = &m.shape;
-            const w = s.width;
             m.begin(item);
             for (0..m.blocks.len) |l| {
                 try m.check();
                 m.blockThere(l, m.next(l), how);
             }
+            return m.finish();
+        }
+        /// What stands after the last block.
+        pub fn finish(m: *Self) []const F {
+            const s = &m.shape;
+            const w = s.width;
             m.each(m.tokens, &Centre{ .m = m, .out = m.d_y });
             m.plain(&m.last, m.d_y, m.out, w, s.patch, m.tokens);
             return m.out[0 .. m.tokens * s.patch];
@@ -626,14 +653,9 @@ pub fn Model(comptime F: type) type {
         /// Adds the gradients that come of this pull on what `see` gave, with
         /// the same item and `how`. After error.Stopped they are of no use.
         pub fn learn(m: *Self, pull: []const F, how: *const How) error{Stopped}!void {
-            const s = &m.shape;
-            const w = s.width;
-            const r = s.refiners;
-            std.debug.assert(m.adapted and pull.len == m.tokens * s.patch);
-            @memset(m.d_y[0 .. m.tokens * w], 0);
-            m.product(.{ .rows = m.tokens, .cols = w, .depth = s.patch, .a = pull.ptr, .a_stride = s.patch, .b = m.last.weight, .c = m.d_y.ptr, .c_stride = w });
-            @memset(m.d_x[0 .. (m.picture + m.words) * w], 0);
-            m.each(m.tokens, &Centre{ .m = m, .pull = m.d_y });
+            const w = m.shape.width;
+            const r = m.shape.refiners;
+            m.beginBack(pull);
             try m.goDown(2 * r, m.blocks.len, how);
             if (r == 0) return;
             // Here the ways of picture and caption part.
@@ -641,6 +663,16 @@ pub fn Model(comptime F: type) type {
             try m.goDown(0, r, how);
             @memcpy(m.d_x[0 .. m.words * w], m.d_words[0 .. m.words * w]);
             try m.goDown(r, 2 * r, how);
+        }
+        /// The pull on what the last block gave, in d_x.
+        pub fn beginBack(m: *Self, pull: []const F) void {
+            const s = &m.shape;
+            const w = s.width;
+            std.debug.assert(m.adapted and pull.len == m.tokens * s.patch);
+            @memset(m.d_y[0 .. m.tokens * w], 0);
+            m.product(.{ .rows = m.tokens, .cols = w, .depth = s.patch, .a = pull.ptr, .a_stride = s.patch, .b = m.last.weight, .c = m.d_y.ptr, .c_stride = w });
+            @memset(m.d_x[0 .. (m.picture + m.words) * w], 0);
+            m.each(m.tokens, &Centre{ .m = m, .pull = m.d_y });
         }
         fn goDown(m: *Self, from: usize, to: usize, how: *const How) error{Stopped}!void {
             var l = to;

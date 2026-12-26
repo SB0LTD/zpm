@@ -201,6 +201,49 @@ pub fn Parts(comptime Run: type) type {
     };
 }
 
+/// Waits for what the judge says about an answer. Silent: nothing came for so
+/// long; what came before starts the time anew. No number is an answer, too.
+pub fn hear(studio: *const Studio, id: u64, most_ms: u64, raw: *anyopaque, enough: *const fn (*anyopaque) bool) error{ Stopped, Silent }!f64 {
+    const began = studio.now(studio.context);
+    while (true) {
+        if (studio.judged(studio.context, id)) |score| return score;
+        if (enough(raw)) return error.Stopped;
+        if (studio.now(studio.context) -| began > most_ms) return error.Silent;
+        studio.rest(studio.context);
+    }
+}
+
+test "a judge that answers, has no opinion, is silent, and a run that is stopped" {
+    const t = std.testing;
+    const S = struct {
+        var clock: u64 = 0;
+        var stop_at: u64 = std.math.maxInt(u64);
+        fn say(_: *anyopaque, _: []const u8) void {}
+        fn ask(_: *anyopaque) Wish {
+            return .go_on;
+        }
+        fn now(_: *anyopaque) u64 {
+            return clock;
+        }
+        fn judged(_: *anyopaque, id: u64) ?f64 {
+            return if (clock < 400) null else if (id == 1) 0.25 else if (id == 2) std.math.nan(f64) else null;
+        }
+        fn rest(_: *anyopaque) void {
+            clock += 100;
+        }
+        fn enough(_: *anyopaque) bool {
+            return clock >= stop_at;
+        }
+    };
+    const studio: Studio = .{ .context = &S.clock, .say = S.say, .ask = S.ask, .now = S.now, .judged = S.judged, .rest = S.rest };
+    try t.expectEqual(0.25, try hear(&studio, 1, 1000, &S.clock, S.enough));
+    try t.expect(S.clock == 400 and std.math.isNan(try hear(&studio, 2, 1000, &S.clock, S.enough)));
+    try t.expectError(error.Silent, hear(&studio, 3, 1000, &S.clock, S.enough));
+    try t.expectEqual(1500, S.clock);
+    S.stop_at = 1700;
+    try t.expectError(error.Stopped, hear(&studio, 3, 1000, &S.clock, S.enough));
+}
+
 /// The start of a text, up to a whole letter.
 pub fn clip(text: []const u8, most: usize) []const u8 {
     if (text.len <= most) return text;

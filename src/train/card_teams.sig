@@ -37,10 +37,11 @@ pub const Team = enum {
 pub fn words(comptime k: Team) usize {
     return switch (k) {
         .product, .product_back, .product_grad => 2 * side * pitch,
-        .attend_64 => 128 * (64 + 8),
-        .attend_128 => 128 * (128 + 8),
-        .queries_back_64, .keys_back_64 => 160 * (64 + 8) + 64,
-        .queries_back_128, .keys_back_128 => 160 * (128 + 8) + 64,
+        .attend_64 => 160 * (64 + 8),
+        .attend_128 => 160 * (128 + 8),
+        // A block of the card has 24576 of these.
+        .queries_back_64, .keys_back_64 => 176 * (64 + 8) + 64,
+        .queries_back_128, .keys_back_128 => 176 * (128 + 8) + 64,
         .recall, .words, .choose, .adam8, .lion8, .moment8 => 16,
     };
 }
@@ -348,6 +349,18 @@ inline fn lanesOf(comptime lanes: u32, comptime from: u32, lane: u32, comptime n
     }
     return r;
 }
+/// What `rowsOf` gives of all steps, of rows that then make room again.
+inline fn holdRows(comptime lanes: u32, t: u32, from: u64, first: u32, tokens: u32, comptime to: u32, s: Shared) [lanes / 16][4]u32 {
+    bringRows(high, lanes, t, from, first, tokens, to, s);
+    wait();
+    var r: [lanes / 16][4]u32 = undefined;
+    inline for (range(lanes / 16)) |step| r[step] = rowsOf(lanes, to, t, step, s);
+    wait();
+    return r;
+}
+inline fn rounded(x: f32) f32 {
+    return kernels.fromBrain(kernels.toBrain(x));
+}
 inline fn pack(x: f32, y: f32) u32 {
     return @as(u32, kernels.toBrain(x)) | @as(u32, kernels.toBrain(y)) << 16;
 }
@@ -363,12 +376,16 @@ inline fn segmentOf(a: *const Args, token: u32) [2]u32 {
 /// f32 [head][token]: the log of the sum of each query, for the way back;
 /// segments [token]{start, end}.
 /// n: tokens, heads, heads that share a head of keys, size of a head, 1 when
-/// all see all: then segments are not read.
+/// all see all: then segments are not read; 1 when q and k have a second part
+/// behind the first, what bf16 left of them. Large scores need it: they are
+/// sums that rounding moves by whole units, and the shares are their powers.
 /// f0: factor of the scores.
 inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Shared) void {
     const keys = 32;
     const k_at = high * (lanes + 8);
     const v_at = k_at + keys * (lanes + 8);
+    const low_at = v_at + keys * (lanes + 8);
+    const fine = a.n[5] != 0;
     const lane = t % 32;
     const n = a.n[0];
     const tiles = (n + high - 1) / high;
@@ -385,17 +402,27 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
     var most: [2]f32 = .{ low, low };
     var sum: [2]f32 = .{ 0, 0 };
 
+    var rest: [lanes / 16][4]u32 = @splat(@splat(0));
+    if (fine) rest = holdRows(lanes, t, a.p[0] + (a.n[1] + head) * line, row0, n, k_at, s);
     bringRows(high, lanes, t, a.p[0] + head * line, row0, n, 0, s);
     var key = segmentOf(a, row0)[0] / 16 * 16;
     while (key < end) : (key += keys) {
         bringRows(keys, lanes, t, a.p[1] + from_keys, key, n, k_at, s);
         bringRows(keys, lanes, t, a.p[2] + from_keys, key, n, v_at, s);
+        if (fine) bringRows(keys, lanes, t, a.p[1] + a.n[1] / a.n[2] * line + from_keys, key, n, low_at, s);
         wait();
         var c: [4][4]f32 = @splat(@splat(0));
         inline for (range(lanes / 16)) |step| {
             const q = rowsOf(lanes, 0, t, step, s);
             inline for (range(4)) |m| tensor(q, columnsOf(lanes, k_at, lane, m, step, s), &c[m]);
         }
+        if (fine) inline for (range(lanes / 16)) |step| {
+            const q = rowsOf(lanes, 0, t, step, s);
+            inline for (range(4)) |m| {
+                tensor(q, columnsOf(lanes, low_at, lane, m, step, s), &c[m]);
+                tensor(rest[step], columnsOf(lanes, k_at, lane, m, step, s), &c[m]);
+            }
+        };
         var top = most;
         inline for (range(4)) |m| inline for (range(4)) |i| {
             const column = key + m * 8 + Hold.c(lane, i)[1];
@@ -451,6 +478,9 @@ inline fn attend(comptime lanes: u32, t: u32, group: u32, a: *const Args, s: Sha
 /// `queries`: a block makes the pulls on 64 queries of a head, going along
 /// their keys. `keys`: those on 64 keys and values, going along the queries
 /// of all heads that share them.
+/// The pulls of a query must add up to nothing. Its mean, made of numbers of
+/// 16 bits elsewhere, is a little off, and all keys have that in common: so
+/// `queries` takes out what is left over, and puts the mean right for `keys`.
 /// p: q, k, v, dy [head][token][lanes] in bf16; about [head][token]{log,
 /// mean}; segments; out, second out (keys: dk, dv), f32 [token][head][size].
 /// n, f0: as `attend`.
@@ -459,7 +489,9 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     const x2 = high * part;
     const y1 = 2 * x2;
     const y2 = y1 + 16 * part;
-    const about_at = y2 + 16 * part;
+    const y3 = y2 + 16 * part;
+    const about_at = y3 + 16 * part;
+    const fine = a.n[5] != 0;
     const lane = t % 32;
     const n = a.n[0];
     const heads = if (way == .queries) a.n[1] else a.n[1] / a.n[2];
@@ -476,8 +508,18 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
         known[q] = at([2]f32, a.p[4])[@as(u64, own) * n + @min(mine + q * 8, n - 1)];
     };
     var first: [lanes / 8][4]f32 = @splat(@splat(0));
-    var second: [if (way == .keys) lanes / 8 else 0][4]f32 = @splat(@splat(0));
+    // Of `queries`: the mean of the keys that each sees.
+    var second: [lanes / 8][4]f32 = @splat(@splat(0));
+    // Sums over a query's keys: of the pulls and shares, and of both as they
+    // are after rounding.
+    var over: [2]f32 = @splat(0);
+    var shares: [2]f32 = @splat(0);
+    var over16: [2]f32 = @splat(0);
+    var shares16: [2]f32 = @splat(0);
 
+    const groups = a.n[1] / a.n[2];
+    var rest: [lanes / 16][4]u32 = @splat(@splat(0));
+    if (fine) rest = holdRows(lanes, t, a.p[if (way == .queries) 0 else 1] + ((if (way == .queries) a.n[1] else groups) + own) * line, row0, n, x2, s);
     bringRows(high, lanes, t, a.p[if (way == .queries) 0 else 1] + own * line, row0, n, 0, s);
     bringRows(high, lanes, t, a.p[if (way == .queries) 3 else 2] + own * line, row0, n, x2, s);
     var head = if (way == .queries) own else own * a.n[2];
@@ -490,6 +532,7 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
         while (col < end) : (col += 16) {
             bringRows(16, lanes, t, a.p[if (way == .queries) 1 else 0] + across * line, col, n, y1, s);
             bringRows(16, lanes, t, a.p[if (way == .queries) 2 else 3] + across * line, col, n, y2, s);
+            if (fine) bringRows(16, lanes, t, a.p[if (way == .queries) 1 else 0] + ((if (way == .queries) groups else a.n[1]) + across) * line, col, n, y3, s);
             if (way == .keys and t < 32) cell(f32, s, about_at + t * 2).* = at(f32, a.p[4] + 8 * (@as(u64, head) * n + @min(col + t / 2, n - 1)))[t % 2];
             wait();
             var score: [2][4]f32 = @splat(@splat(0));
@@ -500,6 +543,13 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
                 inline for (range(2)) |m| tensor(l1, columnsOf(lanes, y1, lane, m, step, s), &score[m]);
                 inline for (range(2)) |m| tensor(l2, columnsOf(lanes, y2, lane, m, step, s), &pull[m]);
             }
+            if (fine) inline for (range(lanes / 16)) |step| {
+                const l1 = rowsOf(lanes, 0, t, step, s);
+                inline for (range(2)) |m| {
+                    tensor(l1, columnsOf(lanes, y3, lane, m, step, s), &score[m]);
+                    tensor(rest[step], columnsOf(lanes, y1, lane, m, step, s), &score[m]);
+                }
+            };
             var d: [4]u32 = undefined;
             var p: [4]u32 = undefined;
             inline for (range(4)) |i| {
@@ -515,22 +565,42 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
                     const k = if (way == .queries) known[q] else [2]f32{ cell(f32, s, about_at + c * 4).*, cell(f32, s, about_at + c * 4 + 2).* };
                     ps[j] = if (seen) kernels.exp(score[m][q * 2 + j] * a.f[0] - k[0]) else 0;
                     ds[j] = ps[j] * (pull[m][q * 2 + j] - k[1]) * a.f[0];
+                    over[q] += ds[j];
+                    shares[q] += ps[j];
+                    over16[q] += rounded(ds[j]);
+                    shares16[q] += rounded(ps[j]);
                 }
                 d[i] = pack(ds[0], ds[1]);
                 p[i] = pack(ps[0], ps[1]);
             }
             inline for (range(lanes / 8)) |m| tensor(d, lanesOf(lanes, y1, lane, m, s), &first[m]);
-            if (way == .keys) inline for (range(lanes / 8)) |m| tensor(p, lanesOf(lanes, y2, lane, m, s), &second[m]);
+            if (fine) inline for (range(lanes / 8)) |m| {
+                tensor(d, lanesOf(lanes, y3, lane, m, s), &first[m]);
+                if (way == .queries) tensor(p, lanesOf(lanes, y3, lane, m, s), &second[m]);
+            };
+            inline for (range(lanes / 8)) |m| tensor(p, lanesOf(lanes, if (way == .keys) y2 else y1, lane, m, s), &second[m]);
             wait();
         }
     }
+    if (way == .queries) inline for (range(2)) |q| {
+        inline for (.{ 1, 2 }) |by| {
+            over[q] += other(over[q], by);
+            shares[q] += other(shares[q], by);
+            over16[q] += other(over16[q], by);
+            shares16[q] += other(shares16[q], by);
+        }
+        over[q] /= shares[q];
+        over16[q] /= shares16[q];
+        const row = mine + q * 8;
+        if (row < n and lane % 4 == 0) at([2]f32, a.p[4])[@as(u64, own) * n + row][1] = known[q][1] + over[q] / a.f[0];
+    };
     inline for (range(2)) |q| {
         const row = mine + q * 8;
         if (row < n) inline for (range(lanes / 8)) |m| inline for (range(2)) |i| {
             const l = m * 8 + lane % 4 * 2 + i;
             if (l < a.n[3]) {
                 const to = (@as(u64, row) * heads + own) * a.n[3] + l;
-                at(f32, a.p[6])[to] = first[m][q * 2 + i];
+                at(f32, a.p[6])[to] = first[m][q * 2 + i] - if (way == .queries) over16[q] * second[m][q * 2 + i] else 0;
                 if (way == .keys) at(f32, a.p[7])[to] = second[m][q * 2 + i];
             }
         };

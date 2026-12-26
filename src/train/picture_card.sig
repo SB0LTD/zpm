@@ -45,13 +45,16 @@ pub const Bits = enum {
     six,
     eight,
     sixteen,
-    /// What adds the least to the rounding of the file.
-    pub fn best(m: *const Host) Bits {
-        for (m.blocks) |*b| for (&b.linear) |*x| if (!isSix(x.weight)) return .eight;
-        return .six;
-    }
+    /// Each matrix as the file has it, q6_k or q8_0; others in 8. A file that
+    /// is called Q6_K often has both.
+    own,
     fn of(b: Bits, cols: usize) Bits {
-        return if (cols % @as(usize, if (b == .six) 256 else 32) == 0) b else .sixteen;
+        const kind: Bits = if (b == .own) .eight else b;
+        return if (cols % @as(usize, if (kind == .six) 256 else 32) == 0) kind else .sixteen;
+    }
+    /// Of this matrix.
+    pub fn at(b: Bits, x: *const Host.Linear) Bits {
+        return if (b == .own and lies(x.weight, .q6_k)) .six else b.of(x.in);
     }
     pub fn rowBytes(b: Bits, cols: usize) usize {
         return switch (b.of(cols)) {
@@ -59,18 +62,20 @@ pub const Bits = enum {
             .six => cols / 256 * 210,
             .eight => cols / 32 * 34,
             .sixteen => lineOf(cols) * 2,
+            .own => unreachable,
         };
     }
 };
-fn isSix(x: matrix.Rows(f32)) bool {
-    return x.kind == .boxed and x.type == .q6_k and x.pairs == 0 and x.more == null;
+/// Are the rows' own bytes blocks of this kind?
+pub fn lies(x: matrix.Rows(f32), kind: quantize.Type) bool {
+    return x.kind == .boxed and x.type == kind and x.pairs == 0 and x.more == null;
 }
 
 pub const Plan = struct {
     /// Most tokens of a picture, and most words.
     tokens: usize,
     words: usize,
-    bits: Bits = .eight,
+    bits: Bits = .own,
     /// Blocks, from the first, whose weights wait in RAM and come to the card
     /// when it is their turn.
     away: usize = 0,
@@ -143,8 +148,16 @@ pub const Engine = struct {
     gradient_bytes: usize = 0,
     stage: []u8 = &.{},
     numbers: []u32 = &.{},
+    /// Queries and keys in two parts, 16 bits of precision for the scores.
+    /// Some blocks have numbers above 100 in both, too large for the 8 of bf16.
+    fine: bool = true,
 
-    const Block = struct { linear: [module_count]u64 = @splat(0), q: u64 = 0, k: u64 = 0 };
+    /// Is shown where every step within a block lies, to compare it.
+    watch: ?struct { context: *anyopaque, see: *const fn (*anyopaque, []const u8, u64, Lies, usize) Error!void } = null,
+
+    /// f32 without gaps; bf16 in lines; bf16 as [head][token][lanes].
+    pub const Lies = enum { plain, lines, heads };
+    const Block = struct { linear: [module_count]u64 = @splat(0), bits: [module_count]Bits = @splat(.eight), q: u64 = 0, k: u64 = 0 };
     /// What a block keeps for its way back. There is one: on the way back each
     /// block but the last goes there once more.
     const Work = struct {
@@ -230,7 +243,8 @@ pub const Engine = struct {
         const words = s.padded(e.plan.words);
         const n = picture + words;
         e.lanes = if (s.head() <= 64) 64 else 128;
-        // Blocks are alike, so that one fits in the place of another.
+        // Blocks are alike, so that one fits in the place of another; with bits
+        // of their own, each has room for 8.
         e.layer_bytes = 0;
         for (&m.blocks[0].linear, &e.offsets) |*x, *o| {
             o.* = e.layer_bytes;
@@ -240,8 +254,9 @@ pub const Engine = struct {
         for (e.slots[0..e.slot_count]) |*x| x.* = try d.take(e.layer_bytes);
         var ranks: [module_count]bool = @splat(false);
         for (m.blocks, e.blocks, 0..) |*from, *to, l| {
-            for (&from.linear, &to.linear, &ranks) |*x, *o, *r| {
-                o.* = if (l < e.plan.away) 0 else try d.take(x.out * e.plan.bits.rowBytes(x.in));
+            for (&from.linear, &to.linear, &to.bits, &ranks) |*x, *o, *its, *r| {
+                its.* = e.plan.bits.at(x);
+                o.* = if (l < e.plan.away) 0 else try d.take(x.out * its.rowBytes(x.in));
                 if (x.a == no_param) continue;
                 r.* = true;
                 for ([_]u32{ x.a, x.b }) |i| e.params[i].w16 = try d.take(matrixBytes(m.params[i].rows, m.params[i].cols));
@@ -263,7 +278,8 @@ pub const Engine = struct {
         const inner = matrixBytes(n, s.inner);
         inline for (.{ "q0", "k0", "o", "mid", "o2" }) |name| @field(e.w, name) = try d.take(all);
         inline for (.{ "h", "h2", "seen" }) |name| @field(e.w, name) = try d.take(matrixBytes(n, w));
-        inline for (.{ "q", "k", "v" }) |name| @field(e.w, name) = try d.take(heads);
+        inline for (.{ "q", "k" }) |name| @field(e.w, name) = try d.take(2 * heads);
+        e.w.v = try d.take(heads);
         inline for (.{ "g", "u" }) |name| @field(e.w, name) = try d.take(inner);
         e.w.log = try d.take(s.heads * n * 4);
         for (&e.w.ranks, ranks) |*r, is| if (is) {
@@ -295,9 +311,9 @@ pub const Engine = struct {
         std.debug.assert(ram.len >= e.ramBytes());
         try e.place();
         for (e.m.blocks, e.blocks, 0..) |*from, *to, l| {
-            for (&from.linear, to.linear, e.offsets) |*x, at, offset| {
+            for (&from.linear, to.linear, to.bits, e.offsets) |*x, at, bits, offset| {
                 try e.check();
-                try e.send(x.weight, if (l < e.plan.away) .{ .ram = ram[l * e.layer_bytes + offset ..] } else .{ .card = at }, x.out, x.in);
+                try e.send(x, bits, if (l < e.plan.away) .{ .ram = ram[l * e.layer_bytes + offset ..] } else .{ .card = at });
             }
             try e.d.put(to.q, std.mem.sliceAsBytes(from.q));
             try e.d.put(to.k, std.mem.sliceAsBytes(from.k));
@@ -306,33 +322,44 @@ pub const Engine = struct {
         try e.d.put(e.last_bias, std.mem.sliceAsBytes(e.m.last.bias));
         try e.forget();
     }
-    fn send(e: *Engine, from: matrix.Rows(f32), to: Common.To, rows: usize, cols: usize) Error!void {
-        if (e.plan.bits.of(cols) == .sixteen) return Common.sendPlain(e, from, to, rows, cols);
-        const size = e.plan.bits.rowBytes(cols);
+    fn send(e: *Engine, x: *const Host.Linear, bits: Bits, to: Common.To) Error!void {
+        const from = x.weight;
+        const rows = x.out;
+        const cols = x.in;
+        if (bits == .sixteen) return Common.sendPlain(e, from, to, rows, cols);
+        const size = bits.rowBytes(cols);
         const some = e.stage.len / size;
         var row: usize = 0;
         while (row < rows) : (row += some) {
             const now = @min(some, rows - row);
             var part = from;
             part.above += row;
-            if (!pack(e.plan.bits, e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
+            if (!pack(bits, e.m.pool, part, now, cols, e.stage)) return error.NotANumber;
             try Common.store(e, to, row * size, e.stage[0 .. now * size]);
         }
     }
 
     // ── Parts of a block ────────────────────────────────────────────────
 
+    /// Where a matrix lies, lines of `lineOf` bf16, until the next is asked for.
+    pub fn matrixAt(e: *Engine, l: usize, module: Module) Error!u64 {
+        try Common.begin(e, l, .up);
+        const x = try e.ready(l, module);
+        try Common.end(e, l);
+        return x;
+    }
     /// The matrix as the products read it.
     fn ready(e: *Engine, l: usize, module: Module) Error!u64 {
         const i = @backingInt(module);
         const x = &e.m.blocks[l].linear[i];
         const stored = if (l < e.plan.away) e.slots[Common.slotOf(e, l)] + e.offsets[i] else e.blocks[l].linear[i];
         const a = args(.{ stored, e.wide }, .{}, .{});
-        switch (e.plan.bits.of(x.in)) {
+        switch (e.blocks[l].bits[i]) {
             .sixteen => return stored,
             .four => try e.d.run(.widen, x.out * x.in / 8, a),
             .six => try e.d.run(.widen_6, x.out * x.in / 8, a),
             .eight => try e.d.run(.widen_8, x.out * x.in / 8, a),
+            .own => unreachable,
         }
         return e.wide;
     }
@@ -392,13 +419,13 @@ pub const Engine = struct {
     fn turnsOf(e: *const Engine, l: usize) u64 {
         return e.turns + e.m.span(l).first * e.m.shape.head() * 4;
     }
-    fn sort(e: *Engine, x: u64, turns: u64, out: u64, n: usize) Error!void {
+    fn sort(e: *Engine, x: u64, turns: u64, out: u64, n: usize, fine: bool) Error!void {
         const s = &e.m.shape;
-        try e.d.run(.sort, s.heads * n * e.lanes, args(.{ x, turns, 0, out }, .{ s.head(), s.heads, n, e.lanes }, .{}));
+        try e.d.run(.sort, s.heads * n * e.lanes, args(.{ x, turns, 0, out }, .{ s.head(), s.heads, n, e.lanes, @intFromBool(fine) }, .{}));
     }
     fn attend(e: *Engine, which: enum { there, queries, keys }, n: usize, p: [8]u64) Error!void {
         const s = &e.m.shape;
-        var a = args(.{}, .{ n, s.heads, 1, s.head(), 1 }, .{1 / @sqrt(@as(f64, @floatFromInt(s.head())))});
+        var a = args(.{}, .{ n, s.heads, 1, s.head(), 1, @intFromBool(e.fine) }, .{1 / @sqrt(@as(f64, @floatFromInt(s.head())))});
         a.p = p;
         const big = e.lanes == 128;
         try e.d.team(switch (which) {
@@ -406,15 +433,30 @@ pub const Engine = struct {
             .queries => if (big) .queries_back_128 else .queries_back_64,
             .keys => if (big) .keys_back_128 else .keys_back_64,
         }, teams.attentionBlocks(s.heads, n), 64 * n * e.lanes * @as(usize, switch (which) {
-            .there => 2,
-            .queries => 3,
-            .keys => 4,
+            .there => if (e.fine) 4 else 2,
+            .queries => if (e.fine) 7 else 4,
+            .keys => if (e.fine) 7 else 4,
         }), a);
     }
     fn gainOf(e: *const Engine, l: usize, i: usize) u64 {
         return e.gains + (l * 4 + i) * e.m.shape.width * 4;
     }
 
+    fn show(e: *Engine, name: []const u8, x: u64, how: Lies, cols: usize) Error!void {
+        if (e.watch) |w| try w.see(w.context, name, x, how, cols);
+    }
+    /// Block `l` alone, from its input to `y`.
+    pub fn goThere(e: *Engine, l: usize, y: u64, how: *const How) Error!void {
+        try Common.begin(e, l, .up);
+        try e.blockThere(l, y, how);
+        try Common.end(e, l);
+    }
+    /// The same back, right after it: from the pull in `dx` to `dx`.
+    pub fn goBack(e: *Engine, l: usize, dx: u64, how: *const How) Error!void {
+        try Common.begin(e, l, .up);
+        try e.blockBack(l, dx, how);
+        try Common.end(e, l);
+    }
     fn blockThere(e: *Engine, l: usize, y: u64, how: *const How) Error!void {
         const s = &e.m.shape;
         const w = &e.w;
@@ -425,12 +467,12 @@ pub const Engine = struct {
         try e.forwardNorm(x, e.gainOf(l, 0), s.width, n, w.h, .bf16);
         try e.there(l, .q, w.h, w.q0, .f32, n, how);
         try e.forwardNorm(w.q0, b.q, s.head(), n * s.heads, e.y, .f32);
-        try e.sort(e.y, e.turnsOf(l), w.q, n);
+        try e.sort(e.y, e.turnsOf(l), w.q, n, e.fine);
         try e.there(l, .k, w.h, w.k0, .f32, n, how);
         try e.forwardNorm(w.k0, b.k, s.head(), n * s.heads, e.y, .f32);
-        try e.sort(e.y, e.turnsOf(l), w.k, n);
+        try e.sort(e.y, e.turnsOf(l), w.k, n, e.fine);
         try e.there(l, .v, w.h, e.y, .f32, n, how);
-        try e.sort(e.y, 0, w.v, n);
+        try e.sort(e.y, 0, w.v, n, false);
         try e.attend(.there, n, .{ w.q, w.k, w.v, e.seen32, w.log, 0, 0, 0 });
         try e.convert(.f32, e.seen32, w.seen, n, s.width, false);
         try e.there(l, .out, w.seen, w.o, .f32, n, how);
@@ -443,6 +485,13 @@ pub const Engine = struct {
         try e.there(l, .w2, e.z, w.o2, .f32, n, how);
         try e.forwardNorm(w.o2, e.gainOf(l, 3), s.width, n, y, .f32);
         try e.plus(w.mid, y, y, all);
+        if (e.watch == null) return;
+        inline for (.{ "h", "seen", "h2" }) |name| try e.show(name, @field(w, name), .lines, s.width);
+        inline for (.{ "q0", "k0", "o", "mid", "o2" }) |name| try e.show(name, @field(w, name), .plain, s.width);
+        inline for (.{ "q", "k", "v" }) |name| try e.show(name, @field(w, name), .heads, s.width);
+        inline for (.{ "g", "u" }) |name| try e.show(name, @field(w, name), .lines, s.inner);
+        try e.show("z", e.z, .lines, s.inner);
+        try e.show("gives", y, .plain, s.width);
     }
     /// dx holds the pull on what the block gave, and then that on what it
     /// took. `w` and `z` are still those of this block.
@@ -454,30 +503,42 @@ pub const Engine = struct {
         const d = e.d16[0];
         // The feed-forward half.
         try e.normBack(w.o2, e.gainOf(l, 3), s.width, n, dx, e.d_o, false);
+        try e.show("pull on o2", e.d_o, .plain, s.width);
         try e.convert(.f32, e.d_o, d, n, s.width, false);
         try e.back(l, .w2, e.z, d, e.dz, false, n, how);
+        try e.show("pull on z", e.dz, .plain, s.inner);
         const line = lineOf(s.inner);
         try e.d.run(.gate_back, n * line, args(.{ w.g, w.u, e.dz, e.d16[0], e.d16[1] }, .{ s.inner, line }, .{}));
+        try e.show("pull on g", e.d16[0], .lines, s.inner);
+        try e.show("pull on u", e.d16[1], .lines, s.inner);
         try e.back(l, .w1, w.h2, e.d16[0], e.dh, false, n, how);
         try e.back(l, .w3, w.h2, e.d16[1], e.dh, true, n, how);
+        try e.show("pull on h2", e.dh, .plain, s.width);
         try e.normBack(w.mid, e.gainOf(l, 2), s.width, n, e.dh, dx, true);
+        try e.show("pull on mid", dx, .plain, s.width);
         // The attention half.
         try e.normBack(w.o, e.gainOf(l, 1), s.width, n, dx, e.d_o, false);
+        try e.show("pull on o", e.d_o, .plain, s.width);
         try e.convert(.f32, e.d_o, d, n, s.width, false);
         try e.back(l, .out, w.seen, d, e.d_o, false, n, how);
+        try e.show("pull on seen", e.d_o, .plain, s.width);
         try e.d.run(.means, s.heads * n, args(.{ e.d_o, w.seen, w.log, e.about }, .{ s.head(), s.heads, n, lineOf(s.width) }, .{}));
-        try e.sort(e.d_o, 0, e.d_heads, n);
+        try e.sort(e.d_o, 0, e.d_heads, n, false);
         try e.attend(.queries, n, .{ w.q, w.k, w.v, e.d_heads, e.about, 0, e.dq, 0 });
         try e.attend(.keys, n, .{ w.q, w.k, w.v, e.d_heads, e.about, 0, e.dk, e.dv });
+        for ([_]u64{ e.dq, e.dk, e.dv }, [_][]const u8{ "pull on q", "pull on k", "pull on v" }) |at, name| try e.show(name, at, .plain, s.width);
         for ([_]Module{ .q, .k }, [_]u64{ e.dq, e.dk }, [_]u64{ w.q0, w.k0 }, [_]u64{ b.q, b.k }) |module, pulls, before, gain| {
             try e.d.run(.turn_back, n * s.width, args(.{ pulls, e.turnsOf(l), 0, e.y }, .{ s.head(), s.heads, @backingInt(kernels.Type.f32), s.width }, .{}));
             try e.normBack(before, gain, s.head(), n * s.heads, e.y, e.d_o, false);
+            try e.show(if (module == .q) "pull on q0" else "pull on k0", e.d_o, .plain, s.width);
             try e.convert(.f32, e.d_o, d, n, s.width, false);
             try e.back(l, module, w.h, d, e.dh, module == .k, n, how);
         }
         try e.convert(.f32, e.dv, d, n, s.width, false);
         try e.back(l, .v, w.h, d, e.dh, true, n, how);
+        try e.show("pull on h", e.dh, .plain, s.width);
         try e.normBack(e.inputs[l], e.gainOf(l, 0), s.width, n, e.dh, dx, true);
+        try e.show("pull on its input", dx, .plain, s.width);
     }
 
     // ── The whole ───────────────────────────────────────────────────────
@@ -486,7 +547,7 @@ pub const Engine = struct {
         if (e.m.stop) |s| if (s.ask(s.context)) return error.Stopped;
     }
     /// Where what block `l` gives is taken up.
-    fn next(e: *const Engine, l: usize) u64 {
+    pub fn next(e: *const Engine, l: usize) u64 {
         const r = e.m.shape.refiners;
         if (l + 1 == e.blocks.len) return e.end_at;
         if (l + 1 == r) return e.inputs[2 * r];
@@ -496,7 +557,7 @@ pub const Engine = struct {
     fn pictureBytes(e: *const Engine) usize {
         return e.m.picture * e.m.shape.width * 4;
     }
-    fn begin(e: *Engine, item: *const Host.Item) Error!void {
+    pub fn begin(e: *Engine, item: *const Host.Item) Error!void {
         const m = e.m;
         const s = &m.shape;
         const w = s.width;
@@ -529,9 +590,7 @@ pub const Engine = struct {
         try e.begin(item);
         for (0..e.blocks.len) |l| {
             try e.check();
-            try Common.begin(e, l, .up);
-            try e.blockThere(l, e.next(l), how);
-            try Common.end(e, l);
+            try e.goThere(l, e.next(l), how);
         }
         const n = m.tokens;
         try e.d.run(.middle, n, args(.{ e.end_at, e.about }, .{w}, .{1e-6}));
@@ -544,21 +603,8 @@ pub const Engine = struct {
     /// As picture_model.sig's; the gradients are added up on the card.
     pub fn learn(e: *Engine, pulls: []const f32, how: *const How) Error!void {
         const m = e.m;
-        const s = &m.shape;
-        const w = s.width;
-        const n = m.tokens;
-        const r = s.refiners;
-        std.debug.assert(m.adapted and pulls.len == n * s.patch);
-        try e.d.put(e.out, std.mem.sliceAsBytes(pulls));
-        try e.convert(.f32, e.out, e.d16[0], n, s.patch, false);
-        try e.multiply(.product_back, .{ .rows = n, .cols = w, .inner = s.patch, .x = e.d16[0], .x_line = lineOf(s.patch), .w = e.last, .w_line = lineOf(w), .out = e.d_o, .out_line = w });
-        try e.d.zero(e.dx, (m.picture + m.words) * w * 4);
-        // `about` is another block's by now.
-        const means = e.about;
-        const sums = e.about + std.mem.alignForward(usize, n * 8, 256);
-        try e.d.run(.middle, n, args(.{ e.end_at, means }, .{w}, .{1e-6}));
-        try e.d.run(.middle_back, n, args(.{ e.end_at, means, e.last_scale, e.d_o, sums }, .{w}, .{}));
-        try e.d.run(.centred_back, n * w, args(.{ e.end_at, means, e.last_scale, e.d_o, sums, e.dx }, .{w}, .{}));
+        const r = m.shape.refiners;
+        try e.beginBack(pulls);
         var l = e.blocks.len;
         while (l > 0) {
             l -= 1;
@@ -575,13 +621,33 @@ pub const Engine = struct {
             try Common.end(e, l);
         }
     }
+    /// The pull on what the last block gave, in `dx`.
+    pub fn beginBack(e: *Engine, pulls: []const f32) Error!void {
+        const m = e.m;
+        const s = &m.shape;
+        const w = s.width;
+        const n = m.tokens;
+        std.debug.assert(m.adapted and pulls.len == n * s.patch);
+        try e.d.put(e.out, std.mem.sliceAsBytes(pulls));
+        try e.convert(.f32, e.out, e.d16[0], n, s.patch, false);
+        try e.multiply(.product_back, .{ .rows = n, .cols = w, .inner = s.patch, .x = e.d16[0], .x_line = lineOf(s.patch), .w = e.last, .w_line = lineOf(w), .out = e.d_o, .out_line = w });
+        try e.d.zero(e.dx, (m.picture + m.words) * w * 4);
+        // `about` is another block's by now.
+        const means = e.about;
+        const sums = e.about + std.mem.alignForward(usize, n * 8, 256);
+        try e.d.run(.middle, n, args(.{ e.end_at, means }, .{w}, .{1e-6}));
+        try e.d.run(.middle_back, n, args(.{ e.end_at, means, e.last_scale, e.d_o, sums }, .{w}, .{}));
+        try e.d.run(.centred_back, n * w, args(.{ e.end_at, means, e.last_scale, e.d_o, sums, e.dx }, .{w}, .{}));
+    }
 };
 
-/// Rows packed to 4, 6 or 8 bits; those that the file has in 6 are copied.
+/// Rows packed to 4, 6 or 8 bits; those that the file has so already, in 6 or
+/// 8, are copied.
 /// False when there is something that is no number.
 pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: usize, to: []u8) bool {
     if (bits == .four) return load.pack(pool, from, rows, cols, to);
     if (bits == .six) return packSix(pool, from, rows, cols, to);
+    std.debug.assert(bits == .eight);
     const Job = struct {
         from: matrix.Rows(f32),
         cols: usize,
@@ -589,6 +655,11 @@ pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: 
         bad: *std.atomic.Value(bool),
         pub fn run(p: *const @This(), row: usize) void {
             const out = p.to[row * (p.cols / 32 * 34) ..];
+            if (lies(p.from, .q8_0)) {
+                const own = out[0 .. p.cols / 32 * 34];
+                @memcpy(own, p.from.ptr[p.from.lineOf(row) * (p.from.stride / 32 * 34) ..][0..own.len]);
+                return quantize.checkBytes(.q8_0, own) catch p.bad.store(true, .release);
+            }
             var at: usize = 0;
             while (at < p.cols) : (at += 256) {
                 var room: [256]f32 = undefined;
@@ -626,7 +697,7 @@ fn packSix(pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: usize, to: []
         pub fn run(p: *const @This(), row: usize) void {
             const size = p.cols / 256 * 210;
             const out = p.to[row * size ..][0..size];
-            if (isSix(p.from)) {
+            if (lies(p.from, .q6_k)) {
                 @memcpy(out, p.from.ptr[p.from.lineOf(row) * (p.from.stride / 256 * 210) ..][0..size]);
                 return quantize.checkBytes(.q6_k, out) catch p.bad.store(true, .release);
             }

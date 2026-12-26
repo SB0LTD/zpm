@@ -72,7 +72,7 @@ var app: App = undefined;
 var pool: Pool = .{};
 var job: train.run.Run = undefined;
 var picture_job: train.picture_run.Run(train.picture_coder.Coder) = undefined;
-const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"pictures\":" ++ train.picture_run.abilities ++ "}";
+const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"kinds\":[" ++ train.run.kinds ++ "],\"pictures\":" ++ train.picture_run.abilities ++ "}";
 var folder_room: [4096]u8 = undefined;
 
 pub fn main(init: std.process.Init) !void {

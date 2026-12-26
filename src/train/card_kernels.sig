@@ -318,7 +318,8 @@ pub const list = struct {
     }
     /// Sorted by head, and turned by the place in the segment:
     /// out[head][token][lane], bf16. p: x[token][head][size], turns (0: none)
-    /// [place][pair]{cos, sin}, segments, out. n: size, heads, tokens, lanes.
+    /// [place][pair]{cos, sin}, segments, out. n: size, heads, tokens, lanes,
+    /// 1 to put what bf16 leaves of each number behind them all, as bf16.
     /// Without segments every token has its own turns, and the two of a pair
     /// lie side by side; else half a head apart.
     pub fn sort(i: u32, a: Args) void {
@@ -329,6 +330,7 @@ pub const list = struct {
         var y: f32 = 0;
         if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1);
         at(u16, a.p[3])[i] = toBrain(y);
+        if (a.n[4] != 0) at(u16, a.p[3])[@as(u64, a.n[1]) * a.n[2] * a.n[3] + i] = toBrain(y - fromBrain(toBrain(y)));
     }
     /// Keys or values of new tokens go to their places among those that are
     /// remembered. p: from [head][token][lane], to [head][place][lane] (bf16),

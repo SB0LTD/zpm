@@ -63,6 +63,8 @@ pub fn models(b: *Bench) !void {
     try whole(b, "8 bits", packs, .all, .{}, .{ .tokens = 6, .words = 4 });
     try whole(b, "4 bits, blocks in RAM", packs, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .four, .away = 4, .ahead = 1 });
     try whole(b, "6 bits", sixes, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .six });
+    try whole(b, "6 and 8 bits, as the file has them", sixes, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .own });
+    try whole(b, "the same, blocks in RAM", sixes, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .own, .away = 2, .ahead = 1 });
     try whole(b, "dropout", packs, .main, .{ .dropout = 0.3, .key = 8 }, .{ .tokens = 6, .words = 4, .dropout = true });
     try whole(b, "only the caption's blocks", packs, .caption, .{}, .{ .tokens = 6, .words = 4 });
     try whole(b, "no blocks of their own", bare, .all, .{}, .{ .tokens = 6, .words = 4 });
@@ -155,19 +157,38 @@ fn make(b: *Bench, shape: picture_model.Shape, which: Which, plan: picture_card.
     try Own.made.make(shape, which, plan.dropout);
     const m = &Own.made.m;
     const bytes = try b.memory.take(u8, 1024);
+    // A file with matrices of both kinds; the processor gets its numbers.
+    const real = try b.memory.take([picture_model.module_count]matrix.Rows(f32), m.blocks.len);
+    var count: usize = 0;
+    for (m.blocks, real) |*block, *all| for (&block.linear, all) |*x, *own| {
+        own.* = x.weight;
+        if (plan.bits != .own or x.in % 256 != 0) continue;
+        count += 1;
+        const its: Bits = if (count % 2 == 0) .six else .eight;
+        const size = its.rowBytes(x.in);
+        const file = try b.memory.take(u8, x.out * size);
+        if (!picture_card.pack(its, b.pool, x.weight, x.out, x.in, file)) return error.NotANumber;
+        for (0..x.out) |r| unpack(its, file[r * size ..][0..size], rowOf(x, r));
+        x.weight = .{ .ptr = file.ptr, .stride = x.in, .kind = .boxed, .type = if (its == .six) .q6_k else .q8_0 };
+    };
     for (m.blocks) |*block| for (&block.linear) |*x| {
+        if (x.weight.kind == .boxed) continue;
         if (plan.bits == .sixteen or x.in % @as(usize, if (plan.bits == .six) 256 else 32) != 0) continue;
-        const size = plan.bits.rowBytes(x.in);
+        const bits: Bits = if (plan.bits == .own) .eight else plan.bits;
+        const size = bits.rowBytes(x.in);
         for (0..x.out) |r| {
             var from = x.weight;
             from.above += r;
-            if (!picture_card.pack(plan.bits, b.pool, from, 1, x.in, bytes[0..size])) return error.NotANumber;
-            unpack(plan.bits, bytes[0..size], rowOf(x, r));
+            if (!picture_card.pack(bits, b.pool, from, 1, x.in, bytes[0..size])) return error.NotANumber;
+            unpack(bits, bytes[0..size], rowOf(x, r));
         }
     };
     const states = try b.memory.take(optimizer.State, m.params.len);
     for (states, 0..) |*s, i| s.* = try .init(plan.states, b.memory, m.params[i].w.len);
     try load(b, plan, states);
+    for (m.blocks, real) |*block, *all| for (&block.linear, all) |*x, own| {
+        x.weight = own;
+    };
     for (m.blocks) |*block| for (&block.linear) |*x| for (0..x.out) |r| {
         for (rowOf(x, r)) |*w| w.* = kernels.fromBrain(kernels.toBrain(w.*));
     };

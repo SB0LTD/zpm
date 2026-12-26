@@ -192,7 +192,7 @@ pub const Prepared = struct {
                 const why: []const u8 = switch (e) {
                     error.FileMissing => "the file is not there",
                     error.FileUnreadable => "the disk cannot read it",
-                    error.UnknownFormat => "it is neither a PNG nor a JPEG file",
+                    error.UnknownFormat => "it is no PNG, JPEG, WebP or BMP file",
                     error.UnsupportedKind => "it is of a rare kind that cannot be read here",
                     error.Damaged => "the file is damaged",
                     error.TooLarge => "it has too many pixels",
@@ -445,7 +445,7 @@ test "pictures are prepared once, and come back" {
     const p = &S.p;
     try t.expect(coder.pictures == 4 and coder.texts == 3);
     try t.expect(p.pictures.len == 3 and p.words.len == 3 and p.found.bad == 2 and p.found.small == 1 and p.found.cut == 1 and p.found.made == 5);
-    try t.expectEqualStrings("it is neither a PNG nor a JPEG file", p.found.why);
+    try t.expectEqualStrings("it is no PNG, JPEG, WebP or BMP file", p.found.why);
     try t.expectEqualStrings(S.set ++ "/c.png", p.found.first_bad);
     try t.expectEqual(Size{ .wide = 80, .high = 48 }, p.sizeOf(0));
     try t.expectEqual(Size{ .wide = 64, .high = 64 }, p.sizeOf(1));

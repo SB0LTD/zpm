@@ -9,6 +9,7 @@ pub const flow = @import("picture_flow.sig");
 pub const sample = @import("picture_sample.sig");
 pub const run = @import("picture_run.sig");
 pub const card = @import("card.sig");
+pub const kernels = @import("card_kernels.sig");
 pub const card_test = @import("card_test.sig");
 pub const optimizer = @import("optimizer.sig");
 pub const picture_card = @import("picture_card.sig");

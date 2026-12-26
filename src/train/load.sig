@@ -93,9 +93,12 @@ pub const Want = struct {
     earlier: ?*const Earlier = null,
 };
 
+/// The kinds of models that can be taught, as their own files name them.
+pub const Kind = enum { llama, mistral, qwen2, qwen3 };
+
 pub const Config = struct {
     shape: model.Shape,
-    kind: enum { llama, mistral, qwen2, qwen3 },
+    kind: Kind,
     /// Longest text the model was made for.
     context: usize,
     theta: f64,
@@ -121,7 +124,7 @@ pub const Config = struct {
         why.* = "the GGUF file does not say what it is";
         const s: By = .{ .h = h, .arch = (h.find("general.architecture") orelse return error.ConfigBroken).str() orelse return error.ConfigBroken };
         why.* = "this kind of model cannot be trained yet; Llama, Mistral, Qwen2 and Qwen3 can";
-        const kind = std.meta.stringToEnum(@FieldType(Config, "kind"), s.arch) orelse return error.ModelUnsupported;
+        const kind = std.meta.stringToEnum(Kind, s.arch) orelse return error.ModelUnsupported;
         if (s.key("expert_count")) |k| if ((k.unsigned() orelse 0) > 0) return error.ModelUnsupported;
         why.* = "its way of stretching the context is not supported";
         if (s.key("rope.scaling.type")) |k| if (!std.mem.eql(u8, k.str() orelse "", "none")) return error.ModelUnsupported;
@@ -162,7 +165,7 @@ pub const Config = struct {
         why.* = "config.json is not readable";
         if (!c.isObject()) return error.ConfigBroken;
         why.* = "this kind of model cannot be trained yet; Llama, Mistral, Qwen2 and Qwen3 can";
-        const kind = std.meta.stringToEnum(@FieldType(Config, "kind"), c.get("model_type").word()) orelse return error.ModelUnsupported;
+        const kind = std.meta.stringToEnum(Kind, c.get("model_type").word()) orelse return error.ModelUnsupported;
         why.* = "its activation is not SiLU";
         if (c.get("hidden_act").there() and !c.get("hidden_act").is("silu")) return error.ModelUnsupported;
         why.* = "it looks at a moving window only";

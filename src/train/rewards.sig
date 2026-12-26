@@ -27,6 +27,8 @@ pub const Kind = enum {
 pub const From = enum { automatic, whole, xml, boxed, hashes, last_line, last_number };
 /// Bytes of a reply that are looked at.
 pub const most_text = 64 << 10;
+/// Bytes of the name of the answer's tags.
+pub const most_tag = 40;
 
 /// Patterns as JavaScript has them, in one engine for the whole run. It stays
 /// where it is, on one thread.
@@ -102,6 +104,12 @@ pub const Rule = struct {
     /// A pattern may go back so often in one answer. A count and not a time,
     /// so that a run gives the same each time.
     patience: i32 = 20_000_000,
+    /// Of `exact`: capital letters count.
+    strict: bool = false,
+    /// Of `exact`: it is enough that the right answer stands in it.
+    part: bool = false,
+    /// Where `xml` looks. Empty: "answer".
+    tag: []const u8 = "",
 
     /// What is wrong with it, or null.
     pub fn ready(r: *Rule, patterns: *Patterns) error{NotEnoughMemory}!?[]const u8 {
@@ -111,11 +119,15 @@ pub const Rule = struct {
     pub fn worth(r: *const Rule, from: From, reply: []const u8, right: []const u8) ?f64 {
         switch (r.kind) {
             .number => {
-                const got = number(answer(from, reply) orelse return 0) orelse return 0;
-                const want = number(answer(from, right) orelse right) orelse return 0;
+                const got = number(answer(from, r.tag, reply) orelse return 0) orelse return 0;
+                const want = number(answer(from, r.tag, right) orelse right) orelse return 0;
                 return yes(@abs(got - want) <= r.value + 1e-9 * @max(1, @abs(want)));
             },
-            .exact => return yes(same(answer(from, reply) orelse return 0, answer(from, right) orelse right)),
+            .exact => {
+                const got = answer(from, r.tag, reply) orelse return 0;
+                const want = answer(from, r.tag, right) orelse right;
+                return yes(if (r.part) holds(got, want, r.strict) else same(got, want, r.strict));
+            },
             .tags => return yes(thinks(reply)),
             .pattern => return yes(r.patterns.fits(r.pattern, reply[0..@min(reply.len, most_text)], r.patience) orelse return null),
             .length => {
@@ -153,14 +165,18 @@ fn thinks(reply: []const u8) bool {
     return false;
 }
 /// The answer in a text, or null when it is not where it should be.
-pub fn answer(from: From, text: []const u8) ?[]const u8 {
+pub fn answer(from: From, tag: []const u8, text: []const u8) ?[]const u8 {
     const s = afterThinking(text);
     switch (from) {
-        .automatic => return answer(.xml, text) orelse answer(.boxed, text) orelse answer(.hashes, text) orelse answer(.whole, text),
+        .automatic => return answer(.xml, tag, text) orelse answer(.boxed, tag, text) orelse answer(.hashes, tag, text) orelse answer(.whole, tag, text),
         .whole => return std.mem.trim(u8, s, space),
         .xml => {
-            const rest = s[(std.mem.lastIndexOf(u8, s, "<answer>") orelse return null) + 8 ..];
-            return std.mem.trim(u8, rest[0 .. std.mem.indexOf(u8, rest, "</answer>") orelse return null], space);
+            var one: [most_tag + 3]u8 = undefined;
+            const name = if (tag.len == 0) "answer" else tag;
+            const open = std.fmt.bufPrint(&one, "<{s}>", .{name}) catch return null;
+            const rest = s[(std.mem.lastIndexOf(u8, s, open) orelse return null) + open.len ..];
+            const end = std.fmt.bufPrint(&one, "</{s}>", .{name}) catch return null;
+            return std.mem.trim(u8, rest[0 .. std.mem.indexOf(u8, rest, end) orelse return null], space);
         },
         .boxed => {
             const rest = s[(std.mem.lastIndexOf(u8, s, "\\boxed{") orelse return null) + 7 ..];
@@ -232,10 +248,10 @@ fn number(text: []const u8) ?f64 {
     const t = top orelse return x;
     return if (x == 0) null else t / x;
 }
-/// The same but for spaces and case.
-fn same(a: []const u8, b: []const u8) bool {
-    var x: Letters = .{ .text = a };
-    var y: Letters = .{ .text = b };
+/// The same but for spaces, and for case unless `strict`.
+fn same(a: []const u8, b: []const u8, strict: bool) bool {
+    var x: Letters = .{ .text = a, .strict = strict };
+    var y: Letters = .{ .text = b, .strict = strict };
     while (true) {
         const p = x.next();
         const q = y.next();
@@ -243,8 +259,45 @@ fn same(a: []const u8, b: []const u8) bool {
         if (p.? != q.?) return false;
     }
 }
+/// `b` stands in `a` as whole words: 4 is not in 42.
+fn holds(a: []const u8, b: []const u8, strict: bool) bool {
+    const want = std.mem.trim(u8, b, space);
+    if (want.len == 0) return false;
+    var at: usize = 0;
+    var before: u21 = ' ';
+    while (at < a.len) {
+        const start = at;
+        const c = unicode.decode(a, &at);
+        const joined = isWord(before);
+        before = c;
+        if (unicode.isWhiteSpace(c)) continue;
+        var first: usize = 0;
+        if (joined and isWord(unicode.decode(want, &first))) continue;
+        var x: Letters = .{ .text = a[start..], .strict = strict };
+        var y: Letters = .{ .text = want, .strict = strict };
+        const all = while (y.next()) |q| {
+            if ((x.next() orelse break false) != q) break false;
+        } else true;
+        if (!all or x.given != x.n) continue;
+        // What comes right after it.
+        var after = start + x.at;
+        if (after == a.len or !isWord(lastOf(want)) or !isWord(unicode.decode(a, &after))) return true;
+    }
+    return false;
+}
+fn lastOf(s: []const u8) u21 {
+    var at: usize = 0;
+    var c: u21 = ' ';
+    while (at < s.len) c = unicode.decode(s, &at);
+    return c;
+}
+/// Letters outside ASCII count as letters; punctuation there does not matter.
+fn isWord(c: u21) bool {
+    return if (c < 0x80) std.ascii.isAlphanumeric(@intCast(c)) or c == '_' else c >= 0xc0 and !(c >= 0x2000 and c < 0x2070) and !(c >= 0x3000 and c < 0xd800);
+}
 const Letters = struct {
     text: []const u8,
+    strict: bool = false,
     at: usize = 0,
     room: [unicode.longest_case_mapping]u21 = undefined,
     n: usize = 0,
@@ -254,6 +307,7 @@ const Letters = struct {
             if (l.at == l.text.len) return null;
             const c = unicode.decode(l.text, &l.at);
             if (unicode.isWhiteSpace(c)) continue;
+            if (l.strict) return c;
             var one: [unicode.longest_case_mapping]u21 = undefined;
             const list = unicode.caseMapping(c, .lower, &one);
             for (l.room[0..list.len], list) |*o, x| o.* = x;
@@ -292,6 +346,13 @@ test "rewards: where answers are found, and what they are worth" {
     try t.expect(near.worth(.automatic, "3.1", "3.14").? == 1 and near.worth(.automatic, "3.0", "3.14").? == 0);
     const exact: Rule = .{ .kind = .exact };
     try t.expect(exact.worth(.whole, " Die \u{dc}bung\n", "die\u{fc}bung").? == 1 and exact.worth(.whole, "Paris!", "Paris").? == 0);
+    const strict: Rule = .{ .kind = .exact, .strict = true };
+    try t.expect(strict.worth(.whole, "Paris", "paris").? == 0 and strict.worth(.whole, " New  York", "New York").? == 1);
+    const part: Rule = .{ .kind = .exact, .part = true };
+    try t.expect(part.worth(.whole, "It is paris, I think.", "Paris").? == 1 and part.worth(.whole, "It is 42.", "4").? == 0);
+    try t.expect(part.worth(.whole, "It is 42.", "42").? == 1 and part.worth(.whole, "anything", "").? == 0);
+    const own: Rule = .{ .kind = .exact, .tag = "solution" };
+    try t.expect(own.worth(.xml, "<answer>7</answer><solution>8</solution>", "8").? == 1 and own.worth(.xml, "<answer>8</answer>", "8").? == 0);
     const tags: Rule = .{ .kind = .tags };
     const Tagged = struct { []const u8, f64 };
     for ([_]Tagged{ .{ "<think>a</think> b", 1 }, .{ "<reasoning>\na\n</reasoning>\nb", 1 }, .{ "<think>a</think>", 0 }, .{ "<think></think>b", 0 }, .{ "b <think>a</think> b", 0 }, .{ "<think>a", 0 }, .{ "", 0 } }) |c| try t.expectEqual(c[1], tags.worth(.automatic, c[0], "").?);

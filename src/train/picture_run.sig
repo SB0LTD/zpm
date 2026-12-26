@@ -41,7 +41,7 @@ const clip = run_parts.clip;
 pub const form = "pictures";
 /// What `--hello` says about pictures.
 pub const abilities =
-    \\{"form":"pictures","models":["z-image","z-image-turbo"],"parameters":{"method":["lora"],"limit":true,"max_steps":true,"epochs":true,"learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_plus":true,"lora_modules":["attention","feed_forward","refiners"],"log_every":true,"event_files":true,"trigger":true,"side":true,"shapes":true,"mirror":true,"caption_dropout":true,"levels":["even","middle"],"shift":true,"precision":["auto","4","6","8","16"],"sample_prompts":4,"sample_every":true,"sample_side":true,"sample_steps":true,"sample_seed":true,"guidance":true}}
+    \\{"form":"pictures","models":["z-image","z-image-turbo"],"adapters":true,"parameters":{"method":["lora"],"limit":true,"max_steps":true,"epochs":true,"learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_plus":true,"lora_modules":["attention","feed_forward","refiners"],"log_every":true,"event_files":true,"trigger":true,"side":true,"shapes":true,"mirror":true,"caption_dropout":true,"levels":["even","middle"],"shift":true,"precision":["auto","file","4","6","8","16"],"sample_prompts":4,"sample_every":true,"sample_side":true,"sample_steps":true,"sample_seed":true,"guidance":true}}
 ;
 
 /// Does the run in this folder ask for pictures?
@@ -52,6 +52,8 @@ pub fn isWanted(folder: []const u8) bool {
     return Json.parse(map.bytes).get("dataset").get("form").is(form);
 }
 
+/// As diffusers names it.
+const adapter_file = "pytorch_lora_weights.safetensors";
 const most_prompts = 4;
 /// Pictures held out that an evaluation looks at, each at some levels.
 const most_held = 16;
@@ -62,6 +64,8 @@ const Settings = struct {
     transformer: []const u8 = "",
     vae: []const u8 = "",
     coder: []const u8 = "",
+    /// The file of an adapter to go on with.
+    adapter: []const u8 = "",
     which: picture_coder.Which = .unknown,
     // Pictures.
     folder: []const u8 = "",
@@ -75,7 +79,8 @@ const Settings = struct {
     sample: picture_sample.Way = .{},
     // The training.
     epochs: ?f64 = null,
-    steps: u64 = 500,
+    /// 0: as many as suit the number of pictures.
+    steps: u64 = 0,
     rate: f64 = 1e-4,
     kind: optimizer.Kind = .eight,
     states_away: enum { no, short, yes } = .no,
@@ -211,7 +216,7 @@ pub fn Run(comptime Coder: type) type {
                 error.Stopped => error.Stopped,
                 error.NotEnoughMemory => error.NotEnoughMemory,
                 error.NotEnoughSpace => error.NotEnoughSpace,
-                error.NoRows => r.refuse("None of the pictures can be read. PNG and JPEG files can be learned from"),
+                error.NoRows => r.refuse("None of the pictures can be read. PNG, JPEG, WebP and BMP files can be learned from"),
                 error.NoNumber => r.refuse("The model made numbers that are none out of a picture or a caption: its files are damaged"),
                 error.OutOfMemory => r.refuse("The graphics card has too little free memory to prepare the pictures. Close other programs that use it, or choose smaller pictures"),
                 error.NoDriver, error.NoCard, error.TooOld => r.refuse("Pictures are prepared on an NVIDIA card of the RTX 30 series or newer, and there is none"),
@@ -231,12 +236,19 @@ pub fn Run(comptime Coder: type) type {
 
         fn keep(r: *Self, v: Json, comptime what: []const u8) Error![]const u8 {
             const room = try r.memory.take(u8, v.raw.len + 1);
-            return v.text(room) catch return r.refuse(what ++ " cannot be read");
+            const text = v.text(room) catch return r.refuse(what ++ " cannot be read");
+            // Without escapes it lies in the file, which may be closed before.
+            if (text.ptr != room.ptr) @memcpy(room[0..text.len], text);
+            return room[0..text.len];
         }
-        /// A file of the model: what the studio says, or the first name that is
-        /// there.
-        fn find(r: *Self, given: Json, folder: []const u8, names: []const []const u8, comptime what: []const u8) Error![]const u8 {
+        /// A file of the model: what the studio says, what an adapter was made
+        /// with, or the first name that is there.
+        fn find(r: *Self, given: Json, before: Json, folder: []const u8, names: []const []const u8, comptime what: []const u8) Error![]const u8 {
             if (given.there()) return r.keep(given, "The name of a file of the model");
+            if (before.there()) {
+                const at = try r.keep(before, "The name of a file of the model");
+                if (files.exists(at)) return at;
+            }
             for (names) |name| {
                 var b: [4096]u8 = undefined;
                 const at = try files.join(&b, folder, name);
@@ -255,13 +267,34 @@ pub fn Run(comptime Coder: type) type {
             const s = &r.s;
             const given = all.get("model");
             if (!given.get("local").yes(false)) return r.refuse("Download this model first, then choose it from this computer");
-            if (given.get("adapter").yes(false)) return r.refuse("An adapter for pictures cannot be trained on yet. Choose the model itself");
-            const id = try r.keep(given.get("id"), "The model's folder");
+            var id = try r.keep(given.get("id"), "The model's folder");
+            // What an earlier run wrote beside its adapter.
+            var about_file: files.Map = .{};
+            defer about_file.close();
+            var before: Json = .{};
+            if (given.get("adapter").yes(false)) {
+                const is_one = std.ascii.endsWithIgnoreCase(id, ".safetensors");
+                const at = try files.join(&b, if (is_one) std.fs.path.dirname(id) orelse "." else id, "about.json");
+                if (files.exists(at)) {
+                    about_file = try files.Map.open(at);
+                    before = Json.parse(about_file.bytes);
+                }
+                s.adapter = if (is_one) id else try r.find(.{}, .{}, id, &.{adapter_file}, "The adapter's folder holds no " ++ adapter_file);
+                const base = if (given.get("base").there()) given.get("base") else before.get("base");
+                if (!base.there()) return r.refuse("This adapter does not tell which model it belongs to: choose the model as well");
+                id = try r.keep(base, "The model's folder");
+                if (!files.exists(id)) {
+                    r.why = std.fmt.bufPrint(&r.said, "The adapter belongs to the model {s}, which is not on this computer at that place", .{clip(id, 500)}) catch "The adapter's model is not on this computer";
+                    return error.Refused;
+                }
+            }
             const is_file = std.ascii.endsWithIgnoreCase(id, ".gguf") or std.ascii.endsWithIgnoreCase(id, ".safetensors");
-            const home = if (is_file) std.fs.path.dirname(id) orelse "." else id;
-            s.transformer = if (is_file) id else try r.find(.{}, id, &.{ "transformer.gguf", "transformer", "diffusion_pytorch_model.safetensors", "diffusion_pytorch_model-00001-of-00002.safetensors" }, "The model's folder holds no transformer.gguf and no folder transformer");
-            s.vae = try r.find(given.get("vae"), home, &.{ "vae.safetensors", "vae/diffusion_pytorch_model.safetensors" }, "The file vae.safetensors is missing beside the model");
-            s.coder = try r.find(given.get("text_encoder"), home, &.{"text_encoder.gguf"}, "The file text_encoder.gguf is missing beside the model: Qwen3-4B in the GGUF format");
+            var home = if (is_file) std.fs.path.dirname(id) orelse "." else id;
+            // Of diffusers' folders the one above holds the other files.
+            if (std.mem.eql(u8, std.fs.path.basename(home), "transformer")) home = std.fs.path.dirname(home) orelse ".";
+            s.transformer = if (is_file) id else try r.find(.{}, .{}, id, &.{ "transformer.gguf", "transformer", "diffusion_pytorch_model.safetensors", "diffusion_pytorch_model-00001-of-00002.safetensors" }, "The model's folder holds no transformer.gguf and no folder transformer");
+            s.vae = try r.find(given.get("vae"), before.get("vae"), home, &.{ "vae.safetensors", "vae/diffusion_pytorch_model.safetensors" }, "The file vae.safetensors is missing beside the model");
+            s.coder = try r.find(given.get("text_encoder"), before.get("text_encoder"), home, &.{"text_encoder.gguf"}, "The file text_encoder.gguf is missing beside the model: Qwen3-4B in the GGUF format");
             s.which = .of(id);
             if (s.which == .unknown and given.get("label").there()) s.which = .of(given.get("label").word());
 
@@ -269,12 +302,13 @@ pub fn Run(comptime Coder: type) type {
             if (t.get("method").there() and !t.get("method").is("lora") and !t.get("method").is("qlora")) return r.refuse("A picture model learns with an adapter: choose LoRA");
             if (t.get("limit").is("epochs")) s.epochs = t.get("epochs").float() orelse 10;
             if (s.epochs) |e| if (!(e > 0 and e <= 1e6)) return r.refuse("The number of passes must be above 0");
-            s.steps = @max(1, whole(t, "max_steps", 500));
-            s.rate = number(t, "learning_rate", 1e-4);
+            s.steps = whole(t, "max_steps", 0);
             const named = if (t.get("optimizer").there()) t.get("optimizer").word() else "adamw_8bit";
             const paged = std.mem.endsWith(u8, named, "_paged");
             const plain = named[0 .. named.len - if (paged) "_paged".len else 0];
             s.kind = if (std.mem.eql(u8, plain, "adamw")) .full else if (std.mem.eql(u8, plain, "adamw_8bit")) .eight else if (std.mem.eql(u8, plain, "lion_8bit")) .lion else return r.refuse("This optimizer cannot be used for pictures yet");
+            // Lion's steps are longer: each number moves by the whole rate.
+            s.rate = number(t, "learning_rate", if (s.kind == .lion) 2e-5 else 1e-4);
             s.states_away = if (t.get("offload_optimizer").yes(false)) .yes else if (paged) .short else .no;
             if (t.get("schedule").there()) s.schedule = std.meta.stringToEnum(optimizer.Schedule, t.get("schedule").word()) orelse return r.refuse("This schedule cannot be used yet");
             s.lines = @max(1, whole(t, "batch_size", 1)) * @max(1, whole(t, "accumulation", 1));
@@ -311,10 +345,10 @@ pub fn Run(comptime Coder: type) type {
             while (modules.next()) |x| {
                 if (x.is("feed_forward")) s.where.forward = true else if (x.is("refiners")) s.where.refiners = true else if (!x.is("attention")) return r.refuse("The layers of a picture model are named attention, feed_forward and refiners");
             }
-            try r.about(all.get("pictures"), home);
+            try r.about(all.get("pictures"), before, home);
         }
         /// The settings that only pictures have.
-        fn about(r: *Self, p: Json, home: []const u8) Error!void {
+        fn about(r: *Self, p: Json, before: Json, home: []const u8) Error!void {
             const s = &r.s;
             var b: [4096]u8 = undefined;
             // The studio's file knows; otherwise what the model's own say.
@@ -332,9 +366,10 @@ pub fn Run(comptime Coder: type) type {
             if (!(s.levels.shift > 0 and s.levels.shift <= 100)) return r.refuse("The shift must be above 0 and at most 100");
             if (p.get("levels").there()) s.levels.spread = std.meta.stringToEnum(picture_flow.Levels.Spread, p.get("levels").word()) orelse return r.refuse("This spread of the levels of noise is not known");
             const precision = p.get("precision");
-            if (precision.there() and !precision.is("auto")) s.bits = if (precision.is("4")) .four else if (precision.is("6")) .six else if (precision.is("8")) .eight else if (precision.is("16")) .sixteen else return r.refuse("The model can lie on the card in 4, 6, 8 or 16 bits");
+            if (precision.there() and !precision.is("auto")) s.bits = if (precision.is("file")) .own else if (precision.is("4")) .four else if (precision.is("6")) .six else if (precision.is("8")) .eight else if (precision.is("16")) .sixteen else return r.refuse("The model can lie on the card as its file has it, or in 4, 6, 8 or 16 bits");
             if (p.get("folder").there()) s.folder = try r.keep(p.get("folder"), "The folder of the pictures") else s.folder = r.folder;
             if (p.get("trigger").there()) s.trigger = std.mem.trim(u8, try r.keep(p.get("trigger"), "The trigger"), " \t\r\n");
+            if (!p.get("trigger").there() and before.get("trigger").there()) s.trigger = try r.keep(before.get("trigger"), "The adapter's trigger");
             const side = whole(p, "side", 1024);
             if (picture_rows.Sizes.of(@intCast(side), true) == null) return r.refuse("The side of the pictures must be 64 to 2048 pixels and a multiple of 16");
             const kept = try r.path(&b, "prepared");
@@ -449,7 +484,18 @@ pub fn Run(comptime Coder: type) type {
             } else source.pieces = try r.openPieces(if (is_folder) s.transformer else null);
             r.m = .{ .shape = shape, .pool = r.pool, .scale = @floatCast(s.alpha / @as(f64, @floatFromInt(s.rank))) };
             picture_load.fill(&r.m, &r.memory, &source) catch |e| return r.trouble(e);
-            picture_load.adapters(&r.m, &r.memory, s.rank, random.keyOf(s.seed, &.{40}), s.where) catch |e| return r.trouble(e);
+            if (s.adapter.len == 0) {
+                picture_load.adapters(&r.m, &r.memory, s.rank, random.keyOf(s.seed, &.{40}), s.where) catch |e| return r.trouble(e);
+                return;
+            }
+            gen.weights.file_name = "The adapter";
+            var map = try files.Map.open(s.adapter);
+            defer map.close();
+            const index = safetensors.Index.parse(map.bytes, try r.memory.take(safetensors.TensorInfo, 1024)) catch |e| return r.trouble(gen.weights.wrong("the header: {t}", .{e}));
+            picture_load.finished(&r.m, &r.memory, &index) catch |e| return r.trouble(e);
+            s.rank = r.m.rank;
+            s.alpha = @floatFromInt(s.rank);
+            r.log("info", "It goes on with the adapter as it is: rank {d}, {d} layers. The settings for new adapters are not used, except dropout and LoRA+", .{ s.rank, r.m.params.len / 2 });
         }
         /// One safetensors file, or the numbered ones of diffusers.
         fn openPieces(r: *Self, folder: ?[]const u8) Error![]const safetensors.Index {
@@ -527,7 +573,7 @@ pub fn Run(comptime Coder: type) type {
                 r.png = try r.memory.take(u8, png.maxSize(s.sample.side, s.sample.side));
             }
             var order = try picture_rows.Order.init(&r.memory, s.seed, @intCast(s.lines), p.size_of[0..r.learned]);
-            const total = if (s.epochs) |e| @max(1, @as(u64, @intFromFloat(@ceil(e * @as(f64, @floatFromInt(order.steps.len)) - 1e-6)))) else s.steps;
+            const total = if (s.epochs) |e| @max(1, @as(u64, @intFromFloat(@ceil(e * @as(f64, @floatFromInt(order.steps.len)) - 1e-6)))) else if (s.steps > 0) s.steps else picture_rows.usualSteps(r.learned, s.lines);
             const has_held = p.pictures.len > r.learned and s.evaluate_every > 0;
             const evaluate: u64 = if (has_held) @max(1, @as(u64, @intFromFloat(@round(s.evaluate_every * @as(f64, @floatFromInt(total)))))) else 0;
             if (s.patience > 0 and has_held) {
@@ -731,7 +777,7 @@ pub fn Run(comptime Coder: type) type {
             const words = r.prepared.most_words;
             try m.prepareStart(&r.memory, tokens, words);
             const e = &r.engine;
-            try e.init(&r.memory, m, .{ .tokens = tokens, .words = words, .bits = s.bits orelse .best(m), .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind });
+            try e.init(&r.memory, m, .{ .tokens = tokens, .words = words, .bits = s.bits orelse .own, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind });
             if (s.states_away == .yes or s.states_away == .short and e.d.used > room) {
                 try e.putStatesAway();
                 r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
@@ -786,9 +832,9 @@ pub fn Run(comptime Coder: type) type {
             var f: files.Folder = .{};
             try f.begin(try r.path(&b, "result"), need);
             errdefer f.drop();
-            try files.writeTensors(&f, "pytorch_lora_weights.safetensors", list, try r.memory.take(u8, 4096 + params.len * 200));
+            try files.writeTensors(&f, adapter_file, list, try r.memory.take(u8, 4096 + params.len * 200));
             const s = &r.s;
-            try f.file("about.json", std.fmt.bufPrint(&r.text, "{{\"kind\":\"picture-lora\",\"family\":\"z-image\",\"base\":\"{f}\",\"turbo\":{},\"trigger\":\"{f}\",\"rank\":{d},\"alpha\":{d},\"side\":{d},\"steps\":{d}}}", .{ Escaped{ .text = s.transformer }, s.which == .turbo, Escaped{ .text = s.trigger }, s.rank, s.alpha, s.how.side, r.head.step }) catch return error.PathTooLong);
+            try f.file("about.json", std.fmt.bufPrint(&r.text, "{{\"kind\":\"picture-lora\",\"family\":\"z-image\",\"base\":\"{f}\",\"vae\":\"{f}\",\"text_encoder\":\"{f}\",\"turbo\":{},\"trigger\":\"{f}\",\"rank\":{d},\"alpha\":{d},\"side\":{d},\"steps\":{d}}}", .{ Escaped{ .text = s.transformer }, Escaped{ .text = s.vae }, Escaped{ .text = s.coder }, s.which == .turbo, Escaped{ .text = s.trigger }, s.rank, s.alpha, s.how.side, r.head.step }) catch return error.PathTooLong);
             try f.finish();
         }
     };
@@ -830,6 +876,7 @@ test "a run on pictures: samples, checkpoints, going on, the result's names" {
     const t = std.testing;
     const S = struct {
         const set = "train-picture-run-test";
+        var place: []const u8 = set;
         var pool: Pool = .{};
         var run: Run(Tiny) = undefined;
         var said: [512 << 10]u8 = undefined;
@@ -859,7 +906,7 @@ test "a run on pictures: samples, checkpoints, going on, the result's names" {
         fn rest(_: *anyopaque) void {}
         fn go(from: ?u64) !void {
             n = 0;
-            run = .{ .studio = .{ .context = &pool, .say = say, .ask = ask, .now = now, .judged = judged, .rest = rest }, .pool = &pool, .folder = set, .where = .processor };
+            run = .{ .studio = .{ .context = &pool, .say = say, .ask = ask, .now = now, .judged = judged, .rest = rest }, .pool = &pool, .folder = place, .where = .processor };
             defer run.memory.close();
             run.go(from) catch |e| {
                 std.debug.print("{t}: {s}; {s}; {s}\n", .{ e, run.why, gen.weights.misfit, files.trouble });
@@ -875,7 +922,7 @@ test "a run on pictures: samples, checkpoints, going on, the result's names" {
                 for (0..10) |i| files.removeFolder(std.fmt.bufPrint(&b, set ++ "/{s}/{d}", .{ kind, i }) catch unreachable) catch {};
                 files.removeFolder(std.fmt.bufPrint(&b, set ++ "/{s}", .{kind}) catch unreachable) catch {};
             }
-            for ([_][]const u8{ "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
+            for ([_][]const u8{ "/more/checkpoints/1", "/more/checkpoints", "/more/result", "/more/prepared", "/more", "/result", "/prepared", "/model", "" }) |x| files.removeFolder(std.fmt.bufPrint(&b, set ++ "{s}", .{x}) catch unreachable) catch {};
         }
         /// A folder that is written into another.
         fn folder(name: []const u8) !files.Folder {
@@ -984,4 +1031,31 @@ test "a run on pictures: samples, checkpoints, going on, the result's names" {
     defer S.stop_after = std.math.maxInt(usize);
     try S.go(null);
     try t.expect(S.count("\"stopped\":true,\"result\":\"result\"") == 1 and files.exists(S.set ++ "/checkpoints/1") and files.exists(S.set ++ "/prepared"));
+
+    // Going on with that adapter: a step that moves nothing gives the same
+    // file, whatever the settings say of new adapters.
+    S.stop_after = std.math.maxInt(usize);
+    {
+        var map = try files.Map.open(at);
+        defer map.close();
+        len = map.bytes.len;
+        @memcpy(S.kept[0..len], map.bytes);
+        var f = try S.folder(S.set ++ "/more");
+        try f.file("config.json",
+            \\{"format":"sbai-training","version":1,"model":{"id":"train-picture-run-test/result","adapter":true,"local":true,"vae":"none","text_encoder":"none"},
+            \\"dataset":{"form":"pictures"},"training":{"max_steps":1,"learning_rate":0,"optimizer":"adamw"},"lora":{"lora_rank":8},
+            \\"pictures":{"side":64,"folder":"train-picture-run-test"}}
+        );
+        try f.file("rows.jsonl", "{\"image\":\"b.png\"}\n");
+        try f.finish();
+    }
+    S.place = S.set ++ "/more";
+    defer S.place = S.set;
+    try S.go(null);
+    try t.expect(S.count("rank 4, 21 layers") == 1);
+    {
+        var map = try files.Map.open(S.set ++ "/more/result/pytorch_lora_weights.safetensors");
+        defer map.close();
+        try t.expectEqualSlices(u8, S.kept[0..len], map.bytes);
+    }
 }

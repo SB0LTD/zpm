@@ -1,5 +1,6 @@
 //! The picture model from its file, for the processor: matrices stay in the
-//! file as they are stored, rows are copied. And new adapters for it.
+//! file as they are stored, rows are copied. And adapters for it, new ones or
+//! those of an earlier run.
 //!
 //! A file is a GGUF, or safetensors with the names of diffusers or with those
 //! of the model's makers.
@@ -195,6 +196,44 @@ pub fn adapters(m: *Model, memory: *Memory, rank: usize, key: u64, where: Where)
             n += 2;
         }
     }
+    m.params = params[0..n];
+}
+/// The adapters of a finished file, to go on with: which layers have one, and
+/// of what rank, is what the file says. Their strength is in their numbers.
+pub fn finished(m: *Model, memory: *Memory, file: *const safetensors.Index) Error!void {
+    const wrong = gen.weights.wrong;
+    const params = try memory.take(train.Param(f32), file.tensors.len);
+    var n: usize = 0;
+    var rank: usize = 0;
+    for (m.blocks, 0..) |*b, l| {
+        var start: Name = .{};
+        const at = try blockName(&m.shape, l, &start);
+        for (&b.linear, 0..) |*x, k| {
+            const down_name = try nameOf(memory, at, k, "A");
+            const up_name = try nameOf(memory, at, k, "B");
+            const down = file.view(down_name) orelse continue;
+            const up = file.view(up_name) orelse return wrong("{s} is missing", .{up_name});
+            if (n == 0 and down.info.n_dims == 2) rank = @intCast(down.info.shape[0]);
+            if (rank < 1 or rank > 512) return wrong("{s} has a rank that is not 1 to 512", .{down_name});
+            for ([_]safetensors.TensorView{ down, up }, [_][2]usize{ .{ rank, x.in }, .{ x.out, rank } }, [_][]const u8{ down_name, up_name }, 0..) |t, shape, name, half| {
+                if (t.info.n_dims != 2 or t.info.shape[0] != shape[0] or t.info.shape[1] != shape[1]) return wrong("{s} does not fit the model, or not the other layers' rank", .{name});
+                const size = shape[0] * shape[1];
+                const q = &params[n + half];
+                q.* = .{ .name = name, .rows = shape[0], .cols = shape[1], .w = try memory.take(f32, size), .g = try memory.take(f32, size) };
+                if (half == 1) q.group = .second_factor;
+                for (q.w, 0..) |*w, i| {
+                    w.* = t.floatAt(i) catch return wrong("{s} is of a kind that is not known here", .{name});
+                    if (!std.math.isFinite(w.*)) return wrong("{s} holds numbers that are none", .{name});
+                }
+            }
+            x.a = @intCast(n);
+            x.b = @intCast(n + 1);
+            n += 2;
+        }
+    }
+    if (n == 0 or n != file.tensors.len) return wrong("{d} of its {d} tensors are adapters of this model", .{ n, file.tensors.len });
+    m.rank = rank;
+    m.scale = 1;
     m.params = params[0..n];
 }
 fn nameOf(memory: *Memory, block: []const u8, module: usize, half: []const u8) Error![]const u8 {

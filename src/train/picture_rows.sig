@@ -13,6 +13,14 @@ pub const most_side = 2048;
 /// Pictures more than so many times longer than wide lose their ends.
 const longest_shape = 2;
 
+/// The steps of a run that names none. A picture teaches one level of noise
+/// each time it is seen: 100 times cover them all closely. A few pictures need
+/// some hundred steps nevertheless, and with many the adapter knows what they
+/// share long before each was seen 100 times.
+pub fn usualSteps(pictures: usize, lines: u64) u64 {
+    return @max(1, std.math.clamp(@as(u64, pictures) * 100, 500, 3000) / @max(1, lines));
+}
+
 pub const Size = struct {
     wide: usize,
     high: usize,
@@ -251,6 +259,9 @@ test "pictures: rows, captions and the trigger" {
     try t.expectError(error.NoCaption, r.read(&S.memory, text, "C:/set", ""));
     r = .{};
     try t.expectError(error.NoRows, r.read(&S.memory, "{}\n[]", "C:/set", "sks"));
+}
+test "pictures: the usual number of steps" {
+    for ([_][3]u64{ .{ 2, 1, 500 }, .{ 12, 1, 1200 }, .{ 12, 4, 300 }, .{ 500, 1, 3000 } }) |x| try std.testing.expectEqual(x[2], usualSteps(@intCast(x[0]), x[1]));
 }
 test "pictures: each once in a round, one size a step" {
     const t = std.testing;

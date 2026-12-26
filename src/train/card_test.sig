@@ -80,9 +80,13 @@ pub const Bench = struct {
         try b.means();
         inline for (.{ .{ 8, 4, 2, 70 }, .{ 64, 2, 1, 200 }, .{ 96, 4, 4, 131 }, .{ 128, 3, 1, 150 } }) |c| {
             b.d.used = mark;
-            try b.attention(c[0], c[1], c[2], c[3], false);
+            try b.attention(c[0], c[1], c[2], c[3], false, false);
             b.d.used = mark;
-            try b.attention(c[0], c[1], c[2], c[3], true);
+            try b.attention(c[0], c[1], c[2], c[3], true, false);
+            b.d.used = mark;
+            try b.attention(c[0], c[1], c[2], c[3], false, true);
+            b.d.used = mark;
+            try b.attention(c[0], c[1], c[2], c[3], true, true);
         }
         b.d.used = mark;
         try b.layers();
@@ -156,7 +160,9 @@ pub const Bench = struct {
         try b.compare(@tagName(way), got, old.f, 1e-5);
     }
 
-    fn attention(b: *Bench, comptime size: usize, comptime heads: usize, comptime share: usize, comptime n: usize, all_see: bool) !void {
+    /// `fine`: queries and keys in two parts, with one lane that is large in
+    /// all of them, as real models have.
+    fn attention(b: *Bench, comptime size: usize, comptime heads: usize, comptime share: usize, comptime n: usize, all_see: bool, fine: bool) !void {
         const lanes = if (size <= 64) 64 else 128;
         const groups = heads / share;
         const root = 1 / @sqrt(@as(f64, size));
@@ -173,10 +179,16 @@ pub const Bench = struct {
         var at: [4]u64 = undefined;
         for (&in, &at, [_]usize{ heads, groups, groups, heads }, [_]f64{ 3, 1, 1, 0.01 }, 0..) |*f, *a, count, big, i| {
             f.* = try b.memory.take(f32, count * n * lanes);
-            const h = try b.memory.take(u16, f.len);
+            const two = fine and i < 2;
+            const h = try b.memory.take(u16, f.len * @as(usize, if (two) 2 else 1));
             for (0..count * n) |row| for (0..size) |l| {
-                h[row * lanes + l] = kernels.toBrain(@floatCast((random.unit(10 + i, row * lanes + l) * 2 - 1) * big));
-                f.*[row * lanes + l] = kernels.fromBrain(h[row * lanes + l]);
+                const own = row * lanes + l;
+                const x: f32 = @floatCast((random.unit(10 + i, own) * 2 - 1) * big + @as(f64, if (two and l == 0) 60 else 0));
+                h[own] = kernels.toBrain(x);
+                f.*[own] = kernels.fromBrain(h[own]);
+                if (!two) continue;
+                h[f.len + own] = kernels.toBrain(x - f.*[own]);
+                f.*[own] += kernels.fromBrain(h[f.len + own]);
             };
             a.* = try b.d.take(h.len * 2);
             try b.d.put(a.*, std.mem.sliceAsBytes(h));
@@ -215,7 +227,9 @@ pub const Bench = struct {
             };
             var mean: f64 = 0;
             for (out, 0..) |o, l| mean += o * dy[row + l];
-            about[h * n + t] = .{ log[h * n + t], @floatCast(mean) };
+            // The mean is given wrong, more than rounding makes it; the way
+            // back to queries puts it right.
+            about[h * n + t] = .{ log[h * n + t], @floatCast(mean + 0.003) };
             for (from..end) |c| {
                 const p = score[c] / sum;
                 var pull: f64 = 0;
@@ -234,7 +248,7 @@ pub const Bench = struct {
         try b.d.put(known, std.mem.sliceAsBytes(about));
         const outs = [3]u64{ try b.d.take(n * all * 4), try b.d.take(n * few * 4), try b.d.take(n * few * 4) };
         const blocks = teams.attentionBlocks(heads, n);
-        var a = args(.{ at[0], at[1], at[2], out, logs, if (all_see) 0 else segments }, .{ n, heads, share, size, @intFromBool(all_see) }, .{root});
+        var a = args(.{ at[0], at[1], at[2], out, logs, if (all_see) 0 else segments }, .{ n, heads, share, size, @intFromBool(all_see), @intFromBool(fine) }, .{root});
         try b.d.team(if (lanes == 64) .attend_64 else .attend_128, blocks, 0, a);
         a.p = .{ at[0], at[1], at[2], at[3], known, a.p[5], outs[0], 0 };
         try b.d.team(if (lanes == 64) .queries_back_64 else .queries_back_128, blocks, 0, a);

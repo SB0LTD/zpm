@@ -624,7 +624,7 @@ pub const Engine = struct {
             .keys => if (big) .keys_back_128 else .keys_back_64,
         }, teams.attentionBlocks(heads, n), 64 * n * e.lanes * @as(usize, switch (which) {
             .forward => 2,
-            .queries => 3,
+            .queries => 4,
             .keys => 4 * s.heads / s.groups,
         }), a);
     }
