@@ -9,6 +9,7 @@ const device = @import("device.sig");
 const weights = @import("weights.sig");
 const nn = @import("nn.sig");
 const text = @import("text_encoder.sig");
+const lora = @import("lora.sig");
 const Device = device.Device;
 const Error = nn.Error;
 
@@ -18,6 +19,7 @@ pub const heads = 30;
 pub const lanes = 128;
 pub const main_layers = 30;
 pub const refiners = 2;
+pub const blocks = refiners * 2 + main_layers;
 /// Numbers of a token of the picture: 2 by 2 places of 16 channels.
 pub const patch = 64;
 const time_width = 256;
@@ -63,14 +65,17 @@ const Turned = extern struct {
 
 pub const Transformer = struct {
     pub const Kind = enum { noise, context, main };
-    const count = refiners * 2 + main_layers;
+    const count = blocks;
 
     file: weights.Gguf = .{},
     blocks: [count]Block = undefined,
+    changes: lora.Set = .{},
     /// Where the matrices of the blocks start on the device; they lie in
     /// order, so that the last ones can make room and come back.
     first: u64 = 0,
-    end: u64 = 0,
+    /// Blocks that stay on the device. The others' matrices are sent there
+    /// from the file each time.
+    kept: usize = count,
     loaded: usize = 0,
     x_weight: u64 = 0,
     x_bias: u64 = 0,
@@ -137,10 +142,39 @@ pub const Transformer = struct {
         self.text_pad = try nn.vector(d, try f.tensor("cap_pad_token", &.{ 1, width }));
         self.last_weight = try self.small(d, "final_layer.linear.weight", patch, width);
         self.last_bias = try nn.vector(d, try f.tensor("final_layer.linear.bias", &.{patch}));
-        // The processor uses the file itself.
-        self.first = if (d.card != null) try d.take(self.matrixBytes()) else 0;
-        self.end = if (d.card != null) d.base + d.used else 0;
+        self.first = d.base + d.used;
         self.loaded = 0;
+    }
+    /// Keeps as many blocks as leave `room` free, at most `most`, and gives
+    /// back where the free part starts.
+    pub fn keep(self: *Transformer, d: *const Device, most: usize, room: u64) u64 {
+        // The processor uses the file itself.
+        if (d.card == null) return self.first - d.base;
+        var at = self.first - d.base;
+        self.kept = for (self.blocks[0..most], 0..) |*b, i| {
+            var bytes: u64 = 0;
+            for (b.matrices()) |m| bytes += m.bytes();
+            if (at + bytes + room > d.size) break i;
+            at += bytes;
+        } else most;
+        self.loaded = @min(self.loaded, self.kept);
+        for (self.blocks[self.kept..]) |*b| for (b.matrices()) |m| {
+            m.place = 0;
+        };
+        return at;
+    }
+    /// Looks through the matrices that are not kept.
+    pub fn checkRest(self: *Transformer, pool: anytype) Error!void {
+        for (self.blocks[self.kept..]) |*b| for (b.matrices()) |m| {
+            try m.from.check(pool, "a matrix of the picture model");
+            device.Pages.done(m.from.bytes);
+        };
+    }
+    /// After the parts of `changes` were put on the device.
+    pub fn changed(self: *Transformer) void {
+        for (&self.blocks, 0..) |*b, i| for (b.matrices(), 0..) |m, k| {
+            m.added = self.changes.of(i, k);
+        };
     }
     fn small(self: *Transformer, d: *Device, name: []const u8, outputs: u64, inputs: u64) Error!u64 {
         var m: nn.Matrix = try .open(&self.file, name, outputs, inputs);
@@ -148,17 +182,19 @@ pub const Transformer = struct {
     }
 
     /// Puts the matrices of the next block on the device. False: all are there.
-    pub fn load(self: *Transformer, d: *Device) Error!bool {
-        if (self.loaded == count) return false;
+    /// `checked`: look for damage first.
+    pub fn load(self: *Transformer, d: *Device, checked: bool) Error!bool {
+        if (self.loaded >= self.kept) return false;
         var at = self.first;
         for (self.blocks[0..self.loaded]) |*b| for (b.matrices()) |m| {
             at += m.bytes();
         };
         // The disk works ahead by two blocks.
-        for (self.blocks[self.loaded..@min(count, self.loaded + 3)], 0..) |*b, i| {
+        for (self.blocks[self.loaded..@min(self.kept, self.loaded + 3)], 0..) |*b, i| {
             if (i == 2 or self.loaded == 0) for (b.matrices()) |m| device.Pages.soon(m.from.bytes);
         }
         for (self.blocks[self.loaded].matrices()) |m| {
+            if (checked) try m.from.check(d.pool, "a matrix of the picture model");
             try m.keep(d, at);
             device.Pages.done(m.from.bytes);
             at += m.bytes();
@@ -167,7 +203,7 @@ pub const Transformer = struct {
         return true;
     }
     pub fn part(self: *const Transformer) f32 {
-        return @as(f32, @floatFromInt(self.loaded)) / count;
+        return if (self.kept == 0) 1 else @as(f32, @floatFromInt(self.loaded)) / @as(f32, @floatFromInt(self.kept));
     }
     /// The last blocks' memory is used for something else from `place` on:
     /// `load` brings them back.
@@ -227,11 +263,13 @@ pub const Transformer = struct {
             blocks: []const Block,
             out: *Time,
             in: *const [time_width]f32,
+            changes: *const lora.Set,
             pub fn run(j: *const @This(), i: usize) void {
                 const w = j.blocks[i].turn orelse return;
                 const all: *[4 * width]f32 = @ptrCast(&j.out.blocks[i]);
                 j.blocks[i].turn_bias.?.read(0, all);
                 for (all, 0..) |*y, o| y.* += w.dot(o * time_width, j.in);
+                j.changes.turn(i, j.in, all);
                 const turned = &j.out.blocks[i];
                 for (&turned.scale1) |*x| x.* += 1;
                 for (&turned.scale2) |*x| x.* += 1;
@@ -239,7 +277,7 @@ pub const Transformer = struct {
                 for (&turned.gate2) |*x| x.* = std.math.tanh(x.*);
             }
         };
-        pool.each(count, &Job{ .blocks = &self.blocks, .out = out, .in = &embedded });
+        pool.each(count, &Job{ .blocks = &self.blocks, .out = out, .in = &embedded, .changes = &self.changes });
     }
 
     /// A picture's shape in tokens, and the prompt's.
@@ -260,12 +298,13 @@ pub const Transformer = struct {
     };
 
     /// Memory that `step` needs at most on the card, beside what stays.
-    pub fn stepBytes(d: *const Device, s: Shape) u64 {
+    pub fn stepBytes(self: *const Transformer, d: *const Device, s: Shape) u64 {
         const n: u64 = s.all();
         const kind = device.width(d.operand);
         const attention = n * width * (3 * kind + 12 + kind) + 3 * width * width * kind + n * heads * 4;
         const forward = 3 * hidden * width * kind + @min(n, forward_rows) * nn.forwardBytes(d, width, hidden) + n * 4;
-        return n * width * 4 + @sizeOf(Turned) + width * 4 + @max(attention, forward) + (4 << 20);
+        return n * width * 4 + @sizeOf(Turned) + width * 4 + @max(attention, forward) + (4 << 20) +
+            @as(u64, if (self.changes.part_count != 0) nn.added_room else 0) + @as(u64, if (self.kept < count) hidden * width else 0);
     }
 
     /// Turns for every token: the picture's first, then the prompt's.

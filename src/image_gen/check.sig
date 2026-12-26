@@ -239,7 +239,8 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try transformer.open(opened.memory);
             try transformer.time(&pool, 0, &now);
             try transformer.place(&d);
-            while (try transformer.load(&d)) {}
+            d.used = transformer.keep(&d, gen.transformer.blocks, 0);
+            while (try transformer.load(&d, false)) {}
             std.debug.print("  loaded after {d} ms\n", .{from.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds()});
             const words = try d.take(32 * gen.transformer.width * 4);
             const base = d.used;
@@ -279,7 +280,8 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try transformer.time(&pool, 0, &now);
             if (part == .time) return;
             try transformer.place(&d);
-            while (try transformer.load(&d)) {}
+            d.used = transformer.keep(&d, gen.transformer.blocks, 0);
+            while (try transformer.load(&d, false)) {}
             const words = try d.take(gen.transformer.padded(shape.words) * gen.transformer.width * 4);
             const raw = try d.take(b_buf[0..shape.words * gen.text.width].len * 4);
             try d.put(raw, std.mem.sliceAsBytes(b_buf[0 .. shape.words * gen.text.width]));

@@ -247,6 +247,13 @@ pub const Option = struct {
     usual: f64 = 0,
     choices: List([]const u8, 16) = .{},
     task: ?Task = null,
+    /// For pictures: only in these ways of working; none named means all.
+    workflows: List(Workflow, 8) = .{},
+
+    pub fn fits(o: *const Option, task: Task, flow: Workflow) bool {
+        if (o.task) |only| if (only != task) return false;
+        return task != .image or o.workflows.n == 0 or std.mem.indexOfScalar(Workflow, o.workflows.slice(), flow) != null;
+    }
 };
 
 pub const Model = struct {

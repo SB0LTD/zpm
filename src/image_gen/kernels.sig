@@ -54,7 +54,7 @@ inline fn load(kind: u32, address: u64, i: u32) f32 {
     const x = at(u16, address)[i];
     return if (kind == @intFromEnum(Type.bf16)) fromBrain(x) else fromHalf(x);
 }
-inline fn store(kind: u32, address: u64, i: u32, x: f32) void {
+pub inline fn store(kind: u32, address: u64, i: u32, x: f32) void {
     if (kind == @intFromEnum(Type.f32)) {
         at(f32, address)[i] = x;
     } else at(u16, address)[i] = if (kind == @intFromEnum(Type.bf16)) toBrain(x) else @bitCast(@as(f16, @floatCast(x)));

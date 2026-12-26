@@ -11,6 +11,23 @@ pub fn number(t: Type) u32 {
     return @intFromEnum(t);
 }
 
+/// What a file with changes adds to a matrix: up . down, on the device in
+/// the products' kind, `line` numbers for each output or input.
+pub const Added = struct {
+    block: usize,
+    matrix: usize,
+    /// The matrix's outputs it changes.
+    first: u64,
+    outputs: u64,
+    line: u64,
+    up: u64,
+    down: u64,
+};
+/// Outputs at a time when something is added.
+const added_rows = 1280;
+/// Memory for that, beside the matrix itself.
+pub const added_room = 2 * added_rows * 10240 * 4 + 512;
+
 /// A matrix [outputs][inputs] of a file, kept on the device or sent there
 /// each time it is used.
 pub const Matrix = struct {
@@ -19,6 +36,7 @@ pub const Matrix = struct {
     inputs: u64 = 0,
     /// 0: not on the device.
     place: u64 = 0,
+    added: []const Added = &.{},
 
     pub fn open(file: *const weights.Gguf, name: []const u8, outputs: u64, inputs: u64) Error!Matrix {
         return .{ .from = try file.tensor(name, &.{ outputs, inputs }), .outputs = outputs, .inputs = inputs };
@@ -47,7 +65,29 @@ pub const Matrix = struct {
             raw = try d.take(self.from.bytes.len);
             try d.put(raw, self.from.bytes);
         }
+        if (self.added.len != 0) return self.unpackAdded(d, raw, to);
         try d.run(.unpack, values, .{ .p = .{ raw, to, 0, 0, 0, 0 }, .n = .{ number(self.from.kind), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+    }
+    /// The sums are worked out in f32 and rounded once.
+    fn unpackAdded(self: *const Matrix, d: *Device, raw: u64, to: u64) Error!void {
+        const line = self.inputs;
+        const sum = try d.take(added_rows * line * 4);
+        const more = try d.take(added_rows * line * 4);
+        var row: u64 = 0;
+        while (row < self.outputs) : (row += added_rows) {
+            const end = @min(row + added_rows, self.outputs);
+            const n = (end - row) * line;
+            try d.run(.unpack, n, .{ .p = .{ raw + device.storedBytes(self.from.kind, row * line), sum, 0, 0, 0, 0 }, .n = .{ number(self.from.kind), number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            for (self.added) |a| {
+                const from = @max(row, a.first);
+                const until = @min(end, a.first + a.outputs);
+                if (from >= until) continue;
+                const rows = until - from;
+                try d.multiply(.{ .rows = rows, .inner = a.line, .columns = line, .x = a.up + (from - a.first) * a.line * device.width(d.operand), .w = a.down, .out = more });
+                try d.run(.add, rows * line, .{ .p = .{ sum + (from - row) * line * 4, more, 0, 0, 0, 0 } });
+            }
+            try d.run(.convert, n, .{ .p = .{ sum, to + row * line * device.width(d.operand), 0, 0, 0, 0 }, .n = .{ number(.f32), number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        }
     }
     /// out = x . matrix, x in the products' kind.
     pub fn apply(self: *const Matrix, d: *Device, x: u64, rows: u64, out: u64, out_line: u64) Error!void {

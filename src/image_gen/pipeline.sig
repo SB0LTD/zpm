@@ -7,6 +7,8 @@ const nn = @import("nn.sig");
 const text = @import("text_encoder.sig");
 const transformer = @import("transformer.sig");
 const vae = @import("vae.sig");
+const lora = @import("lora.sig");
+const weights = @import("weights.sig");
 const schedule = @import("schedule.sig");
 const Device = device.Device;
 const Transformer = transformer.Transformer;
@@ -21,6 +23,7 @@ pub const max_side = 2048;
 pub const max_pixels = 2048 * 2048;
 pub const usual_pixels = 1536 * 1024;
 pub const max_steps = 20;
+pub const max_loras = lora.max_files;
 pub const usual_steps = 8;
 const max_places = max_pixels / (vae.factor * vae.factor);
 const max_tokens = max_places / 4;
@@ -32,8 +35,18 @@ const text_room = 320 << 20;
 const small_room = 64 << 20;
 /// Work for the largest picture without giving up matrices for a while.
 const most_work = 2300 << 20;
+/// Work without which no picture is worth beginning, beside matrices.
+const least_work = 1100 << 20;
 /// Left to cuBLAS and to the desktop.
 const spare = 300 << 20;
+
+/// Where the matrices stay between steps.
+pub const Keep = enum {
+    /// On the card as far as they fit.
+    all,
+    /// In the files: takes little of the card and more time.
+    none,
+};
 
 pub const Files = struct { text: []const u8, transformer: []const u8, vae: []const u8 };
 
@@ -145,6 +158,11 @@ pub const Pipeline = struct {
     turned: u64 = 0,
     /// Where work starts.
     work: u64 = 0,
+    /// All of the device's memory; LoRA files take from its end.
+    whole: u64 = 0,
+    how: Keep = .all,
+    /// The files were looked through for damage.
+    checked: bool = false,
 
     ids: [text.max_tokens]u32 = undefined,
     id_count: usize = 0,
@@ -179,39 +197,80 @@ pub const Pipeline = struct {
     pixels: [max_pixels * 3]f32 = undefined,
 
     /// Card memory without which the smallest picture can not be made.
-    pub fn leastBytes(self: *Pipeline) u64 {
-        return self.model.matrixBytes() + small_room + (700 << 20) + spare;
-    }
+    pub const least_bytes = small_room + least_work + spare;
 
     /// Looks at the files and takes the card's memory; `load` does the rest.
-    pub fn open(self: *Pipeline, files: Files, pool: anytype, card: ?*device.Card, memory: []align(4096) u8) Error!void {
+    pub fn open(self: *Pipeline, files: Files, pool: anytype, card: ?*device.Card, memory: []align(4096) u8, how: Keep) Error!void {
         self.id_count = 0;
         self.time_levels = @splat(-1);
         self.time_next = 0;
         self.encoder = .{};
         self.model = .{};
         self.vae = .{};
+        self.how = how;
+        self.checked = false;
+        weights.file_name = "transformer.gguf";
         try self.model.open(files.transformer);
+        weights.file_name = "text_encoder.gguf";
         try self.encoder.open(files.text);
+        weights.file_name = "vae.safetensors";
         try self.vae.open(files.vae);
         if (card) |c| {
             const free = (try c.memory()).free;
-            if (free < self.leastBytes()) return error.OutOfMemory;
-            self.d = try .onCard(pool, c, @min(free - spare, self.model.matrixBytes() + small_room + most_work));
+            if (free < least_bytes) return error.OutOfMemory;
+            self.d = try .onCard(pool, c, @min(free - spare, (if (how == .all) self.model.matrixBytes() else 0) + small_room + most_work));
         } else self.d = .onProcessor(pool, memory);
         errdefer self.d.close();
         self.encoded = try self.d.take(text.max_tokens * text.width * 4);
         self.words = try self.d.take(text.max_tokens * transformer.width * 4);
         self.turned = try self.d.take(max_all * transformer.lanes / 2 * 8);
+        weights.file_name = "transformer.gguf";
         try self.model.place(&self.d);
-        self.work = self.d.used;
+        self.whole = self.d.size;
+        self.settle();
+    }
+    fn settle(self: *Pipeline) void {
+        self.work = self.model.keep(&self.d, if (self.how == .all) transformer.blocks else 0, least_work);
+        self.d.used = self.work;
+    }
+
+    /// The LoRA files to use from now on, in place of those before; `load`
+    /// brings back what had to give way. The files stay open. With an error
+    /// there are none, and `bad` is the one it was about.
+    pub fn change(self: *Pipeline, files: []const []const u8, strengths: []const f32, bad: *usize) lora.Error!void {
+        const set = &self.model.changes;
+        self.time_levels = @splat(-1);
+        self.id_count = 0;
+        errdefer self.unchange();
+        self.unchange();
+        for (files, strengths, 0..) |f, s, i| {
+            bad.* = i;
+            try set.files[i].open(f);
+            set.strengths[i] = s;
+        }
+        set.count = files.len;
+        const bytes = set.bytesOn(&self.d);
+        if (self.d.base + self.whole - self.model.first < bytes + least_work) return error.OutOfMemory;
+        // At the end, where matrices give way first.
+        self.d.size = std.mem.alignBackward(u64, self.whole - bytes, 256);
+        self.settle();
+        try set.place(&self.d, self.d.base + self.d.size, bad);
+        self.model.changed();
+    }
+    fn unchange(self: *Pipeline) void {
+        self.model.changes.count = 0;
+        self.model.changes.part_count = 0;
+        self.model.changed();
+        self.d.size = self.whole;
+        self.settle();
     }
     pub fn close(self: *Pipeline) void {
         self.d.close();
     }
     /// Another part of the matrices. False: all are there.
     pub fn load(self: *Pipeline) Error!bool {
-        const more = try self.model.load(&self.d);
+        weights.file_name = "transformer.gguf";
+        const more = try self.model.load(&self.d, !self.checked);
         if (more) try self.d.breathe();
         return more;
     }
@@ -236,6 +295,15 @@ pub const Pipeline = struct {
     pub fn read(self: *Pipeline, prompt: []const u8) (Error || error{ TooLong, NotText })!bool {
         const t = try self.encoder.tokens(prompt, &self.ids);
         self.id_count = 0;
+        if (!self.checked) {
+            weights.file_name = "text_encoder.gguf";
+            try self.encoder.file.check(self.d.pool);
+            weights.file_name = "transformer.gguf";
+            try self.model.checkRest(self.d.pool);
+            weights.file_name = "vae.safetensors";
+            try self.vae.file.check(self.d.pool);
+            self.checked = true;
+        }
         try self.clear(text_room);
         try self.encoder.run(&self.d, self.ids[0..t.count], self.encoded);
         try self.back();
@@ -264,7 +332,7 @@ pub const Pipeline = struct {
             self.seen.wide = self.across.side;
         }
         self.d.used = self.work;
-        if (self.d.size - self.work < Transformer.stepBytes(&self.d, self.seen)) return error.OutOfMemory;
+        if (self.d.size - self.work < self.model.stepBytes(&self.d, self.seen)) return error.OutOfMemory;
         self.redraws = 0;
         const start = if (wish.source == null) 1 else wish.first orelse schedule.first(wish.strength, @as(u64, wish.wide) * wish.high);
         if (wish.mask != null) {

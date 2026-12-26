@@ -128,6 +128,12 @@ const Map = std.Io.File.MemoryMap;
 const Loaded = struct {
     /// Position in the manifest.
     which: ?usize = null,
+    how: limits.Keep = .all,
+    loras: [limits.max_loras]Map = undefined,
+    lora_count: usize = 0,
+    /// What the run asked for when they were opened.
+    lora_text: [4096]u8 = undefined,
+    lora_len: usize = 0,
     maps: [3]Map = undefined,
     map_count: usize = 0,
     memory: ?[]align(4096) u8 = null,
@@ -154,6 +160,13 @@ const Loaded = struct {
         self.memory = null;
         for (self.maps[0..self.map_count]) |*m| m.destroy(io);
         self.map_count = 0;
+        self.dropLoras();
+    }
+    /// The model no longer uses them.
+    fn dropLoras(self: *Loaded) void {
+        for (self.loras[0..self.lora_count]) |*m| m.destroy(io);
+        self.lora_count = 0;
+        self.lora_len = 0;
     }
 };
 
@@ -174,6 +187,7 @@ const Static = struct {
     var far: [limits.max_pixels]u16 = undefined;
     var options: Options = undefined;
     var option_words: [4096]u8 = undefined;
+    var lora_words: [16 << 10]u8 = undefined;
     var rgba: [limits.max_pixels * 4]u8 = undefined;
     var file: [png.maxSize(limits.max_pixels / limits.min_side, limits.min_side) + limits.max_side * 8]u8 = undefined;
     var message: [320]u8 = undefined;
@@ -191,8 +205,8 @@ fn trouble() void {
 }
 
 /// Also tells what went wrong.
-fn ready(job: *Job, which: usize) !void {
-    if (loaded.which == which) return;
+fn ready(job: *Job, which: usize, how: limits.Keep) !void {
+    if (loaded.which == which and loaded.how == how) return;
     loaded.drop();
     errdefer loaded.drop();
     const from = now();
@@ -221,30 +235,134 @@ fn ready(job: *Job, which: usize) !void {
         loaded.card = true;
         std.debug.print("image_engine: {s}\n", .{Static.card.name});
     }
-    Static.line.open(files, &pool, if (on_processor) null else &Static.card, loaded.memory orelse &.{}) catch |err| switch (err) {
+    Static.line.open(files, &pool, if (on_processor) null else &Static.card, loaded.memory orelse &.{}, how) catch |err| switch (err) {
         error.OutOfMemory => {
             const free = if (on_processor) 0 else (Static.card.memory() catch return job.refuse(.out_of_memory, "There is not enough free memory on the graphics card.")).free;
-            return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "The graphics card has {d:.1} GB of memory free, and this model needs {d:.1} GB. Close what else uses it.", .{ gigabytes(free), gigabytes(Static.line.leastBytes()) }) catch unreachable);
+            return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "The graphics card has {d:.1} GB of memory free, and this model needs {d:.1} GB. Close what else uses it.", .{ gigabytes(free), gigabytes(limits.Pipeline.least_bytes) }) catch unreachable);
         },
         error.Card => {
             trouble();
             return job.refuse(.device_unavailable, "The graphics card can not be used right now.");
         },
-        else => {
-            std.debug.print("image_engine: {t}: {s}\n", .{ err, gen.weights.misfit });
-            return job.refuse(.model_invalid, "The model's files are damaged or of another kind.");
-        },
+        else => return broken(job),
     };
     loaded.line = true;
     Static.line.d.stop = .{ .context = job, .requested = &Job.stop };
     var told: u64 = now();
-    while (try Static.line.load()) {
+    while (Static.line.load() catch |err| return if (err == error.WrongModel) broken(job) else err) {
         if (now() - told < 100 * std.time.ns_per_ms) continue;
         told = now();
         try say(.{ .loading = .{ .fraction = Static.line.loaded() } });
     }
     loaded.which = which;
+    loaded.how = how;
     try say(.{ .ready = .{ .model = m.id, .load_ms = (now() - from) / std.time.ns_per_ms } });
+    if (!on_processor) try say(.{ .note = .{ .id = job.run.id, .text = try whereItIs() } });
+}
+
+fn broken(job: *Job) anyerror {
+    std.debug.print("image_engine: {s}: {s}\n", .{ gen.weights.file_name, gen.weights.misfit });
+    return job.refuse(.model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} is damaged or of another kind. Download it again.", .{gen.weights.file_name}) catch unreachable);
+}
+
+/// What was loaded, how, and where it is.
+fn whereItIs() ![]const u8 {
+    const model = &Static.line.model;
+    const all = gen.transformer.blocks;
+    const kind = switch (model.blocks[all - 1].qkv.from.kind) {
+        .q6_k => "6 bits a weight (Q6_K)",
+        .q8_0 => "8 bits a weight (Q8_0)",
+        .f32 => "32 bits a weight",
+        .f16, .bf16 => "16 bits a weight",
+    };
+    const taken = gigabytes(Static.line.whole);
+    if (model.kept == all) return std.fmt.bufPrint(&Static.message, "Loaded with {s}, all on the graphics card. {d:.1} GB of its memory is set aside.", .{ kind, taken });
+    const why = if (loaded.how == .none) "as chosen" else "as the card has too little free memory";
+    return std.fmt.bufPrint(&Static.message, "Loaded with {s}. {d} of {d} layers stay on the graphics card, {s}; the others are sent there for each step, which takes longer. {d:.1} GB of its memory is set aside.", .{ kind, model.kept, all, why, taken });
+}
+
+const Lora = struct { path: []const u8, strength: f32 };
+
+/// "file.safetensors 0.8; other 1": files with or without a folder, each with
+/// a strength, 1 if none is said.
+fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_loras]Lora, room: []u8) ![]const Lora {
+    var count: usize = 0;
+    var used: usize = 0;
+    var each = std.mem.tokenizeAny(u8, all, ";\r\n");
+    while (each.next()) |raw| {
+        var name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) continue;
+        var strength: f32 = 1;
+        if (std.mem.lastIndexOfAny(u8, name, " \t|")) |cut| if (std.fmt.parseFloat(f32, name[cut + 1 ..])) |x| {
+            strength = x;
+            name = std.mem.trimEnd(u8, name[0..cut], " \t|");
+        } else |_| {};
+        name = std.mem.trim(u8, name, "\"");
+        if (!(strength >= -2 and strength <= 2)) return job.refuse(.unsupported_option, "The strength of a LoRA lies between -2 and 2.");
+        if (strength == 0) continue;
+        if (count == out.len) return job.refuse(.unsupported_option, std.fmt.comptimePrint("At most {d} LoRA files can be used together.", .{limits.max_loras}));
+        const end = if (std.ascii.endsWithIgnoreCase(name, ".safetensors")) "" else ".safetensors";
+        const path = (if (std.fs.path.isAbsolute(name))
+            std.fmt.bufPrint(room[used..], "{s}{s}", .{ name, end })
+        else
+            std.fmt.bufPrint(room[used..], "{s}\\loras\\{s}{s}", .{ folder, name, end })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
+        used += path.len;
+        out[count] = .{ .path = path, .strength = strength };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// The LoRA files the run asks for, unless they are in use already.
+fn changed(job: *Job, m: *const media.Model) !void {
+    const all = Static.options.loras;
+    if (std.mem.eql(u8, all, loaded.lora_text[0..loaded.lora_len])) return;
+    var folder_buf: [4200]u8 = undefined;
+    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&folder_buf, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    var list: [limits.max_loras]Lora = undefined;
+    const loras = try readLoras(job, all, folder, &list, &Static.lora_words);
+    const from = now();
+    const line = &Static.line;
+    var bad: usize = 0;
+    line.change(&.{}, &.{}, &bad) catch unreachable;
+    loaded.dropLoras();
+    // Without them, whatever happens now.
+    errdefer {
+        line.change(&.{}, &.{}, &bad) catch unreachable;
+        loaded.dropLoras();
+    }
+    var bytes: [limits.max_loras][]const u8 = undefined;
+    var strengths: [limits.max_loras]f32 = undefined;
+    for (loras, 0..) |l, i| {
+        loaded.loras[i] = gen.mapFile(io, l.path) catch |err| {
+            std.debug.print("image_engine: {s}: {t}\n", .{ l.path, err });
+            return about(job, .input_invalid, l.path, "can not be opened");
+        };
+        loaded.lora_count += 1;
+        bytes[i] = loaded.loras[i].memory;
+        strengths[i] = l.strength;
+    }
+    line.change(bytes[0..loras.len], strengths[0..loras.len], &bad) catch |err| return switch (err) {
+        error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card for these LoRA files."),
+        error.Damaged => about(job, .input_invalid, loras[bad].path, "is damaged"),
+        error.NotForThis => about(job, .input_invalid, loras[bad].path, "holds nothing for this model: it is no LoRA, or one for another model"),
+        error.OtherKind => about(job, .input_invalid, loras[bad].path, "is of a kind this engine can not use (LoKr, LoHa, DoRA or a very large one)"),
+        else => err,
+    };
+    while (try line.load()) {}
+    if (loras.len != 0) std.debug.print("image_engine: {d} LoRA files in {d} ms, {d} MB, {d} blocks kept\n", .{ loras.len, (now() - from) / std.time.ns_per_ms, (line.whole - line.d.size) >> 20, line.model.kept });
+    for (loras, line.model.changes.files[0..loras.len]) |l, *f| if (f.others != 0) {
+        try say(.{ .note = .{ .id = job.run.id, .text = try std.fmt.bufPrint(&Static.message, "The LoRA {s} also changes parts this engine leaves as they are ({d} of {d} tensors).", .{ short(l.path), f.others, f.all }) } });
+    };
+    @memcpy(loaded.lora_text[0..all.len], all);
+    loaded.lora_len = all.len;
+}
+fn short(path: []const u8) []const u8 {
+    const name = std.fs.path.basename(path);
+    return name[0..@min(name.len, 120)];
+}
+fn about(job: *Job, code: media.Code, path: []const u8, comptime what: []const u8) anyerror {
+    return job.refuse(code, std.fmt.bufPrint(&Static.message, "The LoRA {s} " ++ what ++ ".", .{short(path)}) catch unreachable);
 }
 
 // ── Pictures in ─────────────────────────────────────────────────────────────
@@ -312,6 +430,9 @@ const Options = struct {
     redraw: f64 = 0.4,
     /// `inpaint`: only the marked place, enlarged.
     closer: bool = false,
+    /// Files that change the model a little; see readLoras.
+    loras: []const u8 = "",
+    memory: []const u8 = "",
 };
 /// Whether every member of an object without inner ones is an option; the
 /// parser passes over others.
@@ -331,6 +452,7 @@ fn known(object: []const u8) bool {
     return true;
 }
 const samplers = [_]struct { []const u8, limits.Sampler }{ .{ "Euler", .euler }, .{ "Euler a", .euler_a }, .{ "DPM++ 2M", .dpm_2m } };
+const keeps = [_]struct { []const u8, limits.Keep }{ .{ "Automatic", .all }, .{ "Low", .none } };
 const spreads = [_]struct { []const u8, gen.schedule.Plan.Spread }{ .{ "Even", .even }, .{ "More at both ends", .ends } };
 
 /// The first is the usual one.
@@ -386,6 +508,7 @@ fn work(job: *Job) !void {
     wish.variation = @floatCast(o.variation);
     wish.variation_seed = @intFromFloat(o.variation_seed);
     wish.sampler = choice(samplers, o.sampler) orelse return job.refuse(.unsupported_option, "The model has no such sampler.");
+    const how = choice(keeps, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory.");
     wish.plan = .{ .steps = if (r.steps == 0) limits.usual_steps else r.steps, .shift = @floatCast(o.shift), .spread = choice(spreads, o.schedule) orelse return job.refuse(.unsupported_option, "The model has no such schedule.") };
     if (wish.plan.steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model takes at most {d} steps.", .{limits.max_steps}));
     if (r.count == 0 or r.count > max_count) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This engine makes 1 to {d} pictures at a time.", .{max_count}));
@@ -437,7 +560,11 @@ fn work(job: *Job) !void {
     }
     todo.wish.wide = todo.size.wide;
     todo.wish.high = todo.size.high;
-    try ready(job, which);
+    // A mistake in the list is told before anything is loaded.
+    var loras: [limits.max_loras]Lora = undefined;
+    _ = try readLoras(job, Static.options.loras, "", &loras, &Static.lora_words);
+    try ready(job, which, how);
+    try changed(job, m);
     if (cropped) try say(.{ .note = .{ .id = r.id, .text = "The picture had another shape: its edges were left out." } });
     make(job, &todo) catch |err| switch (err) {
         error.OutOfMemory => {
@@ -450,9 +577,9 @@ fn work(job: *Job) !void {
             return job.refuse(.device_unavailable, "The graphics card stopped working on this picture.");
         },
         error.WrongModel => {
-            std.debug.print("image_engine: {s}\n", .{gen.weights.misfit});
+            const told = broken(job);
             loaded.drop();
-            return job.refuse(.model_invalid, "The model's files are damaged or of another kind.");
+            return told;
         },
         else => return err,
     };

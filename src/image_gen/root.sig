@@ -14,6 +14,7 @@ pub const nn = @import("nn.sig");
 pub const text = @import("text_encoder.sig");
 pub const transformer = @import("transformer.sig");
 pub const vae = @import("vae.sig");
+pub const lora = @import("lora.sig");
 pub const schedule = @import("schedule.sig");
 pub const pipeline = @import("pipeline.sig");
 
@@ -45,5 +46,7 @@ pub fn mapFile(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
 test {
     _ = schedule;
     _ = pipeline;
+    _ = lora;
+    _ = weights;
     _ = @import("tests.sig");
 }
