@@ -291,14 +291,14 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// pg_proc.protrftypes of a routine (CREATE FUNCTION ... TRANSFORM FOR
     /// TYPE): the routine in `target`, the type OIDs in text (4 bytes each).
     routine_transform = 164,
-    // Catalogs lane (round 22): kinds 180 and 181.
+    // Catalogs lane (round 22): kinds 190 and 191.
     /// relpages and reltuples a superuser gave a system catalog: its OID
     /// in `target`, reltuples (float4 bits) in `flags`, relpages in
     /// `grant_flags`. A user relation's are activity.RelationSize.
-    catalog_size = 180,
+    catalog_size = 190,
     /// A pg_depend row a superuser deleted: view `grantee`'s dependency on
     /// column number `sub` of relation `target`.
-    depend_removed = 181,
+    depend_removed = 191,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {

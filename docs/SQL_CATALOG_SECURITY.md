@@ -213,8 +213,8 @@ pg_class.reltuples and relpages, pg_attribute.attoptions set to NULL, and
 deleting a view's dependency on a column from pg_depend (that column can then
 be dropped; the view fails with 42703 when it is read, or 42804 for a changed
 type). Every other write is 42501, as for an ordinary role. Two catalog
-objects keep these changes across a restart: `catalog_size` (180) and
-`depend_removed` (181).
+objects keep these changes across a restart: `catalog_size` (190) and
+`depend_removed` (191).
 
 **Policies (round 22).** pg_policy.polqual and polwithcheck hold
 PostgreSQL's node text for expressions built from operators, AND, OR, NOT,
