@@ -1135,7 +1135,7 @@ pub fn Rows(comptime config: types.Config) type {
                             const domain = self.columnDomain(column);
                             try self.columnRow(schema, table.name.slice(), .{
                                 .name = column.name.slice(),
-                                .position = index + 1,
+                                .position = S.columnNumber(table, index),
                                 .data_type = if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type,
                                 .typmod = column.typmod,
                                 .user_domain = if (domain) |o| .{ .schema = self.namespaceName(o.target), .name = o.name.slice() } else null,
@@ -2804,7 +2804,7 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.columns[0..table.column_count], 1..) |*column, position| {
                             if (!self.seesColumn(table, position - 1)) continue;
                             const element = types.elementData(column.data_type) orelse continue;
-                            try self.elementRow(schema, table.name.slice(), "TABLE", position, element);
+                            try self.elementRow(schema, table.name.slice(), "TABLE", S.columnNumber(table, position - 1), element);
                         }
                     }
                     for (&self.objects().items) |*o| {
@@ -2897,7 +2897,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.seesColumns(table)) continue;
                         for (1..table.column_count + 1) |position| {
                             if (!self.seesColumn(table, position - 1)) continue;
-                            try self.dtdRow(self.namespaceName(table.namespace), table.name.slice(), "TABLE", position);
+                            try self.dtdRow(self.namespaceName(table.namespace), table.name.slice(), "TABLE", S.columnNumber(table, position - 1));
                         }
                     }
                     for (is_domains) |domain| try self.dtdRow("information_schema", IS.domainName(domain), "DOMAIN", 1);
