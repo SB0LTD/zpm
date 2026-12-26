@@ -27,6 +27,9 @@ var requests = std.atomic.Value(u32).init(0);
 
 fn handler(_: *support.Server, c: *support.Conn) void {
     const n = requests.fetchAdd(1, .acq_rel);
+    const to = c.target();
+    asked_len = @min(to.len, asked.len);
+    @memcpy(asked[0..asked_len], to[0..asked_len]);
     const at: usize = @intCast(c.rangeStart() orelse 0);
     lowest.store(at, .release);
     const left = body[at..];
@@ -91,6 +94,10 @@ fn giveToken(_: ?*anyopaque, out: *secrets.Secret) bool {
     out.len = token.len;
     return true;
 }
+
+/// The path the server was asked for last.
+var asked: [200]u8 = undefined;
+var asked_len: usize = 0;
 
 const quick: downloads.Options = .{ .backoff_ms = 10, .backoff_max_ms = 40, .attempts = 4, .reserve = 1 << 20, .idle_ms = 400, .token_fn = giveToken };
 
@@ -429,6 +436,20 @@ test "downloads: existing files, replacing, shared files, speed limit" {
     try manager.unpause(id2);
     _ = try await(id2, .done);
     try expectWhole("old.gguf");
+    // A file that gets another name here; the name is known after a restart.
+    reset(.slow);
+    {
+        var address: [64]u8 = undefined;
+        var folder: [sys.path_max]u8 = undefined;
+        var one: downloads.JobSpec = .{ .url_prefix = server.url(&address, "/x/"), .folder = temp.sub(&folder, "models"), .from = "vae/its name.bin", .files = &.{.{ .path = "own.bin", .size = body.len, .digest = .{ .sha256 = sha } }} };
+        const named = try manager.add(one, null);
+        try restart();
+        _ = try await(named, .done);
+        try expectWhole("own.bin");
+        try testing.expect(std.mem.endsWith(u8, asked[0..asked_len], "/x/vae/its%20name.bin"));
+        one.from = "../x";
+        try testing.expectError(error.UnsafePath, manager.add(one, null));
+    }
     // Two jobs with a file in common fetch it once.
     reset(.slow);
     var url: [64]u8 = undefined;

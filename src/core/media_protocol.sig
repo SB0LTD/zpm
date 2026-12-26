@@ -102,6 +102,9 @@ pub const Run = struct {
     preview: bool = false,
     /// Values for the manifest's own options: {"id":value}.
     options: shape.Raw = .{},
+    /// Only read the model into memory; there is nothing to make. Sent to
+    /// engines whose manifest says `loads`.
+    load_only: bool = false,
 };
 
 pub const Request = union(enum) { run: *const Run, cancel: u64, quit };
@@ -321,6 +324,8 @@ pub const Manifest = struct {
     /// A file in the manifest's own folder.
     program: []const u8 = "",
     args: List([]const u8, 16) = .{},
+    /// It knows `Run.load_only`.
+    loads: bool = false,
     models: List(Model, 16) = .{},
 
     /// Null: usable. Otherwise what is wrong with it.

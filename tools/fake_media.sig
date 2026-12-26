@@ -270,7 +270,7 @@ fn work() !void {
         const from = host.nowNs();
         try load(S.r.model);
         var cancelled = false;
-        run(&S.r) catch |err| switch (err) {
+        if (!S.r.load_only) run(&S.r) catch |err| switch (err) {
             error.Told => continue,
             error.Stopped => cancelled = true,
             else => return err,

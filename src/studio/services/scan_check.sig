@@ -12,7 +12,7 @@ var arena_buf: [1024 * 1024]u8 = undefined;
 pub fn main() !void {
     var arena: text.Arena = .{ .buf = &arena_buf };
     var buf: [6]inventory.Root = undefined;
-    const roots = try inventory.defaultRoots(&buf, &arena);
+    const roots = try inventory.defaultRoots(&buf, &arena, null);
     const t0 = sys.monotonicMs();
     const got = try scanner.scan(roots, &rows, &arena, null);
     std.debug.print("{d} models in {d} ms\n", .{ got.len, sys.monotonicMs() - t0 });

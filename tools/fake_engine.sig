@@ -4,6 +4,7 @@
 //!
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
+//!               [--tools 0]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -27,7 +28,7 @@
 //! some in the last user message, the plain answer begins with a line for
 //! each, "Picture 1: PNG, 640 x 480.", and a file that is missing or no
 //! picture is refused with the real codes. --vision 0 plays an engine that
-//! has no eyes.
+//! has no eyes, --tools 0 one whose model can not use tools.
 //!
 //! Scenarios, about the process itself:
 //!
@@ -336,6 +337,7 @@ const Options = struct {
     context: u32 = 4096,
     load_ms: u32 = 0,
     vision: bool = true,
+    tools: bool = true,
 };
 
 fn wrong(message: []const u8) noreturn {
@@ -362,7 +364,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -371,6 +373,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--load-ms" => options.load_ms = number orelse wrong("--load-ms takes a number"),
             .@"--token-ms" => backend.token_ms = number orelse wrong("--token-ms takes a number"),
             .@"--vision" => options.vision = (number orelse wrong("--vision takes 0 or 1")) != 0,
+            .@"--tools" => options.tools = (number orelse wrong("--tools takes 0 or 1")) != 0,
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
@@ -405,7 +408,7 @@ pub fn main(init: std.process.Init) !u8 {
             else => {},
         };
     }
-    server.init(&backend, &codec, &streams, .{ .model = options.model, .context = options.context, .load_ms = options.load_ms, .dialect = .qwen4 }) catch wrong("--context is too long");
+    server.init(&backend, &codec, &streams, .{ .model = options.model, .context = options.context, .load_ms = options.load_ms, .dialect = .qwen4, .tools = options.tools }) catch wrong("--context is too long");
     const ready: protocol.Event = .{ .ready = .{ .model = options.model, .context = options.context, .load_ms = options.load_ms, .features = .{} } };
     switch (options.scenario) {
         .garbage => try streams.write("Loading CUDA...\n{\"ev\":\"delta\",\"id\":1}\n{\"ev\":\"news\"}\n\xff\xfe\n"),

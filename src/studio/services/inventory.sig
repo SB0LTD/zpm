@@ -76,16 +76,17 @@ pub const Error = error{
 const max_depth = 8;
 
 /// The places other programs keep models in; only those that exist. `out`
-/// gets the paths' text.
-pub fn defaultRoots(rows: *[6]Root, arena: *text.Arena) error{TextFull}![]Root {
+/// gets the paths' text. With `person`, a folder of a user, only what is in
+/// it: for tests, which never look at the real one.
+pub fn defaultRoots(rows: *[6]Root, arena: *text.Arena, person: ?[]const u8) error{TextFull}![]Root {
     var n: usize = 0;
     var home_buf: [sys.path_max]u8 = undefined;
-    const home = sys.env("USERPROFILE", &home_buf);
+    const home = person orelse sys.env("USERPROFILE", &home_buf);
     var a: [sys.path_max]u8 = undefined;
     var b: [sys.path_max]u8 = undefined;
-    const hub: ?[]const u8 = sys.env("HF_HUB_CACHE", &a) orelse if (sys.env("HF_HOME", &b)) |h| sys.join(&a, h, "hub") catch null else null;
+    const hub: ?[]const u8 = if (person != null) null else sys.env("HF_HUB_CACHE", &a) orelse if (sys.env("HF_HOME", &b)) |h| sys.join(&a, h, "hub") catch null else null;
     if (hub) |h| try addRoot(rows, &n, arena, h, .hugging_face);
-    if (sys.env("OLLAMA_MODELS", &a)) |o| try addRoot(rows, &n, arena, o, .ollama);
+    if (person == null) if (sys.env("OLLAMA_MODELS", &a)) |o| try addRoot(rows, &n, arena, o, .ollama);
     if (home) |h| {
         for ([_]struct { []const u8, Source }{
             .{ ".cache\\huggingface\\hub", .hugging_face },

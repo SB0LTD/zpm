@@ -520,6 +520,13 @@ fn work(job: *Job) !void {
     } else return job.refuse(.unsupported_option, "This engine has no such model.");
     const m = &Static.manifest.models.items[which];
     if (r.task != .image or !m.can(.image) or !m.does(r.workflow)) return job.refuse(.unsupported_option, "This model can not do this.");
+    if (r.load_only) {
+        const o = &Static.options;
+        o.* = .{};
+        var room: media.Room = .{ .buf = &Static.option_words };
+        if (r.options.json.len != 0) media.shape.parse(Options, o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
+        return ready(job, which, choice(keeps, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory."));
+    }
     // Everything that can be wrong with the run first: loading takes time.
     if (std.mem.trim(u8, r.negative, " \r\n\t").len != 0) return job.refuse(.unsupported_option, "This model does not take words for what to leave out.");
     if (r.guidance) |g| if (g != 0) return job.refuse(.unsupported_option, "This model has no guidance setting.");

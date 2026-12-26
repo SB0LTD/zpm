@@ -210,6 +210,15 @@ fn steer(ui: *Ui, me: ui_mod.Id, pop: ui_mod.Id, st: *Combo) bool {
     return ui.press(me, .enter) or ui.press(me, .pad_enter);
 }
 
+/// Escape in the field of a list closes the list, and what was typed goes. It
+/// is used up only when there was something to leave.
+fn leave(ui: *Ui, me: ui_mod.Id, pop: ui_mod.Id, typed: bool) bool {
+    const open = ui.isOpen(pop);
+    if (!(open or typed) or !ui.press(me, .escape)) return false;
+    if (open) ui.closeOverlay(pop);
+    return true;
+}
+
 /// A text field that searches `choices` as you type. `value.*` is the chosen
 /// entry or null. True when it changed (with `free`: or the text did).
 pub fn combobox(ui: *Ui, rect: Rect, key: []const u8, st: *Combo, choices: []const Choice, value: *?usize, o: SelectOptions) bool {
@@ -223,7 +232,8 @@ pub fn combobox(ui: *Ui, rect: Rect, key: []const u8, st: *Combo, choices: []con
         value.* = null;
     };
     const chosen: []const u8 = if (value.*) |v| choices[v].label else "";
-    if (ui.focus != me and !o.free) {
+    const back = leave(ui, me, pop, st.typed and !o.free);
+    if ((ui.focus != me or back) and !o.free) {
         // What was typed and not chosen goes.
         if (st.typed or !std.mem.eql(u8, st.query.text(), chosen)) {
             if (!st.query.set(chosen)) ui.fail(error.ElementsFull);
@@ -286,6 +296,7 @@ pub fn multiSelect(ui: *Ui, rect: Rect, key: []const u8, st: *Combo, choices: []
             changed = true;
         }
     }
+    if (leave(ui, me, pop, st.query.st.len > 0)) st.query.clear();
     const need = fieldWidth(ui);
     if (flow.area.w - flow.x < need) {
         flow.x = 0;

@@ -107,6 +107,8 @@ pub const JobSpec = struct {
     /// Replace files that exist with other contents. The old ones stay in
     /// place until the new ones are complete and checked.
     replace: bool = false,
+    /// With one file: its path on the server, when it gets another name here.
+    from: []const u8 = "",
     files: []const FileSpec,
 };
 
@@ -279,6 +281,8 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             label_len: u16 = 0,
             tag_buf: [512]u8 = undefined,
             tag_len: u16 = 0,
+            from_buf: [max_path]u8 = undefined,
+            from_len: u16 = 0,
             space_checked: bool = false,
             // Speed.
             received: u64 = 0,
@@ -429,6 +433,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             var full: [sys.path_max]u8 = undefined;
             const folder = std.mem.trimEnd(u8, sys.fullPath(spec.folder, &full) catch return error.DiskFailed, "\\/");
             if (folder.len < 3) return error.UnsafePath;
+            if (spec.from.len != 0 and (spec.files.len != 1 or !safePath(spec.from))) return error.UnsafePath;
             if (spec.url_prefix.len > 1024 or folder.len > 512 or spec.label.len > 200 or spec.tag.len > 512) return error.TooLong;
             for (spec.files, 0..) |f, i| {
                 if (!safePath(f.path)) return error.UnsafePath;
@@ -460,7 +465,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             const j = &self.jobs[slot];
             j.* = .{ .used = true, .id = sys.randomU64() | 1, .order = self.next_order, .authorize = spec.authorize, .replace = spec.replace, .created_ms = sys.unixMs(), .space_checked = true };
             self.next_order += 1;
-            inline for (.{ .{ "url", spec.url_prefix }, .{ "folder", folder }, .{ "label", spec.label }, .{ "tag", spec.tag } }) |x| {
+            inline for (.{ .{ "url", spec.url_prefix }, .{ "folder", folder }, .{ "label", spec.label }, .{ "tag", spec.tag }, .{ "from", spec.from } }) |x| {
                 @memcpy(@field(j, x[0] ++ "_buf")[0..x[1].len], x[1]);
                 @field(j, x[0] ++ "_len") = @intCast(x[1].len);
             }
@@ -789,6 +794,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             std.mem.writeInt(u32, self.record[count_at..][0..4], count, .little);
             // (records of before end here)
             b.int(u8, if (j.method) |m| @backingInt(m) + 1 else 0);
+            b.str(j.from_buf[0..j.from_len]);
             var key: [32]u8 = undefined;
             self.store.put(.download, jobKey(j.id, &key), self.record[0..b.n]) catch return error.StoreFailed;
         }
@@ -864,6 +870,12 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
                 3 => .automatic,
                 else => null,
             };
+            const from = b.takeStr() orelse "";
+            if (from.len != 0) {
+                if (count != 1 or !safePath(from)) return false;
+                @memcpy(j.from_buf[0..from.len], from);
+                j.from_len = @intCast(from.len);
+            }
             return count > 0;
         }
 
@@ -1219,7 +1231,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
         fn request(self: *Self, lane: *Lane, j: *const Job, f: *const File) ?Failure {
             var b: text.Builder = .{ .buf = &lane.url };
             b.put(j.url()) catch return .unsafe_path;
-            b.encoded(f.path(), true) catch return .unsafe_path;
+            b.encoded(if (j.from_len != 0) j.from_buf[0..j.from_len] else f.path(), true) catch return .unsafe_path;
             defer lane.secret.wipe();
             const have_token = j.authorize and self.options.token_fn != null and self.options.token_fn.?(self.options.token_ctx, &lane.secret);
             lane.skip = 0;

@@ -725,7 +725,11 @@ test "a combobox finds by typing; leaving it forgets what was not chosen" {
     try expect(role(.option) == null);
     try key(.enter);
     try equal(@as(?usize, 4), Choose.found);
+    // Escape closes the list and brings the chosen one back; the field stays.
     try key(.escape);
+    try string("Sweet cherry", Choose.combo.query.text());
+    try focused("combo/field/text");
+    try typed("x");
     try key(.tab);
     try string("Sweet cherry", Choose.combo.query.text());
     try click("combo/field/clear");
@@ -751,7 +755,9 @@ test "several choices as chips: add by typing, take off by cross and Backspace" 
     try equal(@as(?bool, true), (try get("many/options/0")).checked);
     try key(.backspace);
     try expect(!Choose.set[1] and Choose.set[0]);
+    try typed("zz");
     try key(.escape);
+    try string("", Choose.many.query.text());
     try click("many/chip-0");
     try expect(!Choose.set[0]);
 }

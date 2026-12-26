@@ -1008,6 +1008,12 @@ pub const Window = struct {
             w32.WM_GETMINMAXINFO => {
                 const m: *w32.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lp)));
                 m.ptMinTrackSize = .{ .x = px(w.options.min_width * w.scale), .y = px(w.options.min_height * w.scale) };
+                // On a small screen with a large scale it still fits.
+                var info = w32.MONITORINFO{};
+                if (w32.GetMonitorInfoW(w32.MonitorFromWindow(w.hwnd, w32.MONITOR_DEFAULTTONEAREST), &info) != 0) {
+                    m.ptMinTrackSize.x = @min(m.ptMinTrackSize.x, info.rcWork.right - info.rcWork.left);
+                    m.ptMinTrackSize.y = @min(m.ptMinTrackSize.y, info.rcWork.bottom - info.rcWork.top);
+                }
                 return 0;
             },
             w32.WM_SIZE => {
