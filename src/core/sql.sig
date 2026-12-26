@@ -4757,6 +4757,9 @@ pub fn Database(comptime config: Config) type {
         /// Streamed SQL cursors, parallel to cursors.slots (CursorStream).
         cursor_streams: [config.cursors]CursorStream = @splat(.{}),
         cursor_streams_open: u16 = 0,
+        /// The index a running REINDEX rebuilds, or the table when it
+        /// rebuilds every index of one (droppedIndexInUse; 0: none).
+        reindexing: u32 = 0,
         cursor_stream_serial: u64 = 0,
         /// DECLARE: the stream its query may start (runBoundSelect).
         cursor_stream_capture: ?*CursorStream = null,
@@ -7697,6 +7700,7 @@ pub fn Database(comptime config: Config) type {
                 .legacy_attribute_options => |options| blk: {
                     try self.lockTable(slot, options.table, .share_update_exclusive);
                     if (options.validation) |err| return err;
+                    if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
                     break :blk 0;
                 },
                 .alter_sequence => |*alter| blk: {
@@ -11990,6 +11994,14 @@ pub fn Database(comptime config: Config) type {
                         gone = true;
                     }
                     if (!gone) continue;
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, index, snap);
+                    continue;
+                }
+                // So does what an index keeps outside its definition.
+                if (o.kind == .relation_state and o.target != source.oid and O.visible(o, snap) and o.xmax.epoch == 0) {
+                    if (!tablePartOid(source, o.target)) continue;
+                    if (kept) |table| if (tablePartOid(table, o.target)) continue;
                     try self.reserveWrites(slot, 1);
                     self.objectDelete(slot, index, snap);
                     continue;
@@ -33422,9 +33434,87 @@ pub fn Database(comptime config: Config) type {
             return size_block + sizeBlocks(rows * (16 + 8 * @as(u64, keys)));
         }
 
+        /// Whether any relation has a file number other than its OID.
+        fn refiled(self: *const Self, snap: Snapshot) bool {
+            for (&self.catalog_objects.items) |*o| if (CO.relationFile(o.kind, o.grantee) and O.visible(o, snap)) return true;
+            return false;
+        }
+
+        /// The file number REINDEX gave relation `oid` (`part` 1, 2: its
+        /// TOAST table's and that one's index's), 0 when it has its OID.
+        fn fileNumber(self: *const Self, oid: u32, part: i32, snap: Snapshot) u32 {
+            const key: O.Object = .{ .kind = .relation_state, .target = oid, .sub = part };
+            return self.catalog_objects.items[self.catalog_objects.findKey(&key, snap) orelse return 0].flags;
+        }
+
+        /// ATExecSetStatistics of an index's expression column: the target
+        /// ANALYZE keeps it (-1: the default, no row).
+        noinline fn setIndexTarget(self: *Self, slot: u16, oid: u32, attnum: u16, value: i32, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .relation_state, .target = oid, .grantee = attnum };
+            if (value > 10000) self.notice(.warning).state("22023").message("lowering statistics target to {d}", .{@as(u32, 10000)}).send();
+            if (value >= 0) object.flags = @intCast(@min(value, 10000));
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .relation_state or o.target != oid or o.grantee != attnum) continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+            }
+            const existing = self.catalog_objects.findKey(&object, snap);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (value >= 0) _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
+        /// pg_attribute.attstattarget of an index's column (null: default).
+        fn indexTarget(self: *const Self, oid: u32, attnum: usize, snap: Snapshot) ?u32 {
+            const key: O.Object = .{ .kind = .relation_state, .target = oid, .grantee = @intCast(attnum) };
+            return self.catalog_objects.items[self.catalog_objects.findKey(&key, snap) orelse return null].flags;
+        }
+
+        /// RelationSetNewRelfilenumber: relation `oid` (`part` as in
+        /// fileNumber) has a new file, numbered from the OID counter. A
+        /// store without room for another catalog object keeps the number.
+        fn newRelationFile(self: *Self, slot: u16, oid: u32, part: i32, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .relation_state, .target = oid, .sub = part };
+            var latest = self.ownWritesSnapshot(slot, snap);
+            latest.csn = self.csn;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .relation_state or o.target != oid or o.grantee != 0 or o.sub != part) continue;
+                if (O.pendingOf(o, latest)) |other| return self.objectPark(slot, other);
+            }
+            const existing = self.catalog_objects.findKey(&object, latest);
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
+            object.flags = change_log.first_oid + self.oid_counter;
+            try self.reserveWrites(slot, 2);
+            _ = self.allocateObject() catch |err| return if (err == error.TableCapacity) {} else err;
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &object, false, snap);
+            self.oid_counter += 1;
+        }
+
         /// pg_relation_filenode / RelidByRelfilenumber: a relation with
-        /// storage keeps its OID as its file number (pg_class.relfilenode).
+        /// storage has its OID as its file number (pg_class.relfilenode)
+        /// until REINDEX gives it another.
         fn relationFilenode(self: *const Self, kind: value_module.SizeKind, oid: u32) ?i64 {
+            const snap = self.seq_snap;
+            if (kind == .filenode) {
+                const of: struct { oid: u32, part: i32 } = if (toast.relationOfToastIndex(oid)) |table| .{ .oid = table, .part = 2 } else if (toast.relationOfToast(oid)) |table| .{ .oid = table, .part = 1 } else .{ .oid = oid, .part = 0 };
+                _ = self.filedRelation(kind, oid) orelse return null;
+                const number = self.fileNumber(of.oid, of.part, snap);
+                return if (number != 0) number else oid;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (!CO.relationFile(o.kind, o.grantee) or o.flags != oid or !O.visible(o, snap)) continue;
+                return self.filedRelation(kind, switch (o.sub) {
+                    1 => toast.toastOf(o.target),
+                    2 => toast.toastIndexOf(o.target),
+                    else => o.target,
+                });
+            }
+            const found = self.filedRelation(kind, oid) orelse return null;
+            return if (self.relationFilenode(.filenode, oid) == oid) found else null;
+        }
+
+        /// `oid` when it is a relation with storage.
+        fn filedRelation(self: *const Self, kind: value_module.SizeKind, oid: u32) ?i64 {
             if (toast.derived(oid)) {
                 var name: Name = .{};
                 _ = self.toastIdentity(oid, &name) orelse return null;
@@ -33823,6 +33913,8 @@ pub fn Database(comptime config: Config) type {
             reloptions: Cell = .null_value,
             /// reltoastrelid: the derived TOAST table (toast.sig; 0: none).
             toast: u32 = 0,
+            /// relfilenode (0: the relation's own OID).
+            file: u32 = 0,
             /// relpages and reltuples of a table (activity.RelationSize).
             size: activity.RelationSize = .{},
         };
@@ -33850,10 +33942,11 @@ pub fn Database(comptime config: Config) type {
                 intCell(switch (kind) { 'i' => if (access == catalog_module.hash_access_method) 6 else 1, 'S' => 1, else => properties.size.pages }),
                 .{ .float4 = switch (kind) { 'i' => 0, 'S' => 1, else => properties.size.tuples } },
                 intCell(0), intCell(0), intCell(0), intCell(0),
-                // relfilenode: a relation with storage keeps its own OID as
-                // its file number; views, partitioned tables and indexes
-                // and composite types have none.
-                intCell(switch (kind) { 'r', 'i', 'S', 'm', 't' => oid, else => 0 }),
+                // relfilenode: a relation with storage has its own OID as
+                // its file number until REINDEX gives it another; views,
+                // partitioned tables and indexes and composite types have
+                // none.
+                intCell(switch (kind) { 'r', 'i', 'S', 'm', 't' => if (properties.file != 0) properties.file else oid, else => 0 }),
                 properties.acl, properties.reloptions,
             });
         }
@@ -34020,6 +34113,8 @@ pub fn Database(comptime config: Config) type {
             options: Cell = .null_value,
             /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
             storage: u8 = 0,
+            /// attstattarget (null: the default).
+            target: ?u32 = null,
         };
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
@@ -34043,7 +34138,7 @@ pub fn Database(comptime config: Config) type {
                 boolCell(metadata.not_null), boolCell(false), .{ .pg_internal_char = metadata.identity },
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
-                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
+                .{ .pg_internal_char = info.alignment }, if (metadata.target) |statistics| intCell(statistics) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
                 boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
@@ -34117,14 +34212,16 @@ pub fn Database(comptime config: Config) type {
         /// (toast.sig): relkind 't' with chunk_id, chunk_seq, chunk_data,
         /// and a unique btree index on the first two, persistence and
         /// owner as the table's.
-        noinline fn toastClassRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, class: ClassProperties) Error!void {
+        noinline fn toastClassRows(self: *const Self, sink: *X.RowSink, table: *const S.Table, class: ClassProperties, files: [2]u32) Error!void {
             const namespace = self.toastNamespace(table.namespace);
             var name: [32]u8 = undefined;
             try classRow(sink, class.toast, toast.toastName(&name, table.oid), namespace, 't', 3, .{
                 .has_index = true, .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
+                .file = files[0],
             });
             var index_name: [40]u8 = undefined;
             try classRow(sink, toast.toastIndexOf(table.oid), toast.toastIndexName(&index_name, table.oid), namespace, 'i', 2, .{
+                .file = files[1],
                 .owner = class.owner, .temporary = class.temporary, .unlogged = class.unlogged,
             });
         }
@@ -34606,8 +34703,11 @@ pub fn Database(comptime config: Config) type {
             data_type: DataType,
             collation: u32,
             inherited: bool = false,
-            /// The statistics target (SET STATISTICS stores none).
+            /// The statistics target (SET STATISTICS stores an index's only).
             target: usize = column_statistics.default_target,
+            /// An index's expression: the index and the expression's place.
+            index: ?*const S.Index = null,
+            element: usize = 0,
             method: column_statistics.Method,
         };
 
@@ -34649,11 +34749,49 @@ pub fn Database(comptime config: Config) type {
                     item.inherited = true;
                     if (member_count > 1) try self.tableStatistics(&item, members[0..member_count], snapshot, view, sink);
                 }
+                if (table.relkind != 'p' and (view != .pg_stats or self.catalog_objects.ownsTable(role, table.oid, snapshot))) {
+                    const scope = self.catalogScope(session_values, snapshot, pool);
+                    for (table.indexes[0..table.index_count]) |*index| try self.expressionStatistics(&scope, table, index, members[0..1], snapshot, view, sink);
+                }
             }
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.view == .pg_statistic or relation.view == .pg_largeobject) continue;
                 if (view == .pg_stats and !self.catalogReadable(relation.view, role, snapshot)) continue;
                 try self.catalogStatistics(session_values, relation.view, relation.oid, snapshot, pool, view, sink);
+            }
+        }
+
+        /// The rows of an index's expressions (compute_index_stats): of an
+        /// index whose expressions are compiled, over the rows its
+        /// predicate, if any and compiled too, lets in.
+        noinline fn expressionStatistics(self: *const Self, scope: *const CatalogScope, table: *const S.Table, index: *const S.Index, members: []const usize, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            if (index.expressions.len == 0 or index.invalid() or !index.ordersExpressions()) return;
+            if (index.predicate.len != 0 and !index.program.has_predicate) return;
+            var expressions: []const u8 = index.expressions.slice();
+            var names: [config.columns]Name = undefined;
+            var element: usize = 0;
+            for (index.keyColumns(), 0..) |column, position| {
+                const key = self.indexKey(scope, table, column, &expressions);
+                names[position] = if (key.attribute) |attribute| table.columns[attribute].name else indexExpressionName(scope, key.expression, names[0..position]);
+                if (column != S.expression_key) continue;
+                defer element += 1;
+                if (key.attribute != null) continue;
+                const wanted = self.indexTarget(index.oid, position + 1, snapshot) orelse column_statistics.default_target;
+                if (wanted == 0) continue;
+                const item: StatColumn = .{
+                    .relation = index.oid,
+                    .namespace = table.namespace,
+                    .table = index.name.slice(),
+                    .name = names[position].slice(),
+                    .attnum = position + 1,
+                    .data_type = key.data_type,
+                    .collation = key.collation,
+                    .method = column_statistics.methodOf(types.typeOfData(key.data_type)),
+                    .target = wanted,
+                    .index = index,
+                    .element = element,
+                };
+                try self.tableStatistics(&item, members, snapshot, view, sink);
             }
         }
 
@@ -34706,16 +34844,24 @@ pub fn Database(comptime config: Config) type {
                 if (table.relkind == 'p') continue;
                 const column = for (table.columns[0..table.column_count], 0..) |*candidate, index| {
                     if (std.mem.eql(u8, candidate.name.slice(), item.name)) break index;
-                } else continue;
+                } else if (item.index != null) 0 else continue;
                 for (0..table.row_high) |row| {
                     if (row & 1023 == 0) try sink.query.session.checkpoint();
                     const version = S.visibleAt(table, row, snapshot) orelse continue;
                     if (!sampler.take()) continue;
                     const cells = S.versionValues(table, version, &row_scratch);
+                    if (item.index) |index| {
+                        if (index.predicate.len != 0 and !(S.Keys.predicateHolds(&index.program, cells) catch false)) continue;
+                        var computed: [S.Keys.element_capacity]Cell = undefined;
+                        if (item.element >= (S.expressionValues(index, cells, &computed) catch continue)) return;
+                        try sampleCell(&sample, &computed[item.element], values, &kept, sink);
+                        continue;
+                    }
                     try sampleCell(&sample, if (column < cells.len) &cells[column] else &.null_value, values, &kept, sink);
                 }
             }
             sample.values = values[0..kept];
+            if (item.index != null and sample.rows == 0) return;
             try self.statisticsRow(item, &sample, view, sink);
         }
 
@@ -35488,6 +35634,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn relationSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink, relations: []const K.Found) Error!void {
             const scope = self.catalogScope(session_values, snapshot, pool);
             const include_class_acl = view == .pg_class and sink.referencesColumn(catalog_module.pg_class_acl_column);
+            const include_files = view == .pg_class and sink.referencesColumn(catalog_module.pg_class_filenode_column) and self.refiled(snapshot);
             for (relations) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
@@ -35515,8 +35662,10 @@ pub fn Database(comptime config: Config) type {
                         var class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
                         const kept = &self.table_stats[found.slot];
                         if (kept.oid == table.oid) class.size = kept.sizeFor(snapshot.slot);
+                        const files = include_files;
+                        if (files) class.file = self.fileNumber(table.oid, 0, snapshot);
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, class);
-                        if (class.toast != 0) try self.toastClassRows(sink, table, class);
+                        if (class.toast != 0) try self.toastClassRows(sink, table, class, if (files) .{ self.fileNumber(table.oid, 1, snapshot), self.fileNumber(table.oid, 2, snapshot) } else @splat(0));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
                             // Partition indexes (round 7, ddl lane): only a
@@ -35524,6 +35673,7 @@ pub fn Database(comptime config: Config) type {
                             const linked = table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none);
                             try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{
                                 .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid),
+                                .file = if (files) self.fileNumber(entry.oid, 0, snapshot) else 0,
                                 .has_subclass = linked and self.entryHasPartitions(table, &entry, snapshot),
                                 .partition = linked and self.entryIndexParent(table, &entry, snapshot) != null,
                             });
@@ -35967,7 +36117,7 @@ pub fn Database(comptime config: Config) type {
                     // (ATExecSetStorage carries it to the indexes), unless
                     // the class stores another type.
                     const attstorage: u8 = if (data_type != key.data_type) 0 else if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
-                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), data_type, typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
+                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), data_type, typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage, .target = if (key.attribute == null) self.indexTarget(entry.oid, attnum, scope.snap) else null });
                 }
                 for (entry.includes()) |column| {
                     const definition = &table.columns[column];
@@ -39981,6 +40131,7 @@ pub fn Database(comptime config: Config) type {
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
             if (alter.command != .create_view) try self.checkNotInUseBut(alter.table, alter.cascaded_from, if (alter.command != .create_index) "ALTER TABLE" else if (alter.built == 0) "CREATE INDEX" else "REINDEX INDEX", snap);
+            if (alter.command == .drop_index and self.reindexing != 0) try self.droppedIndexInUse(alter);
             if (alter.command == .alter_table) {
                 if (alter.partition_parent) |parent| try self.checkNotInUse(parent, "ALTER TABLE", snap);
                 try self.droppedForeignInUse(alter, snap);
@@ -48161,6 +48312,7 @@ pub fn Database(comptime config: Config) type {
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
                 .trigger_state => self.temporaryOid(object.target),
+                .relation_state => self.temporaryRelationPart(object.target),
                 .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
@@ -48171,6 +48323,14 @@ pub fn Database(comptime config: Config) type {
             for (self.tables[0..]) |*table| {
                 if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
                 for (table.indexes[0..table.index_count]) |*index| if (index.oid == oid) return true;
+            }
+            return false;
+        }
+
+        /// A temporary table or one of its indexes.
+        fn temporaryRelationPart(self: *const Self, oid: u32) bool {
+            for (self.tables[0..]) |*table| {
+                if (table.live and self.temporaryNamespace(table.namespace) and (table.oid == oid or tablePartOid(table, oid))) return true;
             }
             return false;
         }
@@ -48861,6 +49021,10 @@ pub fn Database(comptime config: Config) type {
                             const context = self.bindContext(source, .standard, snap);
                             const item = &spec.targets[0];
                             const found = (try self.reindexTarget(&context, source, item, snap)) orelse {
+                                if (try self.reindexToast(slot, source, item, spec, snap)) {
+                                    self.outcome = .{ .command = tag, .noop = true };
+                                    return;
+                                }
                                 // A system catalog (or its OID index): no
                                 // concurrent rebuild (ReindexRelationConcurrently,
                                 // 0A000); the engine's catalogs have nothing
@@ -48921,13 +49085,15 @@ pub fn Database(comptime config: Config) type {
                             }
                             const oid = table.oid;
                             const only: ?[]const u8 = if (found.index != null) identName(source, item.name).slice() else null;
-                            if (table.relkind != 'p') try self.evaluateIndexes(found.table, only, snap) else if (only == null) {
+                            if (table.relkind != 'p') try self.rebuildIndexesOf(slot, found.table, if (only) |name| tableIndexOid(table, name) else 0, spec.concurrently, snap) else if (only) |name|
+                                try self.rebuildPartitionIndexes(slot, tableIndexOid(table, name), spec.concurrently, snap, 0)
+                            else {
                                 // ReindexPartitions.
                                 for (0..config.tables) |member| {
                                     const candidate = &self.tables[member];
                                     if (!candidate.live or candidate.relkind != 'r' or !self.descendsFrom(member, table.oid)) continue;
                                     if (self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
-                                    try self.evaluateIndexes(member, null, snap);
+                                    try self.rebuildIndexesOf(slot, member, 0, spec.concurrently, snap);
                                 }
                             }
                             if (spec.verbose and table.relkind != 'p') self.reindexVerbose(table, if (found.index != null) identName(source, item.name).slice() else null, spec.concurrently);
@@ -48950,6 +49116,7 @@ pub fn Database(comptime config: Config) type {
                             // concurrent run with one warning.
                             if (spec.concurrently and namespace == catalog_module.catalog_namespace)
                                 self.privilegeWarning("0A000", "cannot reindex system catalogs concurrently, skipping all", .{});
+                            try self.rebuildIndexesIn(slot, namespace, spec.concurrently, snap);
                             if (!spec.concurrently) try self.reindexInvalidIn(slot, namespace, snap);
                         },
                         .database, .system => {
@@ -48963,6 +49130,7 @@ pub fn Database(comptime config: Config) type {
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
+                            if (spec.reindex == .database) try self.rebuildIndexesIn(slot, null, spec.concurrently, snap);
                             if (!spec.concurrently and spec.reindex == .database) try self.reindexInvalidIn(slot, null, snap);
                         },
                         .none => return error.Syntax,
@@ -48993,6 +49161,75 @@ pub fn Database(comptime config: Config) type {
                 },
             }
             self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// The OID of the table's index `name`.
+        fn tableIndexOid(table: *const S.Table, name: []const u8) u32 {
+            var entries = IndexEntries.init(table);
+            while (entries.next()) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.oid;
+            return 0;
+        }
+
+        /// reindex_index of index `only` of table slot `index`, or (0) of
+        /// every index of it and of its TOAST table: the functions the index
+        /// calls run for every row, its storage is built again from the row
+        /// versions, and it has a new file. Invalid indexes, and a
+        /// concurrent rebuild's exclusion constraints, keep theirs
+        /// (reindexInvalid builds the former).
+        noinline fn rebuildIndexesOf(self: *Self, slot: u16, index: usize, only: u32, concurrently: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            if (table.relkind != 'r' and table.relkind != 'm') return;
+            const saved = self.reindexing;
+            defer self.reindexing = saved;
+            self.reindexing = if (only != 0) only else table.oid;
+            var entries = IndexEntries.init(table);
+            var secondary = false;
+            var primary = false;
+            while (entries.next()) |entry| {
+                if (only != 0 and entry.oid != only) continue;
+                if (entry.invalid()) continue;
+                if (concurrently) if (entry.constraint) |constraint| if (constraint.kind == .exclusion) continue;
+                if (entry.index != null) try self.evaluateIndexes(index, entry.name, snap);
+                if (entry.primary) primary = true else secondary = true;
+                try self.newRelationFile(slot, entry.oid, 0, snap);
+            }
+            if (only == 0 and toast.needsToast(table.relkind, table.columns[0..table.column_count])) try self.newRelationFile(slot, table.oid, 2, snap);
+            if (table.row_high == 0) return;
+            try self.session.checkpoints(table.version_high);
+            if (primary) S.rebuildKeyIndex(table);
+            if (secondary) S.rebuildSecondary(table);
+        }
+
+        /// ReindexPartitions of a partitioned index: every leaf index
+        /// attached below it.
+        fn rebuildPartitionIndexes(self: *Self, slot: u16, oid: u32, concurrently: bool, snap: Snapshot, depth: usize) Error!void {
+            if (oid == 0 or depth > 32) return;
+            for (0..config.tables) |member| {
+                const table = &self.tables[member];
+                if (!table.live or table.parent == 0 or table.partition.bound == .none) continue;
+                if (self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (self.entryIndexParent(table, &entry, snap) != oid) continue;
+                    if (table.relkind == 'p') try self.rebuildPartitionIndexes(slot, entry.oid, concurrently, snap, depth + 1) else try self.rebuildIndexesOf(slot, member, entry.oid, concurrently, snap);
+                }
+            }
+        }
+
+        /// ReindexMultipleTables: every table of a schema (null: of the
+        /// database).
+        fn rebuildIndexesIn(self: *Self, slot: u16, namespace: ?u32, concurrently: bool, snap: Snapshot) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'r' and found.kind != 'm') continue;
+                const table = &self.tables[found.slot];
+                if (namespace) |wanted| if (table.namespace != wanted) continue;
+                // Another session's temporary tables are left out.
+                if (self.temporaryNamespace(table.namespace) and table.namespace != self.ownTempNamespace()) continue;
+                try self.lockTable(slot, found.slot, if (concurrently) .share_update_exclusive else .share);
+                try self.rebuildIndexesOf(slot, found.slot, 0, concurrently, snap);
+            }
         }
 
         /// The indexes (or the one named `only`) of table slot `index` built
@@ -49207,6 +49444,39 @@ pub fn Database(comptime config: Config) type {
                 if (namesIndex(table, name.slice())) return .{ .table = slot, .index = 0 };
             }
             return null;
+        }
+
+        /// REINDEX of pg_toast.pg_toast_<oid>[_index] (toast.sig): a user
+        /// table's TOAST index has a new file; a catalog's has nothing to
+        /// build. False: `item` names no TOAST relation.
+        noinline fn reindexToast(self: *Self, slot: u16, source: []const u8, item: *const ast.MaintenanceTarget, spec: *const ast.Maintenance, snap: Snapshot) Error!bool {
+            const schema = identName(source, item.schema orelse return false);
+            const name = identName(source, item.name);
+            const named = toast.parseName(name.slice()) orelse return false;
+            const permanent = types.same(schema.slice(), "pg_toast");
+            if (!permanent and !std.mem.startsWith(u8, schema.slice(), "pg_toast_temp_")) return false;
+            const catalog_table = permanent and for (&toast.catalog_toasts) |*entry| {
+                if (entry.relation == named.relation) break true;
+            } else false;
+            const at = self.visibleTableSlot(named.relation, snap);
+            if (!catalog_table) {
+                const table = &self.tables[at orelse return false];
+                if (!toast.needsToast(table.relkind, table.columns[0..table.column_count]) or permanent == self.temporaryNamespace(table.namespace)) return false;
+            }
+            const role = self.session.role;
+            if (permanent) try self.checkNamespaceUsage(role, catalog_module.toast_namespace, snap);
+            const index = spec.reindex == .index;
+            if (index and !named.index) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{name.slice()}).raise();
+            if (!index and named.index) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{name.slice()}).raise();
+            const permitted = if (catalog_table) self.catalog_objects.superuser(role, snap) or self.catalog_objects.memberOf(role, CO.database_owner, true, snap) else self.maintainPermitted(role, &self.tables[at.?], snap);
+            if (!permitted) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (index) "index" else "table", name.slice() }).raise();
+            if (catalog_table) {
+                if (spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
+                return true;
+            }
+            try self.lockTable(slot, at.?, if (spec.concurrently) .share_update_exclusive else .share);
+            try self.newRelationFile(slot, named.relation, 2, snap);
+            return true;
         }
 
         /// The system catalog (or, for REINDEX INDEX, its <catalog>_oid_index)
@@ -64022,6 +64292,19 @@ pub fn Database(comptime config: Config) type {
             if (self.pendingEvents(snap.slot, index, dropped, snap)) return self.raiseWith(error.ObjectInUse).message("cannot {s} \"{s}\" because it has pending trigger events", .{ verb, self.tables[index].name.slice() }).raise();
         }
 
+        /// index_drop's CheckTableNotInUse: a function an index's REINDEX
+        /// calls drops that index.
+        noinline fn droppedIndexInUse(self: *Self, alter: *const B.AlterTable) Error!void {
+            const table = &self.tables[alter.table];
+            for (table.indexes[0..table.index_count]) |*index| {
+                const kept = for (alter.extras.indexes[0..alter.extras.index_count]) |*after| {
+                    if (after.oid == index.oid) break true;
+                } else false;
+                if (kept or (self.reindexing != table.oid and self.reindexing != index.oid)) continue;
+                return self.raiseWith(error.ObjectInUse).message("cannot DROP INDEX \"{s}\" because it is being used by active queries in this session", .{index.name.slice()}).raise();
+            }
+        }
+
         /// CheckAlterTableIsSafe of the relations whose foreign key triggers
         /// a DROP CONSTRAINT removes: the referenced table
         /// (dropconstraint_internal), and the partitions of a partitioned
@@ -64552,10 +64835,12 @@ pub fn Database(comptime config: Config) type {
         noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8, retset: bool) Error!void {
             // Built-in signatures are short (comptime rows, not client data).
             const total = ins.len + outs.len;
-            if (total > 8 or names.len > total) return error.ColumnCapacity;
-            var type_cells: [8]Cell = undefined;
-            var mode_cells: [8]Cell = undefined;
-            var name_cells: [8]Cell = undefined;
+            // pg_control_checkpoint has the most, 18.
+            const most = 24;
+            if (total > most or names.len > total) return error.ColumnCapacity;
+            var type_cells: [most]Cell = undefined;
+            var mode_cells: [most]Cell = undefined;
+            var name_cells: [most]Cell = undefined;
             for (0..total) |position| {
                 const output = position >= ins.len;
                 type_cells[position] = intCell(if (output) outs[position - ins.len] else ins[position]);
@@ -64566,11 +64851,14 @@ pub fn Database(comptime config: Config) type {
             var modes: V.Text = .{};
             var names_text: V.Text = .{};
             var parameters: ProcParameters = .{};
+            // An embedded build whose values are too short for the lists of
+            // the longest signatures shows none (NULL) rather than refuse
+            // every read of pg_proc.
             if (outs.len != 0) {
-                parameters.all_types = try arrayCell(.oid, type_cells[0..total], &all_types);
-                parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
+                parameters.all_types = arrayCell(.oid, type_cells[0..total], &all_types) catch |err| if (err == error.TextCapacity) .null_value else return err;
+                parameters.modes = arrayCell(.pg_internal_char, mode_cells[0..total], &modes) catch |err| if (err == error.TextCapacity) .null_value else return err;
             }
-            if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
+            if (names.len != 0) parameters.names = arrayCell(.text, name_cells[0..total], &names_text) catch |err| if (err == error.TextCapacity) .null_value else return err;
             return procRowParameters(sink, base, retset, false, .null_value, &parameters, 0, false);
         }
 

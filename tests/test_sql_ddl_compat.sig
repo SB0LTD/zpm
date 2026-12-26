@@ -513,6 +513,21 @@ fn columnStatistics() !void {
     try db.execute("SELECT 'cs'::regclass::oid", &oid);
     var slots: [256]u8 = undefined;
     try expect(try std.fmt.bufPrint(&slots, "SELECT staattnum, stakind1, staop1, stakind2, staop2, stakind3, stavalues1 FROM pg_statistic WHERE starelid = {d} AND staattnum < 4 ORDER BY 1", .{oid.row(0)[0].integer}), "1|2|97|3|97|0|{1,2,3};2|2|664|3|664|0|{txt1,txt2,txt3};3|1|96|3|97|0|{7}");
+    // An index's expression has a row of its own, over the values it
+    // computes; none before ANALYZE, none for a plain key.
+    try exec("CREATE TABLE ixs (c1 int, c2 boolean)");
+    try exec("INSERT INTO ixs VALUES (1, false), (4, true), (8, false)");
+    try exec("CREATE UNIQUE INDEX ixs_expr ON ixs ((c1::text))");
+    try exec("CREATE INDEX ixs_plain ON ixs (c1)");
+    const expression_rows = "SELECT tablename, null_frac, n_distinct, histogram_bounds FROM pg_stats WHERE tablename IN ('ixs_expr', 'ixs_plain')";
+    try expect(expression_rows, "");
+    try exec("ANALYZE ixs");
+    try expect(expression_rows, "ixs_expr|0|-1|{1,4,8}");
+    try exec("REINDEX TABLE CONCURRENTLY ixs");
+    try expect("SELECT starelid::regclass::text, count(*) FROM pg_statistic WHERE starelid IN ('ixs_expr'::regclass, 'ixs_plain'::regclass) GROUP BY starelid", "ixs_expr|1");
+    try exec("ALTER INDEX ixs_expr ALTER COLUMN 1 SET STATISTICS 0");
+    try expect(expression_rows, "");
+    try exec("DROP TABLE ixs");
     // polymorphism.sql: anyarray columns under array functions; the
     // catalogs are analyzed from the start (initdb).
     try expect("SELECT DISTINCT array_ndims(histogram_bounds) FROM pg_stats WHERE histogram_bounds IS NOT NULL", "1");

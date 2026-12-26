@@ -4551,6 +4551,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         db.catalog_objects.applyCreate(&object, db.epoch, db.cid, csn);
                         const width = object.oidWidth();
                         if (width != 0) db.oid_counter = @max(db.oid_counter, object.oid + width - first_oid);
+                        if (catalog_objects.relationFile(object.kind, object.grantee)) db.oid_counter = @max(db.oid_counter, object.flags + 1 - first_oid);
                         if (object.kind == .large_object and object.grant_flags & catalog_objects.large_object_generated_oid != 0)
                             db.oid_counter = @max(db.oid_counter, object.target + 1 - first_oid);
                     },

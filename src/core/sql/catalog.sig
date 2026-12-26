@@ -1474,6 +1474,7 @@ const pg_class_columns = [_]ViewColumn{
     col("relfilenode", .oid),
     col("relacl", types.arrayType(.aclitem).?), col("reloptions", types.arrayType(.text).?),
 };
+pub const pg_class_filenode_column = pg_class_columns.len - 3;
 pub const pg_class_acl_column = pg_class_columns.len - 2;
 const pg_attribute_columns = [_]ViewColumn{
     col("attrelid", .oid), col("attname", .name), col("atttypid", .oid), col("atttypmod", .int4),

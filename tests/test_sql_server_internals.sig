@@ -89,7 +89,7 @@ fn replicate(source: []const u8) !*DB.Result {
     var used: usize = 0;
     if (trace) std.debug.print("{s}\n", .{source});
     db.executeChanges(source, result, &record, &used, null, null) catch |err| {
-        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.errorReport(err)) |r| r.text(.message) else "" });
         return err;
     };
     if (used != 0) {
@@ -503,11 +503,137 @@ fn toasted() !void {
     try expect("SELECT count(*) FROM pg_toast.pg_toast_1262", "0");
 }
 
+/// REINDEX builds an index's storage again in a file of its own
+/// (pg_class.relfilenode); the relation keeps its OID.
+fn reindexed() !void {
+    const files = "SELECT relname || CASE WHEN relfilenode = oid THEN '' ELSE '*' END FROM pg_class WHERE relname LIKE 'ri%' AND relkind IN ('r', 'i', 'm') ORDER BY relname COLLATE \"C\"";
+    try run("CREATE SCHEMA ris");
+    try run("CREATE TABLE ri_t (a int PRIMARY KEY, b int UNIQUE, c text)");
+    try run("CREATE INDEX ri_t_c ON ri_t (c)");
+    try run("INSERT INTO ri_t SELECT i, i * 2, 'v' || i FROM generate_series(1, 20) i");
+    try run("DELETE FROM ri_t WHERE a > 15");
+    try sameState(&.{files});
+    try expect(files, "ri_t;ri_t_b_key;ri_t_c;ri_t_pkey");
+    try run("REINDEX INDEX ri_t_c");
+    try expect(files, "ri_t;ri_t_b_key;ri_t_c*;ri_t_pkey");
+    try run("REINDEX TABLE ri_t");
+    try expect(files, "ri_t;ri_t_b_key*;ri_t_c*;ri_t_pkey*");
+    try sameState(&.{ files, "SELECT relname, relfilenode FROM pg_class WHERE relname LIKE 'ri_t%' ORDER BY 1" });
+    try expect("SELECT count(DISTINCT relfilenode) FROM pg_class WHERE relname LIKE 'ri_t%'", "4");
+    // Every index answers as before, and still refuses duplicates.
+    try expect("SELECT a FROM ri_t WHERE c = 'v7'", "7");
+    try expect("SELECT c FROM ri_t WHERE a = 9", "v9");
+    try expect("SELECT count(*) FROM ri_t WHERE a BETWEEN 3 AND 18", "13");
+    try refuses("INSERT INTO ri_t VALUES (3, 100, 'x')", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ri_t_pkey\"", "Key (a)=(3) already exists.");
+    try refuses("INSERT INTO ri_t VALUES (100, 6, 'x')", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"ri_t_b_key\"", "Key (b)=(6) already exists.");
+    try run("INSERT INTO ri_t VALUES (16, 32, 'v16')");
+    try expect("SELECT a FROM ri_t WHERE c = 'v16'", "16");
+    // The file number is the one the functions tell and look up.
+    try expect("SELECT pg_relation_filenode('ri_t_c') = relfilenode, pg_filenode_relation(0, relfilenode)::text, pg_filenode_relation(0, oid) IS NULL FROM pg_class WHERE relname = 'ri_t_c'", "t|ri_t_c|t");
+    // The table's TOAST index has a new file too, not the TOAST table.
+    const toast_files = "SELECT t.relfilenode = t.oid, i.relfilenode = i.oid FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid JOIN pg_index x ON x.indrelid = t.oid JOIN pg_class i ON i.oid = x.indexrelid WHERE c.relname = '{s}'";
+    var text: [512]u8 = undefined;
+    try expect(try std.fmt.bufPrint(&text, toast_files, .{"ri_t"}), "t|f");
+    // Rolled back with the transaction; the next number is still new.
+    const slot = try db.begin();
+    try statement(slot, "REINDEX INDEX ri_t_pkey");
+    db.abort(slot);
+    try expect("SELECT count(DISTINCT relfilenode) FROM pg_class WHERE relname LIKE 'ri_t%'", "4");
+    try run("REINDEX INDEX CONCURRENTLY ri_t_pkey");
+    try sameState(&.{"SELECT relname, relfilenode FROM pg_class WHERE relname LIKE 'ri_t%' ORDER BY 1"});
+    try run("DROP TABLE ri_t");
+    // A partitioned index has no file; its leaves have.
+    try run("CREATE TABLE ri_p (a int, b int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ri_p1 PARTITION OF ri_p FOR VALUES FROM (0) TO (10) PARTITION BY LIST (b)");
+    try run("CREATE TABLE ri_p11 PARTITION OF ri_p1 FOR VALUES IN (1)");
+    try run("CREATE TABLE ri_p2 PARTITION OF ri_p FOR VALUES FROM (10) TO (20)");
+    try run("CREATE INDEX ri_pi ON ri_p (a)");
+    try run("INSERT INTO ri_p VALUES (1, 1), (11, 5)");
+    try expect(files, "ri_p11;ri_p11_a_idx;ri_p2;ri_p2_a_idx");
+    try run("REINDEX INDEX ri_pi");
+    try expect(files, "ri_p11;ri_p11_a_idx*;ri_p2;ri_p2_a_idx*");
+    try expect("SELECT relname, relfilenode FROM pg_class WHERE relname IN ('ri_p', 'ri_pi') ORDER BY 1", "ri_p|0;ri_pi|0");
+    try expect("SELECT b FROM ri_p WHERE a = 11", "5");
+    try run("DROP TABLE ri_p");
+    // REINDEX SCHEMA: tables and materialized views, that schema's only.
+    try run("CREATE TABLE ris.ri_a (a int PRIMARY KEY)");
+    try run("CREATE MATERIALIZED VIEW ris.ri_m AS SELECT 1 AS x");
+    try run("CREATE INDEX ri_mi ON ris.ri_m (x)");
+    try run("CREATE TABLE ri_b (a int PRIMARY KEY)");
+    try run("REINDEX SCHEMA CONCURRENTLY ris");
+    try expect(files, "ri_a;ri_a_pkey*;ri_b;ri_b_pkey;ri_m;ri_mi*");
+    try run("DROP SCHEMA ris CASCADE");
+    try run("DROP TABLE ri_b");
+    // A dropped index leaves nothing behind for the replica to refuse.
+    try sameState(&.{files});
+    try expect(files, "");
+}
+
+/// Every row of pg_proc reads, the longest signature's included.
+fn routines() !void {
+    try expect("SELECT array_length(proallargtypes, 1), array_length(proargmodes, 1), proargnames[1], proargnames[18] FROM pg_proc WHERE proname = 'pg_control_checkpoint'", "18|18|checkpoint_lsn|checkpoint_time");
+}
+
+/// ALTER INDEX ... SET STATISTICS and ANALYZE of index expressions; what a
+/// REINDEX may not do to itself; TOAST relations of the catalogs.
+fn indexState() !void {
+    try run("CREATE TABLE ix (c1 int, c2 boolean)");
+    try run("INSERT INTO ix VALUES (1369652450, false), (414515746, true), (897778963, false)");
+    try run("CREATE UNIQUE INDEX ix_expr ON ix ((c1::text COLLATE \"C\"))");
+    try run("CREATE UNIQUE INDEX ix_pred ON ix (c1) WHERE (c1::text > 500000000::text COLLATE \"C\")");
+    try run("ALTER INDEX ix_expr ALTER COLUMN 1 SET STATISTICS 100");
+    const targets = "SELECT attrelid::regclass::text, attnum, attstattarget FROM pg_attribute WHERE attrelid IN ('ix_expr'::regclass, 'ix_pred'::regclass) ORDER BY 1, 2";
+    try expect(targets, "ix_expr|1|100;ix_pred|1|NULL");
+    try run("ANALYZE ix");
+    try run("REINDEX TABLE CONCURRENTLY ix");
+    try sameState(&.{targets});
+    try expect(targets, "ix_expr|1|100;ix_pred|1|NULL");
+    try run("ALTER INDEX ix_expr ALTER COLUMN 1 SET STATISTICS -1");
+    try expect(targets, "ix_expr|1|NULL;ix_pred|1|NULL");
+    try run("DROP TABLE ix");
+    try sameState(&.{"SELECT count(*) FROM pg_class WHERE relname LIKE 'ix%'"});
+
+    try run("CREATE TABLE rd (i int)");
+    try run("INSERT INTO rd VALUES (1), (2)");
+    try run("CREATE FUNCTION rd_f() RETURNS void AS $$ BEGIN DROP INDEX IF EXISTS public.rd2; END $$ LANGUAGE plpgsql");
+    try run("CREATE FUNCTION rd_im(i int) RETURNS int AS $$ BEGIN PERFORM public.rd_f(); RETURN i; END $$ LANGUAGE plpgsql IMMUTABLE");
+    try run("CREATE INDEX rd1 ON rd (rd_im(i))");
+    try run("CREATE INDEX rd2 ON rd (i)");
+    try refuses("REINDEX TABLE CONCURRENTLY rd", error.ObjectInUse, "cannot DROP INDEX \"rd2\" because it is being used by active queries in this session", "");
+    try run("REINDEX INDEX CONCURRENTLY rd2");
+    try run("REINDEX INDEX CONCURRENTLY rd1");
+    try refuses("REINDEX INDEX CONCURRENTLY rd2", error.TableNotFound, "relation \"rd2\" does not exist", "");
+    try run("DROP TABLE rd");
+    try run("DROP FUNCTION rd_im(int), rd_f()");
+
+    try refuses("REINDEX TABLE CONCURRENTLY pg_toast.pg_toast_1262", error.UnsupportedStatement, "cannot reindex system catalogs concurrently", "");
+    try refuses("REINDEX INDEX CONCURRENTLY pg_toast.pg_toast_1262_index", error.UnsupportedStatement, "cannot reindex system catalogs concurrently", "");
+    try refuses("REINDEX INDEX pg_toast.pg_toast_1262", error.WrongObjectType, "\"pg_toast_1262\" is not an index", "");
+    try refuses("UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1", error.WrongObjectType, "cannot change TOAST relation \"pg_toast_1213\"", "");
+    try run("REINDEX TABLE pg_toast.pg_toast_1262");
+    try run("CREATE ROLE rider");
+    try run("SET ROLE rider");
+    try refuses("REINDEX TABLE pg_toast.pg_toast_1262", error.InsufficientPrivilege, "permission denied for schema pg_toast", "");
+    try refuses("UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1", error.InsufficientPrivilege, "permission denied for schema pg_toast", "");
+    try run("RESET ROLE");
+    try run("GRANT USAGE ON SCHEMA pg_toast TO rider");
+    try run("SET ROLE rider");
+    try refuses("REINDEX TABLE pg_toast.pg_toast_1262", error.InsufficientPrivilege, "permission denied for table pg_toast_1262", "");
+    try refuses("REINDEX INDEX pg_toast.pg_toast_1262_index", error.InsufficientPrivilege, "permission denied for index pg_toast_1262_index", "");
+    try refuses("UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1", error.InsufficientPrivilege, "permission denied for table pg_toast_1213", "");
+    try run("RESET ROLE");
+    try run("REVOKE USAGE ON SCHEMA pg_toast FROM rider");
+    try run("DROP ROLE rider");
+}
+
 pub fn main() !void {
     try db.bindValueMemory(&value_memory, &value_scratch, 1 << 16);
     try replica.bindValueMemory(&replica_memory, &replica_scratch, 1 << 16);
     try serverFiles();
     try replicationOrigins();
     try toasted();
+    try routines();
+    try reindexed();
+    try indexState();
     std.debug.print("{{\"suite\":\"sql_server_internals\",\"pass\":true,\"assertions\":{d},\"records_replayed\":{d}}}\n", .{ assertions, records_applied });
 }

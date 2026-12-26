@@ -1913,6 +1913,18 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// REINDEX: the storage of the primary key's index, or of every
+        /// secondary one (a constraint's index is one of them), emptied and
+        /// built from the version arena.
+        pub fn rebuildKeyIndex(table: *Table) void {
+            exclusive.require();
+            if (table.primary_column == null) return;
+            @memset(table.key_index[0..], 0);
+            for (0..table.version_high) |version| {
+                if (table.versions[version].rowLink() != 0) indexKeyOnly(table, @intCast(version));
+            }
+        }
+
         /// Backward-shift deletion of slot `start` of secondary index `which`.
         fn removeSecondaryAt(table: *Table, which: usize, start: usize) void {
             exclusive.require();

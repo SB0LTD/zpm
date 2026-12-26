@@ -1071,7 +1071,9 @@ pub fn Binder(comptime config: types.Config) type {
             control: ast.Control,
             truncate: Truncate,
             alter_table: *AlterTable,
-            legacy_attribute_options: struct { table: usize, validation: ?Error },
+            /// `index` not 0: ALTER INDEX ... ALTER COLUMN `column` SET
+            /// STATISTICS `value` (-1: the default).
+            legacy_attribute_options: struct { table: usize, validation: ?Error, index: u32 = 0, column: u16 = 0, value: i32 = -1 },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
             drop_schema: DropSchema,
@@ -14630,6 +14632,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (err != error.TableNotFound) return err;
                 if (viewOf(context, schema, name)) |view| if (catalog.bootstrapRelationOid(view) != null)
                     return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{@tagName(view)}).raise();
+                // A TOAST table's rows are nobody's to change either
+                // (CheckValidResultRel names a superuser's attempt).
+                if (toastTableNamed(context, schema, name) != null) {
+                    if (context.namespace_usage) |usage| usage.check(usage.ptr, context.session.role, catalog.toast_namespace, context.snapshot) catch |failure| return amendAt(context, failure, identStart(schema.?));
+                    if (context.session.role == catalog_objects.bootstrap_role) return fail(context, error.WrongObjectType).message("cannot change TOAST relation \"{s}\"", .{toName(context, name).slice()}).raise();
+                    return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{toName(context, name).slice()}).raise();
+                }
                 return relationMissing(context, schema, name);
             };
             if (found.kind == 'S') return error.TableNotFound;
@@ -29371,7 +29380,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
         /// range check, then ATExecSetStatistics): only an expression
-        /// column takes a target, which this engine does not store.
+        /// column takes a target.
         fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
             const number = try indexColumnNumber(context, option.column);
             const at = secondaryIndexNamed(context, namespace, name) orelse return false;
@@ -29389,7 +29398,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (key != S.expression_key)
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
-            bound.* = .{ .noop = .alter_table };
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .column = @intCast(number), .value = @intCast(@min(option.value, 10001)) } };
             return true;
         }
 

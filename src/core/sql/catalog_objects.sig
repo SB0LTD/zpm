@@ -291,6 +291,12 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     replication_origin = 182,
     _ };
 
+/// A relation_state object that holds a file number, taken from the OID
+/// counter.
+pub fn relationFile(kind: Kind, grantee: u32) bool {
+    return kind == .relation_state and grantee == 0;
+}
+
 /// MAX_RONAME_LEN (replication/origin.h).
 pub const origin_name_bytes = 512;
 
@@ -5783,6 +5789,7 @@ pub fn Objects(comptime config: types.Config) type {
                         while (entries.next()) |entry| ctx.noteObjectOid(entry.oid);
                     }
                     if (o.kind == .large_object and o.grant_flags & large_object_generated_oid != 0) ctx.noteObjectOid(o.target);
+                    if (relationFile(o.kind, o.grantee)) ctx.noteObjectOid(o.flags);
                     return;
                 };
                 return error.ChangeRecordConflict;
