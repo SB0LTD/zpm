@@ -3381,6 +3381,8 @@ pub fn Database(comptime config: Config) type {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return null;
                 const snap = self.snapshot;
+                // (A read alters nothing while it runs.)
+                if (oid & value_module.statement_request == value_module.statement_request) return null;
                 if (oid & value_module.history_request != 0) return db.rowTypeHistory(oid & ~value_module.history_request, snap);
                 if (row_types.relationOfRowType(oid)) |relation| {
                     const slot = db.visibleTableSlot(relation, snap) orelse return null;
@@ -34054,6 +34056,14 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[snap.slot];
                 if (tx.active and tx.epoch == snap.epoch) snap.cid = tx.cid +% 1;
             }
+            if (oid & value_module.statement_request == value_module.statement_request) {
+                const wanted = oid & ~value_module.statement_request;
+                var began = self.routine_snap;
+                began.csn = @max(began.csn, self.csn);
+                const former = self.formerType(wanted, began) orelse return null;
+                if (former.verdict != .altered) return null;
+                return self.rowTypeHistory(wanted, began) orelse "";
+            }
             if (oid & value_module.history_request != 0) return self.rowTypeHistory(oid & ~value_module.history_request, snap);
             if (row_types.relationOfRowType(oid)) |relation| return self.tableRowLayout(relation, snap);
             const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
@@ -52770,24 +52780,32 @@ pub fn Database(comptime config: Config) type {
                 if (domain.base != .record or domain.typmod <= 0) return;
                 oid = @intCast(domain.typmod);
             }
-            const history = value_module.compositeHistory(&self.session, oid) orelse return;
+            const former = self.formerType(oid, then) orelse return;
+            switch (former.verdict) {
+                .current, .older => {},
+                .altered => try Io.recordMismatch(&self.session, "row type of datum tuple was altered after the datum's creation"),
+                .outdated => try Io.recordMismatch(&self.session, "using outdated tuple descriptor when deforming row type"),
+            }
+        }
+
+        /// What a value of row type `oid` formed at `then` is now; null for
+        /// a type never altered or unknown then.
+        const FormerType = struct { verdict: row_versions.Verdict };
+        fn formerType(self: *Self, oid: u32, then: Snapshot) ?FormerType {
+            const history = value_module.compositeHistory(&self.session, oid) orelse return null;
             var fields: usize = 0;
             if (row_types.relationOfRowType(oid)) |relation| {
-                fields = self.tables[self.visibleTableSlot(relation, then) orelse return].column_count;
+                fields = self.tables[self.visibleTableSlot(relation, then) orelse return null].column_count;
             } else {
-                const index = self.catalog_objects.byOid(.composite_type, oid, then) orelse return;
+                const index = self.catalog_objects.byOid(.composite_type, oid, then) orelse return null;
                 var former = self.catalog_objects.items[index].compositeFields();
                 while (former.next()) |_| fields += 1;
             }
             const stamp = if (self.rowTypeHistory(oid, then)) |before| row_versions.stampOf(before) else value_module.originalStamp(oid);
             var live: usize = 0;
-            var today: CO.CompositeFields = .{ .bytes = value_module.compositeLayout(&self.session, oid) orelse return };
+            var today: CO.CompositeFields = .{ .bytes = value_module.compositeLayout(&self.session, oid) orelse return null };
             while (today.next()) |_| live += 1;
-            switch (row_versions.check(history, live, stamp, fields)) {
-                .current, .older => {},
-                .altered => try Io.recordMismatch(&self.session, "row type of datum tuple was altered after the datum's creation"),
-                .outdated => try Io.recordMismatch(&self.session, "using outdated tuple descriptor when deforming row type"),
-            }
+            return .{ .verdict = row_versions.check(history, live, stamp, fields) };
         }
 
         /// The record values a FETCH returns to the client, read with their
@@ -58723,7 +58741,7 @@ pub fn Database(comptime config: Config) type {
             if (void_result or last.rows == 0 or last.count == 0) return .null_value;
             // A composite result from the final row's columns (composite lane).
             if (result_column.data_type == .record and (last.count != 1 or last.tys[0] != .record))
-                return self.compositeOfColumns(result_column.typmod, last.cells[0..last.count], last.tys[0..last.count]);
+                return self.formedBefore(try self.compositeOfColumns(result_column.typmod, last.cells[0..last.count], last.tys[0..last.count]));
             var cell = last.cells[0];
             if (cell != .null_value) {
                 const from = last.tys[0];
@@ -58731,6 +58749,18 @@ pub fn Database(comptime config: Config) type {
                 if (from != to) cell = try E.cast(cell, if (from == .unknown) .text else from, to, result_column.typmod, &self.session);
             }
             return D.storeValue(result_column, cell, &self.session);
+        }
+
+        /// A SQL function's row has the descriptor its result type had when
+        /// the function was set up, before its body ran: one whose body
+        /// altered the type is refused by its reader (heap_datum_check).
+        fn formedBefore(self: *Self, made: V.Cell) Error!V.Cell {
+            if (made != .record) return made;
+            const bytes = made.record.slice();
+            const oid = V.Records.typeOf(bytes);
+            const stamp = Io.statementStamp(&self.session, oid);
+            if (stamp.eql(Io.typeStamp(&self.session, oid))) return made;
+            return .{ .record = try V.Records.retyped(bytes, oid, stamp, Io.spillRegion(&self.session)) };
         }
 
         /// A SQL function with several OUT parameters (composite lane): the

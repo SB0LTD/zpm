@@ -582,6 +582,11 @@ pub fn compositeHistory(session: *const Session, oid: u32) ?[]const u8 {
     return compositeLayout(session, oid | history_request);
 }
 
+/// Asks a composite layout hook what a row type's history was when the
+/// running statement began, if its attributes were altered since (empty: it
+/// had none); null otherwise. Row types and composite types have neither bit.
+pub const statement_request: u32 = 0xc000_0000;
+
 /// The stamp of a row type never altered: a composite type's OID; a table's
 /// columns have version 0 until an ALTER TABLE.
 pub fn originalStamp(oid: u32) row_versions.Stamp {
@@ -1587,6 +1592,8 @@ pub fn Io(comptime config: types.Config) type {
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
                 } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                // domain_in checks the constraints, a NULL's too.
+                if (field.domain != 0) try checkDomain(session, field.domain, &cell);
                 try builder.rejoin();
                 // A base type field's typmod is the base type's OID (oidType).
                 try builder.append(data_type, typed.typmod, &cell);
@@ -2485,6 +2492,16 @@ pub fn Io(comptime config: types.Config) type {
         pub fn typeStamp(session: *const Session, oid: u32) record_module.Stamp {
             if (oid == types.record_oid) return .{};
             return if (compositeHistory(session, oid)) |history| row_versions.stampOf(history) else originalStamp(oid);
+        }
+
+        /// typeStamp for a value formed with a row descriptor that
+        /// PostgreSQL looks up once per statement (a function's result type,
+        /// json_populate_record's cache): the stamp from before an ALTER of
+        /// the type's attributes by the statement itself.
+        pub fn statementStamp(session: *const Session, oid: u32) record_module.Stamp {
+            if (oid == types.record_oid or compositeHistory(session, oid) == null) return typeStamp(session, oid);
+            const former = compositeLayout(session, oid | statement_request) orelse return typeStamp(session, oid);
+            return if (former.len == 0) originalStamp(oid) else row_versions.stampOf(former);
         }
 
         /// A record value as its type is now (docs/SQL_COMPOSITE_VERSIONS.md;

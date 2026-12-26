@@ -403,6 +403,28 @@ fn planned() !void {
     try expect("CREATE FUNCTION alt(q text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN 1; END $$", "");
     try fails("SELECT '(1,\\\\x46)'::pa, alt('ALTER TYPE pa ALTER ATTRIBUTE b TYPE text')", "22P07", altered);
     try expect("SELECT ROW(1, '\\x46'::bytea)::pa", "(1,\"\\\\x46\")");
+    try expect("DROP FUNCTION asg()", "");
+    try expect("DROP FUNCTION frow()", "");
+    try expect("DROP FUNCTION sunk()", "");
+    // A row type's descriptor looked up before the ALTER: json_populate_record
+    // between two rows, a SQL function's result, record_in's domain check.
+    try expect("CREATE TYPE pj AS (b bytea)", "");
+    try expect("CREATE FUNCTION jf(n int) RETURNS json LANGUAGE plpgsql AS $$ BEGIN IF n = 2 THEN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; END IF; RETURN '{\"b\": \"x\"}'::json; END $$", "");
+    try expect("SELECT json_populate_record(NULL::pj, jf(n))::text FROM generate_series(3, 4) g(n)", "(\"\\\\x78\");(\"\\\\x78\")");
+    try fails("SELECT n, json_populate_record(NULL::pj, jf(n))::text FROM generate_series(1, 2) g(n)", "22P07", altered);
+    // The next statement of a function looks the type up again.
+    try expect("CREATE FUNCTION jn() RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text; BEGIN ALTER TYPE pj ALTER ATTRIBUTE b TYPE text; t := json_populate_record(NULL::pj, '{\"b\": \"x\"}')::text; RETURN t; END $$", "");
+    try expect("SELECT jn()", "(x)");
+    try expect("CREATE TYPE pf AS (b bytea)", "");
+    try expect("CREATE FUNCTION sf(x anyelement) RETURNS anyelement LANGUAGE sql AS $$ ALTER TYPE pf ALTER ATTRIBUTE b TYPE text; SELECT '\\x46'::bytea AS b $$", "");
+    try fails("SELECT sf(NULL::pf)::text", "22P07", altered);
+    try expect("CREATE FUNCTION df(v boolean) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF v THEN ALTER TYPE pd ALTER ATTRIBUTE b TYPE text; END IF; RETURN v IS NOT NULL; END $$", "");
+    try expect("CREATE DOMAIN pdom AS boolean CHECK (df(VALUE))", "");
+    try expect("CREATE TYPE pd AS (b bytea, gate pdom)", "");
+    try fails("SELECT ('(x,true)'::text::pd)::text", "22P07", altered);
+    try expect("SELECT ('(x,false)'::text::pd)::text", "(\"\\\\x78\",f)");
+    // domain_in checks a missing field too.
+    try fails("SELECT ('(x,)'::text::pd)::text", "23514", "value for domain pdom violates check constraint \"pdom_check\"");
 }
 
 const Wide = sql.Database(.{ .tables = 64, .columns = 64, .rows_per_table = 2, .name_bytes = 32, .text_bytes = 1024, .integer_bits = 32,

@@ -101,6 +101,15 @@ comparison of `stamp_counter` per statement).
   (`cursorTypes`) and raises 22P07 when one's attributes were altered. ADD and
   DROP ATTRIBUTE raise nothing.
 
+## Types altered by the running statement
+
+PostgreSQL looks some row descriptors up once: `json_populate_record`'s and a
+SQL function's result type per statement, `record_in`'s before the fields. A
+value formed with one after the statement altered the type carries the stamp
+from before (`Io.statementStamp`: the history at the statement's snapshot, asked
+only for a type that was altered), so its reader refuses it. `record_in` checks
+a domain attribute's constraints as it reads the field.
+
 ## PL/pgSQL variables
 
 - `a := b` between composite variables, a SELECT INTO and a FOR row keep the
