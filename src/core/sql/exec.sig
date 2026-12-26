@@ -21267,7 +21267,10 @@ pub fn Exec(comptime config: types.Config) type {
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
-                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else E.eval(&ctx, id) catch |err| {
+                            keepFinished(table, pool, query, result, free[0 .. row_index * width], row_index, err);
+                            return err;
+                        };
                     }
                 }
                 writeHeader(query, result);
@@ -21286,6 +21289,37 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 result.row_count = row_index + 1;
             }
+        }
+
+        /// The rows a select list finished before the one it failed on, for a
+        /// result whose owner sends them (Result.keep_finished): PostgreSQL's
+        /// executor has sent each row by the time it computes the next. Under
+        /// a Sort it has not (the select list is computed below it), so an
+        /// ORDER BY no index gives keeps none. Runs on the error path only.
+        noinline fn keepFinished(table: *const S.Table, pool: *const Ast.Pool, query: *const B.Select, result: anytype, staged: []const V.Cell, rows: usize, err: anyerror) void {
+            if (!result.keep_finished or rows == 0 or err == error.WouldBlock) return;
+            if (query.order_count != 0 and !query.index.ordered) {
+                const first = &pool.nodes[query.order[0].expr];
+                const primary = table.primary_column orelse return;
+                if (first.kind != .column or first.column != primary) return;
+            }
+            const width = query.count;
+            writeHeader(query, result);
+            for (0..rows) |row_index| {
+                // The cells may point at values the abort releases.
+                result.copyCells(result.rowMut(row_index)[0..width], staged[row_index * width ..][0..width]) catch {
+                    result.clear(0);
+                    return;
+                };
+            }
+            result.finished_rows = rows;
+        }
+
+        /// keepFinished for a batch, whose rows are in the result already.
+        noinline fn keepFinishedBatch(query: *const B.Select, result: anytype, err: anyerror) void {
+            if (!result.keep_finished or query.order_count != 0 or err == error.WouldBlock) return;
+            result.finished_rows = result.row_count;
+            result.row_count = 0;
         }
 
         /// Runs a statement's projected filter ahead of select() into the
@@ -21428,14 +21462,23 @@ pub fn Exec(comptime config: types.Config) type {
                     continue;
                 };
                 const cells = S.borrowRow(table, version, &row_scratch);
-                if (!ordered and !try keep(&ctx, query.where, cells)) {
-                    cursor.next += 1;
-                    continue;
+                if (!ordered) {
+                    const kept = keep(&ctx, query.where, cells) catch |err| {
+                        keepFinishedBatch(query, result, err);
+                        return err;
+                    };
+                    if (!kept) {
+                        cursor.next += 1;
+                        continue;
+                    }
                 }
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
+                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else E.eval(&ctx, id) catch |err| {
+                        keepFinishedBatch(query, result, err);
+                        return err;
+                    };
                 }
                 const values_start = result.values.used;
                 result.copyCells(result.rowMut(result.row_count)[0..width], staged[0..width]) catch |err| {

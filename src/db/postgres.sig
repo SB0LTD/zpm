@@ -892,7 +892,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         capacity: Capacity = .statements,
         /// Largest accepted frame (LIM-28; configureMaxMessage).
         max_message: usize = max_packet,
-        result: DB.Result = .{},
+        result: DB.Result = if (@hasField(DB.Result, "keep_finished")) .{ .keep_finished = true } else .{},
+        /// Bytes of the response an error leaves in front of it: the rows
+        /// the failed statement finished (finishedRows).
+        kept_output: usize = 0,
         /// Valid only during handle(); never retained between codec calls.
         current_database: ?*DB = null,
         close_scan_pending: bool = false,
@@ -1762,7 +1765,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         try self.terminateTransaction(db, &w);
                         return .{ .consumed = total, .written = w.at, .close = true };
                     }
-                    w.at = 0;
+                    w.at = self.kept_output;
+                    self.kept_output = 0;
+                    if (comptime @hasField(DB.Result, "finished_rows")) self.result.finished_rows = 0;
                     self.abortResultResponse(db);
                     try self.writeNotice(db, &w);
                     try self.writeError(db, &w, err);
@@ -2549,6 +2554,29 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
+        /// `source` failed: the rows it finished first stay in the response,
+        /// before the error, as PostgreSQL has sent them by then. Only what
+        /// its executor sends row by row: a FETCH, an EXECUTE or a COPY of
+        /// these rows sends none (a portal's tuplestore, or CopyData). An
+        /// Execute whose row limit they reach would have been suspended, not
+        /// failed: it keeps the error alone, as does a response they would
+        /// fill past half (the error follows them), and a client_encoding
+        /// that converts (its own errors would replace the statement's).
+        noinline fn finishedRows(self: *Self, db: *DB, w: *Writer, formats: []const u16, source: []const u8, describe: bool, limit: usize) void {
+            if (comptime !@hasField(DB.Result, "finished_rows")) return;
+            const count = self.result.finished_rows;
+            self.result.finished_rows = 0;
+            if (count == 0 or (limit != 0 and limit <= count) or self.converting()) return;
+            if (formats.len > 1 and formats.len != self.result.column_count) return;
+            const selects = for ([_][]const u8{ "select", "with", "table", "values" }) |first| {
+                if (word(source, first)) break true;
+            } else false;
+            if (!selects) return;
+            if (describe) self.description(w, null) catch return;
+            self.rows(db, w, formats, 0, count) catch return;
+            if (w.at <= w.bytes.len / 2) self.kept_output = w.at;
+        }
+
         /// The command tag of a streamed result: a FETCH whose rows
         /// streamed reports FETCH n, any other stream SELECT n.
         fn streamedCommand(source: []const u8) []const u8 {
@@ -2578,10 +2606,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const capacity = self.result.rowCapacity();
             const maximum = if (response.limit == 0) capacity else
                 @min(capacity, response.limit - response.emitted);
-            const finished = if (comptime @hasDecl(DB, "nextResultBatchFor"))
-                try db.nextResultBatchFor(source, &self.result, maximum)
+            const batch = if (comptime @hasDecl(DB, "nextResultBatchFor"))
+                db.nextResultBatchFor(source, &self.result, maximum)
             else
-                try db.nextResultBatch(&self.result, maximum);
+                db.nextResultBatch(&self.result, maximum);
+            const finished = batch catch |err| {
+                self.finishedRows(db, w, formats, source, false, 0);
+                return err;
+            };
             try self.rows(db, w, formats, 0, self.result.row_count);
             response.emitted += self.result.row_count;
             if (response.kind == .extended) self.portalSlots()[response.portal].result_rows += self.result.row_count;
@@ -2639,7 +2671,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (self.result_response.kind == .copy) return;
             } else if (!large) {
                 if (!resuming) {
-                    try self.executeRows(db, command_source);
+                    self.executeRows(db, command_source) catch |err| {
+                        self.finishedRows(db, w, &.{}, command_source, true, 0);
+                        return err;
+                    };
                     self.discardProtocolState(null);
                     try self.simpleResult(db, w);
                     if (self.result.column_count == 0) self.noteClientEncoding(db);
@@ -2740,7 +2775,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     } else if (try simpleLargeObject(db, source, w)) {
                         try largeCompletion(w);
                     } else {
-                        try self.executeRows(db, source);
+                        self.executeRows(db, source) catch |err| {
+                            self.finishedRows(db, w, &.{}, source, true, 0);
+                            return err;
+                        };
                         self.discardProtocolState(null);
                         try self.simpleResult(db, w);
                         if (resultStreamActive(db)) {
@@ -2891,7 +2929,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (self.active_portal == null) {
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
-                        try self.executePortal(db, p, limit);
+                        self.executePortal(db, p, limit) catch |err| {
+                            self.finishedRows(db, w, p.formats[0..p.format_count], self.portalSource(p), false, limit);
+                            return err;
+                        };
                         if (comptime @hasField(DB.Result, "rule_rows")) if (self.result.rule_rows) self.result.dropRows();
                         try self.writeNotice(db, w);
                         self.active_portal = index;

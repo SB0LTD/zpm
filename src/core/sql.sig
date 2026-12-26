@@ -594,6 +594,13 @@ pub fn Database(comptime config: Config) type {
             /// PostgreSQL's extended protocol drops them (PortalRunMulti's
             /// DestRemoteExecute), the simple one sends them.
             rule_rows: bool = false,
+            /// Set for good by an owner that sends the rows a SELECT finished
+            /// before it failed (the PostgreSQL codec); any other result is
+            /// untouched by a failed statement.
+            keep_finished: bool = false,
+            /// How many rows those are, `row_count` being 0: written only
+            /// when a statement fails, and zeroed by the owner that read it.
+            finished_rows: usize = 0,
             column_names: [types.projectionColumns(config)]Name = @splat(.{}),
             column_types: [types.projectionColumns(config)]DataType = @splat(.integer),
             /// Nullability proven by the binder for this result shape.
@@ -4128,8 +4135,11 @@ pub fn Database(comptime config: Config) type {
                     self.session.value_bytes = null;
                 };
                 switch(plan) {
-                    .simple=>|*select| try X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
-                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
+                    .simple=>|*select| X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
+                        &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query) catch |err| {
+                        db.describeFinished(result, db.detachedEnumSnapshot(self.snapshot));
+                        return err;
+                    },
                     .general=>|root| try X.runQuery(db.tables[0..],self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
@@ -8799,7 +8809,22 @@ pub fn Database(comptime config: Config) type {
                 select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.sorted)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
-            try X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+            X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum) catch |err| {
+                self.describeFinished(output, self.enumSnapshot());
+                return err;
+            };
+        }
+
+        /// The rows a failed SELECT finished (Result.finished_rows) get the
+        /// column identities and enum labels a successful one's get.
+        noinline fn describeFinished(self: *const Self, result: *Result, snap: Snapshot) void {
+            if (result.finished_rows == 0) return;
+            result.row_count = result.finished_rows;
+            defer result.row_count = 0;
+            result.recordIdentities();
+            self.enumResultAt(result, snap) catch {
+                result.finished_rows = 0;
+            };
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
@@ -8861,7 +8886,10 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const committed_only = self.txs[slot].write_len == 0;
             if (comptime @TypeOf(output) == *Result) {
-                try X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
+                X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work) catch |err| {
+                    self.describeFinished(output, self.enumSnapshot());
+                    return err;
+                };
             } else {
                 output.* = try X.observeSelect(self.tables[0..], source, self.workspace.pool(), select, snap, locker, &self.session, committed_only, &work.read_stats, work);
             }
