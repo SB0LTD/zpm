@@ -1309,7 +1309,9 @@ const row_type_scenario = [_]Step{
         .{ 0, "CREATE TABLE prow2 (k int)", "C:CREATE TABLE" },
         .{ 0, "ALTER TABLE prow2 ADD COLUMN rs trow[]", "E:0A000" },
         .{ 0, "CREATE TYPE crow AS (x pg_temp.trow)", "E:0A000" },
-        .{ 0, "CREATE DOMAIN drow AS trow", "E:0A000" },
+        // A domain over it is created and is temporary itself.
+        .{ 0, "CREATE DOMAIN drow AS trow", "C:CREATE DOMAIN" },
+        .{ 0, "SELECT (ROW(1, 'x')::trow::drow)::text", "T:row;(1,x) C:SELECT 1" },
         // A routine naming a temporary row type is created, as in
         // PostgreSQL, and is temporary itself: never durable, dropped with
         // the temporary schema (PostgreSQL's pg_depend on the type).
