@@ -61,7 +61,7 @@ pub fn parse(path: []const u8) ?Name {
         name.role = .projector;
     } else if (text.findFold(file, "imatrix") != null) {
         name.role = .imatrix;
-    } else if (startsFold(file, "mtp-") or startsFold(file, "draft-") or endsFold(name.stem, "-draft") or endsFold(name.stem, "-mtp") or
+    } else if (startsFold(file, "mtp-") or startsFold(file, "draft-") or endsFold(name.stem, "-draft") or (endsFold(name.stem, "-mtp") and !endsFold(name.stem, "-no-mtp")) or
         text.findFold(file, "dflash") != null or text.findFold(file, "dspark") != null or
         endsFold(dir, "\\mtp") or endsFold(dir, "/mtp") or text.eqlFold(dir, "mtp"))
     {
@@ -207,6 +207,8 @@ test "gguf_name: labels, splits and roles" {
     try expectName("ggml-model-Q4_0_4_8.gguf", "ggml-model-Q4_0_4_8", .model, 1, 1, "Q4_0_4_8");
     try expectName("gpt-oss-mxfp4.gguf", "gpt-oss-mxfp4", .model, 1, 1, "mxfp4");
     try expectName("Model-Q4_K_M_v2.gguf", "Model-Q4_K_M_v2", .model, 1, 1, "Q4_K_M");
+    try expectName("Qwen3.5-9B-Q4_K_M-no-mtp.gguf", "Qwen3.5-9B-Q4_K_M-no-mtp", .model, 1, 1, "Q4_K_M");
+    try expectName("Qwen3.5-9B-Q4_K_M-mtp.gguf", "Qwen3.5-9B-Q4_K_M-mtp", .draft, 1, 1, "Q4_K_M");
     try expectName("plain.gguf", "plain", .model, 1, 1, "");
     try testing.expect(parse("model.safetensors") == null);
     try testing.expect(splitSuffix("a-00006-of-00005") == null);

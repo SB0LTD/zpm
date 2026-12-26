@@ -161,7 +161,11 @@ pub const Scanner = struct {
             const first = self.n;
             switch (root.source) {
                 .ollama => try self.ollama(path.len),
-                else => try self.folder(path.len, 0),
+                // The user may name the folder of one downloaded model itself.
+                else => {
+                    const name = sys.baseName(path);
+                    if (std.mem.startsWith(u8, name, "models--")) try self.hubRepo(path.len, name["models--".len..]) else try self.folder(path.len, 0);
+                },
             }
             self.pairProjectors(first);
             for (rows[first..self.n]) |*m| root.models += @intFromBool(m.role == .model);

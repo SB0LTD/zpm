@@ -221,3 +221,16 @@ test "inventory: every layout" {
     cancel.request();
     try testing.expectError(error.Cancelled, scanner.scan(&roots, &rows, &arena, &cancel));
 }
+
+test "inventory: the folder of one downloaded model, named by the user" {
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    try temp.write("models--o--n\\refs\\main", "bbbb");
+    try temp.write("models--o--n\\snapshots\\bbbb\\n-Q8_0-no-mtp.gguf", make(1, 1));
+    var path: [sys.path_max]u8 = undefined;
+    var roots = [_]inventory.Root{.{ .path = temp.sub(&path, "models--o--n"), .source = .custom }};
+    var arena: text.Arena = .{ .buf = &arena_buf };
+    const got = try scanner.scan(&roots, &rows, &arena, null);
+    try testing.expect((try find(got, "o/n", "Q8_0")).role == .model);
+}
