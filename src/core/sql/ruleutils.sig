@@ -29,6 +29,7 @@ const lexer = @import("lexer.sig");
 const value_module = @import("value.sig");
 const numeric = @import("numeric.sig");
 const collation = @import("collation.sig");
+const operator_catalog = @import("operator_catalog.sig");
 const R = @import("ruleutils_types.sig");
 const index_catalog = @import("index_catalog.sig");
 const Error = types.Error;
@@ -5991,6 +5992,183 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = owner.old_new };
             try printer.expr(root, false);
         }
+
+        /// A column as nodeToString's VAR names it.
+        pub const Attribute = struct { number: usize = 0, collation: u32 = 0 };
+
+        /// nodeToString of a boolean expression over `owner`'s row
+        /// (pg_policy.polqual): built-in operators and AND, OR and NOT over
+        /// columns, text, integer and boolean constants and built-in
+        /// collations; UnsupportedStatement for any other tree.
+        pub fn nodeTree(env: *const Env, pool: *Ast.Pool, source: []const u8, id: u16, owner: Owner, attribute: *const fn (*const Relation, usize) Attribute, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            var scope: Scope = .{};
+            var rte: Rte = .{ .relation = owner.relation, .width = owner.relation.width };
+            const length = @min(owner.relation.name.len, config.name_bytes);
+            @memcpy(rte.refname.bytes[0..length], owner.relation.name[0..length]);
+            rte.refname.len = length;
+            try addRte(&scope, rte);
+            var root = id;
+            try self.expr(&scope, root);
+            try self.coerceBool(&root);
+            const tree: Tree = .{ .rules = &self, .scope = &scope, .attribute = attribute, .out = out };
+            _ = try tree.node(root);
+        }
+
+        const Tree = struct {
+            rules: *const Self,
+            scope: *const Scope,
+            attribute: *const fn (*const Relation, usize) Attribute,
+            out: *Out,
+
+            const Collated = struct { oid: u32 = 0, state: collation.State = .none };
+
+            /// " :name value".
+            fn field(self: *const Tree, name: []const u8, value: i64) Error!void {
+                try self.out.add(" :");
+                try self.out.add(name);
+                try self.out.byte(' ');
+                try self.out.number(value);
+            }
+
+            fn node(self: *const Tree, id: u16) Error!Collated {
+                const n = self.rules.node(id);
+                if (!n.collate_clause) return self.bare(id);
+                const oid = switch (try self.rules.collationRef(n)) {
+                    .builtin => |index| collation.oids[index],
+                    .named => return error.UnsupportedStatement,
+                };
+                try self.out.add("{COLLATEEXPR :arg ");
+                _ = try self.bare(id);
+                try self.field("collOid", oid);
+                try self.out.add(" :location -1}");
+                return .{ .oid = oid, .state = .explicit };
+            }
+
+            fn bare(self: *const Tree, id: u16) Error!Collated {
+                const n = self.rules.node(id);
+                const oid = typeOf(n);
+                switch (n.kind) {
+                    .column => {
+                        if (n.star or n.level != 0 or n.relation != 0) return error.UnsupportedStatement;
+                        const relation = &self.scope.rtes[0].relation;
+                        const attribute = self.attribute(relation, n.column);
+                        try self.out.add("{VAR :varno 1");
+                        try self.field("varattno", @intCast(attribute.number));
+                        try self.field("vartype", oid);
+                        try self.field("vartypmod", typmodOf(n));
+                        try self.field("varcollid", attribute.collation);
+                        try self.out.add(" :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1");
+                        try self.field("varattnosyn", @intCast(attribute.number));
+                        try self.out.add(" :location -1}");
+                        return .{ .oid = attribute.collation, .state = if (attribute.collation != 0) .implicit else .none };
+                    },
+                    .text_literal => return self.text(n, oid),
+                    // 'x'::text is a constant of the type (coerce_type).
+                    .cast => {
+                        if (oid != R.TEXT or n.typmod >= 0 or n.a == none or self.rules.node(n.a).kind != .text_literal) return error.UnsupportedStatement;
+                        return self.text(self.rules.node(n.a), oid);
+                    },
+                    .int_literal => {
+                        if (oid != R.INT4) return error.UnsupportedStatement;
+                        try self.word(oid, 4, @bitCast(n.integer));
+                        return .{};
+                    },
+                    .bool_literal => {
+                        try self.word(oid, 1, @intFromBool(n.boolean));
+                        return .{};
+                    },
+                    .binary => {
+                        const name = try opName(n);
+                        const left = typeOf(self.rules.node(n.a));
+                        const right = typeOf(self.rules.node(n.b));
+                        const op = for (&operator_catalog.operators) |*candidate| {
+                            if (candidate.left == left and candidate.right == right and std.mem.eql(u8, candidate.name, name)) break candidate;
+                        } else return error.UnsupportedStatement;
+                        if (n.integer == user_call) return error.UnsupportedStatement;
+                        // The collations come before the arguments, which
+                        // decide them.
+                        const start = self.out.len;
+                        var merged: collation.Merge = .{};
+                        for ([_]u16{ n.a, n.b }) |arg| {
+                            const found = try self.node(arg);
+                            merged.add(found.oid, found.state) catch return error.UnsupportedStatement;
+                        }
+                        if (merged.state == .conflict) return error.UnsupportedStatement;
+                        self.out.len = start;
+                        const collated = collation.collatable(n.ty);
+                        try self.out.add("{OPEXPR");
+                        try self.field("opno", op.oid);
+                        try self.field("opfuncid", op.function_oid);
+                        try self.field("opresulttype", op.result);
+                        try self.out.add(" :opretset false");
+                        try self.field("opcollid", if (collated) merged.oid else 0);
+                        try self.field("inputcollid", merged.oid);
+                        try self.out.add(" :args (");
+                        _ = try self.node(n.a);
+                        try self.out.byte(' ');
+                        _ = try self.node(n.b);
+                        try self.out.add(") :location -1}");
+                        return if (collated) .{ .oid = merged.oid, .state = merged.state } else .{};
+                    },
+                    .and_op, .or_op => {
+                        try self.out.add(if (n.kind == .and_op) "{BOOLEXPR :boolop and :args (" else "{BOOLEXPR :boolop or :args (");
+                        try self.chain(id, n.kind);
+                        try self.out.add(") :location -1}");
+                        return .{};
+                    },
+                    .not_op => {
+                        try self.out.add("{BOOLEXPR :boolop not :args (");
+                        _ = try self.node(n.a);
+                        try self.out.add(") :location -1}");
+                        return .{};
+                    },
+                    else => return error.UnsupportedStatement,
+                }
+            }
+
+            /// makeAndExpr / makeOrExpr: a chain is flat on its left.
+            fn chain(self: *const Tree, id: u16, kind: ast.NodeKind) Error!void {
+                const n = self.rules.node(id);
+                if (self.rules.node(n.a).kind == kind) try self.chain(n.a, kind) else _ = try self.node(n.a);
+                try self.out.byte(' ');
+                _ = try self.node(n.b);
+            }
+
+            /// A by-value constant: its Datum's eight bytes.
+            fn word(self: *const Tree, oid: u32, size: i64, value: u64) Error!void {
+                try self.out.add("{CONST");
+                try self.field("consttype", oid);
+                try self.out.add(" :consttypmod -1 :constcollid 0");
+                try self.field("constlen", size);
+                try self.out.add(" :constbyval true :constisnull false :location -1");
+                try self.field("constvalue", size);
+                try self.bytes(std.mem.asBytes(&std.mem.nativeToLittle(u64, value)), &.{});
+            }
+
+            /// A text constant: a varlena, its length word first.
+            fn text(self: *const Tree, n: *const ast.Node, oid: u32) Error!Collated {
+                if (oid != R.TEXT) return error.UnsupportedStatement;
+                var buffer: [256]u8 = undefined;
+                if (n.text.len > buffer.len) return error.UnsupportedStatement;
+                lexer.decodeQuoted(self.rules.source, n.text, buffer[0..n.text.len]);
+                const size: u32 = @intCast(n.text.len + 4);
+                try self.out.add("{CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1");
+                try self.field("constvalue", size);
+                try self.bytes(std.mem.asBytes(&std.mem.nativeToLittle(u32, size << 2)), buffer[0..n.text.len]);
+                return .{ .oid = collation.default_oid, .state = .implicit };
+            }
+
+            /// outDatum: each byte a signed number.
+            fn bytes(self: *const Tree, head: []const u8, rest: []const u8) Error!void {
+                try self.out.add(" [ ");
+                for ([_][]const u8{ head, rest }) |part| for (part) |c| {
+                    try self.out.number(@as(i8, @bitCast(c)));
+                    try self.out.byte(' ');
+                };
+                try self.out.add("]}");
+            }
+        };
 
         /// The OLD / NEW entries of a rule action's range table: reached
         /// by their names only (transformRuleStmt adds them to the

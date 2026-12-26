@@ -266,6 +266,7 @@ fn rowPlacePolicies() void {
         "UPDATE current_check_2 SET b = 'Manzana' WHERE CURRENT OF current_check_cursor",
     });
     rows(d, "SELECT ctid::text, * FROM current_check_2", &.{"(0,2)|1|Manzana"});
+    run(d, &.{"EXPLAIN (COSTS OFF) UPDATE current_check_2 SET b = 'x' WHERE CURRENT OF current_check_cursor"});
     run(d, &.{ "ROLLBACK", "INSERT INTO current_check_2 VALUES (2, 'Pear')" });
     // A new row has no place yet.
     run(d, &.{ "RESET ROLE", "ALTER POLICY p1 ON current_check_2 USING (current_check_2.ctid = '(0,1)')", "SET ROLE rls_bob" });
@@ -325,6 +326,27 @@ fn constantPredicates() void {
     refuses(d, "REFRESH MATERIALIZED VIEW CONCURRENTLY partial_mv", error.ObjectNotInPrerequisiteState, "cannot refresh materialized view \"public.partial_mv\" concurrently", "");
 }
 
+/// pg_policy.polqual: nodeToString (rowsecurity.sql's collation test).
+fn policyTrees() void {
+    const d = &db;
+    run(d, &.{
+        "CREATE TABLE coll_t (c text, n int)",
+        "INSERT INTO coll_t VALUES ('bar', 1)",
+        "CREATE POLICY coll_p ON coll_t USING (c < ('foo'::text COLLATE \"C\"))",
+        "CREATE POLICY coll_q ON coll_t FOR INSERT WITH CHECK (n = 5 AND c <> 'x' AND true)",
+        "CREATE POLICY coll_r ON coll_t FOR DELETE USING (length(c) > 2)",
+    });
+    rows(d, "SELECT (string_to_array(polqual, ':'))[7] AS inputcollid FROM pg_policy WHERE polrelid = 'coll_t'::regclass AND polname = 'coll_p'", &.{"inputcollid 950 "});
+    rows(d, "SELECT polqual FROM pg_policy WHERE polname = 'coll_p'", &.{"{OPEXPR :opno 664 :opfuncid 740 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 950 :args ({VAR :varno 1 :varattno 1 :vartype 25 :vartypmod -1 :varcollid 100 :varnullingrels (b) :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn 1 :location -1} {COLLATEEXPR :arg {CONST :consttype 25 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false :location -1 :constvalue 7 [ 28 0 0 0 102 111 111 ]} :collOid 950 :location -1}) :location -1}"});
+    rows(d, "SELECT polname, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid), left(polwithcheck, 30) FROM pg_policy WHERE polrelid = 'coll_t'::regclass ORDER BY 1", &.{
+        "coll_p|(c < ('foo'::text COLLATE \"C\"))|NULL|NULL",
+        "coll_q|NULL|(((n = 5) AND (c <> 'x'::text)) AND true)|{BOOLEXPR :boolop and :args ({",
+        "coll_r|(length(c) > 2)|NULL|NULL",
+    });
+    rows(d, "SELECT policyname, qual FROM pg_policies WHERE tablename = 'coll_t' AND qual IS NOT NULL ORDER BY 1", &.{ "coll_p|(c < ('foo'::text COLLATE \"C\"))", "coll_r|(length(c) > 2)" });
+    run(d, &.{"DROP TABLE coll_t"});
+}
+
 pub fn main() !void {
     syntaxForms();
     relationSizes();
@@ -332,6 +354,7 @@ pub fn main() !void {
     rowPlacePolicies();
     castPrivileges();
     constantPredicates();
+    policyTrees();
     if (failures != 0) {
         std.debug.print("SQL-CATALOG-WRITES: {d} of {d} assertions failed\n", .{ failures, assertions });
         return error.CatalogWritesContractFailed;

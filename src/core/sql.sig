@@ -24101,6 +24101,49 @@ pub fn Database(comptime config: Config) type {
             return buffer[0..length];
         }
 
+        const policy_tree_bytes = 4096;
+
+        /// pg_policy.polqual / polwithcheck: nodeToString of the policy's
+        /// expression where the deparser writes such a tree
+        /// (RU.nodeTree); null for its text.
+        noinline fn policyTree(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, out: []u8) ?[]const u8 {
+            const pool = scope.pool;
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const id = P.parseExpression(source, pool) catch return null;
+            const env = deparseEnv(scope);
+            var text: ruleutils_module.Out = .{ .buf = out };
+            RU.nodeTree(&env, pool, source, id, .{ .relation = self.deparseRelationOf(scope, table) }, &policyAttribute, &text) catch return null;
+            return out[0..text.len];
+        }
+
+        fn policyAttribute(rel: *const RU.Relation, index: usize) RU.Attribute {
+            const table: *const S.Table = @ptrFromInt(rel.handle);
+            const column = &table.columns[index];
+            return .{ .number = attributeNumber(table, index), .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)) };
+        }
+
+        /// pg_get_expr of a policy's node tree (policyTree): the expression
+        /// of the policy on `table` whose tree it is.
+        noinline fn policyTreeText(self: *const Self, scope: *const CatalogScope, table: *const S.Table, tree: []const u8, pretty: bool, out: []u8) Error!?usize {
+            var buffer: [policy_tree_bytes]u8 = undefined;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .policy or o.target != table.oid or !O.visible(o, scope.snap)) continue;
+                for ([_][]const u8{ if (o.flags & CO.policy_using != 0) o.usingText() else "", if (o.flags & CO.policy_check != 0) o.checkText() else "" }) |source| {
+                    if (source.len == 0) continue;
+                    const own = self.policyTree(scope, table, source, &buffer) orelse continue;
+                    if (!std.mem.eql(u8, own, tree)) continue;
+                    if (pretty) return self.deparseExpression(scope, table, source, ruleutils_types.BOOL, -1, false, true, out);
+                    var display: [O.text_capacity]u8 = undefined;
+                    const text = try self.policyDisplay(scope, self.visibleTableSlot(table.oid, scope.snap), source, &display);
+                    if (text.len > out.len) return error.TextCapacity;
+                    @memcpy(out[0..text.len], text);
+                    return text.len;
+                }
+            }
+            return null;
+        }
+
         /// The policy expressions a policy command allows (42601 otherwise).
         fn policyShape(command: CO.Command, has_using: bool, has_check: bool) Error!void {
             if (command == .insert and has_using) return error.Syntax;
@@ -31126,8 +31169,11 @@ pub fn Database(comptime config: Config) type {
                 const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
                 const owner_slot = self.visibleTableSlot(o.target, snapshot);
                 var buffer: [O.text_capacity]u8 = undefined;
-                const qual: Cell = if (o.flags & CO.policy_using != 0) try sinkTextCell(sink, try self.policyDisplay(scope, owner_slot, o.usingText(), &buffer)) else .null_value;
-                const check: Cell = if (o.flags & CO.policy_check != 0) try sinkTextCell(sink, try self.policyDisplay(scope, owner_slot, o.checkText(), &buffer)) else .null_value;
+                var tree: [policy_tree_bytes]u8 = undefined;
+                const nodes = view == .pg_policy and owner_slot != null;
+                const room = if (sink.valueBytes() == null) @min(tree.len, config.text_bytes) else tree.len;
+                const qual: Cell = if (o.flags & CO.policy_using == 0) .null_value else try sinkTextCell(sink, (if (nodes) self.policyTree(scope, &self.tables[owner_slot.?], o.usingText(), tree[0..room]) else null) orelse try self.policyDisplay(scope, owner_slot, o.usingText(), &buffer));
+                const check: Cell = if (o.flags & CO.policy_check == 0) .null_value else try sinkTextCell(sink, (if (nodes) self.policyTree(scope, &self.tables[owner_slot.?], o.checkText(), tree[0..room]) else null) orelse try self.policyDisplay(scope, owner_slot, o.checkText(), &buffer));
                 if (view == .pg_policy) {
                     const code: []const u8 = switch (command) {
                         .all => "*",
@@ -37506,6 +37552,9 @@ pub fn Database(comptime config: Config) type {
             const slot = self.visibleTableSlot(relation, self.seq_snap) orelse return null;
             const table = &self.tables[slot];
             if (parseNodeTreeReference(source)) |reference| return self.nodeTreeText(&scope, table, reference, pretty, out);
+            for ([_][]const u8{ "{OPEXPR ", "{BOOLEXPR ", "{VAR ", "{CONST " }) |head| {
+                if (std.mem.startsWith(u8, source, head)) return self.policyTreeText(&scope, table, source, pretty, out);
+            }
             if (!pretty) return null;
             var length: usize = 0;
             var start: usize = 0;
