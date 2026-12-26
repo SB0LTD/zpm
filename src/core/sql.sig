@@ -6871,14 +6871,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// dropdb's checks: the database to drop, or null when IF EXISTS
-        /// found none (and said so). Its owner's or a superuser's.
+        /// found none (the engine then answers the statement, with its
+        /// notice). Its owner's or a superuser's.
         pub fn checkDropDatabase(self: *Self, name: []const u8, if_exists: bool) Error!?u32 {
             self.installRole();
             const snap: Snapshot = .{ .csn = self.csn };
             const view = self.databaseNamed(name, snap) orelse {
-                if (!if_exists) return self.noDatabase(name);
-                self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
-                return null;
+                return if (if_exists) null else self.noDatabase(name);
             };
             if (!self.ownsDatabase(&view, snap)) return self.denied("must be owner of database {s}", .{name});
             if (view.is_template) return self.raiseWith(error.DropTemplateDatabase).message("cannot drop a template database", .{}).raise();

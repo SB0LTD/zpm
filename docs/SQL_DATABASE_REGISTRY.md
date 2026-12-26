@@ -21,10 +21,12 @@ bytes as an alternative to extending the adapter type. SSL, GSS and cancellation
 existing transport paths. Adapters without the hook use the single-database
 path.
 
-The cluster utility parser recognizes standalone `CREATE DATABASE name` and
-`DROP DATABASE [IF EXISTS] name` in the PostgreSQL dialect. Product integration
-requires an explicit cluster command path, transaction-block checks and
-ownership checks. The normal database executor remains responsible for
+The cluster utility parser recognizes standalone `CREATE DATABASE name` with
+its options and `DROP DATABASE [IF EXISTS] name` in the PostgreSQL dialect.
+Product integration requires an explicit cluster command path and
+transaction-block checks; `checkCreateDatabase` and `checkDropDatabase` make
+PostgreSQL's permission and option checks in the session's role. `ALTER
+DATABASE` is an ordinary statement of the engine. The normal database executor remains responsible for
 database-local SQL and WAL.
 
 `Database.setDatabaseCatalog` optionally exposes the embedding's live OID,
@@ -58,3 +60,42 @@ the name from the bound lease.
 
 The product owns durable journaling, per-database Store provisioning,
 identity policy, transport integration and crash/restart validation.
+
+## Shared objects
+
+Roles, memberships, role and database settings, tablespaces, comments on
+roles, and every database's attributes (owner, current name, flags,
+connection limit, tablespace) and grants are the same in every Store of a
+cluster. Each Store holds a full copy, so a query and a privilege check read
+their own Store only: several databases cost reads nothing.
+
+`Store.cluster` names the peers; `DatabaseCatalog.peer` gives the engine
+theirs. A transaction that changes shared objects:
+
+1. claims them, one transaction in the cluster at a time; another gets
+   `55P03`;
+2. raises the shared version and commits in its own Store and WAL. This is
+   the commit point;
+3. is copied into every other open Store, as one durable transaction of each.
+
+`Store.syncCluster` runs at startup, before any session: a crash between the
+steps leaves a Store with an older version, and it takes the objects of the
+newest. A cluster whose Stores never shared objects joins only when their
+roles are equal; `syncCluster` answers false otherwise, and the embedding
+leaves the databases separate. Two-phase commit of shared changes is refused
+(`0A000`).
+
+For CREATE, `storeDatabaseAttributes` records the new database's attributes
+before its Store exists, and `adoptShared` gives the new Store the shared
+objects before the journal lists it. For DROP, `forgetDatabases` removes them
+after the journal's tombstone. `forgetDatabases` at startup removes what an
+interrupted CREATE or DROP left. Attributes of an unlisted database are never
+visible in `pg_database`.
+
+`ALTER DATABASE ... RENAME` changes the attributes only. The embedding's
+`changed` hook then gives the registry the new names (`describe`); its journal
+keeps the name a database was created with, so uniqueness is checked against
+the current names (`unique`), not the journal's.
+
+These objects are additional change-log kinds. Older logs and images load
+unchanged.
