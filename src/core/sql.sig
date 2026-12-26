@@ -37344,6 +37344,10 @@ pub fn Database(comptime config: Config) type {
                         const kept = &self.table_stats[found.slot];
                         if (kept.oid == table.oid) class.size = kept.sizeFor(snapshot.slot);
                         const files = include_files;
+                        if (files) {
+                            const number = self.fileNumber(table.oid, 0, snapshot);
+                            if (number != 0) class.file = number;
+                        }
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, S.attributeCount(table), class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class, if (files) .{ self.fileNumber(table.oid, 1, snapshot), self.fileNumber(table.oid, 2, snapshot) } else @splat(0));
                         var entries = IndexEntries.init(table);
@@ -42223,7 +42227,8 @@ pub fn Database(comptime config: Config) type {
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
             try self.alterRowHistory(slot, source, alter, snap);
-            if (rewrite_reason != 0) try self.recordRewrite(index, source.oid, alter) else if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            const numbered = rewrite_reason == 0 or try self.recordRewrite(index, source.oid, alter, snap);
+            if (rewrite_reason == 0 and alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42242,6 +42247,7 @@ pub fn Database(comptime config: Config) type {
                 self.oid_counter += 1;
             };
             if (alter.with.options.len != 0) try self.setIndexOptions(slot, copy.indexes[copy.index_count - 1].oid, &alter.with, false, snap);
+            if (!numbered) try self.newRelationFile(slot, source.oid, 0, snap);
             if (late_primary) {
                 copy.primary_index_oid = try self.takeOid();
                 copy.pending_late_primary = !fold_created_primary;
@@ -42435,18 +42441,22 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The settings of an ALTER that rewrote the table's rows: with a
-        /// new file number (pg_class.relfilenode). The number stays as it
-        /// was when the list is full, or when half of the pool's entries
-        /// are taken and the table has none: settings a statement asks for
-        /// come first.
-        noinline fn recordRewrite(self: *Self, copy_slot: usize, oid: u32, alter: *const B.AlterTable) Error!void {
+        /// new file number (pg_class.relfilenode). False when the number
+        /// goes to a catalog object instead (newRelationFile): the table has
+        /// one, the list is full, or half of the pool's entries are taken
+        /// and the table has none (settings a statement asks for come first).
+        noinline fn recordRewrite(self: *Self, copy_slot: usize, oid: u32, alter: *const B.AlterTable, snap: Snapshot) Error!bool {
+            if (self.fileNumber(oid, 0, snap) != 0) {
+                if (alter.settings) try self.recordSettings(copy_slot, oid, alter.extras.reloptions.slice());
+                return false;
+            }
             const current = self.rel_options.find(oid);
             const list = if (alter.settings) alter.extras.reloptions.slice() else current;
             if (current.len == 0 and list.len == 0) {
                 var taken: usize = 0;
                 const live = self.liveTables();
                 for (self.rel_options.oids) |held| taken += @intFromBool(held != 0 and live.has(held));
-                if (taken >= S.rel_option_tables / 2) return;
+                if (taken >= S.rel_option_tables / 2) return false;
             }
             var bytes: [S.reloptions_capacity]u8 = undefined;
             var builder: rel_settings.Builder = .{ .out = &bytes };
@@ -42454,10 +42464,11 @@ pub fn Database(comptime config: Config) type {
             const number = std.fmt.bufPrint(&digits, "{d}", .{change_log.first_oid + self.oid_counter}) catch unreachable;
             rel_settings.put(list, rel_settings.file_number_key, number, &builder) catch {
                 if (alter.settings) try self.recordSettings(copy_slot, oid, list);
-                return;
+                return false;
             };
             _ = try self.takeOid();
             try self.recordSettings(copy_slot, oid, builder.slice());
+            return true;
         }
 
         /// pg_class.relfilenode of a table with storage and these settings.

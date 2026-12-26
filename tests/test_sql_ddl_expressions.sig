@@ -421,6 +421,33 @@ fn relationFiles() !void {
     try both("SELECT count(*) FROM pg_class c JOIN pg_class f ON f.relfilenode = c.oid WHERE f.relname = 'f'", "0");
 }
 
+/// A rewrite numbers its file when the settings pool is half taken too.
+fn fileNumbersWithoutRoom() !void {
+    reset();
+    try run("CREATE TABLE seen (n oid)");
+    for (0..8) |index| {
+        var text: [64]u8 = undefined;
+        try run(try std.fmt.bufPrint(&text, "CREATE TABLE s{d} (a int) WITH (fillfactor = 70)", .{index}));
+    }
+    try run("CREATE TABLE f (id int PRIMARY KEY)");
+    try run("INSERT INTO f VALUES (1), (2)");
+    try run("ALTER TABLE f ADD d float8 DEFAULT random()");
+    const numbers = "SELECT relfilenode = oid, relfilenode = pg_relation_filenode(oid), pg_filenode_relation(0, relfilenode)::text, pg_filenode_relation(0, oid) IS NULL, reloptions IS NULL FROM pg_class WHERE relname = 'f'";
+    try both(numbers, "f|t|f|t|t");
+    try run("INSERT INTO seen SELECT relfilenode FROM pg_class WHERE relname = 'f'");
+    const change = try db.begin();
+    try statement(change, "ALTER TABLE f ADD e float8 DEFAULT random()");
+    try same(try rows(change, "SELECT relfilenode = (SELECT n FROM seen) FROM pg_class WHERE relname = 'f'"), "f");
+    db.abort(change);
+    try both("SELECT relfilenode = (SELECT n FROM seen) FROM pg_class WHERE relname = 'f'", "t");
+    // The table keeps to one place for its number, with settings of its own.
+    try run("DROP TABLE s0, s1, s2");
+    try run("ALTER TABLE f SET (fillfactor = 70)");
+    try run("ALTER TABLE f ALTER d TYPE float4");
+    try both("SELECT relfilenode = (SELECT n FROM seen), relfilenode = oid, reloptions::text FROM pg_class WHERE relname = 'f'", "f|f|{fillfactor=70}");
+    try both("SELECT count(*) FROM pg_class c JOIN pg_class f ON f.relfilenode = c.oid WHERE f.relname = 'f'", "0");
+}
+
 fn errorPositions() !void {
     reset();
     try run("CREATE TABLE list_parted (a int) PARTITION BY LIST (a)");
@@ -509,6 +536,7 @@ pub fn main() !void {
     try relationsInCatalogSchema();
     try rowPartitionKeys();
     try relationFiles();
+    try fileNumbersWithoutRoom();
     try errorPositions();
     try alterForms();
     try inheritedRows();
