@@ -3327,7 +3327,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const length = w.at;
                     try w.u32be(0);
                     const start = w.at;
-                    w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch return error.BufferTooSmall;
+                    w.at += T.sendBinary(cell, self.result.column_types[field], session, w.bytes[w.at..]) catch |err| return T.outputError(session, err);
                     write32(w.bytes[length..][0..4], @intCast(w.at - start));
                     if (self.converting()) try self.clientField(db, w, length, cell, true, session);
                 }
@@ -3349,13 +3349,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     var value: []const u8 = undefined;
                     if (nominal == null and T.outOfLine(cell)) {
                         const free = whole[sink.at..];
-                        const length = T.sendText(cell, session, free) catch return error.BufferTooSmall;
+                        const length = T.sendText(cell, session, free) catch |err| return T.outputError(session, err);
                         const tail = whole[whole.len - length ..];
                         std.mem.copyBackwards(u8, tail, free[0..length]);
                         value = tail;
                         sink.bytes = whole[0 .. whole.len - length];
                     } else {
-                        const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
+                        const length = nominal orelse (T.sendText(cell, session, &text) catch |err| return T.outputError(session, err));
                         value = text[0..length];
                     }
                     if (options.format == .csv) {
@@ -4626,7 +4626,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .none => return,
                 .whole => {},
                 .inside => {
-                    const length = T.sendText(cell, session, w.bytes[w.at..]) catch return error.BufferTooSmall;
+                    const length = T.sendText(cell, session, w.bytes[w.at..]) catch |err| return T.outputError(session, err);
                     if (plainAscii(w.bytes[w.at..][0..length])) return;
                     _ = db.copyRaise(error.UnsupportedStatement).message("binary output of an array or composite value with text outside ASCII is not supported with client_encoding {s}", .{sql.encoding_names[self.client_encoding]});
                     return error.UnsupportedStatement;
@@ -4871,7 +4871,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 } else try w.number(n),
                 else => {
                     const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null;
-                    const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch return error.BufferTooSmall);
+                    const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch |err| return T.outputError(session, err));
                     w.at += size;
                 },
             }

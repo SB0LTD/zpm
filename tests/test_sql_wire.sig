@@ -849,6 +849,15 @@ fn rowsBeforeError() !void {
     try noRows(try query("EXECUTE fin_rows"));
     try noRows(try query("COPY (SELECT 10 / v FROM fin) TO STDOUT"));
     try expect(try query("SELECT count(*) FROM fin"), "T:count/20 ;4 C:SELECT 1 Z:I");
+    // A value whose output fails gives its own error: here a range whose
+    // bounds' row type was altered after they were formed.
+    try expect(try query("CREATE TABLE old_row (a text, b bytea)"), "C:CREATE TABLE Z:I");
+    try expect(try query("CREATE TYPE old_rows AS RANGE (SUBTYPE = old_row)"), "C:CREATE TYPE Z:I");
+    try expect(try query("DECLARE old_c CURSOR WITH HOLD FOR SELECT old_rows('(a,)', '(b,)')"), "C:DECLARE CURSOR Z:I");
+    try expect(try query("ALTER TABLE old_row ALTER COLUMN b TYPE text"), "C:ALTER TABLE Z:I");
+    try noRows(try query("SELECT 10 / v FROM fin WHERE id = 3"));
+    const altered = try query("FETCH NEXT FROM old_c");
+    try check(std.mem.indexOf(u8, altered, "22P07:row type of datum tuple was altered") != null);
     close();
 }
 
