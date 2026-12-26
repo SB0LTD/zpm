@@ -1,8 +1,9 @@
-//! A picture file as people have them, PNG or JPEG, into upright RGB.
+//! A picture file as people have them, PNG, JPEG, WebP or BMP, into upright
+//! RGB. Of one that moves, its first picture.
 //!
 //! What a vision model's reference does before it resizes (transformers
 //! image_utils.load_image, qwen-vl-utils vision_process.to_rgb):
-//!   - the EXIF orientation is applied, of a PNG's eXIf chunk too
+//!   - the EXIF orientation is applied, of a PNG's or a WebP's too
 //!   - see-through parts are laid on white, with Pillow's rounding
 //!   - 16-bit samples keep their high byte
 //!
@@ -12,9 +13,11 @@
 const std = @import("std");
 const png = @import("png_decode");
 const jpeg = @import("jpeg_decode");
+const webp = @import("webp_decode");
+const bmp = @import("bmp_decode");
 
 pub const Error = error{
-    /// Neither PNG nor JPEG.
+    /// None of these four.
     UnknownFormat,
     /// One of their rare kinds.
     UnsupportedKind,
@@ -28,7 +31,7 @@ pub const max_side = 32_768;
 /// colour takes 620 MB while it is decoded, a usual one 390 MB.
 pub const max_pixels = 50 << 20;
 
-pub const Format = enum { png, jpeg };
+pub const Format = enum { png, jpeg, webp, bmp };
 
 pub const Picture = struct {
     format: Format,
@@ -74,6 +77,23 @@ pub fn examine(data: []const u8) Error!Picture {
             .work_bytes = info.workBytes() + info.outBytes() * @as(usize, if (way == 1) 1 else 2),
         };
     }
+    if (webp.isWebp(data)) {
+        const info = webp.readInfo(data) catch return error.Damaged;
+        try allow(info.width, info.height);
+        const way = orientation(info.exif);
+        return .{
+            .format = .webp,
+            .stored_width = info.width,
+            .stored_height = info.height,
+            .orientation = way,
+            .work_bytes = info.workBytes() + info.outBytes() + (if (way == 1) 0 else info.outBytes() / 4 * 3),
+        };
+    }
+    if (std.mem.startsWith(u8, data, "BM")) {
+        const info = bmp.readInfo(data) catch |e| return if (e == error.Unsupported) error.UnsupportedKind else error.Damaged;
+        try allow(info.width, info.height);
+        return .{ .format = .bmp, .stored_width = info.width, .stored_height = info.height, .orientation = 1, .work_bytes = info.outBytes() };
+    }
     return error.UnknownFormat;
 }
 
@@ -107,11 +127,7 @@ pub fn decode(data: []const u8, picture: *const Picture, work: []align(2) u8) Er
                 error.ScratchTooSmall, error.RawTooSmall, error.OutputTooSmall => error.NoRoom,
                 else => error.Damaged,
             };
-            for (0..pixels) |i| {
-                const p = rgba[i * 4 ..][0..4].*;
-                for (rgba[i * 3 ..][0..3], p[0..3]) |*o, v| o.* = onWhite(v, p[3]);
-            }
-            rgb = rgba[0 .. pixels * 3];
+            rgb = close(rgba);
             if (turned) spare = work[data.len + raw + pixels * 4 ..][0 .. pixels * 3];
         },
         .jpeg => {
@@ -121,12 +137,35 @@ pub fn decode(data: []const u8, picture: *const Picture, work: []align(2) u8) Er
             if (turned) spare = work[own + pixels * 3 ..][0 .. pixels * 3];
             jpeg.decode(data, &info, work[0..own], rgb) catch |err| return failure(err);
         },
+        .webp => {
+            const info = webp.readInfo(data) catch return error.Damaged;
+            const own = info.workBytes();
+            const rgba = work[own..][0 .. pixels * 4];
+            webp.decode(&info, work[0..own], rgba) catch |err| return if (err == error.NoRoom) error.NoRoom else error.Damaged;
+            rgb = close(rgba);
+            if (turned) spare = work[own + pixels * 4 ..][0 .. pixels * 3];
+        },
+        .bmp => {
+            const info = bmp.readInfo(data) catch return error.Damaged;
+            const rgba = work[0 .. pixels * 4];
+            bmp.decode(&info, rgba) catch return error.Damaged;
+            rgb = close(rgba);
+        },
     }
     if (!turned) return rgb;
     turn(picture, rgb, spare);
     return spare;
 }
 
+/// RGBA laid on white, moved together to RGB.
+fn close(rgba: []u8) []u8 {
+    const pixels = rgba.len / 4;
+    for (0..pixels) |i| {
+        const p = rgba[i * 4 ..][0..4].*;
+        for (rgba[i * 3 ..][0..3], p[0..3]) |*o, v| o.* = onWhite(v, p[3]);
+    }
+    return rgba[0 .. pixels * 3];
+}
 /// Pillow's paste over 255 with a mask (Paste.c, BLEND).
 fn onWhite(value: u8, alpha: u8) u8 {
     const sum = @as(u32, value) * alpha + 255 * (255 - @as(u32, alpha)) + 128;
