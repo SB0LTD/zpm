@@ -37,6 +37,8 @@ pub const Tool = struct {
     server: u32 = 0,
     /// The name on that server.
     remote_name: []const u8 = "",
+    /// Address of the small interface that shows its results (MCP apps).
+    view: []const u8 = "",
     /// The server marks it as destructive; it can only make things stricter.
     destructive: bool = false,
     /// It sends the user's work away for good: every call asks, at every
@@ -90,6 +92,7 @@ pub fn Registry(comptime capacity: usize, comptime text_bytes: usize) type {
                 own.description = try self.keep(tool.description);
                 own.parameters = try self.keep(tool.parameters);
                 own.remote_name = try self.keep(tool.remote_name);
+                own.view = try self.keep(tool.view);
             }
             var hash = std.hash.Wyhash.init(tool.fingerprint);
             for ([_][]const u8{ own.name, own.description, own.parameters, own.remote_name }) |part| {

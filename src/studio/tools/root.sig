@@ -11,6 +11,7 @@ pub const diff = @import("diff.sig");
 pub const files = @import("files.sig");
 pub const html_text = @import("html_text.sig");
 pub const web = @import("web.sig");
+pub const web_load = @import("web_load.sig");
 pub const mcp = @import("mcp.sig");
 pub const skills = @import("skills.sig");
 pub const memory = @import("memory.sig");
@@ -31,6 +32,7 @@ test {
     _ = @import("files_test.sig");
     _ = html_text;
     _ = web;
+    _ = web_load;
     _ = @import("mcp_test.sig");
     _ = skills;
     _ = memory;

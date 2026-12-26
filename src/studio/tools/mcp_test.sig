@@ -274,3 +274,18 @@ test "mcp: names and headers" {
     var out: [400]u8 = undefined;
     try testing.expectEqualStrings("Mcp-Param-T: =?base64?bGluZTEKbGluZTI=?=\r\nMcp-Param-N: -7\r\n", mcp.parameterHeaders("{\"properties\":{\"t\":{\"x-mcp-header\":\"T\"},\"n\":{\"x-mcp-header\":\"N\"},\"u\":{\"x-mcp-header\":\"U\"}}}", "{\"t\":\"line1\\nline2\",\"n\":-7,\"u\":null}", &out).?);
 }
+
+test "mcp: an interface that a tool names, and one that comes with a result" {
+    try pipes(&.{"views"});
+    defer client.close();
+    _ = try client.addTools(&tools, quick);
+    const tool = tools.find("mcp__fake-one__show_map").?;
+    try testing.expectEqualStrings("ui://map/view", tool.view);
+    try testing.expectEqualStrings("", tools.find("mcp__fake-one__count").?.view);
+    _ = try client.callTool(tool, "{\"text\":\"hi\"}", quick);
+    try testing.expectEqualStrings("", client.view);
+    const page = try client.readView(tool.view, quick);
+    try testing.expect(std.mem.startsWith(u8, page, "\"<!doctype html>"));
+    // The model is told of it and does not get its source.
+    try testing.expectEqualStrings("[An interactive view, shown to the user]\n", (try client.readResource(tool.view, quick)).text);
+}

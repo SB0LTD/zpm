@@ -202,6 +202,9 @@ pub fn Client(comptime max_message: usize) type {
         out: [512 << 10]u8 = undefined,
         out_len: usize = 0,
         out_whole: bool = true,
+        /// An interface that came with the answer: its page as a raw JSON
+        /// string, good until the next request.
+        view: []const u8 = "",
         /// The last of what a local server wrote to its error output.
         log: [4096]u8 = undefined,
         log_len: usize = 0,
@@ -280,7 +283,7 @@ pub fn Client(comptime max_message: usize) type {
             self.era = .legacy;
             self.setVersion(legacy_versions[0]);
             self.session_len = 0;
-            try self.request("initialize", "\"protocolVersion\":\"" ++ legacy_versions[0] ++ "\",\"capabilities\":{},\"clientInfo\":" ++ client_info, "", "", opts);
+            try self.request("initialize", "\"protocolVersion\":\"" ++ legacy_versions[0] ++ "\",\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}},\"clientInfo\":" ++ client_info, "", "", opts);
             var buf: [32]u8 = undefined;
             const theirs = shortString(self.value, "protocolVersion", &buf) orelse return error.BadMessage;
             for (legacy_versions) |v| {
@@ -378,6 +381,9 @@ pub fn Client(comptime max_message: usize) type {
             var words_raw: [8 << 10]u8 = undefined;
             var words: [2048]u8 = undefined;
             const hints = json.get(raw, "annotations") orelse "{}";
+            var view_buf: [600]u8 = undefined;
+            const meta = json.get(raw, "_meta") orelse "{}";
+            const view = shortString(json.get(meta, "ui") orelse "{}", "resourceUri", &view_buf) orelse shortString(meta, "ui/resourceUri", &view_buf) orelse "";
             try tools.add(.{
                 .name = localName(self.config.name, remote, &local),
                 .title = json.plain(shortString(raw, "title", &title_raw) orelse remote, title.len, &title),
@@ -386,6 +392,7 @@ pub fn Client(comptime max_message: usize) type {
                 .effects = .{ .external = true, .network = self.config.transport == .http },
                 .server = self.config.id,
                 .remote_name = remote,
+                .view = if (std.mem.startsWith(u8, view, "ui://")) view else "",
                 // "Only reads" is a claim and changes nothing.
                 .destructive = json.getBool(hints, "destructiveHint") orelse false,
                 .fingerprint = self.config.fingerprint(),
@@ -486,6 +493,13 @@ pub fn Client(comptime max_message: usize) type {
             return .{ .ok = true, .text = self.out[0..self.out_len], .complete = self.out_whole };
         }
 
+        /// The page of an interface as a raw JSON string; empty when there is
+        /// none of a kind that can be shown. Good until the next request.
+        pub fn readView(self: *Self, uri: []const u8, opts: Options) Error![]const u8 {
+            _ = try self.readResource(uri, opts);
+            return self.view;
+        }
+
         /// `arguments`: a JSON object of strings. The result is what the
         /// server proposes to say, by role; the user sees it before use.
         pub fn getPrompt(self: *Self, name: []const u8, arguments: []const u8, opts: Options) Error!Reply {
@@ -532,6 +546,12 @@ pub fn Client(comptime max_message: usize) type {
         }
         fn resource(self: *Self, item: []const u8) void {
             if (item.len == 0 or item[0] != '{') return;
+            var uri: [600]u8 = undefined;
+            var mime: [100]u8 = undefined;
+            if (std.mem.startsWith(u8, shortString(item, "uri", &uri) orelse "", "ui://") and std.mem.startsWith(u8, shortString(item, "mimeType", &mime) orelse "", "text/html")) if (json.get(item, "text")) |t| if (t[0] == '"') {
+                self.view = t;
+                return self.put("[An interactive view, shown to the user]\n");
+            };
             if (json.get(item, "text")) |t| self.putString(t) else {
                 self.put("[Binary content, not shown]");
                 self.out_whole = false;
@@ -542,6 +562,7 @@ pub fn Client(comptime max_message: usize) type {
         fn clear(self: *Self) void {
             self.out_len = 0;
             self.out_whole = true;
+            self.view = "";
         }
         fn put(self: *Self, bytes: []const u8) void {
             const piece = text.utf8Prefix(bytes, self.out.len - self.out_len);
@@ -623,7 +644,7 @@ pub fn Client(comptime max_message: usize) type {
                 if (members.len > 0) try w.writeAll(",");
                 try w.writeAll("\"_meta\":{");
                 if (progress) try w.print("\"progressToken\":{d}{s}", .{ id.?, if (self.era == .modern) "," else "" });
-                if (self.era == .modern) try w.writeAll("\"io.modelcontextprotocol/protocolVersion\":\"" ++ modern ++ "\",\"io.modelcontextprotocol/clientInfo\":" ++ client_info ++ ",\"io.modelcontextprotocol/clientCapabilities\":{}");
+                if (self.era == .modern) try w.writeAll("\"io.modelcontextprotocol/protocolVersion\":\"" ++ modern ++ "\",\"io.modelcontextprotocol/clientInfo\":" ++ client_info ++ ",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}}");
                 try w.writeAll("}");
             }
             try w.writeAll("}}");

@@ -15,7 +15,7 @@ const cookie = @import("cookie.sig");
 
 pub const Error = errors.Error;
 
-pub const MAX_RESP_HEADERS: usize = 48;
+pub const MAX_RESP_HEADERS: usize = 100;
 
 const Pair = struct {
     name: []const u8 = "",

@@ -399,7 +399,7 @@ pub const Layout = struct {
     /// items up to the full table are usable and `failed` is set; `height`
     /// then covers only them.
     pub fn update(l: *Layout, doc: md.Doc, m: Measure, o: Options) Error!void {
-        if (o.width != l.o.width or !std.meta.eql(o.theme, l.o.theme) or o.wrap_code != l.o.wrap_code or o.max_code_lines != l.o.max_code_lines or (o.figure == null) != (l.o.figure == null)) l.invalidate(0);
+        if (o.width != l.o.width or !std.meta.eql(o.theme, l.o.theme) or o.wrap_code != l.o.wrap_code or o.max_code_lines != l.o.max_code_lines or !std.meta.eql(o.figure, l.o.figure)) l.invalidate(0);
         l.doc = doc;
         l.m = m;
         l.o = o;

@@ -162,6 +162,9 @@ pub const Options = struct {
     window: usize = 24 << 10,
     cancel: ?*const net.Cancel = null,
     network: Network = .system,
+    /// Addresses of this computer and private networks too: only what the
+    /// user typed, never what a model or a page asks for.
+    private: bool = false,
     roots_fn: ?tlsc.RootsFn = null,
 };
 
@@ -186,18 +189,109 @@ fn vet(raw: []const u8, host: *[http_stream.url_max]u8) Error!Url {
     return url;
 }
 
-/// About 9 MB; one call at a time: static storage.
-pub const Web = struct {
+/// One connection at a time, to an address that was checked. About 100 KB.
+pub const Line = struct {
     stream: net.Stream = .{},
     conn: tlsc.Conn = undefined,
     secure: bool = false,
+    head: [64 << 10]u8 = undefined,
+    request: [32 << 10]u8 = undefined,
+
+    /// A request and its answer, without redirects. The head's slices are
+    /// good until the next exchange.
+    pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
+        try sites(url.host, opts);
+        var list: [32]Address = undefined;
+        const addresses = try opts.network.resolve(opts.network.ctx, url.host, &list);
+        if (addresses.len == 0) return error.NoSuchHost;
+        // One private address among public ones is an attack or a mistake.
+        if (!opts.private) for (addresses) |a| if (!a.public()) return error.PrivateAddress;
+        if (opts.cancel) |c| if (c.requested()) return error.Cancelled;
+        self.stream.close();
+        self.stream.failure = null;
+        var last: Error = error.ConnectFailed;
+        // IPv4 first, then the others.
+        const connected = done: for ([_]bool{ true, false }) |v4| {
+            for (addresses) |a| if ((a == .v4) == v4) {
+                const left = until -| sys.monotonicMs();
+                if (left == 0) return error.Timeout;
+                if (opts.network.connect(opts.network.ctx, &self.stream, a, url.port, @intCast(@min(left, opts.connect_ms)))) break :done true else |err| last = err;
+                if (last == error.Cancelled) return last;
+            };
+        } else false;
+        if (!connected) return last;
+        self.secure = false;
+        if (url.scheme == .https) try self.handshake(url.host, opts.roots_fn);
+        const transport: http.transport.Transport = if (self.secure) http.transport.connTransport(&self.conn) else .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
+        const bufs: http.Buffers = .{ .body = body, .header_scratch = &self.head, .req_head = &self.request };
+        http.protocol.Http1.send(url, request, &transport, bufs, false) catch return self.why(error.BadResponse);
+        http.protocol.Http1.read(&transport, bufs, request.method, resp) catch |err| return self.why(if (err == error.BufferTooSmall or err == error.BodyTooLarge) error.TooBig else error.BadResponse);
+    }
+
+    fn why(self: *const Line, other: Error) Error {
+        return if (self.stream.failure) |f| failure(f) else other;
+    }
+
+    /// As in services.http_stream: the client straight over our stream.
+    fn handshake(self: *Line, host: []const u8, roots: ?tlsc.RootsFn) Error!void {
+        var entropy: [64]u8 = undefined;
+        sys.random(&entropy);
+        defer std.crypto.secureZero(u8, &entropy);
+        var client: tlsc.Client = undefined;
+        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = roots }, &entropy) catch return error.TlsFailed;
+        defer client.wipe();
+        var out: [tlsc.Client.MAX_OUTPUT]u8 = undefined;
+        self.stream.writeAll(out[0 .. client.start(&out) catch return error.TlsFailed]) catch |err| return failure(err);
+        const record = self.head[0 .. 5 + 16384 + 256];
+        while (!client.done()) {
+            try self.exactly(record[0..5]);
+            const len = std.mem.readInt(u16, record[3..5], .big);
+            if (len > record.len - 5) return error.TlsFailed;
+            try self.exactly(record[5..][0..len]);
+            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| return if (err == error.CertInvalid) error.CertificateInvalid else error.TlsFailed;
+            if (step.written != 0) self.stream.writeAll(out[0..step.written]) catch |err| return failure(err);
+        }
+        self.conn = client.conn(self.stream.tlsTransport());
+        self.secure = true;
+    }
+    fn exactly(self: *Line, out: []u8) Error!void {
+        var n: usize = 0;
+        while (n < out.len) {
+            const got = self.stream.read(out[n..]) catch |err| return failure(err);
+            if (got == 0) return error.TlsFailed;
+            n += got;
+        }
+    }
+
+    fn rawRead(ctx: *anyopaque, out: []u8) http.Error!usize {
+        const self: *Line = @ptrCast(@alignCast(ctx));
+        return self.stream.read(out) catch error.RecvFailed;
+    }
+    fn rawWrite(ctx: *anyopaque, data: []const u8) http.Error!void {
+        const self: *Line = @ptrCast(@alignCast(ctx));
+        self.stream.writeAll(data) catch return error.SendFailed;
+    }
+    fn rawClose(_: *anyopaque) void {}
+
+    pub fn close(self: *Line) void {
+        if (self.secure) {
+            if (self.stream.failure == null) self.conn.close();
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.conn.client_app));
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.conn.server_app));
+            self.secure = false;
+        }
+        self.stream.close();
+    }
+};
+
+/// About 9 MB; one call at a time: static storage.
+pub const Web = struct {
+    line: Line = .{},
     raw: [max_page]u8 = undefined,
     page: [max_page]u8 = undefined,
     page_len: usize = 0,
     page_whole: bool = false,
     title_len: usize = 0,
-    head: [64 << 10]u8 = undefined,
-    request: [16 << 10]u8 = undefined,
     url: [http_stream.url_max]u8 = undefined,
     next: [http_stream.url_max]u8 = undefined,
     /// What `page` holds, for reading on.
@@ -252,11 +346,11 @@ pub const Web = struct {
 
     /// Loads into `page`. A redirect to another host is returned as text.
     fn load(self: *Web, first: []const u8, opts: Options) Error!?[]const u8 {
-        defer self.close();
+        defer self.line.close();
         const until = sys.monotonicMs() + opts.total_ms;
-        self.stream.cancel = opts.cancel;
-        self.stream.idle_ms = @min(opts.total_ms, 15_000);
-        self.stream.deadline_ms = until;
+        self.line.stream.cancel = opts.cancel;
+        self.line.stream.idle_ms = @min(opts.total_ms, 15_000);
+        self.line.stream.deadline_ms = until;
         const plain = first[0 .. std.mem.findScalar(u8, first, '#') orelse first.len];
         if (plain.len > self.url.len) return error.BadUrl;
         @memcpy(self.url[0..plain.len], plain);
@@ -266,7 +360,8 @@ pub const Web = struct {
             var host: [http_stream.url_max]u8 = undefined;
             const url = try vet(self.url[0..len], &host);
             var resp: http.Response = .{};
-            try self.exchangeOnce(url, &resp, opts, until);
+            const request: http.Request = .{ .url = "", .headers = "Accept: text/html,text/plain,application/json;q=0.9,*/*;q=0.1\r\n", .user_agent = http_stream.default_user_agent };
+            try self.line.exchange(url, &request, &self.raw, &resp, opts, until);
             self.status = resp.status;
             if (http.redirect.isRedirect(resp.status)) if (resp.header("location")) |location| {
                 if (hops == opts.max_redirects) return error.TooManyRedirects;
@@ -282,7 +377,7 @@ pub const Web = struct {
                 }
                 @memcpy(self.url[0..next.len], next);
                 len = next.len;
-                self.close();
+                self.line.close();
                 continue;
             };
             if (resp.status < 200 or resp.status > 299) return error.Status;
@@ -311,91 +406,6 @@ pub const Web = struct {
             }
             return null;
         }
-    }
-
-    fn exchangeOnce(self: *Web, url: Url, resp: *http.Response, opts: Options, until: u64) Error!void {
-        try sites(url.host, opts);
-        var list: [32]Address = undefined;
-        const addresses = try opts.network.resolve(opts.network.ctx, url.host, &list);
-        if (addresses.len == 0) return error.NoSuchHost;
-        // One private address among public ones is an attack or a mistake.
-        for (addresses) |a| if (!a.public()) return error.PrivateAddress;
-        if (opts.cancel) |c| if (c.requested()) return error.Cancelled;
-        self.stream.close();
-        self.stream.failure = null;
-        var last: Error = error.ConnectFailed;
-        // IPv4 first, then the others.
-        const connected = done: for ([_]bool{ true, false }) |v4| {
-            for (addresses) |a| if ((a == .v4) == v4) {
-                const left = until -| sys.monotonicMs();
-                if (left == 0) return error.Timeout;
-                if (opts.network.connect(opts.network.ctx, &self.stream, a, url.port, @intCast(@min(left, opts.connect_ms)))) break :done true else |err| last = err;
-                if (last == error.Cancelled) return last;
-            };
-        } else false;
-        if (!connected) return last;
-        self.secure = false;
-        if (url.scheme == .https) try self.handshake(url.host, opts.roots_fn);
-        const transport: http.transport.Transport = if (self.secure) http.transport.connTransport(&self.conn) else .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
-        const bufs: http.Buffers = .{ .body = &self.raw, .header_scratch = &self.head, .req_head = &self.request };
-        const request: http.Request = .{ .url = "", .headers = "Accept: text/html,text/plain,application/json;q=0.9,*/*;q=0.1\r\n", .user_agent = http_stream.default_user_agent };
-        http.protocol.Http1.send(url, &request, &transport, bufs, false) catch return self.why(error.BadResponse);
-        http.protocol.Http1.read(&transport, bufs, .GET, resp) catch |err| return self.why(if (err == error.BufferTooSmall or err == error.BodyTooLarge) error.TooBig else error.BadResponse);
-    }
-
-    fn why(self: *const Web, other: Error) Error {
-        return if (self.stream.failure) |f| failure(f) else other;
-    }
-
-    /// As in services.http_stream: the client straight over our stream.
-    fn handshake(self: *Web, host: []const u8, roots: ?tlsc.RootsFn) Error!void {
-        var entropy: [64]u8 = undefined;
-        sys.random(&entropy);
-        defer std.crypto.secureZero(u8, &entropy);
-        var client: tlsc.Client = undefined;
-        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = roots }, &entropy) catch return error.TlsFailed;
-        defer client.wipe();
-        var out: [tlsc.Client.MAX_OUTPUT]u8 = undefined;
-        self.stream.writeAll(out[0 .. client.start(&out) catch return error.TlsFailed]) catch |err| return failure(err);
-        const record = self.head[0 .. 5 + 16384 + 256];
-        while (!client.done()) {
-            try self.exactly(record[0..5]);
-            const len = std.mem.readInt(u16, record[3..5], .big);
-            if (len > record.len - 5) return error.TlsFailed;
-            try self.exactly(record[5..][0..len]);
-            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| return if (err == error.CertInvalid) error.CertificateInvalid else error.TlsFailed;
-            if (step.written != 0) self.stream.writeAll(out[0..step.written]) catch |err| return failure(err);
-        }
-        self.conn = client.conn(self.stream.tlsTransport());
-        self.secure = true;
-    }
-    fn exactly(self: *Web, out: []u8) Error!void {
-        var n: usize = 0;
-        while (n < out.len) {
-            const got = self.stream.read(out[n..]) catch |err| return failure(err);
-            if (got == 0) return error.TlsFailed;
-            n += got;
-        }
-    }
-
-    fn rawRead(ctx: *anyopaque, out: []u8) http.Error!usize {
-        const self: *Web = @ptrCast(@alignCast(ctx));
-        return self.stream.read(out) catch error.RecvFailed;
-    }
-    fn rawWrite(ctx: *anyopaque, data: []const u8) http.Error!void {
-        const self: *Web = @ptrCast(@alignCast(ctx));
-        self.stream.writeAll(data) catch return error.SendFailed;
-    }
-    fn rawClose(_: *anyopaque) void {}
-
-    fn close(self: *Web) void {
-        if (self.secure) {
-            if (self.stream.failure == null) self.conn.close();
-            std.crypto.secureZero(u8, std.mem.asBytes(&self.conn.client_app));
-            std.crypto.secureZero(u8, std.mem.asBytes(&self.conn.server_app));
-            self.secure = false;
-        }
-        self.stream.close();
     }
 
     // ── Search ──
