@@ -67,6 +67,38 @@ pub fn masked(value: []const u8, out: *[24]u8) []const u8 {
     return std.fmt.bufPrint(out, "{s}...{s}", .{ head, value[value.len - 4 ..] }) catch unreachable;
 }
 
+/// Any bytes as one sealed file of their own, for lists too long for a vault
+/// (at most 64 MB). `path` is replaced in one step.
+pub fn sealFile(path: []const u8, bytes: []const u8) Error!void {
+    if (bytes.len > 64 << 20) return error.InvalidSecret;
+    var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
+    var in: Blob = .{ .len = @intCast(bytes.len), .data = @constCast(bytes.ptr) };
+    var out: Blob = .{};
+    if (Win.CryptProtectData(&in, null, &salt, null, null, ui_forbidden, &out) == 0) return error.SealFailed;
+    defer _ = Win.LocalFree(out.data);
+    sys.writeFileAtomic(path, out.data.?[0..out.len]) catch return error.DiskFailed;
+}
+/// What `sealFile` wrote, in `out`; `out` is also the room for the sealed
+/// bytes. Null: there is no such file.
+pub fn openFile(path: []const u8, out: []u8) Error!?[]const u8 {
+    const raw = sys.readFile(path, out) catch |err| return switch (err) {
+        error.NotFound => null,
+        else => error.DiskFailed,
+    };
+    var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
+    var in: Blob = .{ .len = @intCast(raw.len), .data = raw.ptr };
+    var plain: Blob = .{};
+    if (Win.CryptUnprotectData(&in, null, &salt, null, null, ui_forbidden, &plain) == 0) return error.Unreadable;
+    const bytes = plain.data.?[0..plain.len];
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        _ = Win.LocalFree(plain.data);
+    }
+    if (bytes.len > out.len) return error.Unreadable;
+    @memcpy(out[0..bytes.len], bytes);
+    return out[0..bytes.len];
+}
+
 /// Sealed files in one folder, one per name.
 pub const Vault = struct {
     dir_buf: [sys.path_max]u8 = undefined,

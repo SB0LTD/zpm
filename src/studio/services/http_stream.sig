@@ -70,6 +70,17 @@ pub const Options = struct {
     cancel: ?*const Cancel = null,
     /// Other trust anchors than the built-in list (tests, company proxies).
     roots_fn: ?tlsc.RootsFn = null,
+    /// Connects instead of the stream itself, for a caller that checks the
+    /// address of every hop. Its cookies go to that address only.
+    way: ?Way = null,
+    /// Tests: the stand-in for https sites speaks no TLS.
+    plain: bool = false,
+};
+pub const Way = struct {
+    ctx: *anyopaque,
+    connect: *const fn (ctx: *anyopaque, stream: *net.Stream, url: Url) Error!void,
+    /// "a=1; b=2" for this address, or nothing.
+    cookies: ?*const fn (ctx: *anyopaque, url: Url, out: []u8) []const u8 = null,
 };
 
 /// Says nothing about the user, the machine or the project.
@@ -222,9 +233,9 @@ pub const Exchange = struct {
             if (left == 0) return error.Timeout;
             connect_ms = @intCast(@min(connect_ms, left));
         }
-        try self.stream.connect(url.host, url.port, connect_ms);
+        if (opts.way) |v| try v.connect(v.ctx, &self.stream, url) else try self.stream.connect(url.host, url.port, connect_ms);
         self.secure = false;
-        if (url.scheme == .https) try self.handshake(url.host, opts);
+        if (url.scheme == .https and !opts.plain) try self.handshake(url.host, opts);
     }
 
     /// The TLS client run directly over the stream with its own fresh random
@@ -273,6 +284,17 @@ pub const Exchange = struct {
             extra.put(opts.bearer) catch return error.HeadTooLarge;
             extra.put("\r\n") catch return error.HeadTooLarge;
         }
+        if (opts.way) |v| if (v.cookies) |f| {
+            var jar: [4 << 10]u8 = undefined;
+            defer std.crypto.secureZero(u8, &jar);
+            const list = f(v.ctx, url, &jar);
+            for (list) |c| if (c < ' ' or c == 0x7f) return error.InvalidHeader;
+            if (list.len > 0) {
+                extra.put("Cookie: ") catch return error.HeadTooLarge;
+                extra.put(list) catch return error.HeadTooLarge;
+                extra.put("\r\n") catch return error.HeadTooLarge;
+            }
+        };
         if (opts.range) |r| {
             extra.put("Range: bytes=") catch return error.HeadTooLarge;
             extra.number(r.start) catch return error.HeadTooLarge;

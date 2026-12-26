@@ -165,6 +165,10 @@ pub const Options = struct {
     /// Addresses of this computer and private networks too: only what the
     /// user typed, never what a model or a page asks for.
     private: bool = false,
+    /// The same for this one host only.
+    private_host: []const u8 = "",
+    /// A port of this computer that is never reached, 0: none.
+    barred: u16 = 0,
     roots_fn: ?tlsc.RootsFn = null,
 };
 
@@ -189,6 +193,33 @@ fn vet(raw: []const u8, host: *[http_stream.url_max]u8) Error!Url {
     return url;
 }
 
+/// Connects `stream` to an address of the site, when the options let it.
+pub fn reach(stream: *net.Stream, url: Url, opts: Options, until: u64) Error!void {
+    try sites(url.host, opts);
+    var list: [32]Address = undefined;
+    const addresses = try opts.network.resolve(opts.network.ctx, url.host, &list);
+    if (addresses.len == 0) return error.NoSuchHost;
+    // One private address among public ones is an attack or a mistake.
+    const private = opts.private or (opts.private_host.len > 0 and text.eqlFold(opts.private_host, url.host));
+    for (addresses) |a| if (!a.public()) {
+        if (!private or (opts.barred != 0 and url.port == opts.barred)) return error.PrivateAddress;
+    };
+    if (opts.cancel) |c| if (c.requested()) return error.Cancelled;
+    stream.close();
+    stream.failure = null;
+    var last: Error = error.ConnectFailed;
+    // IPv4 first, then the others.
+    for ([_]bool{ true, false }) |v4| {
+        for (addresses) |a| if ((a == .v4) == v4) {
+            const left = until -| sys.monotonicMs();
+            if (left == 0) return error.Timeout;
+            if (opts.network.connect(opts.network.ctx, stream, a, url.port, @intCast(@min(left, opts.connect_ms)))) return else |err| last = err;
+            if (last == error.Cancelled) return last;
+        };
+    }
+    return last;
+}
+
 /// One connection at a time, to an address that was checked. About 100 KB.
 pub const Line = struct {
     stream: net.Stream = .{},
@@ -200,26 +231,7 @@ pub const Line = struct {
     /// A request and its answer, without redirects. The head's slices are
     /// good until the next exchange.
     pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
-        try sites(url.host, opts);
-        var list: [32]Address = undefined;
-        const addresses = try opts.network.resolve(opts.network.ctx, url.host, &list);
-        if (addresses.len == 0) return error.NoSuchHost;
-        // One private address among public ones is an attack or a mistake.
-        if (!opts.private) for (addresses) |a| if (!a.public()) return error.PrivateAddress;
-        if (opts.cancel) |c| if (c.requested()) return error.Cancelled;
-        self.stream.close();
-        self.stream.failure = null;
-        var last: Error = error.ConnectFailed;
-        // IPv4 first, then the others.
-        const connected = done: for ([_]bool{ true, false }) |v4| {
-            for (addresses) |a| if ((a == .v4) == v4) {
-                const left = until -| sys.monotonicMs();
-                if (left == 0) return error.Timeout;
-                if (opts.network.connect(opts.network.ctx, &self.stream, a, url.port, @intCast(@min(left, opts.connect_ms)))) break :done true else |err| last = err;
-                if (last == error.Cancelled) return last;
-            };
-        } else false;
-        if (!connected) return last;
+        try reach(&self.stream, url, opts, until);
         self.secure = false;
         if (url.scheme == .https) try self.handshake(url.host, opts.roots_fn);
         const transport: http.transport.Transport = if (self.secure) http.transport.connTransport(&self.conn) else .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
