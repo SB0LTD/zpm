@@ -15217,7 +15217,7 @@ pub fn Database(comptime config: Config) type {
             // find_typed_table_dependencies (ATPrepCmd, before any pass):
             // without CASCADE a typed table of the type refuses (2BP01).
             for (change.actions[0..change.count]) |*action| {
-                if (action.cascade or !self.typedTableUses(object.oid)) continue;
+                if (action.cascade or !self.typedTableUses(object.oid, snap)) continue;
                 return self.raiseWith(error.DependentObjects).message("cannot alter type \"{s}\" because it is the type of a typed table", .{object.name.slice()})
                     .hint("Use ALTER ... CASCADE to alter the typed tables too.", .{}).raise();
             }
@@ -15417,9 +15417,10 @@ pub fn Database(comptime config: Config) type {
 
         /// Whether a live table is a typed table of composite type `oid`
         /// (CREATE TABLE ... OF; its reloftype).
-        fn typedTableUses(self: *const Self, oid: u32) bool {
-            for (self.tables[0..]) |*table| {
+        fn typedTableUses(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, index)) continue;
                 if (self.typedTableType(table.oid) == oid) return true;
             }
             return false;
@@ -15462,8 +15463,9 @@ pub fn Database(comptime config: Config) type {
         /// The first column storing composite type `oid` that an index or a
         /// partition key reads: their keys are the values' stored bytes.
         fn compositeKeyed(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
-            for (self.tables[0..]) |*table| {
+            for (self.tables[0..], 0..) |*table, slot| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, slot)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                     if (column.typmod <= 0 or !(self.rowTypeReaches(@intCast(column.typmod), oid, snap) catch true)) continue;
@@ -15485,8 +15487,9 @@ pub fn Database(comptime config: Config) type {
         /// The first table column storing composite type `oid` (as
         /// compositeStored).
         fn compositeStoredColumn(self: *const Self, oid: u32, snap: Snapshot) ?StoredColumn {
-            for (self.tables[0..]) |*table| {
+            for (self.tables[0..], 0..) |*table, slot| {
                 if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop and self.droppedIn(snap, slot)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                     if (column.typmod <= 0) continue;
@@ -17490,16 +17493,25 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Whether transaction `tx` itself dropped (or replaced) the table in
+        /// slot `index`: its columns no longer hold a type for it.
+        fn droppedBy(tx: anytype, index: usize) bool {
+            for (tx.writes[0..tx.write_len]) |entry| {
+                if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) return true;
+            }
+            return false;
+        }
+
+        /// droppedBy of the transaction whose snapshot `snap` is.
+        fn droppedIn(self: *const Self, snap: Snapshot, index: usize) bool {
+            return snap.epoch != 0 and droppedBy(&self.txs[snap.slot], index);
+        }
+
         fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32) ?struct { table: usize, column: usize } {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {
                 if (!table.live or table.dead_csn != 0) continue;
-                if (table.pending_drop) {
-                    const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
-                        if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;
-                    } else false;
-                    if (dropped_here) continue;
-                }
+                if (table.pending_drop and droppedBy(tx, index)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, position| {
                     if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid) and
                         (table.relkind != 'v' or self.viewStoresType(table, oid))) return .{ .table = index, .column = position };
@@ -50044,8 +50056,11 @@ pub fn Database(comptime config: Config) type {
             }
             if (guc.context == .superuser or guc.context == .superuser_backend) {
                 const state = self.sessionState();
-                // superuser() of the current user (GetUserId), SET ROLE's.
-                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)) or !self.privilegedRole(self.settingSnapshot(null)))
+                // superuser() of the current user (GetUserId), SET ROLE's:
+                // from the session's state, as a SET outside a statement
+                // runs before installRole.
+                const current = self.routine_definer orelse effectiveRole(state);
+                if (!self.catalog_objects.superuser(state.sessionUser(), self.settingSnapshot(null)) or (current != CO.bootstrap_role and !self.catalog_objects.superuser(current, self.settingSnapshot(null))))
                     return self.raiseWith(error.InsufficientPrivilege).message("permission denied to set parameter \"{s}\"", .{guc.name}).raise();
             }
             // A value PostgreSQL would honour with behaviour this engine
@@ -50253,6 +50268,13 @@ pub fn Database(comptime config: Config) type {
             return @intFromEnum(text_search_module.settingConfig(value));
         }
 
+        /// composite_type_mismatch as the values of `state` have it.
+        pub fn compositeMismatch(state: *const Sess.State) @FieldType(value_module.Session, "composite_mismatch") {
+            const index = state.values.findCustom(&state.custom_text, "composite_type_mismatch") orelse return .@"error";
+            const value = state.customValue(&state.values.custom[index]);
+            return if (Sess.sameInsensitive(value, "warn")) .warn else if (Sess.sameInsensitive(value, "disabled")) .disabled else .@"error";
+        }
+
         /// current_user / session_user of the next statement, from the
         /// session state (SET ROLE).
         fn installRole(self: *Self) void {
@@ -50267,10 +50289,7 @@ pub fn Database(comptime config: Config) type {
                 Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "escape")
             else
                 false;
-            self.session.composite_mismatch = if (state.values.findCustom(&state.custom_text, "composite_type_mismatch")) |index| blk: {
-                const value = state.customValue(&state.values.custom[index]);
-                break :blk if (Sess.sameInsensitive(value, "warn")) .warn else if (Sess.sameInsensitive(value, "disabled")) .disabled else .@"error";
-            } else .@"error";
+            self.session.composite_mismatch = compositeMismatch(state);
             self.session.text_search_config = textSearchSetting(state.values.text_search_config.slice());
             self.session.restricted_relation_kinds = state.values.restricted_relation_kinds;
         }
