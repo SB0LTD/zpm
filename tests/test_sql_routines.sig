@@ -1866,7 +1866,19 @@ fn routineCosts() !void {
     try rejects("ALTER FUNCTION cost_plain(INT) COST 0", error.InvalidParameterValue, costs, "cost_low|1e-07;cost_plain|7;cost_set|100");
 }
 
+/// A setting longer than a text cell (128 bytes) reads back whole, and
+/// pg_proc's other rows with it (rules.sql's func_with_set_params).
+fn longSetting() !void {
+    reset();
+    const item = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try run("CREATE FUNCTION ls() RETURNS integer LANGUAGE sql SET search_path TO pg_catalog, '" ++ item ++ "', '" ++ item ++ "', 'Mixed Case' AS 'SELECT 1'");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'ls'", "1");
+    try expect("SELECT cardinality(proconfig) FROM pg_proc WHERE proname = 'ls'", "1");
+    try expect("SELECT length(proconfig::text) > 128, proconfig::text LIKE '%Mixed Case%' FROM pg_proc WHERE proname = 'ls'", "t|t");
+}
+
 pub fn main() !void {
+    try longSetting();
     try routineCosts();
     try routineDiscovery();
     try executeLists();

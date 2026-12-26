@@ -56449,7 +56449,8 @@ pub fn Database(comptime config: Config) type {
                 for (entry[0..eq], 0..) |byte, at| lowered[at] = types.lower(byte);
                 flattenSetting(canonicalSettingName(lowered[0..eq]), entry[eq + 1 ..], &text) catch return error.InvalidChangeRecord;
                 if (text.shortened) return error.TextCapacity;
-                const cell: V.Cell = if (text.len <= config.text_bytes) nameCell(text.slice()) else .{ .text = V.Text.fromValueBytes(try (region orelse return error.TextCapacity).copy(text.slice())) };
+                // The writer copies the value; the region's tail is its own.
+                const cell: V.Cell = .{ .text = V.Text.fromValueBytes(text.slice()) };
                 try writer.append(&cell);
             }
             try writer.finish(std.math.maxInt(usize));
