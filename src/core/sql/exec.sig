@@ -2695,6 +2695,7 @@ pub fn Exec(comptime config: types.Config) type {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
                     else => return null,
                 };
+                if (span.records and !empty) try recordBounds(&ctx, path, table, &span);
                 var values: [B.index_list_capacity]V.Cell = undefined;
                 var value_count: usize = 0;
                 var long_list = false;
@@ -18371,6 +18372,7 @@ pub fn Exec(comptime config: types.Config) type {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
                     else => return null,
                 };
+                if (span.records and !empty) try recordBounds(&ctx, path, table, &span);
                 const row_scratch_rows = try self.work.takeRows(self.tables, 1);
                 defer self.work.giveRows(&row_scratch_rows);
                 const row_scratch = row_scratch_rows.get(0);
@@ -20619,6 +20621,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const value = try E.eval(ctx, path.eq[i]);
                 if (value == .null_value) return true;
+                if (value == .record) span.records = true;
                 span.cells[i] = value;
             }
             if (path.ranged) {
@@ -20628,15 +20631,36 @@ pub fn Exec(comptime config: types.Config) type {
                     if (span.low == .null_value) return true;
                     span.has_low = true;
                     span.low_inclusive = path.low_inclusive;
+                    if (span.low == .record) span.records = true;
                 }
                 if (path.high != none) {
                     span.high = try E.eval(ctx, path.high);
                     if (span.high == .null_value) return true;
                     span.has_high = true;
                     span.high_inclusive = path.high_inclusive;
+                    if (span.high == .record) span.records = true;
                 }
             }
             return false;
+        }
+
+        /// Composite bounds are compared as stored bytes. A type altered
+        /// between two bounds (a domain's CHECK) leaves the first with the
+        /// old attributes: 22P07, or the value as the type is now. A bound
+        /// of another composite type than the leading column's fails at the
+        /// first entry it meets (record_cmp; binder equalityBound).
+        noinline fn recordBounds(ctx: *E.Context, path: *const B.IndexPath, table: *const S.Table, span: *S.Span) Error!void {
+            for (span.cells[0..span.eq]) |*cell| if (cell.* == .record) {
+                cell.* = try Io.currentValue(cell.*, ctx.session);
+            };
+            if (span.has_low) span.low = try Io.currentValue(span.low, ctx.session);
+            if (span.has_high) span.high = try Io.currentValue(span.high, ctx.session);
+            if (span.eq == 0 or span.cells[0] != .record or table.row_high == 0) return;
+            const column = table.indexes[path.which].keys[0];
+            if (column == S.expression_key or table.columns[column].typmod <= 0) return;
+            const stored: u32 = @intCast(table.columns[column].typmod);
+            const given = @import("record.sig").typeOid(span.cells[0].record.slice());
+            if (given != stored and given != types.record_oid) try E.sameRecordColumn(ctx, stored, given, 1);
         }
 
         /// The distinct non-NULL values of an IN list in the index
@@ -20837,6 +20861,7 @@ pub fn Exec(comptime config: types.Config) type {
                 error.QueryCanceled, error.QueryWorkLimit => return err,
                 else => return null,
             };
+            if (span.records and !empty) try recordBounds(ctx, path, table, &span);
             var values: [B.index_list_capacity]V.Cell = undefined;
             var value_count: usize = 0;
             var long_list = false;

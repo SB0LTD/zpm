@@ -49655,7 +49655,11 @@ pub fn Database(comptime config: Config) type {
             for (&state.prepared) |*entry| {
                 if (!entry.used) continue;
                 var parameter_oids: [config.statement_parameters]Cell = undefined;
-                for (0..entry.count) |position| parameter_oids[position] = .{ .regtype = types.typeOid(types.dataTypeOf(entry.types[position])) };
+                for (0..entry.count) |position| {
+                    const data_type = types.dataTypeOf(entry.types[position]);
+                    const user = columnTypeOid(&.{ .data_type = data_type, .typmod = entry.typmods[position] });
+                    parameter_oids[position] = .{ .regtype = if (user != 0) user else types.typeOid(data_type) };
+                }
                 const results = state.preparedResults(entry);
                 var result_oids: [config.columns]Cell = undefined;
                 for (results, 0..) |byte, position| result_oids[position] = .{ .regtype = types.typeOid(@enumFromInt(byte)) };
@@ -53390,8 +53394,12 @@ pub fn Database(comptime config: Config) type {
 
         fn prepareStatement(self: *Self, source: []const u8, prepare: anytype, snap: Snapshot, mode: ParseMode) Error!void {
             // PrepareQuery resolves the declared types first (42704).
-            var declared_unknown = false;
-            for (0..prepare.count) |position| declared_unknown = declared_unknown or prepare.types[position] == .unknown;
+            var declared_types: [config.statement_parameters]Type = undefined;
+            var declared_typmods: [config.statement_parameters]i32 = undefined;
+            for (0..prepare.count) |position| {
+                declared_types[position] = prepare.types[position];
+                declared_typmods[position] = prepare.typmods[position];
+            }
             for (0..prepare.count) |position| if (prepare.types[position] == .unknown and prepare.typmods[position] < -1) {
                 const at: usize = @intCast(-2 - prepare.typmods[position]);
                 var end = at;
@@ -53400,10 +53408,19 @@ pub fn Database(comptime config: Config) type {
                 const raw = source[at..end];
                 if (raw.len > lowered.len) return error.UnsupportedStatement;
                 const name = std.ascii.lowerString(lowered[0..raw.len], raw);
-                // A user type is outside PREPARE's declared types here.
-                if (self.catalog_objects.userTypeNameTaken(catalog_module.public_namespace, name, snap)) return error.UnsupportedStatement;
+                // A user type or a table's row type, by its value type. A
+                // domain's constraints have no place in a parameter here.
+                if (try self.namedTypeOid(raw)) |oid| {
+                    const typed = self.signatureType(oid, -1) orelse return error.UnsupportedStatement;
+                    if (typed.domain != 0) return error.UnsupportedStatement;
+                    declared_types[position] = typed.ty;
+                    declared_typmods[position] = typed.typmod;
+                    continue;
+                }
                 return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(at).raise();
             };
+            var declared_unknown = false;
+            for (declared_types[0..prepare.count]) |ty| declared_unknown = declared_unknown or ty == .unknown;
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, prepare.name, &name);
@@ -53419,7 +53436,10 @@ pub fn Database(comptime config: Config) type {
             };
             const index = slot_index orelse return self.raiseWith(error.SessionCapacity).message("too many prepared statements (at most {d}); deallocate one first", .{config.prepared_statements}).raise();
             var params: B.Parameters = .{ .count = prepare.count };
-            for (0..prepare.count) |position| params.types[position] = prepare.types[position];
+            for (0..prepare.count) |position| {
+                params.types[position] = declared_types[position];
+                params.typmods[position] = parameterTypmod(declared_types[position], declared_typmods[position]);
+            }
             // Parse analysis now, as PostgreSQL's PREPARE (42P01, 42703 ...).
             var copy: A.Statement = undefined;
             try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &copy);
@@ -53435,8 +53455,9 @@ pub fn Database(comptime config: Config) type {
             var inferred: [config.statement_parameters]Type = undefined;
             // A declared `unknown` is inferred like an undeclared one.
             if (highest > prepare.count or declared_unknown) {
-                for (0..highest) |position| inferred[position] = if (position < prepare.count) prepare.types[position] else .unknown;
-                params = .{ .count = highest, .inferred = inferred[0..highest] };
+                for (0..highest) |position| inferred[position] = if (position < prepare.count) declared_types[position] else .unknown;
+                params.count = highest;
+                params.inferred = inferred[0..highest];
             }
             self.active_params = &params;
             defer self.active_params = null;
@@ -53456,7 +53477,7 @@ pub fn Database(comptime config: Config) type {
             var parameter_types: [config.statement_parameters]Type = undefined;
             for (0..parameter_count) |position| {
                 // A declared `unknown` takes the type it was inferred as.
-                parameter_types[position] = if (position < prepare.count and prepare.types[position] != .unknown) prepare.types[position] else inferred[position];
+                parameter_types[position] = if (position < prepare.count and declared_types[position] != .unknown) declared_types[position] else inferred[position];
                 if (parameter_types[position] == .unknown) return self.raiseWith(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{position + 1}).raise();
             }
             // pg_prepared_statements: the client's statement and the
@@ -53500,9 +53521,16 @@ pub fn Database(comptime config: Config) type {
             entry.name.len = name.len;
             for (0..parameter_count) |position| {
                 entry.types[position] = parameter_types[position];
-                entry.typmods[position] = if (position < prepare.count) prepare.typmods[position] else -1;
+                entry.typmods[position] = if (position < prepare.count) declared_typmods[position] else -1;
             }
             self.outcome = .{ .command = .prepare };
+        }
+
+        /// The typmod a prepared statement's parameter is analysed with: a
+        /// user type's OID (PREPARE ignores a type's modifiers).
+        fn parameterTypmod(ty: Type, typmod: i32) i32 {
+            if (ty == .unknown) return -1;
+            return if (columnTypeOid(&.{ .data_type = types.dataTypeOf(ty), .typmod = typmod }) != 0) typmod else -1;
         }
 
         /// EXECUTE: the arguments are bound without FROM, coerced to the
@@ -53575,6 +53603,7 @@ pub fn Database(comptime config: Config) type {
             var reg_arrays: [config.statement_parameters]bool = @splat(false);
             for (0..prepared.count) |position| {
                 params.types[position] = prepared.types[position];
+                params.typmods[position] = parameterTypmod(prepared.types[position], prepared.typmods[position]);
                 if (prepared.typmods[position] == ast.regclass_typmod and types.isArray(prepared.types[position])) {
                     reg_arrays[position] = true;
                     params.types[position] = types.arrayType(.text).?;
@@ -53589,7 +53618,7 @@ pub fn Database(comptime config: Config) type {
                 for (0..prepared.count) |position| {
                     var cell = try E.eval(&eval_context, ids[position]);
                     const ty = self.workspace.pool().nodes[ids[position]].ty;
-                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
+                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], types.inputTypmod(params.types[position], params.typmods[position]), &self.session);
                     if (reg_arrays[position]) {
                         params.types[position] = prepared.types[position];
                         if (cell != .null_value) cell = try self.regclassArray(cell, prepared.types[position]);
@@ -68905,7 +68934,10 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
                 const prepared = &state.prepared[index];
                 var params: B.Parameters = .{ .count = prepared.count };
-                for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+                for (0..prepared.count) |position| {
+                    params.types[position] = prepared.types[position];
+                    params.typmods[position] = parameterTypmod(prepared.types[position], prepared.typmods[position]);
+                }
                 const saved = self.active_params;
                 self.active_params = &params;
                 defer self.active_params = saved;

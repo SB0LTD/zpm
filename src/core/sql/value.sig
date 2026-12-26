@@ -1328,6 +1328,8 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         pub const Documents = J;
+        /// The *send functions (binary results, record_send).
+        pub const Send = @import("binary_send.sig").Send(@This());
         pub const SessionValues = SessionType;
         pub const typeInfo = types.typeInfo;
         pub const typeFromOid = types.typeFromOid;

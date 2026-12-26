@@ -1631,6 +1631,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Parameters = struct {
             count: usize = 0,
             types: [config.statement_parameters]ast.Type = undefined,
+            /// PREPARE's declared user types: a composite, enum, range or
+            /// base type's OID, as a column of the type keeps it (else -1).
+            typmods: [config.statement_parameters]i32 = @splat(-1),
             /// Extended-protocol Parse (U-02, wave 7 wire lane): the types
             /// of $1..$n, `unknown` until the statement's context gives one
             /// (parse_variable_parameters). When set it replaces `types`
@@ -1665,7 +1668,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const next = context.node(item).next;
                 try typeExpr(context, &empty, item);
                 const ty = context.node(item).ty;
-                out[index] = convert(context, item, params.types[index], -1, .assignment) catch |err| switch (err) {
+                out[index] = convert(context, item, params.types[index], params.typmods[index], .assignment) catch |err| switch (err) {
                     error.TypeMismatch, error.UndefinedFunction => return (if (leftmostStart(context, item)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch))
                         .message("parameter ${d} of type {s} cannot be coerced to the expected type {s}", .{ index + 1, typeDisplayName(ty), typeDisplayName(params.types[index]) })
                         .hint("You will need to rewrite or cast the expression.", .{}).raise(),
@@ -5093,6 +5096,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
                     finishBuiltin(context, n, args[0..1], .int4, true);
                 },
+                .pg_column_compression => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .text, true);
+                },
+                // An untyped literal is record_in's (0A000), as for any
+                // function of a record.
+                .record_send => return builtinSignature(context, n, args[0..count], &[_]T{.record}, .bytea),
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_listening_channels => return builtinSignature(context, n, args[0..count], &[_]T{}, types.arrayType(.text).?),
                 .pg_tablespace_databases => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, types.arrayType(.oid).?),
@@ -12912,7 +12923,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (params.inferred) |list| {
                         if (n.integer < 1 or n.integer > list.len) return noParameter(context, n);
                         n.ty = list[@intCast(n.integer - 1)];
-                        n.typmod = -1;
+                        n.typmod = if (n.integer <= params.typmods.len) params.typmods[@intCast(n.integer - 1)] else -1;
                         n.constant = false;
                         return;
                     }
@@ -12920,7 +12931,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // infers one from context; not here): 42P18.
                     if (n.integer < 1 or n.integer > params.count) return error.IndeterminateDatatype;
                     n.ty = params.types[@intCast(n.integer - 1)];
-                    n.typmod = -1;
+                    n.typmod = params.typmods[@intCast(n.integer - 1)];
                     n.constant = false;
                 },
                 // DEFAULT outside an INSERT VALUES item or SET value (42601).
@@ -13027,7 +13038,7 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (n.op) {
                         .user_operator => unreachable,
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
-                            try comparable(context, &n.a, &n.b);
+                            if (!try dissimilarRecords(context, n)) try comparable(context, &n.a, &n.b);
                             // xid has only = and <> (modular arithmetic).
                             if ((n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge) and (context.node(n.a).ty == .xid or context.node(n.b).ty == .xid)) return error.UndefinedFunction;
                             n.ty = .boolean;
@@ -13603,7 +13614,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 const left = context.node(n.a);
                 const right = context.node(n.b);
                 if (left.kind == .column and left.column == primary and statementConstant(right) and storedTag(entry, primary, right.ty)) return n.b;
@@ -13634,7 +13645,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                     const key = context.node(pair[0]);
                     const fixed = context.node(pair[1]);
@@ -13689,7 +13700,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const count = conjunctsOf(context, root, &terms) orelse continue;
                 for (terms[0..count]) |term| {
                     const n = context.node(term);
-                    if (n.kind != .binary or n.op != .eq) continue;
+                    if (n.kind != .binary or n.op != .eq or n.star) continue;
                     for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                         const key = context.node(pair[0]);
                         if (key.kind == .column and key.level == 0 and key.relation == 0 and key.column == primary and
@@ -13866,10 +13877,15 @@ pub fn Binder(comptime config: types.Config) type {
             return V.cellTag(types.dataTypeOf(context.node(element.expr).ty)) == V.cellTag(types.dataTypeOf(context.node(id).ty));
         }
 
-        /// `element = bound` (either side): the bound.
-        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?u16 {
+        /// `element = bound` (either side): the bound. `leading`: the
+        /// element is a btree's first. Values of two composite types whose
+        /// first columns differ meet there on every entry (exec.sig
+        /// recordBounds raises); any other comparison of unlike types is
+        /// left to the scan, which compares column by column.
+        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement, leading: bool) ?u16 {
             const n = context.node(term);
             if (n.kind != .binary or n.op != .eq) return null;
+            if (n.star and !(leading and (dissimilarColumn(context, @intCast(context.node(n.a).typmod), @intCast(context.node(n.b).typmod)) catch 0) == 1)) return null;
             for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                 if (elementSide(context, pair[0], element) and boundFor(context, entry, element, pair[1])) return pair[1];
             }
@@ -13881,7 +13897,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// `element < bound` and the like (either side), as a value bound.
         fn rangeBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?RangeBound {
             const n = context.node(term);
-            if (n.kind != .binary) return null;
+            if (n.kind != .binary or n.star) return null;
             switch (n.op) {
                 .lt, .le, .gt, .ge => {},
                 else => return null,
@@ -14166,7 +14182,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!usableElement(element)) break;
                 var found = false;
                 for (terms) |term| {
-                    if (equalityBound(context, entry, term, element)) |bound| {
+                    if (equalityBound(context, entry, term, element, path.eq_count == 0)) |bound| {
                         path.eq[path.eq_count] = bound;
                         found = true;
                         break;
@@ -14287,7 +14303,7 @@ pub fn Binder(comptime config: types.Config) type {
             const column = entry.indexes[which].keys[0];
             if (column == S.expression_key) return null;
             for (terms) |term| {
-                const bound = equalityBound(context, entry, term, plainElement(column)) orelse continue;
+                const bound = equalityBound(context, entry, term, plainElement(column), false) orelse continue;
                 var path: IndexPath = .{ .which = @intCast(which), .eq_count = 1, .hash = true };
                 path.eq[0] = bound;
                 return path;
@@ -17351,6 +17367,39 @@ pub fn Binder(comptime config: types.Config) type {
             if (typmod.* <= 0) {
                 typmod.* = n.typmod;
             } else if (typmod.* != n.typmod) return error.TypeMismatch;
+        }
+
+        /// record_eq and record_cmp check the columns of two composite
+        /// types when they run, and only as far as they compare them. A
+        /// comparison whose one side reads no row keeps that: the node is
+        /// marked (`star`) and expr.sig raises. PREPARE only analyses. Two
+        /// columns of rows compare unmarked, and are checked here, since a
+        /// join may bring them together by their hashes.
+        fn dissimilarRecords(context: *const Context, n: *ast.Node) Error!bool {
+            const left = context.node(n.a);
+            const right = context.node(n.b);
+            if (left.ty != .record or right.ty != .record or left.typmod <= 0 or right.typmod <= 0 or left.typmod == right.typmod) return false;
+            if (!context.describe_only and !rowFree(context, n.a) and !rowFree(context, n.b)) return false;
+            if (try dissimilarColumn(context, @intCast(left.typmod), @intCast(right.typmod)) == 0) return false;
+            n.star = true;
+            return true;
+        }
+
+        fn rowFree(context: *const Context, id: u16) bool {
+            return indexBound(context, id, 0) and !referencesOuter(context, id);
+        }
+
+        /// The first column (from 1) where two composite types differ in
+        /// type or number; 0 when they have the same columns.
+        fn dissimilarColumn(context: *const Context, left: u32, right: u32) Error!usize {
+            var a = rowFields(context, left) orelse return error.UndefinedObject;
+            var b = rowFields(context, right) orelse return error.UndefinedObject;
+            var column: usize = 1;
+            while (a.next()) |x| : (column += 1) {
+                const y = b.next() orelse return column;
+                if (x.oid != y.oid) return column;
+            }
+            return if (b.next() != null) column else 0;
         }
 
         /// Two composite types with the same field types (record_eq's
@@ -23667,7 +23716,7 @@ pub fn Binder(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (n.kind != .binary or n.op != .eq) continue;
+                if (n.kind != .binary or n.op != .eq or n.star) continue;
                 for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                     const key = context.node(pair[0]);
                     if (key.kind == .column and key.level == 0 and key.relation == index and key.column == primary and
@@ -23698,7 +23747,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (best.which != no_index and (best_unique or !definition.unique)) continue;
                 for (terms[0..count]) |term| {
                     const n = context.node(term);
-                    if (n.kind != .binary or n.op != .eq) continue;
+                    if (n.kind != .binary or n.op != .eq or n.star) continue;
                     const found: ?u16 = for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
                         // The outer side is a column (it cannot fail to
                         // evaluate when the inner table has no rows).

@@ -3077,6 +3077,8 @@ pub fn Storage(comptime config: types.Config) type {
             has_low: bool = false,
             low_inclusive: bool = true,
             low: V.Cell = .null_value,
+            /// A bound is a composite value (exec.sig recordBounds).
+            records: bool = false,
             has_high: bool = false,
             high_inclusive: bool = true,
             high: V.Cell = .null_value,

@@ -41,6 +41,8 @@ const regex = @import("regex.sig");
 const text_search_dict = @import("text_search_dict.sig");
 const unicode_case = @import("unicode_case.sig");
 const flat_record = @import("flat_record.sig");
+const record_module = @import("record.sig");
+const catalog_objects = @import("catalog_objects.sig");
 const encoding_module = @import("encoding.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -1757,6 +1759,53 @@ pub fn Eval(comptime config: types.Config) type {
             try recordOperators(ctx, op, left.record.slice(), right.record.slice());
         }
 
+        /// record_eq / record_cmp over values of two composite types whose
+        /// columns differ (binder dissimilarRecords): each column's types
+        /// when the comparison reaches it, the number of columns when none
+        /// decided (42804).
+        noinline fn dissimilarRecords(ctx: *const Context, a: []const u8, b: []const u8) Error!void {
+            var x = V.Records.Reader.init(a);
+            var y = V.Records.Reader.init(b);
+            var p: V.Records.Field = .{};
+            var q: V.Records.Field = .{};
+            var column: usize = 0;
+            while (x.next(&p)) {
+                column += 1;
+                if (!y.next(&q)) return recordColumnCount(ctx);
+                try sameRecordColumn(ctx, record_module.typeOid(a), record_module.typeOid(b), column);
+                if (p.cell == .null_value and q.cell == .null_value) continue;
+                if (p.cell == .null_value or q.cell == .null_value or V.compare(&p.cell, &q.cell) != 0) return;
+            }
+            if (y.next(&q)) return recordColumnCount(ctx);
+        }
+
+        noinline fn recordColumnCount(ctx: *const Context) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.TypeMismatch).message("cannot compare record types with different numbers of columns", .{});
+            return error.TypeMismatch;
+        }
+
+        /// "cannot compare dissimilar column types" for column `column`
+        /// (from 1) of composite types `left` and `right`, when they are.
+        pub noinline fn sameRecordColumn(ctx: *const Context, left: u32, right: u32, column: usize) Error!void {
+            const x = recordColumn(ctx, left, column) orelse return;
+            const y = recordColumn(ctx, right, column) orelse return;
+            if (x.oid == y.oid) return;
+            if (ctx.session.report) |report| _ = report.begin(error.TypeMismatch)
+                .message("cannot compare dissimilar column types {s} and {s} at record column {d}", .{ recordColumnType(&x), recordColumnType(&y), column });
+            return error.TypeMismatch;
+        }
+
+        fn recordColumn(ctx: *const Context, oid: u32, column: usize) ?catalog_objects.CompositeField {
+            var fields: catalog_objects.CompositeFields = .{ .bytes = value_module.compositeLayout(ctx.session, oid) orelse return null };
+            for (1..column) |_| _ = fields.next() orelse return null;
+            return fields.next();
+        }
+
+        fn recordColumnType(field: *const catalog_objects.CompositeField) []const u8 {
+            const typed = types.oidType(field.oid, field.typmod) orelse return "record";
+            return types.sqlTypeName(types.dataTypeOf(typed.ty));
+        }
+
         noinline fn recordOperators(ctx: *const Context, op: ast.Op, a: []const u8, b: []const u8) Error!void {
             const equality = op == .eq or op == .ne or op == .is_distinct or op == .is_not_distinct;
             const missing = V.Records.missingOperator(a, b, equality) orelse return;
@@ -1938,7 +1987,10 @@ pub fn Eval(comptime config: types.Config) type {
                         // record_eq / record_cmp check the column counts and
                         // types of two record values (42804; records lane).
                         if (left.* == .record and right.* == .record) {
-                            try recordsComparable(ctx, n.op, left, right);
+                            if (n.star) {
+                                try dissimilarRecords(ctx, left.record.slice(), right.record.slice());
+                                try recordOperators(ctx, n.op, left.record.slice(), right.record.slice());
+                            } else try recordsComparable(ctx, n.op, left, right);
                         }
                         return compareOp(n.op, left, right);
 
