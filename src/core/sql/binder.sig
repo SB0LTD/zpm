@@ -2482,6 +2482,10 @@ pub fn Binder(comptime config: types.Config) type {
             constant_count: u8 = 0,
             constant_root: u16 = none,
             constants_cover: bool = false,
+            /// A view's reference to a lost column was bound (FB.lost_column):
+            /// planOutputDemand then also leaves the unread ones of those
+            /// out of blocks whose other outputs all stay.
+            lost_outputs: bool = false,
             /// Uncorrelated scalar and EXISTS sublink blocks bound so far:
             /// an identical later one reads the same block (sameBlock).
             shared: [config.subqueries]u16 = undefined,
@@ -2651,6 +2655,7 @@ pub fn Binder(comptime config: types.Config) type {
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
+                self.lost_outputs = false;
                 self.sublink_depth = 0;
                 self.sublink = .none;
                 self.twin_root = none;
@@ -5141,6 +5146,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_sleep => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
                 .pg_sleep_for => return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .void),
                 .timeofday => return builtinSignature(context, n, args[0..count], &[_]T{}, .text),
+                .lost_column => {
+                    if (context.plans) |plans| plans.lost_outputs = true;
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text, .text, .text, .text, .text }, .text);
+                },
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
@@ -27044,6 +27053,8 @@ pub fn Binder(comptime config: types.Config) type {
             const p=&plansOf(context).items[plan_id];
             if(!p.demanded) {p.demanded=true;changed.*=true;}
             if(column) |i| if(i<p.width and !p.required[i]) {p.required[i]=true;changed.*=true;};
+            // A whole row (no column of it by number) reads every column.
+            if(column) |i| if(i>=p.width and plansOf(context).lost_outputs) demandAll(context,plan_id,changed);
         }
         fn demandAll(context:*const Context,plan_id:u16,changed:*bool) void {
             if(plan_id==none) return;
@@ -27170,6 +27181,15 @@ pub fn Binder(comptime config: types.Config) type {
             return p.set_op!=.none and (readsEvaluatingBlock(plans,p.left) or readsEvaluatingBlock(plans,p.right));
         }
 
+        /// A reference to a lost column (FB.lost_column) under its cast.
+        fn lostOutput(context:*const Context,id:u16) bool {
+            var at=id;
+            while(at!=none and context.node(at).kind==.cast) at=context.node(at).a;
+            if(at==none) return false;
+            const n=context.node(at);
+            return n.kind==.function and n.func==.builtin_stable and FB.of(n)==.lost_column;
+        }
+
         fn planOutputDemand(context:*const Context,bound:*const Bound) Error!void {
             const plans=context.plans orelse return;
             // Correlation, windows and set operations retain conservative
@@ -27182,14 +27202,22 @@ pub fn Binder(comptime config: types.Config) type {
             // block then reads every column of its FROM items
             // (readsEvaluatingBlock), and its unused outputs still go
             // (remove_unused_subquery_outputs).
+            var composed=false;
             for(plans.items[0..plans.len]) |*p| if(p.correlated or p.decor.count!=0) {
+                // Every block between the reader and the block it reads is
+                // correlated: each demands all its evaluating block's items.
+                if(plans.lost_outputs) {composed=true;continue;}
                 if(p.param_count==param_overflow or p.outer_refs==0xffff) {conservative=true;continue;}
                 if(p.param_count==0 and p.decor.count==0) {conservative=true;continue;}
                 for(p.params[0..p.param_count]) |param| conservative=conservative or param.level!=1 or param.relation>=config.relations;
                 for(p.decor.outer[0..p.decor.count]) |outer| conservative=conservative or !levelOneOnly(context,outer);
             };
             // B11 composition plans keep every output (no demand pruning).
-            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.grouping_sets!=none or p.function!=none or p.unnest_column!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
+            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.grouping_sets!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
+            // Over these a lost column nobody reads (its reference fails when
+            // it is evaluated) still goes; every other output stays.
+            if(!conservative) for(plans.items[0..plans.len]) |*p| {composed=composed or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.function!=none or p.unnest_column!=none;};
+            if(composed and !plans.lost_outputs) conservative=true;
             for(plans.ctes[0..plans.cte_len]) |*def| conservative=conservative or def.search or def.cycle or def.dml!=no_dml;
             for(plans.items[0..plans.len]) |*p| {p.demanded=conservative;@memset(p.required,conservative);p.aggregate_required=@splat(conservative);}
             if(conservative) return;
@@ -27205,7 +27233,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if(p.set_op!=.none) {demandAll(context,p.left,&changed);demandAll(context,p.right,&changed);continue;}
                     var planning=context.*;planning.planning_plan=p;const demand_context=&planning;
                     const barrier=p.window_count!=0;
-                    for(0..p.width) |i| if(barrier or p.distinct!=.none or (!p.prunable[i] and !(p.window_count==0 and aggregatesRemovable(context,p,0) and removableOutput(context,p.targets[i],0)))) demandOutput(context,owner,i,&changed);
+                    for(0..p.width) |i| if(barrier or p.function!=none or p.distinct!=.none or (!p.prunable[i] and !(p.window_count==0 and aggregatesRemovable(context,p,0) and removableOutput(context,p.targets[i],0)))) demandOutput(context,owner,i,&changed);
                     for(p.order[0..p.order_count]) |key| demandOutput(context,owner,key.column,&changed);
                     for(p.sources[0..p.source_count]) |source| {
                         var materialized=false;
@@ -27218,12 +27246,24 @@ pub fn Binder(comptime config: types.Config) type {
                     for(p.targets[0..p.width],0..) |expression,i| if(p.required[i]) try demandExpr(demand_context,owner,expression,&changed);
                     for(p.keys[0..p.key_count]) |expression| try demandExpr(demand_context,owner,expression,&changed);
                     for(p.aggs[0..p.agg_count],0..) |agg,i| if(p.aggregate_required[i]) {try demandExpr(demand_context,owner,agg.arg,&changed);try demandExpr(demand_context,owner,agg.filter,&changed);};
+                    if(composed) {
+                        for([_]u16{p.function,p.unnest_column,p.limit_expr,p.offset_expr}) |expression| try demandExpr(demand_context,owner,expression,&changed);
+                        for(p.distinct_on[0..p.distinct_on_count]) |expression| try demandExpr(demand_context,owner,expression,&changed);
+                        // A LATERAL item reads the items before it.
+                        for(p.sources[0..p.source_count]) |source| if(source.cte==no_cte and readsEvaluatingBlock(plans,source.plan)) {
+                            for(p.sources[0..p.source_count]) |read| if(read.plan!=source.plan) demandAll(context,read.plan,&changed);
+                        };
+                    }
                     try demandExpr(demand_context,owner,p.where,&changed);try demandExpr(demand_context,owner,p.having,&changed);
                     for(p.windows[0..p.window_count]) |win| {
                         for([_]u16{win.deferred_arg,win.deferred_filter,win.offset_arg,win.default_arg,win.start.offset,win.end.offset}) |expression| try demandExpr(demand_context,owner,expression,&changed);
                     }
                 }
             }
+            if(composed) for(plans.items[0..plans.len]) |*p| {
+                p.demanded=true;p.aggregate_required=@splat(true);
+                for(p.required[0..p.width],p.targets[0..p.width]) |*required,target| required.*=required.* or !lostOutput(context,target);
+            };
         }
 
         const PlannedValidation=struct { plans:[config.subqueries]bool=@splat(false) };

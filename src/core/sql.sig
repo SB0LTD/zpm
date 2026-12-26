@@ -7655,6 +7655,7 @@ pub fn Database(comptime config: Config) type {
                         for (definition.extras.depends[0..definition.extras.depend_count]) |dependency| {
                             try self.lockTable(slot, self.visibleTableSlot(dependency, snap) orelse return error.TableNotFound, .access_share);
                         }
+                        try self.restoreDependencies(slot, self.tables[definition.table].oid, snap);
                     }
                     if (definition.attach_index) |pair| {
                         try self.attachIndex(slot, pair[0], pair[1], snap);
@@ -33057,7 +33058,10 @@ pub fn Database(comptime config: Config) type {
         /// pg_catalog first, then the search path's first holder.
         fn inScopePath(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
             if (namespace == catalog_module.catalog_namespace) return true;
-            if (scope.stored_form) return namespace == catalog_module.public_namespace;
+            if (scope.stored_form) {
+                if (!scope.temporary) return namespace == catalog_module.public_namespace;
+                return namespace == scope.temp or namespace == catalog_module.public_namespace and self.catalog.findIn(scope.temp, name, scope.snap) == null;
+            }
             if (self.catalog.findSystemView(null, name) != null) return false;
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.scopePath(scope, true, &path);
@@ -34170,6 +34174,33 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
+        /// recordDependencyOnExpr of a view's _RETURN rule: the columns its
+        /// query reads, a relation it reads no column of as a whole. A row
+        /// a superuser deleted (depend_removed) is gone.
+        noinline fn viewDependencies(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: *const S.Table, sink: *X.RowSink) Error!void {
+            const rewrite = catalog_module.rewrite_catalog;
+            var reads: ViewReads = .{};
+            if (!try self.viewReads(session_values, snapshot, pool, view, &reads)) {
+                for (view.depends[0..view.depend_count]) |referenced| {
+                    if (referenced != view.oid) try dependencyRow(sink, rewrite, view.oid, CO.class_relation, referenced, 0, 'n');
+                }
+                return;
+            }
+            for (reads.oids[0..reads.count], reads.columns[0..reads.count]) |oid, *columns| {
+                if (columns.count() == 0) {
+                    try dependencyRow(sink, rewrite, view.oid, CO.class_relation, oid, 0, 'n');
+                    continue;
+                }
+                const slot = self.visibleTableSlot(oid, snapshot) orelse continue;
+                var positions = columns.iterator(.{});
+                while (positions.next()) |position| {
+                    const number = attributeNumber(&self.tables[slot], position);
+                    if (self.catalog_objects.dependencyRemoved(view.oid, oid, @intCast(number), snapshot)) continue;
+                    try dependencyRow(sink, rewrite, view.oid, CO.class_relation, oid, @intCast(number), 'n');
+                }
+            }
+        }
+
         /// Derive only dependencies represented by visible stored definitions.
         /// No additional catalog identities or independently versioned rows are needed.
         fn dependencyRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, relations: []const K.Found, sink: *X.RowSink) Error!void {
@@ -34196,9 +34227,7 @@ pub fn Database(comptime config: Config) type {
                 if (table.relkind == 'v' or table.relkind == 'm') {
                     const rewrite = catalog_module.rewrite_catalog;
                     try dependencyRow(sink, rewrite, table.oid, relation, table.oid, 0, 'i');
-                    for (table.depends[0..table.depend_count]) |referenced| {
-                        if (referenced != table.oid) try dependencyRow(sink, rewrite, table.oid, relation, referenced, 0, 'n');
-                    }
+                    try self.viewDependencies(session_values, snapshot, pool, table, sink);
                 }
                 for (table.columns[0..table.column_count], 1..) |*column, number| {
                     if (column.default_oid == 0) continue;
@@ -36871,6 +36900,9 @@ pub fn Database(comptime config: Config) type {
             /// pg_catalog) is written qualified, as stored texts resolve
             /// through public (ddl-alter); display deparses it again.
             stored_form: bool = false,
+            /// The stored text is a temporary view's: it resolves through
+            /// the session's temporary schema, then public.
+            temporary: bool = false,
             /// A view text rewritten before RENAME / RENAME COLUMN / SET
             /// SCHEMA of a relation it reads: the relation prints as it
             /// will be named.
@@ -36878,7 +36910,74 @@ pub fn Database(comptime config: Config) type {
             /// A view text written before ADD COLUMN of a relation it
             /// reads: the columns about to be appended.
             added: ?*const DeparseAdded = null,
+            /// The columns the ALTER TABLE being written for takes from
+            /// this view, which has no dependency on them.
+            lost: ?*const DeparseLost = null,
+            /// Where the relations and columns the query reads go.
+            reads: ?*ViewReads = null,
         };
+
+        /// The columns of relation `oid` a view loses (by position).
+        pub const DeparseLost = struct {
+            oid: u32,
+            gone: [config.columns]bool = @splat(false),
+            /// Their new type where only that changes (0: dropped).
+            retyped: [config.columns]u32 = @splat(0),
+        };
+
+        /// The relations a view's query names and the columns it reads
+        /// (recordDependencyOnExpr over the view's _RETURN rule).
+        pub const ViewReads = struct {
+            count: usize = 0,
+            oids: [config.relations * 2]u32 = undefined,
+            columns: [config.relations * 2]std.StaticBitSet(config.columns) = undefined,
+            /// More relations than there is room for.
+            full: bool = false,
+
+            fn relation(self: *ViewReads, oid: u32) ?*std.StaticBitSet(config.columns) {
+                for (self.oids[0..self.count], 0..) |known, index| if (known == oid) return &self.columns[index];
+                if (self.count == self.oids.len) {
+                    self.full = true;
+                    return null;
+                }
+                self.oids[self.count] = oid;
+                self.columns[self.count] = .empty;
+                self.count += 1;
+                return &self.columns[self.count - 1];
+            }
+        };
+
+        fn deparseRead(ptr: *const anyopaque, rel: *const RU.Relation, index: usize) void {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const columns = scope.reads.?.relation(rel.oid) orelse return;
+            if (index < config.columns) columns.set(index);
+        }
+
+        fn deparseLost(ptr: *const anyopaque, rel: *const RU.Relation, index: usize, out: *RU.Lost) bool {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const lost = scope.lost.?;
+            if (lost.oid != rel.oid or index >= config.columns or !lost.gone[index]) return false;
+            const table: *const S.Table = @ptrFromInt(rel.handle);
+            out.* = .{ .number = attributeNumber(table, index), .retyped = lost.retyped[index] };
+            return true;
+        }
+
+        /// pg_attribute.attnum of the column at `position`.
+        fn attributeNumber(table: *const S.Table, position: usize) usize {
+            _ = table;
+            return position + 1;
+        }
+
+        /// What view `view` reads; false outside the deparser's subset.
+        noinline fn viewReads(self: *const Self, session: *const value_module.Session, snap: Snapshot, pool: *A.Pool, view: *const S.Table, out: *ViewReads) Error!bool {
+            var scope = self.catalogScope(session, snap, pool);
+            scope.reads = out;
+            var text: [view_reads_bytes]u8 = undefined;
+            const length = deparseView(&scope, view, false, &text) catch |err| return if (err == error.TextCapacity) false else err;
+            return length != null and !out.full;
+        }
+
+        const view_reads_bytes = 16 * 1024;
 
         /// The columns an ADD COLUMN appends to relation `oid`, and those
         /// a DROP COLUMN takes from it (by position; empty: none).
@@ -36920,10 +37019,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseEnv(scope: *const CatalogScope) RU.Env {
-            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .operator = &deparseOperator, .session = scope.session, .escape_backslash = scope.session.nonstandard_strings and !scope.stored_form, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form };
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .function = &deparseFunction, .function_column = &deparseFunctionColumn, .domain = &deparseDomain, .target = &deparseTarget, .composite = &deparseComposite, .composite_field = &deparseCompositeField, .operator = &deparseOperator, .session = scope.session, .escape_backslash = scope.session.nonstandard_strings and !scope.stored_form, .quote_all = scope.session.quote_all_identifiers, .stored_form = scope.stored_form,
+                .read = if (scope.reads != null) &deparseRead else null, .lost = if (scope.lost != null) &deparseLost else null };
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
+            if (scope.reads) |reads| _ = reads.relation(table.oid);
             var name = table.name.slice();
             var namespace = table.namespace;
             if (scope.rename) |rename| if (rename.oid == table.oid) {
@@ -40510,15 +40611,26 @@ pub fn Database(comptime config: Config) type {
                         .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 };
                 var dropped: ?usize = null;
+                // Columns whose dependency a superuser deleted.
+                var lost: DeparseLost = .{ .oid = source.oid };
+                var losing = false;
                 for (0..source.column_count) |column| {
                     if (!columns_used.used[column]) continue;
+                    if ((retyped[column] or !kept[column]) and self.catalog_objects.dependencyRemoved(view.oid, source.oid, @intCast(attributeNumber(source, column)), snap)) {
+                        lost.gone[column] = true;
+                        losing = true;
+                        continue;
+                    }
                     // ATExecAlterColumnType: the view's _RETURN rule
                     // depends on the column (0A000).
                     if (retyped[column]) return self.raiseWith(error.UnsupportedStatement).message("cannot alter type of a column used by a view or rule", .{})
                         .detail("rule _RETURN on {f} depends on column \"{s}\"", .{ self.relationLabel(view), source.columns[column].name.slice() }).raise();
                     if (!kept[column] and dropped == null) dropped = column;
                 }
-                const column = dropped orelse continue;
+                const column = dropped orelse {
+                    if (losing) try self.rewriteLostView(slot, alter, found.slot, &lost, snap);
+                    continue;
+                };
                 const column_name = source.columns[column].name.slice();
                 if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
                     .detail("{f} depends on column {s} of {f}", .{ self.relationLabel(view), column_name, self.relationLabel(source) })
@@ -40530,6 +40642,78 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.dropTable(slot, found.slot, true, snap);
             }
             if (changes) try self.alterRuleCheck(slot, alter, &kept, &retyped, &last_rule, std.math.maxInt(u32), snap);
+        }
+
+        /// View `view` reads columns `lost` that `alter` drops or retypes,
+        /// without a dependency: its stored text is written again with a
+        /// reference to each that fails when it is evaluated (RU.Lost), as
+        /// PostgreSQL's executor does. A view outside the deparser's
+        /// subset refuses the ALTER, as if the dependency were there.
+        noinline fn rewriteLostView(self: *Self, slot: u16, alter: *const B.AlterTable, view_slot: usize, lost: *DeparseLost, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            const view = &self.tables[view_slot];
+            var dropped: [config.columns]bool = @splat(true);
+            var names: [8][]const u8 = undefined;
+            var name_count: usize = 0;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column) {
+                    if (name_count == names.len) return error.UnsupportedStatement;
+                    names[name_count] = alter.columns[column].name.slice();
+                    name_count += 1;
+                    continue;
+                }
+                dropped[origin] = false;
+                if (lost.gone[origin]) lost.retyped[origin] = types.columnTypeOid(alter.columns[column].data_type, alter.columns[column].typmod);
+            }
+            const temporary = self.temporaryNamespace(view.namespace);
+            const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count], .dropped = dropped[0..source.column_count] };
+            const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .temporary = temporary, .added = &added, .lost = lost };
+            if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+            const ddl_mark = self.ddl.len;
+            self.ddl.len += 1;
+            defer self.ddl.len = ddl_mark;
+            const rewrite = self.ddl.slots[ddl_mark].alter();
+            rewrite.* = .{ .table = view_slot, .name = view.name, .columns = undefined, .count = view.column_count, .constraints = undefined, .constraint_count = view.constraint_count, .sources = undefined, .extras = S.extrasOf(view), .command = .create_view };
+            @memcpy(rewrite.columns[0..view.column_count], view.columns[0..view.column_count]);
+            @memset(rewrite.columns[view.column_count..], .{});
+            @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
+            @memset(rewrite.constraints[view.constraint_count..], .{});
+            for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
+            const buffer = &rewrite.extras.query.bytes;
+            const written = if (temporary and view.namespace != self.ownTempNamespace()) null else try deparseView(&scope, view, false, buffer);
+            const length = written orelse
+                return self.raiseWith(error.UnsupportedStatement).message("cannot change a column of {f} that {f} reads", .{ self.relationLabel(source), self.relationLabel(view) }).raise();
+            var text = std.mem.trim(u8, buffer[0..length], " \n");
+            if (text.len != 0 and text[text.len - 1] == ';') text = text[0 .. text.len - 1];
+            std.mem.copyForwards(u8, buffer[0..text.len], text);
+            rewrite.extras.query.len = @intCast(text.len);
+            const view_oid = view.oid;
+            try self.alterTable(slot, rewrite, snap);
+            // The references and the deleted rows are gone alike.
+            const latest = self.ownWritesSnapshot(slot, snap);
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .depend_removed or o.grantee != view_oid or o.target != source.oid or !O.visible(o, latest) or o.xmax.epoch != 0) continue;
+                const gone = for (0..source.column_count) |column| {
+                    if (lost.gone[column] and attributeNumber(source, column) == @as(usize, @intCast(o.sub))) break true;
+                } else false;
+                if (!gone) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
+        /// Whether rewriteLostView wrote `view`'s text for `alter`.
+        fn lostView(self: *const Self, view: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) bool {
+            if (!self.catalog_objects.catalog_writes) return false;
+            const source = &self.tables[alter.table];
+            for (0..source.column_count) |column| {
+                if (!self.catalog_objects.dependencyRemoved(view.oid, source.oid, @intCast(attributeNumber(source, column)), snap)) continue;
+                const same = for (alter.sources[0..alter.count], 0..) |origin, position| {
+                    if (origin == column) break alter.rewrites[position] == ast.none;
+                } else false;
+                if (!same) return true;
+            }
+            return false;
         }
 
         /// Rules older than OID `before` whose qualification or actions use
@@ -40717,7 +40901,7 @@ pub fn Database(comptime config: Config) type {
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == alter.table) continue;
                 const view = &self.tables[found.slot];
-                if (view.pending_drop or view.relkind != 'v') continue;
+                if (view.pending_drop or view.relkind != 'v' or self.lostView(view, alter, snap)) continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
                 if (!depends) continue;
@@ -63412,7 +63596,7 @@ pub fn Database(comptime config: Config) type {
                 switch (write.kind) {
                     .sizes => try self.storeRelationSize(slot, row, write, snap),
                     .options => try self.clearColumnOptions(row, snap),
-                    .dependency => return error.UnsupportedStatement,
+                    .dependency => try self.removeDependency(slot, row, snap),
                 }
                 work.refs[list.start + kept] = work.refs[list.start + position];
                 kept += 1;
@@ -63492,6 +63676,32 @@ pub fn Database(comptime config: Config) type {
             stats.pending_slot = slot + 1;
             stats.pending_depth = @intCast(depth);
             self.relation_sizes_open = true;
+        }
+
+        /// DELETE of one pg_depend row: a view's dependency on a column.
+        /// Without it the column may be dropped or change its type under
+        /// the view (rewriteLostViews). The other rows state what RamSQL's
+        /// definitions are made of.
+        noinline fn removeDependency(self: *Self, slot: u16, row: [*]const Cell, snap: Snapshot) Error!void {
+            if (row[0].integer != catalog_module.rewrite_catalog or row[3].integer != CO.class_relation or row[5].integer <= 0 or row[6].pg_internal_char != 'n' or
+                self.visibleTableSlot(@intCast(row[1].integer), snap) == null)
+                return self.raiseWith(error.InsufficientPrivilege).message("permission denied for table pg_depend", .{})
+                    .detail("Only a view's dependency on a column can be deleted.", .{}).raise();
+            var object: O.Object = .{ .kind = .depend_removed, .target = @intCast(row[4].integer), .grantee = @intCast(row[1].integer), .sub = @intCast(row[5].integer) };
+            if (self.catalog_objects.findKey(&object, self.ownWritesSnapshot(slot, snap)) != null) return;
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, false, snap);
+        }
+
+        /// CREATE OR REPLACE VIEW records the view's dependencies anew.
+        fn restoreDependencies(self: *Self, slot: u16, view: u32, snap: Snapshot) Error!void {
+            if (!self.catalog_objects.catalog_writes) return;
+            const latest = self.ownWritesSnapshot(slot, snap);
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .depend_removed or o.grantee != view or !O.visible(o, latest) or o.xmax.epoch != 0) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
         }
 
         /// attoptions = NULL of one pg_attribute row: nothing to do where

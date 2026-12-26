@@ -70,6 +70,8 @@ pub const Fn = enum(u8) {
     // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
     // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
     pg_input_is_valid, pg_input_error_info,
+    // A view's reference to a column gone without it (ruleutils' Lost).
+    lost_column,
     // tsquery operators and dictionaries (text_search.sig): && || !! @>
     // <@ and tsquery_phrase([distance]), ts_lexize(regdictionary, text).
     tsquery_and, tsquery_or, tsquery_not, tsquery_phrase, tsq_mcontains, tsq_mcontained, ts_lexize,
@@ -199,6 +201,7 @@ const entries = [_]Entry{
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
     .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
     .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
+    .{ .name = "?dropped?column?", .f = .lost_column },
     .{ .name = "tsquery_and", .f = .tsquery_and },         .{ .name = "tsquery_or", .f = .tsquery_or },
     .{ .name = "tsquery_not", .f = .tsquery_not },         .{ .name = "tsquery_phrase", .f = .tsquery_phrase },
     .{ .name = "tsq_mcontains", .f = .tsq_mcontains },     .{ .name = "tsq_mcontained", .f = .tsq_mcontained },
@@ -299,6 +302,9 @@ pub fn volatility(f: Fn) u8 {
         .format, .array_to_json, .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => 's',
         .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until, .timeofday => 'v',
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
+        // Read by no one until its column is: stable, so an unread one is
+        // not evaluated, and never folded.
+        .lost_column => 's',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
@@ -1457,6 +1463,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .gen_random_uuid, .uuidv7 => return uuidCall(ctx, n, f),
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
                 .timeofday => return timeOfDay(ctx),
+                .lost_column => return lostColumn(ctx, n),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
@@ -2282,6 +2289,27 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 seconds / 3600, (seconds / 60) % 60, seconds % 60, in_day % 1000000, civil.year, zone_name.slice(),
             }) catch return error.TextCapacity;
             return E.textCell(text);
+        }
+
+        /// CheckVarSlotCompatibility: the column a view reads was dropped
+        /// or changed its type without the view knowing.
+        noinline fn lostColumn(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var parts: [6]V.Cell = undefined;
+            var item = n.b;
+            for (&parts) |*part| {
+                part.* = try E.eval(ctx, item);
+                if (part.* != .text) return .null_value;
+                item = ctx.pool.nodes[item].next;
+            }
+            const report = ctx.session.report;
+            const wanted = parts[4].text.slice();
+            if (wanted.len == 0) {
+                if (report) |to| _ = to.begin(error.ColumnNotFound).message("attribute {s} of type {s} has been dropped", .{ parts[0].text.slice(), parts[1].text.slice() });
+                return error.ColumnNotFound;
+            }
+            if (report) |to| _ = to.begin(error.TypeMismatch).message("attribute {s} of type {s} has wrong type", .{ parts[0].text.slice(), parts[1].text.slice() })
+                .detail("Table has type {s}, but query expects {s}.", .{ wanted, parts[5].text.slice() });
+            return error.TypeMismatch;
         }
 
         noinline fn sleepCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

@@ -315,6 +315,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// A user operator taking exactly (left, right) (none: such
             /// expressions stay outside).
             operator: ?*const fn (ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, left: u32, right: u32, out: *Operator) bool = null,
+            /// Told of each table column the printed query reads (a view's
+            /// dependencies, sql.sig's ViewReads).
+            read: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize) void = null,
+            /// A table column the query reads without a dependency on it,
+            /// which the ALTER TABLE being written for drops or retypes.
+            lost: ?*const fn (ptr: *const anyopaque, rel: *const Relation, index: usize, out: *Lost) bool = null,
             session: *const value_module.Session,
             quote_all: bool = false,
             /// Text for a session with standard_conforming_strings off
@@ -324,6 +330,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// set_rtable_names made up is marked (generated_alias).
             stored_form: bool = false,
         };
+
+        /// What a lost column is: its number in its table, and its new type
+        /// (0: dropped).
+        pub const Lost = struct { number: usize = 0, retyped: u32 = 0 };
+
+        /// A stored text's reference to a lost column (CheckVarSlotCompatibility
+        /// and CheckScanTuple's errors when it is evaluated, nothing before):
+        /// `pg_catalog."?dropped?column?"(number, row type, entry, column,
+        /// new type, expected type)::expected type`.
+        pub const lost_column = "?dropped?column?";
 
         /// After a made-up alias in a stored text: the alias the entry
         /// had before (empty: none), so a later deparse names the entry
@@ -872,6 +888,47 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .right => if (right_plain) right_ref else null,
                 else => if (left_plain) left_ref else if (right_plain) right_ref else null,
             };
+        }
+
+        /// A table's column behind a column of entry `rte`: the table's
+        /// own, or one of a function's returning its row type; `before`:
+        /// the entry's columns of the functions before that one.
+        const TableColumn = struct { relation: Relation, index: usize, before: usize = 0 };
+
+        fn tableColumn(self: *const Self, rte: *const Rte, column: usize) Error!?TableColumn {
+            switch (rte.kind) {
+                .relation, .old, .new => return .{ .relation = rte.relation, .index = column },
+                .function => {
+                    var funcs: [max_rtfuncs]RtFunc = undefined;
+                    const count = try self.rtFuncs(rte, &funcs);
+                    var before: usize = 0;
+                    for (funcs[0..count]) |f| {
+                        var result: FromFunction = .{};
+                        try self.rtFuncResult(f, &result);
+                        const width = try self.rtFuncWidth(f, &result);
+                        if (column < before + width) return if (result.kind == .rowtype) .{ .relation = result.rowtype, .index = column - before, .before = before } else null;
+                        before += width;
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        /// The table columns column `column` of entry `at` reads (a merged
+        /// USING column reads both operands').
+        fn noteColumn(self: *const Self, scope: *const Scope, at: u8, column: usize) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind == .join) {
+                const part = try self.joinPart(scope, at, column);
+                if (!part.merged) return self.noteColumn(scope, part.side, part.column);
+                try self.noteColumn(scope, rte.left, part.column);
+                return self.noteColumn(scope, rte.right, part.right_column);
+            }
+            const read = (try self.tableColumn(rte, column)) orelse return;
+            if (self.env.read) |note| note(self.env.ptr, &read.relation, read.index);
+            var lost: Lost = .{};
+            if (self.env.lost) |find| if (find(self.env.ptr, &read.relation, read.index, &lost)) return error.UnsupportedStatement;
         }
 
         // ---- column names (set_using_names, set_relation_column_names) --
@@ -2333,6 +2390,35 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, chosen.result, -1);
         }
 
+        /// A lost column's reference (lost_column), without its cast.
+        fn lostCall(self: *const Self, n: *const ast.Node) bool {
+            return n.kind == .function and n.func == .none and n.name.quoted and n.b != none and std.mem.eql(u8, self.ident(n.name).slice(), lost_column);
+        }
+
+        /// A lost column's reference, with or without its cast.
+        fn lostReference(self: *const Self, n: *const ast.Node) ?*const ast.Node {
+            if (self.lostCall(n)) return n;
+            return if (n.kind == .cast and self.lostCall(self.node(n.a))) self.node(n.a) else null;
+        }
+
+        /// Argument `index` of a lost column's reference.
+        fn lostArgument(self: *const Self, call: *const ast.Node, index: usize) Error!Name {
+            var item = call.b;
+            for (0..index) |_| {
+                if (item == none) return error.UnsupportedStatement;
+                item = self.node(item).next;
+            }
+            // Coerced to text or not: a string constant.
+            while (item != none and self.node(item).kind == .cast) item = self.node(item).a;
+            if (item == none or self.node(item).kind != .text_literal) return error.UnsupportedStatement;
+            const raw = self.node(item).text;
+            var out: Name = .{};
+            if (raw.len > out.bytes.len) return error.UnsupportedStatement;
+            lexer.decodeQuoted(self.source, raw, &out.bytes);
+            out.len = raw.len;
+            return out;
+        }
+
         /// `x IS DOCUMENT` (XmlExpr IS_DOCUMENT): a postfix test.
         fn documentTest(n: *const ast.Node) bool {
             return n.func == .xml_call and n.name.len == 0 and n.integer == @intFromEnum(ast.XmlFn.is_document);
@@ -2614,6 +2700,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 _ = try self.syntaxFunction(scope, id, kind);
                 return;
             }
+            if (self.lostCall(n)) return setType(n, R.TEXT, -1);
             if (n.func == .json_constructor) return self.jsonConstructor(scope, id);
             if (n.func == .is_json) return self.jsonIsPredicate(scope, id);
             if (documentTest(n)) {
@@ -3936,6 +4023,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             fn function(self: *Printer, id: u16) Error!void {
                 const n = self.node(id);
                 if (n.integer == syntax_call) if (self.rules.syntaxKind(n)) |kind| return self.syntaxText(n, kind);
+                if (self.rules.lostCall(n)) return self.lostText(n, null);
                 if (n.func == .json_query_function) return self.jsonFunctionText(id);
                 if (n.func == .json_constructor) return self.jsonConstructorText(id);
                 if (n.func == .is_json) return self.jsonIsText(id);
@@ -4395,8 +4483,71 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
             /// FuncExpr / RelabelType casts: an implicit cast shows only
             /// its argument unless the caller wants implicit casts shown.
+            /// A lost column's reference as get_variable prints the column
+            /// (its name again; a dropped one has none), or as stored.
+            fn lostText(self: *Printer, n: *const ast.Node, attname: ?*Name) Error!void {
+                const call_node = self.rules.lostReference(n).?;
+                var parts: [6]Name = undefined;
+                for (&parts, 0..) |*part, index| part.* = try self.rules.lostArgument(call_node, index);
+                if (self.rules.env.stored_form) {
+                    try self.add("pg_catalog.\"" ++ lost_column ++ "\"(");
+                    for (&parts, 0..) |*part, index| {
+                        if (index != 0) try self.add(", ");
+                        try self.out.literal(part.slice(), false);
+                    }
+                    try self.add(")");
+                    if (n.kind != .cast) return;
+                    try self.add("::");
+                    return formatType(typeOf(n), castTypmod(n), self.out);
+                }
+                if (self.varprefix and parts[2].len != 0) {
+                    try self.quote(parts[2].slice());
+                    try self.out.byte('.');
+                }
+                var shown: Name = parts[3];
+                if (parts[4].len == 0) {
+                    shown.len = lost_column.len;
+                    @memcpy(shown.bytes[0..shown.len], lost_column);
+                }
+                try self.quote(shown.slice());
+                if (attname) |out| out.* = shown;
+            }
+
+            /// The column of table `rel` a reference reads; `at`, `column`:
+            /// its entry. True when the reference was written as a lost
+            /// column's.
+            fn lostVariable(self: *Printer, scope: *const Scope, at: u8, column: usize) Error!bool {
+                const find = self.rules.env.lost orelse return false;
+                const entry = &scope.rtes[at];
+                const read = (try self.rules.tableColumn(entry, column)) orelse return false;
+                var lost: Lost = .{};
+                if (!find(self.rules.env.ptr, &read.relation, read.index, &lost)) return false;
+                var name: Name = .{};
+                try self.rules.columnName(scope, at, column, &name);
+                const expected = self.rules.env.column(self.rules.env.ptr, &read.relation, read.index);
+                if (expected.oid == 0) return error.UnsupportedStatement;
+                // The number is in the entry's row: a function's follow
+                // those of the functions before it.
+                try self.add("pg_catalog.\"" ++ lost_column ++ "\"('");
+                try self.out.number(@intCast(read.before + lost.number));
+                try self.add("', ");
+                try self.out.literal(if (entry.kind == .relation) read.relation.name else "record", false);
+                try self.add(", ");
+                try self.out.literal(displayName(entry), false);
+                try self.add(", ");
+                try self.out.literal(name.slice(), false);
+                try self.add(", '");
+                if (lost.retyped != 0) try formatType(lost.retyped, -1, self.out);
+                try self.add("', '");
+                try formatType(expected.oid, -1, self.out);
+                try self.add("')::");
+                try formatType(expected.oid, expected.typmod, self.out);
+                return true;
+            }
+
             fn cast(self: *Printer, id: u16, show_implicit: bool) Error!void {
                 const n = self.node(id);
+                if (self.rules.lostReference(n) != null) return self.lostText(n, null);
                 if (n.distinct and !show_implicit) return self.exprParen(n.a, false, id);
                 if (n.flat_record_cast) {
                     // ROW(...) made a composite type's value.
@@ -4561,11 +4712,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var column: usize = n.column;
                 while (scope.rtes[at].kind == .join) {
                     const source = (try self.rules.joinSource(scope, at, column)) orelse {
+                        if (self.rules.env.read != null or self.rules.env.lost != null) try self.rules.noteColumn(scope, at, column);
                         try self.rules.columnName(scope, at, column, attname);
                         return self.quote(attname.slice());
                     };
                     at = source.rte;
                     column = source.column;
+                }
+                if (self.rules.env.read != null) try self.rules.noteColumn(scope, at, column);
+                if (try self.lostVariable(scope, at, column)) {
+                    // Printed as an expression: it needs its column's name.
+                    attname.* = .{};
+                    return;
                 }
                 if (self.varprefix) {
                     try self.quote(displayName(&scope.rtes[at]));
@@ -5072,6 +5230,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             } else if (n.kind == .column) {
                 try printer.variable(n, &scratch);
                 attname = scratch.slice();
+            } else if (self.lostReference(n) != null and !self.env.stored_form) {
+                try printer.lostText(n, &scratch);
+                attname = scratch.slice();
             } else {
                 try printer.expr(id, true);
                 attname = if (col_names_visible) null else "?column?";
@@ -5147,6 +5308,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try self.fromNode(printer, block, scope, rte.right);
             if (paren_right) try printer.out.byte(')');
             if (merged) {
+                // Both operands' columns are read; a lost one has no form
+                // here (the ALTER refuses).
+                if (self.env.read != null or self.env.lost != null) for (0..rte.using_count) |k| try self.noteColumn(scope, at, k);
                 // The names set_using_names assigned.
                 try printer.add(" USING (");
                 for (scope.using_names[rte.using_first..][0..rte.using_count], 0..) |*name, position| {
@@ -5643,14 +5807,32 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn functionAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
             const rte = &scope.rtes[at];
             if (rte.coldefs and !rte.ordinality) return self.columnDefinitions(printer, scope, rte, at);
+            var slots: [max_alias_slots]AliasSlot = undefined;
+            var count: usize = 0;
+            try self.functionSlots(rte, &slots, &count);
             try printer.out.byte('(');
-            var name: Name = .{};
-            for (0..rte.width) |column| {
-                if (column != 0) try printer.add(", ");
-                try self.columnName(scope, at, column, &name);
-                try printer.quote(name.slice());
-            }
+            try self.aliasNames(printer, scope, at, slots[0..count]);
             try printer.out.byte(')');
+        }
+
+        /// The columns of a function entry: a function returning a table's
+        /// row type has the columns an ALTER TABLE of that table adds, and
+        /// loses those it drops (Relation.added, dropped).
+        fn functionSlots(self: *const Self, rte: *const Rte, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
+            var funcs: [max_rtfuncs]RtFunc = undefined;
+            const function_count = try self.rtFuncs(rte, &funcs);
+            var column: usize = 0;
+            for (funcs[0..function_count]) |f| {
+                var result: FromFunction = .{};
+                try self.rtFuncResult(f, &result);
+                const table = result.kind == .rowtype;
+                for (0..try self.rtFuncWidth(f, &result)) |own| {
+                    try pushSlot(slots, count, .{ .column = @intCast(column), .gone = table and result.rowtype.gone(own) });
+                    column += 1;
+                }
+                if (table) for (result.rowtype.added) |name| try pushSlot(slots, count, .{ .added = name });
+            }
+            while (column < rte.width) : (column += 1) try pushSlot(slots, count, .{ .column = @intCast(column) });
         }
 
         /// A column of an entry's alias list: one the entry has (`column`),
@@ -5666,7 +5848,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         fn leafSlots(self: *const Self, rte: *const Rte, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
-            _ = self;
+            if (rte.kind == .function and !rte.coldefs) return self.functionSlots(rte, slots, count);
             const table = rte.kind == .relation;
             for (0..rte.width) |column| try pushSlot(slots, count, .{ .column = @intCast(column), .gone = table and rte.relation.gone(column) });
             if (table) for (rte.relation.added) |name| try pushSlot(slots, count, .{ .added = name });

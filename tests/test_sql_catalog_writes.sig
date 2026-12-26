@@ -21,9 +21,26 @@ fn resultOf(d: anytype) *@TypeOf(d.*).Result {
     return if (@TypeOf(d.*) == DB) &result else &wide_result;
 }
 
+/// The open transaction block of wide_db (BEGIN ... ROLLBACK).
+var open: ?u16 = null;
+
+fn execute(d: anytype, source: []const u8) !void {
+    if (std.mem.eql(u8, source, "BEGIN")) {
+        open = try d.begin();
+        return;
+    }
+    const slot = open orelse return d.execute(source, resultOf(d));
+    if (std.mem.eql(u8, source, "ROLLBACK")) {
+        d.abort(slot);
+        open = null;
+        return;
+    }
+    return d.statement(slot, source, resultOf(d), .{});
+}
+
 fn run(d: anytype, statements: []const []const u8) void {
     for (statements) |source| {
-        d.execute(source, resultOf(d)) catch |err| {
+        execute(d, source) catch |err| {
             _ = check(false);
             std.debug.print("FAIL {s}\n  {s} {s}\n", .{ source, @errorName(err), if (d.messages.describes(err)) d.messages.text(.message) else "" });
             continue;
@@ -34,7 +51,7 @@ fn run(d: anytype, statements: []const []const u8) void {
 
 /// Rows formatted as `a|b|...`, one string per row.
 fn rows(d: anytype, source: []const u8, expected: []const []const u8) void {
-    d.execute(source, resultOf(d)) catch |err| {
+    execute(d, source) catch |err| {
         _ = check(false);
         std.debug.print("FAIL {s}\n  {s} {s}\n", .{ source, @errorName(err), if (d.messages.describes(err)) d.messages.text(.message) else "" });
         return;
@@ -65,7 +82,7 @@ fn rows(d: anytype, source: []const u8, expected: []const []const u8) void {
 
 /// The statement fails with `message` and `detail`.
 fn refuses(d: anytype, source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) void {
-    if (d.execute(source, resultOf(d))) |_| {
+    if (execute(d, source)) |_| {
         _ = check(false);
         std.debug.print("FAIL accepted: {s}\n", .{source});
     } else |err| {
@@ -112,7 +129,7 @@ fn syntaxForms() void {
     rows(d, "SELECT pg_get_viewdef('doc2', true)", &.{" SELECT '<a/>'::xml OPERATOR(other.||) '<b/>'::xml AS c;"});
 }
 
-const WideDB = sql.Database(.{ .tables = 12, .columns = 40, .rows_per_table = 16, .text_bytes = 512, .expr_nodes = 1024, .work_rows = 512 });
+const WideDB = sql.Database(.{ .tables = 12, .columns = 40, .rows_per_table = 16, .tx_writes = 1024, .text_bytes = 512, .expr_nodes = 1024, .work_rows = 512 });
 var wide_db: WideDB = .{};
 
 /// merge.sql: the sizes of a system catalog, by MERGE and through a view.
@@ -148,9 +165,90 @@ fn relationSizes() void {
     run(d, &.{"RESET ROLE"});
 }
 
+const dependency_rows = "SELECT refobjid::regclass::text, refobjsubid FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND deptype = 'n' AND objid = (SELECT oid FROM pg_rewrite WHERE ev_class = '";
+
+/// create_view.sql and rangefuncs.sql: a view's dependency on a column,
+/// and the view after the column went without it.
+fn lostColumns() void {
+    const d = &wide_db;
+    run(d, &.{
+        "CREATE TABLE tt14t (f1 text, f3 text, f4 text)",
+        "INSERT INTO tt14t VALUES ('foo', 'baz', '42')",
+        "CREATE FUNCTION tt14f() RETURNS SETOF tt14t LANGUAGE plpgsql AS $$ DECLARE rec1 record; BEGIN FOR rec1 IN SELECT * FROM tt14t LOOP RETURN NEXT rec1; END LOOP; END $$",
+        "CREATE VIEW tt14v AS SELECT t.* FROM tt14f() t",
+        "CREATE VIEW direct AS SELECT a.f1, b.f3 AS other FROM tt14t a JOIN tt14t b USING (f1)",
+        "CREATE VIEW whole AS SELECT count(*) AS n FROM tt14t",
+    });
+    // One row per column read; the whole relation where none is.
+    rows(d, dependency_rows ++ "tt14v'::regclass) ORDER BY 2", &.{ "tt14t|1", "tt14t|2", "tt14t|3" });
+    rows(d, dependency_rows ++ "direct'::regclass) ORDER BY 2", &.{ "tt14t|1", "tt14t|2" });
+    rows(d, dependency_rows ++ "whole'::regclass) ORDER BY 2", &.{"tt14t|0"});
+    refuses(d, "ALTER TABLE tt14t DROP COLUMN f3", error.DependentObjects, "cannot drop column f3 of table tt14t because other objects depend on it", "view tt14v depends on column f3 of table tt14t");
+    // The other rows stay.
+    refuses(d, "DELETE FROM pg_depend WHERE objid = 'tt14v'::regclass", error.InsufficientPrivilege, "permission denied for table pg_depend", "Only a view's dependency on a column can be deleted.");
+    refuses(d, "DELETE FROM pg_depend WHERE refobjid = 'tt14t'::regclass", error.InsufficientPrivilege, "permission denied for table pg_depend", "Only a view's dependency on a column can be deleted.");
+    run(d, &.{"DROP VIEW direct"});
+
+    const forget = "DELETE FROM pg_depend WHERE objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'tt14v'::regclass AND rulename = '_RETURN') AND refobjsubid = ";
+    const described = " RETURNING pg_describe_object(classid, objid, objsubid) AS obj, pg_describe_object(refclassid, refobjid, refobjsubid) AS ref, deptype";
+    run(d, &.{"BEGIN"});
+    rows(d, forget ++ "2" ++ described, &.{"rule _RETURN on view tt14v|column f3 of table tt14t|n"});
+    rows(d, forget ++ "2" ++ described, &.{});
+    run(d, &.{"ALTER TABLE tt14t DROP COLUMN f3"});
+    rows(d, "SELECT pg_get_viewdef('tt14v', true)", &.{" SELECT f1,\n    \"?dropped?column?\" AS f3,\n    f4\n   FROM tt14f() t(f1, f4);"});
+    rows(d, "SELECT f1, f4 FROM tt14v", &.{"foo|42"});
+    run(d, &.{"EXPLAIN (COSTS off) SELECT * FROM tt14v"});
+    // Whatever reads the column fails, whatever does not works.
+    rows(d, "SELECT f1 FROM tt14v WHERE f4 = '42' ORDER BY f1 LIMIT (SELECT 1)", &.{"foo"});
+    rows(d, "SELECT count(*) FROM tt14v", &.{"1"});
+    rows(d, "SELECT a.f1, b.f4 FROM tt14v a JOIN tt14v b ON a.f1 = b.f1", &.{"foo|42"});
+    for ([_][]const u8{ "SELECT v FROM tt14v v", "SELECT row_to_json(v) FROM tt14v v", "SELECT f1 FROM tt14v WHERE f3 IS NULL", "SELECT f1 FROM tt14v ORDER BY f3", "SELECT DISTINCT f3 FROM tt14v",
+        "SELECT a.f1 FROM tt14v a JOIN tt14v b ON a.f3 = b.f3", "SELECT count(f3) FROM tt14v", "SELECT x FROM tt14v v, LATERAL (SELECT v.f3 AS x) s", "SELECT f3 FROM tt14v UNION SELECT 'a'",
+        "SELECT (SELECT v.f3) FROM tt14v v", "SELECT (SELECT (SELECT v.f3)) FROM tt14v v", "SELECT (SELECT max(y) FROM (SELECT v.f3 AS y) q) FROM tt14v v", "WITH c AS (SELECT * FROM tt14v) SELECT (SELECT f3 FROM c) FROM tt14t", "SELECT x FROM tt14v v, LATERAL unnest(ARRAY[v.f3]) x", "SELECT count(v) FROM tt14v v", "SELECT f1 FROM tt14v NATURAL JOIN (SELECT 'foo' AS f1, 'q' AS f3) s" }) |source|
+        refuses(d, source, error.ColumnNotFound, "attribute 2 of type record has been dropped", "");
+    run(d, &.{ "ALTER TABLE tt14t ADD COLUMN f5 int" });
+    rows(d, "SELECT f1, f4 FROM tt14v", &.{"foo|42"});
+    refuses(d, "SELECT * FROM tt14v", error.ColumnNotFound, "attribute 2 of type record has been dropped", "");
+    run(d, &.{"ROLLBACK"});
+    rows(d, "SELECT * FROM tt14v", &.{"foo|baz|42"});
+    rows(d, dependency_rows ++ "tt14v'::regclass) ORDER BY 2", &.{ "tt14t|1", "tt14t|2", "tt14t|3" });
+
+    run(d, &.{ "BEGIN", forget ++ "3", "ALTER TABLE tt14t ALTER COLUMN f4 TYPE integer USING f4::integer" });
+    rows(d, "SELECT pg_get_viewdef('tt14v', true)", &.{" SELECT f1,\n    f3,\n    f4\n   FROM tt14f() t(f1, f3, f4);"});
+    rows(d, "SELECT f1, f3 FROM tt14v", &.{"foo|baz"});
+    refuses(d, "SELECT * FROM tt14v", error.TypeMismatch, "attribute 3 of type record has wrong type", "Table has type integer, but query expects text.");
+    run(d, &.{"ROLLBACK"});
+
+    // Two functions, WITH ORDINALITY, in a temporary view.
+    run(d, &.{
+        "CREATE TABLE users (userid text, seq int, email text, moredrop int, enabled bool)",
+        "INSERT INTO users VALUES ('id', 1, 'email', 11, true), ('id2', 2, 'email2', 12, true)",
+        "CREATE FUNCTION get_users() RETURNS SETOF users AS 'SELECT * FROM users ORDER BY userid' LANGUAGE sql STABLE",
+        "CREATE TEMP VIEW usersview AS SELECT * FROM ROWS FROM(get_users(), generate_series(10, 11)) WITH ORDINALITY",
+        "BEGIN",
+        "DELETE FROM pg_depend WHERE objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'usersview'::regclass) AND refobjsubid = 4",
+        "ALTER TABLE users DROP COLUMN moredrop",
+    });
+    rows(d, "SELECT userid, enabled, generate_series, ordinality FROM usersview", &.{ "id|t|10|1", "id2|t|11|2" });
+    refuses(d, "SELECT * FROM usersview", error.ColumnNotFound, "attribute 4 of type record has been dropped", "");
+    run(d, &.{
+        "ROLLBACK",
+        "BEGIN",
+        "DELETE FROM pg_depend WHERE objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'usersview'::regclass) AND refobjsubid = 2",
+        "ALTER TABLE users ALTER COLUMN seq TYPE numeric",
+    });
+    refuses(d, "SELECT * FROM usersview", error.TypeMismatch, "attribute 2 of type record has wrong type", "Table has type numeric, but query expects integer.");
+    run(d, &.{"ROLLBACK"});
+    rows(d, "SELECT * FROM usersview", &.{ "id|1|email|11|t|10|1", "id2|2|email2|12|t|11|2" });
+    // CREATE OR REPLACE VIEW depends on its columns again.
+    run(d, &.{ forget ++ "2", "CREATE OR REPLACE VIEW tt14v AS SELECT t.* FROM tt14f() t" });
+    refuses(d, "ALTER TABLE tt14t DROP COLUMN f3", error.DependentObjects, "cannot drop column f3 of table tt14t because other objects depend on it", "view tt14v depends on column f3 of table tt14t");
+}
+
 pub fn main() !void {
     syntaxForms();
     relationSizes();
+    lostColumns();
     if (failures != 0) {
         std.debug.print("SQL-CATALOG-WRITES: {d} of {d} assertions failed\n", .{ failures, assertions });
         return error.CatalogWritesContractFailed;
