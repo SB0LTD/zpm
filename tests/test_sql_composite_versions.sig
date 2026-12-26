@@ -629,6 +629,12 @@ fn sentAndPrepared() !void {
     try expect("DEALLOCATE rta_stmt", "");
     try expect("DEALLOCATE rta_plain", "");
 
+    // A routine's composite argument, of a type altered earlier in the row.
+    try expect("CREATE TYPE midway AS (a text, b bytea)", "");
+    try expect("CREATE FUNCTION midway_alter() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE midway ALTER ATTRIBUTE b TYPE text; RETURN 1; END $$", "");
+    try expect("CREATE FUNCTION midway_b(m midway) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN m.b::text; END $$", "");
+    try fails("SELECT midway_b(x), midway_alter(), midway_b(x) FROM (SELECT '(aaa,x)'::midway AS x OFFSET 0) s", "22P07", altered);
+
     // An altered type leaves the indexes of every other type in use, also
     // of those sharing its bit of the altered-types mask (OIDs modulo 32).
     try expect("CREATE TYPE shaped AS (a int)", "");

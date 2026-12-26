@@ -424,6 +424,10 @@ pub fn Eval(comptime config: types.Config) type {
                     defaulted |= @as(u64, 1) << @intCast(count);
                     args[count] = .null_value;
                 } else args[count] = try eval(ctx, item);
+                // A row's value may be older than its type: an argument
+                // before this one, or another call, can have altered it since
+                // the statement was planned (binder currentRow).
+                if (args[count] == .record and node(ctx, item).kind == .column) args[count] = try Io.currentValue(args[count], ctx.session);
                 count += 1;
             }
             var out: V.Cell = .null_value;
