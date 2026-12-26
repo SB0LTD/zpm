@@ -522,9 +522,24 @@ pub fn Binder(comptime config: types.Config) type {
             index: IndexPath = .{},
             /// SQLite's UPDATE OR action (Session.sqlite_semantics).
             or_action: ast.OrAction = .none,
+            quals: JoinQuals = .{},
             /// A WITH entry's UPDATE bound for one more member of its
             /// target's family (bindModifyingCte).
             member: bool = false };
+
+        /// The WHERE of an UPDATE ... FROM / DELETE ... USING that calls a
+        /// user function, taken apart as PostgreSQL's plan does
+        /// (joinQuals): `target` runs once per target row, `from` once per
+        /// joined source row, `rest` per pair. Not `on`: WHERE runs whole.
+        pub const JoinQuals = struct {
+            on: bool = false,
+            /// The source is the join's outer side: its rows are filtered
+            /// before the first target row is read, else once one passed.
+            from_first: bool = false,
+            target: u16 = none,
+            from: u16 = none,
+            rest: u16 = none,
+        };
 
         /// DELETE ... USING: like Update.from.
         pub const Delete = struct { table: usize, where: u16, key: u16, returning: Returning = .{}, using: u16 = none, offsets: [config.relations]u16 = @splat(0),
@@ -532,6 +547,7 @@ pub fn Binder(comptime config: types.Config) type {
             current_of: ?ast.Ident = null,
             /// Index walk over the target's rows (wave 6 planner).
             index: IndexPath = .{},
+            quals: JoinQuals = .{},
             /// As Update.member.
             member: bool = false };
 
@@ -27860,7 +27876,106 @@ pub fn Binder(comptime config: types.Config) type {
             scope.rels[0].aliased = aliased;
             const bound = try quals;
             if (where == none) return bound;
-            return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean });
+            // The policies are the lower security level (Quals.read).
+            return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean, .symmetric = true });
+        }
+
+        /// The WHERE of an UPDATE, DELETE or MERGE target in the order
+        /// PostgreSQL evaluates it once it calls a user function.
+        fn orderedQuals(context: *const Context, where: u16) Error!u16 {
+            if (context.describe_only or context.explain_plan or !callsRoutine(context.pool, where)) return where;
+            var quals: Quals = .{};
+            if (!quals.read(context, where)) return where;
+            quals.sort(context);
+            return quals.write(context);
+        }
+
+        /// Whether conjunct `id` reads only the target (relation 0,
+        /// `target`) or only the joined items.
+        fn sideQual(context: *const Context, id: u16, target: bool, read: *bool) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => {
+                    read.* = true;
+                    return n.level == 0 and (n.relation == 0) == target;
+                },
+                .scalar_subquery, .exists_subquery, .in_subquery, .aggregate, .values_row, .default_value => return false,
+                else => {},
+            }
+            if (!sideQual(context, n.a, target, read) or !sideQual(context, n.c, target, read)) return false;
+            if (!listOwner(n.kind)) return sideQual(context, n.b, target, read);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!sideQual(context, item, target, read)) return false;
+            return true;
+        }
+
+        /// Takes the ordered WHERE of a statement joined with `from` apart.
+        noinline fn joinQuals(context: *const Context, where: u16, from: u16, out: *JoinQuals) Error!void {
+            if (context.describe_only or context.explain_plan or !callsRoutine(context.pool, where)) return;
+            var quals: Quals = .{};
+            if (!quals.read(context, where)) return;
+            var parts: [3]Quals = @splat(.{});
+            var floor: u8 = 0xff;
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count]) |id, level| {
+                var read = false;
+                var part: usize = 2;
+                if (sideQual(context, id, true, &read)) part = 0 else if (sideQual(context, id, false, &read)) part = 1;
+                // A conjunct that may leak waits for every one below it.
+                if (part == 0 and level > floor and leaks(context, id)) part = 2;
+                if (part == 2) floor = @min(floor, level);
+                _ = parts[part].add(id, level);
+            }
+            // Equal columns are equal to the same constant
+            // (generate_base_implied_equalities).
+            for (0..parts[2].count) |index| {
+                const pair = context.node(parts[2].ids[index]).*;
+                if (pair.kind != .binary or pair.op != .eq) continue;
+                const left = context.node(pair.a).*;
+                const right = context.node(pair.b).*;
+                if (left.kind != .column or right.kind != .column or left.level != 0 or right.level != 0 or left.ty != right.ty or left.collation != right.collation) continue;
+                for ([_]u16{ pair.a, pair.b }, [_]u16{ pair.b, pair.a }) |known, other| {
+                    const side: usize = if (context.node(known).relation == 0) 0 else 1;
+                    const to = &parts[1 - side];
+                    if ((context.node(other).relation == 0) != (side == 1)) continue;
+                    const count = parts[side].count;
+                    for (parts[side].ids[0..count]) |id| {
+                        const n = context.node(id).*;
+                        if (n.kind != .binary or n.op != .eq or n.input_ctype == .indeterminate) continue;
+                        const column = context.node(n.a);
+                        if (column.kind != .column or column.relation != context.node(known).relation or column.column != context.node(known).column or !statementConstant(context.node(n.b))) continue;
+                        const a = try cloneTree(context, other);
+                        const b = try cloneTree(context, n.b);
+                        var implied = n;
+                        implied.a = a;
+                        implied.b = b;
+                        implied.next = none;
+                        if (to.count < to.ids.len) _ = to.add(try context.pool.add(implied), 0);
+                    }
+                }
+            }
+            for (&parts) |*part| part.sort(context);
+            out.* = .{
+                .on = true,
+                .from_first = context.family_target != null and singleTable(context, from),
+                .target = try parts[0].write(context),
+                .from = try parts[1].write(context),
+                .rest = try parts[2].write(context),
+            };
+        }
+
+        /// A block that reads one table, no inheritance family.
+        fn singleTable(context: *const Context, id: u16) bool {
+            var at = id;
+            for (0..config.subqueries) |_| {
+                const p = &plansOf(context).items[at];
+                if (p.set_op != .none or p.function != none or p.values != none or p.source_count != 1) return false;
+                const source = &p.sources[0];
+                if (source.table != null) return true;
+                if (source.plan == none or source.cte != no_cte) return false;
+                at = source.plan;
+            }
+            return false;
         }
 
         inline fn setBound(bound: *Bound, comptime kind: std.meta.Tag(Bound), payload: @FieldType(Bound, @tagName(kind))) void {
@@ -28403,7 +28518,8 @@ pub fn Binder(comptime config: types.Config) type {
                             return err;
                         };
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table);
+                    out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table));
+                    if (out.from != none and out.current_of == null) try joinQuals(context, out.where, out.from, &out.quals);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -28435,7 +28551,8 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                         try targetNameConflict(context, delete.using, &scope);
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table);
+                    out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table));
+                    if (out.using != none and delete.current_of == null) try joinQuals(context, out.where, out.using, &out.quals);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
@@ -34898,7 +35015,7 @@ pub fn Binder(comptime config: types.Config) type {
             const out = &result.merge;
             if (merge.target_where != none) {
                 var target_scope = scope;
-                out.target_where = try bindWhere(context, &target_scope, merge.target_where);
+                out.target_where = try orderedQuals(context, try bindWhere(context, &target_scope, merge.target_where));
             }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             // checkNameSpaceConflicts: the target's name is not a source's.

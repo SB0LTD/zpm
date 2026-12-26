@@ -4657,6 +4657,8 @@ pub fn Database(comptime config: Config) type {
         /// written rows its RETURNING reads (an UPDATE that moved a row
         /// across partitions logs a delete and an insert).
         family_root: ?usize = null,
+        /// The running UPDATE ... FROM / DELETE ... USING's (its frame).
+        source_memo: ?*SourceMemo = null,
         family_returning: CommandTag = .none,
         /// An INSTEAD UPDATE rule action answering a view statement's
         /// RETURNING (applyRuleActions): its first row again with the
@@ -5762,6 +5764,7 @@ pub fn Database(comptime config: Config) type {
             // Per-statement state added in wave 4: a copy starts with none
             // of it, as a fresh database does (Debug leaves undefined bytes).
             self.family_root = null;
+            self.source_memo = null;
             self.family_returning = .none;
             self.conflict_routed = false;
             self.conflict_updating = false;
@@ -7455,6 +7458,13 @@ pub fn Database(comptime config: Config) type {
             errdefer self.unpinRuleRows(&rule_select);
             // The snapshot the statement itself ran under (afterRuleActions).
             var ran_snap = snap;
+            var memo: SourceMemo = undefined;
+            const outer_memo = self.source_memo;
+            defer self.source_memo = outer_memo;
+            if ((bound.* == .update and bound.update.quals.on) or (bound.* == .delete and bound.delete.quals.on)) {
+                memo.known = false;
+                self.source_memo = &memo;
+            }
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |create| blk: {
@@ -7808,8 +7818,8 @@ pub fn Database(comptime config: Config) type {
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null, if (insert.conflict.action == .update) .upsert else .insert),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, ran_snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, ran_snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -8186,6 +8196,11 @@ pub fn Database(comptime config: Config) type {
             var bound: B.Bound = undefined;
             const root_source = try self.bindFamily(original, mode, root, snap, &bound, through);
             const is_update = bound == .update;
+            var memo: SourceMemo = undefined;
+            memo.known = false;
+            const outer_memo = self.source_memo;
+            self.source_memo = &memo;
+            defer self.source_memo = outer_memo;
             const returning = if (is_update) bound.update.returning.count else bound.delete.returning.count;
             // UPDATE OF triggers read the SET list as the root numbers it.
             const root_assigned: [config.columns]u16 = if (is_update) bound.update.values else @splat(ast.none);
@@ -8239,8 +8254,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }, .any),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }, .delete),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where, .quals = &update.quals }, .any),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where, .quals = &delete.quals }, .delete),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -10008,10 +10023,17 @@ pub fn Database(comptime config: Config) type {
                     _ = try self.insertRows(slot, source, insert, snap);
                 },
                 .update => |*update| {
+                    // The enclosing statement's memo is not the entry's.
+                    const held = self.source_memo;
+                    self.source_memo = null;
+                    defer self.source_memo = held;
                     try self.lockTable(slot, update.table, .row_exclusive);
                     _ = try self.updateRows(slot, source, update, snap);
                 },
                 .delete => |*delete| {
+                    const held = self.source_memo;
+                    self.source_memo = null;
+                    defer self.source_memo = held;
                     try self.lockTable(slot, delete.table, .row_exclusive);
                     _ = try self.deleteRows(slot, source, delete, snap);
                 },
@@ -10098,7 +10120,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// UPDATE FROM / DELETE USING items RETURNING reads (B.returning_sources).
-        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16 };
+        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16, quals: ?*const B.JoinQuals = null };
 
         /// RETURNING: one row per write (new for INSERT/UPDATE, old for
         /// DELETE). T-SQL OUTPUT carries an image selector per result column.
@@ -10202,7 +10224,7 @@ pub fn Database(comptime config: Config) type {
                         if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
                             self.movedImage(&ctx, moved, bound_table, list.system_columns, &row_scratch[1], &mapped[1], &system_rows[1]);
                     };
-                    if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where);
+                    if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where, sources.?.quals, self.joinKey(table_index, join.list.count, snap));
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                     if (comptime config.relations >= 3) if (self.rule_old_returning) |old| if (!old.filled and old.depth == self.routine_depth) {
                         // The rule action's RETURNING once more with its
@@ -10227,7 +10249,11 @@ pub fn Database(comptime config: Config) type {
 
         /// RETURNING's FROM / USING items: the first joined row WHERE keeps
         /// for the write's old row (keepJoined's choice), else NULLs.
-        fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, where: u16) Error!void {
+        fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, whole: u16, quals: ?*const B.JoinQuals, key: JoinKey) Error!void {
+            // The functions the statement's own filters called do not run
+            // again: the source rows they kept are known.
+            const memo: ?*const SourceMemo = if (quals != null and quals.?.on) if (self.source_memo) |held| if (held.holds(key)) held else null else null else null;
+            const where = if (memo != null) quals.?.rest else whole;
             const first = B.returning_sources;
             const items = config.relations -| first;
             const image = ctx.row;
@@ -10236,6 +10262,7 @@ pub fn Database(comptime config: Config) type {
             const old = images[0] orelse image;
             var found: ?[*]const Cell = null;
             for (0..join.list.count) |index| {
+                if (memo) |held| if (!held.kept.isSet(index)) continue;
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..items + 1) |relation| ctx.tuple[relation] = row + join.offsets[relation];
                 if (try X.keep(ctx, where, old)) {
@@ -45632,6 +45659,7 @@ pub fn Database(comptime config: Config) type {
             // joined source rows (as UPDATE FROM's).
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, false, &ctx);
+            const targets = if (pass == .inserts) null else try self.mergeTargets(&ctx, merge, snap);
             const work = &self.workspace.query;
             for (0..joined.list.count) |index| {
                 defer position.* += 1;
@@ -45646,11 +45674,14 @@ pub fn Database(comptime config: Config) type {
                     continue;
                 }
                 var matched = false;
-                for (0..table.row_high) |target_row| {
+                for (0..if (targets) |rows| rows.len else table.row_high) |at| {
+                    const target_row: usize = if (targets) |rows| rows[at] else at;
                     if (table.rows[target_row].newest == 0) continue;
                     const version = S.visibleAt(table, target_row, snap) orelse continue;
-                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                    if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                    if (targets == null) {
+                        if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                        if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                    }
                     if (!try X.keep(&ctx, merge.on, S.borrowVersionRow(table, version, &row_scratch))) continue;
                     matched = true;
                     try self.mergeMatched(slot, &ctx, &row_scratch, merge, @intCast(target_row), version, false, snap);
@@ -45661,7 +45692,8 @@ pub fn Database(comptime config: Config) type {
             var by_source = false;
             for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
             if (pass == .inserts) by_source = false;
-            if (by_source) for (0..table.row_high) |target_row| {
+            if (by_source) for (0..if (targets) |rows| rows.len else table.row_high) |at| {
+                const target_row: usize = if (targets) |rows| rows[at] else at;
                 defer position.* += 1;
                 if (position.* < done) continue;
                 // Target rows no source row matched follow the joined rows.
@@ -45669,8 +45701,10 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 if (table.rows[target_row].newest == 0) continue;
                 const version = S.visibleAt(table, target_row, snap) orelse continue;
-                if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (targets == null) {
+                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                    if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                }
                 var matched = false;
                 for (0..joined.list.count) |index| {
                     const row = X.rowAt(work, joined.list, index);
@@ -45684,6 +45718,31 @@ pub fn Database(comptime config: Config) type {
                 tx.progress = position.* + 1;
             };
             return tx.progress_affected;
+        }
+
+        /// The target rows a MERGE's own conditions on them (a view's
+        /// WHERE) keep, when those call a user function: PostgreSQL scans
+        /// the target once, so they run once per row and not per source
+        /// row. Null: judged as they are met.
+        noinline fn mergeTargets(self: *Self, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!?[]const u32 {
+            if (!B.callsRoutine(self.workspace.pool(), merge.target_where)) return null;
+            const work = &self.workspace.query;
+            const table = &self.tables[merge.table];
+            if (work.ref_high -| work.ref_low < table.row_high) return null;
+            const room = work.refs[work.ref_low..][0..table.row_high];
+            var row_scratch: S.VersionRowScratch = undefined;
+            var scan: HeapScan = .{ .table = table, .snap = snap, .high = table.version_high };
+            var count: usize = 0;
+            work.ref_low += room.len;
+            while (scan.next()) |row| {
+                try self.session.checkpoint();
+                const cells = S.borrowVersionRow(table, S.visibleAt(table, row, snap).?, &row_scratch);
+                if (!try self.mergeVisible(ctx, merge.table, cells)) continue;
+                if (!try X.keep(ctx, merge.target_where, cells)) continue;
+                room[count] = row;
+                count += 1;
+            }
+            return room[0..count];
         }
 
         /// Whether a row of any leaf of the family `merge` (bound to its
@@ -45909,7 +45968,57 @@ pub fn Database(comptime config: Config) type {
 
         /// UPDATE FROM / DELETE USING source rows, materialized once per
         /// statement execution under the statement snapshot.
-        const Joined = struct { list: X.List, offsets: *const [config.relations]u16 };
+        const Joined = struct { list: X.List, offsets: *const [config.relations]u16, split: ?*Split = null };
+
+        /// The state of a WHERE taken apart (B.JoinQuals): `count` source
+        /// rows are left once the source's own filter ran.
+        const Split = struct { quals: *const B.JoinQuals, key: JoinKey, filtered: bool = false, count: u32 = 0 };
+
+        /// The statement a SourceMemo was filled by.
+        const JoinKey = struct { cid: u32 = 0, table: u32 = 0, rows: u32 = 0 };
+
+        /// The source rows of an UPDATE ... FROM / DELETE ... USING its own
+        /// filter kept (B.JoinQuals.from), by position: a family's next
+        /// member and RETURNING do not call its functions again. In the
+        /// frame of the statement (Database.source_memo).
+        const SourceMemo = struct {
+            known: bool,
+            key: JoinKey,
+            kept: std.StaticBitSet(4096),
+
+            fn holds(self: *const SourceMemo, key: JoinKey) bool {
+                return self.known and std.meta.eql(self.key, key);
+            }
+        };
+
+        fn joinKey(self: *const Self, table: usize, rows: u32, snap: Snapshot) JoinKey {
+            return .{ .cid = snap.cid, .table = @intCast(self.family_root orelse table), .rows = rows };
+        }
+
+        /// The source rows that pass the source's own filter, each judged
+        /// once: the list keeps only those.
+        noinline fn filterSource(self: *Self, ctx: *E.Context, join: *const Joined, split: *Split) Error!void {
+            const work = &self.workspace.query;
+            const memo = if (join.list.count <= 4096) self.source_memo else null;
+            const known = if (memo) |held| held.holds(split.key) else false;
+            var kept: std.StaticBitSet(4096) = .empty;
+            var count: u32 = 0;
+            for (0..join.list.count) |index| {
+                const row = X.rowAt(work, join.list, index);
+                if (known) {
+                    if (!memo.?.kept.isSet(index)) continue;
+                } else {
+                    for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                    if (!try X.keep(ctx, split.quals.from, null)) continue;
+                }
+                if (memo != null) kept.set(index);
+                work.refs[join.list.start + count] = work.refs[join.list.start + index];
+                count += 1;
+            }
+            split.filtered = true;
+            split.count = count;
+            if (memo) |held| held.* = .{ .known = true, .key = split.key, .kept = kept };
+        }
 
         fn joinedRows(self: *Self, source: []const u8, root: u16, offsets: *const [config.relations]u16, snap: Snapshot) Error!?Joined {
             if (root == ast.none) return null;
@@ -46043,6 +46152,16 @@ pub fn Database(comptime config: Config) type {
         /// matching row stays installed in `ctx` for SET.
         fn keepJoined(self: *Self, ctx: *E.Context, where: u16, joined: ?Joined, cells: *const E.Row) Error!bool {
             const join = joined orelse return X.keep(ctx, where, cells);
+            if (join.split) |split| {
+                if (!try X.keep(ctx, split.quals.target, cells)) return false;
+                if (!split.filtered) try self.filterSource(ctx, &join, split);
+                for (0..split.count) |index| {
+                    const row = X.rowAt(&self.workspace.query, join.list, index);
+                    for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                    if (try X.keep(ctx, split.quals.rest, cells)) return true;
+                }
+                return false;
+            }
             for (0..join.list.count) |index| {
                 const row = X.rowAt(&self.workspace.query, join.list, index);
                 for (1..config.relations) |relation| ctx.tuple[relation] = row + join.offsets[relation];
@@ -46061,9 +46180,18 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
             var affected: usize = 0;
-            const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
+            var joined = try self.joinedRows(source, update.from, &update.offsets, snap);
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
+            var split: Split = undefined;
+            if (update.quals.on) if (joined) |*join| {
+                split = .{ .quals = &update.quals, .key = self.joinKey(update.table, join.list.count, snap) };
+                join.split = &split;
+                if (split.quals.from_first) {
+                    try self.filterSource(&ctx, join, &split);
+                    if (split.count == 0) return 0;
+                }
+            };
             if (update.current_of) |cursor| {
                 const row = (try self.currentOfRow(source, cursor, update.table)) orelse return 0;
                 return self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined);
@@ -46329,9 +46457,18 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
             var affected: usize = 0;
-            const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
+            var joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
+            var split: Split = undefined;
+            if (delete.quals.on) if (joined) |*join| {
+                split = .{ .quals = &delete.quals, .key = self.joinKey(delete.table, join.list.count, snap) };
+                join.split = &split;
+                if (split.quals.from_first) {
+                    try self.filterSource(&ctx, join, &split);
+                    if (split.count == 0) return 0;
+                }
+            };
             if (delete.current_of) |cursor| {
                 const row = (try self.currentOfRow(source, cursor, delete.table)) orelse return 0;
                 return self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined);
@@ -52089,6 +52226,7 @@ pub fn Database(comptime config: Config) type {
                 self.family_root, self.family_returning, self.conflict_routed = saved_family;
             }
             self.family_root = null;
+            self.source_memo = null;
             self.family_returning = .none;
             self.conflict_routed = false;
             self.routine_snap = snap;
@@ -62149,7 +62287,7 @@ pub fn Database(comptime config: Config) type {
                             try self.substituteView(&text, view, &shape, names[0..name_count], item.value);
                         }
                         try self.substituteView(&text, view, &shape, names[0..name_count], update.where);
-                        update.where = try self.andWhere(shape.where, update.where);
+                        update.where = try self.andWhere(view, shape.where, update.where);
                         try self.rewriteReturning(&text, view, &shape, names[0..name_count], &update.returning);
                         update.schema = shape.item.schema;
                         update.table = shape.item.name;
@@ -62164,7 +62302,7 @@ pub fn Database(comptime config: Config) type {
                         if (joined) self.view_qualifier = shape.item.alias orelse shape.item.name;
                         defer self.view_qualifier = null;
                         try self.substituteView(&text, view, &shape, names[0..name_count], delete.where);
-                        delete.where = try self.andWhere(shape.where, delete.where);
+                        delete.where = try self.andWhere(view, shape.where, delete.where);
                         try self.rewriteReturning(&text, view, &shape, names[0..name_count], &delete.returning);
                         delete.schema = shape.item.schema;
                         delete.table = shape.item.name;
@@ -62180,7 +62318,7 @@ pub fn Database(comptime config: Config) type {
                             defer self.view_qualifier = null;
                             try self.rewriteReturning(&text, view, &shape, names[0..name_count], &merge.returning);
                         }
-                        merge.target_where = try self.andWhere(shape.where, merge.target_where);
+                        merge.target_where = try self.andWhere(view, shape.where, merge.target_where);
                         // The substituted references name the base relation
                         // (its alias, else its name): that range name stays
                         // the target's when a family binds each member as
@@ -62476,10 +62614,12 @@ pub fn Database(comptime config: Config) type {
             qualifyAt(pool, id, qualifier, false, 0);
         }
 
-        fn andWhere(self: *Self, view_where: u16, where: u16) Error!u16 {
+        /// The view's WHERE, then the statement's: a level above it when
+        /// the view is a security barrier (binder Quals.read).
+        fn andWhere(self: *Self, view: usize, view_where: u16, where: u16) Error!u16 {
             if (view_where == ast.none) return where;
             if (where == ast.none) return view_where;
-            return self.workspace.pool().add(.{ .kind = .and_op, .a = view_where, .b = where });
+            return self.workspace.pool().add(.{ .kind = .and_op, .a = view_where, .b = where, .symmetric = self.tables[view].view_flags & S.view_barrier_on != 0 });
         }
 
         // ---- rows of a routine statement (RETURN QUERY, SQL set bodies) ------
