@@ -2536,7 +2536,8 @@ pub fn Exec(comptime config: types.Config) type {
                 var plain = source.*;
                 plain.versioned = false;
                 const list = try self.sourceRowsBody(&plain, outer, false, 0, none);
-                std.sort.heap(u32, self.work.refs[list.start..][0..list.count], {}, std.sort.asc(u32));
+                const sort = @import("std").sort;
+                sort.heap(u32, self.work.refs[list.start..][0..list.count], {}, sort.asc(u32));
                 return list;
             }
 
@@ -5862,20 +5863,31 @@ pub fn Exec(comptime config: types.Config) type {
             /// (NULLs equal) is one group. Without GROUP BY there is exactly
             /// one group, even over no rows.
             fn group(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
-                return self.groupBody(p, tuples, outer) catch |err| self.heldBy(.groups, err);
+                return self.groupBody(p, tuples, none, outer) catch |err| self.heldBy(.groups, err);
             }
 
-            fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+            /// `where`: a WHERE still to be judged, row by row as the keys
+            /// are computed (siftedGroup).
+            fn groupBody(self: *Query, p: *const B.Plan, joined: Tuples, where: u16, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
-                const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
-                const keys = try self.cells(@as(usize, n) * key_width);
-                for (0..n) |index| {
-                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
-                    for (p.keys[0..p.key_count], 0..) |key, column| self.work.cells[keys + index * key_width + column] = try E.eval(&ctx, key);
+                const keys = try self.cells(@as(usize, joined.count) * key_width);
+                var tuples = joined;
+                if (where != none) tuples.count = 0;
+                for (0..joined.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, joined, index);
+                    var at = index;
+                    if (where != none) {
+                        if (!try keep(&ctx, where, null)) continue;
+                        at = tuples.count;
+                        tuples.count += 1;
+                        for (0..joined.width) |slot| self.work.refs[joined.start + at * joined.width + slot] = self.work.refs[joined.start + index * joined.width + slot];
+                    }
+                    for (p.keys[0..p.key_count], 0..) |key, column| self.work.cells[keys + at * key_width + column] = try E.eval(&ctx, key);
                 }
+                const n = tuples.count;
                 const order = try self.refs(n);
                 for (0..n) |index| self.work.refs[order + index] = @intCast(index);
                 if (key_width != 0) {
@@ -17972,8 +17984,25 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats = stats;
                     self.work.read_stats = reads;
                 }
+                if (p.grouped and p.source_count == 1 and p.sources[0].versioned and self.keysCall(p)) return self.siftedGroup(p, outer);
                 const tuples = try self.join(p, outer);
                 const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
+                return self.finish(p, rows);
+            }
+
+            fn keysCall(self: *const Query, p: *const B.Plan) bool {
+                for (p.keys[0..p.key_count]) |key| if (B.callsRoutine(self.pool, key)) return true;
+                return false;
+            }
+
+            /// WHERE and GROUP BY both call user functions: PostgreSQL's
+            /// scan judges a row and computes its keys before it reads the
+            /// next one, so the calls alternate.
+            noinline fn siftedGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                var scan = p.*;
+                scan.where = none;
+                const tuples = try self.join(&scan, outer);
+                const rows = self.groupBody(p, tuples, p.where, outer) catch |err| return self.heldBy(.groups, err);
                 return self.finish(p, rows);
             }
 

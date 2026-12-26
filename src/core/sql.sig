@@ -45733,7 +45733,7 @@ pub fn Database(comptime config: Config) type {
             // joined source rows (as UPDATE FROM's).
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, false, &ctx);
-            const targets = if (pass == .inserts) null else try self.mergeTargets(&ctx, merge, snap);
+            const targets = if (pass == .inserts) null else self.mergeTargets(merge, snap);
             const work = &self.workspace.query;
             for (0..joined.list.count) |index| {
                 defer position.* += 1;
@@ -45748,14 +45748,11 @@ pub fn Database(comptime config: Config) type {
                     continue;
                 }
                 var matched = false;
-                for (0..if (targets) |rows| rows.len else table.row_high) |at| {
-                    const target_row: usize = if (targets) |rows| rows[at] else at;
+                for (0..if (targets) |held| held.rows.len else table.row_high) |at| {
+                    const target_row: usize = if (targets) |held| held.rows[at] else at;
                     if (table.rows[target_row].newest == 0) continue;
                     const version = S.visibleAt(table, target_row, snap) orelse continue;
-                    if (targets == null) {
-                        if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                        if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                    }
+                    if (!try self.mergeTarget(&ctx, merge, targets, at, S.borrowVersionRow(table, version, &row_scratch))) continue;
                     if (!try X.keep(&ctx, merge.on, S.borrowVersionRow(table, version, &row_scratch))) continue;
                     matched = true;
                     try self.mergeMatched(slot, &ctx, &row_scratch, merge, @intCast(target_row), version, false, snap);
@@ -45766,8 +45763,8 @@ pub fn Database(comptime config: Config) type {
             var by_source = false;
             for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
             if (pass == .inserts) by_source = false;
-            if (by_source) for (0..if (targets) |rows| rows.len else table.row_high) |at| {
-                const target_row: usize = if (targets) |rows| rows[at] else at;
+            if (by_source) for (0..if (targets) |held| held.rows.len else table.row_high) |at| {
+                const target_row: usize = if (targets) |held| held.rows[at] else at;
                 defer position.* += 1;
                 if (position.* < done) continue;
                 // Target rows no source row matched follow the joined rows.
@@ -45775,10 +45772,7 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 if (table.rows[target_row].newest == 0) continue;
                 const version = S.visibleAt(table, target_row, snap) orelse continue;
-                if (targets == null) {
-                    if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                    if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                }
+                if (!try self.mergeTarget(&ctx, merge, targets, at, S.borrowVersionRow(table, version, &row_scratch))) continue;
                 var matched = false;
                 for (0..joined.list.count) |index| {
                     const row = X.rowAt(work, joined.list, index);
@@ -45794,29 +45788,39 @@ pub fn Database(comptime config: Config) type {
             return tx.progress_affected;
         }
 
-        /// The target rows a MERGE's own conditions on them (a view's
-        /// WHERE) keep, when those call a user function: PostgreSQL scans
-        /// the target once, so they run once per row and not per source
-        /// row. Null: judged as they are met.
-        noinline fn mergeTargets(self: *Self, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!?[]const u32 {
+        /// The target rows of a MERGE whose own conditions on them (a
+        /// view's WHERE) call a user function, in heap order: PostgreSQL
+        /// scans the target once, so each row is judged once, as it is
+        /// first met, and not once per source row. Null: no such call.
+        const MergeTargets = struct {
+            rows: []const u32,
+            /// 0: not judged yet, 1: kept, 2: not.
+            states: []u32,
+        };
+
+        noinline fn mergeTargets(self: *Self, merge: *const B.Merge, snap: Snapshot) ?MergeTargets {
             if (!B.callsRoutine(self.workspace.pool(), merge.target_where)) return null;
             const work = &self.workspace.query;
             const table = &self.tables[merge.table];
-            if (work.ref_high -| work.ref_low < table.row_high) return null;
-            const room = work.refs[work.ref_low..][0..table.row_high];
-            var row_scratch: S.VersionRowScratch = undefined;
+            if (work.ref_high -| work.ref_low < 2 * table.row_high) return null;
+            const rows = work.refs[work.ref_low..][0..table.row_high];
             var scan: HeapScan = .{ .table = table, .snap = snap, .high = table.version_high };
             var count: usize = 0;
-            work.ref_low += room.len;
             while (scan.next()) |row| {
-                try self.session.checkpoint();
-                const cells = S.borrowVersionRow(table, S.visibleAt(table, row, snap).?, &row_scratch);
-                if (!try self.mergeVisible(ctx, merge.table, cells)) continue;
-                if (!try X.keep(ctx, merge.target_where, cells)) continue;
-                room[count] = row;
+                rows[count] = @intCast(row);
                 count += 1;
             }
-            return room[0..count];
+            const states = work.refs[work.ref_low + table.row_high ..][0..count];
+            @memset(states, 0);
+            work.ref_low += 2 * table.row_high;
+            return .{ .rows = rows[0..count], .states = states };
+        }
+
+        fn mergeTarget(self: *Self, ctx: *E.Context, merge: *const B.Merge, targets: ?MergeTargets, at: usize, cells: *const E.Row) Error!bool {
+            if (targets) |held| if (held.states[at] != 0) return held.states[at] == 1;
+            const kept = (merge.target_where == ast.none or try X.keep(ctx, merge.target_where, cells)) and try self.mergeVisible(ctx, merge.table, cells);
+            if (targets) |held| held.states[at] = if (kept) 1 else 2;
+            return kept;
         }
 
         /// Whether a row of any leaf of the family `merge` (bound to its
@@ -57737,7 +57741,8 @@ pub fn Database(comptime config: Config) type {
                 parents[at] = parent;
                 levels[at] = if (parent == none) 0 else levels[parent] + 1;
                 deepest = @max(deepest, levels[at]);
-                epochs[at] = 1;
+                // 0 until the cascade that deletes the row runs.
+                epochs[at] = @intFromBool(parent == none);
                 ends[at] = 0;
             }
             if (self.routine_depth == 0) self.after_phase = true;
@@ -57750,7 +57755,7 @@ pub fn Database(comptime config: Config) type {
             // The row whose cascade queued the open one's last (none: the
             // statement itself).
             var owner: u32 = none;
-            var statement: u32 = 1;
+            var main_end: u32 = 1;
             for (0..deepest + 2) |level| {
                 var from: usize = 0;
                 var child: usize = 0;
@@ -57769,7 +57774,7 @@ pub fn Database(comptime config: Config) type {
                             closed = false;
                             open += 1;
                             try self.statementTriggers(table_index, tg.tg_before, &.{tg.tg_delete}, snap);
-                        } else if (owner == none) statement = 0 else ends[owner] = 0;
+                        } else if (owner == none) main_end = 0 else ends[owner] = 0;
                         owner = @intCast(child);
                         ends[child] = open;
                         for (parents, epochs) |other, *epoch| if (other == child) {
@@ -57787,7 +57792,7 @@ pub fn Database(comptime config: Config) type {
                             if (trigger.transitions() and cascade.current == open) closed = true;
                         }
                     }
-                    const ended = if (level == 0) statement else ends[from];
+                    const ended = if (level == 0) main_end else ends[from];
                     if (ended != 0) {
                         cascade.current = ended;
                         try self.statementTriggers(table_index, 0, &.{tg.tg_delete}, snap);

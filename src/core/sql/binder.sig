@@ -25373,7 +25373,7 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(id);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => return true,
-                .function => if (if (n.func == .routine) volatileRoutine(context, n) else !ast.canRepeatFunction(n.func)) return true,
+                .function => if (if (n.func == .routine) volatileRoutine(context, n) else n.func != .aggregate_input and !ast.canRepeatFunction(n.func)) return true,
                 else => {},
             }
             if (varies(context, n.a) or varies(context, n.c)) return true;
@@ -25410,7 +25410,7 @@ pub fn Binder(comptime config: types.Config) type {
             return !(child.set_op != .none or child.values != none or child.function != none or child.dml != no_dml or child.rollup or
                 child.grouping_sets != none or child.window_count != 0 or child.distinct != .none or child.limit_expr != none or
                 child.offset_expr != none or child.with_ties or child.limit != 0xffffffffffffffff or child.offset != 0 or
-                child.locking or child.carry or child.decor.count != 0 or child.range.term != none or child.source_count == 0);
+                child.locking or child.carry or child.decor.count != 0 or child.range.term != none);
         }
 
         /// qual_is_pushdown_safe for the columns of `child` that conjunct
@@ -25529,6 +25529,38 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// Whether WHERE reads the result of a user function that a FROM
+        /// item's block computes: the condition may move below it.
+        fn filtersCall(context: *const Context, p: *const Plan) bool {
+            if (p.where == none) return false;
+            for (p.sources[0..p.source_count], 0..) |*source, k| {
+                if (source.plan == none) continue;
+                const child = &plansOf(context).items[source.plan];
+                if (child.set_op != .none or child.values != none or child.function != none) continue;
+                for (child.targets[0..child.count], 0..) |target, column| {
+                    if ((callsRoutine(context.pool, target) or (child.grouped and keyCalls(context, child, target))) and readsOutput(context, p.where, k, column)) return true;
+                }
+            }
+            return false;
+        }
+
+        fn keyCalls(context: *const Context, child: *const Plan, target: u16) bool {
+            if (target == none) return false;
+            const n = context.node(target);
+            return n.kind == .column and n.level == 0 and n.relation == group_relation and n.column < child.key_count and callsRoutine(context.pool, child.keys[n.column]);
+        }
+
+        fn readsOutput(context: *const Context, id: u16, k: usize, column: usize) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return n.level == 0 and n.relation == k and n.column == column;
+            if (readsOutput(context, n.a, k, column) or readsOutput(context, n.c, k, column)) return true;
+            if (!listOwner(n.kind)) return readsOutput(context, n.b, k, column);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsOutput(context, item, k, column)) return true;
+            return false;
+        }
+
         /// Moves the conjuncts over FROM item `k` alone out of `quals`.
         noinline fn placeItem(context: *const Context, p: *Plan, k: usize, quals: *Quals) Error!void {
             const plans = plansOf(context);
@@ -25539,8 +25571,11 @@ pub fn Binder(comptime config: types.Config) type {
             var routine = alone;
             var chosen: [index_conjuncts]bool = @splat(false);
             // A conjunct stays when one of a lower level does, unless it
-            // leaks nothing.
-            var floor: u8 = 0xff;
+            // leaks nothing. The block's join conditions are its lowest.
+            const joined: u8 = for (p.sources[0..p.source_count]) |*other| {
+                if (other.on != none) break 0;
+            } else 0xff;
+            var floor = joined;
             for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
                 var read = false;
                 chosen[index] = itemQual(context, qual, k, &read) and (read or alone);
@@ -25548,7 +25583,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
                 if (!chosen[index]) continue;
-                if (level > floor and leaks(context, qual)) chosen[index] = false else routine = routine or callsRoutine(context.pool, qual);
+                if (level > floor and leaks(context, qual)) chosen[index] = false else routine = routine or callsRoutine(context.pool, qual) or filtersCall(context, p);
             }
             if (!routine) return;
             if (source.plan != none and takesQuals(&plans.items[source.plan])) {
@@ -26427,7 +26462,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // EXPLAIN reads the block as it was written.
             if (!context.describe_only and !context.explain_plan and q.lock.strength == .none and context.cursor_query == none and
-                callsRoutine(context.pool, p.where)) try placeQuals(context, id, null);
+                (callsRoutine(context.pool, p.where) or filtersCall(context, p))) try placeQuals(context, id, null);
             var decor_inner: [decor_capacity]u16 = undefined;
             const user_keys = p.key_count;
             try decorrelate(context, q, p, sublink, saw, &decor_inner);
@@ -27943,6 +27978,17 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Takes the ordered WHERE of a statement joined with `from` apart.
+        fn readsFrom(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return n.level == 0 and n.relation != 0;
+            if (readsFrom(context, n.a) or readsFrom(context, n.c)) return true;
+            if (!listOwner(n.kind)) return readsFrom(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsFrom(context, item)) return true;
+            return false;
+        }
+
         noinline fn joinQuals(context: *const Context, where: u16, from: u16, out: *JoinQuals) Error!void {
             if (context.describe_only or context.explain_plan or !callsRoutine(context.pool, where)) return;
             var quals: Quals = .{};
@@ -27953,9 +27999,11 @@ pub fn Binder(comptime config: types.Config) type {
                 var read = false;
                 var part: usize = 2;
                 if (sideQual(context, id, true, &read)) part = 0 else if (sideQual(context, id, false, &read)) part = 1;
-                // A conjunct that may leak waits for every one below it.
+                // A conjunct that may leak waits for every one below it,
+                // but not for a join condition: that is never a policy's or
+                // a view's, whose conditions name the target alone.
                 if (part == 0 and level > floor and leaks(context, id)) part = 2;
-                if (part == 2) floor = @min(floor, level);
+                if (part == 2 and !readsFrom(context, id)) floor = @min(floor, level);
                 _ = parts[part].add(id, level);
             }
             // Equal columns are equal to the same constant
@@ -27989,7 +28037,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (&parts) |*part| part.sort(context);
             out.* = .{
                 .on = true,
-                .from_first = context.family_target != null and singleTable(context, from),
+                .from_first = context.family_target != null and readsOneTable(context, from),
                 .target = try parts[0].write(context),
                 .from = try parts[1].write(context),
                 .rest = try parts[2].write(context),
@@ -27997,7 +28045,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// A block that reads one table, no inheritance family.
-        fn singleTable(context: *const Context, id: u16) bool {
+        fn readsOneTable(context: *const Context, id: u16) bool {
             var at = id;
             for (0..config.subqueries) |_| {
                 const p = &plansOf(context).items[at];
