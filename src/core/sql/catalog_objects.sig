@@ -113,6 +113,33 @@ pub fn restrictedRoutine(oid: u32) bool {
     return oid == 764 or oid == 765 or oid == 767 or monitorRoutine(oid) or readFileRoutine(oid);
 }
 
+/// The integer types' cast functions (pg_proc: int8(integer) and its
+/// like), whose EXECUTE privilege REVOKE can take from PUBLIC: PostgreSQL
+/// checks it where a cast runs one (ExecInitFunc).
+pub const CastRoutine = struct { oid: u32, from: u32, to: u32, name: []const u8 };
+pub const cast_routines = [_]CastRoutine{
+    .{ .oid = 481, .from = 23, .to = 20, .name = "int8" },
+    .{ .oid = 754, .from = 21, .to = 20, .name = "int8" },
+    .{ .oid = 483, .from = 701, .to = 20, .name = "int8" },
+    .{ .oid = 653, .from = 700, .to = 20, .name = "int8" },
+    .{ .oid = 1779, .from = 1700, .to = 20, .name = "int8" },
+    .{ .oid = 480, .from = 20, .to = 23, .name = "int4" },
+    .{ .oid = 313, .from = 21, .to = 23, .name = "int4" },
+    .{ .oid = 317, .from = 701, .to = 23, .name = "int4" },
+    .{ .oid = 319, .from = 700, .to = 23, .name = "int4" },
+    .{ .oid = 1744, .from = 1700, .to = 23, .name = "int4" },
+    .{ .oid = 714, .from = 20, .to = 21, .name = "int2" },
+    .{ .oid = 314, .from = 23, .to = 21, .name = "int2" },
+    .{ .oid = 237, .from = 701, .to = 21, .name = "int2" },
+    .{ .oid = 238, .from = 700, .to = 21, .name = "int2" },
+    .{ .oid = 1783, .from = 1700, .to = 21, .name = "int2" },
+};
+
+pub fn castRoutine(oid: u32) bool {
+    for (&cast_routines) |*entry| if (entry.oid == oid) return true;
+    return false;
+}
+
 /// pg_read_file and pg_read_binary_file, each signature (round 19, types
 /// lane): REVOKE ... FROM public only (system_functions.sql).
 pub fn readFileRoutine(oid: u32) bool {
@@ -4415,6 +4442,8 @@ pub fn Objects(comptime config: types.Config) type {
         trigger_states: bool = false,
         /// The same for catalog_size and depend_removed objects.
         catalog_writes: bool = false,
+        /// The same for builtin_routine_acl rows of a cast function.
+        cast_acls: bool = false,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4606,6 +4635,7 @@ pub fn Objects(comptime config: types.Config) type {
             if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
             if (o.kind == .trigger_state) self.trigger_states = true;
             if (o.kind == .catalog_size or o.kind == .depend_removed) self.catalog_writes = true;
+            if (o.kind == .builtin_routine_acl and castRoutine(o.target)) self.cast_acls = true;
         }
 
         /// The sizes given to system catalog `oid` (catalog_size).
@@ -5142,7 +5172,7 @@ pub fn Objects(comptime config: types.Config) type {
                 // Legacy owner-issued grants keep sub = 0. Delegated grants
                 // put their grantor OID in that key field, including in drops.
                 .large_object_acl => o.oid == 0 and o.target != 0,
-                .builtin_routine_acl => o.oid == 0 and restrictedRoutine(o.target),
+                .builtin_routine_acl => o.oid == 0 and (restrictedRoutine(o.target) or castRoutine(o.target)),
                 .large_object_default_acl, .routine_default_acl => o.target != 0 and (o.kind == .routine_default_acl or o.sub == 0) and
                     ((o.oid != 0) == (o.target == o.grantee)),
                 .relation, .schema_acl_state, .schema_owner, .large_object => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,

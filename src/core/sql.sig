@@ -7392,6 +7392,7 @@ pub fn Database(comptime config: Config) type {
                 try self.checkPrivileges(&bound, snap);
             } else try self.checkPrivileges(&bound, snap);
             if (policy_denied) |err| return err;
+            if (self.catalog_objects.cast_acls) try self.checkCastRoutines(snap);
             // Expanded plans read base tables, but the view definition itself
             // must also survive until this transaction ends. Otherwise a view
             // replacement can publish while an earlier reader still uses it.
@@ -27887,7 +27888,7 @@ pub fn Database(comptime config: Config) type {
                         },
                         .builtin => |oid| blk: {
                             const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
-                            const held = owner or !CO.restrictedRoutine(oid) or self.builtinExecute(oid, role, snap);
+                            const held = owner or !(CO.restrictedRoutine(oid) or CO.castRoutine(oid)) or self.builtinExecute(oid, role, snap);
                             break :blk privilegeGranted(mode, if (held) CO.priv_execute else 0, if (owner) CO.priv_execute else 0);
                         },
                     };
@@ -27955,6 +27956,26 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// The bound statement's casts between types whose cast function
+        /// (CO.cast_routines) the role may not execute (ExecInitFunc's
+        /// object_aclcheck). Only once a REVOKE or GRANT named one.
+        noinline fn checkCastRoutines(self: *const Self, snap: Snapshot) Error!void {
+            if (self.privilegedRole(snap) or self.catalog_objects.memberOf(self.session.role, CO.bootstrap_role, true, snap)) return;
+            const pool = self.workspace.pool();
+            for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind != .cast or n.a == ast.none) continue;
+                const from = types.elementType(pool.nodes[n.a].ty) orelse pool.nodes[n.a].ty;
+                const to = types.elementType(n.ty) orelse n.ty;
+                if (from == to or from == .unknown or to == .unknown) continue;
+                const from_oid = types.typeOid(types.dataTypeOf(from));
+                const to_oid = types.typeOid(types.dataTypeOf(to));
+                for (&CO.cast_routines) |*entry| {
+                    if (entry.from != from_oid or entry.to != to_oid) continue;
+                    if (!self.builtinExecute(entry.oid, self.session.role, snap)) return self.denied("permission denied for function {s}", .{entry.name});
+                }
+            }
+        }
+
         /// EXECUTE on a restricted built-in routine through its ACL rows.
         fn builtinExecute(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
             var stored = false;
@@ -27964,7 +27985,9 @@ pub fn Database(comptime config: Config) type {
                 if (entry.flags & CO.priv_execute == 0) continue;
                 if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(role, entry.grantee, true, snap)) return true;
             }
-            // An ACL never changed: initdb's pg_monitor grant.
+            // An ACL never changed: PUBLIC's EXECUTE on a cast function,
+            // initdb's pg_monitor grant.
+            if (!stored and CO.castRoutine(oid)) return true;
             return !stored and CO.monitorRoutine(oid) and self.catalog_objects.memberOf(role, CO.role_pg_monitor, true, snap);
         }
 
@@ -28100,6 +28123,9 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(am.handler_name, name) and count == 1 and args[0] == catalog_module.internal_type_oid) return .{ .builtin = am.handler };
                 }
             }
+            if (catalog_visible and count == 1) for (&CO.cast_routines) |*entry| {
+                if (entry.from == args[0] and types.same(entry.name, name)) return .{ .builtin = entry.oid };
+            };
             if (report) return self.raiseWith(error.UndefinedFunction).message("function \"{s}\" does not exist", .{trimmed}).raise();
             return error.UndefinedFunction;
         }
@@ -39430,7 +39456,8 @@ pub fn Database(comptime config: Config) type {
         /// columns, without a WHERE clause.
         fn usableUniqueIndex(view: *const S.Table) bool {
             for (view.indexes[0..view.index_count]) |*index| {
-                if (!index.enforced() or index.predicate.len != 0) continue;
+                // A constant predicate that holds is none (admitPredicate).
+                if (!index.enforced() or index.program.has_predicate) continue;
                 var plain = true;
                 for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
                 if (plain) return true;
@@ -40157,10 +40184,11 @@ pub fn Database(comptime config: Config) type {
             _ = try self.compileKeyPrograms(index, snap, strictness);
             // A unique index over expressions needs their values at every
             // write: one outside the key-program subset is 0A000.
-            for (copy.indexes[0..copy.index_count]) |*created| {
+            for (copy.indexes[0..copy.index_count], 0..) |*created, which| {
                 if (created.unique and created.expressions.len != 0 and !created.ordersExpressions()) return error.UnsupportedStatement;
                 // So does a unique partial index's predicate (B11 wave 7).
-                if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
+                if (created.unique and created.predicate.len != 0 and !created.program.has_predicate)
+                    try self.admitPredicate(index, alter.table, created, strictness.created == which, self.ownWritesSnapshot(slot, snap));
             }
             if (alter.command == .create_index and alter.built == 0 and alter.extras.index_count != 0 and source.row_high != 0)
                 try self.evaluateIndex(index, alter.table, &copy.indexes[alter.extras.index_count - 1], .{ .created = true }, self.ownWritesSnapshot(slot, snap));
@@ -49140,6 +49168,40 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// A unique index's predicate outside the key programs: one that
+        /// reads no column is a constant (eval_const_expressions over
+        /// immutable calls: RelationGetIndexPredicate). One that holds
+        /// covers every row, as no predicate does, and so needs no
+        /// program; any other is 0A000.
+        noinline fn admitPredicate(self: *Self, bound: usize, owned: usize, index: *const S.Index, created: bool, snap: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            var context = self.bindContext(index.predicate.slice(), .standard, snap);
+            const first: usize = pool.len;
+            const root = try B.bindKeyPredicate(&context, bound, index);
+            for (pool.nodes[first..pool.len]) |*n| switch (n.kind) {
+                .column, .scalar_subquery, .exists_subquery, .in_subquery, .param => return error.UnsupportedStatement,
+                else => {},
+            };
+            if (!created) return;
+            const saved_role = self.session.role;
+            const saved_restricted = self.security_restricted;
+            const state = self.sessionState();
+            const saved_path = state.values.search_path;
+            defer {
+                state.values.search_path = saved_path;
+                self.session.role = saved_role;
+                self.security_restricted = saved_restricted;
+            }
+            self.session.role = self.catalog_objects.owner(self.tables[owned].oid, snap);
+            self.security_restricted = true;
+            try state.values.search_path.set(restricted_search_path);
+            var ctx = self.evalContext(index.predicate.slice());
+            const kept = try E.eval(&ctx, root);
+            if (kept != .boolean or !kept.boolean) return error.UnsupportedStatement;
+        }
+
         const EvaluateIndex = struct { created: bool = false };
 
         /// The predicate and expressions of an index evaluated for every row
@@ -54207,6 +54269,7 @@ pub fn Database(comptime config: Config) type {
                 graph.add(.{ .grantor = graph.owner, .grantee = graph.owner, .flags = CO.priv_execute, .options = 0 });
                 // initdb's GRANT EXECUTE ... TO pg_monitor, until the ACL
                 // is first changed (the change stores it as a row).
+                if (CO.castRoutine(oid)) graph.add(.{ .grantor = graph.owner, .grantee = CO.public_role, .flags = CO.priv_execute, .options = 0 });
                 if (CO.monitorRoutine(oid)) graph.add(.{ .grantor = graph.owner, .grantee = CO.role_pg_monitor, .flags = CO.priv_execute, .options = 0 });
             }
             return graph;
@@ -54339,6 +54402,11 @@ pub fn Database(comptime config: Config) type {
                     if (execute_target.routine.has_args and !std.mem.eql(u32, callback.args, execute_target.routine.args[0..execute_target.routine.arg_count])) continue;
                     if (found != null) return error.AmbiguousFunction;
                     found = callback.oid;
+                }
+                if (found == null and execute_target.routine.has_args and execute_target.routine.arg_count == 1) {
+                    for (&CO.cast_routines) |*entry| if (entry.from == execute_target.routine.args[0] and types.same(entry.name, execute_target.routine.name.slice())) {
+                        found = entry.oid;
+                    };
                 }
                 if (found) |oid| {
                     if (execute_target.routine.procedure) return error.WrongObjectType;

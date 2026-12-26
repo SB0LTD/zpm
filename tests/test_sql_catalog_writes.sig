@@ -280,11 +280,58 @@ fn rowPlacePolicies() void {
     rows(d, "SELECT a, b FROM placed ORDER BY a", &.{ "2|(0,2)", "3|m" });
 }
 
+/// EXECUTE on the integer types' cast functions (privileges.sql).
+fn castPrivileges() void {
+    const d = &wide_db;
+    run(d, &.{ "CREATE ROLE cast_user", "CREATE TABLE cast_from (a int4, b int4[])", "INSERT INTO cast_from VALUES (3, '{4}')", "GRANT SELECT ON cast_from TO cast_user" });
+    rows(d, "SELECT has_function_privilege('cast_user', 'int8(integer)', 'EXECUTE')", &.{"t"});
+    run(d, &.{ "BEGIN", "REVOKE ALL ON FUNCTION int8(integer) FROM PUBLIC" });
+    rows(d, "SELECT ('{1}'::int4[]::int8[])::text", &.{"{1}"});
+    rows(d, "SELECT has_function_privilege('cast_user', 'int8(integer)', 'EXECUTE'), has_function_privilege('cast_user', 'int8(smallint)', 'EXECUTE')", &.{"f|t"});
+    run(d, &.{"SET ROLE cast_user"});
+    rows(d, "SELECT ('{1}'::int2[]::int8[])::text, a::int2 FROM cast_from", &.{"{1}|3"});
+    refuses(d, "SELECT '{1}'::int4[]::int8[]", error.InsufficientPrivilege, "permission denied for function int8", "");
+    run(d, &.{"ROLLBACK"});
+    run(d, &.{"SET ROLE cast_user"});
+    rows(d, "SELECT b::int8[]::text, a::int8 FROM cast_from", &.{"{4}|3"});
+    run(d, &.{ "RESET ROLE", "REVOKE EXECUTE ON FUNCTION pg_catalog.int8(integer) FROM PUBLIC", "SET ROLE cast_user" });
+    refuses(d, "SELECT a::int8 FROM cast_from", error.InsufficientPrivilege, "permission denied for function int8", "");
+    refuses(d, "SELECT int8(a) FROM cast_from", error.InsufficientPrivilege, "permission denied for function int8", "");
+    run(d, &.{ "RESET ROLE", "GRANT EXECUTE ON FUNCTION int8(integer) TO cast_user", "SET ROLE cast_user" });
+    rows(d, "SELECT a::int8 FROM cast_from", &.{"3"});
+    refuses(d, "REVOKE EXECUTE ON FUNCTION no_such(integer) FROM PUBLIC", error.UndefinedFunction, "function no_such(integer) does not exist", "");
+    run(d, &.{"RESET ROLE"});
+}
+
+/// A unique index whose WHERE reads no column (matview.c's
+/// is_usable_unique_index after eval_const_expressions).
+fn constantPredicates() void {
+    const d = &wide_db;
+    run(d, &.{
+        "CREATE FUNCTION two_or_one(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN PERFORM 1/($1-1); RETURN 1; EXCEPTION WHEN OTHERS THEN RETURN 2; END $$",
+        "CREATE MATERIALIZED VIEW index_mv AS SELECT 1 AS c",
+        "CREATE UNIQUE INDEX index_mv_c ON index_mv (c) WHERE two_or_one(1) > 0",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY index_mv",
+        "REFRESH MATERIALIZED VIEW index_mv",
+        "CREATE TABLE only_one (c int, d int)",
+        "CREATE UNIQUE INDEX only_one_c ON only_one (c) WHERE two_or_one(1) = 2",
+        "INSERT INTO only_one VALUES (1, 1)",
+        "ALTER TABLE only_one ADD COLUMN e int",
+    });
+    refuses(d, "INSERT INTO only_one VALUES (1, 2)", error.PrimaryKeyViolation, "duplicate key value violates unique constraint \"only_one_c\"", "Key (c)=(1) already exists.");
+    refuses(d, "CREATE UNIQUE INDEX ON only_one (d) WHERE two_or_one(d) = 2", error.UnsupportedStatement, "UnsupportedStatement", "");
+    run(d, &.{ "DROP TABLE only_one", "DROP MATERIALIZED VIEW index_mv", "DROP TABLE placed" });
+    run(d, &.{ "CREATE MATERIALIZED VIEW partial_mv AS SELECT 1 AS c", "CREATE UNIQUE INDEX ON partial_mv (c) WHERE c > 0" });
+    refuses(d, "REFRESH MATERIALIZED VIEW CONCURRENTLY partial_mv", error.ObjectNotInPrerequisiteState, "cannot refresh materialized view \"public.partial_mv\" concurrently", "");
+}
+
 pub fn main() !void {
     syntaxForms();
     relationSizes();
     lostColumns();
     rowPlacePolicies();
+    castPrivileges();
+    constantPredicates();
     if (failures != 0) {
         std.debug.print("SQL-CATALOG-WRITES: {d} of {d} assertions failed\n", .{ failures, assertions });
         return error.CatalogWritesContractFailed;
