@@ -148,6 +148,31 @@ pub const list = struct {
         }
         at(@Vector(4, u32), a.p[1])[i] = out;
     }
+    /// The same for q6_k: blocks of 256 numbers in 210 bytes, that is 128 of
+    /// low halves, 64 of high quarters, 16 scales and an f16. The eight share
+    /// their scale and lie side by side.
+    pub fn widen_6(i: u32, a: Args) void {
+        const b = at(u16, a.p[0] + 210 * @as(u64, i / 32));
+        const place = i % 32;
+        const half = place / 16;
+        const quarter = place % 16 / 4;
+        const lane = place % 4 * 4;
+        const low = b + half * 32 + quarter % 2 * 16 + lane;
+        const high = b + 64 + half * 16 + lane;
+        const low_shift: u5 = @intCast(quarter / 2 * 4);
+        const high_shift: u5 = @intCast(quarter * 2);
+        const own = @as(u32, b[96 + place / 4]) >> @as(u5, @intCast(place / 2 % 2 * 8));
+        const scale = @as(f32, @floatFromInt(@as(i32, @bitCast(own << 24)) >> 24)) * @as(f32, @as(f16, @bitCast(b[104])));
+        var out: @Vector(4, u32) = undefined;
+        inline for (0..4) |k| {
+            const l = @as(u32, low[k]) >> low_shift;
+            const h = @as(u32, high[k]) >> high_shift;
+            const x = @as(f32, @floatFromInt(@as(i32, @intCast(l & 15 | (h & 3) << 4)) - 32)) * scale;
+            const y = @as(f32, @floatFromInt(@as(i32, @intCast(l >> 8 & 15 | (h >> 8 & 3) << 4)) - 32)) * scale;
+            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+        }
+        at(@Vector(4, u32), a.p[1])[i] = out;
+    }
     /// Per row: 1 / sqrt(mean of squares + f0). p: x, out. n: width, a
     /// multiple of 4.
     pub fn rms(i: u32, a: Args) void {

@@ -25,6 +25,16 @@ const packs = blk: {
     s.inner = 96;
     break :blk s;
 };
+/// All of its lines end with a block of 256.
+const sixes = blk: {
+    var s = small;
+    s.width = 256;
+    s.inner = 512;
+    s.axes = .{ 32, 48, 48 };
+    s.refiners = 1;
+    s.main = 1;
+    break :blk s;
+};
 /// The heads of the real model.
 const wide = blk: {
     var s = small;
@@ -48,9 +58,11 @@ const Own = struct {
 
 pub fn models(b: *Bench) !void {
     try eight(b);
+    try six(b);
     try whole(b, "16 bits", small, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .sixteen });
     try whole(b, "8 bits", packs, .all, .{}, .{ .tokens = 6, .words = 4 });
     try whole(b, "4 bits, blocks in RAM", packs, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .four, .away = 4, .ahead = 1 });
+    try whole(b, "6 bits", sixes, .all, .{}, .{ .tokens = 6, .words = 4, .bits = .six });
     try whole(b, "dropout", packs, .main, .{ .dropout = 0.3, .key = 8 }, .{ .tokens = 6, .words = 4, .dropout = true });
     try whole(b, "only the caption's blocks", packs, .caption, .{}, .{ .tokens = 6, .words = 4 });
     try whole(b, "no blocks of their own", bare, .all, .{}, .{ .tokens = 6, .words = 4 });
@@ -93,8 +105,39 @@ fn eight(b: *Bench) !void {
     x[70] = std.math.nan(f32);
     if (picture_card.pack(.eight, b.pool, .of(x.ptr, cols), rows, cols, bytes)) return error.OtherResult;
 }
+/// Rows of 6 bits are the file's own bytes, and are read as the file is.
+fn six(b: *Bench) !void {
+    const rows = 5;
+    const cols = 512;
+    const x = try b.memory.take(f32, rows * cols);
+    for (x, 0..) |*v, i| v.* = @floatCast((random.unit(6, i) - 0.5) * 0.1 * @as(f64, @floatFromInt(i / 64 % 5)));
+    const size = Bits.six.rowBytes(cols);
+    const own = try b.memory.take(u8, rows * size);
+    if (!picture_card.pack(.six, b.pool, .of(x.ptr, cols), rows, cols, own)) return error.NotANumber;
+    // From the second row of a file on.
+    const n = (rows - 1) * cols;
+    const bytes = try b.memory.take(u8, (rows - 1) * size);
+    if (!picture_card.pack(.six, b.pool, .{ .ptr = own.ptr, .stride = cols, .kind = .boxed, .type = .q6_k, .above = 1 }, rows - 1, cols, bytes)) return error.NotANumber;
+    if (!std.mem.eql(u8, bytes, own[size..])) return error.OtherResult;
+    const want = try b.memory.take(f32, n);
+    for (0..rows - 1) |r| unpack(.six, bytes[r * size ..][0..size], want[r * cols ..][0..cols]);
+    const mark = b.d.used;
+    defer b.d.used = mark;
+    const from = try b.d.take(bytes.len);
+    const to = try b.d.take(n * 2);
+    try b.d.put(from, bytes);
+    try b.d.run(.widen_6, n / 8, kernels.args(.{ from, to }, .{}, .{}));
+    const halves = try b.memory.take(u16, n);
+    try b.d.get(std.mem.sliceAsBytes(halves), to);
+    const got = try b.memory.take(f32, n);
+    for (got, halves, want) |*g, h, *w| {
+        g.* = kernels.fromBrain(h);
+        w.* = kernels.fromBrain(kernels.toBrain(w.*));
+    }
+    try b.compare("weights of 6 bits", got, want, 0);
+}
 fn unpack(bits: Bits, bytes: []const u8, out: []f32) void {
-    if (bits == .four) return model.unpackRow(.q4_0, bytes, out);
+    if (bits == .four or bits == .six) return model.unpackRow(if (bits == .four) .q4_0 else .q6_k, bytes, out);
     for (0..out.len / 32) |k| {
         const block = bytes[k * 34 ..][0..34];
         const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
@@ -113,7 +156,7 @@ fn make(b: *Bench, shape: picture_model.Shape, which: Which, plan: picture_card.
     const m = &Own.made.m;
     const bytes = try b.memory.take(u8, 1024);
     for (m.blocks) |*block| for (&block.linear) |*x| {
-        if (plan.bits == .sixteen or x.in % 32 != 0) continue;
+        if (plan.bits == .sixteen or x.in % @as(usize, if (plan.bits == .six) 256 else 32) != 0) continue;
         const size = plan.bits.rowBytes(x.in);
         for (0..x.out) |r| {
             var from = x.weight;

@@ -65,6 +65,7 @@ pub fn Rows(comptime F: type) type {
         /// What cannot be read becomes no number, which the packing and the
         /// losses then find.
         fn unbox(self: *const Self, line: usize, first: usize, out: []F) void {
+            std.debug.assert(first % self.type.blockLen() == 0);
             const size: usize = @intCast(self.type.rowBytes(self.stride) catch return @memset(out, std.math.nan(F)));
             const from = self.ptr + line * size + first / self.type.blockLen() * self.type.blockBytes();
             var at: usize = 0;
@@ -216,7 +217,8 @@ pub fn Matrix(comptime F: type) type {
                 const work = p.rows * p.cols * p.depth;
                 if (threads == 1 or work < 1 << 15) return p.range(isa, 0, p.rows, 0, p.cols);
                 const want = threads * 2;
-                const step = std.math.clamp(std.mem.alignForward(usize, p.cols / want, panel), panel * 2, cols_most);
+                // Boxed numbers can only be opened at whole boxes.
+                const step = if (p.b.kind == .boxed and !p.b_turned) cols_most else std.math.clamp(std.mem.alignForward(usize, p.cols / want, panel), panel * 2, cols_most);
                 const across = (p.cols + step - 1) / step;
                 const down = if (across >= want) 1 else @min((want + across - 1) / across, (p.rows + 23) / 24);
                 const part = Part{ .p = p, .isa = isa, .step = step, .across = across, .down = down };
@@ -401,6 +403,43 @@ test "products: every shape, turned and scaled, against plain sums" {
             };
             p.run(kernels.Isa.detect(), &S.pool);
             for (Big.c, Big.want) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
+        }
+    }
+}
+test "products with boxed numbers: on many threads as with opened ones" {
+    const t = std.testing;
+    const S = struct {
+        const m = 7;
+        const k = 40;
+        const n = 1280;
+        var pool: Pool = .{};
+        var a: [m * n]f32 = undefined;
+        var stored: [k * n * 2]u8 = undefined;
+        var open: [k * n]f32 = undefined;
+        var got: [m * n]f32 = undefined;
+        var want: [m * n]f32 = undefined;
+    };
+    try S.pool.start(12);
+    defer S.pool.stop();
+    var r = std.Random.DefaultPrng.init(3);
+    for (&S.a) |*x| x.* = r.random().float(f32) - 0.5;
+    for ([_]quantize.Type{ .q4_0, .q8_0, .q6_k }) |kind| {
+        const size: usize = @intCast(try kind.rowBytes(S.n));
+        for (0..S.k) |i| {
+            var line: [S.n]f32 = undefined;
+            for (&line) |*x| x.* = r.random().float(f32) - 0.5;
+            try quantize.encodeRow(kind, &line, S.stored[i * size ..][0..size], null, null);
+            try quantize.decodeRow(kind, S.stored[i * size ..][0..size], S.open[i * S.n ..][0..S.n]);
+        }
+        const boxed: Rows(f32) = .{ .ptr = &S.stored, .stride = S.n, .kind = .boxed, .type = kind };
+        // The way back through a weight, and the way there.
+        for ([_]bool{ false, true }) |turned| {
+            for ([_]*[S.m * S.n]f32{ &S.got, &S.want }, [_]Rows(f32){ boxed, .of(&S.open, S.n) }) |out, b| {
+                @memset(out, 0);
+                const p: Matrix(f32).Product = .{ .rows = S.m, .cols = if (turned) S.k else S.n, .depth = if (turned) S.n else S.k, .a = &S.a, .a_stride = S.n, .b = b, .b_turned = turned, .c = out, .c_stride = S.n };
+                p.run(kernels.Isa.detect(), &S.pool);
+            }
+            for (S.got, S.want) |x, y| try t.expectApproxEqAbs(y, x, 1e-5);
         }
     }
 }

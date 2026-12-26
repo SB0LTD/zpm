@@ -84,6 +84,14 @@ pub fn toTokens(places: []const f32, high: usize, wide: usize, out: []f32) void 
     };
 }
 
+/// The way back from `toTokens`.
+pub fn toPlaces(tokens: []const f32, high: usize, wide: usize, out: []f32) void {
+    for (0..high) |y| for (0..wide) |x| {
+        const at = (y / 2 * (wide / 2) + x / 2) * 4 + y % 2 * 2 + x % 2;
+        out[(y * wide + x) * channels ..][0..channels].* = tokens[at * channels ..][0..channels].*;
+    };
+}
+
 /// One picture, its caption, and the noise it gets.
 pub const Look = struct {
     /// In tokens.
@@ -195,6 +203,9 @@ test "noise is normal, tokens are 2 by 2 places" {
     toTokens(&a, 4, 6, &b);
     // Second token, its third place: line 1, column 2.
     try t.expectEqual(a[(1 * 6 + 2) * channels], b[(1 * 4 + 2) * channels]);
+    var c: [a.len]f32 = undefined;
+    toPlaces(&b, 4, 6, &c);
+    try t.expectEqualSlices(f32, &a, &c);
 }
 test "flow: a right answer costs nothing, and the pull is the loss's slope" {
     const t = std.testing;

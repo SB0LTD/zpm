@@ -87,6 +87,30 @@ pub const Coder = struct {
         c.d.used = 0;
         try c.vae.encode(&c.d, rgb, high / c.factor, wide / c.factor, out);
     }
+    /// Latents to pixels, on the processor: the card is full of the model that
+    /// learns.
+    pub const Painter = struct {
+        map: files.Map = .{},
+        vae: gen.vae.Vae = .{},
+
+        pub fn open(p: *Painter, path: []const u8) !void {
+            p.map = try .open(path);
+            gen.weights.file_name = "vae.safetensors";
+            try p.vae.open(p.map.bytes);
+        }
+        pub fn close(p: *Painter) void {
+            p.map.close();
+        }
+        /// `latents` is changed. `out`: [8 high][8 wide][3], about -1 to 1.
+        pub fn paint(p: *Painter, pool: *Pool, latents: []f32, high: usize, wide: usize, out: []f32) !void {
+            const plan: gen.device.Device = .{ .pool = pool, .operand = .f32 };
+            const room = try gen.System.take(std.mem.alignForward(usize, @intCast(gen.vae.Vae.decodeBytes(&plan, high, wide)), 4096));
+            defer gen.System.give(room);
+            var d: gen.device.Device = .onProcessor(pool, room);
+            defer d.close();
+            try p.vae.decode(&d, latents, high, wide, out);
+        }
+    };
     pub const Words = struct { count: usize, cut: bool };
     pub fn words(c: *Coder, all: []const u8, out: []f32) !Words {
         try c.wake();

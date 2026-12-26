@@ -24,6 +24,7 @@ const Answers = @import("answers.sig").Answers;
 const Events = @import("events.sig").Events;
 const random = @import("random.sig");
 const rows = @import("rows.sig");
+const run_parts = @import("run_parts.sig");
 const Saver = @import("saver.sig").Saver;
 const Watch = @import("watch.sig").Watch;
 const words = @import("words.sig");
@@ -33,30 +34,17 @@ pub const abilities =
     \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
 
-/// The way to the studio and back.
-pub const Studio = struct {
-    context: *anyopaque,
-    say: *const fn (*anyopaque, line: []const u8) void,
-    /// What the studio wants now.
-    ask: *const fn (*anyopaque) Wish,
-    /// Milliseconds of a clock that never goes back.
-    now: *const fn (*anyopaque) u64,
-    /// What the judge gave the answer that was sent under this number, once
-    /// it is known: 0 to 1, or not a number when it had no opinion.
-    judged: *const fn (*anyopaque, id: u64) ?f64,
-    /// Waits a few milliseconds.
-    rest: *const fn (*anyopaque) void,
-};
-pub const Wish = enum { go_on, stop, stop_and_save };
-pub const Error = error{ Stopped, Refused, CameApart, NoNumber } || card.Error || load.Error || rows.Error || checkpoint.Error;
-
-/// A step that began before the wish to stop may still end within this.
-const patience_ms = 8000;
+pub const Studio = run_parts.Studio;
+pub const Wish = run_parts.Wish;
+pub const Error = run_parts.Error;
+pub const Where = run_parts.Where;
+pub const Escaped = run_parts.Escaped;
+pub const Number = run_parts.Number;
+pub const explain = run_parts.explain;
+const clip = run_parts.clip;
+const card_reserve = run_parts.card_reserve;
 const F = load.F;
 
-pub const Where = enum { best, card, processor };
-/// Graphics memory that stays free for the screen.
-const card_reserve = 256 << 20;
 /// More stays free when the user asked to recompute.
 const card_spare = 768 << 20;
 
@@ -193,6 +181,30 @@ pub const Run = struct {
     wish_at: u64 = 0,
     last_loss: f64 = 0,
 
+    const Common = run_parts.Parts(Run);
+    const say = Common.say;
+    const phase = Common.phase;
+    const log = Common.log;
+    const bye = Common.bye;
+    const look = Common.look;
+    const enough = Common.enough;
+    const path = Common.path;
+    const refuse = Common.refuse;
+    const whole = Common.whole;
+    const number = Common.number;
+    const stay = Common.stay;
+    const blame = Common.blame;
+    const gather = Common.gather;
+    const save = Common.save;
+    const settle = Common.settle;
+    const finish = Common.finish;
+    pub fn paramList(r: *const Run) []model.Param(F) {
+        return r.loaded.model.params;
+    }
+    pub fn layerCount(r: *const Run) usize {
+        return r.loaded.model.shape.layers;
+    }
+
     /// Does the whole run; the last line is the caller's when it fails.
     pub fn go(r: *Run, from: ?u64) Error!void {
         defer {
@@ -231,50 +243,6 @@ pub const Run = struct {
 
     // ── Speaking ────────────────────────────────────────────────────────
 
-    fn say(r: *Run, comptime f: []const u8, args: anytype) void {
-        r.studio.say(r.studio.context, std.fmt.bufPrint(&r.text, f, args) catch return);
-    }
-    fn phase(r: *Run, name: []const u8, message: []const u8) void {
-        r.say("{{\"type\":\"phase\",\"phase\":\"{s}\",\"message\":\"{s}\"}}", .{ name, message });
-    }
-    fn log(r: *Run, level: []const u8, comptime f: []const u8, args: anytype) void {
-        var b: [1000]u8 = undefined;
-        r.say("{{\"type\":\"log\",\"level\":\"{s}\",\"text\":\"{f}\"}}", .{ level, Escaped{ .text = std.fmt.bufPrint(&b, f, args) catch return } });
-    }
-    fn look(r: *Run) Wish {
-        if (r.gauge) |*g| {
-            const now = r.studio.now(r.studio.context);
-            if (now -% r.gauge_at >= 1000) {
-                if (r.engine.plan.away > 0) r.sayLayers(@floatFromInt(@max(1, now -| r.gauge_at)));
-                r.gauge_at = now;
-                const x = g.read();
-                r.say("{{\"type\":\"gpu\",\"index\":0{f}{f}{f}{f}{f}}}", .{
-                    Member{ .name = "use", .x = x.use },         Member{ .name = "memory", .x = x.memory },             Member{ .name = "total", .x = x.total },
-                    Member{ .name = "celsius", .x = x.celsius }, Member{ .name = "watts", .x = null, .real = x.watts },
-                });
-            }
-        }
-        if (r.wish != .stop) {
-            const w = r.studio.ask(r.studio.context);
-            if (w != .go_on and r.wish == .go_on) r.wish_at = r.studio.now(r.studio.context);
-            if (w != .go_on) r.wish = w;
-        }
-        return r.wish;
-    }
-    /// About the layers in RAM, over the last `ms`.
-    fn sayLayers(r: *Run, ms: f64) void {
-        r.card.addTimes();
-        const a = &r.card.aside;
-        const e = &r.engine;
-        const copying = @min(100, (a.copying - r.copying) * 100 / ms);
-        const waiting = @min(100, (a.waiting - r.waiting) * 100 / ms);
-        r.copying = a.copying;
-        r.waiting = a.waiting;
-        const all = r.loaded.model.shape.layers;
-        r.say("{{\"type\":\"layers\",\"on_card\":{d},\"in_ram\":{d},\"copying\":{d:.0},\"running\":{d:.0},\"waiting\":{d:.0},\"pinned\":{d},\"ahead\":{d}}}", .{ all - e.plan.away, e.plan.away, copying, 100 - waiting, waiting, r.card.pinned_bytes, e.ahead });
-        // The card had to wait: one more is fetched ahead.
-        if (r.s.prefetch == 0 and waiting > 5 and e.ahead + 1 < e.slot_count) e.ahead += 1;
-    }
     fn starting(raw: *anyopaque, done: usize, total: usize) bool {
         const r: *Run = @ptrCast(@alignCast(raw));
         const now = r.studio.now(r.studio.context);
@@ -284,29 +252,9 @@ pub const Run = struct {
         }
         return r.look() != .go_on;
     }
-    /// The model asks this between layers.
-    fn enough(raw: *anyopaque) bool {
-        const r: *Run = @ptrCast(@alignCast(raw));
-        return switch (r.look()) {
-            .go_on => false,
-            .stop => true,
-            .stop_and_save => r.studio.now(r.studio.context) -| r.wish_at > patience_ms,
-        };
-    }
-    fn bye(r: *Run) void {
-        r.settle() catch |e| r.log("warning", "The checkpoint of step {d} could not be written ({s})", .{ r.saver.head.step, @errorName(e) });
-        r.say("{{\"type\":\"done\",\"stopped\":true}}", .{});
-    }
 
     // ── Getting ready ───────────────────────────────────────────────────
 
-    fn path(r: *const Run, b: *[4096]u8, name: []const u8) Error![]const u8 {
-        return files.join(b, r.folder, name);
-    }
-    fn refuse(r: *Run, why: []const u8) Error {
-        r.why = why;
-        return error.Refused;
-    }
     fn settings(r: *Run) Error!void {
         var b: [4096]u8 = undefined;
         r.config = try files.Map.open(try r.path(&b, "config.json"));
@@ -446,7 +394,8 @@ pub const Run = struct {
         defer own.close();
         const prompts = Json.parse(own.bytes).get("prompts");
         for (&s.heads, [_][]const u8{ "query", "document" }, [_][]const u8{ "query_prompt", "document_prompt" }) |*head, theirs, ours| {
-            const v = if (t.get(ours).there()) t.get(ours) else prompts.get(theirs);
+            // An empty one counts as not given.
+            const v = if (t.get(ours).raw.len > 2) t.get(ours) else prompts.get(theirs);
             if (!v.there()) continue;
             const room = try r.memory.take(u8, v.raw.len);
             const text = v.text(room) catch return r.refuse("The text before questions or before texts cannot be read");
@@ -507,13 +456,6 @@ pub const Run = struct {
         if (load.Weights.isGguf(s.folder) and files.exists(s.folder) or files.exists(try files.join(&b, s.folder, "config.json"))) return;
         r.why = std.fmt.bufPrint(&r.said, "The adapter belongs to the model {s}, which is not on this computer at that place", .{s.folder[0..@min(500, s.folder.len)]}) catch "The adapter's base model is not on this computer";
         return error.Refused;
-    }
-    fn whole(v: Json, name: []const u8, usual: u64) u64 {
-        const x = v.get(name).int() orelse return usual;
-        return if (x < 0) usual else @intCast(x);
-    }
-    fn number(v: Json, name: []const u8, usual: f64) f64 {
-        return v.get(name).float() orelse usual;
     }
 
     fn data(r: *Run) Error!void {
@@ -842,7 +784,7 @@ pub const Run = struct {
                     r.head.best = now;
                     r.head.since_best = 0;
                     if (r.on_card and r.best.len > 0) r.engine.pullWeights() catch |e| return r.blame(e);
-                    for (r.best, params) |x, *p| @memcpy(x, p.w);
+                    if (r.best.len > 0) for (r.best, params) |x, *p| @memcpy(x, p.w);
                 } else r.head.since_best += 1;
                 if (s.patience > 0 and r.head.since_best >= s.patience) {
                     r.log("info", "No better for {d} evaluations: the run ends early", .{r.head.since_best});
@@ -927,23 +869,6 @@ pub const Run = struct {
         if (kept < m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, m.shape.layers });
         r.gauge = card.Gauge.open(&r.card);
         return "";
-    }
-    fn stay(r: *Run, comptime f: []const u8, args: anytype) error{Refused}![]const u8 {
-        const why = std.fmt.bufPrint(&r.reason, f, args) catch "the card cannot be used";
-        if (r.where != .card) return why;
-        r.why = std.fmt.bufPrint(&r.said, "The run was told to use the graphics card, and it cannot: {s}", .{why}) catch why;
-        return error.Refused;
-    }
-    /// The card stopped working: says what it said.
-    fn blame(r: *Run, e: card_model.Error) Error {
-        if (e == error.NotANumber) {
-            r.why = load.Loaded.not_numbers;
-            return error.WeightsBroken;
-        }
-        if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
-        if (e == error.Stopped) return error.Stopped;
-        if (r.why.len == 0) r.why = r.card.trouble();
-        return if (e == error.CardFull) error.CardFull else error.CardFailed;
     }
     /// What the engine has to remember of answers.
     fn answering(r: *const Run, most: usize) @FieldType(card_model.Plan, "answers") {
@@ -1271,79 +1196,7 @@ pub const Run = struct {
 
     // ── To the disk ─────────────────────────────────────────────────────
 
-    /// Everything a checkpoint holds, in its order.
-    fn gather(r: *Run) Error!void {
-        const params = r.loaded.model.params;
-        const all = try r.memory.take([]u8, params.len * 8);
-        var n: usize = 0;
-        for (params, r.states) |*p, *x| {
-            for ([_][]u8{ std.mem.sliceAsBytes(p.w), std.mem.sliceAsBytes(x.m), std.mem.sliceAsBytes(x.v), std.mem.sliceAsBytes(x.m8), x.v8, std.mem.sliceAsBytes(x.m_scale), std.mem.sliceAsBytes(x.v_scale) }) |piece| {
-                all[n] = piece;
-                n += 1;
-            }
-        }
-        for (r.best) |x| {
-            all[n] = std.mem.sliceAsBytes(x);
-            n += 1;
-        }
-        r.pieces = all[0..n];
-    }
-    /// `aside`: it is written while the training goes on.
-    fn save(r: *Run, aside: bool) Error!void {
-        try r.settle();
-        if (!aside) r.phase("saving", "Writing a checkpoint");
-        if (r.on_card) r.engine.pull(r.states) catch |e| return r.blame(e);
-        var b: [4096]u8 = undefined;
-        const all = try r.path(&b, "checkpoints");
-        if (!files.exists(all) and !files.makeFolder(all)) return error.FolderProblem;
-        var name: [40]u8 = undefined;
-        var c: [4096]u8 = undefined;
-        const real = try r.path(&c, std.fmt.bufPrint(&name, "checkpoints/{d}", .{r.head.step}) catch unreachable);
-        const parts = try r.constPieces();
-        if (aside) {
-            if (r.saver.start(real, r.head, r.last_loss, parts, r.memory.limit -| r.memory.used)) return;
-            r.log("info", "There is no RAM for a copy of the checkpoint: the training waits while it is written", .{});
-        }
-        try r.wrote(r.head.step, r.last_loss, try checkpoint.write(real, r.head, parts));
-    }
-    /// Waits for a checkpoint that is still being written.
-    fn settle(r: *Run) Error!void {
-        if (!r.saver.busy) return;
-        const bytes = try r.saver.finish();
-        try r.wrote(r.saver.head.step, r.saver.loss, bytes);
-    }
-    /// A checkpoint is whole: says so, and older ones go.
-    fn wrote(r: *Run, step: u64, loss: f64, bytes: u64) Error!void {
-        r.say("{{\"type\":\"checkpoint\",\"step\":{d},\"path\":\"checkpoints/{d}\",\"loss\":{f},\"bytes\":{d}}}", .{ step, step, Number{ .x = loss }, bytes });
-        if (r.s.keep == 0) return;
-        var b: [4096]u8 = undefined;
-        var c: [4096]u8 = undefined;
-        var name: [40]u8 = undefined;
-        var list: [1024]u64 = undefined;
-        const steps = files.steps(try r.path(&b, "checkpoints"), &list);
-        if (steps.len > r.s.keep) for (steps[0 .. steps.len - r.s.keep]) |old| {
-            if (old == step) continue;
-            files.removeFolder(try r.path(&c, std.fmt.bufPrint(&name, "checkpoints/{d}", .{old}) catch unreachable)) catch {
-                r.log("warning", "The checkpoint of step {d} could not be deleted", .{old});
-                continue;
-            };
-            r.say("{{\"type\":\"checkpoint_removed\",\"step\":{d}}}", .{old});
-        };
-    }
-    fn constPieces(r: *Run) Error![]const []const u8 {
-        // []u8 and []const u8 lie in memory alike.
-        return @as([*]const []const u8, @ptrCast(r.pieces.ptr))[0..r.pieces.len];
-    }
-    fn finish(r: *Run, saved: ?u64) Error!void {
-        if (r.head.step == 0) return r.bye();
-        try r.settle();
-        if (saved != r.head.step) try r.save(false);
-        if (r.best.len > 0 and r.head.best < std.math.inf(f64)) for (r.best, r.loaded.model.params) |x, *p| @memcpy(p.w, x);
-        r.phase("saving", "Writing the result");
-        try r.result();
-        r.say("{{\"type\":\"done\",\"stopped\":{},\"result\":\"result\"}}", .{r.wish != .go_on});
-    }
-    fn result(r: *Run) Error!void {
+    pub fn result(r: *Run) Error!void {
         const params = r.loaded.model.params;
         const list = try r.memory.take(files.Tensor, params.len);
         const adapter = r.s.want.adapter;
@@ -1418,65 +1271,3 @@ pub const Run = struct {
         try w.print("],\"modules_to_save\":{s}}}", .{if (table and out) "[\"embed_tokens\",\"lm_head\"]" else if (table) "[\"embed_tokens\"]" else if (out) "[\"lm_head\"]" else "null"});
     }
 };
-
-/// The start of a text, up to a whole letter.
-fn clip(text: []const u8, most: usize) []const u8 {
-    if (text.len <= most) return text;
-    var n = most;
-    while (n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
-    return text[0..n];
-}
-/// A text inside the quotes of JSON.
-pub const Escaped = struct {
-    text: []const u8,
-    pub fn format(e: Escaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (e.text) |c| switch (c) {
-            '"', '\\' => try w.print("\\{c}", .{c}),
-            0...31 => try w.print("\\u{x:0>4}", .{c}),
-            else => try w.writeByte(c),
-        };
-    }
-};
-/// A member that is left out when it is not known.
-const Member = struct {
-    name: []const u8,
-    x: ?u64,
-    real: ?f64 = null,
-    pub fn format(m: Member, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (m.x) |x| try w.print(",\"{s}\":{d}", .{ m.name, x });
-        if (m.real) |x| try w.print(",\"{s}\":{d:.1}", .{ m.name, x });
-    }
-};
-/// A number, or null when it is none.
-pub const Number = struct {
-    x: f64,
-    pub fn format(n: Number, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (std.math.isFinite(n.x)) try w.print("{e:.6}", .{n.x}) else try w.writeAll("null");
-    }
-};
-/// What to tell people.
-pub fn explain(e: Error) []const u8 {
-    return switch (e) {
-        error.NotEnoughMemory => "There is not enough memory for this run. Choose a shorter context, a lower rank, QLoRA, or a smaller model.",
-        error.NotEnoughSpace => "The disk has too little space for the checkpoint or the result.",
-        error.ModelUnsupported => "This model cannot be trained yet",
-        error.ConfigBroken, error.WeightsBroken => "The model's files are damaged or not complete",
-        error.WeightMissing, error.WeightShape => "The model's files do not fit together",
-        error.TooManyWeights => "The model has more parts than this program can hold",
-        error.OtherBase => "This base model does not fit the adapter. Choose the model with which the adapter was trained",
-        error.NothingToTrain => "Choose at least one layer to train.",
-        error.TokenizerBroken, error.TokenizerUnsupported => "The model's tokenizer cannot be used",
-        error.TemplateBroken, error.TemplateUnsupported, error.TemplateTooLong, error.TemplateRefused => "The model's chat template cannot be used",
-        error.NoTemplate => "This model has no chat template. Choose a chat model, or rows with plain text.",
-        error.NoRows => "None of the rows holds anything to learn. Check which columns are used, and that there are answers.",
-        error.NotACheckpoint, error.Damaged => "The checkpoint is damaged. Go on from an older one.",
-        error.OtherRun => "The checkpoint belongs to other settings or other rows.",
-        error.CameApart => "The loss rose far above where it was: the run came apart. Try a lower learning rate.",
-        error.NoNumber => "Several steps in a row gave numbers that are none. Try a lower learning rate.",
-        error.FileMissing => "A file of the model or the run is missing.",
-        error.Refused => "This run cannot be done",
-        error.CardFull => "The graphics card has too little free memory. Close other programs that use it, or choose a shorter context or QLoRA.",
-        error.CardFailed => "The graphics card could not go on. Go on from the last checkpoint, or restart the computer first",
-        else => "A file could not be read or written",
-    };
-}

@@ -1,4 +1,5 @@
-//! Training of language models, on an NVIDIA card or the processor. `run.sig` holds the whole job,
+//! Training of language models and of the picture model Z-Image, on an NVIDIA
+//! card or the processor. `run.sig` and `picture_run.sig` hold the whole job,
 //! `tools/train_engine.sig` is the program around it.
 pub const matrix = @import("matrix.sig");
 pub const model = @import("model.sig");
@@ -19,6 +20,9 @@ pub const card_kernels = @import("card_kernels.sig");
 pub const card_teams = @import("card_teams.sig");
 pub const card_model = @import("card_model.sig");
 pub const card_test = @import("card_test.sig");
+/// Pictures instead of texts. Its tests are run through picture_root.sig.
+pub const picture_run = @import("picture_run.sig");
+pub const picture_coder = @import("picture_coder.sig");
 
 test {
     _ = matrix;

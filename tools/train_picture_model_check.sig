@@ -109,10 +109,12 @@ fn run(init: std.process.Init) !bool {
     const middle = try along(&item);
     try m.learn(&S.pull, &.{});
     print("there and back: {d} ms\n", .{since(from)});
-    var square: f64 = 0;
-    for (m.params) |*p| for (p.g) |g| {
-        square += @as(f64, g) * g;
+    var parts: [2]f64 = @splat(0);
+    for (m.params, 0..) |*p, i| for (p.g) |g| {
+        parts[i % 2] += @as(f64, g) * g;
     };
+    const square = parts[0] + parts[1];
+    print("length of the gradients: {e:.3} of A, {e:.3} of B\n", .{ @sqrt(parts[0]), @sqrt(parts[1]) });
     // So far that the result should change by a hundredth of its own size.
     const step = 0.01 * @max(@abs(middle), 1) / square;
     var ends: [2]f64 = undefined;

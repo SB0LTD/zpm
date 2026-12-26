@@ -418,7 +418,7 @@ pub const Transformer = struct {
     }
 
     /// One look at the picture: x[token][patch] on the processor to
-    /// out[token][patch], the way from the picture to the noise.
+    /// out[token][patch], the way from the noise to the picture.
     pub fn step(self: *Transformer, d: *Device, latents: []const f32, s: Shape, now: *const Time, turned: u64, words: u64, guide: ?*control.Control.Run, out: []f32) Error!void {
         const mark = d.used;
         defer d.used = mark;

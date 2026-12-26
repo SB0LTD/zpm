@@ -1,4 +1,4 @@
-//! Trains a language model as sbai's studio asks: `--hello`, or
+//! Trains a language model or a picture model as sbai's studio asks: `--hello`, or
 //! `--run <folder> [--from checkpoints/<step>]`. With `--device card` or
 //! `--device processor` it does not choose for itself. See sbai/docs/ui/TRAINING.md.
 const std = @import("std");
@@ -71,6 +71,8 @@ const App = struct {
 var app: App = undefined;
 var pool: Pool = .{};
 var job: train.run.Run = undefined;
+var picture_job: train.picture_run.Run(train.picture_coder.Coder) = undefined;
+const hello = train.run.abilities[0 .. train.run.abilities.len - 1] ++ ",\"pictures\":" ++ train.picture_run.abilities ++ "}";
 var folder_room: [4096]u8 = undefined;
 
 pub fn main(init: std.process.Init) !void {
@@ -92,7 +94,7 @@ fn run(init: std.process.Init) !u8 {
     var where: train.run.Where = .best;
     while (try argv.next()) |arg| {
         if (std.mem.eql(u8, arg, "--hello")) {
-            App.say(&app, train.run.abilities);
+            App.say(&app, hello);
             return 0;
         }
         const is_run = std.mem.eql(u8, arg, "--run");
@@ -116,12 +118,18 @@ fn run(init: std.process.Init) !u8 {
     const all = std.Thread.getCpuCount() catch 4;
     try pool.start(@max(1, all / 2 + all / 4));
     defer pool.stop();
-    job = .{ .studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest }, .pool = &pool, .folder = folder, .where = where };
-    job.go(from) catch |e| {
-        const known = train.run.explain(e);
-        const own = e == error.Refused and job.why.len > 0;
-        const why = if (job.why.len > 0) job.why else if (e == train.files.trouble_error) train.files.trouble else "";
-        return fail(if (own) job.why else known, if (own) "" else why);
-    };
+    const studio: train.run.Studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest };
+    if (train.picture_run.isWanted(folder)) {
+        picture_job = .{ .studio = studio, .pool = &pool, .folder = folder, .where = where };
+        picture_job.go(from) catch |e| return ended(e, picture_job.why, if (e == error.NotEnoughMemory or e == error.CardFull) "There is not enough memory for this run. Choose smaller pictures, a lower rank, or fewer bits for the model." else null);
+        return 0;
+    }
+    job = .{ .studio = studio, .pool = &pool, .folder = folder, .where = where };
+    job.go(from) catch |e| return ended(e, job.why, null);
     return 0;
+}
+/// The last line of a run that failed. `why`: what the run itself says.
+fn ended(e: train.run.Error, why: []const u8, instead: ?[]const u8) u8 {
+    if (e == error.Refused and why.len > 0) return fail(why, "");
+    return fail(instead orelse train.run.explain(e), if (why.len > 0) why else if (e == train.files.trouble_error) train.files.trouble else "");
 }

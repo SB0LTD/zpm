@@ -1,6 +1,6 @@
 //! picture_model.sig's Model on the card: the same passes, for adapters.
 //! What stands before the first block (time, places, the caption's numbers)
-//! the host's Model still makes. The stored weights are 4, 8 or 16 bits on the
+//! the host's Model still makes. The stored weights are 4 to 16 bits on the
 //! card and widened when their turn comes; blocks that do not fit wait in RAM.
 //!
 //! `see` and `learn` are used like the Model's, so that `picture_flow` takes
@@ -15,6 +15,7 @@ const matrix = @import("matrix.sig");
 const model = @import("model.sig");
 const optimizer = @import("optimizer.sig");
 const picture_model = @import("picture_model.sig");
+const quantize = @import("model_export").quantize;
 const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
 
@@ -37,23 +38,33 @@ pub fn refusal(s: *const picture_model.Shape) ?[]const u8 {
     return null;
 }
 
-/// How the stored weights lie on the card. Lines that are no multiple of 32
-/// are always 16 bits.
+/// How the stored weights lie on the card: q4_0, q6_k, q8_0 or bf16. Lines
+/// that do not end with a block are always 16 bits.
 pub const Bits = enum {
     four,
+    six,
     eight,
     sixteen,
+    /// What adds the least to the rounding of the file.
+    pub fn best(m: *const Host) Bits {
+        for (m.blocks) |*b| for (&b.linear) |*x| if (!isSix(x.weight)) return .eight;
+        return .six;
+    }
     fn of(b: Bits, cols: usize) Bits {
-        return if (cols % 32 == 0) b else .sixteen;
+        return if (cols % @as(usize, if (b == .six) 256 else 32) == 0) b else .sixteen;
     }
     pub fn rowBytes(b: Bits, cols: usize) usize {
         return switch (b.of(cols)) {
             .four => cols / 32 * 18,
+            .six => cols / 256 * 210,
             .eight => cols / 32 * 34,
             .sixteen => lineOf(cols) * 2,
         };
     }
 };
+fn isSix(x: matrix.Rows(f32)) bool {
+    return x.kind == .boxed and x.type == .q6_k and x.pairs == 0 and x.more == null;
+}
 
 pub const Plan = struct {
     /// Most tokens of a picture, and most words.
@@ -320,6 +331,7 @@ pub const Engine = struct {
         switch (e.plan.bits.of(x.in)) {
             .sixteen => return stored,
             .four => try e.d.run(.widen, x.out * x.in / 8, a),
+            .six => try e.d.run(.widen_6, x.out * x.in / 8, a),
             .eight => try e.d.run(.widen_8, x.out * x.in / 8, a),
         }
         return e.wide;
@@ -565,10 +577,11 @@ pub const Engine = struct {
     }
 };
 
-/// Rows packed to 4 or 8 bits. False when there is something that is no
-/// number.
+/// Rows packed to 4, 6 or 8 bits; those that the file has in 6 are copied.
+/// False when there is something that is no number.
 pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: usize, to: []u8) bool {
     if (bits == .four) return load.pack(pool, from, rows, cols, to);
+    if (bits == .six) return packSix(pool, from, rows, cols, to);
     const Job = struct {
         from: matrix.Rows(f32),
         cols: usize,
@@ -597,6 +610,33 @@ pub fn pack(bits: Bits, pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: 
                         o.* = @bitCast(code);
                     }
                 }
+            }
+        }
+    };
+    var bad: std.atomic.Value(bool) = .init(false);
+    pool.each(rows, &Job{ .from = from, .cols = cols, .to = to, .bad = &bad });
+    return !bad.load(.acquire);
+}
+fn packSix(pool: *Pool, from: matrix.Rows(f32), rows: usize, cols: usize, to: []u8) bool {
+    const Job = struct {
+        from: matrix.Rows(f32),
+        cols: usize,
+        to: []u8,
+        bad: *std.atomic.Value(bool),
+        pub fn run(p: *const @This(), row: usize) void {
+            const size = p.cols / 256 * 210;
+            const out = p.to[row * size ..][0..size];
+            if (isSix(p.from)) {
+                @memcpy(out, p.from.ptr[p.from.lineOf(row) * (p.from.stride / 256 * 210) ..][0..size]);
+                return quantize.checkBytes(.q6_k, out) catch p.bad.store(true, .release);
+            }
+            var x: [256]f32 = undefined;
+            for (0..p.cols / 256) |k| {
+                const got = p.from.part(row, k * 256, &x);
+                if (p.from.kind == .real) for (&x, got) |*o, y| {
+                    o.* = y;
+                };
+                quantize.encodeRow(.q6_k, &x, out[k * 210 ..][0..210], null, null) catch p.bad.store(true, .release);
             }
         }
     };

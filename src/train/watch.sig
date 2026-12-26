@@ -20,6 +20,9 @@ pub const Watch = struct {
     slow: f64 = 0,
     lowest: f64 = std.math.inf(f64),
     steps: u64 = 0,
+    /// A model that works does not lose more than this: words cannot be
+    /// guessed worse.
+    high: f64 = 50,
 
     pub fn look(w: *Watch, loss: f64, gradient: f64) Verdict {
         if (!std.math.isFinite(loss) or !std.math.isFinite(gradient)) {
@@ -31,8 +34,7 @@ pub const Watch = struct {
         w.steps += 1;
         w.slow = if (w.steps == 1) loss else w.slow * 0.9 + loss * 0.1;
         w.lowest = @min(w.lowest, w.slow);
-        // Words cannot be guessed worse than this by a model that works.
-        if (w.steps > 20 and w.slow > 50 and w.slow > 10 * w.lowest) return .stop;
+        if (w.steps > 20 and w.slow > w.high and w.slow > 10 * w.lowest) return .stop;
         return .fine;
     }
 };

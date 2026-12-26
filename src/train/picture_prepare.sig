@@ -66,6 +66,11 @@ pub const Store = struct {
         map.close();
         return null;
     }
+    fn remove(s: *const Store, key: *const Key) void {
+        var b: [4096]u8 = undefined;
+        const name = s.path(key, "", &b) catch return;
+        if (files.exists(name)) db.remove(name) catch {};
+    }
     fn shapeOf(s: *const Store, key: *const Key, kind: Kind) Error!?[3]u32 {
         var o = try s.open(key, kind) orelse return null;
         defer o.map.close();
@@ -111,6 +116,10 @@ pub const How = struct {
     /// So often a picture is seen without its caption, 0 to 1. Teaches what
     /// is needed to be guided by a prompt.
     silent: f64 = 0,
+    /// Captions without pictures, to draw samples; and one that says nothing,
+    /// to draw them away from.
+    prompts: []const []const u8 = &.{},
+    silence: bool = false,
 };
 
 /// What was found on the way, for the log.
@@ -144,6 +153,8 @@ pub const Prepared = struct {
     /// Captions, each once, and which of them says nothing.
     words: []Key = &.{},
     silence: u32 = 0,
+    /// Those of `How.prompts`.
+    asked: []u32 = &.{},
     how: How = undefined,
     channels: usize = 0,
     factor: usize = 0,
@@ -206,12 +217,15 @@ pub const Prepared = struct {
         p.size_of = p.size_of[0..n];
 
         // Captions.
-        const texts = try memory.take([]const u8, n + 1);
-        p.words = try memory.take(Key, n + 1);
-        const slots = try memory.take(u32, std.math.ceilPowerOfTwo(usize, 2 * n + 2) catch return error.NotEnoughMemory);
+        const most_texts = n + 1 + how.prompts.len;
+        const texts = try memory.take([]const u8, most_texts);
+        p.words = try memory.take(Key, most_texts);
+        p.asked = try memory.take(u32, how.prompts.len);
+        const slots = try memory.take(u32, std.math.ceilPowerOfTwo(usize, 2 * most_texts) catch return error.NotEnoughMemory);
         var count: usize = 0;
-        for (0..n + @intFromBool(how.silent > 0)) |i| {
-            const text = if (i < n) said[i] else "";
+        for (0..most_texts) |i| {
+            if (i == n and how.silent == 0 and !how.silence) continue;
+            const text = if (i < n) said[i] else if (i == n) "" else how.prompts[i - n - 1];
             const key = keyOf("words", &.{coder.marks[1]}, text);
             var slot: usize = @intCast(std.mem.readInt(u64, key[0..8], .little) & (slots.len - 1));
             // A slot holds the number of a caption and one.
@@ -222,7 +236,8 @@ pub const Prepared = struct {
                 count += 1;
                 slots[slot] = @intCast(count);
             }
-            if (i < n) p.pictures[i].words = slots[slot] - 1 else p.silence = slots[slot] - 1;
+            const which = slots[slot] - 1;
+            if (i < n) p.pictures[i].words = which else if (i == n) p.silence = which else p.asked[i - n - 1] = which;
         }
         p.words = p.words[0..count];
         const numbers = try memory.take(f32, coder.most_words * p.word_width);
@@ -305,7 +320,10 @@ pub const Prepared = struct {
     }
     /// The numbers of its caption, or now and then of none. How many words.
     pub fn wordsOf(p: *const Prepared, i: usize, key: u64, out: []f32) Error!usize {
-        const which = if (random.unit(key, 1) < p.how.silent) p.silence else p.pictures[i].words;
+        return p.numbersOf(if (random.unit(key, 1) < p.how.silent) p.silence else p.pictures[i].words, out);
+    }
+    /// The numbers of a caption.
+    pub fn numbersOf(p: *const Prepared, which: u32, out: []f32) Error!usize {
         var o = try p.store.open(&p.words[which], .words) orelse return error.Damaged;
         defer o.map.close();
         const n = o.head.count();
@@ -315,6 +333,24 @@ pub const Prepared = struct {
     }
     pub fn sizeOf(p: *const Prepared, i: usize) Size {
         return p.sizes.list[p.size_of[i]];
+    }
+    /// Tells these pictures and captions from all others.
+    pub fn mark(p: *const Prepared) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        for (p.pictures) |*x| {
+            h.update(&x.latents);
+            h.update(&p.words[x.words]);
+        }
+        return h.final();
+    }
+    /// Deletes the numbers from the disk, when no run needs them any more.
+    pub fn clear(p: *const Prepared) void {
+        for (p.pictures) |*x| {
+            p.store.remove(&x.latents);
+            if (p.how.mirror) p.store.remove(&x.mirrored);
+        }
+        for (p.words) |*x| p.store.remove(x);
+        files.removeFolder(p.store.folder) catch {};
     }
 };
 
@@ -451,4 +487,18 @@ test "pictures are prepared once, and come back" {
     coder.marks[0] = 9;
     try S.p.make(&S.memory, &coder, &rows, &how, watch);
     try t.expect(coder.pictures == 8 and coder.texts == 4);
+    // Prompts for samples join the captions, and all of it can be deleted.
+    var asks = how;
+    asks.prompts = &.{ "one", "a new prompt" };
+    asks.silent = 0;
+    asks.silence = true;
+    try S.p.make(&S.memory, &coder, &rows, &asks, watch);
+    try t.expect(coder.texts == 5 and p.words.len == 4 and p.asked[0] == p.pictures[0].words);
+    try t.expectEqual(12, try p.numbersOf(p.asked[1], &words));
+    try t.expectEqual(1, try p.numbersOf(p.silence, &words));
+    const before = p.mark();
+    p.clear();
+    try t.expect(!files.exists(try p.store.path(&p.words[0], "", &b)));
+    try S.p.make(&S.memory, &coder, rows[0..4], &asks, watch);
+    try t.expect(p.mark() != before);
 }
