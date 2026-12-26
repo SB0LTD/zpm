@@ -1050,7 +1050,8 @@ pub const System = struct {
             if (w.fresh) {
                 w.para_end = std.mem.indexOfScalarPos(u8, w.str, w.pos, '\n') orelse w.str.len;
                 w.fresh = false;
-                w.shaped = 0;
+                // (no count of `shape` calls is this one: nothing is shaped yet)
+                w.shaped = std.math.maxInt(u64);
             }
             const start = w.pos;
             if (w.shaped != t.shaped) w.reshape(start);

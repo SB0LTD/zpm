@@ -208,6 +208,20 @@ pub const Web = struct {
     exchange: http_stream.Exchange = .{},
     /// HTTP status of the last answer.
     status: u16 = 0,
+    /// For `bytes`: the body as it came, inside `raw`.
+    want_bytes: bool = false,
+    body: []const u8 = "",
+
+    /// What is at an address, unread: pictures of a search. The same rules as
+    /// for a page. Another host than the first is not followed.
+    pub fn bytes(self: *Web, url: []const u8, opts: Options) Error![]const u8 {
+        self.want_bytes = true;
+        defer self.want_bytes = false;
+        self.kept_len = 0;
+        self.body = "";
+        if (try self.load(url, opts)) |_| return error.TooManyRedirects;
+        return self.body;
+    }
 
     pub fn fetch(self: *Web, url: []const u8, offset: usize, opts: Options) Error![]const u8 {
         const again = offset > 0 and std.mem.eql(u8, url, self.kept[0..self.kept_len]) and sys.monotonicMs() < self.kept_ms + 10 * 60_000;
@@ -273,6 +287,11 @@ pub const Web = struct {
             };
             if (resp.status < 200 or resp.status > 299) return error.Status;
             if (resp.header("content-encoding")) |c| if (c.len > 0 and !text.eqlFold(c, "identity")) return error.BadResponse;
+            if (self.want_bytes) {
+                if (!resp.complete) return error.TooBig;
+                self.body = resp.body;
+                return null;
+            }
             const kind = resp.header("content-type") orelse "text/html";
             const markup = text.findFold(kind, "html") != null;
             if (!markup and text.findFold(kind, "text/") == null and text.findFold(kind, "json") == null and text.findFold(kind, "xml") == null) return error.NotText;
@@ -363,9 +382,9 @@ pub const Web = struct {
         const self: *Web = @ptrCast(@alignCast(ctx));
         return self.stream.read(out) catch error.RecvFailed;
     }
-    fn rawWrite(ctx: *anyopaque, bytes: []const u8) http.Error!void {
+    fn rawWrite(ctx: *anyopaque, data: []const u8) http.Error!void {
         const self: *Web = @ptrCast(@alignCast(ctx));
-        self.stream.writeAll(bytes) catch return error.SendFailed;
+        self.stream.writeAll(data) catch return error.SendFailed;
     }
     fn rawClose(_: *anyopaque) void {}
 
@@ -384,6 +403,14 @@ pub const Web = struct {
     /// Titles, addresses and extracts as text. The provider is the user's
     /// choice, so its own address is not checked against private networks.
     pub fn search(self: *Web, provider: *const Provider, query: []const u8, count: usize, opts: Options) Error![]const u8 {
+        return self.ask(provider, query, count, opts, false);
+    }
+    /// Pictures for a query, a line each: the picture's address, its page's
+    /// and its title, parted by tabs. Empty when there are none.
+    pub fn pictures(self: *Web, provider: *const Provider, query: []const u8, count: usize, opts: Options) Error![]const u8 {
+        return self.ask(provider, query, count, opts, true);
+    }
+    fn ask(self: *Web, provider: *const Provider, query: []const u8, count: usize, opts: Options, images: bool) Error![]const u8 {
         const want = std.math.clamp(count, 1, 20);
         var address: text.Builder = .{ .buf = &self.url };
         var headers: [600]u8 = undefined;
@@ -392,19 +419,19 @@ pub const Web = struct {
         const list_path: []const []const u8, const extract: []const u8 = switch (provider.*) {
             .off => return error.NotConfigured,
             .brave => |*key| brave: {
-                address.put("https://api.search.brave.com/res/v1/web/search?count=") catch return error.BadUrl;
+                address.put(if (images) "https://api.search.brave.com/res/v1/images/search?count=" else "https://api.search.brave.com/res/v1/web/search?count=") catch return error.BadUrl;
                 address.number(want) catch return error.BadUrl;
                 address.put("&q=") catch return error.BadUrl;
                 const k = key.reveal();
                 if (k.len == 0) return error.NotConfigured;
                 for (k) |c| if (c <= ' ' or c >= 0x7f) return error.NotConfigured;
                 header = std.fmt.bufPrint(&headers, "Accept: application/json\r\nX-Subscription-Token: {s}\r\n", .{k}) catch return error.NotConfigured;
-                break :brave .{ &.{ "web", "results" }, "description" };
+                break :brave .{ if (images) &.{"results"} else &.{ "web", "results" }, "description" };
             },
             .searxng => |base| searxng: {
                 if (base.len == 0) return error.NotConfigured;
                 address.put(std.mem.trimEnd(u8, base, "/")) catch return error.BadUrl;
-                address.put("/search?format=json&q=") catch return error.BadUrl;
+                address.put(if (images) "/search?format=json&categories=images&q=" else "/search?format=json&q=") catch return error.BadUrl;
                 break :searxng .{ &.{"results"}, "content" };
             },
         };
@@ -429,7 +456,7 @@ pub const Web = struct {
         if (result.status != 200) return error.ProviderFailed;
         var at = collector.body();
         if (!protocol.validObject(at)) return error.ProviderFailed;
-        for (list_path) |key| at = json.get(at, key) orelse return self.nothing();
+        for (list_path) |key| at = json.get(at, key) orelse return if (images) "" else self.nothing();
         var w: std.Io.Writer = .fixed(&self.out);
         var n: usize = 0;
         var it: json.Items = .init(at);
@@ -439,12 +466,24 @@ pub const Web = struct {
             const url = shortString(item, "url", &url_buf) orelse continue;
             var host: [http_stream.url_max]u8 = undefined;
             _ = vet(url, &host) catch continue;
-            n += 1;
             var title: [300]u8 = undefined;
+            if (images) {
+                // The small one is enough for a strip.
+                var img_buf: [2100]u8 = undefined;
+                const img = (if (json.get(item, "thumbnail")) |x| shortString(x, "src", &img_buf) else null) orelse shortString(item, "thumbnail_src", &img_buf) orelse shortString(item, "img_src", &img_buf) orelse continue;
+                _ = vet(img, &host) catch continue;
+                n += 1;
+                const name = self.clean(item, "title", &title);
+                w.print("{s}\t{s}\t", .{ img, url }) catch return error.TooBig;
+                for (name) |c| w.writeByte(if (c < 0x20) ' ' else c) catch return error.TooBig;
+                w.writeByte('\n') catch return error.TooBig;
+                continue;
+            }
+            n += 1;
             var words: [700]u8 = undefined;
             w.print("{d}. {s}\n{s}\n{s}\n\n", .{ n, self.clean(item, "title", &title), url, self.clean(item, extract, &words) }) catch return error.TooBig;
         }
-        return if (n == 0) self.nothing() else w.buffered();
+        return if (n == 0 and !images) self.nothing() else w.buffered();
     }
     fn nothing(_: *Web) []const u8 {
         return "[Nothing found]\n";

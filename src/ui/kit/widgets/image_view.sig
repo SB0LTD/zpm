@@ -17,6 +17,8 @@ pub const ImageView = struct {
     /// The picture's point in the middle of the view, from its centre.
     x: f32 = 0,
     y: f32 = 0,
+    /// Asked from outside, by a key of the window it is in: zoom by this.
+    wish: f32 = 1,
 
     pub fn fit(v: *ImageView) void {
         v.* = .{};
@@ -41,6 +43,8 @@ pub fn imageView(ui: *Ui, rect: Rect, key: []const u8, v: *ImageView, image: can
     var px = ui.mouse.x - rect.x - rect.w / 2;
     var py = ui.mouse.y - rect.y - rect.h / 2;
     var by: f32 = if (wheel != 0) std.math.pow(f32, 1.2, wheel) else 1;
+    by *= v.wish;
+    v.wish = 1;
     var reset = i.pressed and i.clicks == 2;
     if (i.focused) {
         while (ui.press(i.id, .equal) or ui.press(i.id, .pad_add) or ui.pressWith(i.id, .{ .shift = true }, .equal)) by *= 1.25;

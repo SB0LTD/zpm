@@ -253,7 +253,7 @@ pub const Dir = struct {
     pending: bool = false,
     name_buf: [w32.MAX_PATH * 3]u8 = undefined,
 
-    pub const Entry = struct { name: []const u8, directory: bool, reparse: bool, hidden: bool, size: u64, modified_ms: i64 };
+    pub const Entry = struct { name: []const u8, directory: bool, reparse: bool, hidden: bool, size: u64, modified_ms: i64, created_ms: i64 = 0 };
 
     pub fn open(self: *Dir, path: []const u8) Error!void {
         var pattern: [path_max + 2]u8 = undefined;
@@ -290,6 +290,7 @@ pub const Dir = struct {
                 .hidden = self.data.dwFileAttributes & attr_hidden != 0,
                 .size = (@as(u64, self.data.nFileSizeHigh) << 32) | self.data.nFileSizeLow,
                 .modified_ms = fileTimeMs(self.data.ftLastWriteTime),
+                .created_ms = fileTimeMs(self.data.ftCreationTime),
             };
         }
     }

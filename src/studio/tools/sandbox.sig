@@ -653,6 +653,19 @@ fn questions(socket: usize) usize {
     return n;
 }
 
+/// A folder that every container on this computer may read and only this
+/// user may change: for programs that code in a sandbox needs.
+pub fn sharedFolder(path: []const u8) Error!void {
+    var sid: ?*anyopaque = null;
+    // (all application packages)
+    var words: [40]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(&words, "S-1-15-2-1") catch unreachable;
+    words[n] = 0;
+    if (Win.ConvertStringSidToSidW(words[0..n :0].ptr, &sid) == 0) return error.ContainerFailed;
+    defer _ = Win.LocalFree(sid);
+    try makeFolder(path, sid.?, false);
+}
+
 /// A folder open to this user, the system and the container only; nothing is
 /// inherited from above. An existing one gets the same permissions again.
 fn makeFolder(path: []const u8, sid: *anyopaque, writable: bool) Error!void {
@@ -786,6 +799,7 @@ const Win = struct {
     extern "userenv" fn DeriveAppContainerSidFromAppContainerName([*:0]const u16, *?*anyopaque) callconv(.winapi) i32;
     extern "advapi32" fn FreeSid(*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "advapi32" fn ConvertSidToStringSidW(*anyopaque, *?[*:0]u16) callconv(.winapi) c_int;
+    extern "advapi32" fn ConvertStringSidToSidW([*:0]const u16, *?*anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) c_int;
     extern "advapi32" fn SetFileSecurityW([*:0]const u16, u32, *anyopaque) callconv(.winapi) c_int;
     extern "advapi32" fn OpenProcessToken(*anyopaque, u32, *?*anyopaque) callconv(.winapi) c_int;
