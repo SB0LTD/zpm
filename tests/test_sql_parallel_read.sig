@@ -4,12 +4,12 @@ const sql=@import("sql");
 const workers=@import("worker_thread");
 const stores=@import("db_store");
 const cfg:sql.Config=.{.external_storage=true,.external_workspace=true,.external_results=true,.tables=3,.columns=4,
-    .rows_per_table=128,.work_rows=512,.result_rows=32,.text_bytes=24,.expr_nodes=256,.tx_writes=256,.compact_integral_scans=true};
+    .rows_per_table=128,.work_rows=1024,.result_rows=32,.text_bytes=24,.expr_nodes=256,.tx_writes=256,.compact_integral_scans=true};
 const DB=sql.Database(cfg);
 const main_bytes=DB.backingBytes(512,1024,8192) catch unreachable;
-const scratch_bytes=DB.ReadContext.backingBytes(512) catch unreachable;
+const scratch_bytes=DB.ReadContext.backingBytes(1024) catch unreachable;
 var backing:[main_bytes]u8 align(16)=undefined;
-var main_scratch:[512*8]DB.Cell=undefined;
+var main_scratch:[1024*8]DB.Cell=undefined;
 const Store=stores.Store(DB);
 var store:Store=.{};
 const db=&store.database;
@@ -26,7 +26,7 @@ var assertions:usize=0;
 var arrivals:std.atomic.Value(u32)=.init(0);
 var controls:[8]DB.ExecutionControl=@splat(.{});
 var ownership_db: DB = .{};
-var ownership_main_scratch: [512 * 8]DB.Cell = undefined;
+var ownership_main_scratch: [1024 * 8]DB.Cell = undefined;
 var ownership_memory: extern struct {
     read_context: [@sizeOf(DB.ReadContext)]u8 align(16),
     result_metadata: [@sizeOf(DB.Result)]u8 align(16),
@@ -416,7 +416,7 @@ fn storageOwnershipContracts() !void {
     result.* = .{};
     try target.bindMemory(&memory.storage, 512, 1024, 8192);
     try target.bindWorkspace(&ownership_main_scratch);
-    try context.bindMemory(&memory.read_scratch, 512);
+    try context.bindMemory(&memory.read_scratch, 1024);
     try result.bindMemory(&memory.result, 1);
     const source = "SELECT 1";
     const initial: DB.Snapshot = .{ .csn = 0 };
@@ -474,7 +474,7 @@ pub fn main(init:std.process.Init) !void {
     try db.execute("CREATE AGGREGATE newsum (sfunc1 = int4pl, basetype = int4, stype1 = int4, initcond1 = '0')",&main_result);
     try storageOwnershipContracts();
     for(&contexts,0..) |*context,index| {
-        try context.bindMemory(&scratch[index],512);try results[index].bindMemory(&output[index],32);
+        try context.bindMemory(&scratch[index], 1024);try results[index].bindMemory(&output[index],32);
         controls[index]=.{.context=@ptrFromInt(index+1),.poll=insideExecution};
         context.session.control=&controls[index];
     }
@@ -501,9 +501,9 @@ pub fn main(init:std.process.Init) !void {
     try result.bindMemory(scratch[0][0..32*@sizeOf(DB.Row)],32);
     try rejected(error.InvalidParameterValue,context.execute(db,"SELECT 1",snapshot,result));
     try result.bindMemory(&output[0],32);
-    try context.bindMemory(backing[0..scratch_bytes],512);
+    try context.bindMemory(backing[0..scratch_bytes], 1024);
     try rejected(error.InvalidParameterValue,context.execute(db,"SELECT 1",snapshot,result));
-    try context.bindMemory(&scratch[0],512);
+    try context.bindMemory(&scratch[0], 1024);
     try result.bindMemory(backing[0..32*@sizeOf(DB.Row)],32);
     try rejected(error.InvalidParameterValue,context.execute(db,"SELECT 1",snapshot,result));
     try result.bindMemory(&output[0],32);
