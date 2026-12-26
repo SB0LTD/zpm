@@ -271,7 +271,53 @@ fn routedSystemColumns() !void {
     try same(try render(&try replicate("INSERT INTO utrtest VALUES (2, 'bar') RETURNING *, tableoid::regclass::text")), "2|bar|utr2");
     try same(try render(&try replicate("UPDATE utrtest SET b = b || b FROM (VALUES (1), (2)) s(x) WHERE a = s.x RETURNING *, tableoid::regclass::text")), "1|foofoo|1|utr1;2|barbar|2|utr2");
     try both("SELECT * FROM utrtest ORDER BY a", "1|foofoo;2|barbar");
+    const updated = try db.begin();
+    try same(try rows(updated, "UPDATE utrtest SET b = b || b FROM (VALUES (1), (2)) s(x) WHERE a = s.x RETURNING *, tableoid::regclass::text, xmin = pg_current_xact_id()::xid"), "1|foofoofoofoo|1|utr1|t;2|barbarbarbar|2|utr2|t");
+    db.abort(updated);
+    try rejectsSaying("UPDATE utrtest SET a = 3 - a FROM (VALUES (1), (2)) s(x) WHERE a = s.x RETURNING *, tableoid::regclass, xmin = pg_current_xact_id()::xid AS xmin_ok", error.UnsupportedStatement, "cannot retrieve a system column in this context", null, "SELECT * FROM utrtest ORDER BY a", "1|foofoo;2|barbar");
+    try same(try render(&try replicate("UPDATE utrtest SET a = 3 - a FROM (VALUES (1), (2)) s(x) WHERE a = s.x RETURNING *, tableoid::regclass::text")), "2|foofoo|1|utr2;1|barbar|2|utr1");
+    try both("SELECT *, tableoid::regclass::text FROM utrtest ORDER BY a", "1|barbar|utr1;2|foofoo|utr2");
+    const deleted = try db.begin();
+    try same(try rows(deleted, "DELETE FROM utrtest RETURNING *, tableoid::regclass::text, xmax = pg_current_xact_id()::xid"), "1|barbar|utr1|t;2|foofoo|utr2|t");
+    try commit(deleted);
     try run("DROP TABLE utrtest");
+}
+
+/// indexing.out 987, insert.out 633 and rangefuncs.out 2177.
+fn numbersThroughPartitions() !void {
+    try run("CREATE TABLE idxpart1 (drop_1 int, drop_2 int, col_keep int, drop_3 int)");
+    try run("ALTER TABLE idxpart1 DROP COLUMN drop_1");
+    try run("ALTER TABLE idxpart1 DROP COLUMN drop_2");
+    try run("ALTER TABLE idxpart1 DROP COLUMN drop_3");
+    try run("CREATE INDEX ON idxpart1 (col_keep)");
+    try run("CREATE TABLE idxpart (col_keep int) PARTITION BY RANGE (col_keep)");
+    try run("CREATE INDEX ON idxpart (col_keep)");
+    try run("ALTER TABLE idxpart ATTACH PARTITION idxpart1 FOR VALUES FROM (0) TO (1000)");
+    try both("SELECT attrelid::regclass::text, attname, attnum FROM pg_attribute WHERE attrelid::regclass::text LIKE 'idxpart%' AND attnum > 0 ORDER BY attrelid::regclass, attnum", "idxpart1|........pg.dropped.1........|1;idxpart1|........pg.dropped.2........|2;idxpart1|col_keep|3;idxpart1|........pg.dropped.4........|4;idxpart1_col_keep_idx|col_keep|1;idxpart|col_keep|1;idxpart_col_keep_idx|col_keep|1");
+    try run("DROP TABLE idxpart");
+    try run("CREATE TABLE mlparted (a int, b int) PARTITION BY RANGE (a, b)");
+    try run("CREATE TABLE mlparted1 (b int NOT NULL, a int NOT NULL) PARTITION BY RANGE ((b+0))");
+    try run("CREATE TABLE mlparted11 (LIKE mlparted1)");
+    try run("ALTER TABLE mlparted11 DROP a");
+    try run("ALTER TABLE mlparted11 ADD a int NOT NULL");
+    try run("ALTER TABLE mlparted1 ATTACH PARTITION mlparted11 FOR VALUES FROM (2) TO (5)");
+    try run("ALTER TABLE mlparted ATTACH PARTITION mlparted1 FOR VALUES FROM (1, 2) TO (1, 10)");
+    try run("INSERT INTO mlparted VALUES (1, 2)");
+    try both("SELECT tableoid::regclass::text, * FROM mlparted", "mlparted11|1|2");
+    try run("DROP TABLE mlparted");
+
+    try run("CREATE TABLE users (userid text, seq int, email text, todrop bool, moredrop int, enabled bool)");
+    try run("INSERT INTO users VALUES ('id', 1, 'email', true, 11, true), ('id2', 2, 'email2', true, 12, true)");
+    try run("ALTER TABLE users DROP COLUMN todrop");
+    try run("CREATE FUNCTION get_users() RETURNS SETOF users LANGUAGE sql STABLE AS 'SELECT * FROM users ORDER BY userid'");
+    try both("SELECT get_users()", "(id,1,email,11,t);(id2,2,email2,12,t)");
+    try run("CREATE VIEW usersview AS SELECT * FROM ROWS FROM (get_users(), generate_series(10, 11)) WITH ORDINALITY");
+    try run("ALTER TABLE users ADD COLUMN junk text");
+    try both("SELECT * FROM usersview", "id|1|email|11|t|10|1;id2|2|email2|12|t|11|2");
+    try rejects("ALTER TABLE users DROP COLUMN moredrop", error.DependentObjects, "SELECT count(*) FROM usersview", "2");
+    try run("DROP VIEW usersview");
+    try run("DROP FUNCTION get_users()");
+    try run("DROP TABLE users");
 }
 
 /// alter_table.out: a view reading a table's row type keeps its columns.
@@ -391,6 +437,7 @@ pub fn main() !void {
     try droppedNumbers();
     try columnPrivileges();
     try routedSystemColumns();
+    try numbersThroughPartitions();
     try rowTypeViews();
     try statisticsAndArrayNames();
     try rebuiltKeys();
