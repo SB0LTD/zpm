@@ -51345,6 +51345,11 @@ pub fn Database(comptime config: Config) type {
                 var routine: R.Statement = undefined;
                 return R.parse(text, self.workspace.pool(), &routine);
             }
+            // FOR ... IN EXPLAIN runs through routineExplain.
+            if (routineExplainText(text)) {
+                var top: P.Parsed = undefined;
+                return P.parseTopInto(text, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect }, &top);
+            }
             _ = try P.parse(text, self.workspace.pool(), .standard);
         }
 
