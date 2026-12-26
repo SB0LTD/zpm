@@ -1,5 +1,6 @@
 //! Putting rows into the form training wants: a conversation, an
-//! instruction with its answer, a better and a worse answer, or plain text.
+//! instruction with its answer, a better and a worse answer, an answer that
+//! is marked good or bad, or plain text.
 //! Which column plays which part is found from names and first rows; the
 //! user's own choice always wins.
 const std = @import("std");
@@ -12,6 +13,8 @@ pub const Form = enum {
     instruction,
     preference,
     text,
+    /// One answer, and whether it is a good one.
+    labelled,
 
     pub fn label(f: Form) []const u8 {
         return switch (f) {
@@ -19,6 +22,7 @@ pub const Form = enum {
             .instruction => "Instruction and answer",
             .preference => "Better and worse answer",
             .text => "Plain text",
+            .labelled => "Answer marked good or bad",
         };
     }
     /// The parts a column can play in this form.
@@ -28,11 +32,12 @@ pub const Form = enum {
             .instruction => &.{ .instruction, .input, .output },
             .preference => &.{ .prompt, .chosen, .rejected },
             .text => &.{.text},
+            .labelled => &.{ .prompt, .answer, .good },
         };
     }
 };
 
-pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text };
+pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good };
 const n_parts = std.enums.values(Part).len;
 
 /// Names seen for each part, best first.
@@ -48,6 +53,8 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .chosen = &.{ "chosen", "preferred", "better", "accepted", "chosen_response", "preferred_output" },
     .rejected = &.{ "rejected", "dispreferred", "worse", "rejected_response", "non_preferred_output" },
     .text = &.{ "text", "content", "document", "body", "article", "passage" },
+    .answer = &.{ "answer", "completion", "response", "output", "reply", "generation" },
+    .good = &.{ "good", "label", "is_good", "desirable", "liked", "accepted", "thumbs_up", "thumbs", "rating", "feedback" },
 });
 
 /// Which column plays each part. Names point into the caller's columns.
@@ -76,12 +83,13 @@ pub const Mapping = struct {
             .instruction => if (m.get(.instruction) == null) "Choose the column with the instruction." else if (m.get(.output) == null) "Choose the column with the answer." else null,
             .preference => if (m.get(.chosen) == null) "Choose the column with the better answer." else if (m.get(.rejected) == null) "Choose the column with the worse answer." else null,
             .text => if (m.get(.text) == null) "Choose the column with the text." else null,
+            .labelled => if (m.get(.answer) == null) "Choose the column with the answer." else if (m.get(.good) == null) "Choose the column that says whether the answer is good." else null,
         };
     }
     /// The same columns in the matching parts of another form.
     pub fn as(m: *const Mapping, form: Form) Mapping {
         var out: Mapping = .{ .form = form };
-        for ([_][]const Part{ &.{ .user, .instruction, .prompt }, &.{ .assistant, .output, .chosen, .text }, &.{ .system, .input } }) |same| {
+        for ([_][]const Part{ &.{ .user, .instruction, .prompt }, &.{ .assistant, .output, .chosen, .text, .answer }, &.{ .system, .input } }) |same| {
             const from = for (same) |p| {
                 if (m.get(p)) |c| break c;
             } else continue;
@@ -106,6 +114,7 @@ pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapp
         if (form == .chat and p != .messages and m.get(.messages) != null) break;
         const c = columnNamed(columns, usual[@backingInt(p)], &m) orelse continue;
         if (p == .messages and !isMessages(rows.get(sample, c))) continue;
+        if (p == .good and mark(rows.get(sample, c)) == null) continue;
         m.set(p, c);
     }
     if (form == .chat and m.get(.messages) == null) for (columns) |c| if (isMessages(rows.get(sample, c))) {
@@ -119,7 +128,7 @@ pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapp
 /// The form a table most likely has. Look at `missing` to know if it is
 /// ready or the user has to choose.
 pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
-    for ([_]Form{ .preference, .chat, .instruction, .text }) |f| {
+    for ([_]Form{ .preference, .labelled, .chat, .instruction, .text }) |f| {
         const m = suggest(f, columns, sample);
         if (m.missing() != null) continue;
         // {user, assistant} as names mean a conversation; question and
@@ -150,6 +159,17 @@ fn contentValue(v: Value) Value {
     return if (c.kind() != .missing) c else v.get("value");
 }
 
+/// What a cell says of an answer: true for a good one. Null: it says nothing
+/// that is understood.
+fn mark(v: Value) ?bool {
+    if (v.boolean()) |b| return b;
+    if (v.kind() == .number) return if (v.float()) |x| (if (x == 1) true else if (x == 0 or x == -1) false else null) else null;
+    const s = std.mem.trim(u8, v.escaped() orelse return null, " ");
+    for ([_][]const u8{ "true", "yes", "good", "1", "up", "positive", "desirable", "liked" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return true;
+    for ([_][]const u8{ "false", "no", "bad", "0", "-1", "down", "negative", "undesirable", "disliked" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return false;
+    return null;
+}
+
 const Role = enum { system, user, assistant, tool };
 fn roleOf(v: Value) ?Role {
     const s = v.escaped() orelse return null;
@@ -172,10 +192,11 @@ pub const Fault = enum {
     same_answers,
     empty_text,
     too_long,
+    no_mark,
 
     pub fn fatal(f: Fault) bool {
         return switch (f) {
-            .no_messages, .unknown_role, .empty_answer, .no_answer, .same_answers, .empty_text, .too_long => true,
+            .no_messages, .unknown_role, .empty_answer, .no_answer, .same_answers, .empty_text, .too_long, .no_mark => true,
             else => false,
         };
     }
@@ -192,6 +213,7 @@ pub const Fault = enum {
             .same_answers => "The better and the worse answer are the same.",
             .empty_text => "The text is empty.",
             .too_long => "The row is too long.",
+            .no_mark => "Nothing says whether the answer is good: true or false, yes or no, 1 or 0.",
         };
     }
 };
@@ -207,7 +229,7 @@ pub const Made = struct { row: []const u8, faults: Faults };
 
 /// One row in the form's own shape:
 /// {"messages":[{"role","content"}]}, {"instruction","input","output"},
-/// {"prompt","chosen","rejected"} or {"text"}.
+/// {"prompt","chosen","rejected"}, {"prompt","answer","good"} or {"text"}.
 pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
     var w = json.Writer.init(out);
     var f: Faults = .empty;
@@ -271,6 +293,27 @@ pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
             if (blank(v)) f.insert(.empty_text);
             w.key("text");
             string(&w, v);
+        },
+        .labelled => {
+            var p = cellOf(m, .prompt, row);
+            if (p.kind() == .object and isMessages(p.get("messages"))) p = p.get("messages");
+            const a = cellOf(m, .answer, row);
+            const whole = isMessages(a);
+            if (blank(a)) f.insert(.empty_answer);
+            if (blank(p) and !whole) f.insert(.empty_question);
+            if (!blank(p)) {
+                w.key("prompt");
+                if (isMessages(p)) {
+                    var none: Faults = .empty;
+                    messages(&w, p, &none, false);
+                } else string(&w, p);
+            }
+            w.key("answer");
+            if (whole) messages(&w, a, &f, true) else string(&w, a);
+            const good = mark(cellOf(m, .good, row));
+            if (good == null) f.insert(.no_mark);
+            w.key("good");
+            w.boolean(good orelse false);
         },
     }
     w.endObject();
@@ -370,6 +413,7 @@ fn expectMade(m: *const Mapping, row: []const u8, want: []const u8, faults: []co
 }
 
 test "training: forms are found and rows made" {
+    var room: [256]u8 = undefined;
     const gpt = "{\"id\":4,\"conversations\":[{\"from\":\"system\",\"value\":\"S\"},{\"from\":\"human\",\"value\":\"Q\\n\"},{\"from\":\"gpt\",\"value\":\"A\"}]}";
     var m = detect(&.{ "id", "conversations" }, gpt);
     try testing.expect(m.form == .chat and m.missing() == null);
@@ -392,6 +436,16 @@ test "training: forms are found and rows made" {
     m = detect(&.{ "input", "preferred_output", "non_preferred_output" }, api);
     try testing.expect(m.form == .preference and m.missing() == null);
     try expectMade(&m, api, "{\"prompt\":[{\"role\":\"user\",\"content\":\"p\"}],\"chosen\":[{\"role\":\"assistant\",\"content\":\"x\"}],\"rejected\":[{\"role\":\"assistant\",\"content\":\"y\"}]}", &.{});
+
+    // An answer and what somebody thought of it.
+    m = detect(&.{ "prompt", "completion", "label" }, "{\"prompt\":\"p\",\"completion\":\"c\",\"label\":true}");
+    try testing.expect(m.form == .labelled and m.missing() == null);
+    try expectMade(&m, "{\"prompt\":\"p\",\"completion\":\"c\",\"label\":\"No\"}", "{\"prompt\":\"p\",\"answer\":\"c\",\"good\":false}", &.{});
+    try expectMade(&m, "{\"prompt\":\"p\",\"completion\":\"c\",\"label\":1}", "{\"prompt\":\"p\",\"answer\":\"c\",\"good\":true}", &.{});
+    try testing.expect(anyFatal(make(&m, "{\"prompt\":\"p\",\"completion\":\"c\",\"label\":\"sports\"}", &room).faults));
+    // A label that says something else is no such mark.
+    m = detect(&.{ "question", "answer", "label" }, "{\"question\":\"q\",\"answer\":\"a\",\"label\":\"sports\"}");
+    try testing.expect(m.form == .instruction);
 
     m = detect(&.{"line"}, "{\"line\":\"x\"}");
     try testing.expect(m.form == .text and m.missing() == null);

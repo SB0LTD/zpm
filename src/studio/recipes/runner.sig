@@ -1003,7 +1003,7 @@ pub const Runner = struct {
                 r.checkOne(i, kind, s);
                 r.tick();
             },
-            .check_js => unreachable, // `validate` does not let it through
+            .check_js => r.doJavaScript(i),
             else => for (slots) |*s| if (s.state == .alive) {
                 r.make(i, kind, s);
                 r.tick();
@@ -1085,6 +1085,27 @@ pub const Runner = struct {
                 break :blk checks.sql(text, language[@min(language.len, 4)..]);
             },
         });
+    }
+    fn doJavaScript(r: *Runner, i: u16) void {
+        const slots = r.mem.slots[0..r.used];
+        const there = checks.JavaScript.open();
+        defer if (there) checks.JavaScript.close();
+        const form = r.recipe.get(i, "form").escaped() orelse "auto";
+        for (slots) |*s| if (s.state == .alive) {
+            if (!r.goOn()) return;
+            defer r.tick();
+            if (!there) {
+                r.leaveOut(s, i, .failed, .fail("There is not enough memory to check JavaScript.", .{}));
+                continue;
+            }
+            const l = &r.mem.lanes[0];
+            var a: rows.Arena = .{ .buf = l.text };
+            const text = rows.plain(r.checked(i, s), &a) catch {
+                r.verdict(i, s, .fail("The text is too long to check.", .{}));
+                continue;
+            };
+            r.verdict(i, s, checks.JavaScript.check(text, form, l.value));
+        };
     }
     fn doPython(r: *Runner, i: u16) void {
         const most: usize = @intCast(@min(64, r.recipe.integer(i, "batch")));

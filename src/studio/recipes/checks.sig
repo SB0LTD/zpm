@@ -3,16 +3,19 @@
 //!
 //! Python is read by Python itself, only inside the studio's sandbox. SQL
 //! gets a check of its form, not of its tables or of one product's full
-//! grammar. There is no reader of JavaScript or TypeScript yet, and the
-//! check says so instead of letting everything pass.
+//! grammar. JavaScript is read by the engine of the app's own web view, and
+//! nothing of it runs. There is no reader of TypeScript yet, and the check
+//! says so instead of letting everything pass.
 const std = @import("std");
 const json = @import("json_pull");
+const js = @import("js");
 const tools = @import("studio_tools");
 const services = @import("studio_services");
 const rows = @import("rows.sig");
 const steps = @import("steps.sig");
 
-pub const no_javascript = "There is no reader for JavaScript and TypeScript in this app yet, so this check cannot run.";
+pub const no_typescript = "TypeScript cannot be read here yet. Let the step write JavaScript.";
+pub const no_style = "Only the grammar can be looked at yet, not the style.";
 
 pub const Verdict = struct {
     ok: bool = true,
@@ -407,7 +410,110 @@ pub const Python = struct {
     }
 };
 
+// ── JavaScript ──────────────────────────────────────────────────────────────
+
+/// Reads JavaScript, with JSX, and runs nothing of it. One use at a time:
+/// `open`, any number of `check`, `close`.
+pub const JavaScript = struct {
+    var vm: js.Vm = undefined;
+
+    pub fn open() bool {
+        // (address space; memory is taken as it is needed)
+        vm.init(.{ .memory = 256 << 20, .native_stack = 1 << 20 }) catch return false;
+        return true;
+    }
+    pub fn close() void {
+        vm.deinit();
+    }
+
+    /// `form`: "module", "snippet" or "auto". A snippet may also be what
+    /// stands inside a function; `work` has room for a little more than it.
+    pub fn check(code: []const u8, form: []const u8, work: []u8) Verdict {
+        const s = std.mem.trim(u8, code, blanks);
+        if (s.len == 0) return .fail("There is no code.", .{});
+        if (deep(code)) return .fail("The brackets are nested too deep to be checked.", .{});
+        vm.enter();
+        const first = read(code, 1, .module) orelse return .{};
+        if (std.mem.eql(u8, form, "module")) return first.verdict();
+        const second = read(code, 1, .script) orelse return .{};
+        const back = "Illegal return";
+        if (std.mem.startsWith(u8, first.text(), back) or std.mem.startsWith(u8, second.text(), back)) {
+            const inside = std.fmt.bufPrint(work, "async function piece() {{\n{s}\n}}", .{code}) catch return .fail("The code is too long to check.", .{});
+            const third = read(inside, 0, .script) orelse return .{};
+            return third.verdict();
+        }
+        // The reading that came further met the true mistake.
+        return if (first.further(&second)) first.verdict() else second.verdict();
+    }
+
+    const Mistake = struct {
+        buf: [120]u8 = undefined,
+        len: usize = 0,
+        line: u32 = 0,
+        column: u32 = 0,
+
+        fn text(m: *const Mistake) []const u8 {
+            return m.buf[0..m.len];
+        }
+        fn further(m: *const Mistake, than: *const Mistake) bool {
+            return m.line > than.line or (m.line == than.line and m.column > than.column);
+        }
+        fn verdict(m: *const Mistake) Verdict {
+            return if (m.len == 0) .fail("The code is too long to check.", .{}) else .fail("Line {d}: {s}", .{ m.line, m.text() });
+        }
+    };
+    /// Null: it can be read.
+    fn read(code: []const u8, line: u32, kind: anytype) ?Mistake {
+        // Nothing is collected while code is read, so do it between two.
+        if (vm.heap.live > vm.heap.trigger) vm.collect();
+        vm.syntax.len = 0;
+        if (vm.compile(code, "code", line, kind, true)) |_| return null else |_| {}
+        var m: Mistake = .{ .line = vm.syntax.line, .column = vm.syntax.column };
+        const t = rows.cut(vm.syntax.message[0..vm.syntax.len], m.buf.len);
+        @memcpy(m.buf[0..t.len], t);
+        m.len = t.len;
+        return m;
+    }
+    /// The parser goes into brackets with the thread's own stack.
+    fn deep(code: []const u8) bool {
+        var depth: usize = 0;
+        for (code) |c| switch (c) {
+            '(', '[', '{' => {
+                depth += 1;
+                if (depth > 200) return true;
+            },
+            ')', ']', '}' => depth -|= 1,
+            else => {},
+        };
+        return false;
+    }
+};
+
 const testing = std.testing;
+test "checks: JavaScript" {
+    try testing.expect(JavaScript.open());
+    defer JavaScript.close();
+    var work: [4096]u8 = undefined;
+    for ([_][]const u8{
+        "let x = 1;",
+        "import a from \"b\"; export default a;",
+        "const r = await fetch(\"/\");",
+        "if (x) return 1;\nawait y;",
+        "await y; return 1;",
+        "var public = 1; with (a) b;",
+        "const e = <b class=\"c\">{x}</b>;",
+    }) |s| try testing.expectEqualStrings("", JavaScript.check(s, "auto", &work).text());
+    try testing.expect(JavaScript.check("export const a = 1;", "module", &work).ok);
+    try testing.expect(!JavaScript.check("return 1;", "module", &work).ok);
+    const bad = JavaScript.check("let a = 1;\nlet x = ;", "auto", &work);
+    try testing.expect(!bad.ok and std.mem.startsWith(u8, bad.text(), "Line 2: "));
+    const inside = JavaScript.check("if (a) return 1;\nlet x = ;", "snippet", &work);
+    try testing.expect(!inside.ok and std.mem.startsWith(u8, inside.text(), "Line 2: "));
+    try testing.expect(!JavaScript.check(" \n", "auto", &work).ok);
+    try testing.expect(!JavaScript.check("(" ** 5000, "auto", &work).ok);
+    // Many in a row: the memory is given back.
+    for (0..300) |_| try testing.expect(JavaScript.check("const f = (a, b) => ({ a, b: [b, `${a}`] });", "auto", &work).ok);
+}
 test "checks: code and JSON out of answers" {
     try testing.expectEqualStrings("print(1)", codeOf("Sure:\n```bash\npip\n```\n```python\nprint(1)\n```\nDone.", "python"));
     try testing.expectEqualStrings("select 1", codeOf("```\nselect 1\n```", "sql:sqlite"));

@@ -66,6 +66,8 @@ const Fake = struct {
             "```json\n{\"quality\":{\"score\":5,\"reason\":\"fine\"}}\n```"
         else if (q.form.len > 0)
             "{\"answer\":\"yes\"}"
+        else if (std.mem.find(u8, q.messages[0].text, "JavaScript code only") != null)
+            (if (std.mem.eql(u8, last.text, "one")) "```js\nlet x = ;\n```" else "```js\nlet x = 1;\n```")
         else if (std.mem.find(u8, q.messages[0].text, "code only") != null)
             "Here:\n```sql\nselect a from t where\n```"
         else
@@ -203,6 +205,15 @@ test "runner: checks, and a final shape" {
     try testing.expectEqual(runner.Status.done, S.r.run());
     S.r.close();
     try testing.expectEqual(@as(u64, 2), S.r.snapshot().dropped);
+    // JavaScript that can be read is kept.
+    try start();
+    _ = try add(.ai_code, &.{ .{ "model", "\"model\"" }, .{ "prompt", "\"{{ q }}\"" }, .{ "language", "\"javascript\"" } });
+    _ = try add(.check_js, &.{.{ "target", "\"code\"" }});
+    f = .{};
+    try begin(&folder, .{ .rows = 5 }, .{ .text = f.generator() });
+    try testing.expectEqual(runner.Status.done, S.r.run());
+    S.r.close();
+    try testing.expectEqual([2]u64{ 4, 1 }, [2]u64{ S.r.snapshot().kept, S.r.snapshot().dropped });
 }
 
 test "runner: tries again, mends, and gives up" {
