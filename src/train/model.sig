@@ -54,6 +54,13 @@ pub fn Param(comptime F: type) type {
         decay: bool = true,
         /// Which learning rate it follows.
         group: enum { usual, second_factor, table } = .usual,
+        /// A row for each word.
+        words: bool = false,
+
+        /// A matrix between layers, which Muon may turn.
+        pub fn inner(p: *const @This()) bool {
+            return !p.words and p.rows > 1 and p.cols > 1;
+        }
     };
 }
 

@@ -26,6 +26,7 @@ test {
     _ = memory;
     _ = files;
     _ = checkpoint;
+    _ = @import("saver.sig");
     _ = watch;
     _ = load;
     _ = @import("starts.sig");

@@ -6,7 +6,8 @@ Parts, each about a minute on the processor: loss (the first loss against a calc
 own in numpy), again (a run that goes on ends with the same bytes), stop,
 full (all weights, by epochs, with evaluation), kinds (what each kind of adapter
 writes goes on where it ended), gguf (the same model out of other files), prefer
-(learning from preferences), base (an adapter on a base model named by hand), grpo
+(learning from preferences), optimizers (Lion, Muon, memories in RAM, checkpoints
+written aside), base (an adapter on a base model named by hand), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
@@ -16,7 +17,7 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "base", "grpo", "judge", "events"] + ["ram", "usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "grpo", "judge", "events"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -28,7 +29,8 @@ def make(name, training={}, lora={}, form="instruction", held=False, base=None, 
     t.update(training)
     json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=base or model, local=True, gguf=str(base).endswith(".gguf"), adapter=base is not None and os.path.exists(os.path.join(base, "adapter_config.json"))), dataset=dict(form=form),
                    training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging) | (dict(rewards=dict(answer_from="automatic", list=rewards)) if rewards else {}), open(os.path.join(d, "config.json"), "w"))
-    row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."))[form]
+    row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."),
+               labelled=lambda q, a: dict(prompt=q, answer=a if q[0] == "W" else "I would rather not say anything about that.", good=q[0] == "W"))[form]
     text = "".join(json.dumps(row(q, a)) + "\n" for q, a in rows[:only])
     open(os.path.join(d, "rows.jsonl"), "w").write(text)
     if held: open(os.path.join(d, "rows-evaluation.jsonl"), "w").write(text)
@@ -176,7 +178,26 @@ def prefer():
     old = os.path.join(work, "earlier"); shutil.rmtree(old, True); shutil.move(os.path.join(work, "prefer", "result"), old)
     l, out = step_losses(make("prefer", how | dict(preference_method="dpo", max_steps=3), form="preference", base=old)); print("  dpo after that", l)
     assert abs(l[0] - np.log(2)) < 2e-3 and l[-1] < l[0]
+    # Answers that are only marked good or bad.
+    marked = how | dict(preference_method="kto", kto_loss="kto")
+    l, out = step_losses(make("prefer", marked, form="labelled", held=True)); m = metrics(out); print("  kto, marked answers", l, m)
+    assert abs(l[0] - 0.5) < 2e-3 and l[-1] < l[0] and m["Reward of good answers"][-1] > m["Reward of bad answers"][-1] and "2 answers are good and 2 are bad" in str(only(out, "log"))
+    code, out = run(make("prefer", marked | dict(preference_method="dpo"), form="labelled")); assert code == 1 and "KTO" in out[-1]["message"]
     code, out = run(make("prefer", dict(method="preference"))); assert code == 1; print("  ", out[-1]["message"])
+def optimizers():
+    def go(**how):
+        d = make("optimizers", dict(max_steps=5, save_every=1) | (dict(learning_rate=5e-3) if how["optimizer"][0] == "m" else {}) | how); l, out = step_losses(d)
+        last = os.path.join(d, "checkpoints", "5", "state.bin"); assert [x["step"] for x in only(out, "checkpoint")] == [1, 2, 3, 4, 5]
+        return l, out, open(os.path.join(d, "result", "adapter_model.safetensors"), "rb").read(), open(last, "rb").read(), d
+    for name in "adamw", "adamw_8bit", "lion_8bit", "muon", "muon_8bit":
+        l, out, first, state, d = go(optimizer=name); print("  ", name, l, len(state)); assert l[-1] < l[0]
+        # Where its memories wait, and who writes the checkpoints, changes no byte of the weights.
+        l2, out, same, state2, d = go(optimizer=name, offload_optimizer=True, save_aside=True, keep_checkpoints=0); assert l2 == l and same == first
+        assert not card or "memories wait in RAM" in str(only(out, "log"))
+        code, out = run(d, "--from", "checkpoints/3"); assert code == 0 and [x["loss"] for x in only(out, "step")] == l[3:], out[-1]
+        assert open(os.path.join(d, "result", "adapter_model.safetensors"), "rb").read() == first
+        if name[0] != "m": assert go(optimizer=name + "_paged")[2] == first
+    assert [x["step"] for x in only(step_losses(make("optimizers", dict(max_steps=5, save_every=1, save_aside=True, keep_checkpoints=2)))[1], "checkpoint_removed")] == [1, 2, 3]
 def metrics(out):
     m = {}; [m.setdefault(x["name"], []).append(x["value"]) for x in only(out, "metric")]; return m
 def base():

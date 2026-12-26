@@ -11,13 +11,13 @@ const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
 pub const Error = error{ NoTemplate, NoRows } || jinja.Error || words.Error;
-pub const Form = enum { chat, instruction, text, preference };
+pub const Form = enum { chat, instruction, text, preference, labelled };
 pub const How = struct {
     form: Form,
     /// Longer rows are cut.
     context: usize,
     answers_only: bool = true,
-    /// Of `preference`: put before a prompt that has none of its own.
+    /// Of `preference` and `labelled`: put before a prompt that has none of its own.
     system: []const u8 = "",
     /// Each answer is a row of its own, good or bad.
     alone: bool = false,
@@ -35,8 +35,8 @@ const from_model = 2;
 pub const Rows = struct {
     list: [][]const u32 = &.{},
     /// Of `preference`: where the bad answer begins, after the good one, both
-    /// with the prompt. With `alone` whether the row is a good one, and its
-    /// prompt with the answer to another.
+    /// with the prompt. With `alone` or `labelled` whether the row is a good
+    /// one, and its prompt with the answer to another.
     split: []u32 = &.{},
     good: []bool = &.{},
     other: [][]const u32 = &.{},
@@ -58,6 +58,8 @@ pub const Rows = struct {
     messages: [most_messages]jinja.Message = undefined,
     /// The question and the right answer of the last row.
     said: [2][]const u8 = undefined,
+    /// Of `labelled`: the last row is a good one.
+    marked: bool = false,
     room: *jinja.Room = undefined,
     strings: []u8 = &.{},
     used: usize = 0,
@@ -74,9 +76,10 @@ pub const Rows = struct {
             widest = @max(widest, l.len);
         }
         const pairs = how.form == .preference;
+        const marks = how.form == .labelled;
         r.list = try memory.take([]const u32, if (how.alone) 2 * count else count);
         if (pairs and !how.alone) r.split = try memory.take(u32, count);
-        if (how.alone) r.good = try memory.take(bool, 2 * count);
+        if (how.alone or marks) r.good = try memory.take(bool, 2 * count);
         if (how.ask) {
             r.asked = try memory.take([]const u8, count);
             r.right = try memory.take([]const u8, count);
@@ -135,18 +138,24 @@ pub const Rows = struct {
             const keep = try memory.take(u32, size);
             @memcpy(keep, r.tokens[0..size]);
             r.list[n] = keep;
+            if (marks) r.good[n] = r.marked;
             n += 1;
             r.longest = @max(r.longest, size);
             r.total += size;
         }
         r.list = r.list[0..n];
         if (n == 0) return error.NoRows;
-        if (!how.alone) return;
+        if (!how.alone and !marks) return;
         r.other = try memory.take([]const u32, n);
         for (r.other, r.list, 0..) |*o, own, i| {
-            // The next answer of the same kind belongs to another prompt.
-            const from = r.list[(i + 2) % n];
             const ask = own[0..promptOf(own)];
+            // The next answer of the same kind belongs to another prompt. In
+            // marked rows several to one prompt may follow each other.
+            var from = r.list[(i + if (marks) @as(usize, 1) else 2) % n];
+            if (marks) for (1..@min(n, 64)) |further| {
+                from = r.list[(i + further) % n];
+                if (!std.mem.eql(u32, ask, from[0..promptOf(from)])) break;
+            };
             const reply = from[promptOf(from)..];
             const both = try memory.take(u32, @min(ask.len + reply.len, how.context));
             @memcpy(both[0..ask.len], ask);
@@ -254,6 +263,14 @@ pub const Rows = struct {
             }
             for (r.tokens[0..n]) |*t| t.* |= learned;
             return n;
+        }
+        if (how.form == .labelled) {
+            const good = v.get("good");
+            if (good.yes(true) != good.yes(false)) return error.BadRow;
+            r.marked = good.yes(false);
+            n = try r.answer(w, template, v, "answer", "", how, 0);
+            const before = promptOf(r.tokens[0..@min(n, how.context)]);
+            return if (before == 0 or before >= how.context) error.BadRow else n;
         }
         var count: usize = 0;
         if (how.form == .instruction) {
@@ -508,5 +525,16 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     S.rows = .{};
     try S.rows.read(&S.memory, &S.w, &S.template, pairs, .{ .form = .preference, .context = 40, .alone = true });
     try t.expectEqualSlices(bool, &.{ true, false, true, false }, S.rows.good[0..S.rows.list.len]);
+    try t.expectEqualSlices(u32, &(ask ++ .{ 1 | l, 5 | l, 7 | l, 5 }), S.rows.other[0]);
+
+    // Single answers, each marked good or bad; one without a mark is left out.
+    const marked = "{\"prompt\":\"ab\",\"answer\":\"c\",\"good\":true}\n{\"prompt\":\"ab\",\"answer\":\"a\",\"good\":false}\n" ++
+        "{\"prompt\":\"ab\",\"answer\":\"a\"}\n{\"prompt\":[{\"role\":\"user\",\"content\":\"b\"}],\"answer\":\"b\",\"good\":true}\n";
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, marked, .{ .form = .labelled, .context = 40 });
+    try t.expect(S.rows.skipped == 1);
+    try t.expectEqualSlices(bool, &.{ true, false, true }, S.rows.good[0..S.rows.list.len]);
+    try t.expectEqualSlices(u32, &(ask ++ .{ 2 | l, 5 | l, 7 | l, 5 }), S.rows.list[0]);
+    // Its prompt with the next answer to another one.
     try t.expectEqualSlices(u32, &(ask ++ .{ 1 | l, 5 | l, 7 | l, 5 }), S.rows.other[0]);
 }

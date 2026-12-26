@@ -356,11 +356,11 @@ pub const Bench = struct {
         }
     }
 
-    /// Both kinds of AdamW, several steps.
+    /// Each optimizer, several steps.
     fn steps(b: *Bench) !void {
         const n = 256 * 5 + 77;
         const d = &b.d;
-        for ([_]optimizer.Kind{ .full, .eight }) |kind| {
+        for ([_]optimizer.Kind{ .full, .eight, .lion }) |kind| {
             const w = try b.reals(40, n, 1);
             var s = try optimizer.State.init(kind, b.memory, n);
             const at = [6]u64{ w.at, try d.take(n * 4), try d.take(n * 4), try d.take(n * 4), try d.take(n * 4), try d.take(n * 4) };
@@ -369,23 +369,26 @@ pub const Bench = struct {
                 const g = try b.reals(40 + step, n, 0.01);
                 const how: optimizer.How = .{ .step = step, .rate = 0.01, .decay = 0.1, .beta1 = 0.9, .beta2 = 0.999, .scale = 0.5, .seed = 3 };
                 s.update(b.pool, w.f, g.f, &how, 7);
-                const c = how.numbers();
+                const c = how.numbers(kind);
                 const key = how.keyFor(7);
                 const a = args(.{ at[0], g.at, at[2], at[3], at[4], at[5] }, .{ n, lower(key), upper(key) }, .{ c.b1, c.b2, c.n1, c.n2, c.size, c.root, c.keep, c.eps, c.scale });
-                if (kind == .full) try d.run(.adam, n, a) else try d.team(.adam8, (n + 255) / 256, 0, a);
+                if (kind == .full) try d.run(.adam, n, a) else if (kind == .eight) try d.team(.adam8, (n + 255) / 256, 0, a) else try d.team(.lion8, (n + 255) / 256, 0, a);
             }
-            try b.compare(if (kind == .full) "AdamW" else "AdamW in 8 bits", try b.back(at[0], n), w.f, 1e-6);
+            const name = if (kind == .full) "AdamW" else if (kind == .eight) "AdamW in 8 bits" else "Lion in 8 bits";
+            try b.compare(name, try b.back(at[0], n), w.f, 1e-6);
             if (kind == .full) {
                 try b.compare("AdamW, its memory", try b.back(at[3], n), s.v, 1e-6);
                 continue;
             }
             const codes = try b.memory.take(u8, n);
-            try d.get(codes, at[3]);
             var others: usize = 0;
-            for (codes, s.v8) |x, y| others += @intFromBool(x != y);
+            if (kind == .eight) {
+                try d.get(codes, at[3]);
+                for (codes, s.v8) |x, y| others += @intFromBool(x != y);
+            }
             try d.get(codes, at[2]);
             for (codes, s.m8) |x, y| others += @intFromBool(x != @as(u8, @bitCast(y)));
-            if (b.print) std.debug.print("  AdamW in 8 bits: {d} of {d} codes differ\n", .{ others, 2 * n });
+            if (b.print) std.debug.print("  {s}: {d} of {d} codes differ\n", .{ name, others, @as(usize, if (kind == .eight) 2 * n else n) });
             if (others > n / 500) b.failed = true;
             if (others > n / 500 and !b.print) return error.OtherResult;
         }
@@ -436,6 +439,8 @@ pub const Bench = struct {
         }
         for (cases) |c| try b.whole(c[0], c[1]);
         try b.speak();
+        try b.aside();
+        try b.muon();
     }
     /// Answers that are written: the processor's words, the same however much
     /// is remembered and wherever the layers wait.
@@ -469,6 +474,109 @@ pub const Bench = struct {
             if (first) |x| try std.testing.expectEqualSlices(u32, &x, &got) else first = got;
         }
         if (b.print) std.debug.print("  answers: as on the processor\n", .{});
+    }
+    /// Muon's step for each matrix of a model, beside the processor's with its
+    /// 32 bits. The weights begin at 0, so that only the steps count.
+    fn muon(b: *Bench) !void {
+        const Own = struct {
+            var made: model_test.Build(f32) = undefined;
+            var engine: Engine = undefined;
+        };
+        Own.made = .{};
+        try Own.made.pool.start(3);
+        defer Own.made.pool.stop();
+        defer Own.made.memory.close();
+        const c: model_test.Case = .{ .shape = model_test.base, .adapter = true };
+        try Own.made.make(c);
+        const m = &Own.made.m;
+        for ([_]optimizer.Kind{ .muon, .muon8 }) |kind| {
+            const states = try b.memory.take(optimizer.State, m.params.len);
+            for (states, m.params) |*s, *p| {
+                s.* = try .init(kind.of(p.inner()), b.memory, p.w.len);
+                @memset(p.w, 0);
+            }
+            try Own.engine.init(b.memory, m, .{ .most = c.most, .dropout = false, .states = kind });
+            const bytes = Own.engine.d.used;
+            const mark = b.d.used;
+            defer b.d.used = mark;
+            try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes }, &.{});
+            try Own.engine.push(states);
+            var room = try optimizer.Muon.init(b.memory, 64 * 64, 64);
+            for (1..3) |step| for (m.params, states, 0..) |*p, *s, i| {
+                const g = try b.memory.take(f32, p.w.len);
+                for (g, 0..) |*x, k| x.* = @floatCast((random.unit(step * 1000 + i, k) - 0.5) * 0.01);
+                try Own.engine.d.put(Own.engine.params[i].g, std.mem.sliceAsBytes(g));
+                const how: optimizer.How = .{ .step = step, .rate = 0.01, .decay = 0.1, .beta1 = 0.9, .beta2 = 0.999, .seed = 4 };
+                try Own.engine.update(i, &how);
+                if (s.kind.turns()) s.updateMatrix(&room, b.pool, p.w, g, p.rows, p.cols, &how, i) else s.update(b.pool, p.w, g, &how, i);
+            };
+            var off: f64 = 0;
+            var turned: usize = 0;
+            for (m.params, states, 0..) |*p, *s, i| {
+                const got = try b.memory.take(f32, p.w.len);
+                try Own.engine.d.get(std.mem.sliceAsBytes(got), Own.engine.params[i].w);
+                if (!s.kind.turns()) {
+                    try b.compare("a vector beside Muon", got, p.w, 1e-2);
+                    continue;
+                }
+                turned += 1;
+                var apart: f64 = 0;
+                var length: f64 = 0;
+                for (got, p.w) |x, y| {
+                    apart += (@as(f64, x) - y) * (@as(f64, x) - y);
+                    length += @as(f64, y) * y;
+                }
+                off = @max(off, @sqrt(apart / length));
+            }
+            if (b.print or off > 0.1) std.debug.print("  {t}: {d} matrices, off by {e:.1} of their steps at most\n", .{ kind, turned, off });
+            if (off > 0.1 or turned == 0) return error.OtherResult;
+        }
+    }
+    /// Where the optimizer's memories wait changes no bit.
+    fn aside(b: *Bench) !void {
+        const Own = struct {
+            var made: model_test.Build(f32) = undefined;
+            var engine: Engine = undefined;
+        };
+        Own.made = .{};
+        try Own.made.pool.start(3);
+        defer Own.made.pool.stop();
+        defer Own.made.memory.close();
+        const c: model_test.Case = .{ .shape = model_test.base, .full = false, .adapter = true, .small = true };
+        try Own.made.make(c);
+        const m = &Own.made.m;
+        const first = try b.memory.take([]f32, m.params.len);
+        for (first, m.params) |*o, *p| {
+            o.* = try b.memory.take(f32, p.w.len);
+            @memcpy(o.*, p.w);
+        }
+        for (std.enums.values(optimizer.Kind)) |kind| {
+            var sums: [2]u64 = undefined;
+            for ([_]bool{ false, true }, &sums) |away, *sum| {
+                for (first, m.params) |x, *p| @memcpy(p.w, x);
+                const states = try b.memory.take(optimizer.State, m.params.len);
+                for (states, m.params) |*s, *p| s.* = try .init(kind.of(p.inner()), b.memory, p.w.len);
+                try Own.engine.init(b.memory, m, .{ .most = c.most, .dropout = false, .states = kind });
+                if (away) try Own.engine.putStatesAway();
+                const bytes = Own.engine.d.used;
+                const mark = b.d.used;
+                defer b.d.used = mark;
+                try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes }, try b.memory.take(u8, Own.engine.ramBytes()));
+                try Own.engine.push(states);
+                _ = try Own.engine.train(&model_test.line, &c.learn);
+                for (1..4) |step| for (0..m.params.len) |i| try Own.engine.update(i, &.{ .step = step, .rate = 0.01, .decay = 0.1, .beta1 = 0.9, .beta2 = 0.99, .seed = 3 });
+                try Own.engine.pull(states);
+                var h = std.hash.Wyhash.init(0);
+                for (m.params, states) |*p, *s| {
+                    h.update(std.mem.sliceAsBytes(p.w));
+                    h.update(s.room);
+                }
+                sum.* = h.final();
+            }
+            if (sums[0] != sums[1]) return error.OtherResult;
+        }
+        for (first, m.params) |x, *p| if (std.mem.eql(f32, x, p.w)) return error.NothingLearned;
+        if (b.print) std.debug.print("  the optimizer's memories in RAM: the same bits\n", .{});
     }
     fn whole(b: *Bench, name: []const u8, what: model_test.Case) !void {
         var c = what;

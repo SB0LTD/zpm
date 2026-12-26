@@ -342,12 +342,56 @@ pub const list = struct {
         const v = at(f32, a.p[3]);
         adamOne(&at(f32, a.p[0])[i], at(f32, a.p[1])[i], &a, &m[i], &v[i]);
     }
+    // Muon: optimizer.sig's, with bf16 for the products.
+    /// The gradient becomes what is turned. p: -, g, m. f0: memory, f8: scale.
+    pub fn moment(i: u32, a: Args) void {
+        momentOne(&at(f32, a.p[1])[i], &a, &at(f32, a.p[2])[i]);
+    }
+    /// One item: 1 / sqrt of the sum of n0 numbers, or 0. p: them (f64), out.
+    pub fn inverse(_: u32, a: Args) void {
+        var s: f64 = 0;
+        for (0..a.n[0]) |k| s += at(f64, a.p[0])[k];
+        at(f32, a.p[1])[0] = if (s > 0) @floatCast(1 / @sqrt(s)) else 0;
+    }
+    /// out = x times a number, bf16. p: x, the number, out. n: columns, line
+    /// of out.
+    pub fn times(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        at(u16, a.p[2])[i] = if (c < a.n[0]) toBrain(at(f32, a.p[0])[@as(u64, i / a.n[1]) * a.n[0] + c] * at(f32, a.p[1])[0]) else 0;
+    }
+    /// out = f0 + f1 g + f2 h for square matrices, f0 on the diagonal, bf16.
+    /// p: g (bf16), h, out. n: side, line of g and out.
+    pub fn polynomial(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const row = i / a.n[1];
+        const own: f32 = if (c == row) a.f[0] else 0;
+        at(u16, a.p[2])[i] = if (c < a.n[0]) toBrain(own + a.f[1] * fromBrain(at(u16, a.p[0])[i]) + a.f[2] * at(f32, a.p[1])[row * a.n[0] + c]) else 0;
+    }
+    /// w = f0 w - f1 x. p: w, x (bf16). n: columns, line of x.
+    pub fn against(i: u32, a: Args) void {
+        const w = &at(f32, a.p[0])[i];
+        w.* = w.* * a.f[0] - a.f[1] * fromBrain(at(u16, a.p[1])[@as(u64, i / a.n[0]) * a.n[1] + i % a.n[0]]);
+    }
 };
 pub inline fn adamOne(w: anytype, raw: f32, a: *const Args, m: anytype, v: anytype) void {
     const g = raw * a.f[8];
     m.* = a.f[0] * m.* + a.f[2] * g;
     v.* = a.f[1] * v.* + a.f[3] * g * g;
     w.* = w.* * a.f[6] - a.f[4] * m.* / (@sqrt(v.*) * a.f[5] + a.f[7]);
+}
+/// What Muon remembers, and the gradient a step ahead of it.
+pub inline fn momentOne(g: anytype, a: *const Args, m: anytype) void {
+    const x = g.* * a.f[8];
+    m.* = a.f[0] * m.* + x;
+    g.* = x + a.f[0] * m.*;
+}
+/// A step of Lion: as far for each number, on the side that the memory and
+/// the gradient say together.
+pub inline fn lionOne(w: anytype, raw: f32, a: *const Args, m: anytype) void {
+    const g = raw * a.f[8];
+    const both = a.f[0] * m.* + a.f[2] * g;
+    m.* = a.f[1] * m.* + a.f[3] * g;
+    w.* = w.* * a.f[6] - a.f[4] * @as(f32, if (both > 0) 1 else if (both < 0) -1 else 0);
 }
 
 pub const Kernel = @import("std").meta.DeclEnum(list);

@@ -188,6 +188,8 @@ const stream_of_its_own = 1;
 /// Slots for layers that wait in RAM, and after them for their inputs.
 pub const most_slots = 9;
 pub const input_slots = 3;
+/// And for the optimizer's memories.
+pub const state_slots = 2;
 
 /// Copies beside the running work, and how long they and the waiting took.
 const Aside = struct {
@@ -200,7 +202,7 @@ const Aside = struct {
         what: enum { nothing, copy, wait } = .nothing,
     };
     stream: ?*anyopaque = null,
-    slots: [most_slots + input_slots]Slot = @splat(.{}),
+    slots: [most_slots + input_slots + state_slots]Slot = @splat(.{}),
     spans: [256]Span = @splat(.{}),
     next: usize = 0,
     /// Milliseconds so far.

@@ -23,12 +23,13 @@ const Answers = @import("answers.sig").Answers;
 const Events = @import("events.sig").Events;
 const random = @import("random.sig");
 const rows = @import("rows.sig");
+const Saver = @import("saver.sig").Saver;
 const Watch = @import("watch.sig").Watch;
 const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
 
 /// The way to the studio and back.
@@ -82,6 +83,10 @@ const Settings = struct {
     rate: f64 = 2e-4,
     table_rate: f64 = 0,
     kind: optimizer.Kind = .eight,
+    /// Its memories wait in RAM; `short`: when the card is too small.
+    states_away: enum { no, short, yes } = .no,
+    /// Checkpoints are written while the training goes on.
+    aside: bool = false,
     schedule: optimizer.Schedule = .linear,
     lines: u64 = 32,
     accumulation: u64 = 8,
@@ -160,10 +165,12 @@ pub const Run = struct {
     learn: rows.Rows = .{},
     held: rows.Rows = .{},
     states: []optimizer.State = &.{},
+    muon: optimizer.Muon = .{},
     best: [][]F = &.{},
     pieces: [][]u8 = &.{},
     header: []u8 = &.{},
     head: checkpoint.Head = .{ .fingerprint = 0 },
+    saver: Saver = .{},
     card: card.Card = .{},
     gauge: ?card.Gauge = null,
     gauge_at: u64 = 0,
@@ -178,6 +185,8 @@ pub const Run = struct {
     /// Does the whole run; the last line is the caller's when it fails.
     pub fn go(r: *Run, from: ?u64) Error!void {
         defer {
+            // Its words come before the last line, which is the caller's.
+            r.settle() catch {};
             r.card.close();
             r.loaded.close();
             r.earlier.close();
@@ -274,6 +283,7 @@ pub const Run = struct {
         };
     }
     fn bye(r: *Run) void {
+        r.settle() catch |e| r.log("warning", "The checkpoint of step {d} could not be written ({s})", .{ r.saver.head.step, @errorName(e) });
         r.say("{{\"type\":\"done\",\"stopped\":true}}", .{});
     }
 
@@ -300,7 +310,8 @@ pub const Run = struct {
         const t = all.get("training");
         const method = std.meta.stringToEnum(enum { qlora, lora, full, pretrain, preference, grpo }, t.get("method").word()) orelse return r.refuse("This method cannot be done yet");
         if (method == .pretrain and s.form != .text) return r.refuse("Continued pretraining needs rows with text");
-        if ((method == .preference) != (s.form == .preference)) return r.refuse(if (method == .preference) "Preferences need rows with a good and a bad answer" else "Rows with a good and a bad answer are for the method Preferences");
+        const judged = s.form == .preference or s.form == .labelled;
+        if ((method == .preference) != judged) return r.refuse(if (method == .preference) "Preferences need rows with a good and a bad answer, or answers marked good or bad" else "Rows with good and bad answers are for the method Preferences");
         if (method == .grpo and s.form != .instruction) return r.refuse("Learning from rewards needs rows with a question and its right answer");
         if (method == .full and r.s.adapter.len > 0) return r.refuse("An adapter cannot be trained in full. Choose LoRA or QLoRA");
         if (method == .preference) {
@@ -310,6 +321,7 @@ pub const Run = struct {
                 const v = t.get(x[0]);
                 if (v.there()) @field(way, x[1]) = std.meta.stringToEnum(@FieldType(prefer.Way, x[1]), v.word()) orelse return r.refuse("This way of learning from preferences is not known");
             }
+            if (s.form == .labelled and way.method != .kto) return r.refuse("Answers marked good or bad are for KTO. DPO and ORPO need a good and a bad answer to the same prompt");
             s.prefer = way;
         }
         if (method == .preference or method == .grpo) {
@@ -321,15 +333,21 @@ pub const Run = struct {
         s.context = @intCast(@max(16, whole(t, "context", 2048)));
         s.rate = number(t, "learning_rate", 2e-4);
         s.table_rate = number(t, "embedding_learning_rate", 0);
-        s.kind = if (t.get("optimizer").is("adamw")) .full else if (!t.get("optimizer").there() or t.get("optimizer").is("adamw_8bit")) .eight else return r.refuse("This optimizer cannot be used yet");
+        const named = if (t.get("optimizer").there()) t.get("optimizer").word() else "adamw_8bit";
+        const paged = std.mem.endsWith(u8, named, "_paged");
+        const plain = named[0 .. named.len - if (paged) "_paged".len else 0];
+        s.kind = if (std.mem.eql(u8, plain, "adamw")) .full else if (std.mem.eql(u8, plain, "adamw_8bit")) .eight else if (std.mem.eql(u8, plain, "lion_8bit")) .lion else if (std.mem.eql(u8, named, "muon")) .muon else if (std.mem.eql(u8, named, "muon_8bit")) .muon8 else return r.refuse("This optimizer cannot be used yet");
+        s.states_away = if (t.get("offload_optimizer").yes(false)) .yes else if (paged) .short else .no;
+        if (s.kind == .lion) r.log("info", "Lion usually needs a learning rate 3 to 10 times lower than AdamW, and a second beta of 0.99", .{});
         if (t.get("schedule").there()) s.schedule = std.meta.stringToEnum(optimizer.Schedule, t.get("schedule").word()) orelse return r.refuse("This schedule cannot be used yet");
         s.accumulation = @max(1, whole(t, "accumulation", 8));
         s.lines = @max(1, whole(t, "batch_size", 4)) * s.accumulation;
         if (method == .grpo) try r.rewarding(t, all.get("rewards"));
         s.warmup = whole(t, "warmup_steps", 5);
         s.decay = number(t, "weight_decay", 0.001);
+        if (s.kind.turns()) r.log("info", "Muon turns the matrices, with a memory of 0.95; vectors and the word table learn with AdamW", .{});
         s.beta1 = number(t, "beta1", 0.9);
-        s.beta2 = number(t, "beta2", 0.999);
+        s.beta2 = number(t, "beta2", if (s.kind == .lion) 0.99 else 0.999);
         s.max_gradient = number(t, "max_gradient", 1);
         s.seed = whole(t, "seed", 3407);
         s.recompute = std.meta.stringToEnum(model.Recompute, t.get("recompute").word()) orelse .on;
@@ -340,6 +358,7 @@ pub const Run = struct {
         s.noise = number(t, "embedding_noise", 0);
         s.save_every = whole(t, "save_every", 0);
         s.keep = @intCast(whole(t, "keep_checkpoints", 2));
+        s.aside = t.get("save_aside").yes(false);
         s.evaluate_every = number(t, "evaluate_every", 0);
         s.patience = whole(t, "patience", 0);
         s.budget = @intFromFloat(std.math.clamp(number(t, "memory_budget", 0), 0, 1024) * (1 << 30));
@@ -482,6 +501,12 @@ pub const Run = struct {
         }
         r.log("info", "{d} rows, {d} tokens; {d} rows cut to {d} tokens, {d} left out", .{ r.learn.list.len, r.learn.total, r.learn.cut, r.s.context, r.learn.skipped });
         if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they leave no room for an answer of {d} tokens", .{ r.learn.long, r.s.grpo.?.longest });
+        if (r.s.form == .labelled) {
+            const good = std.mem.count(bool, r.learn.good[0..r.learn.list.len], &.{true});
+            const bad = r.learn.list.len - good;
+            r.log("info", "{d} answers are good and {d} are bad", .{ good, bad });
+            if (good == 0 or bad == 0) r.log("warning", "All answers have the same mark: there is little to learn from. KTO needs good and bad ones", .{});
+        }
         if (r.s.grpo != null) try r.findEnds();
         if (r.learn.skipped > 0 and r.learn.why.len > 0) r.log("warning", "The model's chat template refused a row: {s}", .{r.learn.why});
     }
@@ -545,9 +570,23 @@ pub const Run = struct {
         }
         r.states = try r.memory.take(optimizer.State, params.len);
         var numbers: usize = 0;
-        for (r.states, params) |*x, *p| {
-            x.* = try .init(s.kind, &r.memory, p.w.len);
+        for (r.states, params, 0..) |*x, *p, i| {
+            const kind = s.kind.of(p.inner());
+            if (r.on_card and r.engine.plan.states_away) {
+                const at = r.engine.stateRoom(i);
+                @memset(at, 0);
+                x.* = .over(kind, at, p.w.len);
+            } else x.* = try .init(kind, &r.memory, p.w.len);
             numbers += p.w.len;
+        }
+        if (s.kind.turns() and !r.on_card) {
+            var largest: usize = 0;
+            var side: usize = 0;
+            for (params) |*p| if (p.inner()) {
+                largest = @max(largest, p.w.len);
+                side = @max(side, @min(p.rows, p.cols));
+            };
+            r.muon = try .init(&r.memory, largest, side);
         }
         r.header = try r.memory.take(u8, 4096 + params.len * 300);
         const room = try rows.Room.init(&r.memory, most);
@@ -680,7 +719,7 @@ pub const Run = struct {
                             .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
                         };
                         const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
-                        if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else x.update(r.pool, p.w, p.g, &how, i);
+                        if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else if (x.kind.turns()) x.updateMatrix(&r.muon, r.pool, p.w, p.g, p.rows, p.cols, &how, i) else x.update(r.pool, p.w, p.g, &how, i);
                     }
                     if (r.on_card) r.engine.renew() catch |e| return r.blame(e) else m.renew();
                 },
@@ -703,6 +742,7 @@ pub const Run = struct {
                 if (s.prefer != null) try r.metrics(step);
                 if (s.grpo) |g| try r.tell(step, each_step * g.each);
             }
+            if (r.saver.ready()) try r.settle();
             if (r.look() != .go_on) break;
             if (evaluate > 0 and (step % evaluate == 0 or step == total)) {
                 r.phase("evaluating", "");
@@ -726,7 +766,7 @@ pub const Run = struct {
                 r.phase("training", "");
             }
             if (s.save_every > 0 and step % s.save_every == 0) {
-                try r.save();
+                try r.save(s.aside);
                 saved = step;
                 r.phase("training", "");
             }
@@ -758,6 +798,10 @@ pub const Run = struct {
         }
         try r.engine.init(&r.memory, m, plan);
         const e = &r.engine;
+        if (s.states_away == .yes or s.states_away == .short and e.d.used > room) {
+            try e.putStatesAway();
+            r.log("info", "The optimizer's memories wait in RAM ({d} MB)", .{e.state_bytes >> 20});
+        }
         const whole_run = e.d.used;
         if (s.recompute == .ram and e.d.used > room) try e.putInputsAway();
         if (s.offload == .count) try e.putAway(@intCast(@min(s.offload_layers, m.shape.layers)));
@@ -784,7 +828,7 @@ pub const Run = struct {
                 ram = x;
                 r.memory.limit -= bytes;
             } else ram = try r.memory.take(u8, bytes);
-            if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, bytes >> 20, whole_run >> 20, room >> 20 });
+            if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, e.plan.away * e.layer_bytes >> 20, whole_run >> 20, room >> 20 });
             if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
         }
         const device = r.card.load(e.d.used) catch {
@@ -1090,29 +1134,41 @@ pub const Run = struct {
         }
         r.pieces = all[0..n];
     }
-    fn save(r: *Run) Error!void {
-        r.phase("saving", "Writing a checkpoint");
+    /// `aside`: it is written while the training goes on.
+    fn save(r: *Run, aside: bool) Error!void {
+        try r.settle();
+        if (!aside) r.phase("saving", "Writing a checkpoint");
         if (r.on_card) r.engine.pull(r.states) catch |e| return r.blame(e);
         var b: [4096]u8 = undefined;
         const all = try r.path(&b, "checkpoints");
         if (!files.exists(all) and !files.makeFolder(all)) return error.FolderProblem;
-        var need: u64 = 1 << 20;
-        for (r.pieces) |p| need += p.len;
         var name: [40]u8 = undefined;
         var c: [4096]u8 = undefined;
         const real = try r.path(&c, std.fmt.bufPrint(&name, "checkpoints/{d}", .{r.head.step}) catch unreachable);
-        var f: files.Folder = .{};
-        try f.begin(real, need);
-        errdefer f.drop();
         const parts = try r.constPieces();
-        try checkpoint.save(&f, r.head, parts);
-        try f.finish();
-        r.say("{{\"type\":\"checkpoint\",\"step\":{d},\"path\":\"checkpoints/{d}\",\"loss\":{f},\"bytes\":{d}}}", .{ r.head.step, r.head.step, Number{ .x = r.last_loss }, f.bytes });
+        if (aside) {
+            if (r.saver.start(real, r.head, r.last_loss, parts, r.memory.limit -| r.memory.used)) return;
+            r.log("info", "There is no RAM for a copy of the checkpoint: the training waits while it is written", .{});
+        }
+        try r.wrote(r.head.step, r.last_loss, try checkpoint.write(real, r.head, parts));
+    }
+    /// Waits for a checkpoint that is still being written.
+    fn settle(r: *Run) Error!void {
+        if (!r.saver.busy) return;
+        const bytes = try r.saver.finish();
+        try r.wrote(r.saver.head.step, r.saver.loss, bytes);
+    }
+    /// A checkpoint is whole: says so, and older ones go.
+    fn wrote(r: *Run, step: u64, loss: f64, bytes: u64) Error!void {
+        r.say("{{\"type\":\"checkpoint\",\"step\":{d},\"path\":\"checkpoints/{d}\",\"loss\":{f},\"bytes\":{d}}}", .{ step, step, Number{ .x = loss }, bytes });
         if (r.s.keep == 0) return;
+        var b: [4096]u8 = undefined;
+        var c: [4096]u8 = undefined;
+        var name: [40]u8 = undefined;
         var list: [1024]u64 = undefined;
-        const steps = files.steps(all, &list);
+        const steps = files.steps(try r.path(&b, "checkpoints"), &list);
         if (steps.len > r.s.keep) for (steps[0 .. steps.len - r.s.keep]) |old| {
-            if (old == r.head.step) continue;
+            if (old == step) continue;
             files.removeFolder(try r.path(&c, std.fmt.bufPrint(&name, "checkpoints/{d}", .{old}) catch unreachable)) catch {
                 r.log("warning", "The checkpoint of step {d} could not be deleted", .{old});
                 continue;
@@ -1126,7 +1182,8 @@ pub const Run = struct {
     }
     fn finish(r: *Run, saved: ?u64) Error!void {
         if (r.head.step == 0) return r.bye();
-        if (saved != r.head.step) try r.save();
+        try r.settle();
+        if (saved != r.head.step) try r.save(false);
         if (r.best.len > 0 and r.head.best < std.math.inf(f64)) for (r.best, r.loaded.model.params) |x, *p| @memcpy(p.w, x);
         r.phase("saving", "Writing the result");
         try r.result();

@@ -31,6 +31,8 @@ pub const Team = enum {
     words,
     choose,
     adam8,
+    lion8,
+    moment8,
 };
 pub fn words(comptime k: Team) usize {
     return switch (k) {
@@ -39,7 +41,7 @@ pub fn words(comptime k: Team) usize {
         .attend_128 => 128 * (128 + 8),
         .queries_back_64, .keys_back_64 => 160 * (64 + 8) + 64,
         .queries_back_128, .keys_back_128 => 160 * (128 + 8) + 64,
-        .recall, .words, .choose, .adam8 => 16,
+        .recall, .words, .choose, .adam8, .lion8, .moment8 => 16,
     };
 }
 pub inline fn body(comptime k: Team, t: u32, group: u32, a: Args, s: Shared) void {
@@ -57,7 +59,9 @@ pub inline fn body(comptime k: Team, t: u32, group: u32, a: Args, s: Shared) voi
         .recall => recall(t, group, &a, s),
         .words => wordLoss(t, group, &a, s),
         .choose => choose(t, group, &a, s),
-        .adam8 => adam8(t, group, &a, s),
+        .adam8 => inEight(.adam, t, group, &a, s),
+        .lion8 => inEight(.lion, t, group, &a, s),
+        .moment8 => inEight(.muon, t, group, &a, s),
     }
 }
 
@@ -669,10 +673,11 @@ inline fn direction(c: u32) f32 {
 inline fn size(c: u32) f32 {
     return codes.size(@intCast(c));
 }
-/// A step of AdamW for 256 numbers, as optimizer.sig makes it.
+/// A step of AdamW or Lion for 256 numbers, as optimizer.sig makes it, or
+/// kernels.moment for Muon. Only AdamW has v.
 /// p: w, g, m, v, scales of m, of v. n: numbers, key (low, high).
 /// f: as kernels.adam.
-inline fn adam8(t: u32, group: u32, a: *const Args, s: Shared) void {
+inline fn inEight(comptime way: enum { adam, lion, muon }, t: u32, group: u32, a: *const Args, s: Shared) void {
     var m: [2]f32 = .{ 0, 0 };
     var v: [2]f32 = .{ 0, 0 };
     const first = group * codes.block + t;
@@ -682,15 +687,21 @@ inline fn adam8(t: u32, group: u32, a: *const Args, s: Shared) void {
         const k = first + i * threads;
         if (k < a.n[0]) {
             m[i] = codes.direction(at(i8, a.p[2])[k]) * ms.*;
-            v[i] = codes.size(at(u8, a.p[3])[k]) * vs.*;
-            kernels.adamOne(&at(f32, a.p[0])[k], at(f32, a.p[1])[k], a, &m[i], &v[i]);
+            if (way == .adam) v[i] = codes.size(at(u8, a.p[3])[k]) * vs.*;
+            const w = &at(f32, a.p[0])[k];
+            const g = &at(f32, a.p[1])[k];
+            switch (way) {
+                .adam => kernels.adamOne(w, g.*, a, &m[i], &v[i]),
+                .lion => kernels.lionOne(w, g.*, a, &m[i]),
+                .muon => kernels.momentOne(g, a, &m[i]),
+            }
         }
     }
     const m_top = codes.above(together(.most, @max(@abs(m[0]), @abs(m[1])), t, s, 0));
-    const v_top = codes.above(together(.most, @max(v[0], v[1]), t, s, 0));
+    const v_top = if (way != .adam) 1 else codes.above(together(.most, @max(v[0], v[1]), t, s, 0));
     if (t == 0) {
         ms.* = m_top;
-        vs.* = v_top;
+        if (way == .adam) vs.* = v_top;
     }
     inline for (range(2)) |i| {
         const k = first + i * threads;
@@ -698,7 +709,7 @@ inline fn adam8(t: u32, group: u32, a: *const Args, s: Shared) void {
             const chance = random.mix(a.n[1] | @as(u64, a.n[2]) << 32, k);
             const c: i8 = @intCast(codes.pick(@abs(m[i]) / m_top, 127, direction, @truncate(chance)));
             at(i8, a.p[2])[k] = if (m[i] < 0) -c else c;
-            at(u8, a.p[3])[k] = @intCast(codes.pick(v[i] / v_top, 255, size, @truncate(chance >> 32)));
+            if (way == .adam) at(u8, a.p[3])[k] = @intCast(codes.pick(v[i] / v_top, 255, size, @truncate(chance >> 32)));
         }
     }
 }

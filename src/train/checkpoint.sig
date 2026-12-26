@@ -43,6 +43,19 @@ const Counted = struct {
     }
 };
 
+/// Writes a whole checkpoint: the folder `real` is there only when it is good.
+/// The bytes that were written.
+pub fn write(real: []const u8, head: Head, pieces: []const []const u8) Error!u64 {
+    var need: u64 = 1 << 20;
+    for (pieces) |p| need += p.len;
+    var f: files.Folder = .{};
+    try f.begin(real, need);
+    errdefer f.drop();
+    try save(&f, head, pieces);
+    try f.finish();
+    return f.bytes;
+}
+
 /// Writes the state into a folder that is not whole yet.
 pub fn save(folder: *files.Folder, head: Head, pieces: []const []const u8) Error!void {
     std.debug.assert(pieces.len <= most_pieces);

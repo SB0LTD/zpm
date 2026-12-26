@@ -619,6 +619,7 @@ pub const Loaded = struct {
             const at = try l.param(if (l.want.adapter == null) which else name(&b, "base_model.model.{s}", .{which}), rows, cols);
             const own = if (l.want.earlier) |e| try l.view(&e.weights, l.params[at].name, rows, cols, 2) else from;
             l.pool.each(rows, &Copy{ .from = own, .cols = cols, .to = l.params[at].w });
+            l.params[at].words = std.mem.indexOf(u8, which, "layers.") == null;
             if (std.mem.eql(u8, which, "model.embed_tokens.weight")) l.params[at].group = .table;
             return .{ .param = at };
         }
