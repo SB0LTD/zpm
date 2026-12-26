@@ -33298,8 +33298,10 @@ pub fn Database(comptime config: Config) type {
             return size_block + sizeBlocks(rows * (16 + 8 * @as(u64, keys)));
         }
 
-        /// pg_relation_filenode / RelidByRelfilenumber: a relation with
-        /// storage keeps its OID as its file number (pg_class.relfilenode).
+        /// pg_relation_filenode / RelidByRelfilenumber: the file number of
+        /// the relation `oid`, or the relation of file number `oid`. A
+        /// relation with storage has its OID as its file number until
+        /// ALTER TABLE rewrites it (pg_class.relfilenode).
         fn relationFilenode(self: *const Self, kind: value_module.SizeKind, oid: u32) ?i64 {
             if (toast.derived(oid)) {
                 var name: Name = .{};
@@ -33316,7 +33318,12 @@ pub fn Database(comptime config: Config) type {
                 }
                 const table = &self.tables[found.slot];
                 const stored = table.relkind == 'r' or table.relkind == 'm';
-                if (table.oid != oid) {
+                const number = if (stored) fileNumber(table.oid, self.rel_options.find(table.oid)) else table.oid;
+                if (oid == if (hidden) number else table.oid) {
+                    if (!stored or (hidden and self.temporaryNamespace(table.namespace))) return null;
+                    return if (hidden) table.oid else number;
+                }
+                {
                     var entries = IndexEntries.init(table);
                     while (entries.next()) |entry| {
                         if (entry.oid == oid) break;
@@ -33326,6 +33333,7 @@ pub fn Database(comptime config: Config) type {
                 return oid;
             }
             // A system catalog's file is its own too.
+            if (oid >= change_log.first_oid) return null;
             return if (relationVisible(@constCast(self), oid) != null) oid else null;
         }
 
@@ -33701,6 +33709,8 @@ pub fn Database(comptime config: Config) type {
             toast: u32 = 0,
             /// relpages and reltuples of a table (activity.RelationSize).
             size: activity.RelationSize = .{},
+            /// relfilenode (0: the OID).
+            file_number: u32 = 0,
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
@@ -33726,10 +33736,11 @@ pub fn Database(comptime config: Config) type {
                 intCell(switch (kind) { 'i' => if (access == catalog_module.hash_access_method) 6 else 1, 'S' => 1, else => properties.size.pages }),
                 .{ .float4 = switch (kind) { 'i' => 0, 'S' => 1, else => properties.size.tuples } },
                 intCell(0), intCell(0), intCell(0), intCell(0),
-                // relfilenode: a relation with storage keeps its own OID as
-                // its file number; views, partitioned tables and indexes
-                // and composite types have none.
-                intCell(switch (kind) { 'r', 'i', 'S', 'm', 't' => oid, else => 0 }),
+                // relfilenode: a relation with storage has its own OID as
+                // its file number until ALTER TABLE rewrites it; views,
+                // partitioned tables and indexes and composite types have
+                // none.
+                intCell(switch (kind) { 'r', 'i', 'S', 'm', 't' => if (properties.file_number != 0) properties.file_number else oid, else => 0 }),
                 properties.acl, properties.reloptions,
             });
         }
@@ -33803,6 +33814,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool, values: ?*types.ValueBytes) Error!ClassProperties {
+            const settings = self.rel_options.find(table.oid);
             var properties: ClassProperties = .{
                 .has_index = S.keyed(table) or table.index_count != 0,
                 .has_rule = table.relkind == 'v' or table.relkind == 'm',
@@ -33815,13 +33827,14 @@ pub fn Database(comptime config: Config) type {
                 .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
                 .temporary = self.temporaryNamespace(table.namespace),
                 .unlogged = self.unloggedTable(table.oid),
-                .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
+                .replica = if (rel_settings.find(settings, rel_settings.replica_key)) |value| value[0] else 0,
+                .file_number = fileNumber(table.oid, settings),
                 .of_type = self.typedTableType(table.oid),
                 .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
                 .access = self.relationAccessMethod(table.oid),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
-            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
+            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (settings.len != 0) properties.reloptions = try self.tableOptionsCell(table);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,
@@ -39866,7 +39879,8 @@ pub fn Database(comptime config: Config) type {
             }
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
-            if (alter.command == .alter_table or alter.command == .alter_materialized_view) try self.tableRewriteEvent(slot, alter, source, snap);
+            const rewrite_reason = if (alter.command == .alter_table or alter.command == .alter_materialized_view) self.tableRewriteReason(alter, source) else 0;
+            if (rewrite_reason != 0) try self.tableRewriteEvent(slot, alter, source, rewrite_reason, snap);
             var primary = false;
             for (alter.columns[0..alter.count]) |*column| primary = primary or column.primary_key;
             for (alter.constraints[0..alter.constraint_count]) |*constraint| primary = primary or constraint.kind == .primary;
@@ -40079,7 +40093,7 @@ pub fn Database(comptime config: Config) type {
                 .rewritten = rewritten,
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
-            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (rewrite_reason != 0) try self.recordRewrite(index, source.oid, alter) else if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -40172,6 +40186,38 @@ pub fn Database(comptime config: Config) type {
             }
             try self.rel_options.set(oid, bytes, self.liveTables());
             self.syncHeapLayout(oid);
+        }
+
+        /// The settings of an ALTER that rewrote the table's rows: with a
+        /// new file number (pg_class.relfilenode). The number stays as it
+        /// was when the list is full, or when half of the pool's entries
+        /// are taken and the table has none: settings a statement asks for
+        /// come first.
+        noinline fn recordRewrite(self: *Self, copy_slot: usize, oid: u32, alter: *const B.AlterTable) Error!void {
+            const current = self.rel_options.find(oid);
+            const list = if (alter.settings) alter.extras.reloptions.slice() else current;
+            if (current.len == 0 and list.len == 0) {
+                var taken: usize = 0;
+                const live = self.liveTables();
+                for (self.rel_options.oids) |held| taken += @intFromBool(held != 0 and live.has(held));
+                if (taken >= S.rel_option_tables / 2) return;
+            }
+            var bytes: [S.reloptions_capacity]u8 = undefined;
+            var builder: rel_settings.Builder = .{ .out = &bytes };
+            var digits: [16]u8 = undefined;
+            const number = std.fmt.bufPrint(&digits, "{d}", .{change_log.first_oid + self.oid_counter}) catch unreachable;
+            rel_settings.put(list, rel_settings.file_number_key, number, &builder) catch {
+                if (alter.settings) try self.recordSettings(copy_slot, oid, list);
+                return;
+            };
+            _ = try self.takeOid();
+            try self.recordSettings(copy_slot, oid, builder.slice());
+        }
+
+        /// pg_class.relfilenode of a table with storage and these settings.
+        fn fileNumber(oid: u32, settings: []const u8) u32 {
+            const digits = rel_settings.find(settings, rel_settings.file_number_key) orelse return oid;
+            return std.fmt.parseInt(u32, digits, 10) catch oid;
         }
 
         /// Table.heap_layout's fillfactor from the table's reloptions (the
@@ -44438,6 +44484,8 @@ pub fn Database(comptime config: Config) type {
             /// The file's encoding (catalog.encoding_names; UTF8 unless
             /// ENCODING names another).
             encoding: u8 = 6,
+            /// ENCODING was given (else the file is in the client's).
+            encoding_set: bool = false,
 
             pub fn nullString(self: *const CopyOptions) []const u8 {
                 return self.null_bytes[0..self.null_len];
@@ -44695,6 +44743,7 @@ pub fn Database(comptime config: Config) type {
             if (given.reject_limit_set and given.on_error != .ignore) return self.raiseWith(error.InvalidParameterValue).message("COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE", .{}).raise();
             out.reject_limit = if (given.reject_limit_set) given.reject_limit else 0;
             out.verbosity = if (given.log_verbosity == .unset) .default else given.log_verbosity;
+            out.encoding_set = given.encoding_set;
             if (given.encoding_set) out.encoding = catalog_module.encodingId(given.encoding.slice()) orelse 6;
             return out;
         }
@@ -46456,6 +46505,7 @@ pub fn Database(comptime config: Config) type {
                         for (alter.rewritten[0..table.column_count]) |flag| rewrite = rewrite or flag;
                         if (rewrite) {
                             try self.encodeRewrite(writer, slot, entry.table, entry.new);
+                            try C.encodeTableOptions(writer, table, self.rel_options.find(table.oid));
                             continue;
                         }
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
@@ -56568,17 +56618,16 @@ pub fn Database(comptime config: Config) type {
             return self.typeChangeRewrites(old.data_type, old.typmod, to, to_mod);
         }
 
-        /// table_rewrite before ALTER TABLE rewrites a table's rows
-        /// (reason AT_REWRITE_DEFAULT_VAL = 2, AT_REWRITE_COLUMN_REWRITE =
-        /// 4), when some table_rewrite
-        /// trigger exists.
-        noinline fn tableRewriteEvent(self: *Self, slot: u16, alter: *const B.AlterTable, source: *const S.Table, snap: Snapshot) Error!void {
-            if (self.dialect != .postgres) return;
-            const any = for (&self.catalog_objects.items) |*o| {
-                if (o.used and o.kind == .event_trigger and ET.flagsEvent(o.flags) == .table_rewrite) break true;
-            } else false;
-            if (!any) return;
+        /// Why ALTER TABLE rewrites a table's rows (AlteredTableInfo.rewrite:
+        /// AT_REWRITE_DEFAULT_VAL = 2, AT_REWRITE_COLUMN_REWRITE = 4,
+        /// AT_REWRITE_ACCESS_METHOD = 8); 0: it does not.
+        noinline fn tableRewriteReason(self: *Self, alter: *const B.AlterTable, source: *const S.Table) i32 {
+            if (self.dialect != .postgres) return 0;
+            // ATRewriteTables passes relations without storage by.
+            if (source.relkind != 'r' and source.relkind != 'm') return 0;
             var reason: i32 = 0;
+            // An added identity column's nextval is volatile.
+            if (alter.identity_fill != null) reason |= 2;
             for (alter.rewrites[0..alter.count], 0..) |id, column| {
                 if (id == ast.none) continue;
                 const origin = alter.sources[column];
@@ -56603,13 +56652,21 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
-            // Another access method (AT_REWRITE_ACCESS_METHOD): 8. A
-            // partitioned table has no rows to rewrite.
-            if (alter.settings and source.relkind != 'p') {
+            // Another access method (AT_REWRITE_ACCESS_METHOD): 8.
+            if (alter.settings) {
                 const method = if (rel_settings.find(alter.extras.reloptions.slice(), rel_settings.access_method_key)) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                 if (method != self.relationAccessMethod(source.oid)) reason |= 8;
             }
-            if (reason == 0) return;
+            return reason;
+        }
+
+        /// table_rewrite before ALTER TABLE rewrites a table's rows, when
+        /// some table_rewrite trigger exists.
+        noinline fn tableRewriteEvent(self: *Self, slot: u16, alter: *const B.AlterTable, source: *const S.Table, reason: i32, snap: Snapshot) Error!void {
+            const any = for (&self.catalog_objects.items) |*o| {
+                if (o.used and o.kind == .event_trigger and ET.flagsEvent(o.flags) == .table_rewrite) break true;
+            } else false;
+            if (!any) return;
             const tag: []const u8 = if (alter.command == .alter_materialized_view) "ALTER MATERIALIZED VIEW" else "ALTER TABLE";
             var state: EventState = .{ .event = .table_rewrite, .tag = tag, .before = snap, .after = snap, .rewrite_oid = source.oid, .rewrite_reason = reason };
             try self.fireEventTriggers(slot, .table_rewrite, tag, snap, &state);

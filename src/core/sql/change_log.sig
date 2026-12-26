@@ -102,12 +102,15 @@
 //!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
 //!                     schema where its name is free, and so may one of a
 //!                     plain table (ALTER TABLE SET SCHEMA, round 16: records
-//!                     older replicas refused); 126 stays reserved.
+//!                     older replicas refused) or foreign table (round 22); 126 stays reserved.
 //!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
 //!                     the table's storage parameters ("name=value" items,
 //!                     each ended by a zero byte), written after the
 //!                     definition of a table created WITH (...). Tables
-//!                     without them keep their records byte for byte.
+//!                     without them keep their records byte for byte. Since
+//!                     round 22 also after the rows of an op 105, whose table
+//!                     has the settings of its rewrite ("\x01n=<number>", the
+//!                     new file number, among them): strictly additive.
 //!    166 rename_sequence (regression security lane, round 12): oid u32 and
 //!                     the new name (len u8 + bytes), written after the op 14
 //!                     record of a sequence renamed (ALTER SEQUENCE / ALTER
@@ -883,17 +886,21 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, table.view_flags);
                 return;
             }
-            if (table.relkind != 'v' and reloptions.len != 0) {
-                try writer.op(.table_options);
-                try writer.int(u32, table.oid);
-                try writer.int(u8, @intCast(reloptions.len));
-                for (reloptions) |byte| try writer.int(u8, byte);
-                return;
-            }
+            if (table.relkind != 'v' and reloptions.len != 0) return encodeTableOptions(writer, table, reloptions);
             if (table.relkind != 'v' or table.check_option == 0) return;
             try writer.op(.view_check_option);
             try writer.int(u32, table.oid);
             try writer.int(u8, table.check_option);
+        }
+
+        /// Op 157: a table's storage parameters and settings (none: no op).
+        /// Also written after the rows of an op 105 (round 22).
+        pub fn encodeTableOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
+            if (reloptions.len == 0) return;
+            try writer.op(.table_options);
+            try writer.int(u32, table.oid);
+            try writer.int(u8, @intCast(reloptions.len));
+            for (reloptions) |byte| try writer.int(u8, byte);
         }
 
         /// Name, format version, columns and (version 2) namespace and
@@ -3655,7 +3662,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // another live schema where its name is free.
                         // ALTER TABLE SET SCHEMA of a plain table (round 16,
                         // ddl lane) the same way.
-                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r') and definition.extras.relkind == vt.relkind) {
+                        if (definition.namespace != vt.namespace and (vt.relkind == 'v' or vt.relkind == 'r' or vt.relkind == 'f') and definition.extras.relkind == vt.relkind) {
                             if (!knownNamespace(scratch, definition.namespace) or nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
                             vt.namespace = definition.namespace;
                         }
@@ -4364,7 +4371,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             table.primary_constraint_oid = definition.primary_constraint_oid;
             table.primary_index_oid = definition.primary_index_oid;
             // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
-            if (table.relkind == 'v' or table.relkind == 'r') table.namespace = definition.namespace;
+            if (table.relkind == 'v' or table.relkind == 'r' or table.relkind == 'f') table.namespace = definition.namespace;
             db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
             S.rebuildCommitted(table, csn);
             try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);

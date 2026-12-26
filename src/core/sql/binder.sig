@@ -1070,7 +1070,7 @@ pub fn Binder(comptime config: types.Config) type {
             control: ast.Control,
             truncate: Truncate,
             alter_table: *AlterTable,
-            legacy_attribute_options: struct { table: usize, validation: ?Error },
+            legacy_attribute_options: struct { table: usize, validation: ?Error, foreign: bool = false },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
             drop_schema: DropSchema,
@@ -1147,6 +1147,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// a new index has OID 0 until the statement assigns one).
             extras: S.Extras = .{},
             command: types.CommandTag = .alter_table,
+            /// Written ALTER FOREIGN TABLE (its command tag).
+            foreign: bool = false,
             /// CREATE UNIQUE INDEX: existing rows are checked for this index.
             check_index: ?usize = null,
             /// How many indexes at the end of `extras.indexes` this
@@ -2697,8 +2699,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .update => .update,
                 .delete => .delete,
                 .truncate => .truncate,
-                .alter_table => |alter| alter.command,
-            .legacy_attribute_options => .alter_table,
+                .alter_table => |alter| if (alter.foreign) .alter_foreign_table else alter.command,
+            .legacy_attribute_options => |options| if (options.foreign) .alter_foreign_table else .alter_table,
                 .alter_sequence => .alter_sequence,
                 .create_schema => .create_schema,
                 .drop_schema => .drop_schema,
@@ -28879,6 +28881,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
                 return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+            // Without storage there are no values to compute.
+            if (entry.relkind == 'f' and change.using.len != 0)
+                return fail(context, error.WrongObjectType).message("\"{s}\" is not a table", .{entry.name.slice()}).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot alter type of a column used by a generated column" (0A000).
@@ -29587,7 +29592,7 @@ pub fn Binder(comptime config: types.Config) type {
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                    if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
+                    if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else if (alter.foreign) .alter_foreign_table else .alter_table }; return; }
                     return described;
                 }
                 return err;
@@ -29616,9 +29621,11 @@ pub fn Binder(comptime config: types.Config) type {
                     else => {},
                 };
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
+                if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else if (alter.foreign) .alter_foreign_table else .alter_table }; return; }
                 return described;
             };
+            // RangeVarCallbackForAlterRelation.
+            if (alter.foreign and found.kind != 'f') return fail(context, error.WrongObjectType).message("\"{s}\" is not a foreign table", .{wanted.slice()}).raise();
             // ALTER TABLE seq RENAME TO name: RenameRelation takes any
             // relation kind ALTER TABLE names (a sequence included).
             if (found.kind == 'S' and context.family_target == null and !alter.view and !alter.index and alter.actions.len == 1) switch (context.pool.actionsOf(alter.actions)[0]) {
@@ -29654,6 +29661,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (refused) |text| return (if (action.* == .alter_type) failAt(context, error.WrongObjectType, identStart(action.alter_type.column)) else fail(context, error.WrongObjectType)).message("{s}", .{text}).raise();
                 }
             };
+            if (kind == 'f') try foreignActions(context, alter, &context.tables[index]);
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                 .attach_partition => |*attach| return bindAttach(context, index, attach.table, &alter.attach_bound, bound),
                 .detach_partition => |*detach| return bindDetach(context, index, detach, bound),
@@ -29757,7 +29765,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     break :blk null;
                 };
-                { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation } }; return; }
+                { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation, .foreign = alter.foreign } }; return; }
             }
             // ALTER MATERIALIZED VIEW: RENAME, RENAME COLUMN and SET SCHEMA.
             if (alter.materialized) {
@@ -29770,10 +29778,10 @@ pub fn Binder(comptime config: types.Config) type {
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 // AlterTableNamespace moves the table's owned sequences
                 // too (Database.moveOwnedSequences, round 16).
-                .set_schema => |ident| if (kind != 'r' or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
+                .set_schema => |ident| if ((kind != 'r' and kind != 'f') or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
                     // The table's own schema: nothing moves (a no-op).
                     const same = if (specifiedNamespace(context, ident)) |target| target == context.tables[index].namespace else |_| false;
-                    if (kind != 'r' or !same) return error.UnsupportedStatement;
+                    if ((kind != 'r' and kind != 'f') or !same) return error.UnsupportedStatement;
                 },
                 .view_options => return error.WrongObjectType,
                 else => {},
@@ -29789,14 +29797,15 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), keyed.name.slice() }).raise();
             };
             if (kind == 'p' and alter.only and context.family_target == null) try onlyPrimaryChildren(context, alter, index);
-            if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
+            if (kind != 'r' and kind != 'f' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
-            if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
+            if (entry.relkind != 'r' and entry.relkind != 'f' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
             for (entry.columns[0..entry.column_count]) |column| if (column.default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
+            out.foreign = alter.foreign;
             out.sets_defaults = sets_defaults;
             // Inheritance and partition definitions keep their column lists:
             // ADD COLUMN and RENAME COLUMN on a family root recurse into
@@ -31298,6 +31307,41 @@ pub fn Binder(comptime config: types.Config) type {
                 .exclusion => return foreignConstraint(context, "exclusion"),
                 .foreign => return foreignConstraint(context, "foreign key"),
             };
+        }
+
+        /// ATSimplePermissions for a foreign table: the actions it does not
+        /// take (42809), and the constraints it cannot have (0A000).
+        noinline fn foreignActions(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table) Error!void {
+            for (context.pool.actionsOf(alter.actions)) |*action| {
+                const refused: []const u8 = switch (action.*) {
+                    .add_constraint => |constraint_index| switch (alter.constraints[constraint_index].kind) {
+                        .check => continue,
+                        .primary => return foreignConstraint(context, "primary key"),
+                        .unique => return foreignConstraint(context, "unique"),
+                        .exclusion => return foreignConstraint(context, "exclusion"),
+                        .foreign => return foreignConstraint(context, "foreign key"),
+                    },
+                    .add_column => |*added| if (added.column.primary_key) return foreignConstraint(context, "primary key") else continue,
+                    .alter_enforced, .alter_deferrable, .alter_inherit => "ALTER CONSTRAINT",
+                    .column_option => |*option| switch (option.option) {
+                        .compression_pglz, .compression_lz4, .compression_default => "ALTER COLUMN ... SET COMPRESSION",
+                        else => continue,
+                    },
+                    .set_persistence => |unlogged| if (unlogged) "SET UNLOGGED" else "SET LOGGED",
+                    .table_options => |options| if (options.reset) "RESET" else "SET",
+                    .cluster_on => "CLUSTER ON",
+                    .without_cluster => "SET WITHOUT CLUSTER",
+                    .set_access_method => "SET ACCESS METHOD",
+                    .replica_identity => "REPLICA IDENTITY",
+                    .attach_partition => "ATTACH PARTITION",
+                    .detach_partition => |detach| if (detach.finalize) "DETACH PARTITION ... FINALIZE" else "DETACH PARTITION",
+                    .of_type => "OF",
+                    .not_of => "NOT OF",
+                    else => continue,
+                };
+                return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ refused, entry.name.slice() })
+                    .detail("This operation is not supported for foreign tables.", .{}).raise();
+            }
         }
 
         fn foreignConstraint(context: *const Context, comptime noun: []const u8) Error {

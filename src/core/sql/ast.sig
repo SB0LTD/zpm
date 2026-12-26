@@ -2393,6 +2393,8 @@ pub fn Ast(comptime config: types.Config) type {
             materialized: bool = false,
             /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
             index: bool = false,
+            /// ALTER FOREIGN TABLE: a foreign table.
+            foreign: bool = false,
             table: TableRef = .{},
             /// Pool.actionsOf.
             actions: Run = .{},

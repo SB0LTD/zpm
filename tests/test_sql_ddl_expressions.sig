@@ -348,6 +348,31 @@ fn relationFiles() !void {
     try statement(slot, "CREATE TEMP TABLE relation_filenode_check (c1 int)");
     try same(try rows(slot, "SELECT relpersistence::text, pg_filenode_relation(reltablespace, pg_relation_filenode(oid)) IS NULL FROM pg_class WHERE relname = 'relation_filenode_check'"), "t|t");
     db.abort(slot);
+    // A rewrite gives the table a new file number (fast_default.sql): a
+    // volatile DEFAULT and a changed type do, a constant DEFAULT does not.
+    try run("CREATE TABLE seen (n oid)");
+    try run("INSERT INTO f VALUES (1), (2)");
+    try run("ALTER TABLE f ADD c float8 DEFAULT 0.5");
+    try both("SELECT relfilenode = oid FROM pg_class WHERE relname = 'f'", "t");
+    try run("ALTER TABLE f ADD d float8 DEFAULT random()");
+    const numbers = "SELECT relfilenode = oid, relfilenode = pg_relation_filenode(oid), pg_filenode_relation(0, relfilenode)::text, pg_filenode_relation(0, oid) IS NULL, reloptions IS NULL FROM pg_class WHERE relname = 'f'";
+    try both(numbers, "f|t|f|t|t");
+    try both("SELECT relfilenode = oid FROM pg_class WHERE relname = 'f_pkey'", "t");
+    try run("INSERT INTO seen SELECT relfilenode FROM pg_class WHERE relname = 'f'");
+    try run("ALTER TABLE f SET (fillfactor = 70)");
+    try run("ALTER TABLE f ADD e varchar(5)");
+    try run("ALTER TABLE f ALTER e TYPE varchar(9)");
+    try both("SELECT relfilenode = (SELECT n FROM seen), reloptions::text FROM pg_class WHERE relname = 'f'", "t|{fillfactor=70}");
+    const change = try db.begin();
+    try statement(change, "ALTER TABLE f ALTER e TYPE varchar(3)");
+    try same(try rows(change, "SELECT relfilenode = (SELECT n FROM seen) FROM pg_class WHERE relname = 'f'"), "f");
+    db.abort(change);
+    try both("SELECT relfilenode = (SELECT n FROM seen) FROM pg_class WHERE relname = 'f'", "t");
+    try run("ALTER TABLE f ALTER e TYPE varchar(3)");
+    try both("SELECT relfilenode = (SELECT n FROM seen), relfilenode = oid, reloptions::text FROM pg_class WHERE relname = 'f'", "f|f|{fillfactor=70}");
+    // No other object has the number.
+    try run("CREATE TABLE after_f (a int)");
+    try both("SELECT count(*) FROM pg_class c JOIN pg_class f ON f.relfilenode = c.oid WHERE f.relname = 'f'", "0");
 }
 
 fn errorPositions() !void {

@@ -2090,7 +2090,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 15 (security lane).
     load,
     // Round 21 (values lane).
-    create_foreign_table };
+    create_foreign_table,
+    // Round 22 (limits lane).
+    alter_foreign_table };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

@@ -786,6 +786,12 @@ fn copyTrigger() !void {
 }
 
 /// CREATE / DROP FOREIGN TABLE over a wrapper without a handler.
+fn refusedSaying(source: []const u8, expected: anyerror, message: []const u8, src: std.builtin.SourceLocation) !void {
+    try expectError(expected, db.execute(source, &result), src);
+    if (!std.mem.eql(u8, db.messages.text(.message), message)) std.debug.print("message: {s}\n", .{db.messages.text(.message)});
+    try check(std.mem.eql(u8, db.messages.text(.message), message), src);
+}
+
 fn foreignTables() !void {
     try logged("CREATE FOREIGN DATA WRAPPER fw");
     try logged("CREATE SERVER fs FOREIGN DATA WRAPPER fw");
@@ -817,6 +823,33 @@ fn foreignTables() !void {
         try expectError(expected, db.copyBuild(slot, source, &.{"1"}, &row), @src());
         db.abort(slot);
     }
+    // ALTER FOREIGN TABLE (foreign_data.sql, fast_default.sql).
+    try logged("CREATE FOREIGN TABLE fa (c1 INT NOT NULL) SERVER fs OPTIONS (quote '~')");
+    try logged("ALTER FOREIGN TABLE fa ADD COLUMN c8 INT DEFAULT 0, ADD COLUMN IF NOT EXISTS c1 INT");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER COLUMN c8 TYPE CHAR(10)");
+    try both("SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod) || ' ' || atthasmissing::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'fa'::regclass AND attnum > 0", "c1 integer false,c8 character(10) false", @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER c8 DROP DEFAULT, ALTER c1 DROP NOT NULL, ADD CONSTRAINT fa_c CHECK (c1 < 0)");
+    try logged("ALTER FOREIGN TABLE fa ALTER c1 SET STATISTICS 100");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER c1 SET (n_distinct = 100)");
+    try logged("ALTER FOREIGN TABLE fa RENAME COLUMN c1 TO c2");
+    try logged("CREATE SCHEMA fsch");
+    try logged("ALTER FOREIGN TABLE fa SET SCHEMA fsch");
+    try logged("ALTER FOREIGN TABLE fsch.fa RENAME TO fb");
+    try both("SELECT c.relkind || ',' || c.oid::regclass::text || ',' || relfilenode::text || ',' || ftoptions::text || ',' || (SELECT string_agg(attname || coalesce(attoptions::text, ''), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0) || ',' || (SELECT string_agg(conname || contype, ',') FROM pg_constraint WHERE conrelid = c.oid) FROM pg_class c JOIN pg_foreign_table ON ftrelid = c.oid WHERE relname = 'fb'", "f,fsch.fb,0,{quote=~},c2{n_distinct=100},c8,fa_cc", @src());
+    try logged("ALTER TABLE fsch.fb DROP COLUMN c8, DROP CONSTRAINT fa_c");
+    try check(result.command == .alter_table, @src());
+    try logged("ALTER FOREIGN TABLE IF EXISTS nosuch ADD COLUMN a INT");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("CREATE TABLE nf (a INT)");
+    try refusedSaying("ALTER FOREIGN TABLE nf ADD COLUMN zz INT", error.WrongObjectType, "\"nf\" is not a foreign table", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ALTER COLUMN c2 TYPE CHAR(10) USING '0'", error.WrongObjectType, "\"fb\" is not a table", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ADD PRIMARY KEY (c2)", error.UnsupportedStatement, "primary key constraints are not supported on foreign tables", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ALTER CONSTRAINT fa_c DEFERRABLE", error.WrongObjectType, "ALTER action ALTER CONSTRAINT cannot be performed on relation \"fb\"", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb SET UNLOGGED", error.WrongObjectType, "ALTER action SET UNLOGGED cannot be performed on relation \"fb\"", @src());
+    try logged("DROP FOREIGN TABLE fsch.fb");
+    try logged("DROP SCHEMA fsch");
     // The server's dependents: 2BP01, or dropped with CASCADE.
     try expectError(error.DependentObjects, db.execute("DROP SERVER fs", &result), @src());
     try expectError(error.DependentObjects, db.execute("DROP FOREIGN DATA WRAPPER fw", &result), @src());

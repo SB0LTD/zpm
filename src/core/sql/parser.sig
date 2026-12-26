@@ -1411,6 +1411,15 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("alter")) {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
+                // ALTER FOREIGN TABLE takes ALTER TABLE's forms.
+                if (self.rawWord("foreign") and (try self.peek()).isWord("TABLE")) {
+                    if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
+                    try self.advance();
+                    try self.advance();
+                    dest.* = .{ .alter_table = try self.alterTable() };
+                    dest.alter_table.foreign = true;
+                    return;
+                }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
                 // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
