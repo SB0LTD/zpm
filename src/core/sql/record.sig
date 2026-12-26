@@ -761,6 +761,37 @@ pub fn Records(comptime V: type) type {
             return 0;
         }
 
+        /// The order of a btree record_image_ops key: values are equal
+        /// exactly when record_image_eq says so. Fields order by their
+        /// stored bytes, a total order over every field type; nothing reads
+        /// such an index in order, so it need not be record_image_cmp's.
+        /// Trailing fields are treated as compare treats them.
+        pub fn imageKeyOrder(a: []const u8, b: []const u8) i8 {
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            var p: Field = .{};
+            var q: Field = .{};
+            while (x.index < x.total and y.index < y.total) {
+                _ = x.next(&p);
+                const from_x = x.last;
+                _ = y.next(&q);
+                const from_y = y.last;
+                const p_null = p.cell == .null_value;
+                const q_null = q.cell == .null_value;
+                if (p_null and q_null) continue;
+                if (p_null) return 1;
+                if (q_null) return -1;
+                if (p.data_type != q.data_type) return order64(@intFromEnum(p.data_type), @intFromEnum(q.data_type));
+                const order = orderBytes(a[from_x..x.at], b[from_y..y.at]);
+                if (order != 0) return order;
+            }
+            const longer = if (x.total > y.total) &x else &y;
+            while (longer.next(&p)) {
+                if (p.cell != .null_value) return if (x.total > y.total) -1 else 1;
+            }
+            return 0;
+        }
+
         fn order64(a: u64, b: u64) i8 {
             return if (a < b) -1 else if (a > b) 1 else 0;
         }

@@ -84,6 +84,11 @@ pub const Fn = enum(u8) {
     json_strip_nulls,
     // pg_column_size("any") -> int4 (jsontext lane): the datum's bytes.
     pg_column_size,
+    // pg_column_compression("any") -> text: the method a stored value is
+    // compressed with. Values are never compressed here, so NULL.
+    pg_column_compression,
+    // record_send(record) -> bytea (rowtypes.c; binary_send.sig).
+    record_send,
     // ts_headline([regconfig,] text | json | jsonb, tsquery [, text])
     // (jsontext lane; text_search_headline.sig).
     ts_headline,
@@ -219,6 +224,8 @@ const entries = [_]Entry{
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
     .{ .name = "pg_column_size", .f = .pg_column_size },
+    .{ .name = "pg_column_compression", .f = .pg_column_compression },
+    .{ .name = "record_send", .f = .record_send },
     .{ .name = "ts_headline", .f = .ts_headline },
     .{ .name = "ts_rewrite", .f = .ts_rewrite },
     .{ .name = "pg_notification_queue_usage", .f = .pg_notification_queue_usage },
@@ -337,7 +344,7 @@ pub fn volatility(f: Fn) u8 {
         .lost_column => 's',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
-        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
+        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size, .pg_column_compression, .record_send => 's',
         .ts_rewrite => 'v',
         .pg_notification_queue_usage, .pg_listening_channels, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
         .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
@@ -1482,6 +1489,44 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .integer = @intCast(payload + @as(usize, if (payload + 1 <= 127) 1 else 4)) };
         }
 
+        /// record_send: the number of columns, then each one's type OID,
+        /// length (-1: NULL) and binary form.
+        noinline fn recordSend(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const cell = try E.eval(ctx, n.b);
+            if (cell == .null_value) return .null_value;
+            const region = Io.spillRegion(ctx.session) orelse {
+                var buffer: [config.text_bytes]u8 = undefined;
+                const len = sendInto(ctx, &cell, &buffer) catch |err| return if (err == error.WorkspaceCapacity) error.TextCapacity else err;
+                var text: V.Text = .{ .len = len };
+                @memcpy(text.bytes[0..len], buffer[0..len]);
+                return .{ .bytea = text };
+            };
+            // The value itself lies below the region's used mark. The
+            // encoder may rebuild an older record in the region
+            // (currentRecord), so what it writes is held first.
+            const held = region.hold();
+            errdefer region.settle(held, 0);
+            const len = try sendInto(ctx, &cell, held);
+            if (len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (len > config.text_bytes) {
+                region.settle(held, len);
+                return .{ .bytea = V.Text.fromValueBytes(held[0..len]) };
+            }
+            var text: V.Text = .{ .len = len };
+            @memcpy(text.bytes[0..len], held[0..len]);
+            region.settle(held, 0);
+            return .{ .bytea = text };
+        }
+
+        fn sendInto(ctx: *const E.Context, cell: *const V.Cell, out: []u8) Error!usize {
+            return Io.Send.sendBinary(cell, .record, ctx.session, out) catch |err| switch (err) {
+                error.BufferTooSmall => error.WorkspaceCapacity,
+                error.UnsupportedBinaryType => error.UnsupportedStatement,
+                error.ProtocolViolation, error.InvalidBinaryRepresentation => error.InternalError,
+                else => |other| other,
+            };
+        }
+
         pub noinline fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
@@ -1543,6 +1588,11 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 },
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .pg_column_size => return columnSize(ctx, n),
+                .pg_column_compression => {
+                    _ = try E.eval(ctx, n.b);
+                    return .null_value;
+                },
+                .record_send => return recordSend(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),
                 .ts_rewrite => return rewriteCall(ctx, n),
                 .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine, .booland_statefunc, .boolor_statefunc => return aggregateSupport(ctx, n, f),

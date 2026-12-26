@@ -1011,6 +1011,11 @@ pub fn Parser(comptime config: types.Config) type {
         pub fn parseNestedWithDialect(source: []const u8, start: usize, pool: *Ast.Pool, dialect: types.Dialect) Error!Ast.Statement {
             var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len), .position = start, .dialect = dialect }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
             try self.advance();
+            return self.dataStatement();
+        }
+
+        /// INSERT, UPDATE, DELETE or MERGE, up to finish().
+        fn dataStatement(self: *Self) Error!Ast.Statement {
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
             if (try self.takeWord("DELETE")) return .{ .delete = try self.delete() };
@@ -1021,10 +1026,24 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// The data-modifying statement that is source[start..end], with the
+        /// WITH list before it if it has one (a statement of a SQL function's
+        /// body), parsed into the pool without resetting it; spans stay
+        /// absolute in `source`. The text was admitted when it was stored:
+        /// neither it nor its literals have a limit here.
+        pub fn parseStatementAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!Ast.Statement {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            if (!self.isWord("WITH")) return self.dataStatement();
+            var out: Ast.Statement = undefined;
+            try self.topQueryInto(&out);
+            return out;
+        }
+
         /// parseNested, with the WITH list before the statement if it has one
-        /// (a rule's action, a SQL function body's statement).
+        /// (a rule's action, a WITH entry of a deparsed statement).
         pub fn parseNestedStatement(source: []const u8, start: usize, pool: *Ast.Pool) Error!Ast.Statement {
-            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .position = start }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
+            var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len), .position = start }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
             try self.advance();
             if (!self.isWord("WITH")) return parseNested(source, start, pool);
             var out: Ast.Statement = undefined;

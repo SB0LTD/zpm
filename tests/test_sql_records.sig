@@ -583,6 +583,41 @@ fn recordOperators() !void {
     try sameState(&.{ "SELECT ROW(1.0,'a')::int_t *= ROW(1.00,'a')::int_t" });
 }
 
+// ---- record_image_ops indexes ----------------------------------------------
+
+fn imageIndex() !void {
+    try run("CREATE TYPE avg_rec AS (x NUMERIC)");
+    try run("CREATE TABLE opf (a avg_rec NOT NULL, b TEXT)");
+    // aggregates.sql: an index of record_image_ops admits keys equal only
+    // as records, so it proves no GROUP BY column redundant.
+    try run("CREATE UNIQUE INDEX opf_a ON opf (a record_image_ops)");
+    try run("INSERT INTO opf VALUES (ROW(1.0), 'X'), (ROW(1.00), 'Y')");
+    try expect("SELECT a, b FROM opf GROUP BY a, b ORDER BY b", "(1.0)|X;(1.00)|Y");
+    try expect("SELECT count(*) FROM (SELECT a FROM opf GROUP BY a) s", "1");
+    try rejects("INSERT INTO opf VALUES (ROW(1.0), 'Z')", error.PrimaryKeyViolation, "SELECT count(*) FROM opf", "2");
+    try rejects("UPDATE opf SET a = ROW(1.00)::avg_rec WHERE b = 'X'", error.PrimaryKeyViolation, "SELECT a FROM opf WHERE b = 'X'", "(1.0)");
+    try run("INSERT INTO opf VALUES (ROW(1.00), 'Z'), (ROW(1.000), 'Z') ON CONFLICT (a) DO NOTHING");
+    try expect("SELECT a FROM opf ORDER BY b", "(1.0);(1.00);(1.000)");
+    // Comparisons, ORDER BY and max keep record_ops' order: by bytes a
+    // smaller integer is not first.
+    try run("INSERT INTO opf VALUES (ROW(256), 'big'), (ROW(2), 'two'), (ROW(-1), 'neg')");
+    try expect("SELECT count(*) FROM opf WHERE a = ROW(1)::avg_rec", "3");
+    try expect("SELECT b FROM opf WHERE a > ROW(1)::avg_rec ORDER BY a", "two;big");
+    try expect("SELECT b FROM opf ORDER BY a LIMIT 1", "neg");
+    try expect("SELECT count(*) FROM opf x JOIN opf y ON y.a = x.a WHERE x.b = 'X'", "3");
+    try expect("SELECT pg_get_indexdef('opf_a'::regclass)", "CREATE UNIQUE INDEX opf_a ON public.opf USING btree (a record_image_ops)");
+    try expect("SELECT indclass::text, indoption::text FROM pg_index WHERE indexrelid = 'opf_a'::regclass", "10036|0");
+    try rejects("CREATE UNIQUE INDEX opf_b ON opf (a record_ops)", error.PrimaryKeyViolation, "SELECT count(*) FROM pg_class WHERE relname = 'opf_b'", "0");
+    try fails("CREATE INDEX opf_c ON opf (b record_image_ops)", error.TypeMismatch);
+    try fails("CREATE INDEX opf_c ON opf USING hash (a record_image_ops)", error.UndefinedObject);
+    // The replica has the same index: it refuses nothing the primary took.
+    try run("DELETE FROM opf WHERE b = 'X'");
+    try run("INSERT INTO opf VALUES (ROW(1.0), 'again')");
+    try sameState(&.{ "SELECT a, b FROM opf ORDER BY b", "SELECT pg_get_indexdef('opf_a'::regclass)" });
+    try run("DROP TABLE opf");
+    try run("DROP TYPE avg_rec");
+}
+
 // ---- limits and documented deviations --------------------------------------
 
 /// Records nest Config.record_depth (8) levels: deeper is 54001 where
@@ -844,6 +879,53 @@ fn alterTypes() !void {
     try sameState(&.{ "SELECT v, pg_typeof(v) FROM att", "SELECT ROW()::at4", "SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname" });
 }
 
+/// DROP ATTRIBUTE's dependents (alter_table.sql test_typex, PostgreSQL
+/// 18.7): expressions that select the attribute refuse the drop (2BP01, one
+/// DETAIL line each) or go with it under CASCADE. The others stay.
+fn attributeDependents() !void {
+    try run("CREATE TYPE adx AS (a INT, b TEXT, c INT)");
+    try run("CREATE TABLE adt(x INT, y adx CHECK ((y).a > 0), CONSTRAINT adt_b CHECK ((y).b <> 'no'))");
+    try run("INSERT INTO adt VALUES (1, ROW(1,'one',10))");
+    try fails("INSERT INTO adt VALUES (2, ROW(-1,'two',20))", error.CheckViolation);
+    var refused: DB.Result = .{};
+    if (db.execute("ALTER TYPE adx DROP ATTRIBUTE a", &refused)) |_| return error.RecordContractFailed else |err| {
+        try check(err == error.DependentObjects);
+        const report = db.errorReport(err).?;
+        try same(report.text(.message), "cannot drop column a of composite type adx because other objects depend on it");
+        try same(report.text(.detail), "constraint adt_y_check on table adt depends on column a of composite type adx");
+        try same(report.text(.hint), "Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    try expect("SELECT (y).a FROM adt", "1");
+    try run("ALTER TYPE adx DROP ATTRIBUTE a CASCADE");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'adt'::regclass", "adt_b");
+    try run("INSERT INTO adt VALUES (2, ROW('two',20))");
+    try fails("INSERT INTO adt VALUES (3, ROW('no',30))", error.CheckViolation);
+    try expect("SELECT x, y FROM adt ORDER BY x", "1|(one,10);2|(two,20)");
+    // A view and an inherited CHECK; two attributes dropped at once.
+    try run("CREATE TABLE adc () INHERITS (adt)");
+    try run("CREATE VIEW adv AS SELECT x, (y).c FROM adt");
+    try fails("ALTER TYPE adx DROP ATTRIBUTE c", error.DependentObjects);
+    try fails("ALTER TYPE adx DROP ATTRIBUTE b, DROP ATTRIBUTE c CASCADE", error.DependentObjects);
+    try expect("SELECT * FROM adv ORDER BY x", "1|10;2|20");
+    try run("ALTER TYPE adx ADD ATTRIBUTE d INT");
+    try run("ALTER TYPE adx DROP ATTRIBUTE b CASCADE, DROP ATTRIBUTE c CASCADE");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid IN ('adt'::regclass, 'adc'::regclass)", "0");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'adv'", "0");
+    try run("INSERT INTO adc VALUES (4, ROW(4))");
+    try expect("SELECT x, y FROM adt ORDER BY x", "1|();2|();4|(4)");
+    try sameState(&.{ "SELECT x, y FROM adt ORDER BY x", "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('adt'::regclass, 'adc'::regclass)", "SELECT count(*) FROM pg_class WHERE relname = 'adv'" });
+    try run("DROP TABLE adc, adt");
+    try run("DROP TYPE adx");
+    // A domain's CHECK goes with the attribute too; the domain stays.
+    try run("CREATE TYPE adx AS (r INT, i INT)");
+    try run("CREATE DOMAIN adom AS adx CONSTRAINT c1 CHECK ((VALUE).i > 0)");
+    try fails("ALTER TYPE adx DROP ATTRIBUTE r CASCADE, DROP ATTRIBUTE i", error.DependentObjects);
+    try run("ALTER TYPE adx DROP ATTRIBUTE i CASCADE");
+    try expect("SELECT ROW(-1)::adom", "(-1)");
+    try run("DROP DOMAIN adom");
+    try run("DROP TYPE adx");
+}
+
 // ---- row types in information_schema -------------------------------------------
 
 /// Table row types in udt_privileges (the owner's and PUBLIC's USAGE), not in
@@ -870,10 +952,12 @@ fn contract() !void {
     try nestedRecords();
     try nestedCorruption();
     try recordOperators();
+    try imageIndex();
     try limits();
     try compositeArrays();
     try arrayCorruption();
     try alterTypes();
+    try attributeDependents();
     try rowTypeCatalog();
 }
 

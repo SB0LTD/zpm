@@ -46,6 +46,7 @@ var entries: [count]Entry = @splat(.{});
 var connections: [count]Store.Connection = undefined;
 var scratch: Raw.ReplayScratch = .{};
 var result: Raw.Result = .{};
+var query_values: [Raw.Result.value_bytes]u8 = undefined;
 var assertions: usize = 0;
 var text: [16384]u8 = undefined;
 var expected_dump: [16384]u8 = undefined;
@@ -115,6 +116,7 @@ fn create(index: usize, attributes: ?*const Raw.DatabaseAttributes) !void {
 }
 
 fn run(index: usize, source: []const u8) !void {
+    result.bindValueMemory(&query_values);
     connections[index].execute(source, &result) catch |err| {
         std.debug.print("{d}: {s}: {s} {s}\n", .{ index, source, @errorName(err), if (connections[index].errorReport(err)) |report| report.text(.message) else "" });
         return err;
@@ -206,6 +208,18 @@ fn sharedCatalogs() !void {
     try expect(1, "SELECT datname, datacl::text FROM pg_database WHERE datacl IS NOT NULL ORDER BY 1",
         "alpha|{=Tc/ramsql,ramsql=CTc/ramsql,bob=C/ramsql};beta|{=T/ramsql,ramsql=CTc/ramsql}");
     try expect(1, "SELECT has_database_privilege('bob', 'alpha', 'CREATE'), has_database_privilege('bob', 'beta', 'CONNECT')", "t|f");
+    // The same lists written whole, from any database, for any other.
+    const lists = "SELECT datname, cardinality(datacl), datacl[1]::text, datacl[cardinality(datacl)]::text FROM pg_database WHERE datacl IS NOT NULL ORDER BY 1";
+    const written = "UPDATE pg_database SET datacl = CASE datname WHEN 'alpha' THEN ARRAY[makeaclitem(0, 10, 'TEMP, CONNECT', false), makeaclitem(10, 10, 'CREATE, TEMP, CONNECT', false), makeaclitem('bob'::regrole, 10, 'CREATE', false)] ELSE ARRAY[makeaclitem(0, 10, 'TEMP', false), makeaclitem(10, 10, 'CREATE, TEMP, CONNECT', false)] END WHERE datname IN ('alpha', 'beta')";
+    const many = "alpha|12|ramsql=U/ramsql|ramsql=U/ramsql;beta|12|ramsql=U/ramsql|ramsql=U/ramsql";
+    try run(2, "UPDATE pg_database SET datacl = array_fill(makeaclitem(10, 10, 'USAGE', false), ARRAY[12]) WHERE datname IN ('alpha', 'beta')");
+    for (0..count) |index| try expect(index, lists, many);
+    try restart();
+    for (0..count) |index| try expect(index, lists, many);
+    try run(0, written);
+    _ = try agree();
+    try expect(1, "SELECT datname, datacl::text FROM pg_database WHERE datacl IS NOT NULL ORDER BY 1",
+        "alpha|{=Tc/ramsql,ramsql=CTc/ramsql,bob=C/ramsql};beta|{=T/ramsql,ramsql=CTc/ramsql}");
     // CONNECT is the database's own, as are its limits (CheckMyDatabase).
     var guest: Store.Connection = .{ .store = &stores[2], .id = 2 };
     if (guest.bindAuthenticatedRole("ann")) |_| return error.ClusterContract else |err| try check(@src(), err == error.InsufficientPrivilege);

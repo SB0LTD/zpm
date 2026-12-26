@@ -1015,7 +1015,7 @@ pub fn Explain(comptime config: types.Config) type {
             const table = &self.tables[t];
             if (table.primary_column) |pk| if (pk == column) return true;
             for (table.indexes[0..table.index_count]) |*index| {
-                if (index.enforced() and index.key_count == 1 and index.keys[0] == column and index.expressions.len == 0 and index.predicate.len == 0) return true;
+                if (index.enforced() and index.key_count == 1 and index.keys[0] == column and index.expressions.len == 0 and index.predicate.len == 0 and !index.imageKeys()) return true;
             }
             return false;
         }
@@ -2709,7 +2709,7 @@ pub fn Explain(comptime config: types.Config) type {
                 const table = &self.tables[t];
                 if (table.primary_column) |pk| if (equated & (@as(u64, 1) << @intCast(@min(pk, 63))) != 0) return true;
                 for (table.indexes[0..table.index_count]) |*index| {
-                    if (!index.unique or index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0 or index.key_count == 0) continue;
+                    if (!index.unique or index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0 or index.key_count == 0 or index.imageKeys()) continue;
                     var all = true;
                     for (index.keys[0..index.key_count]) |k| all = all and equated & (@as(u64, 1) << @intCast(@min(k, 63))) != 0;
                     if (all) return true;
@@ -3150,7 +3150,7 @@ pub fn Explain(comptime config: types.Config) type {
                     handle = pkey_index;
                 } else {
                     const index = &table.indexes[slot];
-                    if (index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0) continue;
+                    if (index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0 or index.imageKeys()) continue;
                     key_count = @intCast(@min(index.key_count, 4));
                     for (0..key_count) |k| keys[k] = @intCast(index.keys[k]);
                     for (index.includes[0..index.include_count]) |c| includes |= @as(u64, 1) << @intCast(@min(c, 63));

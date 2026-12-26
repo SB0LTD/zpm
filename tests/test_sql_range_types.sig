@@ -317,6 +317,23 @@ pub fn main() !void {
     try exec("drop type mytype cascade");
     try exec("drop role regress_subtype");
 
+    // Range types named in routine signatures and DECLARE; the routines go
+    // with their type.
+    try exec("create type rf as range (subtype = float8)");
+    try exec("create type rpair as (a int)");
+    try exec("create type rpairs as range (subtype = rpair)");
+    try exec("create function rf1(x rpairs) returns rpairs language sql as 'select x'");
+    try exec("create function rf2(x rf) returns rf language plpgsql as 'declare y rf := x; begin return y; end'");
+    try exec("create function rf3(x rf_multirange, y rf[]) returns int language sql as 'select 1'");
+    try exec("do $$ declare v rf; m rf_multirange; a rf[]; begin v := '[1,2)'; m := '{[1,2)}'; a := array[v]; end $$");
+    try rows("select rf1(rpairs(row(1)::rpair, row(2)::rpair)), pg_typeof(rf1(null))", "[\"(1)\",\"(2)\")|rpairs");
+    try rows("select rf2('[1,2)'), rf2(rf(1, 2)), rf3(rf_multirange(rf(1, 2)), array[rf(1, 2)])", "[1,2)|[1,2)|1");
+    try rejects("select rf1('[1,2)'::rf)", error.UndefinedFunction, null, null, null);
+    try rejects("drop type rf", error.DependentObjects, "cannot drop type rf because other objects depend on it", null, null);
+    try exec("drop type rf cascade");
+    try rows("select proname from pg_proc where proname in ('rf1', 'rf2', 'rf3')", "rf1");
+    try exec("drop type rpair cascade");
+
     // Durability: the types, a column of each and its values replay.
     try replay(&.{
         "create type arrayrange as range (subtype=int4[])",
@@ -326,6 +343,10 @@ pub fn main() !void {
         "select * from ar",
         "select r @> array[1,5] from ar",
     });
+    try replay(&.{
+        "create type rf as range (subtype = float8)",
+        "create function rf2(x rf, y rf[]) returns rf_multirange language sql as 'select rf_multirange(x)'",
+    }, &.{"select rf2(rf(1, 2), null), pg_typeof(rf2(null, null))"});
     try replay(&.{
         "create type float8range as range (subtype = float8, subtype_diff = float8mi)",
         "create type textrange as range (subtype = text, collation = \"C\")",

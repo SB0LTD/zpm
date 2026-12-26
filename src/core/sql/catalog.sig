@@ -1541,6 +1541,7 @@ const pg_class_columns = [_]ViewColumn{
 };
 pub const pg_class_filenode_column = pg_class_columns.len - 3;
 pub const pg_class_acl_column = pg_class_columns.len - 2;
+pub const pg_database_acl_column = pg_database_columns.len - 1;
 pub const pg_class_options_column = pg_class_columns.len - 1;
 const pg_attribute_columns = [_]ViewColumn{
     col("attrelid", .oid), col("attname", .name), col("atttypid", .oid), col("atttypmod", .int4),

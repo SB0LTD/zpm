@@ -350,8 +350,9 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
         }
 
         /// `{` [range {`,` range}] `}` with optional whitespace; each range
-        /// is range_in text (quotes and backslashes respected).
-        pub fn parse(multirange_type: Type, input: []const u8, session: *const Io.SessionValues) Error!V.Cell {
+        /// is range_in text (quotes and backslashes respected). `typmod`:
+        /// the range type's OID (RangeText.parse).
+        pub fn parse(multirange_type: Type, typmod: i32, input: []const u8, session: *const Io.SessionValues) Error!V.Cell {
             const range_data = rangeOf(types.dataTypeOf(multirange_type)) orelse return error.UndefinedFunction;
             const range_type = types.typeOfData(range_data);
             // A cell, or out of line when longer (round 18, types lane).
@@ -387,7 +388,7 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
                     if (start == input.len) return malformed(session, input, "Unexpected end of input.");
                     if (!(at - start == 5 and types.keyword(input[start..at][0..5], "empty"))) return malformed(session, input, "Expected range start.");
                 }
-                const cell = try Io.RangeText.parse(range_type, input[start..at], session);
+                const cell = try Io.RangeText.parse(range_type, typmod, input[start..at], session);
                 const range = V.Ranges.decode(cell.range.slice());
                 try builder.add(&range, session);
                 while (at < input.len and space(input[at])) at += 1;

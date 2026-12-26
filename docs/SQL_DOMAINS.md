@@ -232,7 +232,6 @@ Recorded in `contract-sql-domain-routines` against native PostgreSQL 18.7.
   0A000; regprocedure input resolves those types all the same.
 - `CALL p(r.f)` from PL/pgSQL (a record field as an OUT / INOUT target) is
   42601; PostgreSQL assigns the field.
-- A domain over a table's row type is 0A000 (PostgreSQL accepts it).
 - `information_schema.check_constraints.check_clause` shows the CHECK text
   as written (as for table CHECKs), not PostgreSQL's deparsed form with
   casts.
