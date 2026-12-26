@@ -463,17 +463,20 @@ const native = [_]Step{
     .{ 0, "SET client_encoding TO 'nosuch'", "E:22023:invalid value for parameter \"client_encoding\": \"nosuch\"" },
 };
 
-/// LATIN1 and the other encodings PostgreSQL converts but this server does
-/// not: native 18.7 accepts them; here they take native's error for an
-/// encoding without a conversion to the server encoding (recorded above
-/// with MULE_INTERNAL): 0A000, guc.c's primary message naming the value as
-/// written, the conversion as DETAIL, no HINT.
+/// Encodings PostgreSQL converts and this server does not: native 18.7
+/// accepts them; here they take native's error for an encoding without a
+/// conversion to the server encoding (recorded above with MULE_INTERNAL).
+/// LATIN1, EUC_JP and EUC_KR convert.
 const unconverted = [_]Step{
-    .{ 0, "SET client_encoding TO 'LATIN1'", "E:0A000:invalid value for parameter \"client_encoding\": \"LATIN1\":D=Conversion between LATIN1 and UTF8 is not supported." },
-    .{ 0, "SET client_encoding = latin1", "E:0A000:invalid value for parameter \"client_encoding\": \"latin1\":D=Conversion between LATIN1 and UTF8 is not supported." },
     .{ 0, "SET SESSION client_encoding TO 'WIN1252'", "E:0A000:invalid value for parameter \"client_encoding\": \"WIN1252\":D=Conversion between WIN1252 and UTF8 is not supported." },
-    .{ 0, "SELECT set_config('client_encoding', 'ISO_8859_1', false)", "E:0A000:invalid value for parameter \"client_encoding\": \"ISO_8859_1\":D=Conversion between LATIN1 and UTF8 is not supported." },
-    .{ 0, "SET client_encoding TO 'EUC_JP'", "E:0A000:invalid value for parameter \"client_encoding\": \"EUC_JP\":D=Conversion between EUC_JP and UTF8 is not supported." },
+    .{ 0, "SELECT set_config('client_encoding', 'ISO_8859_2', false)", "E:0A000:invalid value for parameter \"client_encoding\": \"ISO_8859_2\":D=Conversion between LATIN2 and UTF8 is not supported." },
+    .{ 0, "SET client_encoding TO 'LATIN1'", "C:SET" },
+    .{ 0, "SHOW client_encoding", "T:client_encoding/25;LATIN1 C:SHOW" },
+    .{ 0, "SELECT set_config('client_encoding', 'ISO_8859_1', false)", "T:set_config/25;LATIN1 C:SELECT 1" },
+    .{ 0, "SET client_encoding = euc_jp", "C:SET" },
+    .{ 0, "SHOW client_encoding", "T:client_encoding/25;EUC_JP C:SHOW" },
+    .{ 0, "SET client_encoding TO 'EUC_KR'", "C:SET" },
+    .{ 0, "RESET client_encoding", "C:RESET" },
     .{ 0, "SHOW client_encoding", "T:client_encoding/25;UTF8 C:SHOW" },
 };
 

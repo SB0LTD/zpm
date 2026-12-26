@@ -122,6 +122,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// The parent's READ ONLY (xact.c prevXactReadOnly): ending the
             /// subtransaction either way restores it.
             read_only: bool = false,
+            /// The subtransaction's number within its transaction (from 1);
+            /// ROLLBACK TO begins another one.
+            serial: u16 = 0,
         };
 
         pub const TableWait = struct { table: types.TableSlot(config), mode: locks.TableMode, seq: u64 };
@@ -242,9 +245,36 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// place, so it stops while such a transaction is open and when
             /// one ends (Database.catalog_epoch).
             structural: bool = false,
+            /// The last statement read only (a query without locking, a
+            /// cursor command): the next one runs under its command id, as
+            /// GetCurrentCommandId(false) uses none up.
+            quiet: bool = false,
+            /// Subtransactions begun so far (SAVEPOINT, ROLLBACK TO).
+            sub_serial: u16 = 0,
+            /// Combo command ids (combocid.c) given to the pairs of writes
+            /// before `combo_mark`, all of rolled-back savepoints or older
+            /// than one; the next pair's number.
+            combo_count: u32 = 0,
+            combo_mark: u32 = 0,
 
+            /// `sub`: the innermost open savepoint's serial, 0 outside.
             pub fn ref(self: *const Tx, slot: usize) storage.TxRef {
-                return .{ .slot = @intCast(slot), .epoch = self.epoch, .sub = @intCast(self.sub_len) };
+                return .{ .slot = @intCast(slot), .epoch = self.epoch, .sub = if (self.sub_serial == 0) 0 else self.subtransaction() };
+            }
+
+            noinline fn subtransaction(self: *const Tx) u16 {
+                var index = self.sub_len;
+                while (index != 0) {
+                    index -= 1;
+                    if (!self.subs[index].statement) return self.subs[index].serial;
+                }
+                return 0;
+            }
+
+            /// The number of a subtransaction that begins now.
+            pub fn nextSubtransaction(self: *Tx) u16 {
+                self.sub_serial +|= 1;
+                return self.sub_serial;
             }
 
             pub fn push(self: *Tx, entry: Write) Error!void {
@@ -279,11 +309,86 @@ pub fn Mvcc(comptime config: types.Config) type {
             }
         };
 
+        /// The combo command ids of a transaction's writes (combocid.c):
+        /// each new pair of creating and deleting command, for a row the
+        /// transaction both created and deleted, takes the next number from
+        /// 0. Computed from the write set when a rollback or a query naming
+        /// cmin needs them, so writes keep nothing. Pairs older than the
+        /// last rollback, and those past the bounds here, have none (their
+        /// rows show the deleting command).
+        pub const Combos = struct {
+            const combo_pairs = 64;
+            const combo_writes = 4096;
+
+            pairs: [combo_pairs]u64 = undefined,
+            count: usize = 0,
+            base: u32 = 0,
+
+            fn pairOf(version: *const S.Version, epoch: u32) ?u64 {
+                const deletion = version.pendingDeletion() orelse return null;
+                const creation = version.pendingCreation() orelse return null;
+                if (creation.tx.epoch != epoch or deletion.tx.epoch != epoch) return null;
+                return @as(u64, creation.cid) << 32 | deletion.cid;
+            }
+
+            pub fn collect(self: *Combos, db: anytype, tx: *const Tx) void {
+                self.count = 0;
+                self.base = tx.combo_count;
+                if (tx.write_len > combo_writes) return;
+                for (tx.writes[@min(tx.combo_mark, tx.write_len)..tx.write_len]) |*entry| {
+                    if (entry.kind != .update and entry.kind != .delete) continue;
+                    const pair = pairOf(&db.tables[entry.table].versions[entry.old], tx.epoch) orelse continue;
+                    if (self.find(pair) != null) continue;
+                    if (self.count == combo_pairs) return;
+                    self.pairs[self.count] = pair;
+                    self.count += 1;
+                }
+            }
+
+            pub fn find(self: *const Combos, pair: u64) ?u32 {
+                var index = self.count;
+                while (index != 0) {
+                    index -= 1;
+                    if (self.pairs[index] == pair) return self.base + @as(u32, @intCast(index));
+                }
+                return null;
+            }
+
+            pub fn of(self: *const Combos, version: *const S.Version, epoch: u32) ?u32 {
+                return self.find(pairOf(version, epoch) orelse return null);
+            }
+        };
+
+        /// A savepoint's rollback leaves the combo command id in the rows of
+        /// the transaction itself whose deletion it undoes.
+        noinline fn keepCombos(db: anytype, tx: *Tx, start: usize) void {
+            var combos: Combos = .{};
+            combos.collect(db, tx);
+            for (tx.writes[@max(start, @min(tx.combo_mark, tx.write_len))..tx.write_len]) |*entry| {
+                if (entry.kind != .update and entry.kind != .delete) continue;
+                const version = &db.tables[entry.table].versions[entry.old];
+                if (combos.of(version, tx.epoch)) |number| version.undone(number);
+            }
+            tx.combo_count += @intCast(combos.count);
+            tx.combo_mark = @intCast(start);
+        }
+
+        /// Whether writes[start..] delete a row of the transaction's own.
+        fn undoesOwn(db: anytype, tx: *const Tx, start: usize) bool {
+            for (tx.writes[start..tx.write_len]) |*entry| {
+                if (entry.kind != .update and entry.kind != .delete) continue;
+                if (Combos.pairOf(&db.tables[entry.table].versions[entry.old], tx.epoch) != null) return true;
+            }
+            return false;
+        }
+
         /// Undoes writes[start..] newest first and releases locks[lock_start..].
         pub fn abortSlice(db: anytype, slot: usize, start: usize, lock_start: usize) void {
             exclusive.require();
             const tx = &db.txs[slot];
             for (&tx.trigger_handled) |*mark| mark.* = @min(mark.*, @as(u32, @intCast(start)));
+            if (start != 0 and start < tx.write_len and undoesOwn(db, tx, start)) keepCombos(db, tx, start);
+            tx.combo_mark = @min(tx.combo_mark, @as(u32, @intCast(start)));
             var index = tx.write_len;
             while (index > start) {
                 index -= 1;
@@ -371,7 +476,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .drop_schema => db.schemas[entry.table].pending_drop = false,
                     .rename_schema => if (comptime @hasDecl(@TypeOf(db.*), "undoSchemaRename")) db.undoSchemaRename(entry.table, entry.old, entry.new),
-                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, @intCast(entry.table)),
+                    .create_object, .drop_object => db.undoObject(entry.kind == .create_object, entry.new, entry.table),
                     .object_insert => {
                         const object = &db.catalog_objects.items[entry.new];
                         // `table` 1: this version took a fresh OID.
@@ -425,8 +530,17 @@ pub fn Mvcc(comptime config: types.Config) type {
             if (lock_start == 0) db.locks.clearShadowShare(slot);
         }
 
-        /// Stamps every write with `csn` (the caller advances db.csn).
-        pub fn stamp(db: anytype, slot: usize, csn: u64) void {
+        /// Stamps every write with `csn` and returns the greatest number
+        /// used (the caller advances db.csn to it): the rows written under
+        /// a savepoint take the numbers after `csn`, one for each
+        /// subtransaction, as each has an xid of its own (xmin / xmax).
+        pub fn stamp(db: anytype, slot: usize, csn: u64) u64 {
+            const serials = db.txs[slot].sub_serial;
+            if (serials == 0) stampWrites(db, slot, csn, false) else stampWrites(db, slot, csn, true);
+            return csn + serials;
+        }
+
+        fn stampWrites(db: anytype, slot: usize, csn: u64, comptime subtransactions: bool) void {
             exclusive.require();
             const tx = &db.txs[slot];
             for (tx.writes[0..tx.write_len]) |entry| {
@@ -435,20 +549,22 @@ pub fn Mvcc(comptime config: types.Config) type {
                         const table = &db.tables[entry.table];
                         S.summarize(table, entry.new, true, csn);
                         S.scanPublish(table, entry.new, true);
-                        table.versions[entry.new].publishCreation(csn);
+                        table.versions[entry.new].publishCreation(if (subtransactions) csn + creator(table, entry.new) else csn);
                     },
                     .update => {
                         const table = &db.tables[entry.table];
                         S.summarizeUpdate(table, entry.old, entry.new, csn);
                         S.scanPublish(table, entry.new, true);
-                        table.versions[entry.new].publishCreation(csn);
-                        table.versions[entry.old].publishDeletion(csn);
+                        const own = if (subtransactions) csn + creator(table, entry.new) else csn;
+                        table.versions[entry.new].publishCreation(own);
+                        table.versions[entry.old].publishDeletion(own);
                     },
                     .delete => {
                         const table = &db.tables[entry.table];
                         S.summarize(table, entry.old, false, csn);
                         S.scanPublish(table, entry.old, false);
-                        table.versions[entry.old].publishDeletion(csn);
+                        const deletion = if (subtransactions) table.versions[entry.old].pendingDeletion() else null;
+                        table.versions[entry.old].publishDeletion(if (deletion) |change| csn + change.tx.sub else csn);
                     },
                     .create_table => {
                         db.tables[entry.table].pending_create = false;
@@ -524,6 +640,11 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                 }
             }
+        }
+
+        /// The subtransaction that created a pending version.
+        fn creator(table: *const S.Table, version: u32) u16 {
+            return if (table.versions[version].pendingCreation()) |creation| creation.tx.sub else 0;
         }
 
         /// Reclaims up to reclaim_budget superseded versions of a published

@@ -1665,7 +1665,16 @@ fn viewReplacement() !void {
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v AS renamed FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v::bigint AS v FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
-    try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v,v+1 AS extra FROM view_source", error.UnsupportedStatement, "SELECT id,v FROM replace_me", "1|14");
+    // A replacement may add columns; a dependent view's `*` was expanded
+    // when that view was created and keeps its row shape.
+    try run("CREATE VIEW widened AS SELECT id,v FROM view_source WHERE v>0");
+    try run("CREATE VIEW widened_child AS SELECT * FROM widened");
+    try run("CREATE OR REPLACE VIEW widened AS SELECT id,v,v+1 AS extra FROM view_source WHERE v>0");
+    try expect("SELECT * FROM widened", "1|7|8");
+    try expect("SELECT * FROM widened_child", "1|7");
+    try sameState(&.{ "SELECT * FROM widened", "SELECT * FROM widened_child" });
+    try run("DROP VIEW widened_child");
+    try run("DROP VIEW widened");
     try fails("CREATE OR REPLACE VIEW view_source AS SELECT 1 AS id", error.WrongObjectType);
     try run("CREATE MATERIALIZED VIEW replace_mat AS SELECT 1 AS id");
     try fails("CREATE OR REPLACE VIEW replace_mat AS SELECT 1 AS id", error.WrongObjectType);
@@ -1717,7 +1726,6 @@ fn viewReplacement() !void {
         "SELECT \"Quoted ID\",\"Value\" FROM \"View Space\".\"Replacement View\" ORDER BY \"Quoted ID\"",
         "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='replace_me'::regclass",
     });
-    // Appending columns is safe without a dependent stored SELECT *.
     try run("DROP VIEW replace_child");
     try run("CREATE OR REPLACE VIEW replace_me AS SELECT id,v,v+1 AS extra FROM view_source");
     try expect("SELECT id,v,extra FROM replace_me ORDER BY id", "1|7|8;2|-3|-2");
@@ -1839,7 +1847,39 @@ fn viewReturnRuleDiscovery() !void {
     try expect("SELECT count(*) FROM pg_rewrite", "0");
 }
 
+/// COST is stored, shown, kept by the change record and orders a WHERE's
+/// conditions (order_qual_clauses).
+fn routineCosts() !void {
+    reset();
+    try run("CREATE FUNCTION cost_plain(x INT) RETURNS BOOL LANGUAGE SQL AS 'SELECT x > 0'");
+    try run("CREATE FUNCTION cost_low(x INT) RETURNS BOOL COST 0.0000001 LANGUAGE plpgsql AS 'BEGIN RETURN x > 0; END'");
+    try run("CREATE FUNCTION cost_set(x INT) RETURNS BOOL LANGUAGE plpgsql COST 5 AS 'BEGIN RETURN x > 0; END'");
+    const costs = "SELECT proname, procost FROM pg_proc WHERE proname LIKE 'cost%' ORDER BY proname";
+    try expect(costs, "cost_low|1e-07;cost_plain|100;cost_set|5");
+    try sameState(&.{costs});
+    const shown = "SELECT pg_get_functiondef('cost_set(int)'::regprocedure) LIKE '%COST 5%', pg_get_functiondef('cost_plain(int)'::regprocedure) LIKE '%COST%'";
+    try expect(shown, "t|f");
+    try run("ALTER FUNCTION cost_plain(INT) COST 7");
+    try run("CREATE OR REPLACE FUNCTION cost_set(x INT) RETURNS BOOL LANGUAGE plpgsql AS 'BEGIN RETURN x > 0; END'");
+    try expect(costs, "cost_low|1e-07;cost_plain|7;cost_set|100");
+    try sameState(&.{ costs, shown });
+    try rejects("ALTER FUNCTION cost_plain(INT) COST 0", error.InvalidParameterValue, costs, "cost_low|1e-07;cost_plain|7;cost_set|100");
+}
+
+/// A setting longer than a text cell (128 bytes) reads back whole, and
+/// pg_proc's other rows with it (rules.sql's func_with_set_params).
+fn longSetting() !void {
+    reset();
+    const item = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try run("CREATE FUNCTION ls() RETURNS integer LANGUAGE sql SET search_path TO pg_catalog, '" ++ item ++ "', '" ++ item ++ "', 'Mixed Case' AS 'SELECT 1'");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'ls'", "1");
+    try expect("SELECT cardinality(proconfig) FROM pg_proc WHERE proname = 'ls'", "1");
+    try expect("SELECT length(proconfig::text) > 128, proconfig::text LIKE '%Mixed Case%' FROM pg_proc WHERE proname = 'ls'", "t|t");
+}
+
 pub fn main() !void {
+    try longSetting();
+    try routineCosts();
     try routineDiscovery();
     try executeLists();
     try routineDelegation();

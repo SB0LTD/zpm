@@ -42,6 +42,8 @@ const helpers = [_]Helper{
     // when it is a domain, the polymorphic families, composite to record and
     // record[], then a binary implicit pg_cast entry.
     .{ .symbol = "binary_coercible", .form = .sql, .body = binary_coercible_body },
+    // attribute_version: a composite value without its version.
+    .{ .symbol = "make_tuple_unversioned", .form = .native },
     .{ .symbol = "expanded_record_identity", .form = .native },
     .{ .symbol = "expanded_record_info", .form = .native },
     .{ .symbol = "expanded_record_field_text", .form = .native },

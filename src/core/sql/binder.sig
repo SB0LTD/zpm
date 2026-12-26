@@ -32,11 +32,13 @@ const parser = @import("parser.sig");
 const array_module = @import("array.sig");
 const multirange_module = @import("multirange.sig");
 const routine_catalog = @import("routine_catalog.sig");
+const base_typmod = @import("base_typmod.sig");
 const collation = @import("collation.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const toast = @import("toast.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const jsonpath = @import("jsonpath.sig");
@@ -51,6 +53,7 @@ const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
 const operator_catalog = @import("operator_catalog.sig");
+const server_sets = @import("server_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -236,7 +239,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "tstzmultirange", .func = .multirange_constructor },
         .{ .name = "multirange", .func = .multirange_of },   .{ .name = "range_merge", .func = .range_merge },
         // SQL/XML publishing called by name (B11 wave 4).
-        .{ .name = "xmlconcat", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
+        .{ .name = "xmlconcat", .func = .xmlconcat }, .{ .name = "xmlconcat2", .func = .xmlconcat },       .{ .name = "xmlcomment", .func = .xmlcomment },
         .{ .name = "xmltext", .func = .xmlcomment },
         // Geometric functions (B11 advanced types).
         .{ .name = "point", .func = .point_constructor },   .{ .name = "box", .func = .box_constructor },
@@ -457,6 +460,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// A target names a system column of the written row (OLD /
             /// NEW): its images carry them after the table's columns.
             system_columns: bool = false,
+            /// One of xmin, cmin, xmax and cmax of the row as written: a
+            /// row routed without a conversion has none (Self.routedImage).
+            transaction_columns: bool = false,
         };
 
         /// VALUES: `rows` is the first values_row node; item p of every row
@@ -522,9 +528,26 @@ pub fn Binder(comptime config: types.Config) type {
             index: IndexPath = .{},
             /// SQLite's UPDATE OR action (Session.sqlite_semantics).
             or_action: ast.OrAction = .none,
+            quals: JoinQuals = .{},
+            /// SET or WHERE reads the row's system columns.
+            system_row: bool = false,
             /// A WITH entry's UPDATE bound for one more member of its
             /// target's family (bindModifyingCte).
             member: bool = false };
+
+        /// The WHERE of an UPDATE ... FROM / DELETE ... USING that calls a
+        /// user function, taken apart as PostgreSQL's plan does
+        /// (joinQuals): `target` runs once per target row, `from` once per
+        /// joined source row, `rest` per pair. Not `on`: WHERE runs whole.
+        pub const JoinQuals = struct {
+            on: bool = false,
+            /// The source is the join's outer side: its rows are filtered
+            /// before the first target row is read, else once one passed.
+            from_first: bool = false,
+            target: u16 = none,
+            from: u16 = none,
+            rest: u16 = none,
+        };
 
         /// DELETE ... USING: like Update.from.
         pub const Delete = struct { table: usize, where: u16, key: u16, returning: Returning = .{}, using: u16 = none, offsets: [config.relations]u16 = @splat(0),
@@ -532,6 +555,9 @@ pub fn Binder(comptime config: types.Config) type {
             current_of: ?ast.Ident = null,
             /// Index walk over the target's rows (wave 6 planner).
             index: IndexPath = .{},
+            quals: JoinQuals = .{},
+            /// As Update.system_row.
+            system_row: bool = false,
             /// As Update.member.
             member: bool = false };
 
@@ -834,7 +860,7 @@ pub fn Binder(comptime config: types.Config) type {
                         key_collation = if (key.collate_clause) try inferenceCollation(context, key) else collation.typeCollation(key.ty);
                     } else {
                         const definition = &entry.columns[element.column];
-                        key_collation = if (definition.collation != 0) definition.collation else collation.typeCollation(types.typeOfData(definition.data_type));
+                        key_collation = if (definition.collationOid() != 0) definition.collationOid() else collation.typeCollation(types.typeOfData(definition.data_type));
                     }
                     if (wanted_class) |class| if (class != opclassFamily(if (opclasses) |classes| classes[position] else 0)) continue;
                     if (wanted_collation) |oid| if (oid != key_collation) continue;
@@ -1069,7 +1095,13 @@ pub fn Binder(comptime config: types.Config) type {
             control: ast.Control,
             truncate: Truncate,
             alter_table: *AlterTable,
-            legacy_attribute_options: struct { table: usize, validation: ?Error },
+            /// `index` not 0: ALTER INDEX ... ALTER COLUMN `column` SET
+            /// STATISTICS `value` (-1: the default).
+            legacy_attribute_options: struct { table: usize, validation: ?Error, index: u32 = 0, column: u16 = 0, value: i32 = -1,
+                /// ALTER INDEX ... SET / RESET (storage parameters).
+                with: IndexOptions = .{}, reset: bool = false,
+                /// Written ALTER FOREIGN TABLE.
+                foreign: bool = false },
             alter_sequence: AlterSequence,
             create_schema: CreateSchema,
             drop_schema: DropSchema,
@@ -1087,17 +1119,21 @@ pub fn Binder(comptime config: types.Config) type {
             by_source: bool,
             condition: u16 = none,
             action: Ast.MergeAction,
-            values: [config.columns]u16 = @splat(none),
-            defaults: [config.columns]u16 = @splat(none),
-            generated: [config.columns]u16 = @splat(none),
+            /// The values, defaults and generated expressions an UPDATE or
+            /// INSERT writes, a list each of the target's columns (kept in
+            /// the statement's pool, Pool.keep).
+            written: [*]u16 = undefined,
         };
         pub const Merge = struct {
             table: usize,
             source: u16,
             offsets: [config.relations]u16 = @splat(0),
             on: u16,
-            whens: [Ast.merge_clauses]MergeWhen = undefined,
+            /// In the statement's pool (Pool.keep).
+            whens: []MergeWhen = &.{},
             when_count: usize = 0,
+            /// The target's columns.
+            width: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
             /// Target rows outside it are neither matched nor unmatched by
             /// source (a view's WHERE, Ast.Merge.target_where).
@@ -1108,6 +1144,24 @@ pub fn Binder(comptime config: types.Config) type {
             /// row (`images + 2`).
             returning: Returning = .{},
             images: u8 = 0,
+
+            /// The value a writing clause gives each column (none: not set).
+            pub fn valuesOf(self: *const Merge, when: *const MergeWhen) []const u16 {
+                return when.written[0..self.width];
+            }
+            /// The clause's lists, one entry per possible column.
+            pub fn lists(self: *const Merge, when: *const MergeWhen, values: *[config.columns]u16, defaults: *[config.columns]u16, generated: *[config.columns]u16) void {
+                for ([_]*[config.columns]u16{ values, defaults, generated }, 0..) |list, at| {
+                    @memcpy(list[0..self.width], when.written[at * self.width ..][0..self.width]);
+                    @memset(list[self.width..], none);
+                }
+            }
+            /// A new clause's lists.
+            fn keep(self: *const Merge, pool: *Ast.Pool, when: *MergeWhen, values: *const [config.columns]u16, defaults: *const [config.columns]u16, generated: *const [config.columns]u16) Error!void {
+                const written = pool.keptOf(u16, try pool.keep(u16, 3 * self.width));
+                for ([_]*const [config.columns]u16{ values, defaults, generated }, 0..) |list, at| @memcpy(written[at * self.width ..][0..self.width], list[0..self.width]);
+                when.written = written.ptr;
+            }
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -1146,6 +1200,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// a new index has OID 0 until the statement assigns one).
             extras: S.Extras = .{},
             command: types.CommandTag = .alter_table,
+            /// Written ALTER FOREIGN TABLE (its command tag).
+            foreign: bool = false,
+            /// CREATE INDEX ... WITH (storage parameters).
+            with: IndexOptions = .{},
             /// CREATE UNIQUE INDEX: existing rows are checked for this index.
             check_index: ?usize = null,
             /// How many indexes at the end of `extras.indexes` this
@@ -1905,6 +1963,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// RETURNING: the target's images (relations 0 .. 2) carry the
             /// system columns after the table's own (Returning.system_columns).
             system_rows: bool = false,
+            /// The SET list and WHERE of an UPDATE, a DELETE's WHERE: the
+            /// target's row (relation 0) carries them where one is named.
+            target_rows: bool = false,
             /// A MERGE WHEN condition: no system column (0A000).
             merge_when: bool = false,
         };
@@ -2033,17 +2094,6 @@ pub fn Binder(comptime config: types.Config) type {
             /// planner lane), or none: the item is the one row with that
             /// key, read through the primary key instead of a scan.
             key: u16 = none,
-            /// On the first item only: an expression over the second item
-            /// equal to this table's primary key (reverseProbe, planner
-            /// lane), or none. The executor may then drive the first join
-            /// from the second item when that table is much the smaller.
-            reverse: u16 = none,
-            /// On the first item of a block of two items: the same
-            /// expression, also when the second item is LEFT JOINed and
-            /// the conjunct stands in its ON (reverseProbe, planner lane).
-            /// A grouped block may then fold its join's rows into their
-            /// groups while it reads the second table (Exec.foldGroup).
-            fold: u16 = none,
             /// A column of an earlier item equal to the first key element of
             /// ordered index `probe_index` of this table (B11 wave 5; only
             /// without a primary-key `probe`): the nested loop walks the
@@ -2072,6 +2122,16 @@ pub fn Binder(comptime config: types.Config) type {
             /// A partitioned or inheritance family (FromItem.family): EXPLAIN
             /// plans it as an appendrel of its member tables.
             family: bool = false,
+            /// A security-barrier view or a row-security expansion: a qual
+            /// from outside that may leak runs after the quals inside.
+            barrier: bool = false,
+            /// The block's WHERE holds this item's policies
+            /// (FromItem.policed).
+            policed: bool = false,
+            /// The block's WHERE calls a user function, which sees the
+            /// order of the rows: they are read as PostgreSQL's heap holds
+            /// them, an updated row at its new version (placeQuals).
+            versioned: bool = false,
         };
 
         pub const Window=struct {
@@ -2132,26 +2192,11 @@ pub fn Binder(comptime config: types.Config) type {
             // an integer node, the table index, or -1 - the catalog view.
             // Only a block that names a system column reads it.
             heap_rows,
-            // pg_ls_archive_statusdir / pg_ls_summariesdir /
-            // pg_ls_logicalsnapdir / pg_ls_logicalmapdir /
-            // pg_ls_replslotdir (round 19, types lane): `function` is the
-            // call, its `integer` the ServerFiles.
+            // pg_ls_dir, pg_ls_waldir, pg_timezone_names and their kin:
+            // `function` is the call, its `integer` the server_sets.Set.
             server_files,
             // pg_get_keywords(): the rows of keywords.sig.
             keywords };
-
-        /// The server-directory listings of genfile.c a FROM item may call.
-        pub const ServerFiles = enum(u8) { archive_status, summaries, logical_snapshots, logical_mappings, replslot };
-
-        fn serverFileListing(name: []const u8) ?ServerFiles {
-            if (types.same(name, "pg_ls_archive_statusdir")) return .archive_status;
-            if (types.same(name, "pg_ls_summariesdir")) return .summaries;
-            if (types.same(name, "pg_ls_logicalsnapdir")) return .logical_snapshots;
-            if (types.same(name, "pg_ls_logicalmapdir")) return .logical_mappings;
-            if (types.same(name, "pg_ls_replslotdir")) return .replslot;
-            return null;
-        }
-
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -2186,7 +2231,7 @@ pub fn Binder(comptime config: types.Config) type {
 
             windows:[config.block_windows]Window=undefined,window_count:usize=0,
             /// The windows' keys, each window's contiguous.
-            window_partition:[config.block_window_keys]u16=undefined,window_partition_len:usize=0,
+            window_partition:[config.block_window_keys]u16=undefined,window_partition_len:u32=0,
             window_order:[config.block_window_keys]SortKey=undefined,window_order_len:usize=0,
             window_late:[]bool=&.{},
             window_origins:[]u16=&.{},
@@ -2196,6 +2241,17 @@ pub fn Binder(comptime config: types.Config) type {
             right: u16 = none,
             sources: [config.relations]Source = undefined,
             source_count: usize = 0,
+            /// An expression over the second item equal to the first item's
+            /// primary key (reverseProbe, planner
+            /// lane), or none. The executor may then drive the first join
+            /// from the second item when that table is much the smaller.
+            reverse: u16 = none,
+            /// In a block of two items: the same
+            /// expression, also when the second item is LEFT JOINed and
+            /// the conjunct stands in its ON (reverseProbe, planner lane).
+            /// A grouped block may then fold its join's rows into their
+            /// groups while it reads the second table (Exec.foldGroup).
+            fold: u16 = none,
             where: u16 = none,
             grouped: bool = false,
             rollup:bool=false,
@@ -2218,7 +2274,7 @@ pub fn Binder(comptime config: types.Config) type {
             /// target: they run in lockstep, as PostgreSQL 10's ProjectSet,
             /// and exhausted ones yield NULL (B11 wave 5, composite lane).
             set_calls: []u16 = &.{},
-            set_call_count: usize = 0,
+            set_call_count: u32 = 0,
             count: usize = 0,
             width: usize = 0,
             names: []V.Name = &.{},
@@ -2233,7 +2289,7 @@ pub fn Binder(comptime config: types.Config) type {
             order_count: usize = 0,
             distinct: Distinct = .none,
             distinct_on: [config.list_keys]u16 = undefined,
-            distinct_on_count: usize = 0,
+            distinct_on_count: u32 = 0,
             limit: u64 = 0xffffffffffffffff,
             offset: u64 = 0,
             /// References a column of an enclosing block (re-run per row).
@@ -2268,7 +2324,7 @@ pub fn Binder(comptime config: types.Config) type {
             with_ties: bool = false,
             ties_limit: u64 = 0xffffffffffffffff,
             tie_keys: [config.list_keys]SortKey = undefined,
-            tie_key_count: usize = 0,
+            tie_key_count: u32 = 0,
             /// Row locking in the general engine (B12 wave 7, ddl-compat;
             /// PostgreSQL LockRows): per FROM item, the strength this plan
             /// locks its rows with (none: not locked here) and the wait
@@ -2482,6 +2538,10 @@ pub fn Binder(comptime config: types.Config) type {
             constant_count: u8 = 0,
             constant_root: u16 = none,
             constants_cover: bool = false,
+            /// A view's reference to a lost column was bound (FB.lost_column):
+            /// planOutputDemand then also leaves the unread ones of those
+            /// out of blocks whose other outputs all stay.
+            lost_outputs: bool = false,
             /// Uncorrelated scalar and EXISTS sublink blocks bound so far:
             /// an identical later one reads the same block (sameBlock).
             shared: [config.subqueries]u16 = undefined,
@@ -2651,6 +2711,7 @@ pub fn Binder(comptime config: types.Config) type {
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
+                self.lost_outputs = false;
                 self.sublink_depth = 0;
                 self.sublink = .none;
                 self.twin_root = none;
@@ -2696,8 +2757,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .update => .update,
                 .delete => .delete,
                 .truncate => .truncate,
-                .alter_table => |alter| alter.command,
-            .legacy_attribute_options => .alter_table,
+                .alter_table => |alter| if (alter.foreign) .alter_foreign_table else alter.command,
+            .legacy_attribute_options => |options| if (options.foreign) .alter_foreign_table else .alter_table,
                 .alter_sequence => .alter_sequence,
                 .create_schema => .create_schema,
                 .drop_schema => .drop_schema,
@@ -3396,6 +3457,10 @@ pub fn Binder(comptime config: types.Config) type {
             // Integer cells need no conversion between int2/int4/int8 except
             // the range check, which assignment performs at store time.
             if (n.ty == target) return id;
+            if (target == .text and n.ty == .oid and n.reg != .none and mode != .implicit) {
+                try regText(context, id);
+                return id;
+            }
             // SQLite's affinities (sqlite_semantics): a string meeting a
             // number (compared, unioned, stored) is read as one, and a
             // number meeting a string is its text, in any context.
@@ -4112,10 +4177,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn selectSetBuiltin(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.kind != .function or n.func != .none or n.name.quoted or context.dialect != .postgres) return false;
             if (try expandArrayCall(context, scope, n)) return true;
+            if (try indexPositionCall(context, scope, n)) return true;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
             if (types.same(name.slice(), "ts_token_type")) return tokenTypeCall(context, scope, n);
+            if (server_sets.lookup(name.slice())) |which| return serverSetCall(context, scope, n, which);
             if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             if (types.same(name.slice(), "pg_listening_channels")) return listeningChannelsCall(context, scope, n, .pg_listening_channels, .text);
             if (types.same(name.slice(), "pg_tablespace_databases")) return listeningChannelsCall(context, scope, n, .pg_tablespace_databases, .oid);
@@ -4188,6 +4255,15 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// information_schema._pg_index_position(oid, smallint).
+        fn indexPositionCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
+            if (!types.same(toName(context, n.name).slice(), "_pg_index_position")) return false;
+            if (n.window != none) return overNotWindow(context, n);
+            try typeBuiltinScalar(context, scope, n, .index_position);
+            return true;
+        }
+
         /// information_schema._pg_expandarray(anyarray): a set-returning
         /// call of a select list returning the anonymous record (x
         /// anyelement, n int4); the element type is in `cast_type`.
@@ -4246,6 +4322,34 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = .record;
             n.typmod = -1;
             n.func = .srf_token_type;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// The arguments of a server_sets.sig function; the call's type is
+        /// record, or text for pg_ls_dir.
+        fn bindServerSet(context: *const Context, scope: *const Scope, call: *ast.Node, which: server_sets.Set) Error!void {
+            if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+            var count: usize = 0;
+            var arg = call.b;
+            while (arg != none) : (arg = context.node(arg).next) {
+                try typeExpr(context, scope, arg);
+                count += 1;
+            }
+            const wanted = server_sets.arguments(which, count) orelse return error.UndefinedFunction;
+            if (count != 0) try bindSignature(context, call, wanted, .text, false);
+            call.integer = @intFromEnum(which);
+            call.ty = if (server_sets.fields(which) == null) .text else .record;
+        }
+
+        /// The same call in a select list.
+        fn serverSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, which: server_sets.Set) Error!bool {
+            if (n.window != none) return overNotWindow(context, n);
+            const seen = try setCallSlot(context, scope, n);
+            try bindServerSet(context, scope, n, which);
+            n.typmod = -1;
+            n.func = .srf_server_set;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -4532,6 +4636,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
+                        try regText(context, item);
                     }
                     n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
                     n.constant = listConstant(context, n.b);
@@ -4540,6 +4645,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 1) return error.UndefinedFunction;
                     // anyelement: an untyped literal is 42804.
                     if (context.node(n.b).ty == .unknown) return error.TypeMismatch;
+                    try regText(context, n.b);
                     if (try jsonCastCall(context, n.b)) |call| n.b = call;
                     n.ty = if (n.func == .to_json) .json else .jsonb;
                     n.constant = isConstant(context, n.b);
@@ -4639,9 +4745,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (f == .string_to_table) {
                         if (count != 2 and count != 3) return error.UndefinedFunction;
                         try bindSignature(context, n, (&[_]T{ .text, .text, .text })[0..count], .text, false);
+                    } else if (f == .pg_get_keywords) {
+                        if (count != 0) return error.UndefinedFunction;
                     } else try bindSignature(context, n, &[_]T{document}, JS.valueType(f), false);
                     n.typmod = -1;
-                    if (JS.shape(f) == .key_value or JS.shape(f) == .coldef) n.ty = .record;
+                    if (JS.shape(f) == .key_value or JS.shape(f) == .coldef or JS.shape(f) == .keywords) n.ty = .record;
                 },
             }
             n.constant = false;
@@ -4727,6 +4835,8 @@ pub fn Binder(comptime config: types.Config) type {
                     try jsonSetColumn(context, p, 1, literalName("value"), JS.valueType(f), -1);
                     column = 2;
                 },
+                // pg_get_keywords in FROM is Series.keywords.
+                .keywords => return error.UnsupportedStatement,
                 .composite, .coldef => if (JS.shape(f) == .coldef or anonymous) {
                     if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
                     if (anonymous) try checkAnonymousRow(context, context.node(call.b), item.column_aliases);
@@ -4988,6 +5098,32 @@ pub fn Binder(comptime config: types.Config) type {
                         else => error.UndefinedFunction,
                     };
                 },
+                .pg_stat_file, .pg_control_checkpoint, .pg_control_init, .pg_control_recovery, .pg_control_system => {
+                    const wanted: []const T = if (f != .pg_stat_file) &.{} else if (count == 2) &.{ .text, .boolean } else &.{.text};
+                    try builtinSignature(context, n, args[0..count], wanted, .record);
+                    n.typmod = -1;
+                },
+                .pg_column_toast_chunk_id => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .oid, true);
+                    // The table column it reads: its storage and its
+                    // table's toast_tuple_target decide (`text.len` its
+                    // table's slot + 1, `column` its attribute number).
+                    const read = context.node(args[0]);
+                    if (read.kind == .column) {
+                        var owner: ?*const Scope = scope;
+                        for (0..read.level) |_| owner = if (owner) |o| o.parent else null;
+                        if (owner) |o| if (read.relation < o.rel_count) if (o.rels[read.relation].table orelse o.rels[read.relation].read_table) |slot| {
+                            n.text.len = slot + 1;
+                            n.column = read.column + 1;
+                        };
+                    }
+                },
+                .index_position => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .int2 }, .int4),
+                .pg_log_backend_memory_contexts => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .boolean),
+                .pg_replication_origin_create, .pg_replication_origin_oid => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .oid),
+                .pg_replication_origin_drop => return builtinSignature(context, n, args[0..count], &[_]T{.text}, .void),
                 .pg_current_logfile => {
                     // proisstrict false: a NULL format reads as none.
                     if (count > 1) return error.UndefinedFunction;
@@ -5137,6 +5273,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_sleep => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
                 .pg_sleep_for => return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .void),
                 .timeofday => return builtinSignature(context, n, args[0..count], &[_]T{}, .text),
+                .lost_column => {
+                    if (context.plans) |plans| plans.lost_outputs = true;
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text, .text, .text, .text, .text }, .text);
+                },
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
@@ -5549,6 +5689,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (first == .unknown and isJsonConstructorName(context, n)) {
                         try coerce(context, args[0], .text);
                     } else if (first == .unknown) return error.TypeMismatch;
+                    try regText(context, args[0]);
                     return if (kind == .json_agg) .json else .jsonb;
                 },
                 .json_object_agg, .jsonb_object_agg => {
@@ -7375,7 +7516,7 @@ pub fn Binder(comptime config: types.Config) type {
             extFunctionOverload(context, n, count);
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
-                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => {},
+                .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type, .srf_server_set => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
@@ -7860,9 +8001,9 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{ .oid, .int4 }, .text, true);
                     n.constant = false;
                 },
-                .current_user, .session_user => {
+                .current_user, .session_user, .system_user => {
                     if (count != 0) return error.UndefinedFunction;
-                    n.ty = .name;
+                    n.ty = if (n.func == .system_user) .text else .name;
                     n.constant = false;
                 },
                 // pg_typeof("any") is not strict: the argument is evaluated
@@ -8157,6 +8298,12 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.func) {
                 .xmlconcat => {
                     if (n.b == none) return error.Syntax;
+                    // xmlconcat2(xml, xml), by name or as a user operator's
+                    // function (nameless).
+                    if (n.name.len == 0 or types.same(toName(context, n.name).slice(), "xmlconcat2")) {
+                        n.integer = 1;
+                        return bindSignature(context, n, &[_]ast.Type{ .xml, .xml }, .xml, false);
+                    }
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .xml);
@@ -9945,6 +10092,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var index: usize = 0;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                        try regText(context, item);
                         if (index == 0 and n.func == .concat_ws and !value.castable(context.node(item).ty, .text, .implicit)) return error.UndefinedFunction;
                         constant = constant and isConstant(context, item);
                         index += 1;
@@ -10638,7 +10786,9 @@ pub fn Binder(comptime config: types.Config) type {
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
-            return bindPolicyNode(&sub, try P.parseExpression(text, context.pool), table, named);
+            const id = try P.parseExpression(text, context.pool);
+            _ = try policyRowPlace(&sub, id, named, null);
+            return bindPolicyNode(&sub, id, table, named);
         }
 
         /// bindPolicyTextAs of an expression parsed already (its spans in
@@ -10655,6 +10805,35 @@ pub fn Binder(comptime config: types.Config) type {
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// The policy's own references to its row's ctid, as a constant: a
+        /// new row has no place yet when the policies check it (its
+        /// tts_tid is invalid: `invalid`, the text `(4294967295,0)` in the
+        /// context's source), and a policy being created only needs the
+        /// type. Whether there was one.
+        pub fn policyRowPlace(context: *const Context, id: u16, named: usize, invalid: ?lexer.Quoted) Error!bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery => return false,
+                .in_subquery => return policyRowPlace(context, n.a, named, invalid),
+                .column => {
+                    if (n.star or !types.same(toName(context, n.name).slice(), "ctid")) return false;
+                    if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), context.tables[named].name.slice())) return false;
+                    const literal = try context.pool.add(if (invalid) |text| .{ .kind = .text_literal, .text = text } else .{ .kind = .null_literal });
+                    context.pool.nodes[id] = .{ .kind = .cast, .cast_type = .tid, .typmod = -1, .a = literal, .next = context.pool.nodes[id].next };
+                    return true;
+                },
+                else => {},
+            }
+            const a = n.a;
+            const c = n.c;
+            var item = n.b;
+            const list = listOwner(n.kind);
+            var found = try policyRowPlace(context, a, named, invalid);
+            while (item != none) : (item = if (list) context.node(item).next else none) found = try policyRowPlace(context, item, named, invalid) or found;
+            return try policyRowPlace(context, c, named, invalid) or found;
         }
 
         /// check_usage_on_types (dependency.c): an expression a DDL
@@ -12233,6 +12412,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.a = none;
                 n.b = head;
                 n.name = .{};
+                n.qualifier = .{};
                 return typeExpr(context, scope, id);
             };
             return error.UnsupportedStatement;
@@ -12768,6 +12948,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return err;
                     };
+                    if (context.node(id).ty == .record) try currentRow(context, id);
                 },
                 .catalog_tableoid => n.constant = false,
                 // Already typed (a shared subtree typed twice).
@@ -12883,7 +13064,13 @@ pub fn Binder(comptime config: types.Config) type {
                             if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                             if (context.node(n.a).ty == .bpchar) n.a = try convert(context, n.a, .text, -1, .implicit);
                             if (context.node(n.b).ty == .bpchar) n.b = try convert(context, n.b, .text, -1, .implicit);
-                            if (!value.stringType(context.node(n.a).ty) and !value.stringType(context.node(n.b).ty)) return error.UndefinedFunction;
+                            if (!value.stringType(context.node(n.a).ty) and !value.stringType(context.node(n.b).ty)) {
+                                // Only a user operator takes them (`xml || xml`).
+                                n.text.len = 2;
+                                return selectUserOperator(context, scope, id, "||");
+                            }
+                            try regText(context, n.a);
+                            try regText(context, n.b);
                             n.ty = .text;
                         },
                         .contains, .contained => if (geometricType(context.node(n.a).ty) or geometricType(context.node(n.b).ty)) try geometricOperator(context, n) else if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (types.isArray(context.node(n.a).ty) or types.isArray(context.node(n.b).ty)) try arrayContainment(context, n) else try jsonOperator(context, n),
@@ -14209,18 +14396,26 @@ pub fn Binder(comptime config: types.Config) type {
             // is its output function's text, the object's name.
             const reg = context.node(id).reg;
             if (target == .text and ty == .oid and reg != .none) {
-                // In place, so a list holding `id` keeps it.
-                const inner = try context.pool.add(context.node(id).*);
-                context.node(inner).next = none;
-                const n = context.node(id);
-                const next = n.next;
-                n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
-                try context.pool.raise(id, inner);
+                try regText(context, id);
                 return id;
             }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// A reg type value becomes its output function's text, the object's
+        /// name, where PostgreSQL prints the value (format, concat, ||, the
+        /// JSON builders). In place, so a list holding `id` keeps it.
+        fn regText(context: *const Context, id: u16) Error!void {
+            const reg = context.node(id).reg;
+            if (reg == .none or context.node(id).ty != .oid) return;
+            const inner = try context.pool.add(context.node(id).*);
+            context.node(inner).next = none;
+            const n = context.node(id);
+            const next = n.next;
+            n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
+            try context.pool.raise(id, inner);
         }
 
         /// A string assigned to a reg type column: read by the type's input
@@ -14527,6 +14722,26 @@ pub fn Binder(comptime config: types.Config) type {
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
         }
 
+        /// The slot of the table whose TOAST table `schema.name` is
+        /// (toast.sig), Source.sequence of a `.toast_chunks` source;
+        /// toast.no_slot for a catalog's.
+        fn toastTableNamed(context: *const Context, schema: ?ast.Ident, name: ast.Ident) ?usize {
+            const qualifier = schema orelse return null;
+            if (context.dialect != .postgres) return null;
+            const wanted = toName(context, name);
+            const named = toast.parseName(wanted.slice()) orelse return null;
+            if (named.index) return null;
+            const schema_name = toName(context, qualifier);
+            const permanent = types.same(schema_name.slice(), "pg_toast");
+            if (!permanent and !std.mem.startsWith(u8, schema_name.slice(), "pg_toast_temp_")) return null;
+            if (permanent) for (&toast.catalog_toasts) |*entry| if (entry.relation == named.relation) return toast.no_slot;
+            const slot = findTableOid(context, named.relation) orelse return null;
+            const table = &context.tables[slot];
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count], if (context.rel_options) |pool| pool.find(table.oid) else &.{})) return null;
+            if (permanent == (context.temp_namespace != 0 and table.namespace == context.temp_namespace)) return null;
+            return slot;
+        }
+
         fn inlinedText(context: *const Context, at: usize) bool {
             for (context.inline_text) |range| if (at >= range[0] and at < range[1]) return true;
             return false;
@@ -14569,6 +14784,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (err != error.TableNotFound) return err;
                 if (viewOf(context, schema, name)) |view| if (catalog.bootstrapRelationOid(view) != null)
                     return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{@tagName(view)}).raise();
+                // A TOAST table's rows are nobody's to change either
+                // (CheckValidResultRel names a superuser's attempt).
+                if (toastTableNamed(context, schema, name) != null) {
+                    if (context.namespace_usage) |usage| usage.check(usage.ptr, context.session.role, catalog.toast_namespace, context.snapshot) catch |failure| return amendAt(context, failure, identStart(schema.?));
+                    if (context.session.role == catalog_objects.bootstrap_role) return fail(context, error.WrongObjectType).message("cannot change TOAST relation \"{s}\"", .{toName(context, name).slice()}).raise();
+                    return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{toName(context, name).slice()}).raise();
+                }
                 return relationMissing(context, schema, name);
             };
             if (found.kind == 'S') return error.TableNotFound;
@@ -14759,7 +14981,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// index keeps its functions whatever the search path of the session
         /// that evaluates it later. `span` of `source` was just bound into
         /// the pool's nodes from `first_node`.
-        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: *V.Text) Error!void {
+        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: anytype) Error!void {
             const base = out.len;
             const text = span.slice(source);
             const limit: usize = @as(usize, span.start) + span.len;
@@ -14906,8 +15128,19 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Stored expression `text` with column `from` renamed.
-        pub fn renamedExpression(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            return renameReferences(text, from, to);
+        pub fn renamedExpression(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            return renameReferences(session, text, from, to);
+        }
+
+        /// Expression `text` of a statistics object bound against table slot
+        /// `table`; null when it calls a function that is not immutable.
+        pub fn bindStatisticsText(context: *const Context, text: []const u8, table: usize) Error!?u16 {
+            var sub = context.*;
+            sub.source = text;
+            const id = try P.parseExpression(text, context.pool);
+            const scope = tableScope(&sub, table);
+            try typeExpr(&sub, &scope, id);
+            return if (immutableExpression(&sub, id, false)) id else null;
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -15008,26 +15241,32 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
-        /// index_reloptions of CREATE INDEX ... WITH (...): each access
-        /// method's parameters (reloptions.c), their kinds and bounds;
-        /// anything else is 22023. The values are accepted, not kept.
-        noinline fn indexReloptions(context: *const Context, create: *const Ast.CreateIndex) Error!void {
+        /// The storage parameters a statement gives an index: spans of
+        /// `source`, both the statement's own.
+        pub const IndexOptions = struct { source: []const u8 = "", options: []const Ast.RelOption = &.{} };
+
+        /// index_reloptions of an index's WITH (...) or SET (...): each
+        /// access method's parameters (reloptions.c), their kinds and
+        /// bounds; anything else is 22023.
+        noinline fn indexReloptions(context: *const Context, hash: bool, method: u8, options: []const Ast.RelOption) Error!void {
             const Kind = enum { int, boolean, buffering };
             const Known = struct { name: []const u8, kind: Kind, low: i64 = 0, high: i64 = 0 };
             const fillfactor: Known = .{ .name = "fillfactor", .kind = .int, .low = 10, .high = 100 };
-            const known: []const Known = if (create.hash) &.{fillfactor} else switch (create.method) {
+            const known: []const Known = if (hash) &.{fillfactor} else switch (method) {
                 @intFromEnum(IC.Method.gin) => &.{ .{ .name = "fastupdate", .kind = .boolean }, .{ .name = "gin_pending_list_limit", .kind = .int, .low = 64, .high = 2097151 } },
                 @intFromEnum(IC.Method.gist) => &.{ fillfactor, .{ .name = "buffering", .kind = .buffering } },
                 @intFromEnum(IC.Method.brin) => &.{ .{ .name = "pages_per_range", .kind = .int, .low = 1, .high = 131072 }, .{ .name = "autosummarize", .kind = .boolean } },
                 @intFromEnum(IC.Method.spgist) => &.{fillfactor},
                 else => &.{ fillfactor, .{ .name = "deduplicate_items", .kind = .boolean } },
             };
-            for (create.options[0..create.option_count]) |*option| {
+            for (options, 0..) |*option, at| {
                 if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
                 const name = toName(context, option.name);
                 const spec = for (known) |candidate| {
                     if (std.mem.eql(u8, candidate.name, name.slice())) break candidate;
                 } else return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                for (options[0..at]) |*earlier| if (std.mem.eql(u8, toName(context, earlier.name).slice(), name.slice()))
+                    return fail(context, error.InvalidParameterValue).message("parameter \"{s}\" specified more than once", .{spec.name}).raise();
                 // transformRelOptions: a bare name is "true".
                 var buffer: [72]u8 = undefined;
                 var raw: []const u8 = "true";
@@ -15118,8 +15357,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
             }
-            try indexReloptions(context, create);
-            var expressions: V.Text = .{};
+            try indexReloptions(context, create.hash, create.method, create.options[0..create.option_count]);
+            var expressions: DefinitionBuilder = .{ .session = context.session };
             var siglens: [S.key_capacity]u16 = @splat(0);
             for (context.pool.indexElementsOf(create.elements)) |*element| {
                 var column: S.ColumnNumber = S.expression_key;
@@ -15133,14 +15372,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.columns[column].virtual) return error.UnsupportedStatement;
                 } else {
                     const text = element.expression.slice(context.source);
-                    if (expressions.len != 0) {
-                        if (expressions.len == config.text_bytes) return error.TextCapacity;
-                        expressions.bytes[expressions.len] = 0;
-                        expressions.len += 1;
-                    }
-                    if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
-                    @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
-                    expressions.len += text.len;
+                    if (expressions.len != 0) try expressions.append("\x00");
                     try indexSystemColumns(context, text, entry);
                     // `column COLLATE name` (no node of its own) is an index
                     // column (ComputeIndexAttrs: no position); an expression
@@ -15151,7 +15383,6 @@ pub fn Binder(comptime config: types.Config) type {
                     // DefineIndex: CheckUsageOnTypesInSingleRelExpr, type
                     // names schema-qualified (round 15, security lane).
                     if (element.node != none) try typeUsage(context, root, true, true);
-                    expressions.len -= text.len;
                     try qualifiedCalls(context, context.source, element.expression, first_node, &expressions);
                     key_type = context.node(root).ty;
                     // ConstructTupleDescriptor's CheckAttributeType: an
@@ -15172,7 +15403,7 @@ pub fn Binder(comptime config: types.Config) type {
                 definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
                 definition.key_count += 1;
             }
-            definition.expressions = expressions;
+            definition.expressions = expressions.text();
             for (context.pool.namesOf(create.includes)) |ident| {
                 const column: S.ColumnNumber = @intCast(try indexColumn(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
@@ -15182,11 +15413,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (create.predicate.len != 0) {
                 const text = create.predicate.slice(context.source);
-                if (text.len > config.text_bytes) return error.TextCapacity;
+                var predicate: DefinitionBuilder = .{ .session = context.session };
                 try indexSystemColumns(context, text, entry);
                 const first_node: usize = context.pool.len;
                 try typeUsage(context, try bindIndexText(context, text, index, true), false, true);
-                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &definition.predicate);
+                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &predicate);
+                definition.predicate = predicate.text();
             }
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
@@ -15216,11 +15448,12 @@ pub fn Binder(comptime config: types.Config) type {
                     return described;
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.includes[0..definition.include_count], definition.expressions.slice(), entry.indexes[0..entry.index_count]);
-            if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
+            if (entry.index_count == S.index_capacity or !S.index_storage) return over(context, .table_indexes, error.IndexCapacity);
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
             out.extras.indexes[out.extras.index_count] = definition;
+            out.with = .{ .source = context.source, .options = create.options[0..create.option_count] };
             try indexOpclassOptions(context, entry, definition.name.slice(), null, siglens[0..definition.key_count], out);
             if (create.unique) out.check_index = out.extras.index_count;
             out.concurrently = create.concurrently;
@@ -15916,26 +16149,32 @@ pub fn Binder(comptime config: types.Config) type {
                 return builder.message("RETURNING must have at least one column", .{}).raise();
             }
             const base = entry.column_count;
-            for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base)) {
+            for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, false)) {
                 out.system_columns = true;
+                break;
+            };
+            if (out.system_columns) for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, true)) {
+                out.transaction_columns = true;
                 break;
             };
             return out;
         }
 
         /// Expression `id` reads a system column of a RETURNING image
-        /// (relations 0 .. 2, at `base` past the table's columns).
-        fn imageSystemColumn(context: *const Context, id: u16, base: usize) bool {
+        /// (relations 0 .. 2, at `base` past the table's columns);
+        /// `written`: one other than ctid, of the row as written (not OLD).
+        fn imageSystemColumn(context: *const Context, id: u16, base: usize, written: bool) bool {
             if (id == none) return false;
             const n = context.node(id);
-            if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count) return true;
-            if (imageSystemColumn(context, n.a, base) or imageSystemColumn(context, n.c, base)) return true;
+            if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count and
+                (!written or n.relation != 1 and n.column != base)) return true;
+            if (imageSystemColumn(context, n.a, base, written) or imageSystemColumn(context, n.c, base, written)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = context.node(item).next) if (imageSystemColumn(context, item, base)) return true;
+                while (item != none) : (item = context.node(item).next) if (imageSystemColumn(context, item, base, written)) return true;
                 return false;
             }
-            return imageSystemColumn(context, n.b, base);
+            return imageSystemColumn(context, n.b, base, written);
         }
 
         /// The first relation of RETURNING's FROM / USING items (after the
@@ -16412,6 +16651,53 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn compositeCatalog(context: *const Context) ?*const catalog_objects.Objects(config) {
             return context.composite_types orelse context.user_type_catalog;
+        }
+
+        /// Whether row type `oid`, or one its attributes hold, may have been
+        /// altered since values of it were formed (Objects.reshaped).
+        fn reshapedRow(context: *const Context, oid: u32, depth: usize) bool {
+            const objects = compositeCatalog(context) orelse return false;
+            if (objects.reshaped == 0) return false;
+            if (objects.reshapedType(oid) or depth == 16) return true;
+            if (row_types.relationOfRowType(oid)) |relation| {
+                const table = &context.tables[findTableOid(context, relation) orelse return false];
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
+                    if (column.typmod <= 0 or reshapedRow(context, @intCast(column.typmod), depth + 1)) return true;
+                }
+                return false;
+            }
+            var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return false };
+            while (fields.next()) |field| {
+                const array = field.oid == types.record_array_oid;
+                if (!array and types.typeFromOid(field.oid) != null) continue;
+                if (types.baseFieldData(field.typmod) != null) continue;
+                if (array and field.typmod <= 0) return true;
+                if (reshapedRow(context, if (array) @intCast(field.typmod) else field.oid, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        /// A column of an altered row type: under a cast to its own type,
+        /// which brings the value up to date (docs/SQL_COMPOSITE_VERSIONS.md).
+        /// Columns of other types stay as they are.
+        fn currentRow(context: *const Context, id: u16) Error!void {
+            const n = context.node(id);
+            if (context.dialect != .postgres or n.typmod <= 0 or !reshapedRow(context, @intCast(n.typmod), 0)) return;
+            const inner = try context.pool.add(n.*);
+            const column = context.node(inner);
+            column.next = none;
+            const outer = context.node(id);
+            const next = outer.next;
+            outer.* = .{ .kind = .cast, .a = inner, .cast_type = .record, .ty = .record, .typmod = column.typmod, .nominal = column.nominal, .nominal_array = column.nominal_array, .name = column.name, .next = next, .implicit_coercion = true };
+            try context.pool.raise(id, inner);
+        }
+
+        /// Whether field selection from `base` must look at the value's
+        /// version: its type was altered, or a routine made the value.
+        fn versionedBase(context: *const Context, base: *const ast.Node) bool {
+            if (context.dialect != .postgres or base.typmod <= 0 or base.kind == .row_constructor) return false;
+            return (base.kind == .function and base.func == .routine) or reshapedRow(context, @intCast(base.typmod), 0);
         }
 
         /// format_type's name of a value type: a composite type's own name.
@@ -17216,6 +17502,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            if (n.kind == .function and n.func == .srf_server_set) {
+                const fields = server_sets.fields(@enumFromInt(n.integer)) orelse return null;
+                for (fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            }
             // json[b]_each[_text]'s OUT key, OUT value in a select list.
             if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .key_value) {
                 const index: usize = if (name) |wanted| (if (types.same(wanted, "key")) 0 else if (types.same(wanted, "value")) 1 else return null) else want;
@@ -17230,6 +17524,14 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..SD.field_count) |index| {
                     const hit = if (name) |wanted| types.same(SD.fieldName(index), wanted) else index == want;
                     if (hit) return .{ .index = index, .ty = SD.fieldType(index), .typmod = -1, .name = SD.fieldName(index) };
+                }
+                return null;
+            }
+            // pg_get_keywords()'s OUT parameters in a select list.
+            if (n.kind == .function and n.func == .json_set_call and JS.shape(JS.of(n)) == .keywords) {
+                for (JS.keyword_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
                 }
                 return null;
             }
@@ -17386,6 +17688,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.nominal = field.nominal;
             n.nominal_array = field.nominal != 0 and domainArrayType(context, field.nominal);
             n.constant = isConstant(context, n.a);
+            n.distinct = versionedBase(context, context.node(n.a));
         }
 
         /// A column of a user type (domains lane, B11 wave 6): a domain's
@@ -17412,7 +17715,26 @@ pub fn Binder(comptime config: types.Config) type {
                 .detail("Virtual generated columns that make use of user-defined types are not yet supported.", .{}).raise();
         }
 
+        /// typenameTypeMod: the modifier the base type's typmod_in makes
+        /// of the list written after the name (the parser leaves its offset
+        /// in the definition's typmod), its errors at the type's name.
+        noinline fn baseColumnTypmod(context: *const Context, definition: *const Ast.ColumnDef, name: []const u8, info: *const catalog_objects.BaseInfo) Error!i32 {
+            const at = identStart(if (definition.user_type_schema.len != 0) definition.user_type_schema else definition.user_type);
+            if (info.typmod_in == 0) return failAt(context, error.Syntax, at).message("type modifier is not allowed for type \"{s}\"", .{name}).raise();
+            // An input function that takes the modifier (cstring, oid,
+            // integer) would have to be called with it.
+            if (context.routines) |set| for (set.routines[0..set.routines_end]) |*routine| {
+                if (routine.oid == info.input and routine.arg_count > 1) return error.UnsupportedStatement;
+            };
+            var failure: base_typmod.Failure = .{};
+            return base_typmod.parse(info.typmod_in, context.source, @intCast(definition.typmod), &failure) catch |err| {
+                if (failure.len == 0) return err;
+                return failAt(context, err, at).message("{s}", .{failure.slice()}).raise();
+            };
+        }
+
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
+            if (definition.typmod >= 0 and (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, false)) == null) return error.UnsupportedStatement;
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
@@ -17452,6 +17774,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const data = types.userBaseData(info.repr).?;
                 column.data_type = if (definition.user_array) types.arrayData(data) orelse return error.UnsupportedStatement else data;
                 column.typmod = @intCast(object.oid);
+                if (definition.typmod >= 0) column.setUserTypmod(try baseColumnTypmod(context, definition, object.name.slice(), &info));
                 return;
             }
             // An enum column: enum_value with the type's OID as typmod.
@@ -18307,7 +18630,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (!collation.collatable(ty)) return collation.none_oid;
             if (systemWhich(context, rel, column) != null) return collation.none_oid;
             if (rel.table) |index| {
-                const stored = context.tables[index].columns[column].collation;
+                const stored = context.tables[index].columns[column].collationOid();
                 if (stored != 0) return stored;
                 return collation.typeCollation(ty);
             }
@@ -19450,7 +19773,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return true;
                 }
@@ -19683,7 +20006,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return;
                 };
@@ -19697,7 +20020,7 @@ pub fn Binder(comptime config: types.Config) type {
                     bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
                     const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
                     const name = n.name;
-                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next, .distinct = versionedBase(context, context.node(base)) };
                     try context.pool.raise(nodeIndex(context, n), base);
                     return;
                 };
@@ -20098,6 +20421,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (s.merge_when) return failAt(context, error.UnsupportedStatement, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
                 .message("cannot use system column \"{s}\" in MERGE WHEN condition", .{system_column_names[which]}).raise();
             if (s.system_rows) return relation < returning_sources;
+            if (s.target_rows) {
+                if (relation == 0) context.pool.target_system = true;
+                return relation == 0;
+            }
             if (s.plan == none) return false;
             const plans = plansOf(context);
             const current = &plans.items[s.plan].sources[relation];
@@ -20111,8 +20438,10 @@ pub fn Binder(comptime config: types.Config) type {
             // The table's access paths do not read a derived relation.
             source.key = none;
             source.probe = none;
-            source.reverse = none;
-            source.fold = none;
+            if (relation == 0) {
+                plans.items[s.plan].reverse = none;
+                plans.items[s.plan].fold = none;
+            }
             source.index_probe = none;
             source.probe_index = no_index;
             source.index = .{};
@@ -20145,7 +20474,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The table a heap-rows block reads (a source that names system
         /// columns reads its table through one, so `source.table` is null).
-        fn heapRowsTable(context: *const Context, plan: u16) ?usize {
+        pub fn heapRowsTable(context: *const Context, plan: u16) ?usize {
             if (plan == none) return null;
             const p = &plansOf(context).items[plan];
             if (p.series != .heap_rows) return null;
@@ -21661,7 +21990,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.ties_limit = p.limit;
             p.limit = 0xffffffffffffffff;
             for (keys, 0..) |key, index| p.tie_keys[index] = key;
-            p.tie_key_count = keys.len;
+            p.tie_key_count = @intCast(keys.len);
         }
 
         /// Whether expression `id` reads a column `level` query levels up.
@@ -22331,6 +22660,37 @@ pub fn Binder(comptime config: types.Config) type {
             return left == none and right == none;
         }
 
+        /// The aggregate before `at` (from 1; 0: none) whose transition
+        /// state user aggregate `at` reads too (find_compatible_trans): the
+        /// same transition function, state type and initial value over the
+        /// same input, and no final function that writes the state.
+        noinline fn sharedState(context: *const Context, p: *const Plan, at: usize) u8 {
+            const agg = &p.aggs[at];
+            const def = aggregateOf(context, agg.host) orelse return 0;
+            if (def.finalfn != 0 and def.final_modify == 'w') return 0;
+            if (varies(context, agg.arg) or varies(context, agg.filter)) return 0;
+            for (p.aggs[0..at], 1..) |*other, position| {
+                if (position > 255) return 0;
+                if (other.kind != .user or other.variant != 0 or other.distinct != agg.distinct or other.arg_ty != agg.arg_ty) continue;
+                const theirs = aggregateOf(context, other.host) orelse continue;
+                if (theirs.finalfn != 0 and theirs.final_modify == 'w') continue;
+                if (theirs.kind != def.kind or theirs.transfn != def.transfn or theirs.transtype != def.transtype or theirs.transtypmod != def.transtypmod) continue;
+                if ((theirs.initval == null) != (def.initval == null)) continue;
+                if (def.initval) |text| if (!std.mem.eql(u8, text, theirs.initval.?)) continue;
+                if (!sameExpr(context, other.arg, agg.arg) or !sameExpr(context, other.filter, agg.filter)) continue;
+                return @intCast(position);
+            }
+            return 0;
+        }
+
+        fn aggregateOf(context: *const Context, index: u16) ?aggregate_def.Definition {
+            const objects = context.routines orelse return null;
+            if (index >= objects.routines_end) return null;
+            const routine = &objects.routines[index];
+            if (!routine.live or routine.kind != 'a') return null;
+            return aggregate_def.decode(routine.body.slice()) catch null;
+        }
+
         /// The text of a parenthesized sub-select whose "(" is at 1-based
         /// `at`, through its matching ")" (quotes and comments skipped).
         fn sublinkText(source: []const u8, at: usize) ?[]const u8 {
@@ -22369,11 +22729,12 @@ pub fn Binder(comptime config: types.Config) type {
             const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else 0;
             const host: u16 = if (n.agg == .host or n.agg == .user) @intCast(n.integer) else 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
-                if (agg.kind == n.agg and agg.variant == variant and agg.host == host and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
+                if (agg.kind == n.agg and (agg.variant == variant or agg.kind == .user) and agg.host == host and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == p.aggs.len) return over(context, .aggregates, error.StatementTooComplex);
             p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
                 .indeterminate = n.input_ctype == .indeterminate, .host = host };
+            if (n.agg == .user) p.aggs[p.agg_count].variant = sharedState(context, p, p.agg_count);
             p.agg_count += 1;
             return p.agg_count - 1;
         }
@@ -24213,18 +24574,13 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSignature(context, call, &.{types.arrayType(.text).?}, .text, true);
                 series = .options_to_table;
                 ty = .text;
-            } else if (context.dialect == .postgres and !call.name.quoted and serverFileListing(name.slice()) != null and
+            } else if (context.dialect == .postgres and !call.name.quoted and server_sets.lookup(name.slice()) != null and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
             {
-                const which = serverFileListing(name.slice()).?;
-                if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
-                if (which == .replslot) {
-                    if (call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
-                    try typeExpr(context, &inner, call.b);
-                    try bindSignature(context, call, &.{.text}, .text, false);
-                } else if (call.b != none) return error.UndefinedFunction;
-                call.integer = @intFromEnum(which);
-                call.ty = .record;
+                const which = server_sets.lookup(name.slice()).?;
+                try bindServerSet(context, &inner, call, which);
+                if (server_sets.fields(which) != null and item.column_aliases != none and context.node(item.column_aliases).boolean)
+                    return failAt(context, error.Syntax, identStart(context.node(item.column_aliases).name)).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
                 series = .server_files;
                 ty = .text;
             } else if (context.dialect == .postgres and !call.name.quoted and types.same(name.slice(), "pg_get_keywords") and
@@ -24437,9 +24793,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.count = fields.len;
             }
-            if (series == .server_files) {
-                // proallargtypes' OUT columns (name, size, modification).
-                const fields = [_]FB.RecordField{ .{ .name = "name", .ty = .text }, .{ .name = "size", .ty = .int8 }, .{ .name = "modification", .ty = .timestamptz } };
+            if (series == .server_files) if (server_sets.fields(@enumFromInt(context.node(item.function).integer))) |fields| {
+                // proallargtypes' OUT columns; setof text is one column.
                 try roomColumns(context, p, fields.len);
                 for (fields, 0..) |field, column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
@@ -24448,7 +24803,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = fields.len;
-            }
+            };
             if (series == .keywords) {
                 const fields = [_]FB.RecordField{ .{ .name = "word", .ty = .text }, .{ .name = "catcode", .ty = .pg_internal_char }, .{ .name = "barelabel", .ty = .boolean }, .{ .name = "catdesc", .ty = .text }, .{ .name = "baredesc", .ty = .text } };
                 try roomColumns(context, p, fields.len);
@@ -24908,8 +25263,8 @@ pub fn Binder(comptime config: types.Config) type {
             s.sample_seed = seed;
             s.index = .{};
             s.key = none;
-            s.reverse = none;
-            s.fold = none;
+            p.reverse = none;
+            p.fold = none;
         }
 
         /// `SELECT *` over one relation as a plan of its own.
@@ -25146,6 +25501,448 @@ pub fn Binder(comptime config: types.Config) type {
             if (!listOwner(n.kind)) return toInner(context, child, n.b);
             var item = n.b;
             while (item != none) : (item = context.node(item).next) toInner(context, child, item);
+        }
+
+        // ---- quals that call user functions (createplan.c, order lane) -----
+
+        /// WHERE conjuncts with their security levels (RestrictInfo's
+        /// security_level): a conjunct of a higher level runs only on rows
+        /// every conjunct of the lower ones kept.
+        const Quals = struct {
+            ids: [index_conjuncts]u16 = undefined,
+            levels: [index_conjuncts]u8 = undefined,
+            count: usize = 0,
+            top: u8 = 0,
+
+            fn add(self: *Quals, id: u16, level: u8) bool {
+                if (self.count == self.ids.len) return false;
+                self.ids[self.count] = id;
+                self.levels[self.count] = level;
+                self.count += 1;
+                self.top = @max(self.top, level);
+                return true;
+            }
+
+            /// The conjuncts of `root` in written order. An AND whose
+            /// `symmetric` is set starts a new level at its right side.
+            fn read(self: *Quals, context: *const Context, root: u16) bool {
+                if (root == none) return true;
+                const n = context.node(root);
+                if (n.kind != .and_op) return self.add(root, self.top);
+                if (!self.read(context, n.a)) return false;
+                if (n.symmetric) self.top += 1;
+                return self.read(context, n.b);
+            }
+
+            fn drop(self: *Quals, index: usize) void {
+                std.mem.copyForwards(u16, self.ids[index .. self.count - 1], self.ids[index + 1 .. self.count]);
+                std.mem.copyForwards(u8, self.levels[index .. self.count - 1], self.levels[index + 1 .. self.count]);
+                self.count -= 1;
+            }
+
+            /// order_qual_clauses: by level, then by cost, else as written.
+            /// A cheap conjunct that leaks nothing runs at the lowest level.
+            fn sort(self: *Quals, context: *const Context) void {
+                var costs: [index_conjuncts]f64 = undefined;
+                for (self.ids[0..self.count], self.levels[0..self.count], costs[0..self.count]) |id, *level, *cost| {
+                    cost.* = qualCost(context, id);
+                    if (level.* != 0 and cost.* < 10 and !leaks(context, id)) level.* = 0;
+                }
+                for (1..@max(self.count, 1)) |at| {
+                    const id = self.ids[at];
+                    const level = self.levels[at];
+                    const cost = costs[at];
+                    var to = at;
+                    while (to > 0 and (self.levels[to - 1] > level or (self.levels[to - 1] == level and costs[to - 1] > cost))) : (to -= 1) {
+                        self.ids[to] = self.ids[to - 1];
+                        self.levels[to] = self.levels[to - 1];
+                        costs[to] = costs[to - 1];
+                    }
+                    self.ids[to] = id;
+                    self.levels[to] = level;
+                    costs[to] = cost;
+                }
+            }
+
+            /// The conjuncts as one WHERE. `distinct` on its ANDs says
+            /// that a NULL ends the row as FALSE does (ExecQual).
+            fn write(self: *const Quals, context: *const Context) Error!u16 {
+                if (self.count == 0) return none;
+                var root = self.ids[0];
+                for (1..self.count) |at| root = try context.pool.add(.{ .kind = .and_op, .a = root, .b = self.ids[at], .ty = .boolean, .distinct = true, .symmetric = self.levels[at] > self.levels[at - 1] });
+                return root;
+            }
+        };
+
+        /// cost_qual_eval's per-tuple cost in units of cpu_operator_cost: a
+        /// user function's COST, 1 for any other function or operator.
+        fn qualCost(context: *const Context, id: u16) f64 {
+            if (id == none) return 0;
+            const n = context.node(id);
+            var cost: f64 = switch (n.kind) {
+                .binary, .unary, .like, .nullif, .at_zone => 1,
+                .between => 2,
+                .cast => if (n.implicit_coercion or value.stringType(context.node(n.a).ty)) 0 else 1,
+                .function => blk: {
+                    if (n.func != .routine) break :blk 1;
+                    const routines = context.routines orelse break :blk 100;
+                    if (n.integer < 0 or n.integer >= routines.routines.len) break :blk 100;
+                    break :blk routines.routines[@intCast(n.integer)].procost();
+                },
+                // A SubPlan runs for the row; an initplan's result is read.
+                .exists_subquery, .in_subquery => 1000,
+                .scalar_subquery => blk: {
+                    const plans = context.plans orelse break :blk 1000;
+                    if (n.integer < 0 or n.integer >= plans.len) break :blk 1000;
+                    break :blk if (rowBound(&plans.items[@intCast(n.integer)])) 1000 else 0;
+                },
+                else => 0,
+            };
+            cost += qualCost(context, n.a) + qualCost(context, n.c);
+            if (!listOwner(n.kind)) return cost + qualCost(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                cost += qualCost(context, item);
+                if (n.kind == .in_list) cost += 0.5;
+            }
+            return cost;
+        }
+
+        /// contain_leaked_vars: a column reaches a function or operator
+        /// that is not known to be leakproof.
+        fn leaks(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            const proof = switch (n.kind) {
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param, .column, .catalog_tableoid, .and_op, .or_op, .not_op, .test_op, .case_expr, .when_arm, .coalesce => true,
+                .binary => switch (n.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => leakproofType(context.node(n.a).ty) and leakproofType(context.node(n.b).ty),
+                    else => false,
+                },
+                .between, .in_list => leakproofType(context.node(n.a).ty),
+                .cast => value.stringType(n.ty) and value.stringType(context.node(n.a).ty) and n.typmod < 0,
+                .function => switch (n.func) {
+                    .current_user, .session_user => true,
+                    .routine => blk: {
+                        const routines = context.routines orelse break :blk false;
+                        if (n.integer < 0 or n.integer >= routines.routines.len) break :blk false;
+                        break :blk routines.routines[@intCast(n.integer)].leakproof;
+                    },
+                    else => false,
+                },
+                else => false,
+            };
+            if (!proof) return readsColumn(context, id);
+            if (leaks(context, n.a) or leaks(context, n.c)) return true;
+            if (!listOwner(n.kind)) return leaks(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (leaks(context, item)) return true;
+            return false;
+        }
+
+        /// Types whose comparison functions pg_proc.dat marks leakproof.
+        fn leakproofType(ty: ast.Type) bool {
+            return switch (ty) {
+                .boolean, .int2, .int4, .int8, .oid, .float4, .float8, .date, .time, .timestamp, .timestamptz, .uuid, .bytea, .unknown => true,
+                else => value.stringType(ty),
+            };
+        }
+
+        /// A column of any level, or a subquery (which may read one).
+        fn readsColumn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                else => {},
+            }
+            if (readsColumn(context, n.a) or readsColumn(context, n.c)) return true;
+            if (!listOwner(n.kind)) return readsColumn(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsColumn(context, item)) return true;
+            return false;
+        }
+
+        /// A subquery, or a function whose value may differ from call to
+        /// call.
+        fn varies(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                .function => if (if (n.func == .routine) volatileRoutine(context, n) else n.func != .aggregate_input and !ast.canRepeatFunction(n.func)) return true,
+                else => {},
+            }
+            if (varies(context, n.a) or varies(context, n.c)) return true;
+            if (!listOwner(n.kind)) return varies(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (varies(context, item)) return true;
+            return false;
+        }
+
+        /// Whether conjunct `id` reads columns of FROM item `k` only, and
+        /// nothing that ties it to its block.
+        fn itemQual(context: *const Context, id: u16, k: usize, read: *bool) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => {
+                    read.* = true;
+                    return n.level == 0 and n.relation == k and n.column != table_oid_column;
+                },
+                .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery, .aggregate, .values_row, .default_value => return false,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!itemQual(context, n.a, k, read) or !itemQual(context, n.c, k, read)) return false;
+            if (!listOwner(n.kind)) return itemQual(context, n.b, k, read);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!itemQual(context, item, k, read)) return false;
+            return true;
+        }
+
+        /// Whether every row filter may go into block `child`
+        /// (subquery_is_pushdown_safe, and is_simple_subquery's cases).
+        fn takesQuals(child: *const Plan) bool {
+            return !(child.set_op != .none or child.values != none or child.function != none or child.dml != no_dml or child.rollup or
+                child.grouping_sets != none or child.window_count != 0 or child.distinct != .none or child.limit_expr != none or
+                child.offset_expr != none or child.with_ties or child.limit != 0xffffffffffffffff or child.offset != 0 or
+                child.locking or child.carry or child.decor.count != 0 or child.range.term != none);
+        }
+
+        /// qual_is_pushdown_safe for the columns of `child` that conjunct
+        /// `id` reads: not volatile, set-returning or an aggregate's.
+        fn outputsTaken(context: *const Context, child: *const Plan, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                if (n.column >= child.count) return false;
+                const target = child.targets[n.column];
+                return target != none and context.node(target).ty == n.ty and setCallIn(context, target) == none and outputSettled(context, child, target);
+            }
+            if (!outputsTaken(context, child, n.a) or !outputsTaken(context, child, n.c)) return false;
+            if (!listOwner(n.kind)) return outputsTaken(context, child, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!outputsTaken(context, child, item)) return false;
+            return true;
+        }
+
+        fn outputSettled(context: *const Context, child: *const Plan, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column => if (n.relation == group_relation and n.level == 0) {
+                    if (n.column >= child.key_count) return false;
+                    return !varies(context, child.keys[n.column]);
+                },
+                .catalog_tableoid, .scalar_subquery, .exists_subquery, .in_subquery, .aggregate => return false,
+                .function => if (if (n.func == .routine) volatileRoutine(context, n) else !ast.canRepeatFunction(n.func)) return false,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!outputSettled(context, child, n.a) or !outputSettled(context, child, n.c)) return false;
+            if (!listOwner(n.kind)) return outputSettled(context, child, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!outputSettled(context, child, item)) return false;
+            return true;
+        }
+
+        /// Replaces the columns of conjunct `id` by the expressions `child`
+        /// outputs there, and a grouped row's key by the key itself.
+        fn takeOutputs(context: *const Context, child: *const Plan, id: u16, grouped: bool) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) {
+                if (grouped and (n.relation != group_relation or n.level != 0)) return;
+                const copy = try cloneTree(context, if (grouped) child.keys[n.column] else child.targets[n.column]);
+                const next = n.next;
+                n.* = context.node(copy).*;
+                n.next = next;
+                if (!grouped and child.grouped) try takeOutputs(context, child, id, true);
+                return;
+            }
+            try takeOutputs(context, child, n.a, grouped);
+            try takeOutputs(context, child, n.c, grouped);
+            if (!listOwner(n.kind)) return takeOutputs(context, child, n.b, grouped);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) try takeOutputs(context, child, item, grouped);
+        }
+
+        fn renumberItem(context: *const Context, id: u16) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column) n.relation = 0;
+            renumberItem(context, n.a);
+            renumberItem(context, n.c);
+            if (!listOwner(n.kind)) return renumberItem(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) renumberItem(context, item);
+        }
+
+        /// Whether the statement names a system column: an item read
+        /// through a block of its own has none.
+        fn systemColumns(context: *const Context) bool {
+            for (context.pool.nodes[0..context.pool.len]) |*n| {
+                if (n.kind == .catalog_tableoid or (n.kind == .column and n.column == table_oid_column)) return true;
+            }
+            return false;
+        }
+
+        /// Puts the WHERE conjuncts of block `id` where PostgreSQL
+        /// evaluates them once one of them calls a user function, whose
+        /// calls show: at the scan of the one FROM item they read, inside
+        /// that item's subquery when its rows allow it (a view, a
+        /// row-security expansion), and there by security level and cost.
+        /// `above`: conjuncts of the enclosing block, already over this
+        /// block's items, whose levels count from its own highest. Blocks
+        /// whose WHERE calls no user function keep the plan they have.
+        fn placeQuals(context: *const Context, id: u16, above: ?*const Quals) Error!void {
+            const plans = plansOf(context);
+            const p = &plans.items[id];
+            var quals: Quals = .{};
+            if (!quals.read(context, p.where)) return if (above) |more| appendQuals(context, p, more);
+            if (above) |more| {
+                // The policies a lone item took as this WHERE
+                // (Database.expandBlocks) are the level below.
+                const base = quals.top + @intFromBool(quals.top == 0 and p.source_count == 1 and p.sources[0].policed);
+                if (quals.count + more.count > quals.ids.len) return appendQuals(context, p, more);
+                for (more.ids[0..more.count], more.levels[0..more.count]) |qual, level| _ = quals.add(qual, base + level);
+            }
+            var movable = !p.general_join;
+            for (p.sources[0..p.source_count]) |*source| switch (source.join) {
+                .first, .inner, .cross => {},
+                else => movable = false,
+            };
+            if (movable) for (0..p.source_count) |k| try placeItem(context, p, k, &quals);
+            quals.sort(context);
+            p.where = try quals.write(context);
+            if (p.source_count == 1 and p.sources[0].table != null) p.sources[0].versioned = callsRoutine(context.pool, p.where);
+        }
+
+        /// WHERE and `more` after it: no room to order them.
+        fn appendQuals(context: *const Context, p: *Plan, more: *const Quals) Error!void {
+            for (more.ids[0..more.count]) |qual| {
+                p.where = if (p.where == none) qual else try context.pool.add(.{ .kind = .and_op, .a = p.where, .b = qual, .ty = .boolean, .distinct = true, .symmetric = true });
+            }
+        }
+
+        /// Whether WHERE reads the result of a user function that a FROM
+        /// item's block computes: the condition may move below it.
+        fn filtersCall(context: *const Context, p: *const Plan) bool {
+            if (p.where == none) return false;
+            for (p.sources[0..p.source_count], 0..) |*source, k| {
+                if (source.plan == none) continue;
+                const child = &plansOf(context).items[source.plan];
+                if (child.set_op != .none or child.values != none or child.function != none) continue;
+                for (child.targets[0..child.count], 0..) |target, column| {
+                    if ((callsRoutine(context.pool, target) or (child.grouped and keyCalls(context, child, target))) and readsOutput(context, p.where, k, column)) return true;
+                }
+            }
+            return false;
+        }
+
+        fn keyCalls(context: *const Context, child: *const Plan, target: u16) bool {
+            if (target == none) return false;
+            const n = context.node(target);
+            return n.kind == .column and n.level == 0 and n.relation == group_relation and n.column < child.key_count and callsRoutine(context.pool, child.keys[n.column]);
+        }
+
+        fn readsOutput(context: *const Context, id: u16, k: usize, column: usize) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return n.level == 0 and n.relation == k and n.column == column;
+            if (readsOutput(context, n.a, k, column) or readsOutput(context, n.c, k, column)) return true;
+            if (!listOwner(n.kind)) return readsOutput(context, n.b, k, column);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsOutput(context, item, k, column)) return true;
+            return false;
+        }
+
+        /// Moves the conjuncts over FROM item `k` alone out of `quals`.
+        noinline fn placeItem(context: *const Context, p: *Plan, k: usize, quals: *Quals) Error!void {
+            const plans = plansOf(context);
+            const source = &p.sources[k];
+            const alone = p.source_count == 1;
+            if (source.lateral or source.sample_method != 0 or source.cte != no_cte or source.view != null) return;
+            if (source.table != null and alone) return;
+            var routine = alone;
+            var chosen: [index_conjuncts]bool = @splat(false);
+            // A conjunct stays when one of a lower level does, unless it
+            // leaks nothing. The block's join conditions are its lowest.
+            const joined: u8 = for (p.sources[0..p.source_count]) |*other| {
+                if (other.on != none) break 0;
+            } else 0xff;
+            var floor = joined;
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                var read = false;
+                chosen[index] = itemQual(context, qual, k, &read) and (read or alone);
+                if (!chosen[index]) floor = @min(floor, level);
+            }
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                if (!chosen[index]) continue;
+                if (level > floor and leaks(context, qual)) chosen[index] = false else routine = routine or callsRoutine(context.pool, qual) or filtersCall(context, p);
+            }
+            if (!routine) return;
+            if (source.plan != none and takesQuals(&plans.items[source.plan])) {
+                const child = &plans.items[source.plan];
+                const steady = child.grouped or child.set_call_count != 0 or child.unnest_column != none;
+                floor = 0xff;
+                for (quals.ids[0..quals.count], quals.levels[0..quals.count], 0..) |qual, level, index| {
+                    if (!chosen[index]) continue;
+                    if (!outputsTaken(context, child, qual) or (steady and (varies(context, qual) or !readsColumn(context, qual)))) floor = @min(floor, level);
+                }
+                var inner: Quals = .{};
+                var index: usize = 0;
+                while (index < quals.count) {
+                    const qual = quals.ids[index];
+                    const level = quals.levels[index];
+                    if (!chosen[index] or !outputsTaken(context, child, qual) or (steady and (varies(context, qual) or !readsColumn(context, qual))) or
+                        (level > floor and leaks(context, qual)))
+                    {
+                        index += 1;
+                        continue;
+                    }
+                    _ = inner.add(qual, level + @intFromBool(source.barrier));
+                    quals.drop(index);
+                    std.mem.copyForwards(bool, chosen[index .. chosen.len - 1], chosen[index + 1 ..]);
+                }
+                if (inner.count != 0) {
+                    for (inner.ids[0..inner.count]) |qual| try takeOutputs(context, child, qual, false);
+                    try placeQuals(context, source.plan, &inner);
+                }
+            }
+            if (alone) return;
+            routine = false;
+            for (quals.ids[0..quals.count], 0..) |qual, index| routine = routine or (chosen[index] and callsRoutine(context.pool, qual));
+            if (!routine or plans.len + 2 > config.subqueries or systemColumns(context)) return;
+            // The item as a block of its own that keeps the rows its
+            // conjuncts keep: the join reads those.
+            const wrapper = try newPlan(context);
+            const w = &plans.items[wrapper];
+            w.sources[0] = .{ .table = source.table, .plan = source.plan, .key = source.key, .expansion = source.expansion, .family = source.family, .barrier = source.barrier };
+            w.source_count = 1;
+            var scope: Scope = .{};
+            scope.rel_count = 1;
+            scope.rels[0] = .{ .table = source.table, .plan = source.plan, .privilege_exempt = true };
+            const width = relationWidth(context, &scope.rels[0]);
+            try roomColumns(context, w, width);
+            var unread = context.*;
+            unread.column_usage = null;
+            for (0..width) |column| try addTarget(context, w, try columnNode(&unread, &scope, 0, column), literalName(relationColumnName(context, &scope.rels[0], column)));
+            w.width = w.count;
+            var kept: Quals = .{};
+            var at: usize = 0;
+            for (0..quals.count) |index| {
+                if (chosen[index]) {
+                    renumberItem(context, quals.ids[at]);
+                    _ = kept.add(quals.ids[at], quals.levels[at]);
+                    quals.drop(at);
+                } else at += 1;
+            }
+            source.* = .{ .plan = wrapper, .join = source.join, .on = source.on };
+            p.reverse = none;
+            p.fold = none;
+            try placeQuals(context, wrapper, &kept);
         }
 
         // ---- shared sublink blocks (planner lane) --------------------------
@@ -25702,6 +26499,8 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk child_plan.count != 0 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid");
                     };
                     source.family = item.family;
+                    source.barrier = item.secured_table != none or
+                        (item.view_table != none and context.tables[item.view_table].view_flags & S.view_barrier_on != 0);
                     if (item.secured_table != none) {
                         // tableoid through a row-security expansion: a
                         // family's hidden last column (secureItem), else
@@ -25752,6 +26551,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect == .postgres) rel.catalog_oid = catalog.bootstrapRelationOid(view) orelse 0;
                     rel.name = literalName(@tagName(view));
                     source.view = view;
+                } else if (toastTableNamed(context, item.schema, item.name)) |slot| {
+                    rel.view = .toast_chunks;
+                    rel.name = toName(context, item.name);
+                    source.view = .toast_chunks;
+                    source.sequence = slot;
                 } else {
                     const found = lookupRelation(context, item.schema, item.name) catch |err| {
                         if (err != error.TableNotFound) return err;
@@ -25769,6 +26573,7 @@ pub fn Binder(comptime config: types.Config) type {
                         rel.table = table;
                         rel.name = context.tables[table].name;
                         source.table = table;
+                        source.policed = item.policed;
                         // tableoid of a plain table: its own OID (as a
                         // family member's, FromItem.family).
                         rel.catalog_oid = context.tables[table].oid;
@@ -25891,8 +26696,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.sample_method != 0 or source.lateral) continue;
                 if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
             };
-            p.sources[0].reverse = reverseProbe(context, p, false);
-            p.sources[0].fold = if (p.source_count != 2) none else if (p.sources[0].reverse != none) p.sources[0].reverse else reverseProbe(context, p, true);
+            p.reverse = reverseProbe(context, p, false);
+            p.fold = if (p.source_count != 2) none else if (p.reverse != none) p.reverse else reverseProbe(context, p, true);
             if (q.having != none) {
                 scope.windows=false;
                 scope.clause = .having;
@@ -25957,6 +26762,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.planned_checked=true;p.planned_error=pending;
             }
+            // EXPLAIN reads the block as it was written.
+            if (!context.describe_only and !context.explain_plan and q.lock.strength == .none and context.cursor_query == none and
+                (callsRoutine(context.pool, p.where) or filtersCall(context, p))) try placeQuals(context, id, null);
             var decor_inner: [decor_capacity]u16 = undefined;
             const user_keys = p.key_count;
             try decorrelate(context, q, p, sublink, saw, &decor_inner);
@@ -26249,8 +27057,12 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.source_count != 1 or q.order_count != 0 or p.distinct != .none or p.key_count != 0 or p.grouping_sets != none or p.rollup or
                     p.grouped or p.having != none or p.window_count != 0 or p.unnest_column != none or p.set_call_count != 0 or p.decor.count != 0) return;
                 const source = p.sources[0];
-                if (!source.expansion or source.plan == none) return;
-                carryLocks(context, source.plan, .key_share, true) catch return;
+                if (source.plan == none) return;
+                if (heapRowsTable(context, source.plan) != null) {
+                    // A table read with its system columns.
+                    plans.items[source.plan].carry = true;
+                    plans.items[source.plan].carry_count = 1;
+                } else if (!source.expansion) return else carryLocks(context, source.plan, .key_share, true) catch return;
                 count = plans.items[source.plan].carry_count;
                 plans.items[id].carry_sources.set(0);
             } else {
@@ -26487,7 +27299,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if(p.window_count==p.windows.len) return over(context,.windows,error.StatementTooComplex);
                 if(partition_count>p.window_partition.len-p.window_partition_len or order_count>p.window_order.len-p.window_order_len) return over(context,.window_keys,error.StatementTooComplex);
                 win.partition_start=@intCast(p.window_partition_len);win.partition_count=partition_count;
-                @memcpy(p.window_partition[p.window_partition_len..][0..partition_count],partition[0..partition_count]);p.window_partition_len+=partition_count;
+                @memcpy(p.window_partition[p.window_partition_len..][0..partition_count],partition[0..partition_count]);p.window_partition_len+=@intCast(partition_count);
                 win.order_start=@intCast(p.window_order_len);win.order_count=order_count;
                 @memcpy(p.window_order[p.window_order_len..][0..order_count],order[0..order_count]);p.window_order_len+=order_count;
                 const next=n.next;const ty=n.ty;
@@ -27021,6 +27833,8 @@ pub fn Binder(comptime config: types.Config) type {
             const p=&plansOf(context).items[plan_id];
             if(!p.demanded) {p.demanded=true;changed.*=true;}
             if(column) |i| if(i<p.width and !p.required[i]) {p.required[i]=true;changed.*=true;};
+            // A whole row (no column of it by number) reads every column.
+            if(column) |i| if(i>=p.width and plansOf(context).lost_outputs) demandAll(context,plan_id,changed);
         }
         fn demandAll(context:*const Context,plan_id:u16,changed:*bool) void {
             if(plan_id==none) return;
@@ -27147,6 +27961,15 @@ pub fn Binder(comptime config: types.Config) type {
             return p.set_op!=.none and (readsEvaluatingBlock(plans,p.left) or readsEvaluatingBlock(plans,p.right));
         }
 
+        /// A reference to a lost column (FB.lost_column) under its cast.
+        fn lostOutput(context:*const Context,id:u16) bool {
+            var at=id;
+            while(at!=none and context.node(at).kind==.cast) at=context.node(at).a;
+            if(at==none) return false;
+            const n=context.node(at);
+            return n.kind==.function and n.func==.builtin_stable and FB.of(n)==.lost_column;
+        }
+
         fn planOutputDemand(context:*const Context,bound:*const Bound) Error!void {
             const plans=context.plans orelse return;
             // Correlation, windows and set operations retain conservative
@@ -27159,14 +27982,22 @@ pub fn Binder(comptime config: types.Config) type {
             // block then reads every column of its FROM items
             // (readsEvaluatingBlock), and its unused outputs still go
             // (remove_unused_subquery_outputs).
+            var composed=false;
             for(plans.items[0..plans.len]) |*p| if(p.correlated or p.decor.count!=0) {
+                // Every block between the reader and the block it reads is
+                // correlated: each demands all its evaluating block's items.
+                if(plans.lost_outputs) {composed=true;continue;}
                 if(p.param_count==param_overflow or p.outer_refs==0xffff) {conservative=true;continue;}
                 if(p.param_count==0 and p.decor.count==0) {conservative=true;continue;}
                 for(p.params[0..p.param_count]) |param| conservative=conservative or param.level!=1 or param.relation>=config.relations;
                 for(p.decor.outer[0..p.decor.count]) |outer| conservative=conservative or !levelOneOnly(context,outer);
             };
             // B11 composition plans keep every output (no demand pruning).
-            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.grouping_sets!=none or p.function!=none or p.unnest_column!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
+            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.grouping_sets!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
+            // Over these a lost column nobody reads (its reference fails when
+            // it is evaluated) still goes; every other output stays.
+            if(!conservative) for(plans.items[0..plans.len]) |*p| {composed=composed or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.function!=none or p.unnest_column!=none;};
+            if(composed and !plans.lost_outputs) conservative=true;
             for(plans.ctes[0..plans.cte_len]) |*def| conservative=conservative or def.search or def.cycle or def.dml!=no_dml;
             for(plans.items[0..plans.len]) |*p| {p.demanded=conservative;@memset(p.required,conservative);p.aggregate_required=@splat(conservative);}
             if(conservative) return;
@@ -27182,7 +28013,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if(p.set_op!=.none) {demandAll(context,p.left,&changed);demandAll(context,p.right,&changed);continue;}
                     var planning=context.*;planning.planning_plan=p;const demand_context=&planning;
                     const barrier=p.window_count!=0;
-                    for(0..p.width) |i| if(barrier or p.distinct!=.none or (!p.prunable[i] and !(p.window_count==0 and aggregatesRemovable(context,p,0) and removableOutput(context,p.targets[i],0)))) demandOutput(context,owner,i,&changed);
+                    for(0..p.width) |i| if(barrier or p.function!=none or p.distinct!=.none or (!p.prunable[i] and !(p.window_count==0 and aggregatesRemovable(context,p,0) and removableOutput(context,p.targets[i],0)))) demandOutput(context,owner,i,&changed);
                     for(p.order[0..p.order_count]) |key| demandOutput(context,owner,key.column,&changed);
                     for(p.sources[0..p.source_count]) |source| {
                         var materialized=false;
@@ -27195,12 +28026,24 @@ pub fn Binder(comptime config: types.Config) type {
                     for(p.targets[0..p.width],0..) |expression,i| if(p.required[i]) try demandExpr(demand_context,owner,expression,&changed);
                     for(p.keys[0..p.key_count]) |expression| try demandExpr(demand_context,owner,expression,&changed);
                     for(p.aggs[0..p.agg_count],0..) |agg,i| if(p.aggregate_required[i]) {try demandExpr(demand_context,owner,agg.arg,&changed);try demandExpr(demand_context,owner,agg.filter,&changed);};
+                    if(composed) {
+                        for([_]u16{p.function,p.unnest_column,p.limit_expr,p.offset_expr}) |expression| try demandExpr(demand_context,owner,expression,&changed);
+                        for(p.distinct_on[0..p.distinct_on_count]) |expression| try demandExpr(demand_context,owner,expression,&changed);
+                        // A LATERAL item reads the items before it.
+                        for(p.sources[0..p.source_count]) |source| if(source.cte==no_cte and readsEvaluatingBlock(plans,source.plan)) {
+                            for(p.sources[0..p.source_count]) |read| if(read.plan!=source.plan) demandAll(context,read.plan,&changed);
+                        };
+                    }
                     try demandExpr(demand_context,owner,p.where,&changed);try demandExpr(demand_context,owner,p.having,&changed);
                     for(p.windows[0..p.window_count]) |win| {
                         for([_]u16{win.deferred_arg,win.deferred_filter,win.offset_arg,win.default_arg,win.start.offset,win.end.offset}) |expression| try demandExpr(demand_context,owner,expression,&changed);
                     }
                 }
             }
+            if(composed) for(plans.items[0..plans.len]) |*p| {
+                p.demanded=true;p.aggregate_required=@splat(true);
+                for(p.required[0..p.width],p.targets[0..p.width]) |*required,target| required.*=required.* or !lostOutput(context,target);
+            };
         }
 
         const PlannedValidation=struct { plans:[config.subqueries]bool=@splat(false) };
@@ -27437,7 +28280,119 @@ pub fn Binder(comptime config: types.Config) type {
             scope.rels[0].aliased = aliased;
             const bound = try quals;
             if (where == none) return bound;
-            return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean });
+            // The policies are the lower security level (Quals.read).
+            return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean, .symmetric = true });
+        }
+
+        /// The WHERE of an UPDATE, DELETE or MERGE target in the order
+        /// PostgreSQL evaluates it once it calls a user function.
+        fn orderedQuals(context: *const Context, where: u16) Error!u16 {
+            if (context.describe_only or context.explain_plan or !callsRoutine(context.pool, where)) return where;
+            var quals: Quals = .{};
+            if (!quals.read(context, where)) return where;
+            quals.sort(context);
+            return quals.write(context);
+        }
+
+        /// Whether conjunct `id` reads only the target (relation 0,
+        /// `target`) or only the joined items.
+        fn sideQual(context: *const Context, id: u16, target: bool, read: *bool) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => {
+                    read.* = true;
+                    return n.level == 0 and (n.relation == 0) == target;
+                },
+                .scalar_subquery, .exists_subquery, .in_subquery, .aggregate, .values_row, .default_value => return false,
+                else => {},
+            }
+            if (!sideQual(context, n.a, target, read) or !sideQual(context, n.c, target, read)) return false;
+            if (!listOwner(n.kind)) return sideQual(context, n.b, target, read);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!sideQual(context, item, target, read)) return false;
+            return true;
+        }
+
+        /// Takes the ordered WHERE of a statement joined with `from` apart.
+        fn readsFrom(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return n.level == 0 and n.relation != 0;
+            if (readsFrom(context, n.a) or readsFrom(context, n.c)) return true;
+            if (!listOwner(n.kind)) return readsFrom(context, n.b);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (readsFrom(context, item)) return true;
+            return false;
+        }
+
+        noinline fn joinQuals(context: *const Context, where: u16, from: u16, out: *JoinQuals) Error!void {
+            if (context.describe_only or context.explain_plan or !callsRoutine(context.pool, where)) return;
+            var quals: Quals = .{};
+            if (!quals.read(context, where)) return;
+            var parts: [3]Quals = @splat(.{});
+            var floor: u8 = 0xff;
+            for (quals.ids[0..quals.count], quals.levels[0..quals.count]) |id, level| {
+                var read = false;
+                var part: usize = 2;
+                if (sideQual(context, id, true, &read)) part = 0 else if (sideQual(context, id, false, &read)) part = 1;
+                // A conjunct that may leak waits for every one below it,
+                // but not for a join condition: that is never a policy's or
+                // a view's, whose conditions name the target alone.
+                if (part == 0 and level > floor and leaks(context, id)) part = 2;
+                if (part == 2 and !readsFrom(context, id)) floor = @min(floor, level);
+                _ = parts[part].add(id, level);
+            }
+            // Equal columns are equal to the same constant
+            // (generate_base_implied_equalities).
+            for (0..parts[2].count) |index| {
+                const pair = context.node(parts[2].ids[index]).*;
+                if (pair.kind != .binary or pair.op != .eq) continue;
+                const left = context.node(pair.a).*;
+                const right = context.node(pair.b).*;
+                if (left.kind != .column or right.kind != .column or left.level != 0 or right.level != 0 or left.ty != right.ty or left.collation != right.collation) continue;
+                for ([_]u16{ pair.a, pair.b }, [_]u16{ pair.b, pair.a }) |known, other| {
+                    const side: usize = if (context.node(known).relation == 0) 0 else 1;
+                    const to = &parts[1 - side];
+                    if ((context.node(other).relation == 0) != (side == 1)) continue;
+                    const count = parts[side].count;
+                    for (parts[side].ids[0..count]) |id| {
+                        const n = context.node(id).*;
+                        if (n.kind != .binary or n.op != .eq or n.input_ctype == .indeterminate) continue;
+                        const column = context.node(n.a);
+                        if (column.kind != .column or column.relation != context.node(known).relation or column.column != context.node(known).column or !statementConstant(context.node(n.b))) continue;
+                        const a = try cloneTree(context, other);
+                        const b = try cloneTree(context, n.b);
+                        var implied = n;
+                        implied.a = a;
+                        implied.b = b;
+                        implied.next = none;
+                        if (to.count < to.ids.len) _ = to.add(try context.pool.add(implied), 0);
+                    }
+                }
+            }
+            for (&parts) |*part| part.sort(context);
+            out.* = .{
+                .on = true,
+                .from_first = context.family_target != null and readsOneTable(context, from),
+                .target = try parts[0].write(context),
+                .from = try parts[1].write(context),
+                .rest = try parts[2].write(context),
+            };
+        }
+
+        /// A block that reads one table, no inheritance family.
+        fn readsOneTable(context: *const Context, id: u16) bool {
+            var at = id;
+            for (0..config.subqueries) |_| {
+                const p = &plansOf(context).items[at];
+                if (p.set_op != .none or p.function != none or p.values != none or p.source_count != 1) return false;
+                const source = &p.sources[0];
+                if (source.table != null) return true;
+                if (source.plan == none or source.cte != no_cte) return false;
+                at = source.plan;
+            }
+            return false;
         }
 
         inline fn setBound(bound: *Bound, comptime kind: std.meta.Tag(Bound), payload: @FieldType(Bound, @tagName(kind))) void {
@@ -27581,9 +28536,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return error.UnsupportedStatement;
                         if (definition.primary_key and column.data_type == .json) return error.UndefinedFunction;
                         const text = definition.expression.slice(context.source);
-                        if (text.len > config.text_bytes) return error.TextCapacity;
-                        column.expression.len = text.len;
-                        @memcpy(column.expression.bytes[0..text.len], text);
+                        column.expression = try S.definitionText(text);
                         if (definition.serial != 0) {
                             // PostgreSQL: multiple default values (42601).
                             if (definition.default_kind != .none) return error.Syntax;
@@ -27901,7 +28854,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         if (err != error.TableNotFound or context.dialect != .postgres) return err;
                         const ref = q.from orelse return err;
-                        if ((try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
+                        if (toastTableNamed(context, ref.schema, ref.name) == null and (try resolveRelation(context, ref.schema, ref.name)).kind != 'S') return err;
                         if (context.plans == null or q.lock.strength != .none) return error.UnsupportedStatement;
                         const root = try bindPlan(context, index, null, null, false);
                         try resolveUnknown(context, root);
@@ -27942,6 +28895,8 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, update.from, &scope, &out.from, &out.offsets);
                         try targetNameConflict(context, update.from, &scope);
                     }
+                    scope.target_rows = true;
+                    context.pool.target_system = false;
                     const items = context.pool.assignmentsOf(update.assignments);
                     var folded: std.StaticBitSet(config.columns) = .empty;
                     for (items, 0..) |*item, position| {
@@ -27980,7 +28935,12 @@ pub fn Binder(comptime config: types.Config) type {
                             return err;
                         };
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table);
+                    out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table));
+                    scope.target_rows = false;
+                    out.system_row = context.pool.target_system;
+                    // RETURNING joins FROM's rows again, by WHERE over the stored row.
+                    if (out.system_row and out.from != none and update.returning.targets.len != 0) return error.UnsupportedStatement;
+                    if (out.from != none and out.current_of == null and !out.system_row) try joinQuals(context, out.where, out.from, &out.quals);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -28012,7 +28972,13 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                         try targetNameConflict(context, delete.using, &scope);
                     }
-                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table);
+                    scope.target_rows = true;
+                    context.pool.target_system = false;
+                    out.where = try orderedQuals(context, try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table));
+                    scope.target_rows = false;
+                    out.system_row = context.pool.target_system;
+                    if (out.system_row and out.using != none and delete.returning.targets.len != 0) return error.UnsupportedStatement;
+                    if (out.using != none and delete.current_of == null and !out.system_row) try joinQuals(context, out.where, out.using, &out.quals);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
@@ -28241,7 +29207,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Quotes a name for stored expression text when it is not a plain
         /// lower-case, non-keyword identifier.
-        fn appendIdentifier(out: *V.Text, name: []const u8) Error!void {
+        fn appendIdentifier(out: anytype, name: []const u8) Error!void {
             var plain = name.len != 0 and !types.digit(name[0]) and lexer.classify(name) == .none;
             for (name) |byte| {
                 if (!((byte >= 'a' and byte <= 'z') or types.digit(byte) or byte == '_')) plain = false;
@@ -28252,7 +29218,51 @@ pub fn Binder(comptime config: types.Config) type {
             try appendText(out, "\"");
         }
 
-        fn appendText(out: *V.Text, bytes: []const u8) Error!void {
+        /// Definition text under construction (index expressions and
+        /// predicates, renamed references): inline up to
+        /// Config.text_bytes, past it in the statement's value bytes. The
+        /// engine moves a long one to the value heap when the definition
+        /// is installed (Database.ownDefinition).
+        const DefinitionBuilder = struct {
+            session: *const value.Session,
+            head: V.Text = .{},
+            long: []u8 = &.{},
+            len: usize = 0,
+
+            fn append(self: *DefinitionBuilder, bytes: []const u8) Error!void {
+                const total = self.len + bytes.len;
+                if (total > S.definition_text_bytes) return error.ProgramLimitExceeded;
+                if (total <= config.text_bytes) {
+                    @memcpy(self.head.bytes[self.len..][0..bytes.len], bytes);
+                    self.head.len = total;
+                    self.len = total;
+                    return;
+                }
+                const region = self.session.value_bytes orelse return error.TextCapacity;
+                // Text at the end of the region grows in place.
+                const last = self.long.len != 0 and self.long.ptr + self.long.len == region.bytes.ptr + region.used;
+                const held = if (self.long.len != 0) self.long else self.head.bytes[0..self.len];
+                const needed = if (last) bytes.len else total;
+                if (needed > region.available().len) return error.WorkspaceCapacity;
+                const base = if (last) region.used - self.long.len else region.used;
+                if (!last) @memcpy(region.bytes[base..][0..held.len], held);
+                @memcpy(region.bytes[base + held.len ..][0..bytes.len], bytes);
+                region.used = base + total;
+                self.long = region.bytes[base..][0..total];
+                self.len = total;
+            }
+
+            fn text(self: *const DefinitionBuilder) V.Text {
+                return if (self.len > config.text_bytes) V.Text.fromValueBytes(self.long) else self.head;
+            }
+
+            fn slice(self: *const DefinitionBuilder) []const u8 {
+                return if (self.len > config.text_bytes) self.long else self.head.bytes[0..self.len];
+            }
+        };
+
+        fn appendText(out: anytype, bytes: []const u8) Error!void {
+            if (@TypeOf(out) == *DefinitionBuilder) return out.append(bytes);
             if (bytes.len > config.text_bytes - out.len) return error.TextCapacity;
             @memcpy(out.bytes[out.len..][0..bytes.len], bytes);
             out.len += bytes.len;
@@ -28302,9 +29312,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// Rewrites column references `from` -> `to` in stored expression
         /// text (CHECK, generation) token by token. A name followed by `(`
         /// (a call) or `.` (a qualifier) is kept; other bytes are copied.
-        fn renameReferences(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            var out: V.Text = .{};
-            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes };
+        fn renameReferences(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            var out: DefinitionBuilder = .{ .session = session };
+            try renameInto(&out, text, from, to);
+            return out.text();
+        }
+
+        fn renameInto(out: *DefinitionBuilder, text: []const u8, from: []const u8, to: []const u8) Error!void {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = 0xffff };
             var copied: usize = 0;
             var current = try tokens.next();
             while (current.kind != .end) {
@@ -28328,15 +29343,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (matches and !call and !qualifier) {
                         const quoted = current.kind == .quoted_word;
                         const begin = if (quoted) current.start - 1 else current.start;
-                        try appendText(&out, text[copied..begin]);
-                        try appendIdentifier(&out, to);
+                        try appendText(out, text[copied..begin]);
+                        try appendIdentifier(out, to);
                         copied = if (quoted) current.end + 1 else current.end;
                     }
                 }
                 current = try tokens.next();
             }
-            try appendText(&out, text[copied..]);
-            return out;
+            try appendText(out, text[copied..]);
         }
 
         /// Columns of `columns` named by stored expression text.
@@ -28372,6 +29386,21 @@ pub fn Binder(comptime config: types.Config) type {
                 return false;
             }
             return rowVolatileDefault(context, n.b);
+        }
+
+        /// Whether expression `id` calls a user-defined function outside
+        /// its subqueries.
+        pub fn callsRoutine(pool: *const Ast.Pool, id: u16) bool {
+            if (id == none) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .function and n.func == .routine) return true;
+            if (callsRoutine(pool, n.a) or callsRoutine(pool, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = pool.nodes[item].next) if (callsRoutine(pool, item)) return true;
+                return false;
+            }
+            return callsRoutine(pool, n.b);
         }
 
         /// A call of a VOLATILE user function, or one whose omitted
@@ -28452,23 +29481,16 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .text = text };
         }
 
-        fn renameParts(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            var out: V.Text = .{};
+        fn renameParts(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            var out: DefinitionBuilder = .{ .session = session };
             var parts = std_split(text);
             var first = true;
             while (parts.next()) |part| {
-                const renamed = try renameReferences(part, from, to);
-                if (!first) {
-                    if (out.len == config.text_bytes) return error.TextCapacity;
-                    out.bytes[out.len] = 0;
-                    out.len += 1;
-                }
+                if (!first) try out.append("\x00");
                 first = false;
-                if (renamed.len > config.text_bytes - out.len) return error.TextCapacity;
-                @memcpy(out.bytes[out.len..][0..renamed.len], renamed.slice());
-                out.len += renamed.len;
+                try renameInto(&out, part, from, to);
             }
-            return out;
+            return out.text();
         }
 
         /// "cannot alter table ... because column ... uses its row type"
@@ -28533,17 +29555,6 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 current = child.oid;
             }
-        }
-
-        /// A visible view or materialized view that reads relation `oid`.
-        fn dependentViews(context: *const Context, oid: u32) bool {
-            var slots: [K.relation_rows]usize = undefined;
-            const count = visibleTables(context, &slots);
-            for (slots[0..count]) |slot| {
-                const entry = &context.tables[slot];
-                for (entry.depends[0..entry.depend_count]) |depend| if (depend == oid) return true;
-            }
-            return false;
         }
 
         /// Column `column` of `entry` is referenced by another table's
@@ -28826,6 +29837,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
                 return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+            // Without storage there are no values to compute.
+            if (entry.relkind == 'f' and change.using.len != 0)
+                return fail(context, error.WrongObjectType).message("\"{s}\" is not a table", .{entry.name.slice()}).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot alter type of a column used by a generated column" (0A000).
@@ -29132,11 +30146,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .set_default => |*set| {
                     const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = out.columns[position];
                     candidate.default_kind = .default;
-                    candidate.expression.len = text.len;
-                    @memcpy(candidate.expression.bytes[0..text.len], text);
+                    candidate.expression = try S.definitionText(text);
                     _ = try bindExpressionText(context, &candidate, null, -1);
                     out.columns[position] = candidate;
                 },
@@ -29287,6 +30299,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// index's name, or its constraint's for a UNIQUE / PRIMARY KEY /
         /// EXCLUDE index (the constraint renames with it). False when no
         /// index of the schema has the name.
+        /// Whether `name` is the index of a primary key, unique or exclusion
+        /// constraint in `namespace`.
+        fn constraintIndexNamed(context: *const Context, namespace: u32, name: []const u8) bool {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*constraint| switch (constraint.kind) {
+                    .primary, .unique, .exclusion => if (types.same(constraint.name.slice(), name)) return true,
+                    else => {},
+                };
+                if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
+            }
+            return false;
+        }
+
         const IndexAt = struct { slot: usize, position: usize };
 
         /// A secondary index named `name` in `namespace`.
@@ -29303,7 +30332,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
         /// range check, then ATExecSetStatistics): only an expression
-        /// column takes a target, which this engine does not store.
+        /// column takes a target.
         fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
             const number = try indexColumnNumber(context, option.column);
             const at = secondaryIndexNamed(context, namespace, name) orelse return false;
@@ -29321,7 +30350,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (key != S.expression_key)
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
-            bound.* = .{ .noop = .alter_table };
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .column = @intCast(number), .value = @intCast(@min(option.value, 10001)) } };
+            return true;
+        }
+
+        /// ALTER INDEX ... SET / RESET (storage parameters)
+        /// (ATExecSetRelOptions): RESET takes any name.
+        fn bindIndexOptions(context: *const Context, namespace: u32, name: []const u8, options: []const Ast.RelOption, reset: bool, bound: *Bound) Error!bool {
+            const at = secondaryIndexNamed(context, namespace, name) orelse return false;
+            const index = &context.tables[at.slot].indexes[at.position];
+            if (!reset) try indexReloptions(context, index.hash, index.method, options);
+            bound.* = .{ .legacy_attribute_options = .{ .table = at.slot, .validation = null, .index = index.oid, .with = .{ .source = context.source, .options = options }, .reset = reset } };
             return true;
         }
 
@@ -29536,7 +30575,7 @@ pub fn Binder(comptime config: types.Config) type {
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                    if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
+                    if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else if (alter.foreign) .alter_foreign_table else .alter_table }; return; }
                     return described;
                 }
                 return err;
@@ -29552,6 +30591,11 @@ pub fn Binder(comptime config: types.Config) type {
                     .column_option => |*option| if (option.option == .index_statistics) {
                         if (try bindIndexStatistics(context, index_namespace, wanted.slice(), option, bound)) return;
                     },
+                    .table_options => |*list| {
+                        if (try bindIndexOptions(context, index_namespace, wanted.slice(), alter.options[list.first..][0..list.count], list.reset, bound)) return;
+                        // A constraint's index: no parameters of its own yet.
+                        if (constraintIndexNamed(context, index_namespace, wanted.slice())) return error.UnsupportedStatement;
+                    },
                     .detach_partition => if (secondaryIndexNamed(context, index_namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
@@ -29565,9 +30609,11 @@ pub fn Binder(comptime config: types.Config) type {
                     else => {},
                 };
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
+                if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else if (alter.foreign) .alter_foreign_table else .alter_table }; return; }
                 return described;
             };
+            // RangeVarCallbackForAlterRelation.
+            if (alter.foreign and found.kind != 'f') return fail(context, error.WrongObjectType).message("\"{s}\" is not a foreign table", .{wanted.slice()}).raise();
             // ALTER TABLE seq RENAME TO name: RenameRelation takes any
             // relation kind ALTER TABLE names (a sequence included).
             if (found.kind == 'S' and context.family_target == null and !alter.view and !alter.index and alter.actions.len == 1) switch (context.pool.actionsOf(alter.actions)[0]) {
@@ -29603,6 +30649,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (refused) |text| return (if (action.* == .alter_type) failAt(context, error.WrongObjectType, identStart(action.alter_type.column)) else fail(context, error.WrongObjectType)).message("{s}", .{text}).raise();
                 }
             };
+            if (kind == 'f') try foreignActions(context, alter, &context.tables[index]);
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                 .attach_partition => |*attach| return bindAttach(context, index, attach.table, &alter.attach_bound, bound),
                 .detach_partition => |*detach| return bindDetach(context, index, detach, bound),
@@ -29706,7 +30753,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     break :blk null;
                 };
-                { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation } }; return; }
+                { bound.* = .{ .legacy_attribute_options = .{ .table = index, .validation = validation, .foreign = alter.foreign } }; return; }
             }
             // ALTER MATERIALIZED VIEW: RENAME, RENAME COLUMN and SET SCHEMA.
             if (alter.materialized) {
@@ -29719,10 +30766,10 @@ pub fn Binder(comptime config: types.Config) type {
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 // AlterTableNamespace moves the table's owned sequences
                 // too (Database.moveOwnedSequences, round 16).
-                .set_schema => |ident| if (kind != 'r' or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
+                .set_schema => |ident| if ((kind != 'r' and kind != 'f') or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) {
                     // The table's own schema: nothing moves (a no-op).
                     const same = if (specifiedNamespace(context, ident)) |target| target == context.tables[index].namespace else |_| false;
-                    if (kind != 'r' or !same) return error.UnsupportedStatement;
+                    if ((kind != 'r' and kind != 'f') or !same) return error.UnsupportedStatement;
                 },
                 .view_options => return error.WrongObjectType,
                 else => {},
@@ -29738,14 +30785,15 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), keyed.name.slice() }).raise();
             };
             if (kind == 'p' and alter.only and context.family_target == null) try onlyPrimaryChildren(context, alter, index);
-            if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
+            if (kind != 'r' and kind != 'f' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
-            if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
+            if (entry.relkind != 'r' and entry.relkind != 'f' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
             for (entry.columns[0..entry.column_count]) |column| if (column.default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
+            out.foreign = alter.foreign;
             out.sets_defaults = sets_defaults;
             // Inheritance and partition definitions keep their column lists:
             // ADD COLUMN and RENAME COLUMN on a family root recurse into
@@ -29960,9 +31008,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                     }
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression.len = text.len;
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     // ADD COLUMN ... SERIAL (transformColumnDefinition): an
                     // owned sequence `<table>_<column>_seq`, NOT NULL and a
                     // nextval DEFAULT; existing rows take the sequence's
@@ -30123,15 +31169,15 @@ pub fn Binder(comptime config: types.Config) type {
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
                     for (out.columns[0..out.count]) |*column| {
-                        if (column.default_kind == .generated) column.expression = try renameReferences(column.expression.slice(), from.slice(), to.slice());
+                        if (column.default_kind == .generated) column.expression = try renameReferences(context.session, column.expression.slice(), from.slice(), to.slice());
                     }
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
-                        if (constraint.kind == .check) constraint.expression = try renameReferences(constraint.expression.slice(), from.slice(), to.slice());
+                        if (constraint.kind == .check) constraint.expression = try renameReferences(context.session, constraint.expression.slice(), from.slice(), to.slice());
                         if (constraint.kind == .exclusion) {
                             var parts = constraint.exclusionParts();
                             if (!parts.plain()) {
-                                const expressions = try renameParts(parts.expressions, from.slice(), to.slice());
-                                const predicate = try renameReferences(parts.predicate, from.slice(), to.slice());
+                                const expressions = try renameParts(context.session, parts.expressions, from.slice(), to.slice());
+                                const predicate = try renameReferences(context.session, parts.predicate, from.slice(), to.slice());
                                 parts.expressions = expressions.slice();
                                 parts.predicate = predicate.slice();
                                 try constraint.setExclusion(&parts);
@@ -30139,8 +31185,8 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     }
                     for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {
-                        candidate.expressions = try renameParts(candidate.expressions.slice(), from.slice(), to.slice());
-                        candidate.predicate = try renameReferences(candidate.predicate.slice(), from.slice(), to.slice());
+                        candidate.expressions = try renameParts(context.session, candidate.expressions.slice(), from.slice(), to.slice());
+                        candidate.predicate = try renameReferences(context.session, candidate.predicate.slice(), from.slice(), to.slice());
                     }
                 },
                 .set_default => |*set| {
@@ -30149,11 +31195,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     try defaultChangeCheck(context, out, column, false);
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = column.*;
                     candidate.default_kind = .default;
-                    candidate.expression.len = text.len;
-                    @memcpy(candidate.expression.bytes[0..text.len], text);
+                    candidate.expression = try S.definitionText(text);
                     // ATExecColumnDefault: check_usage_on_types (round 15).
                     try typeUsage(context, try bindExpressionText(context, &candidate, null, -1), false, false);
                     column.* = candidate;
@@ -30705,10 +31749,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // expression on its own (ONLY: this table alone); a
                     // member may keep an expression of its own.
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var target = column.*;
-                    target.expression.len = text.len;
-                    @memcpy(target.expression.bytes[0..text.len], text);
+                    target.expression = try S.definitionText(text);
                     _ = try bindExpressionText(context, &target, index, -1);
                     // The column is computed again for every row (virtual
                     // columns keep their values in the row too).
@@ -31255,6 +32297,41 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// ATSimplePermissions for a foreign table: the actions it does not
+        /// take (42809), and the constraints it cannot have (0A000).
+        noinline fn foreignActions(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table) Error!void {
+            for (context.pool.actionsOf(alter.actions)) |*action| {
+                const refused: []const u8 = switch (action.*) {
+                    .add_constraint => |constraint_index| switch (alter.constraints[constraint_index].kind) {
+                        .check => continue,
+                        .primary => return foreignConstraint(context, "primary key"),
+                        .unique => return foreignConstraint(context, "unique"),
+                        .exclusion => return foreignConstraint(context, "exclusion"),
+                        .foreign => return foreignConstraint(context, "foreign key"),
+                    },
+                    .add_column => |*added| if (added.column.primary_key) return foreignConstraint(context, "primary key") else continue,
+                    .alter_enforced, .alter_deferrable, .alter_inherit => "ALTER CONSTRAINT",
+                    .column_option => |*option| switch (option.option) {
+                        .compression_pglz, .compression_lz4, .compression_default => "ALTER COLUMN ... SET COMPRESSION",
+                        else => continue,
+                    },
+                    .set_persistence => |unlogged| if (unlogged) "SET UNLOGGED" else "SET LOGGED",
+                    .table_options => |options| if (options.reset) "RESET" else "SET",
+                    .cluster_on => "CLUSTER ON",
+                    .without_cluster => "SET WITHOUT CLUSTER",
+                    .set_access_method => "SET ACCESS METHOD",
+                    .replica_identity => "REPLICA IDENTITY",
+                    .attach_partition => "ATTACH PARTITION",
+                    .detach_partition => |detach| if (detach.finalize) "DETACH PARTITION ... FINALIZE" else "DETACH PARTITION",
+                    .of_type => "OF",
+                    .not_of => "NOT OF",
+                    else => continue,
+                };
+                return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ refused, entry.name.slice() })
+                    .detail("This operation is not supported for foreign tables.", .{}).raise();
+            }
+        }
+
         fn foreignConstraint(context: *const Context, comptime noun: []const u8) Error {
             return fail(context, error.UnsupportedStatement).message(noun ++ " constraints are not supported on foreign tables", .{}).raise();
         }
@@ -31559,7 +32636,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (sources[at].parent == parent_at and sources[at].column == column_at) continue;
                     skipNotice(context, "00000", "merging multiple inherited definitions of column \"{s}\"", .{column.name.slice()});
                     const target = &out.columns[at];
-                    if (target.data_type != column.data_type or target.typmod != column.typmod) {
+                    if (target.data_type != column.data_type or target.typmod != column.typmod or target.userTypmod() != column.userTypmod()) {
                         var left: [64]u8 = undefined;
                         var right: [64]u8 = undefined;
                         return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a type conflict", .{column.name.slice()})
@@ -31595,7 +32672,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.local_position == at) {
                     skipNotice(context, "00000", "merging column \"{s}\" with inherited definition", .{column.name.slice()});
                 } else skipNoticeDetail(context, "00000", "moving and merging column \"{s}\" with inherited definition", .{column.name.slice()}, "User-specified column moved to the position of the inherited column.");
-                if (column.data_type != own.data_type or column.typmod != own.typmod) {
+                if (column.data_type != own.data_type or column.typmod != own.typmod or (types.userBaseType(types.typeOfData(column.data_type)) and column.collation != own.collation)) {
                     var left: [64]u8 = undefined;
                     var right: [64]u8 = undefined;
                     return fail(context, error.TypeMismatch).message("column \"{s}\" has a type conflict", .{column.name.slice()})
@@ -31774,7 +32851,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (parent.columns[0..parent.column_count]) |*column| {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
-                if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                if (own.data_type != column.data_type or own.typmod != column.typmod or own.userTypmod() != column.userTypmod()) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                 if (collation.collatable(types.typeOfData(column.data_type))) {
                     const wanted = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
                     const have = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
@@ -31961,7 +33038,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (out.extras.indexes[0..out.extras.index_count]) |*own| present = present or
                     (S.sameIndex(columns, own, columns, &copy) and !own.invalid() and (own.oid == 0 or arbiterIndexValid(context, &context.tables[out.table], own.oid)));
                 if (present) continue;
-                if (out.extras.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
+                if (out.extras.index_count == S.index_capacity or !S.index_storage) return over(context, .table_indexes, error.IndexCapacity);
                 copy.name = chooseIndexName(context, out.name.slice(), context.tables[out.table].namespace, columns, copy.keyColumns(), copy.includes[0..copy.include_count], copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
                 out.extras.indexes[out.extras.index_count] = copy;
                 out.extras.index_count += 1;
@@ -32065,7 +33142,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const at = definitionColumn(out.columns[0..out.count], column.name.slice()) orelse
                         return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                     const own = &out.columns[at];
-                    if (own.data_type != column.data_type or own.typmod != column.typmod)
+                    if (own.data_type != column.data_type or own.typmod != column.typmod or own.userTypmod() != column.userTypmod())
                         return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                     if (column.not_null and !column.not_null_no_inherit) {
                         if (!own.not_null)
@@ -33330,9 +34407,7 @@ pub fn Binder(comptime config: types.Config) type {
                 switch (definition.kind) {
                     .check => {
                         const text = definition.expression.slice(context.source);
-                        if (text.len > config.text_bytes) return error.TextCapacity;
-                        entry.expression.len = text.len;
-                        @memcpy(entry.expression.bytes[0..text.len], text);
+                        entry.expression = try S.definitionText(text);
                         var seen: [config.columns]bool = @splat(false);
                         referencedColumns(context, definition.node, columns, &seen);
                         var referenced: ?usize = null;
@@ -33762,7 +34837,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// expressions and the predicate are kept as text and bound over the
         /// stored table (bindExclusionParts).
         fn bindExclusion(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
-            var expressions: V.Text = .{};
+            var expressions: DefinitionBuilder = .{ .session = context.session };
             var ordered = true;
             for (context.pool.namesOf(definition.columns), context.pool.nameTagsOf(definition.columns)) |ident, tag| {
                 if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
@@ -33771,14 +34846,8 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: S.ColumnNumber = S.expression_key;
                 if (tag & 0x80 != 0) {
                     const text = ident.span.slice(context.source);
-                    if (entry.column_count != 0 and expressions.len != 0) {
-                        if (expressions.len == config.text_bytes) return error.TextCapacity;
-                        expressions.bytes[expressions.len] = 0;
-                        expressions.len += 1;
-                    }
-                    if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
-                    @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
-                    expressions.len += text.len;
+                    if (entry.column_count != 0 and expressions.len != 0) try expressions.append("\x00");
+                    try expressions.append(text);
                 } else {
                     column = try exclusionColumn(context, out, ident);
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
@@ -34098,7 +35167,7 @@ pub fn Binder(comptime config: types.Config) type {
                 @memcpy(out.extras.query.bytes[0..text.len], text);
             }
             for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
-                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0) {
+                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0 and source.view == .sequence_state) {
                     if (context.catalog.sequenceNamespace(sequence_slot, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
                 };
                 const table = source.table orelse heapRowsTable(context, source.plan) orelse continue;
@@ -34138,10 +35207,8 @@ pub fn Binder(comptime config: types.Config) type {
                                 collation.names[from.?], collation.names[to.?] }).raise();
                     }
                 }
-                // Stored stars are currently expanded at read time. Until
-                // their projections are frozen, an added column must not
-                // silently change an existing dependent view's row shape.
-                if (out.count != old.column_count and dependentViews(context, old.oid)) return error.UnsupportedStatement;
+                // The views reading it keep the columns they have: the
+                // ALTER stores their `*` expanded first (as for ADD COLUMN).
                 return replaceView(context, found.slot, bound);
             };
             return;
@@ -34412,7 +35479,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.like_copy_count += 1;
             }
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
-                if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
+                if (out.extras.index_count == S.index_capacity) return over(context, .table_indexes, error.IndexCapacity);
                 var copy = index.*;
                 copy.oid = 0;
                 copy.method = index.accessMethod();
@@ -34460,7 +35527,7 @@ pub fn Binder(comptime config: types.Config) type {
             const out = &result.merge;
             if (merge.target_where != none) {
                 var target_scope = scope;
-                out.target_where = try bindWhere(context, &target_scope, merge.target_where);
+                out.target_where = try orderedQuals(context, try bindWhere(context, &target_scope, merge.target_where));
             }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             // checkNameSpaceConflicts: the target's name is not a source's.
@@ -34473,7 +35540,8 @@ pub fn Binder(comptime config: types.Config) type {
             // (MATCHED, NOT MATCHED BY SOURCE, NOT MATCHED [BY TARGET]),
             // another of that kind never runs (42601).
             var unconditional: [3]bool = @splat(false);
-            for (merge.whens[0..merge.when_count]) |*when| {
+            const clauses = context.pool.mergeWhensOf(merge.whens);
+            for (clauses) |*when| {
                 const kind: usize = if (!when.matched) 2 else if (when.by_source) 1 else 0;
                 if (unconditional[kind]) return fail(context, error.Syntax).message("unreachable WHEN clause specified after unconditional WHEN clause", .{}).raise();
                 if (when.condition == none) unconditional[kind] = true;
@@ -34485,8 +35553,13 @@ pub fn Binder(comptime config: types.Config) type {
             var by_source_scope = scope;
             by_source_scope.hidden_end = scope.rel_count;
             by_source_scope.rel_count = 1;
-            for (merge.whens[0..merge.when_count]) |*when| {
+            out.width = entry.column_count;
+            out.whens = context.pool.keptOf(MergeWhen, try context.pool.keep(MergeWhen, clauses.len));
+            for (clauses) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
+                var values: [config.columns]u16 = @splat(none);
+                var defaults: [config.columns]u16 = @splat(none);
+                var generated: [config.columns]u16 = @splat(none);
                 const when_scope = if (!when.matched) &unmatched_scope else if (when.by_source) &by_source_scope else &scope;
                 if (when.condition != none) {
                     var condition_scope = when_scope.*;
@@ -34495,12 +35568,19 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 switch (when.action) {
                     .update => {
-                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
-                        const needed = assignedDefaults(context, &bound.values);
-                        try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
+                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &values);
+                        const needed = assignedDefaults(context, &values);
+                        try bindDefaults(context, index, entry, &needed, &defaults, &generated);
                     },
                     .insert => insert: {
                         if (!context.merge_inserts) break :insert;
+                        if (when.indirection != none and when.values != none) {
+                            try mergeIndirection(context, when_scope, entry, when, &values);
+                            var needed: [config.columns]bool = @splat(false);
+                            for (values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
+                            try bindDefaults(context, index, entry, &needed, &defaults, &generated);
+                            break :insert;
+                        }
                         var mapping: [config.columns]usize = undefined;
                         var count: usize = 0;
                         if (when.columns.len != 0) {
@@ -34524,29 +35604,79 @@ pub fn Binder(comptime config: types.Config) type {
                                 const next = context.node(item).next;
                                 const column = mapping[position];
                                 if (context.node(item).kind == .default_value) {
-                                    bound.values[column] = item;
+                                    values[column] = item;
                                 } else {
                                     if (!try explicitValue(context, &entry.columns[column], when.overriding)) {
-                                        bound.values[column] = none;
+                                        values[column] = none;
                                     } else {
                                         try typeExpr(context, when_scope, item);
-                                        bound.values[column] = try assignment(context, item, &entry.columns[column]);
+                                        values[column] = try assignment(context, item, &entry.columns[column]);
                                     }
                                 }
                                 item = next;
                             }
                         }
                         var needed: [config.columns]bool = @splat(false);
-                        for (bound.values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
-                        try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
+                        for (values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
+                        try bindDefaults(context, index, entry, &needed, &defaults, &generated);
                     },
                     .delete, .nothing => {},
+                }
+                if (when.action == .update or when.action == .insert) {
+                    try out.keep(context.pool, &bound, &values, &defaults, &generated);
                 }
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
             if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, shape, merge, &scope, out);
             return;
+        }
+
+        /// A MERGE's INSERT with subscripted targets (`f[1]`, `f.x`): the
+        /// values of one column's targets folded (insertIndirection).
+        noinline fn mergeIndirection(context: *const Context, scope: *const Scope, entry: *const S.Table, when: *const Ast.MergeWhen, values: *[config.columns]u16) Error!void {
+            var targets: Targets = .{ .indirect = true };
+            const names = context.pool.namesOf(when.columns);
+            if (names.len > config.columns) return over(context, .columns, error.ColumnCapacity);
+            var carrier = when.indirection;
+            while (carrier != none) : (carrier = context.node(carrier).next) targets.templates[@intCast(context.node(carrier).integer)] = context.node(carrier).a;
+            var mapping: [config.columns]usize = undefined;
+            var count: usize = 0;
+            for (names, 0..) |ident, position| {
+                const column = try columnIndex(context, entry, ident);
+                targets.columns[position] = column;
+                const earlier = std.mem.indexOfScalar(usize, mapping[0..count], column) == null;
+                if (earlier) {
+                    mapping[count] = column;
+                    count += 1;
+                    continue;
+                }
+                // Only subscripted targets may share a column.
+                for (targets.columns[0 .. position + 1], targets.templates[0 .. position + 1]) |other, template|
+                    if (other == column and template == none) return multipleAssignments(context, entry, column);
+            }
+            targets.count = names.len;
+            var items: [config.columns]u16 = undefined;
+            var given: usize = 0;
+            var item = context.node(when.values).b;
+            while (item != none) : (item = context.node(item).next) {
+                if (given < items.len) items[given] = item;
+                given += 1;
+            }
+            if (given != names.len) return insertCountError(context, names, names.len, given, when.values);
+            // The folded values stand alone.
+            for (items[0..given]) |id| context.node(id).next = none;
+            var folded: [config.columns]u16 = undefined;
+            try insertIndirection(context, entry, &targets, items[0..given], mapping[0..count], when.values, folded[0..count]);
+            for (mapping[0..count], folded[0..count]) |column, id| {
+                if (context.node(id).kind == .default_value) {
+                    values[column] = id;
+                    continue;
+                }
+                if (!try explicitValue(context, &entry.columns[column], when.overriding)) continue;
+                try typeExpr(context, scope, id);
+                values[column] = try assignment(context, id, &entry.columns[column]);
+            }
         }
 
         /// MERGE ... RETURNING (transformReturningList over the MERGE range
@@ -34870,9 +36000,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column of different kind", .{wanted.slice()})
                             .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (definition.virtual) "VIRTUAL" else "STORED" }).raise();
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression = .{ .len = text.len };
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     column.default_oid = 0;
                 }
                 if (definition.not_null) {
@@ -34892,9 +36020,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression = .{ .len = text.len };
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     column.default_oid = 0;
                 }
             }

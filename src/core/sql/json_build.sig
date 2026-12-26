@@ -194,7 +194,8 @@ pub fn JsonBuild(comptime config: types.Config) type {
         /// record); `pretty` puts each field after the first on a new line.
         pub fn appendRecord(out: *Out, cell: *const V.Cell, pretty: bool, jsonb: bool, session: *const Session) Error!void {
             if (cell.* != .record) return error.TypeMismatch;
-            const bytes = cell.record.slice();
+            const current = try Io.currentValue(cell.*, session);
+            const bytes = current.record.slice();
             const oid = V.Records.typeOf(bytes);
             var names: @import("catalog_objects.sig").CompositeFields = .{ .bytes = if (oid == types.record_oid) &.{} else value_module.compositeLayout(session, oid) orelse &.{} };
             // An anonymous whole-row record's column names (its trailer).

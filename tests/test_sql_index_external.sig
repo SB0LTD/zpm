@@ -17,7 +17,7 @@ const std = @import("std");
 const sql = @import("sql");
 
 fn profile(comptime indexes: usize) sql.Config {
-    return .{ .external_storage = true, .tables = 4, .columns = 4, .rows_per_table = 4, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 64, .result_rows = 64, .tx_writes = 128, .compact_integral_scans = true, .table_indexes = 3, .external_indexes = indexes };
+    return .{ .external_storage = true, .tables = 4, .columns = 4, .rows_per_table = 4, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 256, .result_rows = 64, .tx_writes = 128, .compact_integral_scans = true, .table_indexes = 3, .external_indexes = indexes };
 }
 /// Two bound index runs per table, three index definitions per table.
 const DB = sql.Database(profile(2));

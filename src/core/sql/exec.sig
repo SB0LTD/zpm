@@ -26,6 +26,7 @@ const xml_eval = @import("xml_eval.sig");
 const types_ext_eval = @import("types_ext_eval.sig");
 const polymorphic = @import("polymorphic.sig");
 const regex_eval = @import("regex_eval.sig");
+const server_sets = @import("server_sets.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
@@ -602,7 +603,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// The free cells and references are the whole region between
             /// the floors and the tops again: what an earlier statement
             /// took (and left there, as a refused one does) is free.
-            fn resetBounds(self: *Work) void {
+            pub fn resetBounds(self: *Work) void {
                 self.cell_low = self.floor_cells;
                 self.cell_high = self.cells.len - self.top_cells - self.pinned_cells;
                 self.ref_low = self.floor_refs;
@@ -650,7 +651,9 @@ pub fn Exec(comptime config: types.Config) type {
         pub const ViewHook = struct {
             ptr: *anyopaque,
             rows: *const fn (ptr: *anyopaque, view: catalog.View, sink: *RowSink) Error!void,
-            sequence_rows: ?*const fn (ptr: *anyopaque, slot: usize, sink: *RowSink) Error!void = null,
+            /// A sequence's state (`.sequence_state`, its slot) or a TOAST
+            /// table's chunks (`.toast_chunks`, its table's slot).
+            sequence_rows: ?*const fn (ptr: *anyopaque, view: catalog.View, slot: usize, sink: *RowSink) Error!void = null,
         };
 
         /// Appends rows of `width` cells to a workspace row list.
@@ -748,8 +751,23 @@ pub fn Exec(comptime config: types.Config) type {
                 if (id == none) return true;
                 const n = &self.query.pool.nodes[id];
                 if (n.kind == .and_op) return try self.knownKeep(ctx, n.a, known) and try self.knownKeep(ctx, n.b, known);
+                // `column = 'name'::regclass`: a name that is no relation
+                // decides nothing here; the statement's own WHERE raises it.
+                if (n.kind == .binary and n.op == .eq and (self.namedRelation(n.b) and self.knownColumn(n.a, known) or self.namedRelation(n.a) and self.knownColumn(n.b, known)))
+                    return (E.truth(ctx, id) catch return true) == true;
                 if (!self.query.availableWithin(id, self.source_index, self.source_index, true) or !self.readsKnown(id, known)) return true;
                 return (try E.truth(ctx, id)) == true;
+            }
+
+            fn knownColumn(self: *const RowSink, id: u16, known: u64) bool {
+                const n = &self.query.pool.nodes[id];
+                return n.kind == .column and n.level == 0 and n.relation == self.source_index and self.readsKnown(id, known);
+            }
+
+            /// Whether node `id` is `'name'::regclass`.
+            fn namedRelation(self: *const RowSink, id: u16) bool {
+                const n = &self.query.pool.nodes[id];
+                return n.kind == .function and n.func == .regclass_in and n.b != none and self.query.pool.nodes[n.b].kind == .text_literal;
             }
 
             /// Every column under `id` (a node availableWithin accepted) is
@@ -1138,6 +1156,17 @@ pub fn Exec(comptime config: types.Config) type {
                 return rows;
             }
 
+            /// cmin / cmax of a row this transaction created and, after the
+            /// query's snapshot, deleted: its combo command id.
+            noinline fn comboCommand(self: *Query, version: *const S.Version, deletion: S.Version.PendingChange, system: []V.Cell) Error!void {
+                const creation = version.pendingCreation() orelse return;
+                if (creation.tx.epoch != deletion.tx.epoch) return;
+                const hook = self.session.sequences orelse return;
+                const shown = try hook.call(hook.ptr, .combo_command, "", deletion.cid, creation.cid, false);
+                system[2] = .{ .integer = shown };
+                system[4] = system[2];
+            }
+
             /// A table or system catalog read with its system columns after
             /// its own (binder Series.heap_rows; only a block that names
             /// one): each visible row in heap order with S.systemValues; a
@@ -1154,11 +1183,14 @@ pub fn Exec(comptime config: types.Config) type {
                     while (scan.next(table, table.row_high)) |range| {
                         for (range.start..range.end) |slot| {
                             const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                            const at = try self.cells(p.width);
+                            // A cursor's rows name their base row (writeCarry).
+                            const at = try self.cells(p.width + p.carry_count);
+                            if (p.carry) self.work.cells[at + p.width] = .{ .integer = @intCast((@as(u64, @intCast(code)) << 32) | version) };
                             const dest = self.work.cells[at..][0..p.width];
                             const stored = S.borrowRow(table, version, dest[0..base]);
                             if (@intFromPtr(stored) != @intFromPtr(dest.ptr)) @memcpy(dest[0..base], stored[0..base]);
                             S.systemValues(table, version, dest[base..]);
+                            if (table.versions[version].pendingDeletion()) |deletion| try self.comboCommand(&table.versions[version], deletion, dest[base..]);
                             try self.push(&out, at);
                         }
                     }
@@ -1380,7 +1412,7 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn recordColumns(self: *Query, p: *const B.Plan, ctx: *const E.Context, at: usize, columns: usize) Error!void {
                 const target = self.work.cells[at..][0..columns];
                 @memset(target, .null_value);
-                const value = try E.eval(ctx, p.function);
+                const value = try Io.currentValue(try E.eval(ctx, p.function), self.session);
                 if (value == .null_value) return;
                 if (value != .record) return error.TypeMismatch;
                 const bytes = value.record.slice();
@@ -1486,49 +1518,60 @@ pub fn Exec(comptime config: types.Config) type {
                 return @import("std").fmt.parseInt(u32, name, 10) catch error.UndefinedObject;
             }
 
-            /// pg_event_trigger_dropped_objects / ddl_commands: the rows
-            /// the session's catalog hook reports for the firing command.
-            /// pg_ls_archive_statusdir, pg_ls_summariesdir,
-            /// pg_ls_logicalsnapdir, pg_ls_logicalmapdir and
-            /// pg_ls_replslotdir (genfile.c; round 19, types lane): EXECUTE
-            /// first (the function's ACL), then the directory. RamSQL keeps
-            /// no WAL archive status, WAL summaries, logical decoding files
-            /// or replication slots: the first two are missing_ok (no
-            /// rows), the logical directories are not there (58P01), and no
-            /// slot of the given name exists (42704).
+            /// A server_sets.sig function in FROM.
             noinline fn serverFileRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
-                const rows: List = .{ .start = @intCast(self.work.ref_low) };
-                const call = &self.pool.nodes[p.function];
-                const which: B.ServerFiles = @enumFromInt(call.integer);
-                const hook = self.session.engine orelse return error.UnsupportedStatement;
-                const Listing = struct { oid: i64, name: []const u8 };
-                const listing: Listing = switch (which) {
-                    .archive_status => .{ .oid = 5031, .name = "pg_ls_archive_statusdir" },
-                    .summaries => .{ .oid = 6400, .name = "pg_ls_summariesdir" },
-                    .logical_snapshots => .{ .oid = 6270, .name = "pg_ls_logicalsnapdir" },
-                    .logical_mappings => .{ .oid = 6271, .name = "pg_ls_logicalmapdir" },
-                    .replslot => .{ .oid = 6272, .name = "pg_ls_replslotdir" },
+                const Pusher = struct {
+                    query: *Query,
+                    p: *const B.Plan,
+                    rows: List,
+                    fn row(taker: *anyopaque, values: []const V.Cell) Error!bool {
+                        const pusher: *@This() = @ptrCast(@alignCast(taker));
+                        const query = pusher.query;
+                        const at = try query.cells(pusher.p.width);
+                        @memcpy(query.work.cells[at..][0..values.len], values);
+                        if (pusher.p.ordinality) query.work.cells[at + pusher.p.count - 1] = .{ .integer = @as(i64, pusher.rows.count) + 1 };
+                        try query.push(&pusher.rows, at);
+                        return true;
+                    }
                 };
-                var scratch: [1]u8 = undefined;
-                _ = try hook.call(hook.ptr, .builtin_execute, listing.name, "", listing.oid, 0, 0, &scratch);
-                switch (which) {
-                    .archive_status, .summaries => {},
-                    .logical_snapshots, .logical_mappings => {
-                        const directory = if (which == .logical_snapshots) "pg_logical/snapshots" else "pg_logical/mappings";
-                        if (self.session.report) |report| _ = report.begin(error.UndefinedFile).message("could not open directory \"{s}\": No such file or directory", .{directory});
-                        return error.UndefinedFile;
-                    },
-                    .replslot => {
-                        // A strict function: a NULL slot name gives no rows.
-                        const slot = try E.eval(ctx, call.b);
-                        if (slot == .null_value) return self.finish(p, rows);
-                        if (self.session.report) |report| _ = report.begin(error.UndefinedObject).message("replication slot \"{s}\" does not exist", .{slot.text.slice()});
-                        return error.UndefinedObject;
-                    },
-                }
-                return self.finish(p, rows);
+                var pusher: Pusher = .{ .query = self, .p = p, .rows = .{ .start = @intCast(self.work.ref_low) } };
+                try serverSet(ctx, &self.pool.nodes[p.function], &pusher, &Pusher.row);
+                return self.finish(p, pusher.rows);
             }
 
+            /// The rows of a server_sets.sig call: EXECUTE first where
+            /// PUBLIC has none (the function's ACL), no row for a NULL
+            /// argument (strict), then the Database's rows.
+            fn serverSet(ctx: *const E.Context, call: *const ast.Node, taker: *anyopaque, each: *const fn (context: *anyopaque, values: []const V.Cell) Error!bool) Error!void {
+                const which: server_sets.Set = @enumFromInt(call.integer);
+                const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                var args: [3]V.Cell = undefined;
+                var count: usize = 0;
+                var any_null = false;
+                var arg = call.b;
+                while (arg != none) : (arg = ctx.pool.nodes[arg].next) {
+                    args[count] = try E.eval(ctx, arg);
+                    any_null = any_null or args[count] == .null_value;
+                    count += 1;
+                }
+                var scratch: [1]u8 = undefined;
+                const oid = server_sets.restrictedOid(which, count);
+                if (oid != 0) _ = try hook.call(hook.ptr, .builtin_execute, server_sets.nameOf(which), "", oid, 0, 0, &scratch);
+                if (any_null) return;
+                var text: []const u8 = "";
+                // pg_default for pg_ls_tmpdir().
+                var number: i64 = 1663;
+                var flags: u8 = 0;
+                if (count != 0) {
+                    if (args[0] == .text) text = args[0].text.slice() else number = args[0].integer;
+                }
+                if (count == 3) flags = @as(u8, @intFromBool(args[1].boolean)) | @as(u8, @intFromBool(args[2].boolean)) << 1;
+                var sink: server_sets.Sink(V.Cell) = .{ .context = taker, .row = each };
+                _ = try hook.call(hook.ptr, .server_rows, text, "", @intFromEnum(which), number, flags, @import("std").mem.asBytes(&sink));
+            }
+
+            /// pg_event_trigger_dropped_objects / ddl_commands: the rows
+            /// the session's catalog hook reports for the firing command.
             noinline fn eventObjectRows(self: *Query, p: *const B.Plan) Error!List {
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
                 const hook = self.session.sequences orelse return error.UnsupportedStatement;
@@ -1943,7 +1986,8 @@ pub fn Exec(comptime config: types.Config) type {
                         const target = self.query.work.cells[at..][0..self.columns];
                         @memset(target, .null_value);
                         if (values[0] == .record) {
-                            const bytes = values[0].record.slice();
+                            const current = try Io.currentValue(values[0], self.query.session);
+                            const bytes = current.record.slice();
                             var reader = V.Records.Reader.init(bytes);
                             var field: V.Records.Field = .{};
                             var index: usize = 0;
@@ -2033,6 +2077,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const target = self.work.cells[at..][0..columns];
                     @memset(target, .null_value);
                     if (element == .record) {
+                        element = try Io.currentValue(element, self.session);
                         if (anonymous) try self.definedRow(p, element.record.slice(), columns);
                         var fields = V.Records.Reader.init(element.record.slice());
                         var field: V.Records.Field = .{};
@@ -2129,6 +2174,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
                     .srf_aclexplode => aclExplodeSetRows(ctx, n, sink),
                     .srf_token_type => tokenTypeSetRows(ctx, n, sink),
+                    .srf_server_set => serverSetRows(ctx, n, sink),
                     .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
@@ -2306,6 +2352,29 @@ pub fn Exec(comptime config: types.Config) type {
                         if (!try sink.row(sink.context, &cell)) return;
                     }
                 }
+            }
+
+            /// A server_sets.sig function in a select list: each row as
+            /// the record of its columns, or the text of pg_ls_dir.
+            fn serverSetRows(ctx: *const E.Context, call: *const ast.Node, sink: regex_eval.RegexEval(config, E).Sink) Error!void {
+                const Sinker = struct {
+                    ctx: *const E.Context,
+                    fields: ?[]const @import("functions_builtin.sig").RecordField,
+                    sink: regex_eval.RegexEval(config, E).Sink,
+                    fn row(taker: *anyopaque, values: []const V.Cell) Error!bool {
+                        const sinker: *@This() = @ptrCast(@alignCast(taker));
+                        const fields = sinker.fields orelse return sinker.sink.row(sinker.sink.context, &values[0]);
+                        var out: V.Text = .{};
+                        var builder = try Io.recordBuilder(&out, types.record_oid, sinker.ctx.session);
+                        errdefer builder.discard();
+                        for (fields, values) |field, *value| try builder.append(types.dataTypeOf(field.ty), -1, value);
+                        try Io.finishRecord(&builder, sinker.ctx.session);
+                        const cell: V.Cell = .{ .record = out };
+                        return sinker.sink.row(sinker.sink.context, &cell);
+                    }
+                };
+                var sinker: Sinker = .{ .ctx = ctx, .fields = server_sets.fields(@enumFromInt(call.integer)), .sink = sink };
+                return serverSet(ctx, call, &sinker, &Sinker.row);
             }
 
             /// ts_token_type(parser) in a select list: textSearchRows'
@@ -2530,8 +2599,20 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.sourceRowsBody(source, outer, synchronize_scan, source_index, predicate) catch |err| self.heldBy(.rows, err);
             }
 
+            /// A table's rows in the order of the versions the snapshot
+            /// sees (binder Source.versioned): the scan's rows, sorted.
+            noinline fn versionedRows(self: *Query, source: *const B.Source, outer: ?*const E.Context) Error!List {
+                var plain = source.*;
+                plain.versioned = false;
+                const list = try self.sourceRowsBody(&plain, outer, false, 0, none);
+                const sort = @import("std").sort;
+                sort.heap(u32, self.work.refs[list.start..][0..list.count], {}, sort.asc(u32));
+                return list;
+            }
+
             fn sourceRowsBody(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
                 if (source.sample_method != 0) return self.sampledRows(source, outer);
+                if (source.versioned) return self.versionedRows(source, outer);
                 if (source.table) |index| {
                     const table = &self.tables[index];
                     if (source.key != none) {
@@ -2573,7 +2654,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if (source.sequence) |slot| {
                         const scan = hook.sequence_rows orelse return error.UnsupportedStatement;
-                        try scan(hook.ptr, slot, &sink);
+                        try scan(hook.ptr, view, slot, &sink);
                     } else try hook.rows(hook.ptr, view, &sink);
                     return sink.list;
                 }
@@ -2992,6 +3073,16 @@ pub fn Exec(comptime config: types.Config) type {
                 return p.where;
             }
 
+            /// The same for item `index` of a join: a catalog view inner
+            /// joined, which no RIGHT, FULL or parenthesized join nulls.
+            fn catalogItemPredicate(p: *const B.Plan, index: usize) u16 {
+                if (index == 0) return catalogFirstPredicate(p);
+                const item = &p.sources[index];
+                if (p.where == none or item.view == null or (item.join != .inner and item.join != .cross)) return none;
+                for (p.sources[0..p.source_count]) |*source| if (source.join == .right or source.join == .full or source.group_end != none) return none;
+                return p.where;
+            }
+
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
             /// A cross join of two tables without a qualification runs as
@@ -3083,7 +3174,6 @@ pub fn Exec(comptime config: types.Config) type {
                 // unmatched inner rows null the stages before it.
                 for (p.sources[0..p.source_count]) |source| if (source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
-                const first_predicate = if (catalog_predicate != none) catalog_predicate else catalogFirstPredicate(p);
                 const swapped = start == null and outer == null and self.crossOuterSecond(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
@@ -3098,7 +3188,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const probing = (source.probe != none and stage != 0) or index_probing;
                     const windowed = if (self.windowing) |w| stage == 0 and w.plan == p else false;
                     const memo = if (stage == 0 and !probing and !windowed) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, if (stage == 0) first_predicate else catalog_predicate);
+                    const rows: List = if (probing) .{} else if (windowed) try self.windowSource(source, self.windowing.?.window) else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, if (catalog_predicate != none) catalog_predicate else catalogItemPredicate(p, stage));
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -3397,7 +3487,7 @@ pub fn Exec(comptime config: types.Config) type {
             const reverse_ratio: u64 = 64;
 
             /// A join of the first two items that the binder found
-            /// reversible (Source.reverse) may be driven from the second
+            /// reversible (Plan.reverse) may be driven from the second
             /// item when that table has at most an eighth of the first
             /// table's row slots. Not when the first item has a cheaper
             /// path of its own (a key, an index), nor for a block that runs
@@ -3405,7 +3495,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn reverseCandidate(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
                 if (p.source_count < 2 or p.general_join) return false;
                 const first = &p.sources[0];
-                if (first.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
+                if (p.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
                 const big = &self.tables[first.table orelse return false];
                 const small = &self.tables[p.sources[1].table orelse return false];
                 if (indexedSource(big, first)) return false;
@@ -3463,7 +3553,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const handle = self.work.refs[kept + index];
                     ctx.tuple[0] = null;
                     ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
-                    const key = try E.eval(&ctx, first.reverse);
+                    const key = try E.eval(&ctx, p.reverse);
                     if (key == .null_value) continue;
                     self.work.stream_stats.probes += 1;
                     const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
@@ -3704,7 +3794,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Whether the join of grouped block `p` may be folded from its
             /// second table (foldGroup): two base tables joined on the
-            /// first one's primary key (binder Source.fold), neither read
+            /// first one's primary key (binder Plan.fold), neither read
             /// through a key or an index, keys of types whose equal values
             /// are the same value, and aggregates whose result does not
             /// depend on the order of their inputs: counts, integer and
@@ -3714,7 +3804,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (self.work.written_only or p.source_count != 2 or p.general_join or p.correlated or !self.hashGroupable(p)) return false;
                 const first = &p.sources[0];
                 const second = &p.sources[1];
-                if (first.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
+                if (p.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
                 const kept = &self.tables[first.table orelse return false];
                 const read = &self.tables[second.table orelse return false];
                 if (indexedSource(kept, first) or indexedSource(read, second)) return false;
@@ -3776,7 +3866,7 @@ pub fn Exec(comptime config: types.Config) type {
                         ctx.tuple[0] = null;
                         ctx.tuple[1] = self.rowOf(second, version, tuple_rows.get(1));
                         ctx.row = null;
-                        const key = try E.eval(&ctx, first.fold);
+                        const key = try E.eval(&ctx, p.fold);
                         if (key == .null_value) continue;
                         self.work.stream_stats.dimension_probes += 1;
                         const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
@@ -5571,7 +5661,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
                 } else if (end == j) {
-                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, none));
+                    right = try self.leafTuples(p, j, try self.sourceRows(source, if (source.lateral) ctx else outer, false, j, catalogItemPredicate(p, j)));
                 } else {
                     var group_judged: ?usize = null;
                     right = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
@@ -5851,20 +5941,31 @@ pub fn Exec(comptime config: types.Config) type {
             /// (NULLs equal) is one group. Without GROUP BY there is exactly
             /// one group, even over no rows.
             fn group(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
-                return self.groupBody(p, tuples, outer) catch |err| self.heldBy(.groups, err);
+                return self.groupBody(p, tuples, none, outer) catch |err| self.heldBy(.groups, err);
             }
 
-            fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+            /// `where`: a WHERE still to be judged, row by row as the keys
+            /// are computed (siftedGroup).
+            fn groupBody(self: *Query, p: *const B.Plan, joined: Tuples, where: u16, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
-                const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
-                const keys = try self.cells(@as(usize, n) * key_width);
-                for (0..n) |index| {
-                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
-                    for (p.keys[0..p.key_count], 0..) |key, column| self.work.cells[keys + index * key_width + column] = try E.eval(&ctx, key);
+                const keys = try self.cells(@as(usize, joined.count) * key_width);
+                var tuples = joined;
+                if (where != none) tuples.count = 0;
+                for (0..joined.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, joined, index);
+                    var at = index;
+                    if (where != none) {
+                        if (!try keep(&ctx, where, null)) continue;
+                        at = tuples.count;
+                        tuples.count += 1;
+                        for (0..joined.width) |slot| self.work.refs[joined.start + at * joined.width + slot] = self.work.refs[joined.start + index * joined.width + slot];
+                    }
+                    for (p.keys[0..p.key_count], 0..) |key, column| self.work.cells[keys + at * key_width + column] = try E.eval(&ctx, key);
                 }
+                const n = tuples.count;
                 const order = try self.refs(n);
                 for (0..n) |index| self.work.refs[order + index] = @intCast(index);
                 if (key_width != 0) {
@@ -5874,6 +5975,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const lazy = p.order_count == 0 and p.distinct == .none;
                 const wanted: u64 = if (p.limit > 0xffffffffffffffff - p.offset) 0xffffffffffffffff else p.offset + p.limit;
+                const users = self.userGroup(p);
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
                 var first: usize = 0;
                 while (first < n or (first == 0 and key_width == 0)) {
@@ -5887,7 +5989,9 @@ pub fn Exec(comptime config: types.Config) type {
                         const source_row = keys + self.work.refs[order + first] * key_width;
                         for (0..p.key_count) |column| self.work.cells[group_row + column] = self.work.cells[source_row + column];
                     }
+                    if (users) try self.userAggregates(p, group_row, tuples, order, first, end, outer);
                     for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                        if (users and agg.kind == .user and p.aggregate_required[index]) continue;
                         self.work.cells[group_row + p.key_count + index] = if(p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                     }
                     var group_ctx = self.context(outer);
@@ -15687,11 +15791,107 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn collectAggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
+                return self.collectInputs(p, agg, tuples, order, first, end, outer, null);
+            }
+
+            /// The inputs of one user aggregate, kept for userAggregates:
+            /// each row's values, then the step it is aggregated at.
+            const UserInput = struct {
+                rows: List = .{ .start = 0 },
+                members: [31]u16 = undefined,
+                width: usize = 0,
+                values: usize = 0,
+                next: u32 = 0,
+                state: V.Cell = .null_value,
+            };
+
+            /// Whether two or more of `p`'s aggregates are user ones whose
+            /// transitions PostgreSQL runs side by side, row by row
+            /// (advance_aggregates), sharing states (B.sharedState).
+            fn userGroup(self: *const Query, p: *const B.Plan) bool {
+                var count: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (agg.kind != .user or !p.aggregate_required[index]) continue;
+                    if (self.inputNode(agg.arg)) {
+                        const layout = ast.AggregateInput.decode(self.pool.nodes[agg.arg].integer);
+                        if (layout.values + layout.keys > 31) return false;
+                    }
+                    count += 1;
+                }
+                return count > 1 and count <= 8;
+            }
+
+            /// The user aggregates of one group into its row (userGroup).
+            noinline fn userAggregates(self: *Query, p: *const B.Plan, group_row: u32, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!void {
+                const hook = self.session.routines orelse return error.UnsupportedStatement;
+                const step = hook.aggregate orelse return error.UnsupportedStatement;
+                const at = self.mark();
+                defer self.release(at);
+                var inputs: [8]UserInput = undefined;
+                var aggs: [8]u8 = undefined;
+                var owners: [8]u8 = undefined;
+                var count: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (agg.kind != .user or !p.aggregate_required[index]) continue;
+                    aggs[count] = @intCast(index);
+                    owners[count] = @intCast(count);
+                    inputs[count] = .{};
+                    if (agg.variant != 0) for (aggs[0..count], 0..) |other, position| {
+                        if (other == agg.variant - 1) owners[count] = @intCast(position);
+                    };
+                    if (owners[count] == count) _ = try self.collectInputs(p, agg, tuples, order, first, end, outer, &inputs[count]);
+                    count += 1;
+                }
+                var args: [32]V.Cell = undefined;
+                var arg_types: [32]polymorphic.Arg = undefined;
+                for (inputs[0..count], owners[0..count], 0..) |*input, owner, index| if (owner == index) {
+                    self.userTypes(input, &arg_types);
+                    try step(hook.ptr, p.aggs[aggs[index]].host, 0, &args, 0, &arg_types, input.values, &input.state);
+                };
+                // One input row at a time through every state it reaches.
+                var position: i64 = 0;
+                while (true) {
+                    try self.session.checkpoint();
+                    var following: ?i64 = null;
+                    for (inputs[0..count], owners[0..count], 0..) |*input, owner, index| {
+                        if (owner != index or input.next == input.rows.count) continue;
+                        const handle = self.handles(input.rows)[input.next];
+                        if (self.work.cells[handle + input.width].integer == position) {
+                            self.userTypes(input, &arg_types);
+                            args[0] = input.state;
+                            for (0..input.values) |column| args[1 + column] = self.work.cells[handle + column];
+                            var next: V.Cell = .null_value;
+                            try step(hook.ptr, p.aggs[aggs[index]].host, 1, &args, input.values + 1, &arg_types, input.values, &next);
+                            input.state = next;
+                            input.next += 1;
+                            if (input.next == input.rows.count) continue;
+                        }
+                        const after = self.work.cells[self.handles(input.rows)[input.next] + input.width].integer;
+                        following = if (following) |known| @min(known, after) else after;
+                    }
+                    position = following orelse break;
+                }
+                for (aggs[0..count], owners[0..count]) |index, owner| {
+                    const input = &inputs[owner];
+                    self.userTypes(input, &arg_types);
+                    args[0] = input.state;
+                    for (0..input.values) |column| args[1 + column] = .null_value;
+                    var out: V.Cell = .null_value;
+                    try step(hook.ptr, p.aggs[index].host, 2, &args, input.values + 1, &arg_types, input.values, &out);
+                    self.work.cells[group_row + p.key_count + index] = out;
+                }
+            }
+
+            fn userTypes(self: *const Query, input: *const UserInput, out: *[32]polymorphic.Arg) void {
+                for (input.members[0..input.values], 0..) |id, index| out[index] = polymorphic.known(self.pool.nodes[id].ty, self.pool.nodes[id].typmod);
+            }
+
+            fn collectInputs(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context, kept_input: ?*UserInput) Error!V.Cell {
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
                 const at = self.mark();
-                defer self.release(at);
+                defer if (kept_input == null) self.release(at);
                 // Up to 24 values (a hypothetical-set aggregate's direct
                 // arguments) and 24 keys (the binder's bounds; RB-31).
                 var members: [48]u16 = undefined;
@@ -15725,8 +15925,9 @@ pub fn Exec(comptime config: types.Config) type {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, self.work.refs[order + position]);
                     if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
                     passed += 1;
-                    const slot = try self.cells(width);
+                    const slot = try self.cells(if (kept_input == null) width else width + 1);
                     for (members[direct..][0..width], 0..) |id, column| self.work.cells[slot + column] = try E.eval(&ctx, id);
+                    if (kept_input != null) self.work.cells[slot + width] = .{ .integer = @intCast(position - first) };
                     const first_cell = &self.work.cells[slot];
                     const skip = switch (agg.kind) {
                         .array_agg => false,
@@ -15773,6 +15974,10 @@ pub fn Exec(comptime config: types.Config) type {
                         _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &images);
                     } else _ = try sort_module.mergeSort(self.handles(rows), self.work.refs[scratch..][0..rows.count], &sorter);
                 }
+                // Sorted input is aggregated in its own order.
+                if (kept_input != null and sort_count != 0) for (self.handles(rows), 0..) |handle, index| {
+                    self.work.cells[handle + width] = .{ .integer = @intCast(index) };
+                };
                 if (agg.distinct and rows.count > 1) {
                     const items = self.handles(rows);
                     var kept: u32 = 1;
@@ -15799,6 +16004,11 @@ pub fn Exec(comptime config: types.Config) type {
                         kept += 1;
                     }
                     rows.count = kept;
+                }
+                if (kept_input) |input| {
+                    input.* = .{ .rows = rows, .width = width, .values = layout.values };
+                    @memcpy(input.members[0..layout.values], members[0..layout.values]);
+                    return .null_value;
                 }
                 const sorted: C.Rows = .{ .cells = self.work.cells[0..], .handles = self.handles(rows) };
                 const node_ty = struct {
@@ -16472,6 +16682,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records_at = try self.refs(record_room[0]);
                 const records = self.work.refs[records_at..][0..record_room[0]];
                 var group_total: usize = 0;
+                const users = self.userGroup(p);
                 var set_node = p.grouping_sets;
                 for (0..set_total) |set| {
                     // Included keys (bit i: key i) and GROUPING()'s mask.
@@ -16507,7 +16718,9 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         self.grouping_omitted = ~mask;
                         defer self.grouping_omitted = 0;
+                        if (users) try self.userAggregates(p, group_row, tuples, order, first, end, outer);
                         for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                            if (users and agg.kind == .user and p.aggregate_required[index]) continue;
                             self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                         }
                         self.work.cells[group_row + p.key_count + p.agg_count] = .{ .integer = @intCast(set) };
@@ -17849,8 +18062,25 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats = stats;
                     self.work.read_stats = reads;
                 }
+                if (p.grouped and p.source_count == 1 and p.sources[0].versioned and self.keysCall(p)) return self.siftedGroup(p, outer);
                 const tuples = try self.join(p, outer);
                 const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
+                return self.finish(p, rows);
+            }
+
+            fn keysCall(self: *const Query, p: *const B.Plan) bool {
+                for (p.keys[0..p.key_count]) |key| if (B.callsRoutine(self.pool, key)) return true;
+                return false;
+            }
+
+            /// WHERE and GROUP BY both call user functions: PostgreSQL's
+            /// scan judges a row and computes its keys before it reads the
+            /// next one, so the calls alternate.
+            noinline fn siftedGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                var scan = p.*;
+                scan.where = none;
+                const tuples = try self.join(&scan, outer);
+                const rows = self.groupBody(p, tuples, p.where, outer) catch |err| return self.heldBy(.groups, err);
                 return self.finish(p, rows);
             }
 

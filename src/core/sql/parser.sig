@@ -203,9 +203,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         const DatabaseName = types.Values(config).Name;
         pub const DatabaseCommand = union(enum) {
-            create: struct { name: DatabaseName, template: ?DatabaseName },
+            create: CreateDatabase,
             drop: struct { name: DatabaseName, if_exists: bool },
-            alter_owner: struct { name: DatabaseName, owner: DatabaseName },
+        };
+        /// CREATE DATABASE's options; null for the template's, or the
+        /// default, value.
+        pub const CreateDatabase = struct {
+            name: DatabaseName,
+            template: ?DatabaseName = null,
+            owner: ?DatabaseName = null,
+            tablespace: ?DatabaseName = null,
+            connection_limit: i32 = -1,
+            allow_connections: bool = true,
+            is_template: bool = false,
         };
 
         /// A cluster owner can recognize these utility statements without
@@ -216,8 +226,7 @@ pub fn Parser(comptime config: types.Config) type {
             const first = try tokens.next();
             const is_create = wordIs(source, first, "create");
             const is_drop = wordIs(source, first, "drop");
-            const is_alter = wordIs(source, first, "alter");
-            if (!is_create and !is_drop and !is_alter) return null;
+            if (!is_create and !is_drop) return null;
             if (!wordIs(source, try tokens.next(), "database")) return null;
 
             var token = try tokens.next();
@@ -230,9 +239,8 @@ pub fn Parser(comptime config: types.Config) type {
             var end = try tokens.next();
             var command: DatabaseCommand = .{ .drop = .{ .name = name, .if_exists = if_exists } };
             if (is_create) {
-                const declaration = try databaseOptions(&tokens, source, end);
-                end = declaration.end;
-                command = .{ .create = .{ .name = name, .template = declaration.template } };
+                command = .{ .create = .{ .name = name } };
+                end = try databaseOptions(&tokens, source, end, &command.create);
             } else if (is_drop and (wordIs(source, end, "with") or (end.kind == .symbol and end.symbol == .lparen))) {
                 // DROP DATABASE name [WITH] ( FORCE [, ...] ) (DropdbStmt).
                 if (wordIs(source, end, "with")) end = try tokens.next();
@@ -244,11 +252,6 @@ pub fn Parser(comptime config: types.Config) type {
                     if (end.kind != .symbol or end.symbol != .rparen) return error.Syntax;
                     break;
                 }
-                end = try tokens.next();
-            } else if (is_alter) {
-                if (!wordIs(source, end, "owner")) return error.UnsupportedStatement;
-                if (!wordIs(source, try tokens.next(), "to")) return error.Syntax;
-                command = .{ .alter_owner = .{ .name = name, .owner = try databaseName(source, try tokens.next()) } };
                 end = try tokens.next();
             }
             if (end.kind == .symbol and end.symbol == .semicolon) {
@@ -291,32 +294,62 @@ pub fn Parser(comptime config: types.Config) type {
             return name;
         }
 
-        const DatabaseOption = enum(u3) { template, encoding, locale, locale_provider, lc_collate, lc_ctype, tablespace };
+        const DatabaseOption = enum(u4) { template, encoding, locale, locale_provider, lc_collate, lc_ctype, tablespace, owner, connection_limit, allow_connections, is_template, strategy };
 
-        /// The cluster resolves the source. Each database uses UTF-8, the C
-        /// locale and the default tablespace.
-        fn databaseOptions(tokens: *lexer.Tokenizer, source: []const u8, first: Token) Error!struct { end: Token, template: ?DatabaseName } {
+        /// The cluster resolves the names. Each database uses UTF-8 and the
+        /// C locale.
+        fn databaseOptions(tokens: *lexer.Tokenizer, source: []const u8, first: Token, out: *CreateDatabase) Error!Token {
             var key = if (wordIs(source, first, "with")) try tokens.next() else first;
-            var seen: u8 = 0;
-            var template: ?DatabaseName = null;
+            var seen: u16 = 0;
             while (key.kind == .word) : (key = try tokens.next()) {
-                const option = databaseOption(source, key) orelse return error.UnsupportedStatement;
-                const bit = @as(u8, 1) << @intFromEnum(option);
+                const option: DatabaseOption = if (wordIs(source, key, "connection")) blk: {
+                    if (!wordIs(source, try tokens.next(), "limit")) return error.Syntax;
+                    break :blk .connection_limit;
+                } else databaseOption(source, key) orelse return error.UnsupportedStatement;
+                const bit = @as(u16, 1) << @intFromEnum(option);
                 if (seen & bit != 0) return error.Syntax;
                 seen |= bit;
                 var value = try tokens.next();
                 if (value.kind == .symbol and value.symbol == .eq) value = try tokens.next();
-                if (option == .template) {
-                    template = try databaseTemplateName(source, value);
-                    continue;
+                if (wordIs(source, value, "default")) continue;
+                switch (option) {
+                    .template, .owner, .tablespace => {
+                        const name = try databaseTemplateName(source, value);
+                        switch (option) {
+                            .template => out.template = name,
+                            .owner => out.owner = name,
+                            else => out.tablespace = name,
+                        }
+                        continue;
+                    },
+                    .connection_limit => {
+                        const negative = value.kind == .symbol and value.symbol == .minus;
+                        if (negative) value = try tokens.next();
+                        if (value.kind != .integer) return error.Syntax;
+                        const limit = std.math.cast(i32, value.integer) orelse return error.Syntax;
+                        out.connection_limit = if (negative) -limit else limit;
+                        if (out.connection_limit < -1) return error.InvalidParameterValue;
+                        continue;
+                    },
+                    else => {},
                 }
-                if (value.kind == .integer and option == .encoding) {
-                    if (value.integer != 6) return error.UnsupportedStatement;
-                    continue;
-                }
+                if (value.kind == .integer) switch (option) {
+                    .encoding => {
+                        if (value.integer != 6) return error.UnsupportedStatement;
+                        continue;
+                    },
+                    .allow_connections, .is_template => {
+                        if (value.integer > 1) return error.Syntax;
+                        if (option == .is_template) out.is_template = value.integer == 1 else out.allow_connections = value.integer == 1;
+                        continue;
+                    },
+                    else => return error.Syntax,
+                };
                 var buffer: [32]u8 = undefined;
                 const setting = switch (value.kind) {
                     .word, .quoted_word => blk: {
+                        // opt_boolean_or_string: reserved, but values here.
+                        inline for (.{ "true", "false", "on" }) |word| if (wordIs(source, value, word)) break :blk word;
                         const ident = try identToken(value, .standard);
                         if (ident.len > buffer.len) return error.UnsupportedStatement;
                         identBytes(source, ident, &buffer);
@@ -330,15 +363,22 @@ pub fn Parser(comptime config: types.Config) type {
                     else => return error.Syntax,
                 };
                 const supported = switch (option) {
-                    .template => unreachable,
+                    .template, .owner, .tablespace, .connection_limit => unreachable,
+                    .allow_connections, .is_template => blk: {
+                        const yes = types.keyword(setting, "true") or types.keyword(setting, "on");
+                        if (!yes and !types.keyword(setting, "false") and !types.keyword(setting, "off")) return error.Syntax;
+                        if (option == .is_template) out.is_template = yes else out.allow_connections = yes;
+                        break :blk true;
+                    },
                     .encoding => types.keyword(setting, "utf8") or types.keyword(setting, "utf-8"),
                     .locale, .lc_collate, .lc_ctype => types.same(setting, "C"),
-                    .locale_provider => types.same(setting, "libc"),
-                    .tablespace => types.same(setting, "pg_default"),
+                    .locale_provider => types.keyword(setting, "libc"),
+                    // How the template is copied: no difference to see.
+                    .strategy => types.keyword(setting, "wal_log") or types.keyword(setting, "file_copy"),
                 };
                 if (!supported) return error.UnsupportedStatement;
             }
-            return .{ .end = key, .template = template };
+            return key;
         }
 
         fn databaseTemplateName(source: []const u8, value: Token) Error!DatabaseName {
@@ -969,7 +1009,7 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         pub fn parseNestedWithDialect(source: []const u8, start: usize, pool: *Ast.Pool, dialect: types.Dialect) Error!Ast.Statement {
-            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .position = start, .dialect = dialect }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
+            var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len), .position = start, .dialect = dialect }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
             try self.advance();
             if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
             if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
@@ -981,11 +1021,23 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// parseNested, with the WITH list before the statement if it has one
+        /// (a rule's action, a SQL function body's statement).
+        pub fn parseNestedStatement(source: []const u8, start: usize, pool: *Ast.Pool) Error!Ast.Statement {
+            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .position = start }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
+            try self.advance();
+            if (!self.isWord("WITH")) return parseNested(source, start, pool);
+            var out: Ast.Statement = undefined;
+            try self.topQueryInto(&out);
+            return out;
+        }
+
         /// A standalone expression (column DEFAULT / generation text) parsed
         /// into the statement's pool without resetting it; its spans refer to
-        /// `source`, which must be evaluated with that source.
+        /// `source`, which must be evaluated with that source. The text was
+        /// admitted when it was stored: its literals have no limit here.
         pub fn parseExpression(source: []const u8, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes }, .pool = pool, .source = source, .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source, .mode = .standard };
             try self.advance();
             const id = try self.expression();
             if (self.current.kind != .end) return error.Syntax;
@@ -997,7 +1049,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// facade appends to the statement text; B11 wave 3), parsed into the
         /// pool without resetting it; spans stay absolute in `source`.
         pub fn parseExpressionAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source[0..end], .mode = .standard };
             try self.advance();
             const id = try self.expression();
             if (self.current.kind != .end) return error.Syntax;
@@ -1096,6 +1148,18 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// `[]`, `[n]` (repeated) or ARRAY [ `[n]` ] after a user type name:
         /// its array type (domains lane, B11 wave 6).
+        /// Past the parenthesis closing the one the parser is at.
+        fn skipParenthesized(self: *Self) Error!void {
+            var depth: usize = 0;
+            while (true) {
+                if (self.current.kind == .end) return error.Syntax;
+                if (self.isSymbol(.lparen)) depth += 1;
+                if (self.isSymbol(.rparen)) depth -= 1;
+                try self.advance();
+                if (depth == 0) return;
+            }
+        }
+
         fn userArraySuffix(self: *Self) Error!bool {
             var array = false;
             while (self.isSymbol(.lbracket)) {
@@ -1398,6 +1462,15 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("alter")) {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
+                // ALTER FOREIGN TABLE takes ALTER TABLE's forms.
+                if (self.rawWord("foreign") and (try self.peek()).isWord("TABLE")) {
+                    if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
+                    try self.advance();
+                    try self.advance();
+                    dest.* = .{ .alter_table = try self.alterTable() };
+                    dest.alter_table.foreign = true;
+                    return;
+                }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
                 // ALTER MATERIALIZED VIEW: the forms ALTER VIEW shares.
                 if (self.rawWord("materialized") and wordIs(self.source, try self.peek(), "view")) {
@@ -1453,6 +1526,17 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeRaw("statistics")) return error.Syntax;
                         const value: i64 = if (try self.takeWord("DEFAULT")) -1 else try self.signedInteger();
                         try self.pushAction(&out, .{ .column_option = .{ .column = number, .option = .index_statistics, .value = value } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
+                    // ALTER INDEX name SET / RESET (storage parameters).
+                    if (self.tokens.dialect == .postgres and (self.isWord("SET") or self.rawWord("reset"))) {
+                        const reset = self.rawWord("reset");
+                        try self.advance();
+                        if (!self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                        try self.relOptionList(&out.options, &out.option_count, !reset);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = reset, .first = 0, .count = out.option_count } });
                         try self.finish();
                         dest.* = .{ .alter_table = out };
                         return;
@@ -1875,7 +1959,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// A query block of a stored view text inside `source` from `start`
         /// (statement source plus appended view texts): spans stay absolute.
         pub fn parseQueryAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!u16 {
-            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = @max(config.text_bytes, source.len) }, .pool = pool, .source = source[0..end], .mode = .standard };
             try self.advance();
             const complex = pool.complex;
             const id = try self.query();
@@ -1907,8 +1991,9 @@ pub fn Parser(comptime config: types.Config) type {
             out.source = block;
             try self.expectWord("ON");
             out.on = try self.expression();
+            var whens: [Ast.merge_clauses]Ast.MergeWhen = undefined;
+            var when_count: usize = 0;
             while (try self.takeWord("WHEN")) {
-                if (out.when_count == Ast.merge_clauses) return self.overList("WHEN clauses in one MERGE", Ast.merge_clauses, error.StatementTooComplex);
                 var when: Ast.MergeWhen = .{};
                 if (try self.takeWord("NOT")) {
                     when.matched = false;
@@ -1942,7 +2027,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
                             if (when.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                            try self.pool.pushName(&when.columns, try self.identifier(), 0);
+                            const name = try self.identifier();
+                            try self.pool.pushName(&when.columns, name, 0);
+                            try self.targetSteps(&when.indirection, name, when.columns.len - 1);
                             if (!try self.takeSymbol(.comma)) break;
                         }
                         try self.expectSymbol(.rparen);
@@ -1975,10 +2062,12 @@ pub fn Parser(comptime config: types.Config) type {
                         when.values = row;
                     }
                 }
-                out.whens[out.when_count] = when;
-                out.when_count += 1;
+                if (when_count == whens.len) return self.pool.mergeFull();
+                whens[when_count] = when;
+                when_count += 1;
             }
-            if (out.when_count == 0) return error.Syntax;
+            if (when_count == 0) return error.Syntax;
+            out.whens = try self.pool.keepMergeWhens(whens[0..when_count]);
             try self.returningClause(&out.returning);
             try self.finish();
             return out;
@@ -4751,6 +4840,13 @@ pub fn Parser(comptime config: types.Config) type {
                     // (composite lane); arrays of user types stay open.
                     if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
                     const named = try self.qualifiedName();
+                    // `name(...)`: a base type's modifiers. The binder reads
+                    // them from here (typmod: their offset) for the type's
+                    // typmod_in.
+                    if (self.isSymbol(.lparen)) {
+                        column.typmod = @intCast(self.current.start);
+                        try self.skipParenthesized();
+                    }
                     // `name[]`: an array of a user type (records lane:
                     // composite; domains lane: domain or enum).
                     const array_of = try self.userArraySuffix();
@@ -5421,6 +5517,19 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// `f[1]`, `f.x` after target `position`'s name: a carrier at the
+        /// end of `list`; the binder folds the targets of one column over
+        /// NULL (transformAssignmentIndirection).
+        fn targetSteps(self: *Self, list: *u16, name: ast.Ident, position: usize) Error!void {
+            if (self.mode != .standard or !(self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) return;
+            const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
+            const tree = try self.fieldTail(try self.subscriptTail(base));
+            const carrier = try self.pool.add(.{ .kind = .null_literal, .integer = @intCast(position), .a = tree });
+            var slot = list;
+            while (slot.* != none) slot = &self.pool.nodes[slot.*].next;
+            slot.* = carrier;
+        }
+
         fn insertTarget(self: *Self) Error!Ast.Insert {
             var out: Ast.Insert = .{ .table = try self.identifier() };
             if (self.mode == .standard and try self.takeSymbol(.dot)) {
@@ -5436,20 +5545,11 @@ pub fn Parser(comptime config: types.Config) type {
             };
             if (!query_ahead and try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
-                var indirect_tail: u16 = none;
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const name = try self.identifier();
                     try self.pool.pushName(&out.columns, name, 0);
-                    if (self.mode == .standard and (self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) {
-                        // `f[1]`, `f.x`: the binder folds the targets of one
-                        // column over NULL (transformAssignmentIndirection).
-                        const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
-                        const tree = try self.fieldTail(try self.subscriptTail(base));
-                        const carrier = try self.pool.add(.{ .kind = .null_literal, .integer = @intCast(out.columns.len - 1), .a = tree });
-                        if (indirect_tail == none) out.indirection = carrier else self.pool.nodes[indirect_tail].next = carrier;
-                        indirect_tail = carrier;
-                    }
+                    try self.targetSteps(&out.indirection, name, out.columns.len - 1);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -7483,7 +7583,7 @@ pub fn Parser(comptime config: types.Config) type {
             const niladic = wordIs(self.source, self.current, "current_timestamp") or wordIs(self.source, self.current, "current_date") or
                 wordIs(self.source, self.current, "current_time") or wordIs(self.source, self.current, "localtime") or wordIs(self.source, self.current, "localtimestamp") or
                 (self.mode == .standard and (wordIs(self.source, self.current, "current_user") or wordIs(self.source, self.current, "current_role") or
-                wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "user") or
+                wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "system_user") or wordIs(self.source, self.current, "user") or
                 wordIs(self.source, self.current, "current_catalog") or wordIs(self.source, self.current, "current_schema")));
             if ((self.current.kind == .word and !lexer.reserved(self.current.keyword) and !niladic) or self.current.kind == .quoted_word) {
                 const after = try self.peek();
@@ -7839,9 +7939,11 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.current.kind != .symbol) return error.Syntax;
                     // A user operator may live in any schema (resolved on
                     // the path; round 2, routines lane).
-                    if (self.current.symbol != .user_op) try self.requireCatalogQualifier(qualifier);
                 } else if (self.current.kind != .symbol) break;
-                const symbol = self.current.symbol;
+                // `OPERATOR(s.||)`: another schema's operator is a user
+                // operator whatever its name.
+                const foreign = qualified and self.current.symbol != .user_op and !self.catalogQualifier(op_schema);
+                const symbol = if (foreign) .user_op else self.current.symbol;
                 if (!qualified and (symbol == .like_op or symbol == .not_like_op or symbol == .ilike_op or symbol == .not_ilike_op)) {
                     // ~~ !~~ ~~* !~~*: LIKE / ILIKE at operator precedence.
                     const like_at = self.current.start + 1;
@@ -7915,7 +8017,7 @@ pub fn Parser(comptime config: types.Config) type {
                         else => self.comparisonOp() orelse return error.UndefinedFunction,
                     } else break,
                 };
-                const comparison_op = if (qualified) self.comparisonOp() else null;
+                const comparison_op = if (qualified and !foreign) self.comparisonOp() else null;
                 // The operator's offset (+1; 0 none) for op_error's position.
                 const op_at = self.current.start + 1;
                 const op_len = if (symbol == .user_op) self.current.len else 0;
@@ -8053,7 +8155,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
             }
             const op = self.source[start..end];
-            for (Ast.using_operators, 0..) |known, index| {
+            for (Ast.using_operators[0..Ast.written_operators], 0..) |known, index| {
                 if (types.same(known, op)) key.using = @intCast(index + 1);
             }
             if (key.using == 0) return error.Syntax;
@@ -8068,6 +8170,7 @@ pub fn Parser(comptime config: types.Config) type {
                     target.collation = collation_module.c_oid;
                     target.collation_state = .explicit;
                     target.collate_clause = true;
+                    key.using = @intCast(Ast.written_operators + 1 + @as(usize, @intFromBool(key.descending)));
                 }
             }
             // Any other operator is refused by the binder once the key's
@@ -8138,6 +8241,12 @@ pub fn Parser(comptime config: types.Config) type {
             if (ident.len > out.len) return null;
             identBytes(source, ident, out);
             return out[0..ident.len];
+        }
+
+        fn catalogQualifier(self: *const Self, name: ast.Ident) bool {
+            var schema: [64]u8 = undefined;
+            const spelling = identText(self.source, name, &schema) orelse return false;
+            return types.same(spelling, "pg_catalog");
         }
 
         fn requireCatalogQualifier(self: *const Self, name: ast.Ident) Error!void {
@@ -9404,7 +9513,7 @@ pub fn Parser(comptime config: types.Config) type {
             const token = self.current;
             inline for (.{ "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp" }) |word| if (wordIs(self.source, token, word)) return true;
             const lparen = lparenNext(try self.peek());
-            inline for (.{ "current_user", "current_role", "session_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
+            inline for (.{ "current_user", "current_role", "session_user", "system_user", "user", "current_catalog", "current_schema" }) |word| if (wordIs(self.source, token, word)) return !lparen;
             if (wordIs(self.source, token, "collation")) return wordIs(self.source, try self.peek(), "for");
             if (!lparen) return false;
             inline for (.{ "cast", "trim", "substring", "position", "overlay", "extract", "normalize", "coalesce", "nullif", "greatest", "least" }) |word| if (wordIs(self.source, token, word)) return true;
@@ -9836,11 +9945,16 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // current_user / current_role / session_user / user (B11 wave 3).
                 if (self.mode == .standard and (wordIs(self.source, token, "current_user") or wordIs(self.source, token, "current_role") or
-                    wordIs(self.source, token, "session_user") or wordIs(self.source, token, "user")) and !lparenNext(try self.peek()))
+                    wordIs(self.source, token, "session_user") or wordIs(self.source, token, "system_user") or wordIs(self.source, token, "user")) and !lparenNext(try self.peek()))
                 {
-                    const session = wordIs(self.source, token, "session_user");
+                    const func: ast.Func = if (wordIs(self.source, token, "session_user")) .session_user else if (wordIs(self.source, token, "system_user")) .system_user else .current_user;
                     const name = try self.identifier();
-                    return self.pool.add(.{ .kind = .function, .name = name, .func = if (session) .session_user else .current_user });
+                    return self.pool.add(.{ .kind = .function, .name = name, .func = func });
+                }
+                // Reserved: `system_user()` is 42601.
+                if (self.mode == .standard and wordIs(self.source, token, "system_user") and lparenNext(try self.peek())) {
+                    try self.advance();
+                    return error.Syntax;
                 }
                 // CURRENT_CATALOG (F762) and CURRENT_SCHEMA (F763) without
                 // parentheses: current_database() and current_schema().
@@ -9998,7 +10112,7 @@ pub fn Parser(comptime config: types.Config) type {
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
                     types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
                     types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip") or types.same(name, "pg_listening_channels") or
-                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type")) return true;
+                    types.same(name, "pg_tablespace_databases") or types.same(name, "ts_token_type") or @import("server_sets.sig").lookup(name) != null) return true;
             }
             return false;
         }

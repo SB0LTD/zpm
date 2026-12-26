@@ -40,6 +40,14 @@ pub const Stream = struct {
         self.raw(@ptrCast(&array[0]), count * @sizeOf(Item));
     }
 
+    /// The last `count` items of an array.
+    pub fn suffix(self: *Stream, array: anytype, count: usize) void {
+        const Array = @typeInfo(@TypeOf(array)).pointer.child;
+        const Item = @typeInfo(Array).array.child;
+        if (count == 0) return;
+        self.raw(@ptrCast(&array[array.len - count]), count * @sizeOf(Item));
+    }
+
     /// Every field of a struct except the named ones (in declaration order).
     pub fn fieldsExcept(self: *Stream, object: anytype, comptime skip: []const []const u8) void {
         const T = @typeInfo(@TypeOf(object)).pointer.child;
@@ -74,7 +82,10 @@ fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
 /// node pool, plans and expansion texts, and the query workspace's
 /// statement scalars (its cells, refs and value bytes stay in place).
 pub fn workspace(stream: *Stream, ws: anytype) void {
-    const pool = &ws.nodes;
+    // The pool the statement's nodes live in: a statement parsed before
+    // its writer section (Workspace.override) has them in its own pool,
+    // where the nested statement parses too.
+    const pool = ws.pool();
     stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at", "window_partition", "window_partition_origin", "window_order", "window_order_origin", "targets", "names", "name_tags", "assignments", "column_defs", "actions", "index_elements", "returning_targets", "node_lists", "quote_names" });
     stream.prefix(&pool.windows, pool.window_len);
     stream.prefix(&pool.window_partition, pool.window_partition_len);
@@ -82,6 +93,8 @@ pub fn workspace(stream: *Stream, ws: anytype) void {
     stream.prefix(&pool.window_order, pool.window_order_len);
     stream.prefix(&pool.window_order_origin, pool.window_order_len);
     stream.prefix(&pool.nodes, pool.len);
+    // The lists kept at its end (Pool.keep).
+    stream.suffix(&pool.nodes, pool.kept);
     stream.prefix(&pool.queries, pool.query_len);
     // The pooled lists (select lists, column-name and SET lists ...): what
     // is used of them. Blocks point into `targets` by address, and the

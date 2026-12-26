@@ -253,6 +253,8 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Authenticated role OID (catalog-security lane): the
             /// bootstrap superuser (10) unless the caller installs another.
             session_role: u32 = 10,
+            /// The client proved that role's password (SYSTEM_USER).
+            authenticated: bool = false,
             /// Savepoint level of the open transaction and the settings saved
             /// for levels that changed them (Config.setting_snapshots).
             level: usize = 0,

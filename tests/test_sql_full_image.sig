@@ -404,6 +404,19 @@ fn compositeOfRowType() !void {
     // The row type stays in use: its table cannot go.
     var result: DB.Result = .{};
     if (restored.execute("DROP TABLE rowsrc", &result)) |_| try check(false) else |_| try check(true);
+    // Round 22 (rowver): a type and a table altered while values use them.
+    // The image carries both histories, and older values stay readable.
+    try exec(&live, "ALTER TABLE rowsrc ADD COLUMN extra INT");
+    try exec(&live, "ALTER TYPE wrapper ADD ATTRIBUTE m INT");
+    try exec(&live, "INSERT INTO holder VALUES (3, ROW(ROW(8,'eight',9),6,10))");
+    try exec(&live, "ALTER TABLE rowsrc DROP COLUMN id");
+    image.used = 0;
+    try DB.BaseSnapshot.write(&live, &image, &image_scratch);
+    restored = .{};
+    try DB.BaseSnapshot.restore(&restored, &image, live.csn, &image_scratch, &replay);
+    try compareProbes(&.{ "SELECT id, w::text FROM holder ORDER BY id", "SELECT id, ((w).r).extra, (w).m FROM holder ORDER BY id" });
+    try check(std.mem.eql(u8, try render(&restored, "SELECT w::text FROM holder WHERE id=1", &other_buffer), "(\"(seven,)\",5,)"));
+    try check(std.mem.eql(u8, try render(&restored, "SELECT w::text FROM holder WHERE id=3", &other_buffer), "(\"(eight,9)\",6,10)"));
 }
 
 /// A tampered RSBASE11 image fails closed.

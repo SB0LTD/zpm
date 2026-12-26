@@ -615,11 +615,12 @@ pub fn Eval(comptime config: types.Config) type {
             const length = (definition(ptr, oid, pretty, &buffer) catch |err| {
                 if (err != error.TextCapacity) return err;
                 const region = values orelse return err;
-                const available = region.available();
-                const used = (definition(ptr, oid, pretty, available) catch |wide_err|
+                const available = region.hold();
+                var written: usize = 0;
+                defer region.settle(available, written);
+                written = (definition(ptr, oid, pretty, available) catch |wide_err|
                     return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
-                region.used += used;
-                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                return .{ .text = V.Text.fromValueBytes(available[0..written]) };
             }) orelse return .null_value;
             return textCell(buffer[0..length]);
         }
@@ -648,6 +649,25 @@ pub fn Eval(comptime config: types.Config) type {
             var buffer: [config.text_bytes]u8 = undefined;
             const length = (try name(hook.ptr, oid, &buffer)) orelse return null;
             return try textCell(buffer[0..length]);
+        }
+
+        /// A user type's name with its modifier before an array's `[]`
+        /// (format_type_extended's printTypmod): base types only.
+        noinline fn withModifier(ctx: *const Context, oid: u32, modifier: i64, name: V.Cell) Error!V.Cell {
+            const typmod = @import("std").math.cast(i32, modifier) orelse return name;
+            if (typmod < 0) return name;
+            const hook = ctx.session.sequences orelse return name;
+            const text_fn = hook.catalog_text orelse return name;
+            var suffix: [64]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .base_type_modifier, oid, 0, typmod, &suffix)) orelse return name;
+            const text = name.text.slice();
+            const at = if (@import("std").mem.endsWith(u8, text, "[]")) text.len - 2 else text.len;
+            var buffer: [config.text_bytes]u8 = undefined;
+            if (text.len + length > buffer.len) return error.TextCapacity;
+            @memcpy(buffer[0..at], text[0..at]);
+            @memcpy(buffer[at..][0..length], suffix[0..length]);
+            @memcpy(buffer[at + length ..][0 .. text.len - at], text[at..]);
+            return textCell(buffer[0 .. text.len + length]);
         }
 
         /// format_type(oid, typmod): the SQL spelling with NUMERIC(p,s) and
@@ -1132,7 +1152,7 @@ pub fn Eval(comptime config: types.Config) type {
                     // catalog type by name (B11 wave 6, catalog lane).
                     if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
                         const oid: u32 = @intCast(first.integer);
-                        if (try userTypeName(ctx, oid)) |cell| return cell;
+                        if (try userTypeName(ctx, oid)) |cell| return if (second == .null_value) cell else withModifier(ctx, oid, second.integer, cell);
                         if (types.regtypeName(oid)) |name| if (oid != 0) return textCell(name);
                     }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
@@ -1158,11 +1178,12 @@ pub fn Eval(comptime config: types.Config) type {
                         // region, 54000 only beyond it.
                         if (err != error.TextCapacity) return err;
                         const region = ctx.session.value_bytes orelse return err;
-                        const available = region.available();
-                        const used = (definition(hook.ptr, oid, column, pretty, available) catch |wide_err|
+                        const available = region.hold();
+                        var written: usize = 0;
+                        defer region.settle(available, written);
+                        written = (definition(hook.ptr, oid, column, pretty, available) catch |wide_err|
                             return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
-                        region.used += used;
-                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                        return .{ .text = V.Text.fromValueBytes(available[0..written]) };
                     }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
@@ -1209,11 +1230,12 @@ pub fn Eval(comptime config: types.Config) type {
                         // region, 54000 only beyond it.
                         if (err != error.TextCapacity) return err;
                         const region = ctx.session.value_bytes orelse return err;
-                        const available = region.available();
-                        const used = (definition(hook.ptr, oid, available) catch |wide_err|
+                        const available = region.hold();
+                        var written: usize = 0;
+                        defer region.settle(available, written);
+                        written = (definition(hook.ptr, oid, available) catch |wide_err|
                             return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
-                        region.used += used;
-                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                        return .{ .text = V.Text.fromValueBytes(available[0..written]) };
                     }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
@@ -1235,6 +1257,7 @@ pub fn Eval(comptime config: types.Config) type {
             var buffer: [config.text_bytes]u8 = undefined;
             const found = switch (n.func) {
                 .current_user, .session_user => try text_fn(hook.ptr, .role_name, if (n.func == .current_user) ctx.session.role else ctx.session.session_role, 0, 0, &buffer),
+                .system_user => try text_fn(hook.ptr, .system_user, 0, 0, 0, &buffer),
                 else => blk: {
                     const first = try eval(ctx, n.b);
                     if (first == .null_value) return .null_value;
@@ -1809,6 +1832,9 @@ pub fn Eval(comptime config: types.Config) type {
                 .and_op => {
                     const left = try truth(ctx, n.a);
                     if (left == false) return false;
+                    // A WHERE's own conjuncts (binder Quals.write): a NULL
+                    // drops the row as FALSE does, before the next one runs.
+                    if (left == null and n.distinct) return null;
                     const right = try truth(ctx, n.b);
                     if (right == false) return false;
                     if (left == null or right == null) return null;
@@ -2418,11 +2444,12 @@ pub fn Eval(comptime config: types.Config) type {
             const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
                 if (err != error.TextCapacity) return err;
                 const region = ctx.session.value_bytes orelse return err;
-                const available = region.available();
-                const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
+                const available = region.hold();
+                var written: usize = 0;
+                defer region.settle(available, written);
+                written = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
                     return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
-                region.used += used;
-                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                return .{ .text = V.Text.fromValueBytes(available[0..written]) };
             }) orelse return first;
             return textCell(buffer[0..length]);
         }
@@ -2658,11 +2685,12 @@ pub fn Eval(comptime config: types.Config) type {
                 // A definition wider than a cell goes to the value region.
                 if (err != error.TextCapacity) return err;
                 const region = ctx.session.value_bytes orelse return err;
-                const available = region.available();
-                const wide = (get_text(hook.ptr, kind, oid, 0, sub, available) catch |wide_err|
+                const available = region.hold();
+                var written: usize = 0;
+                defer region.settle(available, written);
+                written = (get_text(hook.ptr, kind, oid, 0, sub, available) catch |wide_err|
                     return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
-                region.used += wide;
-                return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
+                return .{ .text = V.Text.fromValueBytes(available[0..written]) };
             }) orelse return .null_value;
             return textCell(buffer[0..used]);
         }
@@ -2879,7 +2907,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery, .json_array_subquery => return error.UnsupportedStatement,
-                .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user, .system_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
@@ -2994,7 +3022,7 @@ pub fn Eval(comptime config: types.Config) type {
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
                 .json_set_call => return json_sets.Rows(config, @This()).compositeValue(ctx, n),
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .srf_token_type, .srf_server_set => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
@@ -3241,7 +3269,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .mysql_date_add => &mysqlDateAdd,
                 .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => &functionCatalogValue,
-                .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user, .system_user => &objectText,
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
@@ -3251,6 +3279,18 @@ pub fn Eval(comptime config: types.Config) type {
                 else => &evalFunction,
             };
             return evaluate(ctx, n);
+        }
+
+        /// Field selection from a record that may be older than its type
+        /// (docs/SQL_COMPOSITE_VERSIONS.md). With composite_type_mismatch
+        /// off a field may not be of the type it was bound to (CheckVarSlot-
+        /// Compatibility's 42804).
+        noinline fn versionedField(ctx: *const Context, n: *const ast.Node, base: *const V.Cell) Error!V.Cell {
+            var fresh: V.Text = .{};
+            const bytes = try Io.currentRecord(base.record.slice(), ctx.session, &fresh);
+            const field = V.Records.field(bytes, @intCast(n.integer)) orelse return .null_value;
+            if (field.cell != .null_value and @as(V.CellTag, field.cell) != V.cellTag(types.dataTypeOf(n.ty))) return error.TypeMismatch;
+            return field.cell;
         }
 
         /// A bound row constructor's record (B11 wave 5, composite lane):
@@ -3459,6 +3499,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;
                     if (base != .record) return error.TypeMismatch;
+                    if (n.distinct) return versionedField(ctx, n, &base);
                     // A field added to the type after the value was stored
                     // (ADD COLUMN on a table's row type) reads as NULL.
                     const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse

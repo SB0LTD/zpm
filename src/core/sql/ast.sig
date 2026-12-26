@@ -157,7 +157,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     json_table, json_table_passing, json_table_column,
     // Catalog objects (B11 wave 3, catalog_objects.sig): comments and the
     // current / session role (STABLE).
-    obj_description, col_description, shobj_description, current_user, session_user,
+    obj_description, col_description, shobj_description, current_user, session_user, system_user,
     // Discovery (B11 text lane): pg_typeof (the argument's type OID in
     // `integer`, set by the binder) and pg_get_serial_sequence.
     pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,
@@ -310,6 +310,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // ts_token_type(parser) in a select list -> setof (tokid, alias,
     // description).
     srf_token_type,
+    // pg_ls_dir, pg_ls_waldir, pg_timezone_names and their kin in a select
+    // list (`integer`: the server_sets.Set).
+    srf_server_set,
     // Backend signals (B12 wave 7, ddl-compat; activity.sig).
     pg_cancel_backend, pg_terminate_backend,
     // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
@@ -542,7 +545,7 @@ pub fn setFunction(func: Func) bool {
 /// and user set-returning routines (`boolean`).
 pub fn selectSetCall(n: *const Node) bool {
     if (n.kind != .function) return false;
-    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or n.func == .srf_token_type or (n.func == .routine and n.boolean);
+    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or n.func == .srf_token_type or n.func == .srf_server_set or (n.func == .routine and n.boolean);
 }
 
 /// A built-in set-returning function by name, for unbound definitions
@@ -574,6 +577,13 @@ pub const mysql_integer_cast_typmod: i32 = -6;
 pub const int2vector_typmod: i32 = -8;
 pub const oidvector_typmod: i32 = -9;
 pub const pg_node_tree_typmod: i32 = -10;
+/// pg_statistic_ext_data's columns (round 22): text of the types
+/// pg_ndistinct, pg_dependencies and pg_mcv_list, and pg_statistic[] held
+/// as an array of anonymous records.
+pub const pg_ndistinct_typmod: i32 = -19;
+pub const pg_dependencies_typmod: i32 = -20;
+pub const pg_mcv_list_typmod: i32 = -21;
+pub const pg_statistic_array_typmod: i32 = -22;
 /// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
 pub const regprocedure_typmod: i32 = -11;
 /// A date converted to compare with a timestamp[tz] (date_cmp_timestamp):
@@ -850,7 +860,8 @@ pub const Node = struct {
     relation: u8 = 0,
     /// Enclosing query levels up to the column's scope (correlation).
     level: u8 = 0,
-    /// DISTINCT inside an aggregate call.
+    /// DISTINCT inside an aggregate call. On a bound field selection: the
+    /// record may be older than its type (binder.versionedBase).
     distinct: bool = false,
     /// `f(*)`, or `t.*` / `*` in a target list.
     star: bool = false,
@@ -1028,6 +1039,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
+            /// The bound UPDATE or DELETE reads a system column of its
+            /// target's row (binder systemColumnUse).
+            target_system: bool = false,
             /// Strict NULL record comparisons need a post-binding constant pass.
             discarded_row_constants: bool = false,
             planned_nulls: bool = false,
@@ -1066,6 +1080,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// SET items of UPDATE, ON CONFLICT DO UPDATE and MERGE.
             assignments: [types.statementLists(config)]Assignment = undefined,
             assignment_len: usize = 0,
+            /// Entries at the end of `nodes` that hold lists instead of
+            /// nodes (keep): MERGE's WHEN clauses, parsed and bound. They
+            /// count against expr_nodes and cost the pool nothing else.
+            kept: u32 = 0,
             /// CREATE TABLE column definitions, ALTER TABLE actions and
             /// CREATE INDEX elements (one list of each per statement, up to
             /// `columns` entries); RETURNING targets and ON CONFLICT
@@ -1091,15 +1109,16 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Where the pooled lists end, for a speculative parse to undo
             /// (restoreLists).
-            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
+            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, kept: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
 
             pub fn markLists(self: *const Pool) ListMark {
-                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
+                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .kept = self.kept, .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
             }
 
             pub fn restoreLists(self: *Pool, mark: ListMark) void {
                 self.name_len = mark.names;
                 self.assignment_len = mark.assignments;
+                self.kept = mark.kept;
                 self.column_def_len = mark.column_defs;
                 self.action_len = mark.actions;
                 self.index_element_len = mark.index_elements;
@@ -1193,6 +1212,36 @@ pub fn Ast(comptime config: types.Config) type {
             }
             pub fn pushAssignment(self: *Pool, run: *Run, item: Assignment) Error!void {
                 if (!pushRun(Assignment, &self.assignments, &self.assignment_len, run, item)) return self.over(.statement_lists);
+            }
+
+            /// Room for `count` items at the free end of `nodes`, which
+            /// `kept` marks as taken; the run's start is a node index.
+            pub fn keep(self: *Pool, comptime T: type, count: usize) Error!Run {
+                comptime if (@alignOf(T) > @alignOf(Node)) @compileError("a kept item is aligned as a node");
+                const entries = (count * @sizeOf(T) + @sizeOf(Node) - 1) / @sizeOf(Node);
+                if (entries > config.expr_nodes - self.len - self.kept) return self.over(.expr_nodes);
+                self.kept += @intCast(entries);
+                return .{ .start = @intCast(config.expr_nodes - self.kept), .len = @intCast(count) };
+            }
+            pub fn keptOf(self: *Pool, comptime T: type, run: Run) []T {
+                if (run.len == 0) return &.{};
+                const first: [*]T = @ptrCast(@alignCast(&self.nodes[run.start]));
+                return first[0..run.len];
+            }
+
+            pub fn mergeWhensOf(self: *const Pool, run: Run) []const MergeWhen {
+                return @constCast(self).keptOf(MergeWhen, run);
+            }
+            pub fn mergeWhensMut(self: *Pool, run: Run) []MergeWhen {
+                return self.keptOf(MergeWhen, run);
+            }
+            pub fn keepMergeWhens(self: *Pool, whens: []const MergeWhen) Error!Run {
+                const run = try self.keep(MergeWhen, whens.len);
+                @memcpy(self.keptOf(MergeWhen, run), whens);
+                return run;
+            }
+            pub fn mergeFull(self: *Pool) Error {
+                return self.overList("WHEN clauses in one MERGE", merge_clauses);
             }
 
             pub fn columnDefsOf(self: *const Pool, run: Run) []const ColumnDef {
@@ -1332,6 +1381,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.query_seen = 0;
                 self.limit = .none;
                 self.complex = false;
+                self.target_system = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
@@ -1451,7 +1501,7 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Adds a node whose depth is one more than its deepest child.
             pub fn add(self: *Pool, node: Node) Error!u16 {
-                if (self.len == config.expr_nodes or self.len >= none) return self.over(.expr_nodes);
+                if (self.len + self.kept >= config.expr_nodes or self.len >= none) return self.over(.expr_nodes);
                 var copy = node;
                 var depth: u16 = 0;
                 for ([_]u16{ node.a, node.b, node.c }) |child| {
@@ -1787,7 +1837,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// USING rtree: gist, with DefineIndex's NOTICE.
             rtree: bool = false,
             /// WITH (storage parameters): validated as index_reloptions
-            /// does, not kept (round 5, errors lane).
+            /// does, kept as pg_class.reloptions.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
         };
@@ -1831,16 +1881,18 @@ pub fn Ast(comptime config: types.Config) type {
             values: u16 = none,
             /// INSERT OVERRIDING SYSTEM | USER VALUE.
             overriding: Overriding = .none,
+            /// INSERT's subscripted targets, as Insert.indirection.
+            indirection: u16 = none,
         };
         /// WHEN clauses per MERGE (more are StatementTooComplex, 54001).
-        pub const merge_clauses: usize = 8;
+        pub const merge_clauses: usize = 64;
         pub const Merge = struct {
             table: TableRef = .{},
             /// USING items (a FROM-list query block, SELECT *).
             source: u16 = none,
             on: u16 = none,
-            whens: [merge_clauses]MergeWhen = undefined,
-            when_count: usize = 0,
+            /// The WHEN clauses, a run Pool.keep made (mergeWhensOf).
+            whens: Run = .{},
             /// The rows of the target that exist for the statement: the
             /// WHERE of the auto-updatable view a MERGE names (rewritten
             /// onto its base relation), over the target only.
@@ -1990,7 +2042,11 @@ pub fn Ast(comptime config: types.Config) type {
         };
 
         /// Operators ORDER BY ... USING may name (others are a syntax error).
-        pub const using_operators = [_][]const u8{ "<", ">", "*<", "*>", "~<~", "~>~", "=", "<>", "!=", "<=", ">=", "*=", "*<>", "*<=", "*>=", "~<=~", "~>=~", "+", "-", "*", "/", "%", "^", "@@", "@>", "<@", "&&", "||", "~", "!~", "~~", "!~~", "~*", "!~*", "#", "<<", ">>", "&", "|", "<->", "?", "@", "~=", "-|-", "&<", "&>" };
+        pub const using_operators = [_][]const u8{ "<", ">", "*<", "*>", "~<~", "~>~", "=", "<>", "!=", "<=", ">=", "*=", "*<>", "*<=", "*>=", "~<=~", "~>=~", "+", "-", "*", "/", "%", "^", "@@", "@>", "<@", "&&", "||", "~", "!~", "~~", "!~~", "~*", "!~*", "#", "<<", ">>", "&", "|", "<->", "?", "@", "~=", "-|-", "&<", "&>" } ++ pattern_operators;
+        /// `using` past the written operators: `~<~` / `~>~` of a key the
+        /// parser gave its COLLATE "C".
+        pub const pattern_operators = [_][]const u8{ "~<~", "~>~" };
+        pub const written_operators: usize = using_operators.len - pattern_operators.len;
 
         pub const WindowKind=enum {aggregate,rank,dense_rank,row_number,lag,lead,percent_rank,cume_dist,ntile,first_value,last_value,nth_value};
         pub const Frame=enum {default,rows_prefix,full,rows,groups,range};
@@ -2043,6 +2099,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// wave 6): the statement's column reads of the item are that
             /// table's, its policy quals' are not checked.
             secured_table: u16 = none,
+            /// The table's policies stand at the end of the block's WHERE
+            /// (Database.expandBlocks merged them).
+            policed: bool = false,
             // Query composition (B11). NATURAL join: USING over every common
             // column name of the two operands.
             natural: bool = false,
@@ -2393,6 +2452,8 @@ pub fn Ast(comptime config: types.Config) type {
             materialized: bool = false,
             /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
             index: bool = false,
+            /// ALTER FOREIGN TABLE: a foreign table.
+            foreign: bool = false,
             table: TableRef = .{},
             /// Pool.actionsOf.
             actions: Run = .{},

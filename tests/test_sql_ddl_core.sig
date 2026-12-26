@@ -12,7 +12,7 @@ const sql = @import("sql");
 
 // work_rows 192: pg_class lists the system catalogs and pg_toast relations
 // and pg_attribute a table's system columns, more than 32 rows per scan.
-const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .work_rows = 320, .name_bytes = 32, .text_bytes = 96, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -573,7 +573,7 @@ fn alterValues() !void {
     try expect(alter_probes[0], "1|1|10|7|NULL;2|1|20|7|NULL;3|2|30|7|NULL;4|2|NULL|7|NULL;5|3|50|7|NULL");
     try run("ALTER TABLE a DROP COLUMN g");
     try expect(alter_probes[0], "1|10|7|NULL;2|20|7|NULL;3|30|7|NULL;4|NULL|7|NULL;5|50|7|NULL");
-    try expect(alter_probes[2], "id|1|NULL|NO|integer;v|2|NULL|YES|integer;renamed|3|7|YES|integer;note|4|NULL|YES|text");
+    try expect(alter_probes[2], "id|1|NULL|NO|integer;v|3|NULL|YES|integer;renamed|4|7|YES|integer;note|5|NULL|YES|text");
     try sameState(&alter_probes);
     // Defaults and NOT NULL.
     try run("ALTER TABLE a ALTER COLUMN v SET DEFAULT 99");
@@ -582,7 +582,7 @@ fn alterValues() !void {
     try run("ALTER TABLE a ALTER v DROP DEFAULT, ALTER COLUMN renamed DROP DEFAULT");
     try run("INSERT INTO a (id) VALUES (7)");
     try expect("SELECT v, renamed FROM a WHERE id = 7", "NULL|NULL");
-    try rejects("ALTER TABLE a ALTER COLUMN v SET NOT NULL", error.NotNullViolation, alter_probes[2], "id|1|NULL|NO|integer;v|2|NULL|YES|integer;renamed|3|NULL|YES|integer;note|4|NULL|YES|text");
+    try rejects("ALTER TABLE a ALTER COLUMN v SET NOT NULL", error.NotNullViolation, alter_probes[2], "id|1|NULL|NO|integer;v|3|NULL|YES|integer;renamed|4|NULL|YES|integer;note|5|NULL|YES|text");
     try run("DELETE FROM a WHERE v IS NULL");
     try run("ALTER TABLE a ALTER COLUMN v SET NOT NULL");
     try rejects("INSERT INTO a (id) VALUES (8)", error.NotNullViolation, "SELECT COUNT(*) FROM a", "5");

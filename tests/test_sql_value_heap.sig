@@ -12,7 +12,7 @@ const std = @import("std");
 const sql = @import("sql");
 const VH = sql.value_heap;
 
-const config: sql.Config = .{ .tables = 6, .columns = 6, .rows_per_table = 64, .text_bytes = 32, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .result_rows = 64, .work_rows = 256, .expr_nodes = 1024, .tx_writes = 256 };
+const config: sql.Config = .{ .tables = 6, .columns = 6, .rows_per_table = 64, .text_bytes = 32, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .result_rows = 64, .work_rows = 512, .expr_nodes = 1024, .tx_writes = 256 };
 const DB = sql.Database(config);
 
 var assertions: usize = 0;
@@ -620,6 +620,19 @@ fn compositeValues() !void {
     try both("SELECT row_to_json(r)->>'f1' = '1' AND length(row_to_json(r)->>'f2') = 300 FROM (SELECT ROW(1, repeat('j', 300)) r) s", "t", @src());
     try logged("DROP TABLE cv");
     try logged("DROP TYPE lc");
+    // A value over 1 MiB, alone and as a composite's field (rowtypes.out 168).
+    try logged("CREATE TYPE fullname AS (first TEXT, last TEXT)");
+    try logged("CREATE TABLE people (fn fullname, bd DATE)");
+    try logged("INSERT INTO people VALUES ('(Joe,Blow)', '1984-01-10')");
+    try logged("CREATE TABLE pp (f1 TEXT)");
+    try logged("INSERT INTO pp VALUES (repeat('abcdefghijkl', 100000))");
+    try logged("INSERT INTO people SELECT ('Jim', f1)::fullname, DATE '2026-01-01' FROM pp");
+    try both("SELECT string_agg((fn).first || ',' || substr((fn).last, 1, 20) || ',' || length((fn).last), ';' ORDER BY (fn).first) FROM people", "Jim,abcdefghijklabcdefgh,1200000;Joe,Blow,4", @src());
+    try logged("UPDATE people SET fn.first = 'Jack'");
+    try both("SELECT string_agg((fn).first || ',' || substr((fn).last, 1, 20) || ',' || length((fn).last), ';' ORDER BY length((fn).last)) FROM people", "Jack,Blow,4;Jack,abcdefghijklabcdefgh,1200000", @src());
+    try logged("DROP TABLE people");
+    try logged("DROP TABLE pp");
+    try logged("DROP TYPE fullname");
 }
 
 /// ALTER TABLE ... ADD COLUMN with a long default fills the rows, in the
@@ -642,6 +655,72 @@ fn longDefaults() !void {
     try both("SELECT length(b) FROM le", "3000", @src());
     try logged("DROP TABLE le");
     try logged("DROP TABLE ld");
+}
+
+/// Definition texts past the inline size (round 22, limits lane): CHECK
+/// and DEFAULT expressions, index expressions and predicates live in the
+/// value heap while their table does. They are enforced, renamed,
+/// replayed and copied as short ones are (temp.out 123, indexing.out 1748).
+fn longDefinitions() !void {
+    var digits: [60_000]u8 = undefined;
+    var used: usize = 0;
+    for (1..10001) |n| used += (try std.fmt.bufPrint(digits[used..], "{s}{d}", .{ if (n == 1) "" else ",", n })).len;
+    const list = digits[0..used];
+    // The suite's own statements: a CHECK over ~2 KB, made by EXECUTE.
+    try logged("CREATE TABLE lt (col TEXT CHECK (col < 'x'))");
+    try logged("DROP TABLE lt");
+    try logged(
+        \\do $$
+        \\begin
+        \\  execute format($cmd$
+        \\    CREATE TABLE lt (col text CHECK (col < %L))
+        \\  $cmd$,
+        \\    (SELECT string_agg(g.i::text || ':' || random()::text, '|')
+        \\     FROM generate_series(1, 100) g(i)));
+        \\end$$
+    );
+    try both("SELECT count(*) FROM lt", "0", @src());
+    db.collectValues();
+    try logged("INSERT INTO lt VALUES ('0')");
+    try expectError(error.CheckViolation, db.execute("INSERT INTO lt VALUES ('2')", &result), @src());
+    try logged("ALTER TABLE lt RENAME COLUMN col TO other");
+    try logged("ALTER TABLE lt ADD COLUMN extra TEXT DEFAULT 'e'");
+    db.collectValues();
+    replica.collectValues();
+    try logged("INSERT INTO lt VALUES ('01')");
+    try expectError(error.CheckViolation, db.execute("INSERT INTO lt VALUES ('2')", &result), @src());
+    try both("SELECT string_agg(other || extra, ',') FROM lt", "0e,01e", @src());
+    try logged("DROP TABLE lt");
+    // An index over a call whose array literal takes 48 KB (test_pg_index_toast_func).
+    try logged("create table it (a int)");
+    try logged("create or replace function itf (a int, b int[]) returns bool as $$ select true $$ language sql immutable");
+    try logged(try std.fmt.bufPrint(&statement, "create index concurrently iti on it (itf(a, '{{{s}}}'))", .{list}));
+    try logged("reindex index concurrently iti");
+    try logged("drop index concurrently iti");
+    try logged(try std.fmt.bufPrint(&statement, "create index iti on it (itf(a, '{{{s}}}'))", .{list}));
+    try logged("reindex index iti");
+    try logged("INSERT INTO it VALUES (1)");
+    db.collectValues();
+    replica.collectValues();
+    try both("SELECT length(pg_get_indexdef('iti'::regclass)) > 48000", "t", @src());
+    try logged("drop index iti");
+    try logged("drop function itf");
+    try logged("drop table it");
+    // DEFAULT, predicate and expression texts over the inline size.
+    try logged("CREATE TABLE ix (a TEXT DEFAULT substr('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 5), b INT)");
+    try logged("CREATE UNIQUE INDEX ixu ON ix ((a || 'bbbb' || 'cccc' || 'dddd')) WHERE a <> 'eeee' AND a IS NOT NULL");
+    try logged("INSERT INTO ix (b) VALUES (1)");
+    db.collectValues();
+    try logged("ALTER TABLE ix RENAME COLUMN a TO long_name");
+    try expectError(error.PrimaryKeyViolation, db.execute("INSERT INTO ix (b) VALUES (2)", &result), @src());
+    try both("SELECT length(long_name) FROM ix", "5", @src());
+    try both("SELECT pg_get_indexdef('ixu'::regclass)", "CREATE UNIQUE INDEX ixu ON public.ix USING btree (((((long_name || 'bbbb'::text) || 'cccc'::text) || 'dddd'::text))) WHERE ((long_name <> 'eeee'::text) AND (long_name IS NOT NULL))", @src());
+    // The copy owns its texts.
+    try copy.copyFromInto(&db);
+    try logged("DROP TABLE ix");
+    db.collectValues();
+    try run(&db, "SELECT repeat('n', 50000)");
+    try expectError(error.PrimaryKeyViolation, copy.execute("INSERT INTO ix (b) VALUES (2)", &result), @src());
 }
 
 /// Long values in routines: variables that outlive later statements, SQL
@@ -707,6 +786,12 @@ fn copyTrigger() !void {
 }
 
 /// CREATE / DROP FOREIGN TABLE over a wrapper without a handler.
+fn refusedSaying(source: []const u8, expected: anyerror, message: []const u8, src: std.builtin.SourceLocation) !void {
+    try expectError(expected, db.execute(source, &result), src);
+    if (!std.mem.eql(u8, db.messages.text(.message), message)) std.debug.print("message: {s}\n", .{db.messages.text(.message)});
+    try check(std.mem.eql(u8, db.messages.text(.message), message), src);
+}
+
 fn foreignTables() !void {
     try logged("CREATE FOREIGN DATA WRAPPER fw");
     try logged("CREATE SERVER fs FOREIGN DATA WRAPPER fw");
@@ -738,6 +823,33 @@ fn foreignTables() !void {
         try expectError(expected, db.copyBuild(slot, source, &.{"1"}, &row), @src());
         db.abort(slot);
     }
+    // ALTER FOREIGN TABLE (foreign_data.sql, fast_default.sql).
+    try logged("CREATE FOREIGN TABLE fa (c1 INT NOT NULL) SERVER fs OPTIONS (quote '~')");
+    try logged("ALTER FOREIGN TABLE fa ADD COLUMN c8 INT DEFAULT 0, ADD COLUMN IF NOT EXISTS c1 INT");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER COLUMN c8 TYPE CHAR(10)");
+    try both("SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod) || ' ' || atthasmissing::text, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'fa'::regclass AND attnum > 0", "c1 integer false,c8 character(10) false", @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER c8 DROP DEFAULT, ALTER c1 DROP NOT NULL, ADD CONSTRAINT fa_c CHECK (c1 < 0)");
+    try logged("ALTER FOREIGN TABLE fa ALTER c1 SET STATISTICS 100");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("ALTER FOREIGN TABLE fa ALTER c1 SET (n_distinct = 100)");
+    try logged("ALTER FOREIGN TABLE fa RENAME COLUMN c1 TO c2");
+    try logged("CREATE SCHEMA fsch");
+    try logged("ALTER FOREIGN TABLE fa SET SCHEMA fsch");
+    try logged("ALTER FOREIGN TABLE fsch.fa RENAME TO fb");
+    try both("SELECT c.relkind || ',' || c.oid::regclass::text || ',' || relfilenode::text || ',' || ftoptions::text || ',' || (SELECT string_agg(attname || coalesce(attoptions::text, ''), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0) || ',' || (SELECT string_agg(conname || contype, ',') FROM pg_constraint WHERE conrelid = c.oid) FROM pg_class c JOIN pg_foreign_table ON ftrelid = c.oid WHERE relname = 'fb'", "f,fsch.fb,0,{quote=~},c2{n_distinct=100},c8,fa_cc", @src());
+    try logged("ALTER TABLE fsch.fb DROP COLUMN c8, DROP CONSTRAINT fa_c");
+    try check(result.command == .alter_table, @src());
+    try logged("ALTER FOREIGN TABLE IF EXISTS nosuch ADD COLUMN a INT");
+    try check(result.command == .alter_foreign_table, @src());
+    try logged("CREATE TABLE nf (a INT)");
+    try refusedSaying("ALTER FOREIGN TABLE nf ADD COLUMN zz INT", error.WrongObjectType, "\"nf\" is not a foreign table", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ALTER COLUMN c2 TYPE CHAR(10) USING '0'", error.WrongObjectType, "\"fb\" is not a table", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ADD PRIMARY KEY (c2)", error.UnsupportedStatement, "primary key constraints are not supported on foreign tables", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb ALTER CONSTRAINT fa_c DEFERRABLE", error.WrongObjectType, "ALTER action ALTER CONSTRAINT cannot be performed on relation \"fb\"", @src());
+    try refusedSaying("ALTER FOREIGN TABLE fsch.fb SET UNLOGGED", error.WrongObjectType, "ALTER action SET UNLOGGED cannot be performed on relation \"fb\"", @src());
+    try logged("DROP FOREIGN TABLE fsch.fb");
+    try logged("DROP SCHEMA fsch");
     // The server's dependents: 2BP01, or dropped with CASCADE.
     try expectError(error.DependentObjects, db.execute("DROP SERVER fs", &result), @src());
     try expectError(error.DependentObjects, db.execute("DROP FOREIGN DATA WRAPPER fw", &result), @src());
@@ -769,6 +881,7 @@ pub fn main() !void {
     try longNumbers();
     try compositeValues();
     try longDefaults();
+    try longDefinitions();
     try routineValues();
     try copyTrigger();
     try foreignTables();

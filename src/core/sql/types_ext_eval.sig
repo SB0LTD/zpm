@@ -317,10 +317,18 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     var version_buffer: [64]u8 = undefined;
                     var version_len: ?usize = null;
                     var version_no_value = false;
+                    // xmlconcat2 with one NULL: the other value as it is.
+                    var kept_declaration: usize = 0;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const cell = try heldEval(ctx, item, result, evaluating);
                         if (cell == .null_value) continue;
+                        if (kept_declaration != 0) {
+                            std.mem.copyForwards(u8, out.bytes[start .. out.len - kept_declaration], out.bytes[start + kept_declaration .. out.len]);
+                            out.len -= kept_declaration;
+                            kept_declaration = 0;
+                        }
+                        const alone = n.integer == 1 and !any;
                         any = true;
                         const text = cell.xml.slice();
                         const declared = xml_decl.declaration(text) orelse xml_decl.Declaration{};
@@ -339,8 +347,10 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                                 version_len = version.len;
                             }
                         }
-                        try out.add(text[declared.len..]);
+                        if (alone) kept_declaration = declared.len;
+                        try out.add(text[if (alone) 0 else declared.len..]);
                     }
+                    if (kept_declaration != 0) return any;
                     const version: ?[]const u8 = if (!version_no_value and version_len != null) version_buffer[0..version_len.?] else null;
                     if ((version != null and !std.mem.eql(u8, version.?, "1.0")) or global_standalone != -1) {
                         var header_buffer: [128]u8 = undefined;

@@ -163,6 +163,11 @@ pub fn Routines(comptime config: types.Config) type {
             security_definer: bool = false,
             /// [NOT] LEAKPROOF (proleakproof; round 4, ddl lane).
             leakproof: bool = false,
+            /// COST n (procost); null when not given.
+            cost: ?f32 = null,
+            /// PARALLEL (Routine.parallel) and SUPPORT.
+            parallel: u8 = 0,
+            support: ?OperatorName = null,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
             /// Its form (Routine.sql_form): 1 RETURN, 2 BEGIN ATOMIC, 3
@@ -395,6 +400,9 @@ pub fn Routines(comptime config: types.Config) type {
             /// none): 42P13 once the target is known to be a procedure.
             procedure_attribute: usize = 0,
             leakproof: ?bool = null,
+            cost: ?f32 = null,
+            parallel: ?u8 = null,
+            support: ?OperatorName = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
             /// (`name=` with an empty value) and RESET ALL.
@@ -547,7 +555,7 @@ pub fn Routines(comptime config: types.Config) type {
             current: Token = .{},
 
             pub fn init(source: []const u8, position: usize) Error!Cursor {
-                var out = Cursor{ .source = source, .tokens = .{ .source = source, .position = position, .text_limit = text_limit } };
+                var out = Cursor{ .source = source, .tokens = .{ .source = source, .position = position, .text_limit = @max(text_limit, source.len) } };
                 try out.advance();
                 return out;
             }
@@ -1441,7 +1449,7 @@ pub fn Routines(comptime config: types.Config) type {
             while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
                 if (out.procedure and procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or
                     cursor.is("strict") or cursor.is("called") or cursor.is("leakproof") or cursor.is("not") or
-                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window"))) procedure_attribute = cursor.start() + 1;
+                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window") or cursor.is("support"))) procedure_attribute = cursor.start() + 1;
                 if (try cursor.take("returns")) {
                     if (cursor.is("null")) {
                         // RETURNS NULL ON NULL INPUT.
@@ -1560,11 +1568,12 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("set")) {
                     try settingClause(cursor, out);
                 } else if (try cursor.take("parallel")) {
-                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                    out.parallel = if (try cursor.take("safe")) 2 else if (try cursor.take("restricted")) 1 else if (try cursor.take("unsafe")) 0 else return error.Syntax;
                 } else if (cursor.is("cost") or cursor.is("rows")) {
+                    const cost = cursor.is("cost");
                     try cursor.advance();
-                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
-                    try cursor.advance();
+                    const number = try costValue(cursor);
+                    if (cost) out.cost = number;
                 } else if (try cursor.take("as")) {
                     if (body) return error.Syntax;
                     body = true;
@@ -1593,7 +1602,9 @@ pub fn Routines(comptime config: types.Config) type {
                     out.sql_body = true;
                     try sqlBody(cursor, out);
                     break;
-                } else if (cursor.is("window") or cursor.is("transform") or cursor.is("support")) {
+                } else if (cursor.is("support")) {
+                    out.support = try supportName(cursor);
+                } else if (cursor.is("window") or cursor.is("transform")) {
                     if (cursor.is("window")) {
                         if (procedure_attribute == 0) out.window = true;
                         try cursor.advance();
@@ -1805,6 +1816,17 @@ pub fn Routines(comptime config: types.Config) type {
         /// it with the session's current value (B11 wave 5).
         pub const from_current = "FROM CURRENT";
 
+        /// NumericOnly after COST / ROWS, as the float4 pg_proc keeps.
+        fn costValue(cursor: *Cursor) Error!f32 {
+            const negative = try cursor.takeSymbol(.minus);
+            if (!negative) _ = try cursor.takeSymbol(.plus);
+            const token = cursor.current;
+            if (token.kind != .integer and token.kind != .decimal) return error.Syntax;
+            const number = std.fmt.parseFloat(f32, token.raw(cursor.source)) catch return error.Syntax;
+            try cursor.advance();
+            return if (negative) -number else number;
+        }
+
         /// `SET name { TO | = } value [, ...]` or `SET name FROM CURRENT`:
         /// kept as `name=value`, the value's source text (a custom
         /// `prefix.name` too, B11 wave 5).
@@ -1898,7 +1920,7 @@ pub fn Routines(comptime config: types.Config) type {
             while (true) {
                 if (out.procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or cursor.is("strict") or
                     cursor.is("called") or cursor.is("returns") or cursor.is("leakproof") or cursor.is("not") or cursor.is("parallel") or
-                    cursor.is("cost") or cursor.is("rows"))) out.procedure_attribute = cursor.start() + 1;
+                    cursor.is("cost") or cursor.is("rows") or cursor.is("support"))) out.procedure_attribute = cursor.start() + 1;
                 if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
                     try cursor.advance();
@@ -1925,11 +1947,14 @@ pub fn Routines(comptime config: types.Config) type {
                     if (!definer) try cursor.expect("invoker");
                     out.security_definer = definer;
                 } else if (try cursor.take("parallel")) {
-                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                    out.parallel = if (try cursor.take("safe")) 2 else if (try cursor.take("restricted")) 1 else if (try cursor.take("unsafe")) 0 else return error.Syntax;
+                } else if (cursor.is("support")) {
+                    out.support = try supportName(cursor);
                 } else if (cursor.is("cost") or cursor.is("rows")) {
+                    const cost = cursor.is("cost");
                     try cursor.advance();
-                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
-                    try cursor.advance();
+                    const number = try costValue(cursor);
+                    if (cost) out.cost = number;
                 } else if (try cursor.take("set")) {
                     try settingClause(cursor, out);
                 } else if (try cursor.take("reset")) {
@@ -1952,6 +1977,14 @@ pub fn Routines(comptime config: types.Config) type {
             if (!any) return error.Syntax;
             _ = try cursor.take("restrict");
             try finish(cursor);
+        }
+
+        /// SUPPORT any_name.
+        fn supportName(cursor: *Cursor) Error!OperatorName {
+            try cursor.advance();
+            var out: OperatorName = .{ .start = cursor.start() };
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
         }
 
         fn wordAt(cursor: *Cursor, word: []const u8) bool {
@@ -4441,6 +4474,7 @@ pub fn Routines(comptime config: types.Config) type {
                         current = .{ .record = out };
                     }
                     if (current != .record) return error.TypeMismatch;
+                    current = try Io.currentValue(current, session);
                     var out: V.Text = .{};
                     const bytes = current.record.slice();
                     var builder = try Io.recordBuilder(&out, V.Records.typeOf(bytes), session);
@@ -4501,9 +4535,10 @@ pub fn Routines(comptime config: types.Config) type {
                 /// exec_cast_value does (missing ones NULL, extra ones
                 /// ignored).
                 noinline fn moveRecord(self: *Self, cell: V.Cell, oid: u32) Error!V.Cell {
-                    const bytes = cell.record.slice();
-                    if (V.Records.typeOf(bytes) == oid) return cell;
                     const session = self.host.routineSession();
+                    const current = try Io.currentValue(cell, session);
+                    const bytes = current.record.slice();
+                    if (V.Records.typeOf(bytes) == oid) return current;
                     const layout = value_module.compositeLayout(session, oid) orelse return error.UndefinedObject;
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var reader = V.Records.Reader.init(bytes);
@@ -4571,7 +4606,7 @@ pub fn Routines(comptime config: types.Config) type {
                 /// columns. Not a record: 42804.
                 noinline fn triggerRowResult(self: *Self, span: Span) Error!Record {
                     self.noteExpression(span, false);
-                    const value = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null);
+                    const value = try Io.currentValue(try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, null), self.host.routineSession());
                     if (value == .null_value) return .null_row;
                     if (value != .record) return self.runFailure(error.TypeMismatch, "42804", "cannot return non-composite value from function returning composite type", .{});
                     const table = self.frame.variables.record_table orelse return error.UnsupportedStatement;
@@ -4613,7 +4648,8 @@ pub fn Routines(comptime config: types.Config) type {
                 /// composite type's field types in order (a typmod where the
                 /// result's field has one) and their number; then the record
                 /// is of that type.
-                noinline fn positionalRecord(self: *Self, cell: V.Cell, oid: u32, message: []const u8, source: []const u8) Error!V.Cell {
+                noinline fn positionalRecord(self: *Self, value: V.Cell, oid: u32, message: []const u8, source: []const u8) Error!V.Cell {
+                    const cell = try Io.currentValue(value, self.host.routineSession());
                     const bytes = cell.record.slice();
                     if (V.Records.typeOf(bytes) == oid) return cell;
                     const layout = value_module.compositeLayout(self.host.routineSession(), oid) orelse return error.UndefinedObject;
@@ -4652,7 +4688,7 @@ pub fn Routines(comptime config: types.Config) type {
                         const text = std.fmt.bufPrint(&detail, "Number of returned columns ({d}) does not match expected column count ({d}).", .{ given, expected }) catch "";
                         return self.recordMismatch(message, text);
                     }
-                    return .{ .record = try V.Records.retyped(bytes, oid, Io.spillRegion(self.host.routineSession())) };
+                    return .{ .record = try V.Records.retyped(bytes, oid, Io.typeStamp(self.host.routineSession(), oid), Io.spillRegion(self.host.routineSession())) };
                 }
 
                 /// Whether item `position` of the row constructor `source`
@@ -5662,7 +5698,8 @@ pub fn Routines(comptime config: types.Config) type {
                         for (places) |place| try self.store(place, .null_value, false);
                         return;
                     }
-                    var reader = V.Records.Reader.init(cell.record.slice());
+                    const current = try Io.currentValue(cell, self.host.routineSession());
+                    var reader = V.Records.Reader.init(current.record.slice());
                     var field: V.Records.Field = .{};
                     for (places) |place| {
                         if (reader.next(&field)) {

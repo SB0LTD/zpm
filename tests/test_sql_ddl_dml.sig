@@ -15,7 +15,7 @@ const sql = @import("sql");
 // work_rows 64: pg_constraint has PostgreSQL 18's columns since the catalog
 // lane (wave 6), and an unprojected scan of it outgrew 32 work rows x 2 x 8
 // cells.
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 448, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -468,7 +468,7 @@ fn multipleInheritance() !void {
     try rejects("ALTER TABLE b DROP COLUMN more", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
     try rejects("ALTER TABLE d RENAME aa TO a2", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
     try run("ALTER TABLE a DROP COLUMN more");
-    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0");
+    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;........pg.dropped.5........|f|1");
     // Children need CASCADE (2BP01).
     try rejects("DROP TABLE a", error.DependentObjects, links, "b|a;c|a;d|a;d|b;d|c");
     try sameState(&.{ links, attributes, "SELECT tableoid::regclass::text, aa FROM a ORDER BY 2" });

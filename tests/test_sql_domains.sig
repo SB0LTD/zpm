@@ -19,7 +19,7 @@ const pg = @import("postgres");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 2048, .catalog_objects = 96, .object_text_bytes = 256,
-    .work_rows = 1024, .result_rows = 64 });
+    .tx_writes = 128, .work_rows = 1024, .result_rows = 64 });
 const Store = @import("db_store").Store(DB);
 const Session = pg.Session(Store.Connection);
 
@@ -1024,6 +1024,46 @@ fn baseTypeComposites() !void {
     });
 }
 
+/// Type modifiers of user base types through typmod_in and typmod_out
+/// (create_type.out 243; round 22): checked, stored per column, shown.
+fn baseTypeModifiers() !void {
+    reset();
+    try run("CREATE TYPE measured");
+    try run("CREATE FUNCTION measured_in(cstring) RETURNS measured AS 'textin' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE FUNCTION measured_out(measured) RETURNS cstring AS 'textout' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE TYPE measured (internallength = variable, input = measured_in, output = measured_out, typmod_in = numerictypmodin, typmod_out = numerictypmodout)");
+    try run("CREATE TYPE lettered");
+    try run("CREATE FUNCTION lettered_in(cstring) RETURNS lettered AS 'textin' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE FUNCTION lettered_out(lettered) RETURNS cstring AS 'textout' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE TYPE lettered (internallength = variable, input = lettered_in, output = lettered_out, typmod_in = varchartypmodin, typmod_out = varchartypmodout)");
+    try run("CREATE TYPE plain_base");
+    try run("CREATE FUNCTION plain_in(cstring) RETURNS plain_base AS 'textin' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE FUNCTION plain_out(plain_base) RETURNS cstring AS 'textout' LANGUAGE internal STRICT IMMUTABLE");
+    try run("CREATE TYPE plain_base (internallength = variable, input = plain_in, output = plain_out)");
+    const refused = [_][2][]const u8{
+        .{ "measured(42,13,7)", "invalid NUMERIC type modifier" },
+        .{ "measured(1001)", "NUMERIC precision 1001 must be between 1 and 1000" },
+        .{ "measured(5,-1001)", "NUMERIC scale -1001 must be between -1000 and 1000" },
+        .{ "lettered(0)", "length for type varchar must be at least 1" },
+        .{ "lettered(3,4)", "invalid type modifier" },
+    };
+    for (refused) |item| {
+        var buffer: [96]u8 = undefined;
+        try rejects(try std.fmt.bufPrint(&buffer, "CREATE TABLE modified (a {s})", .{item[0]}), error.InvalidParameterValue);
+        try check(std.mem.eql(u8, db.messages.text(.message), item[1]) and db.messages.position == 26);
+    }
+    try rejects("CREATE TABLE modified (a plain_base(3))", error.Syntax);
+    try check(std.mem.eql(u8, db.messages.text(.message), "type modifier is not allowed for type \"plain_base\""));
+    try run("CREATE TABLE modified (a measured(42,13), b measured(7)[], c lettered(9), d measured)");
+    try run("INSERT INTO modified VALUES ('one', NULL, 'three', 'four')");
+    try run("ALTER TABLE modified ADD COLUMN e lettered(8)");
+    const modifiers = "SELECT attname, format_type(atttypid, atttypmod), atttypmod, attcollation FROM pg_attribute WHERE attrelid = 'modified'::regclass AND attnum > 0 ORDER BY attnum";
+    try expect(modifiers, "a|measured(42,13)|2752529|0;b|measured(7,0)[]|458756|0;c|lettered(9)|13|0;d|measured|-1|0;e|lettered(8)|12|0");
+    try sameState(&.{ modifiers, "SELECT * FROM modified" });
+    try run("DROP TABLE modified");
+    try run("DROP TYPE measured, lettered, plain_base CASCADE");
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "create domain", .run = &createDomain },
@@ -1040,6 +1080,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "alter type kinds", .run = &alterTypeKinds },
         .{ .name = "base type domains", .run = &baseTypeDomains },
         .{ .name = "base type composites", .run = &baseTypeComposites },
+        .{ .name = "base type modifiers", .run = &baseTypeModifiers },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

@@ -35,9 +35,8 @@ pub const Namespace = struct { oid: u32, name: []const u8 };
 pub const namespaces = [_]Namespace{
     .{ .oid = 11, .name = "pg_catalog" },
     .{ .oid = 2200, .name = "public" },
-    .{ .oid = 13000, .name = "information_schema" },
-    // TOAST relations live here in PostgreSQL; ZPM stores no TOAST tables,
-    // so the schema is always empty and closed to user objects.
+    .{ .oid = information_namespace, .name = "information_schema" },
+    // The TOAST relations toast.sig derives; closed to user objects.
     .{ .oid = 99, .name = "pg_toast" },
 };
 
@@ -58,7 +57,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_roles, pg_authid, pg_auth_members, pg_policy, pg_policies, pg_description, pg_shdescription, pg_foreign_data_wrapper, pg_foreign_server, pg_publication, pg_extension, pg_tables, table_privileges, pg_enum, pg_database, pg_am, pg_collation, pg_constraint, pg_statistic_ext,
     pg_publication_rel, pg_publication_namespace, pg_settings, pg_depend, pg_tablespace, pg_foreign_table,
     pg_init_privs, pg_cast, pg_transform, pg_language, pg_operator, pg_opclass, pg_opfamily, pg_ts_parser, pg_ts_template, pg_ts_dict, pg_ts_config, pg_default_acl, pg_conversion, pg_range, pg_event_trigger, pg_partitioned_table, pg_subscription,
-    pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
+    pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, toast_chunks, pg_parameter_acl,
     // Role views over pg_authid (roles lane, 0.5.0).
     pg_user, pg_shadow, pg_group,
     // User aggregates (round 2, routines lane).
@@ -106,7 +105,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_shdepend,
     // Planner statistics (round 10, catalog lane): the engine keeps none,
     // so both have their columns and no rows.
-    pg_statistic, pg_stats,
+    pg_statistic, pg_stats, pg_statistic_ext_data,
     // pg_available_extensions() in FROM (near lane round 19): the
     // function the view selects from (name, default_version, comment).
     // Not a relation: only the binder's FROM function names it.
@@ -134,13 +133,14 @@ pub const DatabaseCatalogRow = struct {
     name: []const u8,
     is_template: bool = false,
     allow_connections: bool = true,
+    /// Other sessions using it (0 for the statement's own database).
+    clients: u32 = 0,
     /// With use_session_database_name and session_rows: this row is the
     /// store's own database, listed under the session's database name.
     session: bool = false,
 };
 pub const DatabaseCatalogProvider = struct {
     context: ?*const anyopaque = null,
-    capacity: usize,
     row: *const fn (?*const anyopaque, usize) ?DatabaseCatalogRow,
     /// A single-store listener may admit aliases for its only database.
     use_session_database_name: bool = false,
@@ -150,6 +150,16 @@ pub const DatabaseCatalogProvider = struct {
     /// database is hidden behind it. Without it every row is the session's
     /// database (the provider's single-row form).
     session_rows: bool = false,
+    capacity: u16,
+    /// This store's own database (its row's oid). 0: the row whose name is
+    /// the session's database.
+    oid: u32 = 0,
+    /// The engine (a Database of the same type) that holds the database of
+    /// row `index`, null for this one, a free row or one still opening.
+    /// With it roles, memberships, role settings, tablespaces, database
+    /// attributes and database grants are the whole cluster's: a commit
+    /// that changes them goes through beginShared.
+    peer: ?*const fn (?*const anyopaque, usize) ?*anyopaque = null,
 };
 
 /// A pg_database entry as the session sees it: its name and whether it is
@@ -161,7 +171,7 @@ pub const DatabaseEntry = struct { row: DatabaseCatalogRow, name: []const u8, cu
 pub fn databaseEntry(provider: DatabaseCatalogProvider, index: usize, session_database: []const u8) ?DatabaseEntry {
     const row = provider.row(provider.context, index) orelse return null;
     if (!provider.use_session_database_name)
-        return .{ .row = row, .name = row.name, .current = types.same(row.name, session_database) };
+        return .{ .row = row, .name = row.name, .current = if (provider.oid != 0) row.oid == provider.oid else types.same(row.name, session_database) };
     if (row.session or !provider.session_rows) return .{ .row = row, .name = session_database, .current = true };
     if (types.same(row.name, session_database)) return null;
     return .{ .row = row, .name = row.name, .current = false };
@@ -275,6 +285,15 @@ pub const builtin_descriptions = [_]struct { objoid: u32, classoid: u32, text: [
     .{ .objoid = 4000, .classoid = 2601, .text = "SP-GiST index access method" },
     .{ .objoid = 3580, .classoid = 2601, .text = "block range index (BRIN) access method" },
     .{ .objoid = 558, .classoid = 2617, .text = "negate" },
+    .{ .objoid = 1070, .classoid = 2617, .text = "equal" },
+    .{ .objoid = 1071, .classoid = 2617, .text = "not equal" },
+    .{ .objoid = 1072, .classoid = 2617, .text = "less than" },
+    .{ .objoid = 1073, .classoid = 2617, .text = "greater than" },
+    .{ .objoid = 1074, .classoid = 2617, .text = "less than or equal" },
+    .{ .objoid = 1075, .classoid = 2617, .text = "greater than or equal" },
+    .{ .objoid = 2750, .classoid = 2617, .text = "overlaps" },
+    .{ .objoid = 2751, .classoid = 2617, .text = "contains" },
+    .{ .objoid = 2752, .classoid = 2617, .text = "is contained by" },
 };
 
 /// The built-in description of (objoid, classoid); classoid 0 matches any.
@@ -634,6 +653,9 @@ const BuiltinCallback = struct {
     kind: u8 = 'f',
     /// pg_proc.proretset (RETURNS SETOF).
     retset: bool = false,
+    namespace: u32 = catalog_namespace,
+    /// pg_get_functiondef of a function PostgreSQL writes in SQL.
+    definition: ?[]const u8 = null,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -1126,6 +1148,47 @@ pub const conversion_procs = [_][]const u8{
 pub const plpgsql_call_handler = "plpgsql_call_handler";
 
 pub const builtin_callbacks = [_]BuiltinCallback{
+    // information_schema.sql's index key helpers.
+    .{ .oid = 13100, .name = "_pg_expandarray", .args = &.{2277}, .outs = &.{ 2283, 23 }, .names = &.{ "", "x", "n" }, .result = 2249, .retset = true, .language = sql_language_oid, .namespace = information_namespace, .source = "SELECT * FROM pg_catalog.unnest($1) WITH ORDINALITY", .definition =
+        \\CREATE OR REPLACE FUNCTION information_schema._pg_expandarray(anyarray, OUT x anyelement, OUT n integer)
+        \\ RETURNS SETOF record
+        \\ LANGUAGE sql
+        \\ IMMUTABLE PARALLEL SAFE STRICT ROWS 100 SUPPORT array_unnest_support
+        \\AS $function$SELECT * FROM pg_catalog.unnest($1) WITH ORDINALITY$function$
+        \\
+    },
+    .{ .oid = 13101, .name = "_pg_index_position", .args = &.{ 26, 21 }, .result = 23, .volatility = 's', .language = sql_language_oid, .namespace = information_namespace, .source = "", .definition =
+        \\CREATE OR REPLACE FUNCTION information_schema._pg_index_position(oid, smallint)
+        \\ RETURNS integer
+        \\ LANGUAGE sql
+        \\ STABLE STRICT
+        \\BEGIN ATOMIC
+        \\ SELECT (ss.a).n AS n
+        \\    FROM ( SELECT information_schema._pg_expandarray(pg_index.indkey) AS a
+        \\            FROM pg_index
+        \\           WHERE (pg_index.indexrelid = $1)) ss
+        \\   WHERE ((ss.a).x = $2);
+        \\END
+        \\
+    },
+    // ts_debug (system_functions.sql).
+    .{ .oid = 6183, .name = "ts_debug", .args = &.{ 3734, 25 }, .outs = &.{ 25, 25, 25, 3770, 3769, 1009 }, .names = &.{ "config", "document", "alias", "description", "token", "dictionaries", "dictionary", "lexemes" }, .result = 2249, .volatility = 's', .retset = true, .language = sql_language_oid, .source = "" },
+    .{ .oid = 6184, .name = "ts_debug", .args = &.{25}, .outs = &.{ 25, 25, 25, 3770, 3769, 1009 }, .names = &.{ "document", "alias", "description", "token", "dictionaries", "dictionary", "lexemes" }, .result = 2249, .volatility = 's', .retset = true, .language = sql_language_oid, .source = "", .definition =
+        \\CREATE OR REPLACE FUNCTION pg_catalog.ts_debug(document text, OUT alias text, OUT description text, OUT token text, OUT dictionaries regdictionary[], OUT dictionary regdictionary, OUT lexemes text[])
+        \\ RETURNS SETOF record
+        \\ LANGUAGE sql
+        \\ STABLE PARALLEL SAFE STRICT
+        \\BEGIN ATOMIC
+        \\ SELECT ts_debug.alias,
+        \\     ts_debug.description,
+        \\     ts_debug.token,
+        \\     ts_debug.dictionaries,
+        \\     ts_debug.dictionary,
+        \\     ts_debug.lexemes
+        \\    FROM ts_debug(get_current_ts_config(), ts_debug.document) ts_debug(alias, description, token, dictionaries, dictionary, lexemes);
+        \\END
+        \\
+    },
     // array_recv: Npgsql tells array types by their typreceive (U-06).
     .{ .oid = 2400, .name = "array_recv", .args = &.{ 2281, 26, 23 }, .result = 2277, .volatility = 's' },
     .{ .oid = 3839, .name = "pg_identify_object", .args = &.{ 26, 26, 23 }, .result = 2249, .volatility = 's' },
@@ -1180,6 +1243,26 @@ const monitor_callbacks = [_]BuiltinCallback{
     .{ .oid = 6270, .name = "pg_ls_logicalsnapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
     .{ .oid = 6271, .name = "pg_ls_logicalmapdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
     .{ .oid = 6272, .name = "pg_ls_replslotdir", .args = &.{25}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "slot_name", "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 3353, .name = "pg_ls_logdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 3354, .name = "pg_ls_waldir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 5029, .name = "pg_ls_tmpdir", .args = &.{}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .source = "pg_ls_tmpdir_noargs", .owner_execute_only = true },
+    .{ .oid = 5030, .name = "pg_ls_tmpdir", .args = &.{26}, .outs = &.{ 25, 20, 1184 }, .names = &.{ "tablespace", "name", "size", "modification" }, .result = 2249, .volatility = 'v', .retset = true, .source = "pg_ls_tmpdir_1arg", .owner_execute_only = true },
+    // PUBLIC may not execute these and pg_monitor is not granted them
+    // (catalog_objects.serverRoutine; round 22, internals lane).
+    .{ .oid = 2625, .name = "pg_ls_dir", .args = &.{25}, .result = 25, .volatility = 'v', .retset = true, .source = "pg_ls_dir_1arg", .owner_execute_only = true },
+    .{ .oid = 3297, .name = "pg_ls_dir", .args = &.{ 25, 16, 16 }, .result = 25, .volatility = 'v', .retset = true, .owner_execute_only = true },
+    .{ .oid = 2623, .name = "pg_stat_file", .args = &.{25}, .outs = &.{ 20, 1184, 1184, 1184, 1184, 16 }, .names = &.{ "filename", "size", "access", "modification", "change", "creation", "isdir" }, .result = 2249, .volatility = 'v', .source = "pg_stat_file_1arg", .owner_execute_only = true },
+    .{ .oid = 3307, .name = "pg_stat_file", .args = &.{ 25, 16 }, .outs = &.{ 20, 1184, 1184, 1184, 1184, 16 }, .names = &.{ "filename", "missing_ok", "size", "access", "modification", "change", "creation", "isdir" }, .result = 2249, .volatility = 'v', .owner_execute_only = true },
+    .{ .oid = 6316, .name = "pg_column_toast_chunk_id", .args = &.{2276}, .result = 26, .volatility = 's' },
+    .{ .oid = 4543, .name = "pg_log_backend_memory_contexts", .args = &.{23}, .result = 16, .volatility = 'v', .owner_execute_only = true },
+    .{ .oid = 6003, .name = "pg_replication_origin_create", .args = &.{25}, .result = 26, .volatility = 'v', .owner_execute_only = true },
+    .{ .oid = 6004, .name = "pg_replication_origin_drop", .args = &.{25}, .result = 2278, .volatility = 'v', .owner_execute_only = true },
+    .{ .oid = 6005, .name = "pg_replication_origin_oid", .args = &.{25}, .result = 26, .volatility = 's', .owner_execute_only = true },
+    .{ .oid = 2856, .name = "pg_timezone_names", .args = &.{}, .outs = &.{ 25, 25, 1186, 16 }, .names = &.{ "name", "abbrev", "utc_offset", "is_dst" }, .result = 2249, .volatility = 's', .retset = true },
+    .{ .oid = 3441, .name = "pg_control_system", .args = &.{}, .outs = &.{ 23, 23, 20, 1184 }, .names = &.{ "pg_control_version", "catalog_version_no", "system_identifier", "pg_control_last_modified" }, .result = 2249, .volatility = 'v' },
+    .{ .oid = 3442, .name = "pg_control_checkpoint", .args = &.{}, .outs = &.{ 3220, 3220, 25, 23, 23, 16, 25, 26, 28, 28, 28, 26, 28, 28, 26, 28, 28, 1184 }, .names = &.{ "checkpoint_lsn", "redo_lsn", "redo_wal_file", "timeline_id", "prev_timeline_id", "full_page_writes", "next_xid", "next_oid", "next_multixact_id", "next_multi_offset", "oldest_xid", "oldest_xid_dbid", "oldest_active_xid", "oldest_multi_xid", "oldest_multi_dbid", "oldest_commit_ts_xid", "newest_commit_ts_xid", "checkpoint_time" }, .result = 2249, .volatility = 'v' },
+    .{ .oid = 3443, .name = "pg_control_recovery", .args = &.{}, .outs = &.{ 3220, 23, 3220, 3220, 16 }, .names = &.{ "min_recovery_end_lsn", "min_recovery_end_timeline", "backup_start_lsn", "backup_end_lsn", "end_of_backup_record_required" }, .result = 2249, .volatility = 'v' },
+    .{ .oid = 3444, .name = "pg_control_init", .args = &.{}, .outs = &.{ 23, 23, 23, 23, 23, 23, 23, 23, 23, 16, 23, 16 }, .names = &.{ "max_data_alignment", "database_block_size", "blocks_per_segment", "wal_block_size", "bytes_per_wal_segment", "max_identifier_length", "max_index_columns", "max_toast_chunk_size", "large_object_chunk_size", "float8_pass_by_value", "data_page_checksum_version", "default_char_signedness" }, .result = 2249, .volatility = 'v' },
     // pg_read_file / pg_read_binary_file: PUBLIC may not execute them
     // (catalog_objects.readFileRoutine).
     .{ .oid = 2624, .name = "pg_read_file", .args = &.{ 25, 20, 20 }, .result = 25, .volatility = 'v', .source = "pg_read_file_off_len", .owner_execute_only = true },
@@ -1223,6 +1306,8 @@ const foreign_key_trigger_callbacks = [_]BuiltinCallback{
 /// lane; PostgreSQL 18.7's OIDs, signatures and prosrc). Catalog rows:
 /// calls bind through the binder's own tables.
 const psql_described_callbacks = [_]BuiltinCallback{
+    // xml.c (CREATE OPERATOR || over xml).
+    .{ .oid = 2900, .name = "xmlconcat2", .args = &.{ 142, 142 }, .result = 142, .strict = false },
     .{ .oid = 1347, .name = "exp", .args = &.{701}, .result = 701, .source = "dexp" },
     .{ .oid = 1732, .name = "exp", .args = &.{1700}, .result = 1700, .source = "numeric_exp" },
     .{ .oid = 1733, .name = "numeric_exp", .args = &.{1700}, .result = 1700 },
@@ -1454,7 +1539,9 @@ const pg_class_columns = [_]ViewColumn{
     col("relfilenode", .oid),
     col("relacl", types.arrayType(.aclitem).?), col("reloptions", types.arrayType(.text).?),
 };
+pub const pg_class_filenode_column = pg_class_columns.len - 3;
 pub const pg_class_acl_column = pg_class_columns.len - 2;
+pub const pg_class_options_column = pg_class_columns.len - 1;
 const pg_attribute_columns = [_]ViewColumn{
     col("attrelid", .oid), col("attname", .name), col("atttypid", .oid), col("atttypmod", .int4),
     col("attnum", .int2), col("attnotnull", .boolean), col("attisdropped", .boolean),
@@ -1517,6 +1604,8 @@ const pg_statistic_ext_columns = [_]ViewColumn{
 };
 const pg_attrdef_columns = [_]ViewColumn{ col("oid", .oid), col("adrelid", .oid), col("adnum", .int2), nodeTree("adbin") };
 const pg_sequence_columns = [_]ViewColumn{ col("seqrelid", .oid), col("seqtypid", .oid), col("seqstart", .int8), col("seqincrement", .int8), col("seqmax", .int8), col("seqmin", .int8), col("seqcache", .int8), col("seqcycle", .boolean) };
+/// A TOAST table (create_toast_table).
+const toast_chunks_columns = [_]ViewColumn{ col("chunk_id", .oid), col("chunk_seq", .int4), col("chunk_data", .bytea) };
 const sequence_state_columns = [_]ViewColumn{ col("last_value", .int8), col("log_cnt", .int8), col("is_called", .boolean) };
 const pg_indexes_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("indexname", .name), col("tablespace", .name), col("indexdef", .text) };
 const pg_views_columns = [_]ViewColumn{ col("schemaname", .name), col("viewname", .name), col("viewowner", .name), col("definition", .text) };
@@ -1800,6 +1889,16 @@ const pg_statistic_columns = [_]ViewColumn{
     col("stavalues1", types.catalog_anyarray), col("stavalues2", types.catalog_anyarray), col("stavalues3", types.catalog_anyarray),
     col("stavalues4", types.catalog_anyarray), col("stavalues5", types.catalog_anyarray),
 };
+/// pg_statistic_ext_data.h (PostgreSQL 18.7): the statistics of an extended
+/// statistics object, stxdexpr one pg_statistic row per expression. The
+/// text of the three multivariate kinds is what their types print.
+const pg_statistic_ext_data_columns = [_]ViewColumn{
+    col("stxoid", .oid), col("stxdinherit", .boolean),
+    .{ .name = "stxdndistinct", .ty = .text, .typmod = ast.pg_ndistinct_typmod },
+    .{ .name = "stxddependencies", .ty = .text, .typmod = ast.pg_dependencies_typmod },
+    .{ .name = "stxdmcv", .ty = .text, .typmod = ast.pg_mcv_list_typmod },
+    .{ .name = "stxdexpr", .ty = types.arrayType(.record).?, .typmod = ast.pg_statistic_array_typmod },
+};
 /// system_views.sql's pg_stats.
 const pg_stats_columns = [_]ViewColumn{
     col("schemaname", .name), col("tablename", .name), col("attname", .name), col("inherited", .boolean),
@@ -1927,6 +2026,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_attrdef => &pg_attrdef_columns,
         .pg_sequence => &pg_sequence_columns,
         .sequence_state => &sequence_state_columns,
+        .toast_chunks => &toast_chunks_columns,
         .pg_indexes => &pg_indexes_columns,
         .pg_views => &pg_views_columns,
         .pg_matviews => &pg_matviews_columns,
@@ -1993,6 +2093,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .available_extensions_function => &available_extensions_function_columns,
         .pg_statistic => &pg_statistic_columns,
         .pg_stats => &pg_stats_columns,
+        .pg_statistic_ext_data => &pg_statistic_ext_data_columns,
         .ramsql_stat_server => &ramsql_stat_server_columns,
         .ramsql_stat_memory => &ramsql_stat_memory_columns,
         else => information_schema.columnsOf(view),
@@ -2011,7 +2112,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_stat_progress_copy,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
-        .pg_available_extensions, .pg_statistic, .pg_stats,
+        .pg_available_extensions, .pg_statistic, .pg_stats, .pg_statistic_ext_data,
         .pg_aios, .pg_backend_memory_contexts, .pg_shmem_allocations, .pg_shmem_allocations_numa };
     comptime {
         for (catalog_views) |view| {
@@ -2073,7 +2174,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
     .{ .view = .pg_shdepend, .oid = 1214 },
-    .{ .view = .pg_statistic, .oid = 2619 },
+    .{ .view = .pg_statistic, .oid = 2619 }, .{ .view = .pg_statistic_ext_data, .oid = 3429 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
     .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },

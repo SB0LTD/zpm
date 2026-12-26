@@ -18,6 +18,7 @@
 //!   "\x03<n>:t=<v>"     attstattarget of column n
 //!   "\x01f=<oid>"       a foreign table's server
 //!   "\x04<name>=<v>"    an option of a foreign table (ftoptions)
+//!   "\x05<oid>:<n>=<v>"  attstattarget of column n of the table's index <oid>
 //!
 //! Every function works on caller storage; nothing allocates.
 const std = @import("std");

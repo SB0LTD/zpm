@@ -336,7 +336,10 @@ pub fn validPayload(flags: u32, text: []const u8) bool {
     if (flags & ~@as(u32, 0xff0f) != 0 or flags & flag_deterministic == 0) return false;
     const provider = flags & 3;
     if (provider != flag_libc and provider != flag_builtin) return false;
-    if ((flags >> 8) & 0xff > @intFromEnum(Ctype.c)) return false;
+    switch ((flags >> 8) & 0xff) {
+        @intFromEnum(Ctype.utf8), @intFromEnum(Ctype.c), @intFromEnum(Ctype.builtin_utf8), @intFromEnum(Ctype.unicode_fast) => {},
+        else => return false,
+    }
     var at: usize = 0;
     var count: usize = 0;
     while (at < text.len) : (count += 1) {

@@ -1989,7 +1989,7 @@ pub fn Explain(comptime config: types.Config) type {
             const p = self.plan(plan_id);
             if (p.source_count < 2 or p.general_join) return null;
             const first = &p.sources[0];
-            if (first.reverse == none or first.key != none or p.locking or p.carry or p.correlated) return null;
+            if (p.reverse == none or first.key != none or p.locking or p.carry or p.correlated) return null;
             const big_index = first.table orelse return null;
             const small_index = p.sources[1].table orelse return null;
             const big = &self.tables[big_index];
@@ -2039,8 +2039,8 @@ pub fn Explain(comptime config: types.Config) type {
             self.outs[second.out].rows = planner.clampRows(kept);
             const name: u8 = if (plan_id < max_plans) self.refname[plan_id][0] else 0xff;
             const probe = try self.newOut(.{ .kind = .index_scan, .name = name, .table = p.sources[0].table.?, .index = pkey_index, .rows = 1, .width = width, .item_plan = plan_id, .item = 0 });
-            const c = self.conjunctWith(whereOf(p), p.sources[0].reverse);
-            const on_c = if (c == none) self.conjunctWith(p.sources[1].on, p.sources[0].reverse) else c;
+            const c = self.conjunctWith(whereOf(p), p.reverse);
+            const on_c = if (c == none) self.conjunctWith(p.sources[1].on, p.reverse) else c;
             if (on_c != none) {
                 useConjunct(cs, on_c);
                 start = self.ref_count;

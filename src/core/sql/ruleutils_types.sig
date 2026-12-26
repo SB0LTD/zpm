@@ -209,14 +209,14 @@ const like_operators = [_]Operator{
 };
 
 fn operatorAt(index: usize) Operator {
-    if (index < operator_catalog.operators.len) {
+    if (index < operator_catalog.concrete) {
         const op = operator_catalog.operators[index];
         return .{ .name = op.name, .left = op.left, .right = op.right, .result = op.result };
     }
-    return like_operators[index - operator_catalog.operators.len];
+    return like_operators[index - operator_catalog.concrete];
 }
 
-const operator_count = operator_catalog.operators.len + like_operators.len;
+const operator_count = operator_catalog.concrete + like_operators.len;
 
 pub const max_arguments = 8;
 
@@ -412,6 +412,7 @@ pub const functions = [_]Function{
     .{ .name = "octet_length", .args = &.{TEXT}, .result = INT4 },
     .{ .name = "md5", .args = &.{TEXT}, .result = TEXT },
     .{ .name = "xmlcomment", .args = &.{TEXT}, .result = XML },
+    .{ .name = "xmlconcat2", .args = &.{ XML, XML }, .result = XML },
     .{ .name = "xmltext", .args = &.{TEXT}, .result = XML },
     .{ .name = "textcat", .args = &.{ TEXT, TEXT }, .result = TEXT },
     .{ .name = "btrim", .args = &.{TEXT}, .result = TEXT },
@@ -521,6 +522,62 @@ pub const functions = [_]Function{
     .{ .name = "every", .args = &.{BOOL}, .result = BOOL, .aggregate = true },
     .{ .name = "string_agg", .args = &.{ TEXT, TEXT }, .result = TEXT, .aggregate = true },
     .{ .name = "array_agg", .args = &.{ANYELEMENT}, .result = ANYARRAY, .polymorphic = true, .aggregate = true },
+    .{ .name = "stddev", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "stddev", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "stddev_pop", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "stddev_samp", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "variance", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "variance", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "variance", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "variance", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "variance", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "variance", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "var_pop", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{INT2}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{INT4}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{INT8}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{NUMERIC}, .result = NUMERIC, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "var_samp", .args = &.{FLOAT8}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "bit_and", .args = &.{INT2}, .result = INT2, .aggregate = true },
+    .{ .name = "bit_and", .args = &.{INT4}, .result = INT4, .aggregate = true },
+    .{ .name = "bit_and", .args = &.{INT8}, .result = INT8, .aggregate = true },
+    .{ .name = "bit_or", .args = &.{INT2}, .result = INT2, .aggregate = true },
+    .{ .name = "bit_or", .args = &.{INT4}, .result = INT4, .aggregate = true },
+    .{ .name = "bit_or", .args = &.{INT8}, .result = INT8, .aggregate = true },
+    .{ .name = "bit_xor", .args = &.{INT2}, .result = INT2, .aggregate = true },
+    .{ .name = "bit_xor", .args = &.{INT4}, .result = INT4, .aggregate = true },
+    .{ .name = "bit_xor", .args = &.{INT8}, .result = INT8, .aggregate = true },
+    .{ .name = "avg", .args = &.{FLOAT4}, .result = FLOAT8, .aggregate = true },
+    .{ .name = "avg", .args = &.{INTERVAL}, .result = INTERVAL, .aggregate = true },
+    .{ .name = "string_agg", .args = &.{ BYTEA, BYTEA }, .result = BYTEA, .aggregate = true },
+    .{ .name = "any_value", .args = &.{ANYELEMENT}, .result = ANYELEMENT, .polymorphic = true, .aggregate = true },
+    .{ .name = "json_agg", .args = &.{ANYELEMENT}, .result = JSON, .aggregate = true },
+    .{ .name = "jsonb_agg", .args = &.{ANYELEMENT}, .result = JSONB, .aggregate = true },
+    .{ .name = "json_object_agg", .args = &.{ ANY, ANY }, .result = JSON, .aggregate = true },
+    .{ .name = "jsonb_object_agg", .args = &.{ ANY, ANY }, .result = JSONB, .aggregate = true },
+    .{ .name = "xmlagg", .args = &.{XML}, .result = XML, .aggregate = true },
+    .{ .name = "to_json", .args = &.{ANYELEMENT}, .result = JSON },
+    .{ .name = "to_jsonb", .args = &.{ANYELEMENT}, .result = JSONB },
 };
 
 /// The built-in function `name` chosen for `inputs`.

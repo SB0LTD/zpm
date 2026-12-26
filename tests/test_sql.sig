@@ -745,7 +745,7 @@ fn workspaceReuseAfterRefusal() !void {
 
 fn detachedCatalogHooks() !void {
     cases += 1;
-    const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 192, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
+    const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 512, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
     const S = struct {
         var db: CatalogDB = .{};
         var result: CatalogDB.Result = .{};

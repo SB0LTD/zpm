@@ -14,7 +14,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 192, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 1024 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 320, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -477,6 +477,15 @@ fn alterTypeTransactions() !void {
 
 // ---- crafted op 105 records ---------------------------------------------------
 
+/// The rows of a rewrite end where the table's settings begin (its new file
+/// number, op table_options with the table's OID), or the row type's history
+/// (an object_create of kind row_history); round 22.
+fn rowsEnd(bytes: []const u8) usize {
+    var settings: [5]u8 = .{ 157, 0, 0, 0, 0 };
+    @memcpy(settings[1..], bytes[9..13]); // after the 8-byte header: op 105, OID
+    return std.mem.lastIndexOf(u8, bytes, &settings) orelse std.mem.lastIndexOf(u8, bytes, &.{ 70, 171 }) orelse bytes.len;
+}
+
 fn craftedRewrites() !void {
     reset();
     try run("CREATE TABLE cr(a INT, b TEXT)");
@@ -490,7 +499,7 @@ fn craftedRewrites() !void {
     // Layout: ... sources (0xfe, 0, 1), row count u32, then two rows of
     // rowid u64, count u8, int8 value (tag 1 + i64), text (tag 3 + len u32 + 1 byte).
     const row_bytes = 8 + 1 + 9 + 6;
-    const second = good.len - row_bytes;
+    const second = rowsEnd(good) - row_bytes;
     const first = second - row_bytes;
     const count_at = first - 4;
     try check(good[count_at] == 2 and good[count_at - 3] == 0xfe and good[count_at - 2] == 0 and good[count_at - 1] == 1);
@@ -553,7 +562,7 @@ fn craftedRewrites() !void {
     const keyed = record[0..used];
     // Rows: rowid u64, count u8, int8 key, int4 value (tag 1 + i64 each).
     const keyed_row = 8 + 1 + 9 + 9;
-    const keyed_second = keyed.len - keyed_row;
+    const keyed_second = rowsEnd(keyed) - keyed_row;
     const keyed_first = keyed_second - keyed_row;
     @memcpy(crafted[0..keyed.len], keyed);
     // Second row's key := first row's key (5).
@@ -1222,10 +1231,10 @@ fn relationSettings() !void {
     try rejects("ALTER TABLE ul ALTER COLUMN b SET (nope = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
     try run("ALTER TABLE ul ADD COLUMN c INT");
     try run("ALTER TABLE ul DROP COLUMN a CASCADE");
-    try expect(attoptions, "b|{n_distinct=5};c|NULL");
+    try expect(attoptions, "........pg.dropped.1........|NULL;b|{n_distinct=5};c|NULL");
     try sameState(&.{attoptions});
     try run("ALTER TABLE ul ALTER COLUMN b RESET (n_distinct)");
-    try expect(attoptions, "b|NULL;c|NULL");
+    try expect(attoptions, "........pg.dropped.1........|NULL;b|NULL;c|NULL");
     // Partitioned tables have no storage of their own.
     try run("CREATE TABLE pt(a INT) PARTITION BY RANGE (a)");
     try rejects("ALTER TABLE pt SET LOGGED", error.WrongObjectType, options, "NULL");

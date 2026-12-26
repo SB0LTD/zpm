@@ -912,6 +912,9 @@ pub const Error = error{
     /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
     /// DATABASE, has_database_privilege; privileges lane, wave 6).
     DatabaseNotFound,
+    DuplicateDatabase,
+    /// SQLSTATE 42809: DROP DATABASE of a template database.
+    DropTemplateDatabase,
     /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
     /// wave 6, records lane).
     AmbiguousAlias,
@@ -2081,7 +2084,7 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 2 (routines lane).
     alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator,
     // Round 5 (errors lane): DROP DATABASE outside a cluster.
-    drop_database, drop_access_method, create_access_method,
+    drop_database, drop_access_method, create_access_method, alter_database,
     // Round 6 (catalog lane).
     alter_foreign_data_wrapper, alter_server, alter_publication, create_user_mapping, alter_user_mapping, drop_user_mapping,
     create_subscription, alter_subscription, drop_subscription, create_transform, drop_transform,
@@ -2090,7 +2093,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 15 (security lane).
     load,
     // Round 21 (values lane).
-    create_foreign_table };
+    create_foreign_table,
+    // Round 22 (limits lane).
+    alter_foreign_table };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -2141,6 +2146,20 @@ pub const ValueBytes = struct {
         @memcpy(out, value);
         self.used += out.len;
         return out;
+    }
+
+    /// Half of what is left, held for a text whose writer evaluates values
+    /// of its own (deparsing a literal): those go above it. `settle` keeps
+    /// what was written and gives back the rest.
+    pub fn hold(self: *ValueBytes) []u8 {
+        const room = self.available();
+        const held = room[0 .. room.len - room.len / 2];
+        self.used += held.len;
+        return held;
+    }
+
+    pub fn settle(self: *ValueBytes, held: []const u8, written: usize) void {
+        self.used = @intFromPtr(held.ptr) - @intFromPtr(self.bytes.ptr) + written;
     }
 };
 
@@ -2452,6 +2471,25 @@ pub fn Values(comptime config: Config) type {
             /// conislocal / convalidated of the NOT NULL constraint, packed
             /// into one byte (the column keeps its 128-byte size).
             not_null_state: NotNullState = .{},
+
+            /// A user base type column's atttypmod, which its type's
+            /// typmod_in made (`widget(42,13)`): `typmod` holds the type's
+            /// OID, and the type has no collation, so `collation` keeps the
+            /// modifier with this bit set (collation OIDs stay below it).
+            const user_typmod_bit: u32 = 1 << 31;
+
+            pub fn setUserTypmod(self: *Column, modifier: i32) void {
+                self.collation = if (modifier < 0) 0 else user_typmod_bit | @as(u32, @intCast(modifier));
+            }
+
+            pub fn userTypmod(self: *const Column) i32 {
+                return if (self.collation & user_typmod_bit != 0) @intCast(self.collation & ~user_typmod_bit) else -1;
+            }
+
+            /// The column's own collation (0: its type's default).
+            pub fn collationOid(self: *const Column) u32 {
+                return if (self.collation & user_typmod_bit != 0) 0 else self.collation;
+            }
         };
 
         pub const NotNullState = packed struct(u8) {
@@ -2827,6 +2865,8 @@ pub const Limit = enum(u8) {
     tables,
     /// Config.table_constraints: constraints of one table.
     table_constraints,
+    /// Config.table_indexes: secondary indexes of one table.
+    table_indexes,
     /// Config.statement_parameters: declared parameters of PREPARE.
     statement_parameters,
     /// Config.predicates: leaf predicates of one WHERE.

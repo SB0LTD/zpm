@@ -43,6 +43,7 @@ const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
 const qualified_names = @import("qualified_names.sig");
 const row_types = @import("row_types.sig");
+const row_versions = @import("row_versions.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -103,6 +104,9 @@ pub const Session = struct {
     extra_float_digits: i8 = 1,
     /// bytea_output = 'escape' (byteaout's traditional format).
     bytea_escape: bool = false,
+    /// composite_type_mismatch (round 22): reading a composite value whose
+    /// row type was altered after it was formed.
+    composite_mismatch: enum(u8) { @"error", warn, disabled } = .@"error",
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
     /// DateStyle: date/time output style and input field order.
@@ -189,7 +193,9 @@ pub const Session = struct {
     }
 };
 
-pub const SequenceCall = enum { nextval, currval, setval, lastval, identity, regclass };
+/// combo_command: the cmin / cmax of a row the transaction created (command
+/// `value`) and deleted (command `oid`).
+pub const SequenceCall = enum { nextval, currval, setval, lastval, identity, regclass, combo_command };
 
 /// CoerceToDomain (domains lane, B11 wave 6): the Database checks a value
 /// becoming a value of domain `oid` (or of a domain's array type, element
@@ -565,6 +571,23 @@ pub fn regtypeNameCheck(session: *const Session, text: []const u8) Error!void {
     }
 }
 
+/// Set in a row type's OID, the layout hooks answer its attribute history
+/// (row_versions.sig; empty: version 0) instead of its fields. OIDs stay
+/// below 3 * 2^29 (row_types.sig).
+pub const history_request: u32 = 0x8000_0000;
+
+/// The attribute history of row type `oid` (row_versions.sig); null when
+/// it is as CREATE left it (originalStamp).
+pub fn compositeHistory(session: *const Session, oid: u32) ?[]const u8 {
+    return compositeLayout(session, oid | history_request);
+}
+
+/// The stamp of a row type never altered: a composite type's OID; a table's
+/// columns have version 0 until an ALTER TABLE.
+fn originalStamp(oid: u32) row_versions.Stamp {
+    return .{ .version = if (row_types.relationOfRowType(oid) == null) oid else 0 };
+}
+
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
     if (session.sequences) |hook| if (hook.composite_layout) |layout| return layout(hook.ptr, oid);
     const composites = session.composites orelse return null;
@@ -688,7 +711,22 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // (negative: to its end) into `out`; flags 1 missing_ok (null_value
     // for a missing file). The Database checks the path for roles without
     // pg_read_server_files and reads through its server file streams.
-    read_server_file };
+    read_server_file,
+    // The rows of a server_sets.sig function (`x`: which; `a`, `y` and
+    // the flags: its arguments) into the server_sets.Sink at `out`.
+    server_rows,
+    // pg_log_backend_memory_contexts of pid `x`; integer 1: logged.
+    log_memory,
+    // pg_column_toast_chunk_id: the out-of-line bytes in `a`, of column `y`
+    // of the table in slot `x` - 1 (0: no column of a table); null_value
+    // for a value that is not out of line.
+    toast_chunk,
+    // pg_replication_origin_create (`x` 0; the id), _drop (1) and _oid (2;
+    // null_value: none) of the origin named `a`.
+    replication_origin,
+    // information_schema._pg_index_position: the 1-based place of column
+    // `y` in the indkey of index `x`; null_value: none.
+    index_position };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
@@ -832,7 +870,10 @@ pub const HostFunctionHook = struct {
     final: ?*const fn (ptr: *anyopaque, id: u16, state: *u64, out: *HostResult) Error!void = null,
 };
 
-pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
+pub const CatalogText = enum { description, shared_description, role_name,
+    // SYSTEM_USER: `method:identity` of an authenticated session, else null.
+    system_user,
+    function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
     function_definition,
     // pg_get_function_arg_default (the argument number as `sub`).
@@ -867,7 +908,10 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     relation_updatable,
     // pg_get_statisticsobjdef: the statistics object's CREATE STATISTICS
     // text; null for no such object (views lane r15).
-    statistics_definition };
+    statistics_definition,
+    // format_type of a user base type (or its array type): typmod_out's
+    // text for the modifier `sub`; null for any other type.
+    base_type_modifier };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
@@ -1390,8 +1434,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// record_out (B11 wave 5, composite lane): `(f1,f2,...)`, each
         /// field's output text quoted as rowtypes.c does, NULL as nothing.
-        fn formatRecord(bytes: []const u8, session: *const Session, buffer: []u8) Error![]const u8 {
+        fn formatRecord(stored: []const u8, session: *const Session, buffer: []u8) Error![]const u8 {
             if (buffer.len < 2) return error.TextCapacity;
+            var fresh: V.Text = .{};
+            const bytes = try currentRecord(stored, session, &fresh);
             buffer[0] = '(';
             var used: usize = 1;
             var reader = V.Records.Reader.init(bytes);
@@ -1573,7 +1619,9 @@ pub fn Io(comptime config: types.Config) type {
         /// the row of another table, usually an ancestor, whose columns it
         /// holds by name, wherever they stand; its other columns drop out.
         /// Null when a column is missing or of another type.
-        noinline fn rowByNames(bytes: []const u8, layout: []const u8, typmod: i32, session: *const Session) Error!?V.Cell {
+        noinline fn rowByNames(stored: []const u8, layout: []const u8, typmod: i32, session: *const Session) Error!?V.Cell {
+            var fresh: V.Text = .{};
+            const bytes = try currentRecord(stored, session, &fresh);
             const from = compositeLayout(session, V.Records.typeOf(bytes)) orelse return null;
             var out: V.Text = .{};
             var builder = try recordBuilder(&out, @intCast(typmod), session);
@@ -1607,7 +1655,10 @@ pub fn Io(comptime config: types.Config) type {
             if (cell == .record) {
                 const bytes = cell.record.slice();
                 if (to == .record) {
-                    if (typmod <= 0 or V.Records.typeOf(bytes) == @as(u32, @intCast(typmod))) return cell;
+                    // To its own type: made current (the binder puts such a
+                    // cast over columns of altered types).
+                    if (typmod > 0 and V.Records.typeOf(bytes) == @as(u32, @intCast(typmod))) return currentCell(cell, session);
+                    if (typmod <= 0) return cell;
                     const layout = compositeLayout(session, @intCast(typmod)) orelse return error.CannotCoerce;
                     if (row_types.relationOfRowType(@intCast(typmod)) != null and row_types.relationOfRowType(V.Records.typeOf(bytes)) != null) {
                         if (try rowByNames(bytes, layout, typmod, session)) |converted| return converted;
@@ -1625,7 +1676,7 @@ pub fn Io(comptime config: types.Config) type {
                         if (types.typeOid(item.data_type) != field.oid or item.typmod != field.typmod) return error.CannotCoerce;
                     }
                     if (reader.index != reader.total) return error.CannotCoerce;
-                    return .{ .record = try V.Records.retyped(bytes, @intCast(typmod), spillRegion(session)) };
+                    return .{ .record = try V.Records.retyped(bytes, @intCast(typmod), typeStamp(session, @intCast(typmod)), spillRegion(session)) };
                 }
                 if (!characterType(to)) return error.CannotCoerce;
                 // Text longer than a cell renders out of line (toText).
@@ -2425,7 +2476,126 @@ pub fn Io(comptime config: types.Config) type {
         /// A record builder whose result may outgrow a cell (value-heap
         /// lane), as arrayWriter.
         pub fn recordBuilder(out: *V.Text, type_oid: u32, session: *const Session) Error!V.Records.Builder {
-            return V.Records.Builder.beginIn(out, type_oid, spillRegion(session));
+            var builder = try V.Records.Builder.beginIn(out, type_oid, spillRegion(session));
+            builder.stamp = typeStamp(session, type_oid);
+            return builder;
+        }
+
+        /// The stamp a value of row type `oid` formed now carries.
+        pub fn typeStamp(session: *const Session, oid: u32) record_module.Stamp {
+            if (oid == types.record_oid) return .{};
+            return if (compositeHistory(session, oid)) |history| row_versions.stampOf(history) else originalStamp(oid);
+        }
+
+        /// A record value as its type is now (docs/SQL_COMPOSITE_VERSIONS.md;
+        /// heap_datum_check): its own bytes when it was formed with today's
+        /// attributes, else rebuilt into `out` without the dropped ones and
+        /// with NULL for the new ones. A value whose attributes were altered
+        /// since is 22P07, as composite_type_mismatch says.
+        pub fn currentRecord(bytes: []const u8, session: *const Session, out: *V.Text) Error![]const u8 {
+            const oid = record_module.typeOid(bytes);
+            if (oid == types.record_oid) return bytes;
+            const stamp = record_module.stampOf(bytes);
+            const now = typeStamp(session, oid);
+            // Without a stamp the number of fields tells too.
+            if (stamp.eql(now) and now.version != 0) return bytes;
+            return olderRecord(bytes, oid, session, out);
+        }
+
+        noinline fn olderRecord(bytes: []const u8, oid: u32, session: *const Session, out: *V.Text) Error![]const u8 {
+            const layout = compositeLayout(session, oid) orelse return bytes;
+            var live: usize = 0;
+            var counting: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (counting.next()) |_| live += 1;
+            var original: [row_versions.uniform_bytes]u8 = undefined;
+            const history = compositeHistory(session, oid) orelse try row_versions.uniform(live, originalStamp(oid).version, &original);
+            switch (row_versions.check(history, live, record_module.stampOf(bytes), record_module.fieldCount(bytes))) {
+                .current => return bytes,
+                .older => {
+                    var builder = try recordBuilder(out, oid, session);
+                    errdefer builder.discard();
+                    try V.Records.rebuild(bytes, history, catalog_objects.CompositeFields{ .bytes = layout }, &builder);
+                    try finishRecord(&builder, session);
+                    return out.slice();
+                },
+                .altered => try recordMismatch(session, "row type of datum tuple was altered after the datum's creation"),
+                .outdated => try recordMismatch(session, "using outdated tuple descriptor when deforming row type"),
+            }
+            return bytes;
+        }
+
+        /// heap_datum_version_mismatch_error at composite_type_mismatch's
+        /// level.
+        fn recordMismatch(session: *const Session, message: []const u8) Error!void {
+            const hint = "See server log for additional details.";
+            switch (session.composite_mismatch) {
+                .disabled => {},
+                .warn => if (session.engine) |hook| {
+                    var empty: [0]u8 = undefined;
+                    // Flags 1: a WARNING; 2: with the server log's hint.
+                    _ = hook.call(hook.ptr, .notice, message, "22P07", 0, 0, 3, &empty) catch {};
+                },
+                .@"error" => {
+                    if (session.report) |report| _ = report.begin(error.TypeMismatch).message("{s}", .{message}).hint("{s}", .{hint}).state("22P07");
+                    return error.TypeMismatch;
+                },
+            }
+        }
+
+        /// currentRecord of a record cell, its fields as they are.
+        pub fn currentValue(cell: V.Cell, session: *const Session) Error!V.Cell {
+            if (cell != .record) return cell;
+            // Its type was never altered (compositeHistory reads a mask).
+            const oid = record_module.typeOid(cell.record.slice());
+            if (oid == types.record_oid or (compositeHistory(session, oid) == null and record_module.stampOf(cell.record.slice()).eql(originalStamp(oid)))) return cell;
+            var out: V.Text = .{};
+            const bytes = try currentRecord(cell.record.slice(), session, &out);
+            return if (bytes.ptr == out.slice().ptr) .{ .record = out } else cell;
+        }
+
+        /// currentRecord of a record cell; any other cell as it is. Its
+        /// record fields, and an array's records, are made current too, for
+        /// consumers that compare or hash them without the catalogue.
+        pub fn currentCell(cell: V.Cell, session: *const Session) Error!V.Cell {
+            if (cell == .array) {
+                const shape = V.Arrays.shape(cell.array.slice());
+                if (shape.element != .record) return cell;
+                try stack_guard.check();
+                var whole: V.Text = .{};
+                var writer = try V.Arrays.Writer.beginIn(&whole, &shape, spillRegion(session));
+                errdefer writer.discard();
+                var items = V.Arrays.Reader.init(cell.array.slice());
+                var element: V.Cell = undefined;
+                while (items.next(&element)) {
+                    writer.hold();
+                    const current = try currentCell(element, session);
+                    try writer.rejoin();
+                    try writer.append(&current);
+                }
+                try writer.finish(outOfLineLimit(session));
+                return .{ .array = whole };
+            }
+            if (cell != .record) return cell;
+            try stack_guard.check();
+            var out: V.Text = .{};
+            const bytes = try currentRecord(cell.record.slice(), session, &out);
+            var reader = V.Records.Reader.init(bytes);
+            var item: V.Records.Field = .{};
+            var nested = false;
+            while (reader.next(&item)) nested = nested or item.cell == .record or (item.cell == .array and types.elementData(item.data_type) == .record);
+            if (!nested) return if (bytes.ptr == out.slice().ptr) .{ .record = out } else cell;
+            var whole: V.Text = .{};
+            var builder = try recordBuilder(&whole, record_module.typeOid(bytes), session);
+            errdefer builder.discard();
+            reader = V.Records.Reader.init(bytes);
+            while (reader.next(&item)) {
+                builder.hold();
+                const field = try currentCell(item.cell, session);
+                try builder.rejoin();
+                try builder.append(item.data_type, item.typmod, &field);
+            }
+            try finishRecord(&builder, session);
+            return .{ .record = whole };
         }
 
         pub fn finishRecord(builder: *V.Records.Builder, session: *const Session) Error!void {

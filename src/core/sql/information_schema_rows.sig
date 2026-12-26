@@ -1135,7 +1135,7 @@ pub fn Rows(comptime config: types.Config) type {
                             const domain = self.columnDomain(column);
                             try self.columnRow(schema, table.name.slice(), .{
                                 .name = column.name.slice(),
-                                .position = index + 1,
+                                .position = S.columnNumber(table, index),
                                 .data_type = if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type,
                                 .typmod = column.typmod,
                                 .user_domain = if (domain) |o| .{ .schema = self.namespaceName(o.target), .name = o.name.slice() } else null,
@@ -1743,6 +1743,7 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn enabledRoles(self: *Self) Error!void {
                     if (self.hasRole(CO.bootstrap_role)) try self.add(&.{try static(CO.bootstrap_name)});
+                    for (CO.predefined_oids, CO.predefined_names) |oid, name| if (self.hasRole(oid)) try self.add(&.{try static(name)});
                     for (&self.objects().items) |*o| {
                         if (o.kind != .role or !O.visible(o, self.snap) or !self.hasRole(o.oid)) continue;
                         try self.add(&.{try self.text(o.name.slice())});
@@ -1750,6 +1751,14 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn applicableRoles(self: *Self, administrable: bool) Error!void {
+                    // The memberships initdb makes, and the database owner's
+                    // in pg_database_owner: none with ADMIN OPTION.
+                    if (!administrable) {
+                        const owner = self.objects().databaseOwner(self.snap);
+                        if (self.hasRole(owner)) try self.add(&.{ try self.text(self.roleName(owner)), try static("pg_database_owner"), try yesNo(false) });
+                        if (self.hasRole(CO.role_pg_monitor)) for (CO.monitor_members) |group|
+                            try self.add(&.{ try static("pg_monitor"), try self.text(CO.predefinedName(group).?), try yesNo(false) });
+                    }
                     for (&self.objects().items) |*o| {
                         if (o.kind != .member or !O.visible(o, self.snap) or !self.hasRole(o.grantee)) continue;
                         const admin = o.grant_flags & CO.member_admin != 0;
@@ -2804,7 +2813,7 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.columns[0..table.column_count], 1..) |*column, position| {
                             if (!self.seesColumn(table, position - 1)) continue;
                             const element = types.elementData(column.data_type) orelse continue;
-                            try self.elementRow(schema, table.name.slice(), "TABLE", position, element);
+                            try self.elementRow(schema, table.name.slice(), "TABLE", S.columnNumber(table, position - 1), element);
                         }
                     }
                     for (&self.objects().items) |*o| {
@@ -2897,7 +2906,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.seesColumns(table)) continue;
                         for (1..table.column_count + 1) |position| {
                             if (!self.seesColumn(table, position - 1)) continue;
-                            try self.dtdRow(self.namespaceName(table.namespace), table.name.slice(), "TABLE", position);
+                            try self.dtdRow(self.namespaceName(table.namespace), table.name.slice(), "TABLE", S.columnNumber(table, position - 1));
                         }
                     }
                     for (is_domains) |domain| try self.dtdRow("information_schema", IS.domainName(domain), "DOMAIN", 1);

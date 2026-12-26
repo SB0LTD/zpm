@@ -482,7 +482,7 @@ fn sameCatalog(a: *DB, b: *DB) !bool {
     for ([_][]const u8{
         "SELECT oid, relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
         "SELECT oid, relnatts FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
-        "SELECT indexrelid, indrelid, indkey FROM pg_index ORDER BY indexrelid",
+        "SELECT indexrelid, indrelid, indkey FROM pg_index WHERE indexrelid >= 16384 ORDER BY indexrelid",
         "SELECT seqrelid, seqtypid, seqstart FROM pg_sequence ORDER BY seqrelid",
         "SELECT seqincrement, seqmax, seqmin FROM pg_sequence ORDER BY seqrelid",
     }) |source| {
@@ -1085,9 +1085,9 @@ fn explicitPrimaryIdentity() !void {
     try check(fresh.oid_counter == alias + 1 - oid);
     try check(try integer(&fresh, create_alias) == alias);
     try check(try integer(&fresh, "SELECT oid FROM pg_class WHERE relname='a_pkey'") == alias);
-    try check(try integer(&fresh, "SELECT indexrelid FROM pg_index WHERE indisprimary") == alias);
+    try check(try integer(&fresh, "SELECT indexrelid FROM pg_index WHERE indisprimary AND indexrelid >= 16384") == alias);
     try check(try integer(&fresh, "SELECT conindid FROM pg_constraint WHERE contype='p'") == alias);
-    try fresh.execute("SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indisprimary", &result);
+    try fresh.execute("SELECT pg_get_indexdef(indexrelid, 1, false) FROM pg_index WHERE indisprimary AND indexrelid >= 16384", &result);
     try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "id"));
 
     forged = .{};
@@ -1169,7 +1169,84 @@ fn legacyDefaultIdentity() !void {
     try check(restored.next_default_oid == oid + 1);
 }
 
+const Wide = sql.Database(.{ .tables = 12, .columns = 6, .rows_per_table = 8, .work_rows = 1024, .name_bytes = 32, .text_bytes = 64, .integer_bits = 32, .routines = 8, .triggers = 8 });
+
+/// Statements whose records replay once refused (round 22): the server
+/// then could not reopen its own log. Each record applies to a replica
+/// that ends with the primary's catalogs.
+const replayed_statements = [_][]const u8{
+    // A trigger that goes with its function and with its table.
+    "CREATE SCHEMA s",
+    "CREATE TABLE s.g (a INT)",
+    "CREATE FUNCTION s.tf() RETURNS TRIGGER LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$",
+    "CREATE TRIGGER tr BEFORE INSERT ON s.g FOR EACH ROW EXECUTE FUNCTION s.tf()",
+    "COMMENT ON TRIGGER tr ON s.g IS 'x'",
+    "DROP SCHEMA s CASCADE",
+    // The key takes the unique index over.
+    "CREATE TABLE k (a INT NOT NULL, b INT)",
+    "INSERT INTO k VALUES (1, 1), (2, 2)",
+    "CREATE INDEX kb ON k (b)",
+    "CREATE UNIQUE INDEX ka ON k (a) INCLUDE (b)",
+    "ALTER TABLE k ADD PRIMARY KEY USING INDEX ka",
+    // The parent's key and index together.
+    "CREATE TABLE p (a INT PRIMARY KEY, b INT) PARTITION BY RANGE (a)",
+    "CREATE INDEX pb ON p (b)",
+    "CREATE TABLE p1 (a INT NOT NULL, b INT)",
+    "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10)",
+    "CREATE SCHEMA t",
+    "CREATE TABLE q (a INT) PARTITION BY RANGE (a)",
+    // Rows from before a NOT VALID constraint, written again.
+    "CREATE TABLE n (a INT, b INT)",
+    "INSERT INTO n VALUES (NULL, 1), (3, 3)",
+    "ALTER TABLE n ADD CONSTRAINT nn NOT NULL a NOT VALID",
+    "ALTER TABLE n ALTER COLUMN b TYPE BIGINT",
+    // security_invoker before security_barrier.
+    "CREATE VIEW v WITH (security_invoker = true, security_barrier = true) AS SELECT b FROM n",
+    "CREATE DOMAIN d AS INT CONSTRAINT dc CHECK (value > 0)",
+    "COMMENT ON CONSTRAINT dc ON DOMAIN d IS 'x'",
+    "DROP DOMAIN d",
+    "CREATE COLLATION cu (provider = builtin, locale = 'C.UTF-8')",
+};
+
+var wide_primary: Wide = .{};
+var wide_replica: Wide = .{};
+var wide_scratch: Wide.ReplayScratch = .{};
+var wide_result: Wide.Result = .{};
+var wide_other: Wide.Result = .{};
+var wide_record: [16384]u8 = undefined;
+
+fn replayedStatements() !void {
+    for (replayed_statements) |source| {
+        var used: usize = 0;
+        wide_primary.executeChanges(source, &wide_result, &wide_record, &used, null, null) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+            return err;
+        };
+        wide_replica.applyChangeRecord(wide_record[0..used], &wide_scratch) catch |err| {
+            std.debug.print("replay of {s}: {s}\n", .{ source, @errorName(err) });
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        "SELECT count(*) FROM pg_trigger",
+        "SELECT count(*) FROM pg_index WHERE indisprimary AND indrelid >= 16384",
+        "SELECT count(*) FROM pg_index",
+        "SELECT count(*) FROM pg_description WHERE objoid >= 16384",
+        "SELECT count(*) FROM n WHERE a IS NULL",
+        "SELECT count(*) FROM pg_collation",
+    }, [_]i64{ -1, 3, -1, 0, 1, -1 }) |source, expected| {
+        try wide_primary.execute(source, &wide_result);
+        try wide_replica.execute(source, &wide_other);
+        const value = wide_result.row(0)[0].integer;
+        if (value != wide_other.row(0)[0].integer or (expected >= 0 and value != expected))
+            std.debug.print("{s}: {d}, replica {d}\n", .{ source, value, wide_other.row(0)[0].integer });
+        try check(value == wide_other.row(0)[0].integer);
+        try check(expected < 0 or value == expected);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
+    try replayedStatements();
     try roundTrips();
     try constraintIdentityRoundTrip();
     try defaultIdentityRoundTrip();

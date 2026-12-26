@@ -15,7 +15,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 256, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 512, .routines = 40, .triggers = 12, .rules = 8, .routine_depth = 32, .nested_statements = 8, .work_rows = 256, .schemas = 6 });
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 256, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 512, .routines = 40, .triggers = 12, .rules = 8, .routine_depth = 32, .nested_statements = 8, .work_rows = 384, .schemas = 6 });
 
 var assertions: usize = 0;
 var db: DB = .{};

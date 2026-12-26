@@ -368,7 +368,14 @@ Open:
 - Detached reads (`ReadContext`) return stored large values, but build
   computed ones only when the caller's session sets `max_value_bytes` (and
   then in the context's own fixed value region).
-- Stored definition texts (defaults, CHECK and index expressions) are not
-  values: each keeps its own inline limit.
+- Stored definition texts (DEFAULT and generation expressions, CHECK
+  constraints, index expressions and predicates) longer than `text_bytes`
+  are kept in the value heap, up to 65535 bytes each (the change log's
+  length field). The table's definition owns them: installing a definition
+  copies its long texts, `markValues` visits them as roots, and replay
+  reserves their heap units before it applies the record. Partition key
+  expressions and EXCLUDE constraint elements keep the inline limit, and so
+  do the text constants (32 bytes together) of an index's compiled key
+  program, which a unique index over expressions needs.
 - One CALL that loops over large writes keeps one statement scratch.
 - Narrow rows and table definition format 10 (section 6).

@@ -577,6 +577,7 @@ pub fn Session(comptime DB: type) type {
                 error.InsufficientPrivilege => try writer.failure(1044, "42000", "Access denied for user to database 'ramsql'"),
                 error.RoleCannotLogin => try writer.failure(3118, "HY000", std.fmt.bufPrint(&message, "Access denied for user '{s}'. Account is locked.", .{name}) catch "Access denied. Account is locked."),
                 error.TooManyConnectionsForRole => try writer.failure(1203, "42000", std.fmt.bufPrint(&message, "User {s} already has more than 'max_user_connections' active connections", .{name}) catch "too many connections for role"),
+                error.DatabaseConnectionsDisabled, error.TooManyConnectionsForDatabase => try writer.failure(1040, "08004", "Too many connections"),
                 else => try denied(writer),
             }
         }

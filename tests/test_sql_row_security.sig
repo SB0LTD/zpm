@@ -10,7 +10,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 32, .result_rows = 128, .work_rows = 128, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .schemas = 6, .sequences = 6, .expr_nodes = 2048, .relations = 8, .subqueries = 32, .ctes = 8, .routines = 16, .triggers = 8, .rules = 8, .catalog_objects = 96 });
+const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 32, .result_rows = 128, .work_rows = 256, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .schemas = 6, .sequences = 6, .expr_nodes = 2048, .relations = 8, .subqueries = 32, .ctes = 8, .routines = 16, .triggers = 8, .rules = 8, .catalog_objects = 96 });
 
 var assertions: usize = 0;
 var db: DB = .{};

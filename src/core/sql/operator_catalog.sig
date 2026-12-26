@@ -2,7 +2,7 @@
 //! SQL binding and evaluation remain in binder.sig and expr.sig. Every
 //! published signature is executed against native PostgreSQL by the stock
 //! tooling qualification. This table excludes unimplemented signatures
-//! and PostgreSQL's polymorphic pseudo-type entries.
+//! and PostgreSQL's polymorphic pseudo-type entries but anyarray's.
 pub const Operator = struct {
     oid: u32,
     name: []const u8,
@@ -452,12 +452,26 @@ pub const operators = [_]Operator{
     .{ .oid = 3965, .name = "->>", .left = 114, .right = 23, .result = 25, .function_oid = 3950, .function_name = "json_array_element_text" },
     .{ .oid = 4012, .name = "@?", .left = 3802, .right = 4072, .result = 16, .function_oid = 4010, .function_name = "jsonb_path_exists_opr" },
     .{ .oid = 4013, .name = "@@", .left = 3802, .right = 4072, .result = 16, .function_oid = 4011, .function_name = "jsonb_path_match_opr" },
+    // The operators of every array type, over anyarray; the rows from
+    // `concrete` on are no candidates for a call's operand types.
+    .{ .oid = 1070, .name = "=", .left = 2277, .right = 2277, .result = 16, .function_oid = 744, .function_name = "array_eq", .commutator = 1070, .negator = 1071 },
+    .{ .oid = 1071, .name = "<>", .left = 2277, .right = 2277, .result = 16, .function_oid = 390, .function_name = "array_ne", .commutator = 1071, .negator = 1070 },
+    .{ .oid = 1072, .name = "<", .left = 2277, .right = 2277, .result = 16, .function_oid = 391, .function_name = "array_lt", .commutator = 1073, .negator = 1075 },
+    .{ .oid = 1073, .name = ">", .left = 2277, .right = 2277, .result = 16, .function_oid = 392, .function_name = "array_gt", .commutator = 1072, .negator = 1074 },
+    .{ .oid = 1074, .name = "<=", .left = 2277, .right = 2277, .result = 16, .function_oid = 393, .function_name = "array_le", .commutator = 1075, .negator = 1073 },
+    .{ .oid = 1075, .name = ">=", .left = 2277, .right = 2277, .result = 16, .function_oid = 396, .function_name = "array_ge", .commutator = 1074, .negator = 1072 },
+    .{ .oid = 2750, .name = "&&", .left = 2277, .right = 2277, .result = 16, .function_oid = 2747, .function_name = "arrayoverlap", .commutator = 2750 },
+    .{ .oid = 2751, .name = "@>", .left = 2277, .right = 2277, .result = 16, .function_oid = 2748, .function_name = "arraycontains", .commutator = 2752 },
+    .{ .oid = 2752, .name = "<@", .left = 2277, .right = 2277, .result = 16, .function_oid = 2749, .function_name = "arraycontained", .commutator = 2751 },
 };
+
+/// How many of `operators` take the types they name.
+pub const concrete = operators.len - 9;
 
 /// One metadata row per implementation even when multiple operators share
 /// the function. Resolve duplicates at compile time.
 pub const functions = blk: {
-    @setEvalBranchQuota(500000);
+    @setEvalBranchQuota(700000);
     var list: [operators.len]Operator = undefined;
     var count: usize = 0;
     for (operators) |operator| {

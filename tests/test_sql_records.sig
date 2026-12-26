@@ -14,7 +14,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 24, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 2048, .routines = 64, .triggers = 2, .rules = 1, .casts = 4,
-    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 96 });
+    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 640, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 96 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -512,13 +512,15 @@ fn nestedCorruption() !void {
     const head = [_]u8{49} ++ le32(wrap) ++ [_]u8{2} ++ le32(inner);
     const at = find(bytes[0..used], &head) orelse return error.RecordTagMissing;
     const typmod = at + head.len;
-    const nested = typmod + 4;
+    const stamp = typmod + 4;
+    const nested = stamp + 6;
     // The field's typmod must be its composite type.
     bytes[typmod..][0..4].* = le32(0xffffffff);
     try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
     bytes[typmod..][0..4].* = le32(inner);
-    // The nested record must be of the field's type.
-    try check(bytes[nested] == 57);
+    // The nested record (after its version, tag 58) must be of the
+    // field's type.
+    try check(bytes[at - 6] == 58 and bytes[stamp] == 58 and bytes[nested] == 57);
     bytes[nested + 1 ..][0..4].* = le32(wrap);
     try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
     bytes[nested + 1 ..][0..4].* = le32(inner);
@@ -701,8 +703,9 @@ fn arrayCorruption() !void {
     const used = try captured("INSERT INTO arr_ta VALUES (20, ARRAY[ROW(5,'e')::arr_pt])", &bytes);
     const head = [_]u8{21} ++ le32(2249) ++ [_]u8{1} ++ le32(1) ++ le32(1);
     const at = find(bytes[0..used], &head) orelse return error.RecordTagMissing;
-    const first = at + head.len;
-    try check(bytes[first] == 57);
+    // Its version (tag 58) comes first.
+    const first = at + head.len + 6;
+    try check(bytes[first - 6] == 58 and bytes[first] == 57);
     // The element's composite type must be the column's.
     const kept = bytes[first + 1 ..][0..4].*;
     bytes[first + 1 ..][0..4].* = le32(2249);
@@ -769,10 +772,10 @@ fn alterTypes() !void {
     try run("CREATE TABLE att(id INT, v at1)");
     try run("INSERT INTO att VALUES (1, ROW(1,2.5,3,'b'))");
     try fails("ALTER TYPE at1 ALTER ATTRIBUTE b TYPE TEXT", error.UnsupportedStatement);
-    // PostgreSQL adds / drops the attribute and reshapes the stored value;
-    // here a stored type keeps its fields (0A000).
-    try fails("ALTER TYPE at1 ADD ATTRIBUTE e INT", error.UnsupportedStatement);
-    try fails("ALTER TYPE at1 DROP ATTRIBUTE a", error.UnsupportedStatement);
+    // Stored values are read with the attributes the type has now.
+    try run("ALTER TYPE at1 ADD ATTRIBUTE e INT");
+    try expect("SELECT v FROM att", "(1,2.50,3,b,)");
+    try run("ALTER TYPE at1 DROP ATTRIBUTE a");
     try run("ALTER TYPE at1 RENAME ATTRIBUTE b TO bb");
     try expect("SELECT (v).bb FROM att", "b");
     try run("ALTER TYPE at1 RENAME TO at2");
@@ -786,7 +789,7 @@ fn alterTypes() !void {
     try run("ALTER TYPE at2 SET SCHEMA ats");
     try expect("SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname", "_at2|t;at2|t");
     try expect("SELECT pg_typeof(v) FROM att", "ats.at2");
-    try expect("SELECT v FROM att", "(1,2.50,3,b)");
+    try expect("SELECT v FROM att", "(1,2.50,b,)");
     try run("CREATE TYPE at4 AS (q INT)");
     try run("CREATE FUNCTION at4f(a at4) RETURNS INT LANGUAGE SQL AS $$SELECT a.q$$");
     try run("ALTER TYPE at4 ADD ATTRIBUTE r INT");

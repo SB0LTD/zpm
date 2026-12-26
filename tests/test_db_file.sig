@@ -53,6 +53,50 @@ fn testStreamFile(pid: u32) !void {
     try check(std.mem.eql(u8, buffer[0..try read], "a\x00b\xff"));
 }
 
+/// Entries of a directory and the status of a path (pg_ls_dir and
+/// pg_stat_file read the server's files through them).
+fn testDirectory(pid: u32) !void {
+    var name: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&name, "sig-out/db-file-contract-{d}.listed", .{pid});
+    var seed = try disk.File.createExclusive(path);
+    defer disk.remove(path) catch {};
+    defer seed.close();
+    try seed.appendAll("twelve bytes");
+    seed.close();
+
+    const file = try disk.pathStatus(path);
+    try check(file.regular and !file.directory and file.size == 12);
+    // Written just now: later than 2020 in any case.
+    try check(file.modified_us.? > 1577836800 * 1000000 and file.accessed_us != null);
+    try check((file.changed_us == null) == (builtin.os.tag == .windows) and (file.created_us == null) == (builtin.os.tag != .windows));
+    const parent = try disk.pathStatus("sig-out");
+    try check(parent.directory and !parent.regular);
+    if (disk.pathStatus("sig-out/no such file")) |_| return error.MissingFileFound else |err| try check(err == error.FileNotFound);
+
+    const Walk = struct {
+        wanted: []const u8,
+        found: usize = 0,
+        dots: usize = 0,
+        seen: usize = 0,
+        limit: usize = std.math.maxInt(usize),
+        fn each(self: *@This(), entry: []const u8) anyerror!bool {
+            self.seen += 1;
+            if (std.mem.eql(u8, entry, self.wanted)) self.found += 1;
+            if (std.mem.eql(u8, entry, ".") or std.mem.eql(u8, entry, "..")) self.dots += 1;
+            return self.seen < self.limit;
+        }
+    };
+    var walk: Walk = .{ .wanted = path["sig-out/".len..] };
+    try disk.listDirectory("sig-out", &walk, &Walk.each);
+    try check(walk.found == 1 and walk.dots == 2);
+    // The visitor ends the listing.
+    walk = .{ .wanted = "", .limit = 1 };
+    try disk.listDirectory("sig-out/", &walk, &Walk.each);
+    try check(walk.seen == 1);
+    if (disk.listDirectory("sig-out/no such directory", &walk, &Walk.each)) |_| return error.MissingDirectoryListed else |err| try check(err == error.FileNotFound);
+    if (disk.listDirectory(path, &walk, &Walk.each)) |_| return error.FileListedAsDirectory else |err| try check(err == error.NotRegularFile);
+}
+
 fn testWriterLock(pid: u32, first_generation: []const u8, manifest: []const u8, temporary: []const u8) !void {
     var lock_buffer: [256]u8 = undefined;
     const lock_path = try std.fmt.bufPrint(&lock_buffer, "sig-out/db-file-contract-{d}.writer-lock", .{pid});
@@ -180,6 +224,7 @@ fn testReserveAhead(pid: u32) !void {
 pub fn main(init: std.process.Init) !void {
     const pid: u32 = if (builtin.os.tag == .windows) Win.GetCurrentProcessId() else if (builtin.os.tag == .macos) @intCast(std.c.getpid()) else @intCast(std.os.linux.getpid());
     try testStreamFile(pid);
+    try testDirectory(pid);
     try testReserveAhead(pid);
     var path_buffer: [256]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "sig-out/db-file-contract-{d}.wal", .{pid});

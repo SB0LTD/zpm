@@ -71,10 +71,26 @@ fn same(got: []const u8, wanted: []const u8) !void {
     try check(std.mem.eql(u8, got, wanted));
 }
 
+/// A server connection parses its statement before the writer section, in
+/// its own pool (Database.preparse): the second pass runs every statement
+/// of this suite that way, so a nested statement must leave that pool as
+/// it found it too.
+var parsed_ahead = false;
+var ahead_pool: DB.Preparsed = .{};
+var ahead_taken: usize = 0;
+
+fn ahead(target: *DB, source: []const u8) void {
+    if (!parsed_ahead) return;
+    if (target.preparsed[0] == null and ahead_pool.source.len != 0) ahead_taken += 1;
+    DB.preparse(&ahead_pool, source, target.parseOptions());
+    target.preparsed[0] = if (ahead_pool.ready) &ahead_pool else null;
+}
+
 fn query(target: *DB, source: []const u8) ![]const u8 {
     const result = &result_slot;
     result.* = .{};
     result.bindValueMemory(&query_values);
+    ahead(target, source);
     target.execute(source, result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -93,6 +109,7 @@ fn replicate(source: []const u8) !*DB.Result {
     result.* = .{};
     result.bindValueMemory(&query_values);
     var used: usize = 0;
+    ahead(&db, source);
     db.executeChanges(source, result, &record, &used, null, null) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -129,6 +146,7 @@ fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: [
     const result = &other_slot;
     result.* = .{};
     var used: usize = 0;
+    ahead(&db, source);
     if (db.executeChanges(source, result, &record, &used, null, null)) |_| {
         std.debug.print("accepted: {s}\n", .{source});
         return error.InvalidStatementAccepted;
@@ -148,6 +166,7 @@ fn rejectsDetail(source: []const u8, wanted: anyerror, detail: []const u8, probe
     const result = &other_slot;
     result.* = .{};
     var used: usize = 0;
+    ahead(&db, source);
     if (db.executeChanges(source, result, &record, &used, null, null)) |_| {
         std.debug.print("accepted: {s}\n", .{source});
         return error.InvalidStatementAccepted;
@@ -169,6 +188,7 @@ fn fails(source: []const u8, wanted: anyerror) !void {
 fn statement(slot: u16, source: []const u8) !void {
     const result = &other_slot;
     result.* = .{};
+    ahead(&db, source);
     db.statement(slot, source, result, .{}) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -178,6 +198,7 @@ fn statement(slot: u16, source: []const u8) !void {
 fn rows(slot: u16, source: []const u8) ![]const u8 {
     const result = &other_slot;
     result.* = .{};
+    ahead(&db, source);
     db.statement(slot, source, result, .{}) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -188,6 +209,7 @@ fn rows(slot: u16, source: []const u8) ![]const u8 {
 fn statementFails(slot: u16, source: []const u8, wanted: anyerror) !void {
     const result = &other_slot;
     result.* = .{};
+    ahead(&db, source);
     if (db.statement(slot, source, result, .{})) |_| {
         std.debug.print("accepted: {s}\n", .{source});
         return error.InvalidStatementAccepted;
@@ -238,6 +260,7 @@ fn sameState(probes: []const []const u8) !void {
 }
 
 fn reset() void {
+    ahead_pool.source = "";
     db = .{};
     replica = .{};
 }
@@ -872,19 +895,44 @@ fn capturedValues() !void {
     try idle();
 }
 
+/// SQL functions called from a statement parsed ahead: its nodes are read
+/// again after each nested statement.
+fn functionsAhead() !void {
+    reset();
+    try run("CREATE TABLE t (a INT)");
+    try run("INSERT INTO t SELECT generate_series(0, 19)");
+    try run("CREATE FUNCTION f(INT) RETURNS INT LANGUAGE plpgsql STABLE AS $$BEGIN RETURN (SELECT count(*) FROM t) * 0 + $1; END$$");
+    try run("CREATE FUNCTION w(INT) RETURNS INT LANGUAGE sql STABLE AS $$SELECT f($1) + 0 FROM t LIMIT 1$$");
+    for (0..3) |_| {
+        try expect("SELECT count(*) FROM t WHERE a < f(1) + 5", "6");
+        try expect("SELECT w(1) + 5, 'after'", "6|after");
+        try completes("UPDATE t SET a = a + f(0) WHERE a < w(1) + 5", .update, 6);
+    }
+    // ADD COLUMN reads its default's nodes.
+    try run("ALTER TABLE t ADD COLUMN b INT DEFAULT NULL");
+    try expect("SELECT count(*), count(b) FROM t", "20|0");
+    try sameState(&.{"SELECT * FROM t ORDER BY a"});
+    try idle();
+}
+
 pub fn main() !void {
-    try triggerStatements();
-    try functionStatements();
-    try nestingLimits();
-    try parkedStatements();
-    try isolationSnapshots();
-    try workAndCapacity();
-    try triggerArguments();
-    try insteadOfTriggers();
-    try updatableViews();
-    try ruleActions();
-    try ruleRecords();
-    try routineRows();
-    try capturedValues();
+    for ([_]bool{ false, true }) |mode| {
+        parsed_ahead = mode;
+        try functionsAhead();
+        try triggerStatements();
+        try functionStatements();
+        try nestingLimits();
+        try parkedStatements();
+        try isolationSnapshots();
+        try workAndCapacity();
+        try triggerArguments();
+        try insteadOfTriggers();
+        try updatableViews();
+        try ruleActions();
+        try ruleRecords();
+        try routineRows();
+        try capturedValues();
+    }
+    try check(ahead_taken > 100);
     std.debug.print("nested statements: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
