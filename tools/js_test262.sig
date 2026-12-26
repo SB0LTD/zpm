@@ -112,7 +112,7 @@ fn add(path: []const u8, m: *Object) Error!u32 {
 fn module(path: []const u8) Error!*Object {
     for (names.slice(), 0..) |n, i| if (std.mem.eql(u8, n, path)) return js.object.itemsOf(vm.extra_roots[place].asObj())[i].asObj();
     const src = read(&mem, path) catch return vm.throw(.TypeError, "No such module: {s}", .{path[path.len -| 200..]});
-    const m = try js.module.compile(&vm, src, path, 1, false);
+    const m = try js.module.compile(&vm, src, path, 1, .js);
     const i = try add(path, m);
     // (one that lacks a part is not found again)
     errdefer names.items[i] = "";
@@ -178,7 +178,7 @@ fn go(t: Test, src: []const u8) Error!void {
     }
     phase = .parse;
     if (std.mem.eql(u8, t.how, "module")) {
-        const m = try js.module.compile(&vm, src, t.path, 1, false);
+        const m = try js.module.compile(&vm, src, t.path, 1, .js);
         phase = .resolution;
         _ = try add(t.path, m);
         try gather(m, t.path);
