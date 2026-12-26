@@ -102,7 +102,11 @@ pub fn Mvcc(comptime config: types.Config) type {
         /// `event_when`: whether the WHEN condition of trigger slot
         /// `new` / 2 held (bit 0 of `new`) for the row write at index `old`
         /// when its event was queued; no data, never logged.
-        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role, event_when };
+        /// `alter_settings`: the settings of table slot `table` changed in
+        /// place; `new` is the key of the list before (Database.undoSettings).
+        /// `validate_constraint`: constraint number `old` of table slot
+        /// `table` was validated in place.
+        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role, event_when, alter_settings, validate_constraint };
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices. It is 16 bits once tables or
@@ -485,6 +489,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                     },
                     .object_delete => db.catalog_objects.undoDelete(entry.old),
                     .event_role, .event_when => {},
+                    .alter_settings => if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.undoSettings(entry.new, db.tables[entry.table].oid),
+                    .validate_constraint => db.tables[entry.table].constraints[entry.old].not_valid = true,
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.rollback(&.{pages.changeFromVersions(entry.old, entry.new)});
@@ -633,7 +639,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                     .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
-                    .event_role, .event_when => {},
+                    .event_role, .event_when, .validate_constraint => {},
+                    .alter_settings => if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.keepSettings(entry.new),
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.publish(&.{pages.changeFromVersions(entry.old, entry.new)}, csn);

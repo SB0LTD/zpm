@@ -1213,6 +1213,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// CREATE INDEX / REINDEX CONCURRENTLY: a failed build leaves
             /// the index behind, invalid.
             concurrently: bool = false,
+            /// DETACH PARTITION ... CONCURRENTLY of a list or range
+            /// partition: the partition constraint stays as a CHECK.
+            detached_check: bool = false,
             /// DROP TABLE ... CASCADE taking this table's foreign keys to
             /// it along: the relation that goes (0 for a statement's own
             /// ALTER). Its keys' queued checks go with them.
@@ -1256,13 +1259,29 @@ pub fn Binder(comptime config: types.Config) type {
             family_type: bool = false,
             /// extras.reloptions holds the table's settings list after the
             /// statement (rel_settings.sig): the engine records it.
-            settings: bool = false,
+            settings: Settings = .{},
             /// ALTER INDEX ... RENAME of a constraint's index: a non-owner
             /// is told the index's name (RangeVarCallbackForAlterRelation).
             index_rename: bool = false,
             /// ALTER INDEX parent ATTACH PARTITION child: the child and
             /// parent index OIDs; the table is left as it is (round 7).
             attach_index: ?[2]u32 = null,
+
+            pub const Settings = packed struct(u8) {
+                /// The settings list is recorded.
+                recorded: bool = false,
+                /// The statement changes no row and no column: it is done on
+                /// the table itself under SHARE UPDATE EXCLUSIVE
+                /// (Database.alterInPlace), not on a copy of it.
+                in_place: bool = false,
+                /// CLUSTER ON: the index is locked too.
+                cluster_index: bool = false,
+                /// SET / RESET (...): the TOAST table is locked too.
+                toast: bool = false,
+                /// VALIDATE CONSTRAINT of CHECKs and foreign keys.
+                validate: bool = false,
+                _: u3 = 0,
+            };
         };
 
         /// Storage of one Bound.create_table or Bound.alter_table.
@@ -1340,7 +1359,12 @@ pub fn Binder(comptime config: types.Config) type {
             row_routine_count: usize = 0,
             /// A FROM item of the query has a column alias list (which
             /// names its columns by position).
-            aliased: bool = false };
+            aliased: bool = false,
+            /// Set: whether the query selects attribute `attribute` of
+            /// composite type `row_type` (DROP ATTRIBUTE's dependents).
+            row_type: u32 = 0,
+            attribute: usize = 0,
+            attribute_used: bool = false };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -10748,6 +10772,15 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// Binds the context's source, one stored expression of table
+        /// `table` (a CHECK, a DEFAULT, a generation expression), only for
+        /// what its nodes name.
+        pub fn bindTableExpression(context: *const Context, table: usize) Error!void {
+            const id = try P.parseExpression(context.source, context.pool);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
+        }
+
         /// The first reference to a system column (not tableoid, not
         /// shadowed by a user column) in a CHECK expression.
         fn checkSystemColumn(sub: *const Context, id: u16, entry: anytype) ?u16 {
@@ -15655,7 +15688,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
             @memcpy(out.extras.reloptions.bytes[0..final.len], final);
             out.extras.reloptions.len = @intCast(final.len);
-            out.settings = true;
+            out.settings = .{ .recorded = true };
         }
 
         /// parse_int (guc.c) without units: an integer in base 10, 16
@@ -31430,18 +31463,18 @@ pub fn Binder(comptime config: types.Config) type {
                         // An inheritance parent or child, or a partition,
                         // takes a key of its own; a partitioned table with
                         // partitions would need one in each. Other actions
-                        // of the statement apply in order (ATController),
-                        // a column type change aside.
+                        // of the statement apply in order (ATController); a
+                        // column type change gives the key's column its new
+                        // type, whichever of the two is written first.
                         // A keyless table's first key (the late primary-key
                         // rewrite) keeps its other constraints but CHECK and
                         // FOREIGN KEY: NOT NULL, default and column changes
                         // go with it (the replay maps the key's columns).
                         var retyped = false;
                         for (context.pool.actionsOf(alter.actions)) |*other| retyped = retyped or switch (other.*) {
-                            .alter_type => true,
                             .add_constraint => |other_index| other_index != constraint_index and !S.keyed(entry) and
                                 alter.constraints[other_index].kind != .check and alter.constraints[other_index].kind != .foreign,
-                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default, .add_column, .drop_column => false,
+                            .set_not_null, .drop_not_null, .add_not_null, .set_default, .drop_default, .add_column, .drop_column, .alter_type => false,
                             // DROP CONSTRAINT of a NOT NULL (column-level).
                             .drop_constraint => |*drop| !S.keyed(entry) and notNullColumn(entry.name, entry.columns[0..entry.column_count], toName(context, drop.name).slice()) == null,
                             else => !S.keyed(entry),
@@ -31978,6 +32011,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.name.slice(), out.columns[0..out.count]);
             if (context.family_target == null) try bindSettings(context, alter, entry, out);
+            if (validatesInPlace(context, alter, entry, out)) out.settings = .{ .in_place = true, .validate = true };
             return;
         }
 
@@ -32218,7 +32252,43 @@ pub fn Binder(comptime config: types.Config) type {
             if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
             @memcpy(out.extras.reloptions.bytes[0..final.len], final);
             out.extras.reloptions.len = @intCast(final.len);
-            out.settings = true;
+            out.settings = settingsLock(context, alter, current, final);
+        }
+
+        /// Whether the settings `alter` writes need only PostgreSQL's SHARE
+        /// UPDATE EXCLUSIVE (AlterTableGetLockLevel): CLUSTER ON, SET WITHOUT
+        /// CLUSTER, storage parameters and a column's n_distinct. No scan,
+        /// key check or write reads any of them; ANALYZE, CLUSTER and the
+        /// planner's estimates do, so concurrent readers and writers get the
+        /// same rows with the old list and the new. Not so:
+        /// - a new fillfactor: ctid is computed from it
+        ///   (Storage.heapTuplesPerPage), so a transaction that read a ctid
+        ///   would find another row there. It keeps ACCESS EXCLUSIVE.
+        /// - user_catalog_table: ACCESS EXCLUSIVE in PostgreSQL too.
+        fn settingsLock(context: *const Context, alter: *const Ast.AlterTable, before: []const u8, after: []const u8) AlterTable.Settings {
+            var out: AlterTable.Settings = .{ .recorded = true, .in_place = true };
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .cluster_on => out.cluster_index = true,
+                .without_cluster, .column_settings => {},
+                .table_options => |options| {
+                    out.toast = true;
+                    for (alter.options[options.first..][0..options.count]) |*option| {
+                        if (option.space == null and types.same(toName(context, option.name).slice(), "user_catalog_table")) return .{ .recorded = true };
+                    }
+                },
+                else => return .{ .recorded = true },
+            };
+            if (RS.fillfactor(before) != RS.fillfactor(after)) return .{ .recorded = true };
+            return out;
+        }
+
+        /// VALIDATE CONSTRAINT alone, of CHECKs and foreign keys of a plain
+        /// table outside every family: Database.validateInPlace.
+        fn validatesInPlace(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table, out: *const AlterTable) bool {
+            if (context.family_target != null or entry.relkind != 'r' or entry.parent != 0) return false;
+            for (context.pool.actionsOf(alter.actions)) |*action| if (action.* != .validate_constraint) return false;
+            for (out.check_not_null[0..out.count]) |flagged| if (flagged) return false;
+            return !hasChildren(context, entry.oid);
         }
 
         /// SET LOGGED needs every table its foreign keys reference to be
@@ -33619,7 +33689,45 @@ pub fn Binder(comptime config: types.Config) type {
                 constraint.inherited = false;
             }
             out.partition_parent = parent_index;
+            // A hash partition's constraint would name the partitioned
+            // table, which may be dropped later (ATExecDetachPartition).
+            out.detached_check = detach.concurrently and parent.partition.strategy != .hash;
             return;
+        }
+
+        /// PartConstraintImpliedByRelConstraint: whether the validated
+        /// CHECKs and NOT NULLs of table `index` prove `text`, its partition
+        /// constraint. The proof is impliesTerm's, conjunct by conjunct;
+        /// where PostgreSQL proves more, the table gets a CHECK its others
+        /// make redundant, never a missing one.
+        pub fn checksImply(context: *const Context, index: usize, text: []const u8) Error!bool {
+            const entry = &context.tables[index];
+            const root = try bindCheckText(context, text, index);
+            var parts: [index_conjuncts]u16 = undefined;
+            const count = collectConjuncts(context, root, &parts);
+            if (count == 0 or count == parts.len) return false;
+            var proven: [index_conjuncts]bool = @splat(false);
+            for (parts[0..count], proven[0..count]) |part, *known| {
+                const n = context.node(part);
+                if (n.kind != .test_op or n.test_kind != .is_not_null) continue;
+                const column = indexedColumn(context, n.a) orelse continue;
+                if (column < entry.column_count) known.* = entry.columns[column].not_null and !entry.columns[column].not_null_state.invalid;
+            }
+            for (entry.constraints[0..entry.constraint_count]) |*constraint| {
+                if (constraint.kind != .check or constraint.not_valid or constraint.not_enforced) continue;
+                const own = constraint.expression.slice();
+                var terms: [index_conjuncts]u16 = undefined;
+                const have = collectConjuncts(context, try bindCheckText(context, own, index), &terms);
+                for (parts[0..count], proven[0..count]) |part, *known| {
+                    if (known.*) continue;
+                    for (terms[0..have]) |term| if (impliesTerm(context, term, part) or samePredicate(context, own, term, text, part, 0)) {
+                        known.* = true;
+                        break;
+                    };
+                }
+            }
+            for (proven[0..count]) |known| if (!known) return false;
+            return true;
         }
 
         /// CloneFkReferencing: each foreign key of the parent is attached

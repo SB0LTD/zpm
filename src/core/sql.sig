@@ -6186,7 +6186,9 @@ pub fn Database(comptime config: Config) type {
                 try envelope.addLock(.{ .table_oid = table.oid, .rowid = 0, .mode = mode });
             }
             for (&self.locks.rows) |*lock| {
-                if (!lock.used) continue;
+                // An index's lock (lockIndex) names no row to lock again;
+                // its table's lock, recorded above, stands for it.
+                if (!lock.used or lock.rowid & index_lock_tag != 0) continue;
                 for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
                     try envelope.addLock(.{ .table_oid = self.tables[lock.table].oid, .rowid = lock.rowid, .mode = @intFromEnum(holder.mode) });
                     break;
@@ -7826,6 +7828,12 @@ pub fn Database(comptime config: Config) type {
                         try self.attachIndex(slot, pair[0], pair[1], snap);
                         break :blk 0;
                     }
+                    // A table this transaction created or rewrote is its
+                    // own already: VALIDATE CONSTRAINT works on a copy.
+                    if (definition.settings.in_place and !(definition.settings.validate and self.tables[definition.table].pending_create)) {
+                        try self.alterInPlace(slot, definition, snap);
+                        break :blk 0;
+                    }
                     const altered_oid = self.tables[definition.table].oid;
                     // DROP INDEX in the partitioned index hierarchy.
                     var attached_drops: [64]u32 = undefined;
@@ -7835,7 +7843,7 @@ pub fn Database(comptime config: Config) type {
                         try self.detachForeignKeyRefs(definition.table, snap);
                         try self.detachTriggerStates(slot, definition.table, snap);
                     }
-                    if (definition.settings) try self.alterAccessMethod(definition, snap);
+                    if (definition.settings.recorded) try self.alterAccessMethod(definition, snap);
                     self.alterTable(slot, definition, snap) catch |err| return if (definition.concurrently) self.keepInvalidIndex(slot, definition, null, err) else err;
                     for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     // CREATE INDEX: the partitions that kept an equivalent
@@ -7852,11 +7860,15 @@ pub fn Database(comptime config: Config) type {
                         } else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
                     }
                     try self.syncForeignKeyClones(slot, snap, !definition.attach and definition.partition_parent != null);
+                    if (definition.detached_check) try self.addDetachedCheck(slot, definition.table, snap);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
                     try self.lockTable(slot, options.table, .share_update_exclusive);
                     if (options.validation) |err| return err;
+                    // PostgreSQL's pg_attribute / pg_index update gives the
+                    // transaction its xid.
+                    self.txs[slot].xid_assigned = true;
                     if (options.with.options.len != 0) try self.setIndexOptions(slot, options.index, &options.with, options.reset, snap) else if (options.index != 0) try self.setIndexTarget(slot, options.index, options.column, options.value, snap);
                     break :blk 0;
                 },
@@ -15059,7 +15071,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.typeNameOccupied(destination, old.name.slice(), latest) or self.typeNameOccupied(destination, old.arrayName(), latest)) return error.DuplicateObject;
                     next.target = destination;
                 },
-                .attributes => try self.alterAttributes(source, change, &next, snap),
+                .attributes => try self.alterAttributes(slot, source, change, &next, snap),
                 .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
             // The typed tables of the type, before it changes (CASCADE
@@ -15139,32 +15151,251 @@ pub fn Database(comptime config: Config) type {
                             try appendQuoted(&text, &used, objectName(source, action.new_name).slice());
                         },
                     }
-                    const generated = text[0..used];
-                    const pool = self.workspace.pool();
-                    const mark = poolMark(pool);
-                    defer poolRestore(pool, mark);
-                    const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
-                    var statement_copy = top.command;
-                    var context = self.bindContext(generated, .standard, step);
-                    context.typed_recursion = true;
-                    const ddl_mark = self.ddl.len;
-                    defer self.ddl.len = ddl_mark;
-                    var bound: B.Bound = undefined;
-                    B.bindInto(&context, &statement_copy, &bound) catch |err| {
-                        self.pending_notices.sortByGroup();
-                        self.flushPendingNotices();
-                        return err;
-                    };
-                    self.pending_notices.sortByGroup();
-                    self.flushPendingNotices();
-                    if (bound == .noop) continue;
-                    if (bound != .alter_table) return error.UnsupportedStatement;
-                    try self.checkPrivileges(&bound, step);
-                    const definition = bound.alter_table;
-                    try self.alterTable(slot, definition, step);
-                    if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+                    try self.runGeneratedAlter(slot, text[0..used], true, step);
                 }
             };
+        }
+
+        /// DetachAddConstraintIfNeeded: a partition detached CONCURRENTLY
+        /// keeps its partition constraint as a CHECK of its own (and of its
+        /// partitions), unless its constraints imply it. `partition` is the
+        /// slot of its version before the detach, which `snap` sees.
+        noinline fn addDetachedCheck(self: *Self, slot: u16, partition: usize, snap: Snapshot) Error!void {
+            var expression: [4096]u8 = undefined;
+            const length = (try self.partitionQual(partition, snap, &expression)) orelse return;
+            const step = self.routineSnapshot(slot, true);
+            const at = self.visibleTableSlot(self.tables[partition].oid, step) orelse return;
+            {
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                const context = self.bindContext("", .standard, step);
+                if (try B.checksImply(&context, at, expression[0..length])) return;
+            }
+            const table = &self.tables[at];
+            var text: [4096 + 4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+            var used: usize = 0;
+            try appendText(&text, &used, "ALTER TABLE ");
+            try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+            try appendText(&text, &used, ".");
+            try appendQuoted(&text, &used, table.name.slice());
+            try appendText(&text, &used, " ADD CHECK (");
+            try appendText(&text, &used, expression[0..length]);
+            try appendText(&text, &used, ")");
+            try self.runGeneratedAlter(slot, text[0..used], false, step);
+        }
+
+        /// Runs an action of ALTER TABLE this statement wrote itself
+        /// (`typed`: on a typed table of the type it alters, which takes
+        /// ALTER's own privileges; what follows from a change of another
+        /// object needs none on the table).
+        noinline fn runGeneratedAlter(self: *Self, slot: u16, generated: []const u8, typed: bool, step: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var context = self.bindContext(generated, .standard, step);
+            context.typed_recursion = typed;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                self.pending_notices.sortByGroup();
+                self.flushPendingNotices();
+                return err;
+            };
+            self.pending_notices.sortByGroup();
+            self.flushPendingNotices();
+            if (bound == .noop) return;
+            if (bound != .alter_table) return error.UnsupportedStatement;
+            if (typed) try self.checkPrivileges(&bound, step);
+            const definition = bound.alter_table;
+            try self.alterTable(slot, definition, step);
+            if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+        }
+
+        /// An object whose stored expression selects one attribute of a
+        /// composite type: its pg_depend entry on that column
+        /// (recordDependencyOnExpr over the expression's FieldSelects).
+        const AttributeDependent = struct {
+            kind: enum { domain_constraint, check, default, generated, view },
+            /// The object's OID: reportDependentObjects' order.
+            oid: u32,
+            /// The table's OID (check, default, generated, view).
+            relation: u32 = 0,
+            /// The column (default, generated).
+            column: Name = .{},
+        };
+        const attribute_dependents = 64;
+
+        /// ALTER TYPE ... DROP ATTRIBUTE `name` (field `position` of the
+        /// type as `snap` sees it), performDeletion over the column: without
+        /// CASCADE its dependents refuse the drop (2BP01, one DETAIL line
+        /// each); with it they go, one `drop cascades to` line each. An
+        /// expression left behind would name an attribute that is gone and
+        /// fail every write to its table.
+        noinline fn dropAttributeDependents(self: *Self, slot: u16, object: *const O.Object, name: []const u8, position: usize, cascade: bool, snap: Snapshot) Error!void {
+            var list: [attribute_dependents]AttributeDependent = undefined;
+            const current = self.ownWritesSnapshot(slot, snap);
+            const count = try self.attributeDependents(slot, object.oid, position, current, &list);
+            if (count == 0) return;
+            const Order = struct {
+                fn before(_: void, a: AttributeDependent, b: AttributeDependent) bool {
+                    return a.oid < b.oid;
+                }
+            };
+            std.sort.insertion(AttributeDependent, list[0..count], {}, Order.before);
+            var detail: ExtensionDetail = .{};
+            for (list[0..count]) |*item| {
+                var bytes: [4 * config.name_bytes + 64]u8 = undefined;
+                const label: []const u8 = self.attributeDependentLabel(item, current, &bytes);
+                if (cascade) self.noteCascade("{s}", .{label}) else self.callerLine(&detail, "{s} depends on column {s} of composite type {s}", .{ label, name, object.name.slice() });
+            }
+            if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name, object.name.slice() })
+                .detail("{s}", .{detail.slice()})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            for (list[0..count]) |*item| {
+                // A step of its own: the next one sees the table it changed.
+                const step = self.routineSnapshot(slot, true);
+                switch (item.kind) {
+                    .domain_constraint => {
+                        const at = self.catalog_objects.byOid(.domain_constraint, item.oid, step) orelse continue;
+                        try self.dropDomainConstraintComment(slot, item.oid, step);
+                        try self.reserveWrites(slot, 1);
+                        self.objectDelete(slot, at, step);
+                    },
+                    .view => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        if (self.tables[at].pending_drop) continue;
+                        _ = try self.dropTable(slot, at, true, step);
+                    },
+                    .check, .default => {
+                        // Each table's own, an inherited one too: every
+                        // copy has its own dependency on the attribute.
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const context = self.bindContext("", .standard, step);
+                        var change = B.identityAlter(&context, at);
+                        if (item.kind == .default) {
+                            for (change.columns[0..change.count]) |*column| if (types.same(column.name.slice(), item.column.slice())) {
+                                column.default_kind = .none;
+                                column.expression = .{};
+                            };
+                        } else {
+                            var kept: usize = 0;
+                            for (change.constraints[0..change.constraint_count]) |constraint| {
+                                if (constraint.kind == .check and constraint.oid == item.oid) continue;
+                                change.constraints[kept] = constraint;
+                                kept += 1;
+                            }
+                            change.constraint_count = kept;
+                        }
+                        try self.alterTable(slot, &change, step);
+                    },
+                    .generated => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const table = &self.tables[at];
+                        var text: [4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+                        var used: usize = 0;
+                        try appendText(&text, &used, "ALTER TABLE ");
+                        try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+                        try appendText(&text, &used, ".");
+                        try appendQuoted(&text, &used, table.name.slice());
+                        try appendText(&text, &used, " DROP COLUMN IF EXISTS ");
+                        try appendQuoted(&text, &used, item.column.slice());
+                        try appendText(&text, &used, " CASCADE");
+                        try self.runGeneratedAlter(slot, text[0..used], false, step);
+                    },
+                }
+            }
+        }
+
+        /// getObjectDescription of a dependent.
+        fn attributeDependentLabel(self: *Self, item: *const AttributeDependent, snap: Snapshot, out: []u8) []const u8 {
+            if (item.kind == .domain_constraint) {
+                const at = self.catalog_objects.byOid(.domain_constraint, item.oid, snap) orelse return "constraint";
+                return std.fmt.bufPrint(out, "constraint {s}", .{self.catalog_objects.items[at].name.slice()}) catch "constraint";
+            }
+            const table = &self.tables[self.visibleTableSlot(item.relation, snap) orelse return "relation"];
+            const written = switch (item.kind) {
+                .domain_constraint => unreachable,
+                .view => std.fmt.bufPrint(out, "{f}", .{self.relationLabel(table)}),
+                .default => std.fmt.bufPrint(out, "default value for column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .generated => std.fmt.bufPrint(out, "column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .check => for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .check and constraint.oid == item.oid) break std.fmt.bufPrint(out, "constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(table) });
+                } else std.fmt.bufPrint(out, "constraint on {f}", .{self.relationLabel(table)}),
+            };
+            return written catch table.name.slice();
+        }
+
+        /// The domain CHECKs, table CHECKs, column defaults, generated
+        /// columns and views that select field `position` of composite type
+        /// `oid`. (An index over it refuses the ALTER: compositeKeyed.)
+        noinline fn attributeDependents(self: *Self, slot: u16, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent) Error!usize {
+            var count: usize = 0;
+            const Add = struct {
+                fn one(list: *[attribute_dependents]AttributeDependent, used: *usize, item: AttributeDependent) Error!void {
+                    if (used.* == list.len) return error.ProgramLimitExceeded;
+                    list[used.*] = item;
+                    used.* += 1;
+                }
+            };
+            try self.domainFieldDependents(oid, position, snap, out, &count);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const found_count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..found_count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.pending_drop) continue;
+                if (table.relkind == 'v' or table.relkind == 'm') {
+                    var usage: B.ColumnUsage = .{ .table = config.tables, .row_type = oid, .attribute = position };
+                    // A view that does not bind has nothing to lose.
+                    self.viewColumnUsage(slot, found.slot, &usage, snap) catch continue;
+                    if (usage.attribute_used) try Add.one(out, &count, .{ .kind = .view, .oid = table.oid, .relation = table.oid });
+                    continue;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default and column.default_kind != .generated) continue;
+                    if (!self.selectsAttribute(column.expression.slice(), found.slot, oid, position, snap)) continue;
+                    if (column.default_kind == .default) {
+                        try Add.one(out, &count, .{ .kind = .default, .oid = column.default_oid, .relation = table.oid, .column = column.name });
+                    } else try Add.one(out, &count, .{ .kind = .generated, .oid = table.oid, .relation = table.oid, .column = column.name });
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .check or !self.selectsAttribute(constraint.expression.slice(), found.slot, oid, position, snap)) continue;
+                    try Add.one(out, &count, .{ .kind = .check, .oid = constraint.oid, .relation = table.oid });
+                }
+            }
+            return count;
+        }
+
+        /// Whether stored expression `text` over table `index` selects field
+        /// `position` of a value of composite type `oid`.
+        fn selectsAttribute(self: *Self, text: []const u8, index: usize, oid: u32, position: usize, snap: Snapshot) bool {
+            // A field selection is written `(value).name`.
+            if (std.mem.indexOfScalar(u8, text, '.') == null) return false;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var context = self.bindContext(text, .standard, snap);
+            context.variables = null;
+            B.bindTableExpression(&context, index) catch return false;
+            return attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize));
+        }
+
+        /// A bound field selection of `oid`'s field `position` among the
+        /// nodes from `low`, written before offset `limit` of its source
+        /// (later text is an expanded view's own).
+        fn attributeSelected(pool: *const A.Pool, low: usize, oid: u32, position: usize, limit: usize) bool {
+            for (pool.nodes[low..pool.len]) |*n| {
+                if (n.kind != .field_select or n.star or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
+                const base = &pool.nodes[n.a];
+                if (base.ty != .record or base.typmod != @as(i32, @intCast(oid))) continue;
+                const written = if (n.name.len != 0) n.name else base.name;
+                if (written.len == 0 or written.span.start < limit) return true;
+            }
+            return false;
         }
 
         /// A renamed composite type's array type name: `_` prefixes until
@@ -15202,7 +15433,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ALTER TYPE's attribute actions over `object`'s fields, in order.
-        noinline fn alterAttributes(self: *Self, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
+        noinline fn alterAttributes(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
             const Entry = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, domain: u32 = 0, from: ?usize = null, retyped: bool = false };
             var entries: [config.columns]Entry = undefined;
             var count: usize = 0;
@@ -15259,10 +15490,9 @@ pub fn Database(comptime config: Config) type {
                         // A domain CHECK constraint reading the attribute
                         // depends on it (recordDependencyOnExpr): RESTRICT
                         // refuses the drop (2BP01, domain.sql).
-                        if (!action.cascade) if (try self.domainFieldDependent(object.oid, position, snap)) |constraint|
-                            return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name.slice(), object.name.slice() })
-                                .detail("constraint {s} depends on column {s} of composite type {s}", .{ self.catalog_objects.items[constraint].name.slice(), name.slice(), object.name.slice() })
-                                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                        // Every other expression that selects the
+                        // attribute depends on it too: CASCADE drops them.
+                        try self.dropAttributeDependents(slot, object, name.slice(), entries[position].from.?, action.cascade, snap);
                         for (position..count - 1) |at| entries[at] = entries[at + 1];
                         count -= 1;
                         reshaped = true;
@@ -15364,28 +15594,26 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &next, false, snap);
         }
 
-        /// The CHECK constraint (catalog index) of a domain over composite
-        /// type `oid` whose expression reads field `position` of VALUE, if
-        /// any: the constraint's pg_depend entry on that column.
-        noinline fn domainFieldDependent(self: *Self, oid: u32, position: usize, snap: Snapshot) Error!?usize {
+        /// The CHECK constraints of domains over composite type `oid` whose
+        /// expression reads field `position` of VALUE: each constraint's
+        /// pg_depend entry on that column.
+        noinline fn domainFieldDependents(self: *Self, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent, count: *usize) Error!void {
             const pool = self.workspace.pool();
             for (&self.catalog_objects.items) |*domain| {
                 if (domain.kind != .domain or !O.visible(domain, snap) or domain.domain.version != 2) continue;
                 if (domain.domain.base != .record or domain.domain.typmod != @as(i32, @intCast(oid))) continue;
-                for (&self.catalog_objects.items, 0..) |*constraint, index| {
+                for (&self.catalog_objects.items) |*constraint| {
                     if (constraint.kind != .domain_constraint or constraint.target != domain.oid or !O.visible(constraint, snap)) continue;
                     if (constraint.flags & CO.domain_constraint_not_null != 0) continue;
                     const mark = poolMark(pool);
                     defer poolRestore(pool, mark);
                     _ = self.domainCheckNode(constraint.textSlice(), &domain.domain, domain.oid, snap) catch continue;
-                    for (pool.nodes[mark.len..pool.len]) |*n| {
-                        if (n.kind != .field_select or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
-                        const base = &pool.nodes[n.a];
-                        if (base.ty == .record and base.typmod == @as(i32, @intCast(oid))) return index;
-                    }
+                    if (!attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize))) continue;
+                    if (count.* == out.len) return error.ProgramLimitExceeded;
+                    out[count.*] = .{ .kind = .domain_constraint, .oid = constraint.oid };
+                    count.* += 1;
                 }
             }
-            return null;
         }
 
         /// ALTER ATTRIBUTE ... TYPE over the CHECK constraints of domains
@@ -18173,7 +18401,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (change.count == 0) continue;
                 var next = object.*;
-                try self.alterAttributes(names[0..used], &change, &next, snap);
+                try self.alterAttributes(slot, names[0..used], &change, &next, snap);
                 try self.reserveWrites(slot, 2);
                 self.objectDelete(slot, index, snap);
                 _ = try self.objectInsert(slot, &next, false, snap);
@@ -28080,7 +28308,7 @@ pub fn Database(comptime config: Config) type {
                         try self.columnTypeUsage(column, snap);
                     }
                     // ALTER TABLE ... OF type (ATExecAddOf): USAGE on the type.
-                    if (alter.settings) {
+                    if (alter.settings.recorded) {
                         const wanted = rel_settings.find(alter.extras.reloptions.slice(), rel_settings.of_type_key);
                         const oid = if (wanted) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                         if (oid != 0 and oid != self.typedTableType(table.oid)) try self.needTypeUsage(oid, snap);
@@ -35312,6 +35540,8 @@ pub fn Database(comptime config: Config) type {
             tables: []const S.Table,
             pub fn has(self: LiveTables, oid: u32) bool {
                 if (oid & settings_shadow != 0) {
+                    // Its write's end takes it away (alterInPlace).
+                    if (oid & in_place_settings != 0) return true;
                     const copy = oid & ~settings_shadow;
                     return copy < self.tables.len and self.tables[copy].live and self.tables[copy].pending_create;
                 }
@@ -38332,7 +38562,7 @@ pub fn Database(comptime config: Config) type {
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;
-            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced else true;
+            const validated = if (constraint) |item| !item.not_valid and !item.not_enforced and !self.validatedElsewhere(item.oid, snapshot) else true;
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
             const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique or kind == .exclusion) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
@@ -40052,7 +40282,8 @@ pub fn Database(comptime config: Config) type {
         /// ruleutils get_const_expr for a bound value: integer and boolean
         /// constants bare (a negative integer quoted and labeled), numeric
         /// with a decimal point bare, everything else quoted with its type.
-        fn qualConstant(self: *const Self, cell: *const Cell, data_type: DataType, q: *QualText) void {
+        fn qualConstant(self: *const Self, parent: *const S.Table, position: usize, cell: *const Cell, q: *QualText) void {
+            const data_type = parent.partition.key_types[position];
             var buffer: [Io.format_bytes]u8 = undefined;
             const ty = types.typeOfData(data_type);
             const formatted = Io.format(cell, ty == .boolean, &self.session, &buffer) catch {
@@ -40067,6 +40298,13 @@ pub fn Database(comptime config: Config) type {
             }
             q.text.literal(formatted);
             q.text.add("::");
+            // A user type's own name.
+            const key = parent.partition.keys[position];
+            if (key < parent.column_count) {
+                const oid = columnTypeOid(&parent.columns[key]);
+                var name: [type_text_bytes]u8 = undefined;
+                if (oid != 0 and parent.columns[key].domain == 0) if (postgresTypeName(@ptrCast(@constCast(self)), oid, &name) catch null) |len| return q.text.add(name[0..len]);
+            }
             q.text.add(types.sqlTypeName(data_type));
         }
 
@@ -40080,7 +40318,7 @@ pub fn Database(comptime config: Config) type {
                 if (Io.format(cell, false, &self.session, &buffer)) |formatted| q.text.literal(formatted) else |_| q.text.shortened = true;
                 q.text.add("::");
                 self.qualRecordType(parent, q);
-            } else self.qualConstant(cell, parent.partition.key_types[position], q);
+            } else self.qualConstant(parent, position, cell, q);
             q.text.add(")");
             q.push(start);
         }
@@ -40124,7 +40362,7 @@ pub fn Database(comptime config: Config) type {
                         if (cell.* == .null_value) continue;
                         if (!first) q.text.add(", ");
                         first = false;
-                        self.qualConstant(cell, data_type, q);
+                        self.qualConstant(parent, 0, cell, q);
                     }
                     q.text.add("]))");
                     q.push(start);
@@ -40345,6 +40583,12 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
             const slot = self.visibleTableSlot(oid, snapshot) orelse return null;
+            return self.partitionQual(slot, snapshot, out);
+        }
+
+        /// RelationGetPartitionQual of the table in slot `slot`, as text;
+        /// null when it is no partition.
+        fn partitionQual(self: *const Self, slot: usize, snapshot: Snapshot, out: []u8) Error!?usize {
             if (self.tables[slot].partition.bound == .none) return null;
             var chain: [config.tables]usize = undefined;
             var depth: usize = 0;
@@ -40591,7 +40835,7 @@ pub fn Database(comptime config: Config) type {
             if (constraint) |item| {
                 if (item.deferrable) text.add(" DEFERRABLE");
                 if (item.initially_deferred) text.add(" INITIALLY DEFERRED");
-                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid) text.add(" NOT VALID");
+                if (item.not_enforced) text.add(" NOT ENFORCED") else if (item.not_valid or self.validatedElsewhere(item.oid, self.seq_snap)) text.add(" NOT VALID");
             }
             if (text.shortened) return error.TextCapacity;
             return text.len;
@@ -40917,6 +41161,32 @@ pub fn Database(comptime config: Config) type {
             }
             if (self.locks.grantTable(table, slot, mode)) try M.recordLock(self, slot, .{ .kind = .table, .table = @intCast(table), .mode = @intFromEnum(mode) });
             self.setTableWait(slot, null);
+        }
+
+        /// The locks on indexes and TOAST tables a statement takes besides
+        /// its table's: entries of the row-lock table under the relation's
+        /// OID and this bit, which no rowid has. The row modes stand for
+        /// table modes that conflict alike: KEY SHARE for ACCESS SHARE, NO
+        /// KEY UPDATE for SHARE UPDATE EXCLUSIVE.
+        const index_lock_tag: u64 = 1 << 63;
+
+        /// Locks relation `oid` (an index or the TOAST table of `table`)
+        /// until the transaction ends. The caller holds `table` in at least
+        /// the same strength, and every statement that uses an index locks
+        /// its table first, so nothing conflicts here that did not wait
+        /// there. With the row-lock table full the index goes without its
+        /// own lock (pg_locks then shows none): the table's protects it.
+        fn lockIndex(self: *Self, slot: u16, table: usize, oid: u32, mode: locks_module.RowMode) Error!void {
+            const key = index_lock_tag | oid;
+            if (oid == 0 or !self.locks.rowEntryAvailable(table, key, slot)) return;
+            if (try self.locks.grantRow(table, key, slot, mode)) |granted| try M.recordLock(self, slot, granted);
+        }
+
+        /// ACCESS SHARE on every index of a table, as planning a query over
+        /// it takes (get_relation_info).
+        noinline fn lockIndexes(self: *Self, slot: u16, table: usize) Error!void {
+            var entries = IndexEntries.init(&self.tables[table]);
+            while (entries.next()) |entry| try self.lockIndex(slot, table, entry.oid, .key_share);
         }
 
         const Target = union(enum) { skip, authored, wait, ready: u32 };
@@ -41971,6 +42241,106 @@ pub fn Database(comptime config: Config) type {
             for (truncate.tables[0..truncate.count]) |index| try self.truncateSlot(slot, index, snap, .truncate);
         }
 
+        /// ALTER TABLE statements that leave the rows and columns as they
+        /// are (B.AlterTable.Settings.in_place), done on the table itself
+        /// under SHARE UPDATE EXCLUSIVE. alterTable's copy could not take a
+        /// weaker lock: what a concurrent writer adds to the old slot would
+        /// be missing from the new one. Here the slot stays, so writers and
+        /// readers go on in it. SHARE UPDATE EXCLUSIVE conflicts with itself
+        /// and with every lock DDL, VACUUM and ANALYZE take, so the
+        /// definition and the list bound above are still the table's, and
+        /// only one transaction at a time has a change to undo.
+        noinline fn alterInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const index = alter.table;
+            const table = &self.tables[index];
+            try self.checkNotInUse(index, "ALTER TABLE", snap);
+            try checkPendingLatePrimary(table);
+            try self.lockTable(slot, index, .share_update_exclusive);
+            // An older snapshot's table, altered since: the lock is on a
+            // slot nobody else uses now.
+            if (table.dead_csn != 0) return error.SerializationFailure;
+            if (alter.settings.validate) return self.validateInPlace(slot, alter, snap);
+            // The settings: see B.settingsLock for why readers and writers
+            // may go on. Like the copy's they are not versioned: a catalog
+            // query of another session sees them before the commit.
+            const list = alter.extras.reloptions.slice();
+            if (alter.settings.cluster_index) if (rel_settings.find(list, rel_settings.cluster_key)) |name| {
+                try self.lockIndex(slot, index, tableIndexOid(table, name), .no_key_update);
+            };
+            if (alter.settings.toast and toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid)))
+                try self.lockIndex(slot, index, toast.toastOf(table.oid), .no_key_update);
+            try self.reserveWrites(slot, 1);
+            var key: u32 = in_place_settings;
+            while (self.rel_options.find(settings_shadow | key).len != 0) key += 1;
+            try self.recordSettings(key, table.oid, list);
+            self.txs[slot].push(.{ .kind = .alter_settings, .table = @intCast(index), .new = key }) catch unreachable;
+        }
+
+        /// VALIDATE CONSTRAINT under SHARE UPDATE EXCLUSIVE, and ROW SHARE
+        /// on the table a foreign key references. Every writer already checks
+        /// a NOT VALID constraint for the rows it writes, and the constraint
+        /// was added under ACCESS EXCLUSIVE, so no open transaction holds an
+        /// unchecked row from before it: the committed rows the scan sees
+        /// are all that is left to check. A referenced row somebody is
+        /// deleting is waited for, and whoever deletes one later checks this
+        /// table. The constraint then only loses its NOT VALID mark, which
+        /// the catalogs show to others once this transaction has committed
+        /// (validatedElsewhere); an abort puts it back.
+        noinline fn validateInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            try self.lockReferenced(slot, alter, snap);
+            // Rows committed after an older snapshot are checked too.
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.validateAltered(slot, alter.table, alter, latest);
+            try self.reserveWrites(slot, alter.constraint_count);
+            for (table.constraints[0..table.constraint_count], 0..) |*constraint, at| {
+                if (!alter.check_constraint[at] or !constraint.not_valid) continue;
+                constraint.not_valid = false;
+                self.txs[slot].push(.{ .kind = .validate_constraint, .table = @intCast(alter.table), .old = @intCast(at) }) catch unreachable;
+            }
+        }
+
+        /// Whether another open transaction validated constraint `oid`: it
+        /// is still NOT VALID for `snap`.
+        fn validatedElsewhere(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == snap.slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    if (entry.kind == .validate_constraint and self.tables[entry.table].constraints[entry.old].oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
+        /// The tables the foreign keys `alter` adds or validates reference,
+        /// with their partitions: SHARE ROW EXCLUSIVE for a new key
+        /// (ATAddForeignKeyConstraint), as a DELETE or key UPDATE running
+        /// now does not know the key and would leave rows without the one
+        /// they reference; ROW SHARE for a VALIDATE. Taken before the
+        /// statement changes anything. The check's join uses the indexes of
+        /// both tables.
+        noinline fn lockReferenced(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            for (alter.constraints[0..alter.constraint_count], 0..) |*constraint, at| {
+                if (constraint.kind != .foreign or constraint.ref_oid == 0 or constraint.ref_oid == source.oid) continue;
+                const before: ?*const S.Constraint = for (source.constraints[0..source.constraint_count]) |*own| {
+                    if (constraint.oid != 0 and own.oid == constraint.oid) break own;
+                } else null;
+                if (before != null and !alter.check_constraint[at]) continue;
+                // One NOT ENFORCED until now is as new to a DELETE.
+                const known = if (before) |own| !own.not_enforced else false;
+                const parent = self.visibleTableSlot(constraint.ref_oid, snap) orelse continue;
+                var members: [config.tables]usize = undefined;
+                const count = self.familyMembers(parent, snap, &members);
+                for (members[0..count]) |member| {
+                    try self.lockTable(slot, member, if (known) .row_share else .share_row_exclusive);
+                    try self.lockIndexes(slot, member);
+                }
+                if (alter.check_constraint[at]) try self.lockIndexes(slot, alter.table);
+            }
+        }
+
         /// ALTER TABLE (copy on write): AccessExclusive on the table, then
         /// every row slot and version is copied into a free table slot with
         /// the new definition and the same OID. The catalog swaps the
@@ -42004,11 +42374,11 @@ pub fn Database(comptime config: Config) type {
             const late_primary = primary and !S.keyed(source);
             var fold_created_primary = false;
             if (late_primary) {
-                // The late key's replay validates rows in place: a rewrite
-                // (identity, SERIAL or generated fill, a new type) cannot
-                // go with it.
-                if (alter.identity_fill != null) return error.UnsupportedStatement;
-                for (alter.rewrites[0..alter.count]) |id| if (id != ast.none) return error.UnsupportedStatement;
+                // A rewrite (a volatile default, identity, SERIAL or
+                // generated fill, a new type) may go with it: its record
+                // holds every row, and replay checks the key over those.
+                var rewrites = alter.identity_fill != null;
+                for (alter.rewrites[0..alter.count]) |id| rewrites = rewrites or id != ast.none;
                 const tx = &self.txs[slot];
                 var fresh_definition: ?usize = null;
                 for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
@@ -42025,12 +42395,15 @@ pub fn Database(comptime config: Config) type {
                             return error.UnsupportedStatement;
                         fresh_definition = entry.table;
                     },
-                    .update, .delete, .truncate, .refresh_rows, .drop_table => {
+                    .update, .delete, .truncate, .refresh_rows, .drop_table, .validate_constraint => {
                         if (self.tables[entry.table].oid == source.oid) return error.UnsupportedStatement;
                     },
                     else => {},
                 };
                 fold_created_primary = fresh_definition == alter.table;
+                // Folding keeps the rows as they were inserted: not the
+                // rewritten ones.
+                if (fold_created_primary and rewrites) return error.UnsupportedStatement;
             }
             if (!types.same(alter.name.slice(), source.name.slice())) {
                 try self.checkRelationTypeName(slot, source.namespace, alter.name.slice(), snap);
@@ -42040,6 +42413,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
+            if (alter.command == .alter_table) try self.lockReferenced(slot, alter, snap);
             // AlterTableNamespace: owned sequences go along (AlterSeqNamespaces).
             if (alter.namespace) |to_namespace| if (to_namespace != source.namespace) try self.moveOwnedSequences(slot, source.oid, to_namespace, snap);
             // Views using a dropped or retyped column, and foreign keys of
@@ -42216,7 +42590,7 @@ pub fn Database(comptime config: Config) type {
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
             try self.alterRowHistory(slot, source, alter, snap);
-            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42416,6 +42790,8 @@ pub fn Database(comptime config: Config) type {
         /// until the ALTER commits or aborts. Without room for it the ALTER
         /// is refused (54000): a rollback could not undo it.
         const settings_shadow: u32 = 0x8000_0000;
+        /// The key bit of a list alterInPlace replaced: no copy's slot.
+        const in_place_settings: u32 = 0x4000_0000;
         fn recordSettings(self: *Self, copy_slot: usize, oid: u32, bytes: []const u8) Error!void {
             const previous = self.rel_options.find(oid);
             var shadow: [S.reloptions_capacity]u8 = undefined;
@@ -42433,11 +42809,7 @@ pub fn Database(comptime config: Config) type {
         /// Table.heap_layout's fillfactor from the table's reloptions (the
         /// VACUUM / ANALYZE bit kept).
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
-            var fill: u8 = 100;
-            if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| {
-                const value = std.fmt.parseInt(u8, text, 10) catch 100;
-                fill = @min(@max(value, 10), 100);
-            }
+            const fill = rel_settings.fillfactor(self.rel_options.find(oid));
             if (oid == 0) return;
             for (self.tables[0..]) |*table| if (table.oid == oid) {
                 table.heap_layout = (table.heap_layout & 0x80) | fill;
@@ -43322,6 +43694,7 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
+            if (columns_used.row_type != 0) columns_used.attribute_used = attributeSelected(self.workspace.pool(), 0, columns_used.row_type, columns_used.attribute, text.len);
         }
 
         /// DROP COLUMN ... CASCADE: foreign keys of other tables that
@@ -49143,6 +49516,14 @@ pub fn Database(comptime config: Config) type {
                         try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
                     .catalog_insert, .catalog_delete, .event_role, .event_when => {},
+                    .alter_settings => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeSettings(writer, table, self.rel_options.find(table.oid));
+                    },
+                    .validate_constraint => {
+                        const table = &self.tables[entry.table];
+                        try C.encodeConstraintsAdded(writer, table, self.rel_options.find(table.oid));
+                    },
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),
                     .object_insert => {
                         try writer.op(.object_create);
@@ -50914,7 +51295,7 @@ pub fn Database(comptime config: Config) type {
         /// nowhere (catalog rows ride on their DDL entry).
         fn temporaryWrite(self: *const Self, entry: M.Write) bool {
             return switch (entry.kind) {
-                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table => self.temporaryNamespace(self.tables[entry.table].namespace),
+                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table, .alter_settings, .validate_constraint => self.temporaryNamespace(self.tables[entry.table].namespace),
                 .create_sequence, .drop_sequence, .alter_sequence => self.temporaryNamespace(self.seqs[entry.table].namespace),
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
@@ -59731,7 +60112,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
             }
             // Another access method (AT_REWRITE_ACCESS_METHOD): 8.
-            if (alter.settings) {
+            if (alter.settings.recorded) {
                 const method = if (rel_settings.find(alter.extras.reloptions.slice(), rel_settings.access_method_key)) |digits| std.fmt.parseInt(u32, digits, 10) catch 0 else 0;
                 if (method != self.relationAccessMethod(source.oid)) reason |= 8;
             }
@@ -67209,8 +67590,8 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
-        /// pg_locks: every transaction's virtualxid lock, the table locks
-        /// held and awaited, and advisory locks (row locks live on rows, as
+        /// pg_locks: every transaction's virtualxid lock, the table and
+        /// index locks held, the table locks awaited, and advisory locks (row locks live on rows, as
         /// in PostgreSQL). The registry maps transactions and sessions to
         /// backend pids.
         noinline fn lockRows(self: *Self, sink: *X.RowSink) Error!void {
@@ -67254,6 +67635,16 @@ pub fn Database(comptime config: Config) type {
                             .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
                             boolCell(true), boolCell(false), .null_value });
                     }
+                }
+                // Locks on indexes and TOAST tables (lockIndex).
+                for (self.locks.rows[0..self.locks.row_high]) |*lock| {
+                    if (!lock.used or lock.rowid & index_lock_tag == 0) continue;
+                    for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
+                        const mode: locks_module.TableMode = if (holder.mode == .key_share) .access_share else .share_update_exclusive;
+                        try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(@as(u32, @truncate(lock.rowid))), .null_value, .null_value, .null_value,
+                            .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(mode))),
+                            boolCell(true), boolCell(false), .null_value });
+                    };
                 }
                 if (tx.table_wait) |waiting| {
                     try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[waiting.table].oid), .null_value, .null_value, .null_value,

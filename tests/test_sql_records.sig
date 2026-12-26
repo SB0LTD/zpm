@@ -844,6 +844,53 @@ fn alterTypes() !void {
     try sameState(&.{ "SELECT v, pg_typeof(v) FROM att", "SELECT ROW()::at4", "SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname" });
 }
 
+/// DROP ATTRIBUTE's dependents (alter_table.sql test_typex, PostgreSQL
+/// 18.7): expressions that select the attribute refuse the drop (2BP01, one
+/// DETAIL line each) or go with it under CASCADE. The others stay.
+fn attributeDependents() !void {
+    try run("CREATE TYPE adx AS (a INT, b TEXT, c INT)");
+    try run("CREATE TABLE adt(x INT, y adx CHECK ((y).a > 0), CONSTRAINT adt_b CHECK ((y).b <> 'no'))");
+    try run("INSERT INTO adt VALUES (1, ROW(1,'one',10))");
+    try fails("INSERT INTO adt VALUES (2, ROW(-1,'two',20))", error.CheckViolation);
+    var refused: DB.Result = .{};
+    if (db.execute("ALTER TYPE adx DROP ATTRIBUTE a", &refused)) |_| return error.RecordContractFailed else |err| {
+        try check(err == error.DependentObjects);
+        const report = db.errorReport(err).?;
+        try same(report.text(.message), "cannot drop column a of composite type adx because other objects depend on it");
+        try same(report.text(.detail), "constraint adt_y_check on table adt depends on column a of composite type adx");
+        try same(report.text(.hint), "Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    try expect("SELECT (y).a FROM adt", "1");
+    try run("ALTER TYPE adx DROP ATTRIBUTE a CASCADE");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'adt'::regclass", "adt_b");
+    try run("INSERT INTO adt VALUES (2, ROW('two',20))");
+    try fails("INSERT INTO adt VALUES (3, ROW('no',30))", error.CheckViolation);
+    try expect("SELECT x, y FROM adt ORDER BY x", "1|(one,10);2|(two,20)");
+    // A view and an inherited CHECK; two attributes dropped at once.
+    try run("CREATE TABLE adc () INHERITS (adt)");
+    try run("CREATE VIEW adv AS SELECT x, (y).c FROM adt");
+    try fails("ALTER TYPE adx DROP ATTRIBUTE c", error.DependentObjects);
+    try fails("ALTER TYPE adx DROP ATTRIBUTE b, DROP ATTRIBUTE c CASCADE", error.DependentObjects);
+    try expect("SELECT * FROM adv ORDER BY x", "1|10;2|20");
+    try run("ALTER TYPE adx ADD ATTRIBUTE d INT");
+    try run("ALTER TYPE adx DROP ATTRIBUTE b CASCADE, DROP ATTRIBUTE c CASCADE");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid IN ('adt'::regclass, 'adc'::regclass)", "0");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'adv'", "0");
+    try run("INSERT INTO adc VALUES (4, ROW(4))");
+    try expect("SELECT x, y FROM adt ORDER BY x", "1|();2|();4|(4)");
+    try sameState(&.{ "SELECT x, y FROM adt ORDER BY x", "SELECT count(*) FROM pg_constraint WHERE conrelid IN ('adt'::regclass, 'adc'::regclass)", "SELECT count(*) FROM pg_class WHERE relname = 'adv'" });
+    try run("DROP TABLE adc, adt");
+    try run("DROP TYPE adx");
+    // A domain's CHECK goes with the attribute too; the domain stays.
+    try run("CREATE TYPE adx AS (r INT, i INT)");
+    try run("CREATE DOMAIN adom AS adx CONSTRAINT c1 CHECK ((VALUE).i > 0)");
+    try fails("ALTER TYPE adx DROP ATTRIBUTE r CASCADE, DROP ATTRIBUTE i", error.DependentObjects);
+    try run("ALTER TYPE adx DROP ATTRIBUTE i CASCADE");
+    try expect("SELECT ROW(-1)::adom", "(-1)");
+    try run("DROP DOMAIN adom");
+    try run("DROP TYPE adx");
+}
+
 // ---- row types in information_schema -------------------------------------------
 
 /// Table row types in udt_privileges (the owner's and PUBLIC's USAGE), not in
@@ -874,6 +921,7 @@ fn contract() !void {
     try compositeArrays();
     try arrayCorruption();
     try alterTypes();
+    try attributeDependents();
     try rowTypeCatalog();
 }
 
