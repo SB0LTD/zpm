@@ -522,6 +522,8 @@ pub fn Binder(comptime config: types.Config) type {
             index: IndexPath = .{},
             /// SQLite's UPDATE OR action (Session.sqlite_semantics).
             or_action: ast.OrAction = .none,
+            /// SET or WHERE reads the row's system columns.
+            system_row: bool = false,
             /// A WITH entry's UPDATE bound for one more member of its
             /// target's family (bindModifyingCte).
             member: bool = false };
@@ -532,6 +534,8 @@ pub fn Binder(comptime config: types.Config) type {
             current_of: ?ast.Ident = null,
             /// Index walk over the target's rows (wave 6 planner).
             index: IndexPath = .{},
+            /// As Update.system_row.
+            system_row: bool = false,
             /// As Update.member.
             member: bool = false };
 
@@ -1905,6 +1909,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// RETURNING: the target's images (relations 0 .. 2) carry the
             /// system columns after the table's own (Returning.system_columns).
             system_rows: bool = false,
+            /// The SET list and WHERE of an UPDATE, a DELETE's WHERE: the
+            /// target's row (relation 0) carries them where one is named.
+            target_rows: bool = false,
             /// A MERGE WHEN condition: no system column (0A000).
             merge_when: bool = false,
         };
@@ -10657,7 +10664,9 @@ pub fn Binder(comptime config: types.Config) type {
             sub.column_reads = null;
             sub.source = text;
             sub.policy_views = true;
-            return bindPolicyNode(&sub, try P.parseExpression(text, context.pool), table, named);
+            const id = try P.parseExpression(text, context.pool);
+            _ = try policyRowPlace(&sub, id, named, null);
+            return bindPolicyNode(&sub, id, table, named);
         }
 
         /// bindPolicyTextAs of an expression parsed already (its spans in
@@ -10674,6 +10683,35 @@ pub fn Binder(comptime config: types.Config) type {
             try booleanArgument(&sub, id);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// The policy's own references to its row's ctid, as a constant: a
+        /// new row has no place yet when the policies check it (its
+        /// tts_tid is invalid: `invalid`, the text `(4294967295,0)` in the
+        /// context's source), and a policy being created only needs the
+        /// type. Whether there was one.
+        pub fn policyRowPlace(context: *const Context, id: u16, named: usize, invalid: ?lexer.Quoted) Error!bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery => return false,
+                .in_subquery => return policyRowPlace(context, n.a, named, invalid),
+                .column => {
+                    if (n.star or !types.same(toName(context, n.name).slice(), "ctid")) return false;
+                    if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), context.tables[named].name.slice())) return false;
+                    const literal = try context.pool.add(if (invalid) |text| .{ .kind = .text_literal, .text = text } else .{ .kind = .null_literal });
+                    context.pool.nodes[id] = .{ .kind = .cast, .cast_type = .tid, .typmod = -1, .a = literal, .next = context.pool.nodes[id].next };
+                    return true;
+                },
+                else => {},
+            }
+            const a = n.a;
+            const c = n.c;
+            var item = n.b;
+            const list = listOwner(n.kind);
+            var found = try policyRowPlace(context, a, named, invalid);
+            while (item != none) : (item = if (list) context.node(item).next else none) found = try policyRowPlace(context, item, named, invalid) or found;
+            return try policyRowPlace(context, c, named, invalid) or found;
         }
 
         /// check_usage_on_types (dependency.c): an expression a DDL
@@ -20130,6 +20168,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (s.merge_when) return failAt(context, error.UnsupportedStatement, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
                 .message("cannot use system column \"{s}\" in MERGE WHEN condition", .{system_column_names[which]}).raise();
             if (s.system_rows) return relation < returning_sources;
+            if (s.target_rows) {
+                if (relation == 0) context.pool.target_system = true;
+                return relation == 0;
+            }
             if (s.plan == none) return false;
             const plans = plansOf(context);
             const current = &plans.items[s.plan].sources[relation];
@@ -20177,7 +20219,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The table a heap-rows block reads (a source that names system
         /// columns reads its table through one, so `source.table` is null).
-        fn heapRowsTable(context: *const Context, plan: u16) ?usize {
+        pub fn heapRowsTable(context: *const Context, plan: u16) ?usize {
             if (plan == none) return null;
             const p = &plansOf(context).items[plan];
             if (p.series != .heap_rows) return null;
@@ -26281,8 +26323,12 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.source_count != 1 or q.order_count != 0 or p.distinct != .none or p.key_count != 0 or p.grouping_sets != none or p.rollup or
                     p.grouped or p.having != none or p.window_count != 0 or p.unnest_column != none or p.set_call_count != 0 or p.decor.count != 0) return;
                 const source = p.sources[0];
-                if (!source.expansion or source.plan == none) return;
-                carryLocks(context, source.plan, .key_share, true) catch return;
+                if (source.plan == none) return;
+                if (heapRowsTable(context, source.plan) != null) {
+                    // A table read with its system columns.
+                    plans.items[source.plan].carry = true;
+                    plans.items[source.plan].carry_count = 1;
+                } else if (!source.expansion) return else carryLocks(context, source.plan, .key_share, true) catch return;
                 count = plans.items[source.plan].carry_count;
                 plans.items[id].carry_sources.set(0);
             } else {
@@ -28005,6 +28051,8 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, update.from, &scope, &out.from, &out.offsets);
                         try targetNameConflict(context, update.from, &scope);
                     }
+                    scope.target_rows = true;
+                    context.pool.target_system = false;
                     const items = context.pool.assignmentsOf(update.assignments);
                     var folded: std.StaticBitSet(config.columns) = .empty;
                     for (items, 0..) |*item, position| {
@@ -28044,6 +28092,10 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                     }
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security, update.table);
+                    scope.target_rows = false;
+                    out.system_row = context.pool.target_system;
+                    // RETURNING joins FROM's rows again, by WHERE over the stored row.
+                    if (out.system_row and out.from != none and update.returning.targets.len != 0) return error.UnsupportedStatement;
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -28075,7 +28127,12 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                         try targetNameConflict(context, delete.using, &scope);
                     }
+                    scope.target_rows = true;
+                    context.pool.target_system = false;
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security, delete.table);
+                    scope.target_rows = false;
+                    out.system_row = context.pool.target_system;
+                    if (out.system_row and out.using != none and delete.returning.targets.len != 0) return error.UnsupportedStatement;
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);

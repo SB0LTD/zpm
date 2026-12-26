@@ -602,7 +602,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// The free cells and references are the whole region between
             /// the floors and the tops again: what an earlier statement
             /// took (and left there, as a refused one does) is free.
-            fn resetBounds(self: *Work) void {
+            pub fn resetBounds(self: *Work) void {
                 self.cell_low = self.floor_cells;
                 self.cell_high = self.cells.len - self.top_cells - self.pinned_cells;
                 self.ref_low = self.floor_refs;
@@ -1154,7 +1154,9 @@ pub fn Exec(comptime config: types.Config) type {
                     while (scan.next(table, table.row_high)) |range| {
                         for (range.start..range.end) |slot| {
                             const version = S.visibleAt(table, slot, self.snap) orelse continue;
-                            const at = try self.cells(p.width);
+                            // A cursor's rows name their base row (writeCarry).
+                            const at = try self.cells(p.width + p.carry_count);
+                            if (p.carry) self.work.cells[at + p.width] = .{ .integer = @intCast((@as(u64, @intCast(code)) << 32) | version) };
                             const dest = self.work.cells[at..][0..p.width];
                             const stored = S.borrowRow(table, version, dest[0..base]);
                             if (@intFromPtr(stored) != @intFromPtr(dest.ptr)) @memcpy(dest[0..base], stored[0..base]);

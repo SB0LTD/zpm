@@ -7351,8 +7351,12 @@ pub fn Database(comptime config: Config) type {
             }
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
-            if (self.workspace.query.cursor_carry != null and self.nested_depth == 0 and self.routine_depth == 0 and statement_copy == .query)
-                context.cursor_query = statement_copy.query;
+            if (self.workspace.query.cursor_carry != null and self.nested_depth == 0 and self.routine_depth == 0) switch (statement_copy) {
+                .query => |query| context.cursor_query = query,
+                // One the general engine runs all the same (system columns).
+                .select => |query| context.cursor_query = query,
+                else => {},
+            };
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             if (cte_security.len != 0) context.cte_security = &cte_security;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
@@ -7592,6 +7596,7 @@ pub fn Database(comptime config: Config) type {
                     defer if (actions) self.ruleLeave();
                     const update_returns = update.returning.count != 0 and self.ruleKind(update.table, '2', snap) == .everything and self.ruleReturns(update.table, '2', snap);
                     const update_returning: ?RuleReturn = if (update_returns) .{ .source = source, .list = &update.returning, .staged = &rule_staged, .capacity = result.cells.len } else null;
+                    if (actions and update.system_row) return error.UnsupportedStatement;
                     const instead_affected = if (actions) try self.changeRuleActions(source, update.table, '2', update.where, update.from, &update.offsets, &update.values, update, snap, update_returning, selected) else 0;
                     if (try self.insteadNothing(update.table, '2', update.returning.count != 0, snap)) {
                         rule_returned = update_returns;
@@ -7620,6 +7625,7 @@ pub fn Database(comptime config: Config) type {
                     defer if (actions) self.ruleLeave();
                     const delete_returns = delete.returning.count != 0 and self.ruleKind(delete.table, '4', snap) == .everything and self.ruleReturns(delete.table, '4', snap);
                     const delete_returning: ?RuleReturn = if (delete_returns) .{ .source = source, .list = &delete.returning, .staged = &rule_staged, .capacity = result.cells.len } else null;
+                    if (actions and delete.system_row) return error.UnsupportedStatement;
                     const instead_affected = if (actions) try self.changeRuleActions(source, delete.table, '4', delete.where, delete.using, &delete.offsets, null, null, snap, delete_returning, selected) else 0;
                     if (try self.insteadNothing(delete.table, '4', delete.returning.count != 0, snap)) {
                         rule_returned = delete_returns;
@@ -24040,7 +24046,7 @@ pub fn Database(comptime config: Config) type {
             const id = try B.bindPolicyText(&context, text, table_slot);
             // CreatePolicy / AlterPolicy: check_usage_on_types (round 15).
             try B.typeUsage(&context, id, false, false);
-            if (!B.hasSubquery(&context, id) and !self.callsOutsidePublic()) {
+            if (!B.hasSubquery(&context, id) and !self.callsOutsidePublic() and !mentionsWord(text, "ctid")) {
                 var plain: Text = .{};
                 // Past a cell's text_bytes the ruleutils form below takes
                 // it: a policy's text is a catalog object's (O.text_capacity).
@@ -24054,7 +24060,13 @@ pub fn Database(comptime config: Config) type {
             // Subqueries (and forms outside the plain deparser): ruleutils'
             // pg_get_expr text, as PostgreSQL stores the policy's tree.
             const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true };
-            return (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) orelse return error.UnsupportedStatement;
+            if (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) |length| return length;
+            // The row's ctid is outside the deparser: such a policy keeps
+            // its words.
+            if (!mentionsWord(text, "ctid") or B.hasSubquery(&context, id) or self.callsOutsidePublic()) return error.UnsupportedStatement;
+            if (text.len > out.len) return error.TextCapacity;
+            @memcpy(out[0..text.len], text);
+            return text.len;
         }
 
         /// Whether the parsed statement calls a routine outside public: the
@@ -27333,11 +27345,20 @@ pub fn Database(comptime config: Config) type {
             // its subqueries' relations expand to follow.
             var holder: A.Statement = .{ .query = @intCast(first) };
             try self.expandPolicy(self.workspace.expansion[0..start], &holder, first, start, oid, length, snap);
+            var place: ?lexer.Quoted = null;
+            if (mentionsWord(self.workspace.expansion[start..length.*], "ctid")) {
+                const unplaced = "(4294967295,0)";
+                const at = length.*;
+                var appender: CO.Appender = .{ .out = &self.workspace.expansion, .len = length };
+                try appender.add(unplaced);
+                place = .{ .start = at, .end = length.*, .len = unplaced.len };
+            }
             const text = self.workspace.expansion[0..length.*];
             var context = self.bindContext(text, .standard, snap);
             if (pool.query_len != first) context.stored_source_start = start + 1;
             // A family member's rows meet the named root's policies.
             const named = if (self.family_root) |root| (if (root < config.tables and self.tables[root].live) root else table_slot) else table_slot;
+            if (place != null) _ = try B.policyRowPlace(&context, parsed, named, place);
             const id = try B.bindPolicyNode(&context, parsed, table_slot, named);
             self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = 0, .len = @intCast(length.*), .policy = policy, .kind = kind };
             self.workspace.security_part_count += 1;
@@ -46205,6 +46226,7 @@ pub fn Database(comptime config: Config) type {
             const plans = &self.workspace.plans;
             const p = &plans.items[plan_id];
             if (p.set_op != .none) return self.carriedTable(p.left, item);
+            if (p.series == .heap_rows) return if (item == 0) @intCast(self.workspace.pool().nodes[p.function].integer) else null;
             var left = item;
             for (p.sources[0..p.source_count], 0..) |*source, index| {
                 if (!p.carry_sources.isSet(index)) continue;
@@ -46276,20 +46298,21 @@ pub fn Database(comptime config: Config) type {
             const joined = try self.joinedRows(source, update.from, &update.offsets, snap);
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
+            const place = if (update.system_row) try self.systemPlace(joined == null and ctx.hook == null) else null;
             if (update.current_of) |cursor| {
                 const row = (try self.currentOfRow(source, cursor, update.table)) orelse return 0;
-                return self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined);
+                return self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined, place);
             }
             switch (try X.candidates(&ctx, table, update.key, snap)) {
                 .empty => {},
-                .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined),
+                .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined, place),
                 .scan => {
                     if (try self.dmlIndexRows(&ctx, update.table, &update.index, snap)) |versions| {
-                        for (versions) |version| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, table.versions[version].rowSlot(), snap, joined);
+                        for (versions) |version| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, table.versions[version].rowSlot(), snap, joined, place);
                         return affected;
                     }
                     const high = table.row_high;
-                    for (0..high) |row| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, @intCast(row), snap, joined);
+                    for (0..high) |row| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, @intCast(row), snap, joined, place);
                 },
             }
             return affected;
@@ -46314,7 +46337,27 @@ pub fn Database(comptime config: Config) type {
             return work.refs[start..][0..count];
         }
 
-        fn updateSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, update: *const B.Update, row: u32, snap: Snapshot, joined: ?Joined) Error!usize {
+        /// Room for systemRow's rows until the statement ends; `fresh`: the
+        /// statement has put nothing in the query workspace yet.
+        noinline fn systemPlace(self: *Self, fresh: bool) Error!*E.Row {
+            const work = &self.workspace.query;
+            if (fresh) work.resetBounds();
+            if (work.cell_high - work.cell_low < config.columns) return work.short(.work_cells);
+            const at = work.cell_low;
+            work.cell_low += config.columns;
+            return @ptrCast(work.cells[at..][0..config.columns]);
+        }
+
+        /// The row of `version` with its system columns after the table's
+        /// (Update.system_row), in `out`.
+        noinline fn systemRow(table: *const S.Table, version: u32, cells: *const E.Row, out: *E.Row) *const E.Row {
+            const count = table.column_count;
+            @memcpy(out[0..count], cells[0..count]);
+            S.systemValues(table, version, out[count..][0..B.system_column_count]);
+            return out;
+        }
+
+        fn updateSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, update: *const B.Update, row: u32, snap: Snapshot, joined: ?Joined, place: ?*E.Row) Error!usize {
             try self.session.checkpoint();
             const table = &self.tables[update.table];
             if (table.rows[row].newest == 0) return 0;
@@ -46325,6 +46368,7 @@ pub fn Database(comptime config: Config) type {
             const plan = try self.target(slot, update.table, version, snap, .no_key_update, &waits);
             if (plan == .authored) return 1;
             var old_cells = S.borrowVersionRow(table, version, row_scratch);
+            if (place) |out| old_cells = systemRow(table, version, old_cells, out);
             if (!try self.keepJoined(ctx, update.where, joined, old_cells)) return 0;
             const goal = switch (plan) {
                 .skip, .authored => return 0,
@@ -46333,6 +46377,7 @@ pub fn Database(comptime config: Config) type {
             };
             if (goal != version) {
                 old_cells = S.borrowVersionRow(table, goal, row_scratch);
+                if (place) |out| old_cells = systemRow(table, goal, old_cells, out);
                 if (!try self.keepJoined(ctx, update.where, joined, old_cells)) return 0;
             }
             // UPDATE OR IGNORE (SQLite): a NOT NULL or CHECK failure leaves
@@ -46496,26 +46541,27 @@ pub fn Database(comptime config: Config) type {
             const joined = try self.joinedRows(source, delete.using, &delete.offsets, snap);
             var queries: X.StatementQueries = .{};
             self.statementQueries(&queries, source, snap, joined == null, &ctx);
+            const place = if (delete.system_row) try self.systemPlace(joined == null and ctx.hook == null) else null;
             if (delete.current_of) |cursor| {
                 const row = (try self.currentOfRow(source, cursor, delete.table)) orelse return 0;
-                return self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined);
+                return self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined, place);
             }
             switch (try X.candidates(&ctx, table, delete.key, snap)) {
                 .empty => {},
-                .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined),
+                .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined, place),
                 .scan => {
                     if (try self.dmlIndexRows(&ctx, delete.table, &delete.index, snap)) |versions| {
-                        for (versions) |version| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, table.versions[version].rowSlot(), snap, joined);
+                        for (versions) |version| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, table.versions[version].rowSlot(), snap, joined, place);
                         return affected;
                     }
                     const high = table.row_high;
-                    for (0..high) |row| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, @intCast(row), snap, joined);
+                    for (0..high) |row| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, @intCast(row), snap, joined, place);
                 },
             }
             return affected;
         }
 
-        fn deleteSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, delete: *const B.Delete, row: u32, snap: Snapshot, joined: ?Joined) Error!usize {
+        fn deleteSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, delete: *const B.Delete, row: u32, snap: Snapshot, joined: ?Joined, place: ?*E.Row) Error!usize {
             try self.session.checkpoint();
             const table = &self.tables[delete.table];
             if (table.rows[row].newest == 0) return 0;
@@ -46524,6 +46570,7 @@ pub fn Database(comptime config: Config) type {
             const plan = try self.target(slot, delete.table, version, snap, .write, &waits);
             if (plan == .authored) return 1;
             var old_cells = S.borrowVersionRow(table, version, row_scratch);
+            if (place) |out| old_cells = systemRow(table, version, old_cells, out);
             if (!try self.keepJoined(ctx, delete.where, joined, old_cells)) return 0;
             const goal = switch (plan) {
                 .skip, .authored => return 0,
@@ -46532,6 +46579,7 @@ pub fn Database(comptime config: Config) type {
             };
             if (goal != version) {
                 old_cells = S.borrowVersionRow(table, goal, row_scratch);
+                if (place) |out| old_cells = systemRow(table, goal, old_cells, out);
                 if (!try self.keepJoined(ctx, delete.where, joined, old_cells)) return 0;
             }
             if (self.rowHooks(delete.table, routine_catalog.tg_delete, '4', snap)) {
@@ -58436,8 +58484,8 @@ pub fn Database(comptime config: Config) type {
             defer if (actions) self.ruleLeave();
             if (actions) _ = switch (dml.*) {
                 .insert => |*insert| try self.insertRuleActions(source, insert, snap, returning, null),
-                .update => |*update| try self.changeRuleActions(source, table_index, event, update.where, update.from, &update.offsets, &update.values, update, snap, returning, null),
-                .delete => |*delete| try self.changeRuleActions(source, table_index, event, delete.where, delete.using, &delete.offsets, null, null, snap, returning, null),
+                .update => |*update| if (update.system_row) return error.UnsupportedStatement else try self.changeRuleActions(source, table_index, event, update.where, update.from, &update.offsets, &update.values, update, snap, returning, null),
+                .delete => |*delete| if (delete.system_row) return error.UnsupportedStatement else try self.changeRuleActions(source, table_index, event, delete.where, delete.using, &delete.offsets, null, null, snap, returning, null),
                 .merge => unreachable,
             };
             const width = list.count;

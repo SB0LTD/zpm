@@ -245,10 +245,46 @@ fn lostColumns() void {
     refuses(d, "ALTER TABLE tt14t DROP COLUMN f3", error.DependentObjects, "cannot drop column f3 of table tt14t because other objects depend on it", "view tt14v depends on column f3 of table tt14t");
 }
 
+/// rowsecurity.sql: a policy over the row's ctid.
+fn rowPlacePolicies() void {
+    const d = &wide_db;
+    run(d, &.{
+        "CREATE ROLE rls_bob",
+        "CREATE TABLE current_check_2 (a int, b text)",
+        "GRANT ALL ON current_check_2 TO rls_bob",
+        "INSERT INTO current_check_2 VALUES (1, 'Apple')",
+        "ALTER TABLE current_check_2 ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE current_check_2 FORCE ROW LEVEL SECURITY",
+        "CREATE POLICY p1 ON current_check_2 AS PERMISSIVE USING (ctid IN ('(0,1)', '(0,2)', '(4294967295,0)'))",
+        "SET ROLE rls_bob",
+    });
+    rows(d, "SELECT ctid::text, * FROM current_check_2", &.{"(0,1)|1|Apple"});
+    run(d, &.{
+        "BEGIN",
+        "DECLARE current_check_cursor CURSOR FOR SELECT * FROM current_check_2",
+        "FETCH FROM current_check_cursor",
+        "UPDATE current_check_2 SET b = 'Manzana' WHERE CURRENT OF current_check_cursor",
+    });
+    rows(d, "SELECT ctid::text, * FROM current_check_2", &.{"(0,2)|1|Manzana"});
+    run(d, &.{ "ROLLBACK", "INSERT INTO current_check_2 VALUES (2, 'Pear')" });
+    // A new row has no place yet.
+    run(d, &.{ "RESET ROLE", "ALTER POLICY p1 ON current_check_2 USING (current_check_2.ctid = '(0,1)')", "SET ROLE rls_bob" });
+    rows(d, "SELECT ctid::text FROM current_check_2", &.{"(0,1)"});
+    refuses(d, "UPDATE current_check_2 SET b = 'x'", error.InsufficientPrivilege, "new row violates row-level security policy for table \"current_check_2\"", "");
+    run(d, &.{"RESET ROLE"});
+    // An UPDATE's or DELETE's own reading of its rows' places.
+    run(d, &.{ "CREATE TABLE placed (a int, b text)", "INSERT INTO placed VALUES (1, 'x'), (2, 'y'), (3, 'z')" });
+    rows(d, "UPDATE placed SET b = ctid::text WHERE ctid = '(0,2)' RETURNING a, b, ctid::text", &.{"2|(0,2)|(0,4)"});
+    rows(d, "DELETE FROM placed p WHERE p.ctid IN ('(0,1)', '(0,2)') RETURNING a", &.{"1"});
+    rows(d, "UPDATE placed SET b = 'm' WHERE ctid = (SELECT q.ctid FROM placed q WHERE q.ctid = placed.ctid) AND a = 3 RETURNING a, b", &.{"3|m"});
+    rows(d, "SELECT a, b FROM placed ORDER BY a", &.{ "2|(0,2)", "3|m" });
+}
+
 pub fn main() !void {
     syntaxForms();
     relationSizes();
     lostColumns();
+    rowPlacePolicies();
     if (failures != 0) {
         std.debug.print("SQL-CATALOG-WRITES: {d} of {d} assertions failed\n", .{ failures, assertions });
         return error.CatalogWritesContractFailed;

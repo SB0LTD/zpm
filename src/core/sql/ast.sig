@@ -1028,6 +1028,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
+            /// The bound UPDATE or DELETE reads a system column of its
+            /// target's row (binder systemColumnUse).
+            target_system: bool = false,
             /// Strict NULL record comparisons need a post-binding constant pass.
             discarded_row_constants: bool = false,
             planned_nulls: bool = false,
@@ -1332,6 +1335,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.query_seen = 0;
                 self.limit = .none;
                 self.complex = false;
+                self.target_system = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
