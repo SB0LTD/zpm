@@ -56441,14 +56441,15 @@ pub fn Database(comptime config: Config) type {
             for (0..routine.setting_count) |index| {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
-                var cell: V.Cell = .{ .text = .{} };
-                var text: CatalogTextWriter = .{ .out = &cell.text.bytes };
+                // A list's value may be longer than a cell (its items quoted).
+                var buffer: [CO.setting_name_bytes + 2 * routine.settings.len]u8 = undefined;
+                var text: CatalogTextWriter = .{ .out = &buffer };
                 var lowered: [CO.setting_name_bytes]u8 = undefined;
                 if (eq > lowered.len) return error.InvalidChangeRecord;
                 for (entry[0..eq], 0..) |byte, at| lowered[at] = types.lower(byte);
                 flattenSetting(canonicalSettingName(lowered[0..eq]), entry[eq + 1 ..], &text) catch return error.InvalidChangeRecord;
                 if (text.shortened) return error.TextCapacity;
-                cell.text.len = text.len;
+                const cell: V.Cell = if (text.len <= config.text_bytes) nameCell(text.slice()) else .{ .text = V.Text.fromValueBytes(try (region orelse return error.TextCapacity).copy(text.slice())) };
                 try writer.append(&cell);
             }
             try writer.finish(std.math.maxInt(usize));
