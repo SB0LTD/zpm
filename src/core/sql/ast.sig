@@ -1066,6 +1066,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// SET items of UPDATE, ON CONFLICT DO UPDATE and MERGE.
             assignments: [types.statementLists(config)]Assignment = undefined,
             assignment_len: usize = 0,
+            /// WHEN clauses of the statement's MERGEs.
+            merge_whens: [statement_merge_clauses]MergeWhen = undefined,
+            merge_when_len: usize = 0,
             /// CREATE TABLE column definitions, ALTER TABLE actions and
             /// CREATE INDEX elements (one list of each per statement, up to
             /// `columns` entries); RETURNING targets and ON CONFLICT
@@ -1091,15 +1094,16 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Where the pooled lists end, for a speculative parse to undo
             /// (restoreLists).
-            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
+            pub const ListMark = struct { names: u32 = 0, assignments: u32 = 0, merge_whens: u32 = 0, column_defs: u32 = 0, actions: u32 = 0, index_elements: u32 = 0, returning_targets: u32 = 0, node_lists: u32 = 0, quote_names: u32 = 0, targets: u32 = 0 };
 
             pub fn markLists(self: *const Pool) ListMark {
-                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
+                return .{ .names = @intCast(self.name_len), .assignments = @intCast(self.assignment_len), .merge_whens = @intCast(self.merge_when_len), .column_defs = @intCast(self.column_def_len), .actions = @intCast(self.action_len), .index_elements = @intCast(self.index_element_len), .returning_targets = @intCast(self.returning_target_len), .node_lists = @intCast(self.node_list_len), .quote_names = @intCast(self.quote_name_len), .targets = @intCast(self.target_len) };
             }
 
             pub fn restoreLists(self: *Pool, mark: ListMark) void {
                 self.name_len = mark.names;
                 self.assignment_len = mark.assignments;
+                self.merge_when_len = mark.merge_whens;
                 self.column_def_len = mark.column_defs;
                 self.action_len = mark.actions;
                 self.index_element_len = mark.index_elements;
@@ -1193,6 +1197,17 @@ pub fn Ast(comptime config: types.Config) type {
             }
             pub fn pushAssignment(self: *Pool, run: *Run, item: Assignment) Error!void {
                 if (!pushRun(Assignment, &self.assignments, &self.assignment_len, run, item)) return self.over(.statement_lists);
+            }
+
+            pub fn mergeWhensOf(self: *const Pool, run: Run) []const MergeWhen {
+                return self.merge_whens[run.start..][0..run.len];
+            }
+            pub fn mergeWhensMut(self: *Pool, run: Run) []MergeWhen {
+                return self.merge_whens[run.start..][0..run.len];
+            }
+            pub fn pushMergeWhen(self: *Pool, run: *Run, item: MergeWhen) Error!void {
+                if (run.len == merge_clauses) return self.overList("WHEN clauses in one MERGE", merge_clauses);
+                if (!pushRun(MergeWhen, &self.merge_whens, &self.merge_when_len, run, item)) return self.overList("WHEN clauses in one statement", statement_merge_clauses);
             }
 
             pub fn columnDefsOf(self: *const Pool, run: Run) []const ColumnDef {
@@ -1831,16 +1846,20 @@ pub fn Ast(comptime config: types.Config) type {
             values: u16 = none,
             /// INSERT OVERRIDING SYSTEM | USER VALUE.
             overriding: Overriding = .none,
+            /// INSERT's subscripted targets, as Insert.indirection.
+            indirection: u16 = none,
         };
-        /// WHEN clauses per MERGE (more are StatementTooComplex, 54001).
-        pub const merge_clauses: usize = 8;
+        /// WHEN clauses per MERGE (more are StatementTooComplex, 54001),
+        /// and those of every MERGE of one statement (Pool.merge_whens).
+        pub const merge_clauses: usize = 64;
+        pub const statement_merge_clauses: usize = 4 * merge_clauses;
         pub const Merge = struct {
             table: TableRef = .{},
             /// USING items (a FROM-list query block, SELECT *).
             source: u16 = none,
             on: u16 = none,
-            whens: [merge_clauses]MergeWhen = undefined,
-            when_count: usize = 0,
+            /// The WHEN clauses, a run of Pool.merge_whens.
+            whens: Run = .{},
             /// The rows of the target that exist for the statement: the
             /// WHERE of the auto-updatable view a MERGE names (rewritten
             /// onto its base relation), over the target only.
@@ -1987,6 +2006,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// `USING op`: 1 + its index in `using_operators` (the binder
             /// checks it against the key's type); fits the struct's padding.
             using: u8 = 0,
+            /// `USING ~<~` / `~>~`: the parser gave the key its COLLATE "C".
+            pattern: bool = false,
         };
 
         /// Operators ORDER BY ... USING may name (others are a syntax error).

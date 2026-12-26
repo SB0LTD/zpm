@@ -981,6 +981,17 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// parseNested, with the WITH list before the statement if it has one
+        /// (a rule's action, a SQL function body's statement).
+        pub fn parseNestedStatement(source: []const u8, start: usize, pool: *Ast.Pool) Error!Ast.Statement {
+            var self = Self{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .position = start }, .pool = pool, .source = source, .mode = .standard, .nested = 1 };
+            try self.advance();
+            if (!self.isWord("WITH")) return parseNested(source, start, pool);
+            var out: Ast.Statement = undefined;
+            try self.topQueryInto(&out);
+            return out;
+        }
+
         /// A standalone expression (column DEFAULT / generation text) parsed
         /// into the statement's pool without resetting it; its spans refer to
         /// `source`, which must be evaluated with that source.
@@ -1908,7 +1919,6 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("ON");
             out.on = try self.expression();
             while (try self.takeWord("WHEN")) {
-                if (out.when_count == Ast.merge_clauses) return self.overList("WHEN clauses in one MERGE", Ast.merge_clauses, error.StatementTooComplex);
                 var when: Ast.MergeWhen = .{};
                 if (try self.takeWord("NOT")) {
                     when.matched = false;
@@ -1942,7 +1952,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
                             if (when.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                            try self.pool.pushName(&when.columns, try self.identifier(), 0);
+                            const name = try self.identifier();
+                            try self.pool.pushName(&when.columns, name, 0);
+                            try self.targetSteps(&when.indirection, name, when.columns.len - 1);
                             if (!try self.takeSymbol(.comma)) break;
                         }
                         try self.expectSymbol(.rparen);
@@ -1975,10 +1987,9 @@ pub fn Parser(comptime config: types.Config) type {
                         when.values = row;
                     }
                 }
-                out.whens[out.when_count] = when;
-                out.when_count += 1;
+                try self.pool.pushMergeWhen(&out.whens, when);
             }
-            if (out.when_count == 0) return error.Syntax;
+            if (out.whens.len == 0) return error.Syntax;
             try self.returningClause(&out.returning);
             try self.finish();
             return out;
@@ -5421,6 +5432,19 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// `f[1]`, `f.x` after target `position`'s name: a carrier at the
+        /// end of `list`; the binder folds the targets of one column over
+        /// NULL (transformAssignmentIndirection).
+        fn targetSteps(self: *Self, list: *u16, name: ast.Ident, position: usize) Error!void {
+            if (self.mode != .standard or !(self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) return;
+            const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
+            const tree = try self.fieldTail(try self.subscriptTail(base));
+            const carrier = try self.pool.add(.{ .kind = .null_literal, .integer = @intCast(position), .a = tree });
+            var slot = list;
+            while (slot.* != none) slot = &self.pool.nodes[slot.*].next;
+            slot.* = carrier;
+        }
+
         fn insertTarget(self: *Self) Error!Ast.Insert {
             var out: Ast.Insert = .{ .table = try self.identifier() };
             if (self.mode == .standard and try self.takeSymbol(.dot)) {
@@ -5436,20 +5460,11 @@ pub fn Parser(comptime config: types.Config) type {
             };
             if (!query_ahead and try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
-                var indirect_tail: u16 = none;
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const name = try self.identifier();
                     try self.pool.pushName(&out.columns, name, 0);
-                    if (self.mode == .standard and (self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) {
-                        // `f[1]`, `f.x`: the binder folds the targets of one
-                        // column over NULL (transformAssignmentIndirection).
-                        const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
-                        const tree = try self.fieldTail(try self.subscriptTail(base));
-                        const carrier = try self.pool.add(.{ .kind = .null_literal, .integer = @intCast(out.columns.len - 1), .a = tree });
-                        if (indirect_tail == none) out.indirection = carrier else self.pool.nodes[indirect_tail].next = carrier;
-                        indirect_tail = carrier;
-                    }
+                    try self.targetSteps(&out.indirection, name, out.columns.len - 1);
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -8068,6 +8083,7 @@ pub fn Parser(comptime config: types.Config) type {
                     target.collation = collation_module.c_oid;
                     target.collation_state = .explicit;
                     target.collate_clause = true;
+                    key.pattern = true;
                 }
             }
             // Any other operator is refused by the binder once the key's

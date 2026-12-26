@@ -426,9 +426,8 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
     switch (guc.kind) {
         .string => {
             if (listParameter(guc.name) and !listSyntaxValid(input)) return error.InvalidSettingValue;
-            if (input.len > out.len) return error.InvalidSettingValue;
-            @memcpy(out[0..input.len], input);
-            return out[0..input.len];
+            // As given, whatever its length.
+            return input;
         },
         .bool => return if (parseBool(text) orelse return error.InvalidSettingValue) "on" else "off",
         .@"enum" => {
@@ -461,6 +460,13 @@ const std = @import("std");
 /// "List syntax is invalid.".
 pub fn listParameter(name: []const u8) bool {
     return equalInsensitive(name, "output_plugin_libraries");
+}
+
+/// GUC_LIST_QUOTE: a list value's items are kept as quoted identifiers
+/// (flatten_set_variable_args).
+pub fn listQuoted(name: []const u8) bool {
+    for ([_][]const u8{ "local_preload_libraries", "output_plugin_libraries", "search_path", "session_preload_libraries", "shared_preload_libraries", "temp_tablespaces", "unix_socket_directories" }) |known| if (equalInsensitive(name, known)) return true;
+    return false;
 }
 
 /// SplitGUCList's syntax (varlena.c, separator ','): optional whitespace,

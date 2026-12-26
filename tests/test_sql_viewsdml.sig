@@ -409,6 +409,19 @@ fn mergeReturning() !void {
         "invalid reference to FROM-clause entry for table \"t\"", "There is an entry for table \"t\", but it cannot be referenced from this part of the query.", null);
     try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED BY SOURCE THEN UPDATE SET balance = s.delta",
         "invalid reference to FROM-clause entry for table \"s\"", "There is an entry for table \"s\", but it cannot be referenced from this part of the query.", null);
+    // More WHEN clauses than a fixed list of eight: the first that applies
+    // acts, whatever its position (ExecMergeMatched / ExecMergeNotMatched).
+    try run("CREATE TABLE mw (id int, v int, l int[])");
+    try run("INSERT INTO mw SELECT g, g * 10 FROM generate_series(1, 9) g");
+    try expect("MERGE INTO mw USING generate_series(1, 12) AS s(k) ON mw.id = s.k " ++
+        "WHEN MATCHED AND k = 1 THEN UPDATE SET v = 101 WHEN MATCHED AND k = 2 THEN UPDATE SET v = 102 " ++
+        "WHEN MATCHED AND k = 3 THEN UPDATE SET v = 103 WHEN MATCHED AND k = 4 THEN UPDATE SET v = 104 " ++
+        "WHEN MATCHED AND k = 5 THEN UPDATE SET v = 105 WHEN MATCHED AND k = 6 THEN UPDATE SET v = 106 " ++
+        "WHEN MATCHED AND k = 7 THEN DELETE WHEN MATCHED AND k = 8 THEN DO NOTHING WHEN MATCHED THEN UPDATE SET v = 109 " ++
+        "WHEN NOT MATCHED AND k = 10 THEN INSERT (id, v) VALUES (k, 110) WHEN NOT MATCHED AND k = 11 THEN INSERT (l[2], l[1], id) VALUES (22, 11, k) " ++
+        "WHEN NOT MATCHED THEN INSERT (id) VALUES (k) RETURNING merge_action(), mw.id, mw.v",
+        "UPDATE|1|101;UPDATE|2|102;UPDATE|3|103;UPDATE|4|104;UPDATE|5|105;UPDATE|6|106;DELETE|7|70;UPDATE|9|109;INSERT|10|110;INSERT|11|NULL;INSERT|12|NULL");
+    try expect("SELECT id, v, l FROM mw WHERE id > 7 ORDER BY id", "8|80|NULL;9|109|NULL;10|110|NULL;11|NULL|{11,22};12|NULL|NULL");
     try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
     try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
         "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);

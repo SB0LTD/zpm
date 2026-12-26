@@ -193,7 +193,10 @@ fn statementShape() !void {
     phase = "lists without an option";
     try run("ANALYZE t, t, t, t, t, t, t, t");
     try refused("ANALYZE t, t, t, t, t, t, t, t, t", error.StatementTooComplex, &.{ "more than 8 tables in one maintenance statement", "no option of its own" });
-    try refused("MERGE INTO t USING big ON t.a = big.id WHEN MATCHED AND big.v = 1 THEN DELETE WHEN MATCHED AND big.v = 2 THEN DELETE WHEN MATCHED AND big.v = 3 THEN DELETE WHEN MATCHED AND big.v = 4 THEN DELETE WHEN MATCHED AND big.v = 5 THEN DELETE WHEN MATCHED AND big.v = 6 THEN DELETE WHEN MATCHED AND big.v = 7 THEN DELETE WHEN MATCHED AND big.v = 8 THEN DELETE WHEN MATCHED AND big.v = 9 THEN DELETE", error.StatementTooComplex, &.{ "more than 8 WHEN clauses in one MERGE", "no option of its own" });
+    // MERGE's WHEN clauses: 9 bind, 64 fit, 65 do not.
+    try run("MERGE INTO t USING t s ON t.a = s.a" ++ " WHEN MATCHED AND s.a = 1 THEN DO NOTHING" ** 9);
+    try run("MERGE INTO t USING t s ON t.a = s.a" ++ " WHEN MATCHED AND false THEN DO NOTHING" ** 64);
+    try refused("MERGE INTO t USING t s ON t.a = s.a" ++ " WHEN MATCHED AND false THEN DO NOTHING" ** 65, error.StatementTooComplex, &.{ "more than 64 WHEN clauses in one MERGE", "no option of its own" });
 }
 
 fn workspace() !void {
