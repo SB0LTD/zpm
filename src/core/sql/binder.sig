@@ -29312,7 +29312,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
         /// range check, then ATExecSetStatistics): only an expression
-        /// column takes a target, which this engine does not store.
+        /// column takes a target, kept with the table's settings
+        /// (rel_settings.putIndexStatistics; -1: none).
         fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
             const number = try indexColumnNumber(context, option.column);
             const at = secondaryIndexNamed(context, namespace, name) orelse return false;
@@ -29330,7 +29331,27 @@ pub fn Binder(comptime config: types.Config) type {
             if (key != S.expression_key)
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
-            bound.* = .{ .noop = .alter_table };
+            // PostgreSQL lowers a higher one with a warning.
+            const target = @min(option.value, 10000);
+            var live: [S.index_capacity]u32 = undefined;
+            for (entry.indexes[0..entry.index_count], 0..) |*other, slot| live[slot] = other.oid;
+            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
+            var digits: [8]u8 = undefined;
+            var bytes: [2 * S.reloptions_capacity]u8 = undefined;
+            var list: RS.Builder = .{ .out = &bytes };
+            try RS.putIndexStatistics(current, index.oid, position + 1, if (target < 0) null else std.fmt.bufPrint(&digits, "{d}", .{target}) catch unreachable, live[0..entry.index_count], &list);
+            const final = list.slice();
+            if (std.mem.eql(u8, final, current)) {
+                bound.* = .{ .noop = .alter_table };
+                return true;
+            }
+            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
+            alterOfInto(context, at.slot, .alter_table, out);
+            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
+            out.extras.reloptions.len = @intCast(final.len);
+            out.settings = true;
             return true;
         }
 
