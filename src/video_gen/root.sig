@@ -1,0 +1,28 @@
+//! Clips from words and a first picture, on an NVIDIA card: Wan 2.2 TI2V 5B
+//! (Apache-2.0). It works on the card with image_gen's device and kernels.
+//!
+//!   text         the prompt's pieces and UMT5, which reads them
+//!   transformer  the clip model
+//!   vae          latents to pictures and back, over time
+//!   schedule     steps and solvers
+//!   files        the model's files, and changes to it (FastWan's LoRA)
+//!   movie        MP4 files, by Windows' own encoder
+//!   pipeline     all of it together
+pub const gen = @import("image_gen");
+pub const files = @import("files.sig");
+pub const text = @import("text.sig");
+pub const transformer = @import("transformer.sig");
+pub const vae = @import("vae.sig");
+pub const schedule = @import("schedule.sig");
+pub const movie = @import("movie.sig");
+pub const pipeline = @import("pipeline.sig");
+
+test {
+    _ = files;
+    _ = text;
+    _ = transformer;
+    _ = vae;
+    _ = schedule;
+    _ = movie;
+    _ = pipeline;
+}

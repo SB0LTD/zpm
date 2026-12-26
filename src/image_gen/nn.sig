@@ -58,7 +58,7 @@ pub const Matrix = struct {
         try self.unpackTo(d, to);
         return to;
     }
-    fn unpackTo(self: *const Matrix, d: *Device, to: u64) Error!void {
+    pub fn unpackTo(self: *const Matrix, d: *Device, to: u64) Error!void {
         if (self.rest) |rest| {
             const some = self.outputs / 3 * self.inputs * device.width(d.operand);
             for ([_]weights.Tensor{ self.from, rest[0], rest[1] }, 0..) |t, i| try (Matrix{ .from = t, .outputs = self.outputs / 3, .inputs = self.inputs }).unpackTo(d, to + i * some);

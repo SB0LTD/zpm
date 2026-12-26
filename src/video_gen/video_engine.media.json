@@ -1,0 +1,68 @@
+{
+ "protocol": 1,
+ "id": "sbai-video",
+ "name": "sbai clips",
+ "program": "video_engine.exe",
+ "args": [],
+ "models": [
+  {
+   "id": "wan2.2-ti2v-5b-fast",
+   "name": "Wan 2.2 5B, fast",
+   "license": "Apache-2.0",
+   "note": "Clips of up to five seconds from words, or from words and a first picture, in three steps. Needs an NVIDIA card with 8 GB.",
+   "path": "C:\\Just-Things\\Projects\\Models\\wan2.2-ti2v-5b",
+   "memory_mb": 7000,
+   "tasks": ["video"],
+   "min_side": 256,
+   "max_side": 1280,
+   "grid": 32,
+   "max_pixels": 901120,
+   "width": 1280,
+   "height": 704,
+   "max_steps": 8,
+   "steps": 3,
+   "max_guidance": 0,
+   "max_count": 1,
+   "start_image": true,
+   "end_image": false,
+   "preview": true,
+   "fps": [24],
+   "min_seconds": 1,
+   "max_seconds": 5,
+   "seconds": 5,
+   "options": [
+    {"id": "memory", "name": "Graphics memory", "help": "Low sends the model's layers to the card for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"], "usual": 0}
+   ]
+  },
+  {
+   "id": "wan2.2-ti2v-5b",
+   "name": "Wan 2.2 5B",
+   "license": "Apache-2.0",
+   "note": "The whole model with many steps, guidance and words for what to leave out. Takes many times as long as the fast one.",
+   "path": "C:\\Just-Things\\Projects\\Models\\wan2.2-ti2v-5b",
+   "memory_mb": 7000,
+   "tasks": ["video"],
+   "min_side": 256,
+   "max_side": 1280,
+   "grid": 32,
+   "max_pixels": 901120,
+   "width": 1280,
+   "height": 704,
+   "max_steps": 50,
+   "steps": 30,
+   "max_guidance": 10,
+   "guidance": 5,
+   "max_count": 1,
+   "start_image": true,
+   "end_image": false,
+   "preview": true,
+   "fps": [24],
+   "min_seconds": 1,
+   "max_seconds": 5,
+   "seconds": 5,
+   "options": [
+    {"id": "memory", "name": "Graphics memory", "help": "Low sends the model's layers to the card for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"], "usual": 0}
+   ]
+  }
+ ]
+}

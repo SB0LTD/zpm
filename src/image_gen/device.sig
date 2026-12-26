@@ -135,7 +135,7 @@ pub const Device = struct {
             args: Args,
             items: usize,
             const share: usize = switch (kernel) {
-                .softmax, .row_rms, .row_moments, .group_sums => 8,
+                .softmax, .row_rms, .row_moments, .group_sums, .soften, .pixel_norm => 8,
                 .product => 64,
                 else => 16384,
             };

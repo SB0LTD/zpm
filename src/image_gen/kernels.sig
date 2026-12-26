@@ -347,6 +347,147 @@ pub const list = struct {
         for (0..a.n[0]) |k| sum += load(a.n[2], a.p[0], x + @as(u32, @intCast(k))) * load(a.n[2], a.p[1], w + @as(u32, @intCast(k)));
         at(f32, a.p[2])[row * a.n[5] + column] = sum;
     }
+    // For video (src/video_gen): what its models do otherwise.
+
+    /// out = (x - mean[row]) * inverse[row] * scale[column] + shift[column].
+    /// The first rows can have a scale and shift of their own.
+    /// p: x, moments, shift and scale (one after the other), out, the same
+    /// two for the first rows. n: width, kind of out, first rows.
+    pub fn shifted(i: u32, a: Args) void {
+        const w = a.n[0];
+        const row = i / w;
+        const c = i % w;
+        const m = at(f32, a.p[1]);
+        const s = at(f32, if (row < a.n[2]) a.p[4] else a.p[2]);
+        store(a.n[1], a.p[3], i, (at(f32, a.p[0])[i] - m[2 * row]) * m[2 * row + 1] * s[w + c] + s[c]);
+    }
+
+    /// x += y * gate[column]. p: x, y, gate, gate of the first rows.
+    /// n: width, first rows.
+    pub fn add_gated(i: u32, a: Args) void {
+        const g = at(f32, if (i / a.n[0] < a.n[1]) a.p[3] else a.p[2]);
+        at(f32, a.p[0])[i] += at(f32, a.p[1])[i] * g[i % a.n[0]];
+    }
+
+    /// out = gelu(x + bias[column]) * y, gelu as with tanh.
+    /// p: x, bias (0: none), y (0: none), out. n: width, kind of out.
+    pub fn gelu(i: u32, a: Args) void {
+        var x = at(f32, a.p[0])[i];
+        if (a.p[1] != 0) x += at(f32, a.p[1])[i % a.n[0]];
+        // x / 2 * (1 + tanh z) = x / (1 + e^(-2z))
+        const z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        var y = x / (1 + exp(-2 * z));
+        if (a.p[2] != 0) y *= at(f32, a.p[2])[i];
+        store(a.n[1], a.p[3], i, y);
+    }
+
+    /// Per query of a head: scores and what the distance adds to them, to
+    /// weights that sum to one. Behind the last key come zeros.
+    /// p: scores[head][query][key], by distance[head][key - query + queries - 1],
+    /// out[head][query][line]. n: keys, queries, line, kind of out.
+    pub fn soften(i: u32, a: Args) void {
+        const keys = a.n[0];
+        const head = i / a.n[1];
+        const query = i % a.n[1];
+        const s = at(f32, a.p[0] + 4 * @as(u64, i) * keys);
+        const near = at(f32, a.p[1] + 4 * (@as(u64, head) * (keys + a.n[1] - 1) + a.n[1] - 1 - query));
+        var most: f32 = -3.0e38;
+        for (0..keys) |k| most = @max(most, s[k] + near[k]);
+        var sum: f32 = 0;
+        for (0..keys) |k| sum += exp(s[k] + near[k] - most);
+        const inverse = 1 / sum;
+        const to = a.p[2] + (if (a.n[3] == 0) @as(u64, 4) else 2) * @as(u64, i) * a.n[2];
+        for (0..a.n[2]) |k| store(a.n[3], to, @intCast(k), if (k < keys) exp(s[k] + near[k] - most) * inverse else 0);
+    }
+
+    /// Rows to columns: out[column][row], zeros behind the last row.
+    /// p: x, out. n: rows, columns, length of an out line, kind, kind of out.
+    pub fn turned(i: u32, a: Args) void {
+        const row = i % a.n[2];
+        store(a.n[4], a.p[1], i, if (row < a.n[0]) load(a.n[3], a.p[0], row * a.n[1] + i / a.n[2]) else 0);
+    }
+
+    /// Per pixel: its channels made one length times gain[channel], then silu
+    /// if wanted. p: x, gain, out. n: channels, kind of x, kind of out, silu.
+    pub fn pixel_norm(i: u32, a: Args) void {
+        const channels = a.n[0];
+        const from = i * channels;
+        const gain = at(f32, a.p[1]);
+        var squares: f32 = 0;
+        for (0..channels) |c| {
+            const v = load(a.n[1], a.p[0], from + @as(u32, @intCast(c)));
+            squares += v * v;
+        }
+        const by = 1 / @sqrt(squares / f(channels) + 1e-20);
+        for (0..channels) |c| {
+            const k = from + @as(u32, @intCast(c));
+            const v = load(a.n[1], a.p[0], k) * by * gain[c];
+            store(a.n[2], a.p[2], k, if (a.n[3] != 0) silu(v) else v);
+        }
+    }
+
+    /// `around` for a convolution over three pictures, the last the newest:
+    /// out[pixel][picture][place][channel]. p: the pictures (0: nothing but
+    /// zeros), out. n: width and height, channels, kind of the pictures,
+    /// first line, side (3 or 1), kind of out.
+    pub fn around_time(i: u32, a: Args) void {
+        const channels = a.n[2];
+        const side = a.n[5];
+        const places = side * side;
+        const c = i % channels;
+        const place = i / channels % places;
+        const picture = i / channels / places % 3;
+        const pixel = i / channels / places / 3;
+        // One more than the place, so that it stays above zero.
+        const y = a.n[4] + pixel / a.n[0] + place / side + 1 - side / 2;
+        const x = pixel % a.n[0] + place % side + 1 - side / 2;
+        const from = a.p[picture];
+        var v: f32 = 0;
+        if (from != 0 and y >= 1 and x >= 1 and y <= a.n[1] and x <= a.n[0]) v = load(a.n[3], from, ((y - 1) * a.n[0] + x - 1) * channels + c);
+        store(a.n[6], a.p[3], i, v);
+    }
+
+    /// Adds a picture to a larger one, whose channels become places and times.
+    /// p: x, the smaller picture. n: width and channels of x, channels of the
+    /// smaller one, side factor, time factor, which of the times, kind.
+    pub fn add_spread(i: u32, a: Args) void {
+        const wide = a.n[0];
+        const deep = a.n[1];
+        const side = a.n[3];
+        const o = i % deep;
+        const x = i / deep % wide;
+        const y = i / deep / wide;
+        const k = ((o * a.n[4] + a.n[5]) * side + y % side) * side + x % side;
+        const again = deep * a.n[4] * side * side / a.n[2];
+        const v = load(a.n[6], a.p[1], (y / side * (wide / side) + x / side) * a.n[2] + k / again);
+        store(a.n[6], a.p[0], i, load(a.n[6], a.p[0], i) + v);
+    }
+
+    /// The other way: adds the means of places and times of a larger picture.
+    /// p: x, the larger pictures (0: nothing but zeros). n: width and
+    /// channels of x, channels of the larger ones, side factor, time factor
+    /// (1 or 2), kind.
+    pub fn add_mean(i: u32, a: Args) void {
+        const wide = a.n[0];
+        const deep = a.n[1];
+        const side = a.n[3];
+        const factor = a.n[4] * side * side;
+        const size = a.n[2] * factor / deep;
+        const o = i % deep;
+        const x = i / deep % wide;
+        const y = i / deep / wide;
+        var sum: f32 = 0;
+        for (0..size) |g| {
+            const k = o * size + @as(u32, @intCast(g));
+            const within = k % factor;
+            const from = a.p[1 + within / (side * side)];
+            if (from == 0) continue;
+            const v = y * side + within / side % side;
+            const u = x * side + within % side;
+            sum += load(a.n[5], from, (v * wide * side + u) * a.n[2] + k / factor);
+        }
+        store(a.n[5], a.p[0], i, load(a.n[5], a.p[0], i) + sum / f(size));
+    }
 };
 
 pub const Kernel = enum {
@@ -369,6 +510,15 @@ pub const Kernel = enum {
     normed,
     finish,
     product,
+    shifted,
+    add_gated,
+    gelu,
+    soften,
+    turned,
+    pixel_norm,
+    around_time,
+    add_spread,
+    add_mean,
 };
 
 fn Entry(comptime k: Kernel) type {
