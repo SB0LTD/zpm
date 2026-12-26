@@ -12,7 +12,7 @@ pub const V = @Vector(8, f32);
 pub const most_in = 1 << 15;
 
 /// How a type is multiplied.
-const Way = enum { q4k, q6k, bytes, open };
+const Way = enum { q4k, q5k, q6k, bytes, open };
 
 pub const Engine = struct {
     pool: *Pool,
@@ -31,6 +31,7 @@ pub const Engine = struct {
         if (e.exact) return .open;
         return switch (m.type) {
             .q4_k => .q4k,
+            .q5_k => if (@hasDecl(quantized, "dotQ5KQ8KTile")) .q5k else .open,
             .q6_k => .q6k,
             .q8_0, .q4_0 => .bytes,
             else => .open,
@@ -95,10 +96,14 @@ pub const Engine = struct {
         inline fn tile(p: *const Product, comptime n: usize, r: usize, first: usize, row: []const u8, line: []const f32, wide: []const u8, add: f32) void {
             const in = p.m.in;
             const got: [n]f32 = switch (p.way) {
-                .q4k, .q6k => blk: {
+                inline .q4k, .q5k, .q6k => |way| blk: {
                     var a: [n][*]const quantized.Q8KBlock = undefined;
                     for (&a, 0..) |*q, k| q.* = p.q8k(first + k);
-                    break :blk if (p.way == .q4k) quantized.dotQ4KQ8KTile(n, row, a, in / 256) else quantized.dotQ6KQ8KTile(n, row, a, in / 256);
+                    break :blk switch (way) {
+                        .q4k => quantized.dotQ4KQ8KTile(n, row, a, in / 256),
+                        .q5k => if (@hasDecl(quantized, "dotQ5KQ8KTile")) quantized.dotQ5KQ8KTile(n, row, a, in / 256) else unreachable,
+                        else => quantized.dotQ6KQ8KTile(n, row, a, in / 256),
+                    };
                 },
                 .bytes => blk: {
                     var a: [n][*]const quantized.Q80Block = undefined;
@@ -205,6 +210,11 @@ pub fn addHalf(to: []f32, x: [*]const f16, scale: f32) void {
     var i: usize = 0;
     while (i + 8 <= to.len) : (i += 8) to[i..][0..8].* = @mulAdd(V, halves(x + i), @splat(scale), to[i..][0..8].*);
     while (i < to.len) : (i += 1) to[i] += @as(f32, x[i]) * scale;
+}
+/// As its models were trained: through a tanh.
+pub fn gelu(x: f32) f32 {
+    const y = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1 + std.math.tanh(y));
 }
 pub fn toHalves(x: []const f32, to: [*]f16) void {
     var i: usize = 0;

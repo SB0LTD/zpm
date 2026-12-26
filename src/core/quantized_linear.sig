@@ -14,6 +14,7 @@ pub const Error = error{
 
 pub const QK_K: usize = 256;
 pub const Q4_K_BLOCK_BYTES: usize = 144;
+pub const Q5_K_BLOCK_BYTES: usize = 176;
 pub const Q6_K_BLOCK_BYTES: usize = 210;
 pub const QK8_0: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34;
@@ -411,23 +412,34 @@ pub fn dequantizeQ80(output: []f32, weight_bytes: []const u8) Error!void {
 /// prefill cheaper per token than decode. Callers guarantee that the weight
 /// row and every activation row hold `blocks` complete blocks.
 pub fn dotQ4KQ8KTile(comptime count: usize, weight_bytes: []const u8, activations: [count][*]const Q8KBlock, blocks: usize) [count]f32 {
-    return dotQ4KQ8KTileWith(neon_dotprod, count, weight_bytes, activations, blocks);
+    return dotQ4KQ8KTileWith(neon_dotprod, false, count, weight_bytes, activations, blocks);
+}
+/// Q5_K: a Q4_K block with 32 bytes of fifth bits between scales and nibbles.
+pub fn dotQ5KQ8KTile(comptime count: usize, weight_bytes: []const u8, activations: [count][*]const Q8KBlock, blocks: usize) [count]f32 {
+    return dotQ4KQ8KTileWith(neon_dotprod, true, count, weight_bytes, activations, blocks);
 }
 
 /// `quads` selects dotQuads (AArch64 sdot) for the sub-block dots; x86 keeps
 /// its vpmaddubsw row kernels. Both produce the same integers and floats.
-fn dotQ4KQ8KTileWith(comptime quads: bool, comptime count: usize, weight_bytes: []const u8, activations: [count][*]const Q8KBlock, blocks: usize) [count]f32 {
+fn dotQ4KQ8KTileWith(comptime quads: bool, comptime fifth: bool, comptime count: usize, weight_bytes: []const u8, activations: [count][*]const Q8KBlock, blocks: usize) [count]f32 {
     var sums: [count]F32x8 = @splat(@splat(0));
     for (0..blocks) |block_index| {
-        const block = weight_bytes[block_index * Q4_K_BLOCK_BYTES ..][0..Q4_K_BLOCK_BYTES];
+        const size = if (fifth) Q5_K_BLOCK_BYTES else Q4_K_BLOCK_BYTES;
+        const block = weight_bytes[block_index * size ..][0..size];
         const unpacked = unpackScalesQ4K(block[4..16]);
         const scales: @Vector(8, i16) = unpacked[0];
         const mins: @Vector(8, i16) = unpacked[1];
         var integer: [count]I32x8 = @splat(@splat(0));
         inline for (0..4) |pair| {
-            const quants: Bytes32 = block[16 + pair * 32 ..][0..32].*;
-            const low = quants & @as(Bytes32, @splat(0x0f));
-            const high = quants >> @as(Bytes32, @splat(4));
+            const quants: Bytes32 = block[size - 128 + pair * 32 ..][0..32].*;
+            var low = quants & @as(Bytes32, @splat(0x0f));
+            var high = quants >> @as(Bytes32, @splat(4));
+            if (fifth) {
+                const bits: Bytes32 = block[16..48].*;
+                const one: Bytes32 = @splat(1);
+                low |= (bits >> @as(Bytes32, @splat(pair * 2)) & one) << @as(Bytes32, @splat(4));
+                high |= (bits >> @as(Bytes32, @splat(pair * 2 + 1)) & one) << @as(Bytes32, @splat(4));
+            }
             if (quads) {
                 // Lane l of a dotQuads sum covers the same four elements as
                 // lane l of mulAddWords(mulAddPairs(..)): equal integers.
@@ -1348,9 +1360,9 @@ test "tiled Q8_K dots equal one row at a time" {
     }
     if (quad_dots) {
         // The dotQuads row kernels equal the portable ones bit for bit.
-        const q4_quads = dotQ4KQ8KTileWith(true, 4, &q4, pointers, 2);
+        const q4_quads = dotQ4KQ8KTileWith(true, false, 4, &q4, pointers, 2);
         const q6_quads = dotQ6KQ8KTileWith(true, 4, &q6, pointers, 2);
-        const q4_portable = dotQ4KQ8KTileWith(false, 4, &q4, pointers, 2);
+        const q4_portable = dotQ4KQ8KTileWith(false, false, 4, &q4, pointers, 2);
         const q6_portable = dotQ6KQ8KTileWith(false, 4, &q6, pointers, 2);
         for (0..4) |row| {
             if (q4_quads[row] != q4_portable[row] or q6_quads[row] != q6_portable[row]) return error.TestUnexpectedResult;

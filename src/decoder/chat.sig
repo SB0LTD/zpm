@@ -145,7 +145,9 @@ pub const State = struct {
         s.slot_count = 0;
         s.text_len = 0;
         if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking});
-        const plain = !fold and for (chat.messages) |m| {
+        // Phi reads its tools, as a text, from the system message.
+        const inside = chat.tools.len > 0 and (s.says("message['tools']") or s.says("message.tools"));
+        const plain = !fold and !inside and for (chat.messages) |m| {
             if (m.tool_calls.len > 0 or m.tool_call_id.len > 0 or m.reasoning != null) break false;
         } else true;
         if (plain) {
@@ -158,6 +160,11 @@ pub const State = struct {
             if (chat.tools.len > 0) try s.print("{d}] -%}}", .{chat.messages.len});
         } else {
             try s.put("{%- set sent = messages -%}{%- set messages = [");
+            if (inside and chat.messages[0].role != .system) {
+                try s.put("{'role': 'system', 'content': '', 'tools': ");
+                try s.quote(chat.tools);
+                try s.put("}, ");
+            }
             for (chat.messages, 0..) |m, i| {
                 if (fold and i == 0) continue;
                 try s.print("{{'role': '{s}', 'content': ", .{@tagName(m.role)});
@@ -167,6 +174,10 @@ pub const State = struct {
                     s.text_len += both.len;
                     try s.quote(both);
                 } else try s.quote(m.content);
+                if (inside and i == 0 and m.role == .system) {
+                    try s.put(", 'tools': ");
+                    try s.quote(chat.tools);
+                }
                 if (m.reasoning) |r| {
                     try s.put(", 'reasoning_content': ");
                     try s.quote(r);

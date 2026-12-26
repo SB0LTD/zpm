@@ -19,12 +19,25 @@ pub const Family = struct {
     name: []const u8,
     /// Which numbers of a head turn together: neighbours, as Llama's files
     /// hold q and k, or the first half with the second.
-    turn: enum { neighbours, halves },
+    turn: enum { neighbours, halves } = .halves,
+    /// q, k and v, and gate and up, lie in one matrix each.
+    joined: bool = false,
+    /// Words go in longer, by the root of the width.
+    long_words: bool = false,
+    /// What bends the gate.
+    bend: Bend = .silu,
+    /// Every so many layers one sees all; the others see `window` places.
+    /// 0: all are the same.
+    wide_every: usize = 0,
 };
+pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
     .{ .name = "llama", .turn = .neighbours },
-    .{ .name = "qwen2", .turn = .halves },
-    .{ .name = "qwen3", .turn = .halves },
+    .{ .name = "qwen2" },
+    .{ .name = "qwen3" },
+    .{ .name = "qwen3moe" },
+    .{ .name = "phi3", .joined = true },
+    .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
 };
 
 pub const Matrix = struct {
@@ -39,6 +52,11 @@ pub const Matrix = struct {
     pub fn row(m: *const Matrix, i: usize) []const u8 {
         const size = m.rowBytes();
         return m.bytes[i * size ..][0..size];
+    }
+    /// `count` rows from `first` on, as a matrix.
+    pub fn some(m: *const Matrix, first: usize, count: usize) Matrix {
+        const size = m.rowBytes();
+        return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in };
     }
 };
 /// Added to a layer's result; empty when the file has none.
@@ -57,12 +75,19 @@ pub const Layer = struct {
     q_norm: Vector,
     k_norm: Vector,
     forward_norm: Vector,
+    /// Of all experts one below the other, when there is a router.
     gate: Matrix,
     up: Matrix,
     down: Matrix,
+    /// Which experts a token goes to; empty in a plain layer.
+    router: Matrix,
+    /// Of what attention and the forward part give, before it is added.
+    after_attention: Vector,
+    after_forward: Vector,
 };
 
 pub const most_parts = 64;
+pub const most_experts = 1024;
 
 pub const Model = struct {
     family: *const Family,
@@ -77,8 +102,18 @@ pub const Model = struct {
     /// The longest text it was made for.
     context: usize,
     eps: f32,
-    /// Radians per place, one for each pair of a head.
-    turns: []f64,
+    /// Radians per place, one for each pair that turns; the rest of a head
+    /// stays. The second for layers that see only a window.
+    turns: [2][]f64,
+    /// The turned pairs also grow by this.
+    turn_gain: f64,
+    /// Factor of the scores of attention.
+    score_scale: f32,
+    /// How many places back a layer sees, itself included, if not all.
+    window: usize,
+    experts: usize,
+    /// How many of them a token goes to.
+    experts_used: usize,
     layers: []Layer,
     words: Matrix,
     norm: Vector,
@@ -97,6 +132,10 @@ pub const Model = struct {
         return error.Unsupported;
     }
 
+    /// Whether a layer sees only `window` places.
+    pub fn near(m: *const Model, layer: usize) bool {
+        return m.window > 0 and (m.family.wide_every == 0 or (layer + 1) % m.family.wide_every != 0);
+    }
     /// `first` is the file, or the first of its parts. The bytes stay.
     pub fn open(m: *Model, space: *Storage, first: []const u8) Error!void {
         m.space = space;
@@ -159,7 +198,8 @@ pub const Model = struct {
     }
 
     /// Reads the shape and finds every matrix, once all parts are added.
-    pub fn read(m: *Model) Error!void {
+    /// `asked`: the longest text it will be used for.
+    pub fn read(m: *Model, asked: usize) Error!void {
         m.width = try m.count("embedding_length");
         m.inner = try m.count("feed_forward_length");
         m.heads = try m.count("attention.head_count");
@@ -170,7 +210,18 @@ pub const Model = struct {
         if (m.heads > 1024 or m.heads % m.groups != 0 or m.head % 2 != 0 or m.head > 4096 or layers > 1024) return error.Damaged;
         if (@max(m.width, @max(m.inner, m.heads * m.head)) > @import("rows.sig").most_in) return m.no("its layers are wider than this engine runs", .{});
         if (try m.countOr("attention.value_length", m.head) != m.head) return m.no("its keys and values differ in length", .{});
-        if (m.own("expert_count")) |k| if (k.unsigned() orelse 0 != 0) return m.no("models made of experts are not run yet", .{});
+        m.experts = 0;
+        m.experts_used = 0;
+        if (m.own("expert_count")) |k| if (k.unsigned() orelse 0 != 0) {
+            if (!std.mem.eql(u8, m.family.name, "qwen3moe")) return m.no("a {s} model made of experts is not run here", .{m.family.name});
+            m.experts = try m.count("expert_count");
+            m.experts_used = try m.count("expert_used_count");
+            if (m.experts > most_experts or m.experts_used > m.experts) return m.no("it has more than {d} experts", .{most_experts});
+        };
+        m.window = try m.countOr("attention.sliding_window", 0);
+        // The largest Gemma 3 is the one that differs in this.
+        const scaled = if (m.family.wide_every != 0 and layers == 62) m.width / m.heads else m.head;
+        m.score_scale = 1 / @sqrt(@as(f32, @floatFromInt(scaled)));
         m.eps = @floatCast(m.real("attention.layer_norm_rms_epsilon") orelse return m.no("the header lacks attention.layer_norm_rms_epsilon", .{}));
 
         const words = m.tensor("token_embd.weight") orelse return m.no("the table of words is not in the file", .{});
@@ -178,7 +229,7 @@ pub const Model = struct {
         m.words = try m.matrix("token_embd.weight", m.vocabulary, m.width);
         m.norm = try m.vector("output_norm.weight", m.width);
         m.out = if (m.tensor("output.weight") == null) m.words else try m.matrix("output.weight", m.vocabulary, m.width);
-        try m.readTurns();
+        try m.readTurns(asked);
 
         m.layers = m.space.take(Layer, layers) catch return error.NotEnoughMemory;
         const wide = m.heads * m.head;
@@ -187,14 +238,24 @@ pub const Model = struct {
             var b: [64]u8 = undefined;
             const N = struct {
                 fn of(buf: []u8, at: usize, part: []const u8) []const u8 {
-                    return std.fmt.bufPrint(buf, "blk.{d}.{s}", .{ at, part }) catch unreachable;
+                    return with(buf, at, part, "");
+                }
+                fn with(buf: []u8, at: usize, part: []const u8, end: []const u8) []const u8 {
+                    return std.fmt.bufPrint(buf, "blk.{d}.{s}{s}", .{ at, part, end }) catch unreachable;
                 }
             };
+            const all: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "attn_qkv.weight"), wide + 2 * narrow, m.width) else .{};
+            const both: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "ffn_up.weight"), 2 * m.inner, m.width) else .{};
+            const router: Matrix = if (m.experts > 0 and m.tensor(N.of(&b, i, "ffn_gate_inp.weight")) != null) try m.matrix(N.of(&b, i, "ffn_gate_inp.weight"), m.experts, m.width) else .{};
+            const inner = if (router.out > 0) try m.count("expert_feed_forward_length") else m.inner;
+            if (inner > m.inner) return error.Damaged;
+            const end = if (router.out > 0) "_exps.weight" else ".weight";
+            const times = @max(1, router.out);
             l.* = .{
                 .attention_norm = try m.vector(N.of(&b, i, "attn_norm.weight"), m.width),
-                .q = try m.matrix(N.of(&b, i, "attn_q.weight"), wide, m.width),
-                .k = try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
-                .v = try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
+                .q = if (m.family.joined) all.some(0, wide) else try m.matrix(N.of(&b, i, "attn_q.weight"), wide, m.width),
+                .k = if (m.family.joined) all.some(wide, narrow) else try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
+                .v = if (m.family.joined) all.some(wide + narrow, narrow) else try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
                 .o = try m.matrix(N.of(&b, i, "attn_output.weight"), m.width, wide),
                 .q_bias = try m.maybe(N.of(&b, i, "attn_q.bias"), wide),
                 .k_bias = try m.maybe(N.of(&b, i, "attn_k.bias"), narrow),
@@ -203,9 +264,12 @@ pub const Model = struct {
                 .q_norm = try m.maybe(N.of(&b, i, "attn_q_norm.weight"), m.head),
                 .k_norm = try m.maybe(N.of(&b, i, "attn_k_norm.weight"), m.head),
                 .forward_norm = try m.vector(N.of(&b, i, "ffn_norm.weight"), m.width),
-                .gate = try m.matrix(N.of(&b, i, "ffn_gate.weight"), m.inner, m.width),
-                .up = try m.matrix(N.of(&b, i, "ffn_up.weight"), m.inner, m.width),
-                .down = try m.matrix(N.of(&b, i, "ffn_down.weight"), m.width, m.inner),
+                .gate = if (m.family.joined) both.some(0, m.inner) else try m.matrix(N.with(&b, i, "ffn_gate", end), times * inner, m.width),
+                .up = if (m.family.joined) both.some(m.inner, m.inner) else try m.matrix(N.with(&b, i, "ffn_up", end), times * inner, m.width),
+                .down = try m.matrix(N.with(&b, i, "ffn_down", end), times * m.width, inner),
+                .router = router,
+                .after_attention = try m.maybe(N.of(&b, i, "post_attention_norm.weight"), m.width),
+                .after_forward = try m.maybe(N.of(&b, i, "post_ffw_norm.weight"), m.width),
             };
             if ((l.q_norm.len == 0) != (l.k_norm.len == 0)) return error.Damaged;
         }
@@ -213,21 +277,38 @@ pub const Model = struct {
 
     /// The speed at which each pair of a head turns, and how a model made for
     /// long texts slows it down.
-    fn readTurns(m: *Model) Error!void {
-        const half = m.head / 2;
-        if (try m.countOr("rope.dimension_count", m.head) != m.head) return m.no("only a part of each head turns with the place", .{});
+    fn readTurns(m: *Model, asked: usize) Error!void {
+        const turned = try m.countOr("rope.dimension_count", m.head);
+        if (turned > m.head or turned % 2 != 0) return error.Damaged;
+        if (turned != m.head and m.family.turn == .neighbours) return m.no("only a part of each head turns with the place", .{});
+        const half = turned / 2;
         const base = m.real("rope.freq_base") orelse 10000;
-        m.turns = m.space.take(f64, half) catch return error.NotEnoughMemory;
-        for (m.turns, 0..) |*t, i| t.* = std.math.pow(f64, base, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(m.head)));
-        const factors = try m.maybe("rope_freqs.weight", half);
-        for (factors, m.turns[0..factors.len]) |f, *t| t.* /= f;
-        if (factors.len != 0) return;
+        m.turn_gain = 1;
+        for (&m.turns, [2]f64{ base, if (m.family.wide_every > 0) m.real("rope.freq_base_swa") orelse 10000 else base }) |*all, b| {
+            all.* = m.space.take(f64, half) catch return error.NotEnoughMemory;
+            for (all.*, 0..) |*t, i| t.* = std.math.pow(f64, b, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(turned)));
+        }
+        // A family with two kinds of layers stretches only those that see all.
+        const both: []const []f64 = if (m.family.wide_every > 0) m.turns[0..1] else &m.turns;
+        const made_for = try m.countOr("rope.scaling.original_context_length", m.context);
+        const long = @min(asked, m.context) > made_for;
+        for ([_][]const u8{ "rope_freqs.weight", if (long) "rope_factors_long.weight" else "rope_factors_short.weight" }) |name| {
+            const factors = try m.maybe(name, half);
+            if (factors.len == 0) continue;
+            for (both) |turns| for (factors, turns) |f, *t| {
+                t.* /= f;
+            };
+            m.turn_gain = m.real("rope.scaling.attn_factor") orelse 1;
+            return;
+        }
         const kind = if (m.own("rope.scaling.type")) |k| k.str() orelse return error.Damaged else "none";
         const factor = m.real("rope.scaling.factor") orelse m.real("rope.scale_linear") orelse 1;
         if (!(factor > 0)) return error.Damaged;
         if (std.mem.eql(u8, kind, "none") and m.own("rope.scaling.factor") != null) return;
         if (std.mem.eql(u8, kind, "none") or std.mem.eql(u8, kind, "linear")) {
-            for (m.turns) |*t| t.* /= factor;
+            for (both) |turns| for (turns) |*t| {
+                t.* /= factor;
+            };
             return;
         }
         return m.no("it stretches its places in the way \"{s}\", which is not known here", .{kind[0..@min(kind.len, 40)]});

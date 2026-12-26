@@ -3,10 +3,14 @@
     decoder_test.py scores CHECK MODEL.gguf [safetensors FOLDER]
     decoder_test.py engine ENGINE MODEL.gguf [more of the engine's arguments]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
+    decoder_test.py noise CHECK
+
+`noise` does what `scores` does with small models of random numbers made here,
+one for each family, so that also those are proved whose files are large.
 
 `scores` opens the GGUF here, with nothing of the engine's, and compares the
-scores after every token of a text, with every number as f32 and then on the
-fast paths. With the folder of the model the GGUF was made of, the weights
+scores after every token of a text, with every number as f32, on the fast
+paths, and, when CARD_RUN is set, on the card. With the folder of the model the GGUF was made of, the weights
 come from there instead. `engine` talks with the engine as an app does. CHECK
 is src/decoder/check.sig, ENGINE is tools/decoder_engine.sig.
 """
@@ -61,7 +65,7 @@ class Gguf:
         """As float64, rows first."""
         dims, kind, at = s.tensors[name]
         n = int(np.prod(dims))
-        block, size = {0: (1, 4), 1: (1, 2), 30: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 8: (32, 34), 12: (256, 144), 14: (256, 210)}[kind]
+        block, size = {0: (1, 4), 1: (1, 2), 30: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 8: (32, 34), 12: (256, 144), 13: (256, 176), 14: (256, 210)}[kind]
         raw = np.asarray(s.raw[s.data + at:s.data + at + n // block * size])
         if kind == 0:
             x = raw.view("<f4").astype(np.float64)
@@ -82,11 +86,13 @@ class Gguf:
             elif kind == 6:
                 q = np.concatenate([b[:, 6:] & 15, b[:, 6:] >> 4], 1) | np.unpackbits(b[:, 2:6], axis=1, bitorder="little") << 4
                 x = half(0) * (q.astype(np.float64) - 16)
-            elif kind == 12:
-                sc, q = b[:, 4:16].astype(np.int64), b[:, 16:].reshape(-1, 4, 32)
+            elif kind in (12, 13):
+                sc, q = b[:, 4:16].astype(np.int64), b[:, -128:].reshape(-1, 4, 32)
                 d = np.concatenate([sc[:, 0:4] & 63, sc[:, 8:12] & 15 | sc[:, 0:4] >> 6 << 4], 1)
                 m = np.concatenate([sc[:, 4:8] & 63, sc[:, 8:12] >> 4 | sc[:, 4:8] >> 6 << 4], 1)
                 q = np.stack([q & 15, q >> 4], 2).reshape(-1, 8, 32)
+                if kind == 13:
+                    q = q | (b[:, None, 16:48] >> np.arange(8, dtype=np.uint8)[None, :, None] & 1) << 4
                 x = (half(0) * d)[:, :, None] * q - (half(2) * m)[:, :, None]
             else:
                 l, h = b[:, :128].reshape(-1, 2, 2, 32), b[:, 128:192].reshape(-1, 2, 1, 32)
@@ -123,57 +129,175 @@ def safetensors(folder):
 
 # -- The model -----------------------------------------------------------------
 
-def scores(g, ids, trained=None):
+def scores(g, ids, trained=None, coarse=False):
+    """`coarse`: both sides of the layers' products rounded to bf16, as the
+    card has them when it reads many tokens at once."""
+    arch = g.keys["general.architecture"]
     heads, groups = g.get("attention.head_count"), g.get("attention.head_count_kv")
     width = g.get("embedding_length")
     size = g.get("attention.key_length") or width // heads
     eps, base = g.get("attention.layer_norm_rms_epsilon"), g.get("rope.freq_base") or 10000.0
-    neighbours = g.keys["general.architecture"] == "llama" and trained is None
+    neighbours = arch == "llama" and trained is None
+    gemma = arch == "gemma3"
     weight = (lambda n: trained[n]) if trained else g.weight
     has = (lambda n: n in trained) if trained else (lambda n: n in g.tensors)
-    n = len(ids)
-    angle = np.arange(n)[:, None] * base ** (-np.arange(0, size, 2) / size)
-    if has("rope_freqs.weight"):
-        angle = angle / weight("rope_freqs.weight")
-    cos, sin = np.cos(angle), np.sin(angle)
+    def times(x, name):
+        both = x, weight(name)
+        if coarse:
+            both = [np.ldexp(np.round(np.ldexp(m, 8)), e) for m, e in ((m, e - 8) for m, e in map(np.frexp, both))]
+        return both[0] @ both[1].T
 
-    def turn(x):
-        a, b = (x[..., 0::2], x[..., 1::2]) if neighbours else (x[..., :size // 2], x[..., size // 2:])
-        out = np.empty_like(x)
+    n = len(ids)
+    turned = g.get("rope.dimension_count") or size
+    places = np.arange(n)[:, None]
+    angle = places * base ** (-np.arange(0, turned, 2) / turned)
+    near = places * 10000.0 ** (-np.arange(0, turned, 2) / turned)
+    grow = 1.0
+    for name in ("rope_freqs.weight", "rope_factors_short.weight"):
+        if has(name):
+            angle, grow = angle / weight(name), g.get("rope.scaling.attn_factor") or 1.0
+    if gemma:
+        angle = angle / (g.get("rope.scaling.factor") or 1.0)
+    window = g.get("attention.sliding_window") or 1 << 30
+    dist = places - places.T
+
+    def turn(x, angle):
+        cos, sin = np.cos(angle) * grow, np.sin(angle) * grow
+        out = x.copy()
         if neighbours:
+            a, b = x[..., 0::2], x[..., 1::2]
             out[..., 0::2], out[..., 1::2] = a * cos - b * sin, a * sin + b * cos
         else:
-            out[..., :size // 2], out[..., size // 2:] = a * cos - b * sin, a * sin + b * cos
+            a, b = x[..., :turned // 2], x[..., turned // 2:turned]
+            out[..., :turned // 2], out[..., turned // 2:turned] = a * cos - b * sin, a * sin + b * cos
         return out
 
     norm = lambda x, gain: x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * gain
+    silu = lambda x: x / (1 + np.exp(-x))
+    bend = (lambda x: x / 2 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3)))) if gemma else silu
+    after = lambda x, name: norm(x, weight(name)) if has(name) else x
 
-    def part(x, name, count):
-        y = x @ weight(name + ".weight").T
-        if has(name + ".bias"):
-            y = y + weight(name + ".bias")
+    def apart(y, count):
         return y.reshape(n, count, size).transpose(1, 0, 2)
 
+    def part(x, name, count):
+        y = times(x, name + ".weight")
+        if has(name + ".bias"):
+            y = y + weight(name + ".bias")
+        return apart(y, count)
+
     words = weight("token_embd.weight")
-    x = words[ids]
+    x = words[ids] * (np.sqrt(width) if gemma else 1)
     for i in range(g.get("block_count")):
         b = "blk.%d." % i
         y = norm(x, weight(b + "attn_norm.weight"))
-        q, k, v = part(y, b + "attn_q", heads), part(y, b + "attn_k", groups), part(y, b + "attn_v", groups)
+        if arch == "phi3":
+            a = times(y, b + "attn_qkv.weight")
+            q, k, v = (apart(z, c) for z, c in zip(np.split(a, [heads * size, (heads + groups) * size], 1), (heads, groups, groups)))
+        else:
+            q, k, v = part(y, b + "attn_q", heads), part(y, b + "attn_k", groups), part(y, b + "attn_v", groups)
         if has(b + "attn_q_norm.weight"):
             q, k = norm(q, weight(b + "attn_q_norm.weight")), norm(k, weight(b + "attn_k_norm.weight"))
-        q, k = turn(q), turn(k)
+        whole = gemma and i % 6 == 5
+        q, k = (turn(z, angle if whole or not gemma else near) for z in (q, k))
         k, v = np.repeat(k, heads // groups, 0), np.repeat(v, heads // groups, 0)
         s = q @ k.transpose(0, 2, 1) / np.sqrt(size)
-        s = np.where(np.tril(np.ones((n, n), bool)), s, -np.inf)
+        s = np.where((dist >= 0) & (whole | (dist < window)), s, -np.inf)
         s = np.exp(s - s.max(-1, keepdims=True))
         s /= s.sum(-1, keepdims=True)
-        x = x + (s @ v).transpose(1, 0, 2).reshape(n, -1) @ weight(b + "attn_output.weight").T
+        x = x + after(times((s @ v).transpose(1, 0, 2).reshape(n, -1), b + "attn_output.weight"), b + "post_attention_norm.weight")
         y = norm(x, weight(b + "ffn_norm.weight"))
-        a = y @ weight(b + "ffn_gate.weight").T
-        x = x + (a / (1 + np.exp(-a)) * (y @ weight(b + "ffn_up.weight").T)) @ weight(b + "ffn_down.weight").T
+        if has(b + "ffn_gate_inp.weight"):
+            share = y @ weight(b + "ffn_gate_inp.weight").T
+            gate, up, down = (weight(b + "ffn_%s_exps.weight" % w) for w in ("gate", "up", "down"))
+            out = np.zeros_like(x)
+            for t in range(n):
+                best = np.argsort(-share[t])[:g.get("expert_used_count")]
+                p = np.exp(share[t][best] - share[t].max())
+                for e, w in zip(best, p / p.sum()):
+                    out[t] += w * (down[e] @ (silu(gate[e] @ y[t]) * (up[e] @ y[t])))
+        else:
+            up = times(y, b + "ffn_up.weight")
+            gate, up = np.split(up, 2, 1) if arch == "phi3" else (times(y, b + "ffn_gate.weight"), up)
+            out = times(bend(gate) * up, b + "ffn_down.weight")
+        x = x + after(out, b + "post_ffw_norm.weight")
     x = norm(x, weight("output_norm.weight"))
     return x @ (weight("output.weight") if has("output.weight") else words).T
+
+
+# -- Models of noise -------------------------------------------------------------
+
+def make_noise(path, arch, seed=1):
+    """A small model of random numbers in halves; its tokens are bytes."""
+    r = np.random.default_rng(seed)
+    width, layers, heads, groups, inner = 128, 7, 4, 2, 192
+    size = 256 if arch == "gemma3" else 64 if arch == "qwen3moe" else 32
+    chars = [chr(b) if 33 <= b <= 126 or 161 <= b <= 172 or b >= 174 else None for b in range(256)]
+    spare = iter(range(256, 512))
+    chars = [c or chr(next(spare)) for c in chars]
+    names = chars + ["he", "<|end|>"]
+    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+    keys = []
+    put = lambda name, kind, b: keys.append(s(name) + struct.pack("<I", kind) + b)
+    num = lambda name, x: put(name, 6, struct.pack("<f", x)) if isinstance(x, float) else put(name, 8, s(x)) if isinstance(x, str) else put(name, 4, struct.pack("<I", x))
+    num("general.architecture", arch)
+    own = {"block_count": layers, "context_length": 4096, "embedding_length": width, "feed_forward_length": inner, "attention.head_count": heads,
+           "attention.head_count_kv": groups, "attention.key_length": size, "attention.value_length": size, "rope.freq_base": 1e6, "attention.layer_norm_rms_epsilon": 1e-5}
+    vectors = {"output_norm.weight": width}
+    mats = {"token_embd.weight": (width, len(names)), "output.weight": (width, len(names))}
+    for i in range(layers):
+        b = "blk.%d." % i
+        vectors[b + "attn_norm.weight"] = vectors[b + "ffn_norm.weight"] = width
+        mats[b + "attn_output.weight"] = (heads * size, width)
+        mats[b + "ffn_down.weight"] = (inner, width)
+        if arch == "phi3":
+            mats[b + "attn_qkv.weight"] = (width, (heads + 2 * groups) * size)
+            mats[b + "ffn_up.weight"] = (width, 2 * inner)
+            continue
+        for w, c in ("q", heads), ("k", groups), ("v", groups):
+            mats[b + "attn_%s.weight" % w] = (width, c * size)
+        for w in "q", "k":
+            if arch != "llama" and arch != "qwen2":
+                vectors[b + "attn_%s_norm.weight" % w] = size
+        if arch == "qwen2":
+            vectors.update({b + "attn_%s.bias" % w: c * size for w, c in (("q", heads), ("k", groups), ("v", groups))})
+        if arch == "gemma3":
+            vectors[b + "post_attention_norm.weight"] = vectors[b + "post_ffw_norm.weight"] = width
+        if arch == "qwen3moe" and i != 2:
+            mats[b + "ffn_gate_inp.weight"] = (width, 8)
+            mats.update({b + "ffn_gate_exps.weight": (width, 96, 8), b + "ffn_up_exps.weight": (width, 96, 8), b + "ffn_down_exps.weight": (96, width, 8)})
+            del mats[b + "ffn_down.weight"]
+        else:
+            mats[b + "ffn_gate.weight"] = mats[b + "ffn_up.weight"] = (width, inner)
+    if arch == "llama":
+        vectors["rope_freqs.weight"] = size // 2
+    if arch == "phi3":
+        own.update({"rope.dimension_count": 24, "rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 4096})
+        vectors["rope_factors_short.weight"] = vectors["rope_factors_long.weight"] = 12
+    if arch == "gemma3":
+        own.update({"attention.sliding_window": 16, "rope.scaling.type": "linear", "rope.scaling.factor": 8.0})
+        del mats["output.weight"]
+    if arch == "qwen3moe":
+        own.update({"expert_count": 8, "expert_used_count": 3, "expert_feed_forward_length": 96})
+    for name, x in own.items():
+        num(arch + "." + name, x)
+    num("tokenizer.ggml.model", "gpt2")
+    num("tokenizer.ggml.pre", "qwen2")
+    num("tokenizer.ggml.eos_token_id", len(names) - 1)
+    num("tokenizer.chat_template", "{{ messages[0].content }}")
+    put("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(names)) + b"".join(map(s, names)))
+    put("tokenizer.ggml.token_type", 9, struct.pack("<IQ", 5, len(names)) + struct.pack("<%di" % len(names), *[1] * (len(names) - 1), 3))
+    put("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + s("h e"))
+    heads_, data, at = b"", b"", 0
+    for name, d in [(a, (b,)) for a, b in vectors.items()] + list(mats.items()):
+        x = 1 + r.random(d[0]) if len(d) == 1 else r.standard_normal(int(np.prod(d))) * (1.5 / np.sqrt(width))
+        b = x.astype("<f2").tobytes()
+        b += b"\0" * (-len(b) % 32)
+        heads_ += s(name) + struct.pack("<I%dQIQ" % len(d), len(d), *d, 1, at)
+        data += b
+        at += len(b)
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(vectors) + len(mats), len(keys)) + b"".join(keys) + heads_
+    open(path, "wb").write(head + b"\0" * (-len(head) % 32) + data)
 
 
 text = ("The river was wide and slow in summer. A man called Peter kept the ferry, and every morning he counted 17 boats; "
@@ -195,26 +319,40 @@ def tokens_of(check, model, said):
     return [int(i) for i in ids.split()], back
 
 
-def compare(check, model, folder=None):
+def compare(check, model, folder=None, limit=2e-3, noise=False):
     g = Gguf(model)
     ids = tokens_of(check, model, text)[0]
     want = scores(g, ids, safetensors(folder) if folder else None)
     want -= want.mean(-1, keepdims=True)
-    good = True
-    for way in (["--exact"], []):
+
+    def apart(got):
+        """Of the spread of the scores: the root of the mean square, the
+        largest anywhere, and how often the likeliest token is the same."""
+        got = got - got.mean(-1, keepdims=True)
+        off = got - want
+        return np.sqrt((off ** 2).mean()) / want.std(), np.abs(off).max() / want.std(), (got.argmax(-1) == want.argmax(-1)).mean()
+
+    good, most, least = True, 1e-1, 0.9
+    if noise and os.environ.get("CARD_RUN"):
+        # Scores of noise lie close together: what counts is that the card is
+        # not further off than rounding to bf16 alone brings.
+        rms, _, same = apart(scores(g, ids, coarse=True))
+        most, least = max(limit, 1.5 * rms), min(0.98, same - 0.05)
+        print("bf16 alone   rms %.1e, likeliest the same %.0f%%" % (rms, 100 * same))
+    # CARD_RUN: what a program that uses the card is started with.
+    card = os.environ.get("CARD_RUN")
+    ways = [["--exact"], ["--card", "0"]]
+    if card:
+        ways += [[], ["--step", "3"], ["--layers", str(g.get("block_count") // 2)]]
+    for way in ways:
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "scores")
-            run(check, model, *way, "scores", path, *map(str, ids))
+            run(*(card.split() if way not in ways[:2] else []), check, model, *way, "scores", path, *map(str, ids))
             got = np.fromfile(path, "<f4").reshape(want.shape).astype(np.float64)
-        got -= got.mean(-1, keepdims=True)
-        # Of the spread of the scores: the root of the mean square, the
-        # largest anywhere, and how often the likeliest token is the same.
-        off = got - want
-        rms, worst = np.sqrt((off ** 2).mean()) / want.std(), np.abs(off).max() / want.std()
-        same = (got.argmax(-1) == want.argmax(-1)).mean()
-        ok = rms < (2e-3 if way else 1e-1) and same >= (1 if way else 0.9)
+        rms, worst, same = apart(got)
+        ok = rms < (limit if way == ["--exact"] else most) and same >= (1 - limit if way == ["--exact"] else least)
         good &= bool(ok)
-        print("%-7s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % ("exact" if way else "fast", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
+        print("%-12s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % (" ".join(way) or "card", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
     return good
 
 
@@ -361,6 +499,16 @@ def main():
         sys.exit(0 if tokens(*sys.argv[2:5]) else 1)
     if what == "scores":
         sys.exit(0 if compare(sys.argv[2], sys.argv[3], *sys.argv[4:5]) else 1)
+    if what == "noise":
+        good = True
+        for arch in "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma3":
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+                path = os.path.join(d, "noise.gguf")
+                make_noise(path, arch)
+                print(arch, flush=True)
+                # Noise is less forgiving of keys and values kept in halves.
+                good = compare(sys.argv[2], path, limit=2e-2, noise=True) and good
+        sys.exit(0 if good else 1)
     if what == "engine":
         talk(sys.argv[2:])
 

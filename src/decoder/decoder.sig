@@ -1,25 +1,32 @@
-//! The forward pass of the family on the processor, and its memory of what
-//! was read.
+//! The forward pass of the family, and the processor's memory of what was
+//! read. The first layers run on the processor and the rest, when there is a
+//! card, on the card.
 const std = @import("std");
 const matrix = @import("train").matrix.Matrix(f32);
 const exported = @import("model_export");
 const Pool = @import("task_pool").Pool;
 const rows = @import("rows.sig");
 const model = @import("model.sig");
+const card = @import("card.sig");
 const Model = model.Model;
 const Storage = exported.Storage;
 
-/// Tokens read at once.
-pub const batch = 128;
+/// Tokens the processor reads at once.
+const batch = 128;
 
 pub const Decoder = struct {
     m: *const Model,
     engine: rows.Engine,
+    card: *card.Part,
+    /// Tokens read at once, and layers on the processor.
+    batch: usize,
+    own: usize,
     context: usize,
     /// Keys and values: layer, group, place, number.
     keys: []f16,
     values: []f16,
 
+    /// A row of numbers for each token.
     x: []f32,
     normed: []f32,
     q: []f32,
@@ -28,42 +35,61 @@ pub const Decoder = struct {
     mixed: []f32,
     gate: []f32,
     up: []f32,
-    /// Cosine and sine of each pair, for every place of the batch.
+    /// Cosine and sine of each pair, for every place of the batch; then the
+    /// same for layers that see a window.
     turns: [][2]f32,
     scores: []f32,
+    /// For experts: what each token gives to each, the rows of one expert,
+    /// and the sum of their answers.
+    shares: []f32,
+    gathered: []f32,
+    summed: []f32,
     taken: std.atomic.Value(u32) = .init(0),
     logits: []f32,
 
-    pub fn bytesFor(m: *const Model, context: usize, threads: usize) usize {
+    /// `p`: open already.
+    pub fn bytesFor(m: *const Model, p: *const card.Part, context: usize, threads: usize) usize {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
-        const numbers = batch * (3 * m.width + 2 * wide + 2 * narrow + 2 * m.inner + m.head) + threads * scoreRoom(context) + m.vocabulary;
-        return context * m.placeBytes() + numbers * 4 + (1 + rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)))) * @sizeOf(rows.Engine.Room) + 4096;
+        const numbers = batch * (2 * m.width + 2 * wide + 2 * narrow + m.inner + @max(m.inner, m.experts) + if (m.experts > 0) 2 * m.width + m.experts else 0) + batchOf(p) * (m.width + 2 * m.head) + threads * scoreRoom(context) + m.vocabulary;
+        return context * m.placeBytes() / m.layers.len * ownOf(m, p) + numbers * 4 + (1 + rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)))) * @sizeOf(rows.Engine.Room) + 4096;
+    }
+    fn batchOf(p: *const card.Part) usize {
+        return if (p.m != null) card.batch else batch;
+    }
+    fn ownOf(m: *const Model, p: *const card.Part) usize {
+        return if (p.m != null) p.first else m.layers.len;
     }
     fn scoreRoom(context: usize) usize {
         return std.mem.alignForward(usize, context, 8) + 16;
     }
 
-    pub fn open(d: *Decoder, m: *const Model, pool: *Pool, context: usize, space: *Storage) error{WorkspaceFull}!void {
+    pub fn open(d: *Decoder, m: *const Model, p: *card.Part, pool: *Pool, context: usize, space: *Storage) error{WorkspaceFull}!void {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const room = rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)));
         d.* = .{
             .m = m,
             .engine = .{ .pool = pool, .room = try space.take(rows.Engine.Room, room) },
+            .card = p,
+            .batch = batchOf(p),
+            .own = ownOf(m, p),
             .context = context,
-            .keys = try space.take(f16, m.layers.len * narrow * context),
-            .values = try space.take(f16, m.layers.len * narrow * context),
-            .x = try space.take(f32, batch * m.width),
+            .keys = try space.take(f16, ownOf(m, p) * narrow * context),
+            .values = try space.take(f16, ownOf(m, p) * narrow * context),
+            .x = try space.take(f32, batchOf(p) * m.width),
             .normed = try space.take(f32, batch * m.width),
             .q = try space.take(f32, batch * wide),
             .k = try space.take(f32, batch * narrow),
             .v = try space.take(f32, batch * narrow),
             .mixed = try space.take(f32, batch * @max(wide, m.width)),
             .gate = try space.take(f32, batch * m.inner),
-            .up = try space.take(f32, batch * m.inner),
-            .turns = try space.take([2]f32, batch * m.head / 2),
+            .up = try space.take(f32, batch * @max(m.inner, m.experts)),
+            .turns = try space.take([2]f32, batchOf(p) * m.head),
             .scores = try space.take(f32, (pool.helpers + 1) * scoreRoom(context)),
+            .shares = try space.take(f32, batch * m.experts),
+            .gathered = try space.take(f32, if (m.experts > 0) batch * m.width else 0),
+            .summed = try space.take(f32, if (m.experts > 0) batch * m.width else 0),
             .logits = try space.take(f32, m.vocabulary),
         };
     }
@@ -71,135 +97,226 @@ pub const Decoder = struct {
     /// Reads `tokens`, the first of them at place `at`. `all`, when given,
     /// takes the scores after every token; else `logits` has those after the
     /// last. `stop` is asked before each layer.
-    pub fn read(d: *Decoder, tokens: []const u32, at: usize, stop: anytype, all: ?[]f32) error{Cancelled}!void {
+    pub fn read(d: *Decoder, tokens: []const u32, at: usize, stop: anytype, all: ?[]f32) (error{Cancelled} || card.Error)!void {
         const m = d.m;
         const n = tokens.len;
-        const width = m.width;
-        std.debug.assert(n <= batch and at + n <= d.context);
+        const half = m.turns[0].len;
+        std.debug.assert(n <= d.batch and at + n <= d.context);
         // The types were checked when the file was opened.
-        for (tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), d.x[i * width ..][0..width]) catch unreachable;
-        for (0..n) |i| for (d.turns[i * m.head / 2 ..][0 .. m.head / 2], m.turns) |*to, speed| {
-            const a = @as(f64, @floatFromInt(at + i)) * speed;
-            to.* = .{ @floatCast(@cos(a)), @floatCast(@sin(a)) };
+        for (tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), d.x[i * m.width ..][0..m.width]) catch unreachable;
+        if (m.family.long_words) for (d.x[0 .. n * m.width]) |*x| {
+            x.* *= @sqrt(@as(f32, @floatFromInt(m.width)));
         };
-        for (m.layers, 0..) |*l, index| {
-            if (stop.now()) return error.Cancelled;
-            d.normAll(n, l.attention_norm);
-            const normed = d.normed[0 .. n * width];
-            d.engine.product(&l.q, n, normed, l.q_bias, d.q);
-            d.engine.product(&l.k, n, normed, l.k_bias, d.k);
-            d.engine.product(&l.v, n, normed, l.v_bias, d.v);
-            const keep: Keep = .{ .d = d, .l = l, .index = index, .at = at, .n = n };
-            d.engine.pool.each(m.heads + m.groups, &keep);
-            const attend: Attend = .{ .d = d, .index = index, .at = at, .n = n };
-            d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
-            d.engine.product(&l.o, n, d.mixed, l.o_bias, d.normed);
-            matrix.add(d.x[0 .. n * width], d.normed[0 .. n * width], 1);
-
-            d.normAll(n, l.forward_norm);
-            d.engine.product(&l.gate, n, normed, &.{}, d.gate);
-            d.engine.product(&l.up, n, normed, &.{}, d.up);
-            const bend: Bend = .{ .d = d };
-            d.engine.pool.each(n, &bend);
-            d.engine.product(&l.down, n, d.gate, &.{}, d.normed);
-            matrix.add(d.x[0 .. n * width], d.normed[0 .. n * width], 1);
+        for (m.turns, 0..) |speeds, which| for (0..n) |i| for (d.turns[(which * d.batch + i) * half ..][0..half], speeds) |*to, speed| {
+            const a = @as(f64, @floatFromInt(at + i)) * speed;
+            to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };
+        };
+        var from: usize = 0;
+        while (from < n) : (from += batch) {
+            const some: Some = .{ .d = d, .n = @min(batch, n - from), .at = at + from, .first = from, .x = d.x[from * m.width ..] };
+            for (m.layers[0..d.own], 0..) |*l, index| {
+                if (stop.now()) return error.Cancelled;
+                some.layer(l, index);
+            }
         }
-        const from = if (all == null) n - 1 else 0;
-        for (from..n) |i| matrix.norm(d.x[i * width ..][0..width], m.norm, m.eps, d.normed[i * width ..][0..width]);
-        d.engine.product(&m.out, n - from, d.normed[from * width ..], &.{}, all orelse d.logits);
-    }
-    fn normAll(d: *Decoder, n: usize, gain: []const f32) void {
-        const width = d.m.width;
-        for (0..n) |i| matrix.norm(d.x[i * width ..][0..width], gain, d.m.eps, d.normed[i * width ..][0..width]);
+        if (d.card.m != null) return d.card.read(d.x[0 .. n * m.width], d.turns, at, stop, d.logits, all);
+        const some: Some = .{ .d = d, .n = n, .at = at, .first = 0, .x = d.x };
+        some.normAll(m.norm);
+        const first = if (all == null) n - 1 else 0;
+        d.engine.product(&m.out, n - first, d.normed[first * m.width ..], &.{}, all orelse d.logits);
     }
 
-    fn turn(d: *const Decoder, i: usize, x: []f32) void {
-        const half = d.m.head / 2;
-        const t = d.turns[i * half ..][0..half];
-        switch (d.m.family.turn) {
-            .neighbours => for (t, 0..) |cs, p| {
-                const a = x[2 * p];
-                const b = x[2 * p + 1];
-                x[2 * p] = a * cs[0] - b * cs[1];
-                x[2 * p + 1] = a * cs[1] + b * cs[0];
-            },
-            .halves => for (t, x[0..half], x[half..]) |cs, *a, *b| {
-                const old = a.*;
-                a.* = old * cs[0] - b.* * cs[1];
-                b.* = old * cs[1] + b.* * cs[0];
-            },
-        }
-    }
     fn remembered(d: *const Decoder, of: []f16, layer: usize, group: usize) []f16 {
         const size = d.context * d.m.head;
         return of[(layer * d.m.groups + group) * size ..][0..size];
     }
+
+    /// Tokens that the processor takes through its layers together.
+    const Some = struct {
+        d: *Decoder,
+        n: usize,
+        /// Place of the first, and which of those read now it is.
+        at: usize,
+        first: usize,
+        x: []f32,
+
+        fn layer(s: *const Some, l: *const model.Layer, index: usize) void {
+            const d = s.d;
+            const m = d.m;
+            const n = s.n;
+            const normed = d.normed[0 .. n * m.width];
+            s.normAll(l.attention_norm);
+            d.engine.product(&l.q, n, normed, l.q_bias, d.q);
+            d.engine.product(&l.k, n, normed, l.k_bias, d.k);
+            d.engine.product(&l.v, n, normed, l.v_bias, d.v);
+            const keep: Keep = .{ .s = s, .l = l, .index = index };
+            d.engine.pool.each(m.heads + m.groups, &keep);
+            const attend: Attend = .{ .s = s, .index = index };
+            d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
+            d.engine.product(&l.o, n, d.mixed, l.o_bias, d.normed);
+            s.addNormed(l.after_attention);
+
+            s.normAll(l.forward_norm);
+            if (l.router.out > 0) {
+                s.experts(l);
+            } else {
+                d.engine.product(&l.gate, n, normed, &.{}, d.gate);
+                d.engine.product(&l.up, n, normed, &.{}, d.up);
+                const bend: Bend = .{ .d = d, .inner = m.inner };
+                d.engine.pool.each(n, &bend);
+                d.engine.product(&l.down, n, d.gate, &.{}, d.normed);
+            }
+            s.addNormed(l.after_forward);
+        }
+        /// What a part of the layer gave goes to what stood before.
+        fn addNormed(s: *const Some, gain: []const f32) void {
+            const m = s.d.m;
+            for (0..s.n) |i| {
+                const row = s.d.normed[i * m.width ..][0..m.width];
+                if (gain.len > 0) matrix.norm(row, gain, m.eps, row);
+                matrix.add(s.x[i * m.width ..][0..m.width], row, 1);
+            }
+        }
+        /// Each token goes to the few experts its router likes most, and gets
+        /// their answers by their shares. Tokens of one expert go together.
+        fn experts(s: *const Some, l: *const model.Layer) void {
+            const d = s.d;
+            const m = d.m;
+            const width = m.width;
+            const inner = l.down.in;
+            const scores = d.up[0 .. s.n * m.experts];
+            d.engine.product(&l.router, s.n, d.normed[0 .. s.n * width], &.{}, scores);
+            for (0..s.n) |i| {
+                const row = scores[i * m.experts ..][0..m.experts];
+                var chosen: [model.most_experts]f32 = @splat(0);
+                var sum: f32 = 0;
+                var most: f32 = 0;
+                for (0..m.experts_used) |k| {
+                    const best = std.mem.findMax(f32, row);
+                    if (k == 0) most = row[best];
+                    chosen[best] = @exp(row[best] - most);
+                    sum += chosen[best];
+                    row[best] = -std.math.inf(f32);
+                }
+                for (row, chosen[0..m.experts]) |*to, x| to.* = x / sum;
+            }
+            const shares = d.shares[0 .. s.n * m.experts];
+            @memcpy(shares, scores);
+            const all = d.summed[0 .. s.n * width];
+            @memset(all, 0);
+            for (0..m.experts) |e| {
+                var list: [batch]usize = undefined;
+                var n: usize = 0;
+                for (0..s.n) |i| if (shares[i * m.experts + e] > 0) {
+                    @memcpy(d.gathered[n * width ..][0..width], d.normed[i * width ..][0..width]);
+                    list[n] = i;
+                    n += 1;
+                };
+                if (n == 0) continue;
+                const x = d.gathered[0 .. n * width];
+                d.engine.product(&l.gate.some(e * inner, inner), n, x, &.{}, d.gate);
+                d.engine.product(&l.up.some(e * inner, inner), n, x, &.{}, d.up);
+                const bend: Bend = .{ .d = d, .inner = inner };
+                for (0..n) |i| bend.run(i);
+                d.engine.product(&l.down.some(e * width, width), n, d.gate, &.{}, d.gathered);
+                for (list[0..n], 0..) |i, k| matrix.add(all[i * width ..][0..width], d.gathered[k * width ..][0..width], shares[i * m.experts + e]);
+            }
+            @memcpy(d.normed[0..all.len], all);
+        }
+        fn normAll(s: *const Some, gain: []const f32) void {
+            const width = s.d.m.width;
+            for (0..s.n) |i| matrix.norm(s.x[i * width ..][0..width], gain, s.d.m.eps, s.d.normed[i * width ..][0..width]);
+        }
+        fn turn(s: *const Some, i: usize, near: bool, x: []f32) void {
+            const half = s.d.m.turns[0].len;
+            const t = s.d.turns[(@intFromBool(near) * s.d.batch + s.first + i) * half ..][0..half];
+            switch (s.d.m.family.turn) {
+                .neighbours => for (t, 0..) |cs, p| {
+                    const a = x[2 * p];
+                    const b = x[2 * p + 1];
+                    x[2 * p] = a * cs[0] - b * cs[1];
+                    x[2 * p + 1] = a * cs[1] + b * cs[0];
+                },
+                .halves => for (t, x[0..half], x[half..][0..half]) |cs, *a, *b| {
+                    const old = a.*;
+                    a.* = old * cs[0] - b.* * cs[1];
+                    b.* = old * cs[1] + b.* * cs[0];
+                },
+            }
+        }
+    };
     /// Turns the questions and keys, and puts keys and values into memory.
     const Keep = struct {
-        d: *Decoder,
+        s: *const Some,
         l: *const model.Layer,
         index: usize,
-        at: usize,
-        n: usize,
-        pub fn run(s: *const Keep, part: usize) void {
+        pub fn run(keep: *const Keep, part: usize) void {
+            const s = keep.s;
             const d = s.d;
             const m = d.m;
             const h = m.head;
             for (0..s.n) |i| {
                 if (part < m.heads) {
                     const q = d.q[(i * m.heads + part) * h ..][0..h];
-                    if (s.l.q_norm.len > 0) matrix.norm(q, s.l.q_norm, m.eps, q);
-                    d.turn(i, q);
+                    if (keep.l.q_norm.len > 0) matrix.norm(q, keep.l.q_norm, m.eps, q);
+                    s.turn(i, m.near(keep.index), q);
                     continue;
                 }
                 const g = part - m.heads;
                 const k = d.k[(i * m.groups + g) * h ..][0..h];
-                if (s.l.k_norm.len > 0) matrix.norm(k, s.l.k_norm, m.eps, k);
-                d.turn(i, k);
-                rows.toHalves(k, d.remembered(d.keys, s.index, g)[(s.at + i) * h ..].ptr);
-                rows.toHalves(d.v[(i * m.groups + g) * h ..][0..h], d.remembered(d.values, s.index, g)[(s.at + i) * h ..].ptr);
+                if (keep.l.k_norm.len > 0) matrix.norm(k, keep.l.k_norm, m.eps, k);
+                s.turn(i, m.near(keep.index), k);
+                rows.toHalves(k, d.remembered(d.keys, keep.index, g)[(s.at + i) * h ..].ptr);
+                rows.toHalves(d.v[(i * m.groups + g) * h ..][0..h], d.remembered(d.values, keep.index, g)[(s.at + i) * h ..].ptr);
             }
         }
     };
     const Attend = struct {
         /// Tokens of one part.
         const step = 8;
-        d: *Decoder,
+        s: *const Some,
         index: usize,
-        at: usize,
-        n: usize,
-        pub fn run(s: *const Attend, part: usize) void {
+        pub fn run(a: *const Attend, part: usize) void {
+            const s = a.s;
             const d = s.d;
             const m = d.m;
             const h = m.head;
             const head = part % m.heads;
             const first = part / m.heads * step;
             const g = head / (m.heads / m.groups);
-            const keys = d.remembered(d.keys, s.index, g);
-            const values = d.remembered(d.values, s.index, g);
-            const scale = 1 / @sqrt(@as(f32, @floatFromInt(h)));
+            const keys = d.remembered(d.keys, a.index, g);
+            const values = d.remembered(d.values, a.index, g);
             // One of as many rooms as there are threads.
             var room: u5 = 0;
             while (d.taken.bitSet(room, .acquire) == 1) room = @intCast((@as(usize, room) + 1) % (d.engine.pool.helpers + 1));
             defer _ = d.taken.bitReset(room, .release);
             const scores = d.scores[room * scoreRoom(d.context) ..][0..scoreRoom(d.context)];
             for (first..@min(first + step, s.n)) |i| {
+                // The places it sees: all before it, or a window of them.
                 const seen = s.at + i + 1;
+                const lost = if (m.near(a.index)) seen -| m.window else 0;
                 const q = d.q[(i * m.heads + head) * h ..].ptr;
-                for (scores[0..seen], 0..) |*to, p| to.* = rows.dotHalf(keys[p * h ..][0..h], q) * scale;
-                _ = matrix.softmax(scores[0..seen]);
+                for (scores[lost..seen], lost..) |*to, p| to.* = rows.dotHalf(keys[p * h ..][0..h], q) * m.score_scale;
+                _ = matrix.softmax(scores[lost..seen]);
                 const out = d.mixed[(i * m.heads + head) * h ..][0..h];
                 @memset(out, 0);
-                for (scores[0..seen], 0..) |w, p| rows.addHalf(out, values[p * h ..].ptr, w);
+                for (scores[lost..seen], lost..) |w, p| rows.addHalf(out, values[p * h ..].ptr, w);
             }
         }
     };
     const Bend = struct {
         d: *Decoder,
+        inner: usize,
         pub fn run(s: *const Bend, i: usize) void {
-            const n = s.d.m.inner;
+            const n = s.inner;
             const g = s.d.gate[i * n ..][0..n];
-            matrix.gate(g, s.d.up[i * n ..][0..n], g);
+            const up = s.d.up[i * n ..][0..n];
+            switch (s.d.m.family.bend) {
+                .silu => matrix.gate(g, up, g),
+                .gelu => for (g, up) |*x, u| {
+                    x.* = rows.gelu(x.*) * u;
+                },
+            }
         }
     };
 };

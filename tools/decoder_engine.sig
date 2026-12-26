@@ -3,6 +3,10 @@
 //! standard error.
 //!
 //!   decoder_engine --model FILE.gguf [--context N] [--threads N]
+//!                  [--card MB] [--card-layers N]
+//!
+//! An NVIDIA card is used when there is one, as far as its free memory goes;
+//! `--card` sets a limit, and 0 leaves the card alone.
 const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("sig_process");
@@ -43,7 +47,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Static.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { @"--model", @"--context", @"--threads", @"--exact" };
+        const Option = enum { @"--model", @"--context", @"--threads", @"--card", @"--card-layers", @"--exact" };
         const option = std.meta.stringToEnum(Option, name) orelse wrong("unknown option");
         if (option == .@"--exact") {
             options.exact = true;
@@ -58,6 +62,8 @@ pub fn main(init: std.process.Init) !u8 {
             },
             .@"--context" => options.context = std.fmt.parseInt(usize, value, 10) catch wrong("--context takes a number"),
             .@"--threads" => options.threads = std.fmt.parseInt(usize, value, 10) catch wrong("--threads takes a number"),
+            .@"--card" => options.card = (std.fmt.parseInt(u32, value, 10) catch wrong("--card takes a number of megabytes")) * @as(u64, 1 << 20),
+            .@"--card-layers" => options.card_layers = std.fmt.parseInt(usize, value, 10) catch wrong("--card-layers takes a number"),
             .@"--exact" => unreachable,
         }
     }
@@ -78,7 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     it.reused = &server.reused;
-    std.debug.print("decoder_engine: {s}, {s}, {d} layers, {d} threads\n", .{ it.model.name, it.model.family.name, it.model.layers.len, it.pool.helpers + 1 });
+    std.debug.print("decoder_engine: {s}, {s}, {d} of {d} layers on the card {s}, {d} threads; {s}\n", .{ it.model.name, it.model.family.name, it.card.layers.len, it.model.layers.len, it.card.card.name, it.pool.helpers + 1, it.card.why });
     try server.init(&it, &codec, &host, .{
         .model = it.model.name,
         .context = it.decoder.context,

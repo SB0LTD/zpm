@@ -115,6 +115,22 @@ fn run(out: *Answer, request: p.Generate, cancel: Cancel) !void {
     };
 }
 
+/// The call in the form of JSON that most models write (Qwen2.5, Qwen3, Phi,
+/// Mistral): an object with a name and arguments. Null when there is none;
+/// else the object, and the text in front of its marker.
+fn jsonCall(text: []const u8) ?struct { call: []const u8, before: []const u8 } {
+    for ([_][]const u8{ "<tool_call>", "[TOOL_CALLS]", "<|tool_call|>" }) |mark| {
+        const at = std.mem.indexOf(u8, text, mark) orelse continue;
+        const from = std.mem.indexOfScalarPos(u8, text, at, '{') orelse continue;
+        var to = from;
+        while (std.mem.indexOfScalarPos(u8, text, to, '}')) |end| : (to = end + 1) {
+            const call = text[from .. end + 1];
+            if (p.validObject(call)) return .{ .call = call, .before = std.mem.trim(u8, text[0..at], " \n") };
+        }
+    }
+    return null;
+}
+
 fn numbers(answer: *const Answer) void {
     const done = answer.done orelse return;
     const seconds = @as(f64, @floatFromInt(@max(done.decode_ms, 1))) / 1000;
@@ -196,12 +212,24 @@ fn check() !void {
     const wants = p.Message{ .role = .user, .content = if (fake) "/tool" else "What is the weather in Haifa? Use the tool." };
     try run(other, .{ .id = 0, .messages = &.{wants}, .max_tokens = 200, .tools = tools }, .never);
     std.debug.print("     {s}\n", .{other.said()});
-    parsed.parse(other.said()) catch |err| result(false, "tool call", "{t}", .{err});
-    result(parsed.call_count == 1 and std.mem.eql(u8, parsed.calls[0].name, "get_weather"), "tool call", "{d} calls", .{parsed.call_count});
-    if (parsed.call_count == 1) {
-        var calls: [8 << 10]u8 = undefined;
-        const raw = try parsed.writeMessageCalls(tools, "call_", &calls);
-        const back = [_]p.Message{ wants, .{ .role = .assistant, .content = parsed.content, .reasoning = other.thought(), .tool_calls = raw }, .{ .role = .tool, .tool_call_id = "call_0", .content = "31 degrees, clear" } };
+    var calls: [8 << 10]u8 = undefined;
+    var raw: []const u8 = "";
+    var before: []const u8 = "";
+    if (jsonCall(other.said())) |found| {
+        const good = std.mem.indexOf(u8, found.call, "\"get_weather\"") != null and std.mem.indexOf(u8, found.call, "\"arguments\"") != null and std.mem.indexOf(u8, found.call, "Haifa") != null;
+        result(good, "tool call", "as JSON", .{});
+        if (good) raw = try std.fmt.bufPrint(&calls, "[{{\"id\":\"call00000\",\"type\":\"function\",\"function\":{s}}}]", .{found.call});
+        before = found.before;
+    } else {
+        parsed.parse(other.said()) catch |err| result(false, "tool call", "{t}", .{err});
+        const good = parsed.call_count == 1 and std.mem.eql(u8, parsed.calls[0].name, "get_weather");
+        result(good, "tool call", "{d} calls", .{parsed.call_count});
+        if (good) raw = try parsed.writeMessageCalls(tools, "call_", &calls);
+        before = parsed.content;
+    }
+    if (raw.len != 0) {
+        const id = if (std.mem.indexOf(u8, raw, "call00000") != null) "call00000" else "call_0";
+        const back = [_]p.Message{ wants, .{ .role = .assistant, .content = before, .reasoning = other.thought(), .tool_calls = raw }, .{ .role = .tool, .tool_call_id = id, .content = "31 degrees, clear" } };
         try run(&answers[2], .{ .id = 0, .messages = &back, .max_tokens = 100, .tools = tools }, .never);
         numbers(&answers[2]);
         std.debug.print("     {s}\n", .{answers[2].said()});

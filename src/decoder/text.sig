@@ -17,7 +17,7 @@ const Kind = enum(u8) { plain = 1, unknown = 2, control = 3, own = 4, unused = 5
 
 pub const Text = struct {
     words: Words = .{},
-    way: enum { pairs, tekken, pieces } = .pairs,
+    way: enum { pairs, tekken, o200k, pieces } = .pairs,
     texts: [][]const u8 = &.{},
     kinds: []Kind = &.{},
     scores: []f32 = &.{},
@@ -64,7 +64,7 @@ pub const Text = struct {
         for (t.texts) |*s| s.* = it.nextStr() orelse return error.Damaged;
         if (m.key("tokenizer.ggml.token_type")) |k| {
             var of = k.items() orelse return error.Damaged;
-            for (t.kinds) |*to| to.* = @enumFromInt(std.math.cast(u8, of.nextUnsigned() orelse break) orelse return error.Damaged);
+            for (t.kinds) |*to| to.* = @fromBackingInt(@intCast(std.math.cast(u8, of.nextUnsigned() orelse break) orelse return error.Damaged));
         }
         var n: usize = 0;
         for (t.kinds, t.texts) |k, s| n += @intFromBool((k == .control or k == .own) and s.len > 0);
@@ -111,7 +111,7 @@ pub const Text = struct {
 
     fn openPairs(t: *Text, m: *Model, list: exported.gguf.Items) !void {
         const pre = m.text("tokenizer.ggml.pre") orelse "default";
-        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", tekken, other };
+        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", tekken, @"gpt-4o", other };
         const w = &t.words;
         switch (std.meta.stringToEnum(Pre, pre) orelse .other) {
             .@"llama-bpe", .llama3, .@"llama-v3" => {
@@ -128,8 +128,8 @@ pub const Text = struct {
             },
             .smollm => w.cut = .gpt2_digits,
             .@"gpt-2" => w.cut = .gpt2,
-            .tekken => {
-                t.way = .tekken;
+            .tekken, .@"gpt-4o" => |cut| {
+                t.way = if (cut == .tekken) .tekken else .o200k;
                 w.whole = true;
             },
             .other => return m.no("its tokenizer cuts text in the way \"{s}\", which is not known here", .{pre[0..@min(pre.len, 40)]}),
@@ -145,7 +145,43 @@ pub const Text = struct {
             }
         }.f;
         w.vocabulary.build(t.source(), .{ .present = true, .element_type = 8, .count = list.count, .data_offset = at(file, list.bytes) }) catch return m.no("its vocabulary is too large or damaged", .{});
-        w.merges.build(t.source(), .{ .present = true, .element_type = 8, .count = merges.count, .data_offset = at(file, merges.bytes) }, w.vocabulary) catch return m.no("its tokenizer's merges are too many or damaged", .{});
+        const wrong = "its tokenizer's merges are too many or damaged";
+        w.merges.build(t.source(), .{ .present = true, .element_type = 8, .count = merges.count, .data_offset = at(file, merges.bytes) }, w.vocabulary) catch |err| {
+            if (err != error.UnknownMergeToken) return m.no(wrong, .{});
+            // Some files lost a token on their way, and merges still name it.
+            // The others are written down again behind the file.
+            const good = try take(m, u8, merges.bytes.len);
+            var len: usize = 0;
+            var count: usize = 0;
+            var all = merges;
+            while (all.nextStr()) |line| {
+                var whole: [1024]u8 = undefined;
+                const gap = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+                const joined = std.fmt.bufPrint(&whole, "{s}{s}", .{ line[0..gap], line[gap + 1 ..] }) catch continue;
+                for ([_][]const u8{ line[0..gap], line[gap + 1 ..], joined }) |s| {
+                    if (w.vocabulary.lookup(t.source(), s) == null) break;
+                } else {
+                    std.mem.writeInt(u64, good[len..][0..8], line.len, .little);
+                    @memcpy(good[len + 8 ..][0..line.len], line);
+                    len += 8 + line.len;
+                    count += 1;
+                }
+            }
+            const Two = struct {
+                parts: [2][]const u8,
+                fn readAt(raw: *const anyopaque, offset: u64, out: []u8) bool {
+                    const s: *const @This() = @ptrCast(@alignCast(raw));
+                    const second = offset >= s.parts[0].len;
+                    const part = s.parts[@intFromBool(second)];
+                    const from = if (second) offset - s.parts[0].len else offset;
+                    if (from > part.len or out.len > part.len - from) return false;
+                    @memcpy(out, part[@intCast(from)..][0..out.len]);
+                    return true;
+                }
+            };
+            const two: Two = .{ .parts = .{ file, good[0..len] } };
+            w.merges.build(.{ .context = @ptrCast(&two), .size = file.len + len, .read_at = Two.readAt }, .{ .present = true, .element_type = 8, .count = count, .data_offset = file.len }, w.vocabulary) catch return m.no(wrong, .{});
+        };
         w.added = try take(m, @typeInfo(@TypeOf(w.added)).pointer.child, t.added.len);
         for (w.added, t.added) |*to, a| to.* = .{ .text = a.text, .id = a.id };
     }
@@ -235,7 +271,7 @@ pub const Text = struct {
                 var n: usize = 0;
                 var at: usize = 0;
                 while (at < form.len) {
-                    const piece = form[at..][0..tekken(form[at..])];
+                    const piece = form[at..][0..pieceOf(form[at..], t.way == .o200k)];
                     at += piece.len;
                     if (n == out.len) return error.TokenCapacity;
                     var b: [512]u8 = undefined;
@@ -392,7 +428,7 @@ pub const Text = struct {
     }
 };
 
-// ── Mistral's way of cutting ────────────────────────────────────────────────
+// ── Mistral's and GPT-4o's way of cutting ───────────────────────────────────
 
 /// `upper`: Lu, Lt; `lower`: Ll; `either`: letters without case, and marks.
 const Sign = enum { none, upper, lower, either, mark, number, space, newline, other };
@@ -432,15 +468,28 @@ fn wordAt(text: []const u8, from: usize, small: bool) ?usize {
     if (!small) return if (upper > from) end else null;
     return if (end > upper) end else last;
 }
-fn tekken(text: []const u8) usize {
+/// Mistral's way, or with `o200k` that of GPT-4o, which keeps what is said
+/// with an apostrophe at its word, and up to three digits together.
+fn pieceOf(text: []const u8, o200k: bool) usize {
     var after: usize = 0;
     const first = sign(text, &after);
     const lead = first == .mark or first == .space or first == .other;
     for ([_]bool{ true, false }) |small| {
-        if (lead) if (wordAt(text, after, small)) |end| return end;
-        if (wordAt(text, 0, small)) |end| return end;
+        const end = (if (lead) wordAt(text, after, small) else null) orelse wordAt(text, 0, small) orelse continue;
+        if (!o200k or end == text.len or text[end] != '\'') return end;
+        for ([_][]const u8{ "s", "t", "re", "ve", "m", "ll", "d" }) |tail| {
+            if (std.ascii.startsWithIgnoreCase(text[end + 1 ..], tail)) return end + 1 + tail.len;
+        }
+        return end;
     }
-    if (first == .number) return after;
+    if (first == .number) {
+        for (0..if (o200k) 2 else 0) |_| {
+            var next = after;
+            if (sign(text, &next) != .number) break;
+            after = next;
+        }
+        return after;
+    }
     // Signs, with a blank before and line ends after them.
     var end: usize = if (text[0] == ' ') 1 else 0;
     const start = end;
@@ -470,6 +519,14 @@ fn tekken(text: []const u8) usize {
     return if (end == text.len or last == 0) end else last;
 }
 
+test "cutting as GPT-4o's pattern does" {
+    var rest: []const u8 = "I'LL say 12345 it's'x";
+    for ([_][]const u8{ "I'LL", " say", " ", "123", "45", " it's", "'x" }) |want| {
+        const n = pieceOf(rest, true);
+        try std.testing.expectEqualStrings(want, rest[0..n]);
+        rest = rest[n..];
+    }
+}
 test "cutting as Mistral's pattern does" {
     const Case = struct { []const u8, []const []const u8 };
     for ([_]Case{
@@ -479,7 +536,7 @@ test "cutting as Mistral's pattern does" {
     }) |c| {
         var rest = c[0];
         for (c[1]) |want| {
-            const n = tekken(rest);
+            const n = pieceOf(rest, false);
             try std.testing.expectEqualStrings(want, rest[0..n]);
             rest = rest[n..];
         }
