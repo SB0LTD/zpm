@@ -69,6 +69,7 @@ pub const Map = struct {
 pub fn join(out: []u8, folder: []const u8, name: []const u8) Error![]const u8 {
     return std.fmt.bufPrint(out, "{s}/{s}", .{ folder, name }) catch error.PathTooLong;
 }
+pub const makeFolder = disk.makeFolder;
 pub fn exists(path: []const u8) bool {
     var wide: Wide = .{};
     return windows and Win.GetFileAttributesW(wide.of(path) orelse return false) != 0xffffffff;

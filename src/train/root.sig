@@ -11,6 +11,9 @@ pub const files = @import("files.sig");
 pub const memory = @import("memory.sig");
 pub const checkpoint = @import("checkpoint.sig");
 pub const watch = @import("watch.sig");
+pub const load = @import("load.sig");
+pub const rows = @import("rows.sig");
+pub const run = @import("run.sig");
 
 test {
     _ = matrix;
@@ -19,6 +22,9 @@ test {
     _ = files;
     _ = checkpoint;
     _ = watch;
+    _ = load;
+    _ = rows;
+    _ = run;
     _ = words;
     _ = json;
     _ = jinja;
