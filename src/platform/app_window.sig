@@ -608,6 +608,23 @@ pub const Window = struct {
         return unixLines(try narrow(all[0..len], out));
     }
 
+    /// The clipboard's formatted text as it stands there: Windows' "HTML
+    /// Format", UTF-8 with a short head that says where the copied part is.
+    pub fn clipboardHtml(w: *Window, out: []u8) Error![]u8 {
+        const format = x.RegisterClipboardFormatW(w32.L("HTML Format"));
+        if (format == 0 or x.IsClipboardFormatAvailable(format) == 0) return error.ClipboardEmpty;
+        try w.openClipboard();
+        defer _ = x.CloseClipboard();
+        const h = x.GetClipboardData(format) orelse return error.ClipboardEmpty;
+        const p = x.GlobalLock(h) orelse return error.ClipboardEmpty;
+        defer _ = x.GlobalUnlock(h);
+        const all = @as([*]const u8, @ptrCast(p))[0..x.GlobalSize(h)];
+        const text = all[0 .. std.mem.indexOfScalar(u8, all, 0) orelse all.len];
+        if (text.len > out.len) return error.TooLarge;
+        @memcpy(out[0..text.len], text);
+        return out[0..text.len];
+    }
+
     /// Put text on the clipboard, for every program.
     pub fn setClipboardText(w: *Window, text: []const u8) Error!void {
         // Windows' line ends, UTF-16, in memory that becomes the clipboard's.
@@ -1492,7 +1509,7 @@ fn channel(v: u32, mask: u32) u8 {
     return @intCast((@as(u64, (v & mask) >> low) * 255 + top / 2) / top);
 }
 
-fn readDib(b: []const u8, out: []u8) Error!Picture {
+pub fn readDib(b: []const u8, out: []u8) Error!Picture {
     const d = try dibInfo(b);
     const need = @as(usize, d.w) * d.h * 4;
     if (out.len < need) return error.TooLarge;

@@ -186,6 +186,25 @@ fn validRevision(rev: []const u8) bool {
 
 pub const default_base = "https://huggingface.co";
 
+/// Why an address can not stand in for the Hub; null when it can. Plain http
+/// is only for this computer: the exchange refuses it elsewhere as well.
+pub fn addressProblem(address: []const u8) ?[]const u8 {
+    var host: [http.url_max]u8 = undefined;
+    if (address.len > 300) return "This address is too long.";
+    const authority = (std.mem.find(u8, address, "://") orelse return "Begin with https://.") + 3;
+    if (std.mem.findScalar(u8, address[authority..], '@') != null) return "The address must have no user name or password.";
+    if (std.mem.findAny(u8, address, "?#") != null) return "The address must have no ? and no #.";
+    const u = http.parseUrl(address, &host) catch return "This is not a web address.";
+    if (u.host.len == 0) return "This is not a web address.";
+    if (u.scheme == .https) return null;
+    if (text.eqlFold(u.host, "localhost") or std.mem.eql(u8, u.host, "127.0.0.1")) return null;
+    return "Use https://. Plain http is only for this computer.";
+}
+test "addresses that can stand in for the Hub" {
+    for ([_][]const u8{ "https://hub.example.com", "https://a.b/models", "http://127.0.0.1:9000", "http://localhost" }) |ok| try std.testing.expectEqual(null, addressProblem(ok));
+    for ([_][]const u8{ "", "hub.example.com", "ftp://a.b", "http://hub.example.com", "https://me:pw@a.b", "https://a.b?x=1", "https://", "https://a b" }) |bad| try std.testing.expect(addressProblem(bad) != null);
+}
+
 pub const Client = struct {
     exchange: *http.Exchange,
     /// Holds one whole answer; a page of 48 rows needs up to about 2 MB
@@ -201,6 +220,8 @@ pub const Client = struct {
     detail: Detail = .{},
     next_len: usize = 0,
     next_buf: [2048]u8 = undefined,
+    /// The last search answer as it came, inside `buffer`: for `readSearch`.
+    last: []const u8 = "",
     /// The last body was longer than the buffer.
     cut: bool = false,
 
@@ -262,7 +283,15 @@ pub const Client = struct {
     }
 
     fn searchAt(self: *Client, url: []const u8, rows: []Repo, arena: *text.Arena, page: *Page) Error![]Repo {
+        self.last = "";
         const body = try self.get(url, false);
+        const out = try readSearch(body, rows, arena);
+        self.takePage(page);
+        self.last = body;
+        return out;
+    }
+    /// The rows of a search answer that was kept.
+    pub fn readSearch(body: []const u8, rows: []Repo, arena: *text.Arena) Error![]Repo {
         var r = json.Reader.init(body);
         if (r.next().kind != .begin_array) return error.BadAnswer;
         var n: usize = 0;
@@ -274,7 +303,6 @@ pub const Client = struct {
             rows[n] = try readRepo(&r, arena);
             n += 1;
         }
-        self.takePage(page);
         return rows[0..n];
     }
 

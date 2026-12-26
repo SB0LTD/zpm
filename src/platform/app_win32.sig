@@ -131,6 +131,7 @@ pub extern "user32" fn CloseClipboard() callconv(.c) BOOL;
 pub extern "user32" fn EmptyClipboard() callconv(.c) BOOL;
 pub extern "user32" fn GetClipboardData(u32) callconv(.c) HANDLE;
 pub extern "user32" fn SetClipboardData(u32, HANDLE) callconv(.c) HANDLE;
+pub extern "user32" fn RegisterClipboardFormatW(PCWSTR) callconv(.c) u32;
 pub extern "user32" fn IsClipboardFormatAvailable(u32) callconv(.c) BOOL;
 pub extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.c) HANDLE;
 pub extern "kernel32" fn GlobalFree(HANDLE) callconv(.c) HANDLE;

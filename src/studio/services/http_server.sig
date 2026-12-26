@@ -259,6 +259,9 @@ pub fn Server(comptime config: Config) type {
             sent: u64 = 0,
             /// Further "Name: value\r\n" lines for the head, set before `begin`.
             extra: []const u8 = "",
+            /// What a browser may do with the answer; only a page of the
+            /// server's own needs more.
+            policy: []const u8 = "default-src 'none'; frame-ancestors 'none'",
 
             /// A whole answer.
             pub fn send(self: *Response, status: u16, content_type: []const u8, body: []const u8) Error!void {
@@ -303,7 +306,9 @@ pub fn Server(comptime config: Config) type {
                 try b.number(self.status);
                 try b.put(" ");
                 try b.put(reason(self.status));
-                try b.put("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\n");
+                try b.put("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: ");
+                try b.put(self.policy);
+                try b.put("\r\nReferrer-Policy: no-referrer\r\n");
                 if (content_type.len > 0) {
                     try b.put("Content-Type: ");
                     try b.put(content_type);
