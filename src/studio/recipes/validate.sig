@@ -347,8 +347,8 @@ fn special(r: *const Recipe, i: usize, have: Have, o: *Report, arena: *rows.Aren
         .check_sql => try language(r, i, "sql", "SQL", o),
         .check_js => {
             if (!r.get(i, "mode").is("syntax")) o.add(.fault, i, "mode", "{s}", .{checks.no_style});
-            if (r.target(i, "target")) |t| if (r.all()[t].kind == .ai_code and r.get(t, "language").is("typescript")) return o.add(.fault, i, "target", "{s}", .{checks.no_typescript});
-            try language(r, i, "javascript", "JavaScript", o);
+            const typed = if (r.target(i, "target")) |t| r.all()[t].kind == .ai_code and r.get(t, "language").is("typescript") else false;
+            if (!typed) try language(r, i, "javascript", "JavaScript or TypeScript", o);
         },
         else => {},
     }
@@ -470,9 +470,8 @@ test "validate: faults name the step and the field" {
     const js = try r.add(.check_js, 0, 0);
     try T.expect(r.all()[js].name(), "target", "needed");
     try r.set(js, "target", "\"code\"");
-    try T.expect(r.all()[js].name(), "target", "than JavaScript");
+    try T.expect(r.all()[js].name(), "target", "than JavaScript or TypeScript");
     try r.set(ai, "language", "\"typescript\"");
-    try T.expect(r.all()[js].name(), "target", "TypeScript");
     try r.set(js, "mode", "\"lint\"");
     try T.expect(r.all()[js].name(), "mode", "style");
     try r.set(p, "type", "\"openai\"");

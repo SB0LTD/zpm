@@ -150,6 +150,8 @@ pub const Snapshot = struct {
     percent: u8 = 0,
     /// Files without a published hash could be checked for size only.
     size_only: bool = false,
+    /// The way its first bytes were asked for; it goes on like that.
+    method: ?Method = null,
     created_ms: i64 = 0,
 
     pub fn label(self: *const Snapshot) []const u8 {
@@ -267,6 +269,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             authorize: bool = false,
             replace: bool = false,
             failure: Failure = .none,
+            method: ?Method = null,
             created_ms: i64 = 0,
             url_buf: [1024]u8 = undefined,
             url_len: u16 = 0,
@@ -501,6 +504,22 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             return self.steer(id, .run, false);
         }
 
+        /// Go on, or try again, the way that is set now. `anew`: what is here
+        /// is thrown away first. Only while nothing of it runs.
+        pub fn goOn(self: *Self, id: u64, authorize: bool, anew: bool) Error!void {
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                const slot = self.find(id) orelse return error.NotFound;
+                const j = &self.jobs[slot];
+                if (j.done or self.activeIn(slot) > 0 or (j.want == .run and j.failure == .none)) return error.WrongState;
+                j.authorize = authorize;
+                j.method = null;
+                if (anew) self.discardParts(slot);
+            }
+            return self.steer(id, .run, false);
+        }
+
         /// Stop for good. The partial files stay for a later resume unless
         /// `discard` is set.
         pub fn cancel(self: *Self, id: u64, discard: bool) Error!void {
@@ -594,7 +613,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
         fn look(self: *Self, slot: usize, s: *Snapshot) void {
             const j = &self.jobs[slot];
             const now = sys.monotonicMs();
-            s.* = .{ .id = j.id, .failure = j.failure, .created_ms = j.created_ms, .label_len = j.label_len, .tag_len = j.tag_len };
+            s.* = .{ .id = j.id, .failure = j.failure, .method = j.method, .created_ms = j.created_ms, .label_len = j.label_len, .tag_len = j.tag_len };
             @memcpy(s.label_buf[0..j.label_len], j.label_buf[0..j.label_len]);
             @memcpy(s.tag_buf[0..j.tag_len], j.tag_buf[0..j.tag_len]);
             var running: u32 = 0;
@@ -768,6 +787,8 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
                 }
             };
             std.mem.writeInt(u32, self.record[count_at..][0..4], count, .little);
+            // (records of before end here)
+            b.int(u8, if (j.method) |m| @backingInt(m) + 1 else 0);
             var key: [32]u8 = undefined;
             self.store.put(.download, jobKey(j.id, &key), self.record[0..b.n]) catch return error.StoreFailed;
         }
@@ -837,6 +858,12 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
                 if (at == self.files.len) return error.Full;
                 self.fillFile(at, slot, index, .{ .path = path, .size = size, .digest = digest });
             }
+            j.method = switch (b.takeInt(u8) orelse 0) {
+                1 => .https,
+                2 => .xet,
+                3 => .automatic,
+                else => null,
+            };
             return count > 0;
         }
 
@@ -1198,7 +1225,11 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             lane.skip = 0;
             lane.flushed_ms = sys.monotonicMs();
             self.mutex.lock();
-            const method = self.options.method;
+            const method = j.method orelse self.options.method;
+            if (j.method == null) {
+                self.jobs[f.job].method = method;
+                self.persist(f.job) catch {};
+            }
             self.mutex.unlock();
             // (only large files are kept as pieces, and those have this sum)
             if (method != .https and f.digest == .sha256) {

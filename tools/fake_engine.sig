@@ -4,6 +4,9 @@
 //!
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
+//!   fake_engine --show-template PATH | --check-template FILE
+//!                 one line, as decoder_engine says it: a short template; and
+//!                 an error when the file opens more than it closes
 //!
 //! Without a scenario the last user message says what to do, so one running
 //! engine can show everything:
@@ -323,6 +326,7 @@ var codec: Codec = .{};
 var streams: stdio.Host = undefined;
 var line: [protocol.max_line + 1]u8 = undefined;
 var big: [100_000]u8 = undefined;
+const scripted_template = "{% for message in messages %}{{ message.role }}: {{ message.content }}\n{% endfor %}";
 
 const Scenario = enum { none, @"load-error", @"load-crash", garbage, hang, @"close-output", flood, @"big-delta" };
 
@@ -347,6 +351,8 @@ pub fn main(init: std.process.Init) !u8 {
     var options: Options = .{};
     var text: [8 << 10]u8 = undefined;
     var used: usize = 0;
+    var show = false;
+    var check: []const u8 = "";
     var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.arena.allocator()) catch wrong("cannot read the arguments");
     defer args.deinit();
     _ = args.next();
@@ -356,7 +362,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -365,10 +371,25 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--load-ms" => options.load_ms = number orelse wrong("--load-ms takes a number"),
             .@"--token-ms" => backend.token_ms = number orelse wrong("--token-ms takes a number"),
             .@"--vision" => options.vision = (number orelse wrong("--vision takes 0 or 1")) != 0,
+            .@"--show-template" => show = true,
+            .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
         }
     }
     streams = try .open();
+    if (show) {
+        try streams.write(try protocol.writeTemplate(&line, .{ .thinking = true, .tools = false, .text = scripted_template }));
+        return 0;
+    }
+    if (check.len != 0) {
+        const given = std.Io.Dir.cwd().readFile(init.io, check, &big) catch "{%";
+        if (std.mem.count(u8, given, "{%") == std.mem.count(u8, given, "%}")) {
+            try streams.write(try protocol.writeTemplate(&line, .{}));
+            return 0;
+        }
+        try emit(.{ .failed = .{ .id = null, .code = protocol.code.load_failed, .message = "the template opens a block that has no end" } });
+        return 1;
+    }
     backend.host = &streams;
     if (options.vision) backend.io = init.io;
     std.debug.print("fake_engine: loading\n", .{});

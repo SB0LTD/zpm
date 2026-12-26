@@ -137,7 +137,7 @@ pub fn sync(kb: anytype, folder: u64, options: base.AddOptions, b: base.Buffers,
                 error.TooLarge, error.TextFull, error.TooManyChunks, error.TooManyBlocks, error.TooManyPages, error.ZipTooLarge, error.TooMuchWork => .too_large,
                 error.NoText, error.OnlyScans => .no_text,
                 error.Encrypted, error.ZipEncrypted => .protected,
-                error.NoSuchFile, error.FileUnreadable => .unreadable,
+                error.NoSuchFile, error.FileUnreadable, error.NotSeen => .unreadable,
                 else => .damaged,
             };
             // What the file used to say is no longer true.

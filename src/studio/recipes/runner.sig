@@ -1091,11 +1091,12 @@ pub const Runner = struct {
         const there = checks.JavaScript.open();
         defer if (there) checks.JavaScript.close();
         const form = r.recipe.get(i, "form").escaped() orelse "auto";
+        const typed = if (r.recipe.target(i, "target")) |t| r.recipe.get(t, "language").is("typescript") else false;
         for (slots) |*s| if (s.state == .alive) {
             if (!r.goOn()) return;
             defer r.tick();
             if (!there) {
-                r.leaveOut(s, i, .failed, .fail("There is not enough memory to check JavaScript.", .{}));
+                r.leaveOut(s, i, .failed, .fail("There is not enough memory to check this code.", .{}));
                 continue;
             }
             const l = &r.mem.lanes[0];
@@ -1104,7 +1105,7 @@ pub const Runner = struct {
                 r.verdict(i, s, .fail("The text is too long to check.", .{}));
                 continue;
             };
-            r.verdict(i, s, checks.JavaScript.check(text, form, l.value));
+            r.verdict(i, s, checks.JavaScript.check(text, form, if (typed) .typescript else .javascript));
         };
     }
     fn doPython(r: *Runner, i: u16) void {

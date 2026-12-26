@@ -90,6 +90,10 @@ pub const Why = enum {
     tool_set_to_ask,
     marked_destructive,
     risky,
+    screen_first,
+    screen_program,
+    screen_risky,
+    screen_always,
     nobody_to_ask,
 
     pub fn sentence(self: Why, r: risk.Risk) []const u8 {
@@ -107,6 +111,10 @@ pub const Why = enum {
             .tool_set_to_ask => "This tool is set to Ask.",
             .marked_destructive => "The tool can delete or change things for good.",
             .risky => r.reason(),
+            .screen_first => "A model wants to see your screen and use your mouse and keyboard.",
+            .screen_program => "It wants to use a program that you did not allow in this chat yet.",
+            .screen_risky => "It wants to press keys that can close or delete something.",
+            .screen_always => "It wants to use a terminal, a password manager or a tool of Windows. This is asked every time.",
             .nobody_to_ask => "It needs an answer and nobody is there to give one.",
         };
     }
@@ -278,10 +286,19 @@ pub fn Policy(comptime config: Config) type {
             if (call.outside_grants) return .{ .answer = .deny, .why = .outside_folders };
             if (effects.sends_image) return .{ .answer = .ask, .why = .sends_image };
             if (tool.always_ask) return .{ .answer = .ask, .why = .sends_for_good };
+            if (tool.screen == .always) return .{ .answer = .ask, .why = .screen_always };
             if (rule == .ask) return .{ .answer = .ask, .why = .tool_set_to_ask, .risk = found };
             if (level != .full) {
                 if (found != .none) return .{ .answer = .ask, .why = .risky, .risk = found };
                 if (tool.destructive) return .{ .answer = .ask, .why = .marked_destructive };
+                switch (tool.screen) {
+                    .no, .always => {},
+                    // What it does here was allowed for the chat, program by program.
+                    .free => if (level != .ask) return .{ .answer = .allow, .why = .allowed_before },
+                    .first => return .{ .answer = .ask, .why = .screen_first },
+                    .program => return .{ .answer = .ask, .why = .screen_program },
+                    .risky => return .{ .answer = .ask, .why = .screen_risky },
+                }
             }
             if (effects.none()) return .{ .answer = .allow, .why = .harmless };
             if (rule == .allow) return .{ .answer = .allow, .why = .allowed_by_rule };
@@ -708,4 +725,22 @@ test "policy: the audit list has no arguments and admits its gaps" {
     var out: [400]u8 = undefined;
     const line = try p.audit.get(5).?.write(&out);
     try testing.expect(std.mem.find(u8, line, "write_file") != null and std.mem.find(u8, line, "secret") == null);
+}
+
+test "the person's screen: asked per chat and program, some things at every level" {
+    var p: TestPolicy = .{};
+    var tool: Tool = .{ .name = "use_computer", .effects = .{ .external = true }, .screen = .first };
+    try p.setLevel(.owner, .automatic);
+    try testing.expectEqual(Why.screen_first, p.decide(callOf(&tool, "{}", .{})).why);
+    tool.screen = .program;
+    try testing.expectEqual(Why.screen_program, p.decide(callOf(&tool, "{}", .{})).why);
+    tool.screen = .free;
+    try testing.expect(p.decide(callOf(&tool, "{}", .{})).answer == .allow);
+    try p.setLevel(.owner, .ask);
+    try testing.expect(p.decide(callOf(&tool, "{}", .{})).answer == .ask);
+    try p.setLevel(.owner, .full);
+    tool.screen = .risky;
+    try testing.expect(p.decide(callOf(&tool, "{}", .{})).answer == .allow);
+    tool.screen = .always;
+    try testing.expectEqual(Why.screen_always, p.decide(callOf(&tool, "{}", .{})).why);
 }

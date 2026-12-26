@@ -3,9 +3,8 @@
 //!
 //! Python is read by Python itself, only inside the studio's sandbox. SQL
 //! gets a check of its form, not of its tables or of one product's full
-//! grammar. JavaScript is read by the engine of the app's own web view, and
-//! nothing of it runs. There is no reader of TypeScript yet, and the check
-//! says so instead of letting everything pass.
+//! grammar. JavaScript and TypeScript are read by the engine of the app's own
+//! web view, and nothing of it runs. Types are read, not checked.
 const std = @import("std");
 const json = @import("json_pull");
 const js = @import("js");
@@ -14,7 +13,6 @@ const services = @import("studio_services");
 const rows = @import("rows.sig");
 const steps = @import("steps.sig");
 
-pub const no_typescript = "TypeScript cannot be read here yet. Let the step write JavaScript.";
 pub const no_style = "Only the grammar can be looked at yet, not the style.";
 
 pub const Verdict = struct {
@@ -410,69 +408,42 @@ pub const Python = struct {
     }
 };
 
-// ── JavaScript ──────────────────────────────────────────────────────────────
+// ── JavaScript and TypeScript ───────────────────────────────────────────────
 
-/// Reads JavaScript, with JSX, and runs nothing of it. One use at a time:
-/// `open`, any number of `check`, `close`.
+/// Reads JavaScript with JSX, and TypeScript, and runs nothing of it. One use
+/// at a time: `open`, any number of `check`, `close`.
 pub const JavaScript = struct {
-    var vm: js.Vm = undefined;
+    pub const Language = enum { javascript, typescript };
+    var reader: js.Reader = .{};
 
     pub fn open() bool {
         // (address space; memory is taken as it is needed)
-        vm.init(.{ .memory = 256 << 20, .native_stack = 1 << 20 }) catch return false;
+        reader.init(256 << 20) catch return false;
         return true;
     }
     pub fn close() void {
-        vm.deinit();
+        reader.deinit();
     }
 
     /// `form`: "module", "snippet" or "auto". A snippet may also be what
-    /// stands inside a function; `work` has room for a little more than it.
-    pub fn check(code: []const u8, form: []const u8, work: []u8) Verdict {
-        const s = std.mem.trim(u8, code, blanks);
-        if (s.len == 0) return .fail("There is no code.", .{});
+    /// stands inside a function.
+    pub fn check(code: []const u8, form: []const u8, language: Language) Verdict {
+        if (std.mem.trim(u8, code, blanks).len == 0) return .fail("There is no code.", .{});
         if (deep(code)) return .fail("The brackets are nested too deep to be checked.", .{});
-        vm.enter();
-        const first = read(code, 1, .module) orelse return .{};
-        if (std.mem.eql(u8, form, "module")) return first.verdict();
-        const second = read(code, 1, .script) orelse return .{};
-        const back = "Illegal return";
-        if (std.mem.startsWith(u8, first.text(), back) or std.mem.startsWith(u8, second.text(), back)) {
-            const inside = std.fmt.bufPrint(work, "async function piece() {{\n{s}\n}}", .{code}) catch return .fail("The code is too long to check.", .{});
-            const third = read(inside, 0, .script) orelse return .{};
-            return third.verdict();
-        }
+        // Types in <> and tags read differently, so a file of TypeScript has
+        // either the one or the other.
+        const langs: []const js.Lang = if (language == .typescript) &.{ .ts, .tsx } else &.{.jsx};
+        const whole = std.mem.eql(u8, form, "module");
         // The reading that came further met the true mistake.
-        return if (first.further(&second)) first.verdict() else second.verdict();
-    }
-
-    const Mistake = struct {
-        buf: [120]u8 = undefined,
-        len: usize = 0,
-        line: u32 = 0,
-        column: u32 = 0,
-
-        fn text(m: *const Mistake) []const u8 {
-            return m.buf[0..m.len];
+        var worst: ?js.Mistake = null;
+        for (langs) |lang| {
+            const first = reader.check(code, .{ .kind = .module, .lang = lang }) orelse return .{};
+            if (worst == null or first.further(&worst.?)) worst = first;
+            if (whole) continue;
+            const second = reader.check(code, .{ .kind = .function, .lang = lang }) orelse return .{};
+            if (second.further(&worst.?)) worst = second;
         }
-        fn further(m: *const Mistake, than: *const Mistake) bool {
-            return m.line > than.line or (m.line == than.line and m.column > than.column);
-        }
-        fn verdict(m: *const Mistake) Verdict {
-            return if (m.len == 0) .fail("The code is too long to check.", .{}) else .fail("Line {d}: {s}", .{ m.line, m.text() });
-        }
-    };
-    /// Null: it can be read.
-    fn read(code: []const u8, line: u32, kind: anytype) ?Mistake {
-        // Nothing is collected while code is read, so do it between two.
-        if (vm.heap.live > vm.heap.trigger) vm.collect();
-        vm.syntax.len = 0;
-        if (vm.compile(code, "code", line, kind, true)) |_| return null else |_| {}
-        var m: Mistake = .{ .line = vm.syntax.line, .column = vm.syntax.column };
-        const t = rows.cut(vm.syntax.message[0..vm.syntax.len], m.buf.len);
-        @memcpy(m.buf[0..t.len], t);
-        m.len = t.len;
-        return m;
+        return .fail("Line {d}: {s}", .{ worst.?.line, rows.cut(worst.?.text(), 130) });
     }
     /// The parser goes into brackets with the thread's own stack.
     fn deep(code: []const u8) bool {
@@ -493,7 +464,6 @@ const testing = std.testing;
 test "checks: JavaScript" {
     try testing.expect(JavaScript.open());
     defer JavaScript.close();
-    var work: [4096]u8 = undefined;
     for ([_][]const u8{
         "let x = 1;",
         "import a from \"b\"; export default a;",
@@ -502,17 +472,26 @@ test "checks: JavaScript" {
         "await y; return 1;",
         "var public = 1; with (a) b;",
         "const e = <b class=\"c\">{x}</b>;",
-    }) |s| try testing.expectEqualStrings("", JavaScript.check(s, "auto", &work).text());
-    try testing.expect(JavaScript.check("export const a = 1;", "module", &work).ok);
-    try testing.expect(!JavaScript.check("return 1;", "module", &work).ok);
-    const bad = JavaScript.check("let a = 1;\nlet x = ;", "auto", &work);
+    }) |s| try testing.expectEqualStrings("", JavaScript.check(s, "auto", .javascript).text());
+    try testing.expect(JavaScript.check("export const a = 1;", "module", .javascript).ok);
+    try testing.expect(!JavaScript.check("return 1;", "module", .javascript).ok);
+    const bad = JavaScript.check("let a = 1;\nlet x = ;", "auto", .javascript);
     try testing.expect(!bad.ok and std.mem.startsWith(u8, bad.text(), "Line 2: "));
-    const inside = JavaScript.check("if (a) return 1;\nlet x = ;", "snippet", &work);
+    const inside = JavaScript.check("if (a) return 1;\nlet x = ;", "snippet", .javascript);
     try testing.expect(!inside.ok and std.mem.startsWith(u8, inside.text(), "Line 2: "));
-    try testing.expect(!JavaScript.check(" \n", "auto", &work).ok);
-    try testing.expect(!JavaScript.check("(" ** 5000, "auto", &work).ok);
+    try testing.expect(!JavaScript.check(" \n", "auto", .javascript).ok);
+    try testing.expect(!JavaScript.check("(" ** 5000, "auto", .javascript).ok);
     // Many in a row: the memory is given back.
-    for (0..300) |_| try testing.expect(JavaScript.check("const f = (a, b) => ({ a, b: [b, `${a}`] });", "auto", &work).ok);
+    for (0..300) |_| try testing.expect(JavaScript.check("const f = (a, b) => ({ a, b: [b, `${a}`] });", "auto", .javascript).ok);
+    for ([_][]const u8{
+        "export interface P { a: number; b?: string }\nexport const f = <T,>(x: T): T => x;",
+        "const x = y as unknown as string;\nreturn x!;",
+        "const e = <b class=\"c\">{x as string}</b>;",
+        "enum E { A, B = 2 }",
+    }) |s| try testing.expectEqualStrings("", JavaScript.check(s, "auto", .typescript).text());
+    try testing.expect(!JavaScript.check("let a: number = 1;", "auto", .javascript).ok);
+    const typed = JavaScript.check("let a: number = 1;\nlet x: = 1;", "auto", .typescript);
+    try testing.expect(!typed.ok and std.mem.startsWith(u8, typed.text(), "Line 2: "));
 }
 test "checks: code and JSON out of answers" {
     try testing.expectEqualStrings("print(1)", codeOf("Sure:\n```bash\npip\n```\n```python\nprint(1)\n```\nDone.", "python"));

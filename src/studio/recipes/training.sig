@@ -1,6 +1,6 @@
 //! Putting rows into the form training wants: a conversation, an
 //! instruction with its answer, a better and a worse answer, an answer that
-//! is marked good or bad, or plain text.
+//! is marked good or bad, two texts that belong together, or plain text.
 //! Which column plays which part is found from names and first rows; the
 //! user's own choice always wins.
 const std = @import("std");
@@ -15,6 +15,9 @@ pub const Form = enum {
     text,
     /// One answer, and whether it is a good one.
     labelled,
+    /// A question or text, and the text that belongs to it: for a model that
+    /// finds texts.
+    pairs,
 
     pub fn label(f: Form) []const u8 {
         return switch (f) {
@@ -23,6 +26,7 @@ pub const Form = enum {
             .preference => "Better and worse answer",
             .text => "Plain text",
             .labelled => "Answer marked good or bad",
+            .pairs => "Two texts that belong together",
         };
     }
     /// The parts a column can play in this form.
@@ -33,11 +37,12 @@ pub const Form = enum {
             .preference => &.{ .prompt, .chosen, .rejected },
             .text => &.{.text},
             .labelled => &.{ .prompt, .answer, .good },
+            .pairs => &.{ .anchor, .positive, .negative },
         };
     }
 };
 
-pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good };
+pub const Part = enum { messages, system, user, assistant, instruction, input, output, prompt, chosen, rejected, text, answer, good, anchor, positive, negative };
 const n_parts = std.enums.values(Part).len;
 
 /// Names seen for each part, best first.
@@ -55,7 +60,12 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .text = &.{ "text", "content", "document", "body", "article", "passage" },
     .answer = &.{ "answer", "completion", "response", "output", "reply", "generation" },
     .good = &.{ "good", "label", "is_good", "desirable", "liked", "accepted", "thumbs_up", "thumbs", "rating", "feedback" },
+    .anchor = &.{ "anchor", "sentence1", "sentence_a", "text1", "query", "question", "title" },
+    .positive = &.{ "positive", "pos", "sentence2", "sentence_b", "text2", "passage", "document", "answer", "text", "content" },
+    .negative = &.{ "negative", "neg", "hard_negative", "sentence3", "sentence_c" },
 });
+/// Only these say by themselves that two texts belong together.
+const sure_pairs = [_][]const u8{ "anchor", "sentence1", "sentence_a", "text1", "positive", "pos" };
 
 /// Which column plays each part. Names point into the caller's columns.
 pub const Mapping = struct {
@@ -84,12 +94,13 @@ pub const Mapping = struct {
             .preference => if (m.get(.chosen) == null) "Choose the column with the better answer." else if (m.get(.rejected) == null) "Choose the column with the worse answer." else null,
             .text => if (m.get(.text) == null) "Choose the column with the text." else null,
             .labelled => if (m.get(.answer) == null) "Choose the column with the answer." else if (m.get(.good) == null) "Choose the column that says whether the answer is good." else null,
+            .pairs => if (m.get(.anchor) == null) "Choose the column with the question or the first text." else if (m.get(.positive) == null) "Choose the column with the text that belongs to it." else null,
         };
     }
     /// The same columns in the matching parts of another form.
     pub fn as(m: *const Mapping, form: Form) Mapping {
         var out: Mapping = .{ .form = form };
-        for ([_][]const Part{ &.{ .user, .instruction, .prompt }, &.{ .assistant, .output, .chosen, .text, .answer }, &.{ .system, .input } }) |same| {
+        for ([_][]const Part{ &.{ .user, .instruction, .prompt, .anchor }, &.{ .assistant, .output, .chosen, .text, .answer, .positive }, &.{ .system, .input }, &.{ .rejected, .negative } }) |same| {
             const from = for (same) |p| {
                 if (m.get(p)) |c| break c;
             } else continue;
@@ -128,9 +139,10 @@ pub fn suggest(form: Form, columns: []const []const u8, sample: []const u8) Mapp
 /// The form a table most likely has. Look at `missing` to know if it is
 /// ready or the user has to choose.
 pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
-    for ([_]Form{ .preference, .labelled, .chat, .instruction, .text }) |f| {
+    for ([_]Form{ .preference, .labelled, .pairs, .chat, .instruction, .text }) |f| {
         const m = suggest(f, columns, sample);
         if (m.missing() != null) continue;
+        if (f == .pairs and !sure(m.get(.anchor).?) and !sure(m.get(.positive).?)) continue;
         // {user, assistant} as names mean a conversation; question and
         // answer are an instruction.
         if (f == .chat and m.get(.messages) == null and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "assistant") and !std.ascii.eqlIgnoreCase(m.get(.assistant).?, "gpt")) continue;
@@ -142,6 +154,11 @@ pub fn detect(columns: []const []const u8, sample: []const u8) Mapping {
         return m;
     }
     return suggest(.instruction, columns, sample);
+}
+
+fn sure(column: []const u8) bool {
+    for (sure_pairs) |x| if (std.ascii.eqlIgnoreCase(x, column)) return true;
+    return false;
 }
 
 fn isMessages(v: Value) bool {
@@ -229,7 +246,8 @@ pub const Made = struct { row: []const u8, faults: Faults };
 
 /// One row in the form's own shape:
 /// {"messages":[{"role","content"}]}, {"instruction","input","output"},
-/// {"prompt","chosen","rejected"}, {"prompt","answer","good"} or {"text"}.
+/// {"prompt","chosen","rejected"}, {"prompt","answer","good"},
+/// {"anchor","positive","negative"} or {"text"}.
 pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
     var w = json.Writer.init(out);
     var f: Faults = .empty;
@@ -314,6 +332,20 @@ pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
             if (good == null) f.insert(.no_mark);
             w.key("good");
             w.boolean(good orelse false);
+        },
+        .pairs => for ([_]Part{ .anchor, .positive, .negative }) |p| {
+            var v = cellOf(m, p, row);
+            // Of several texts the first.
+            if (v.kind() == .list) {
+                var it = v.items();
+                v = it.next() orelse Value{};
+            }
+            if (blank(v)) {
+                if (p == .negative) continue;
+                f.insert(.empty_text);
+            }
+            w.key(@tagName(p));
+            string(&w, v);
         },
     }
     w.endObject();
@@ -446,6 +478,15 @@ test "training: forms are found and rows made" {
     // A label that says something else is no such mark.
     m = detect(&.{ "question", "answer", "label" }, "{\"question\":\"q\",\"answer\":\"a\",\"label\":\"sports\"}");
     try testing.expect(m.form == .instruction);
+
+    // Two texts that belong together, with a wrong one where there is one.
+    m = detect(&.{ "query", "positive", "negative" }, "{\"query\":\"q\",\"positive\":\"p\",\"negative\":\"n\"}");
+    try testing.expect(m.form == .pairs and m.missing() == null);
+    try expectMade(&m, "{\"query\":\"q\",\"positive\":[\"p\",\"o\"],\"negative\":null}", "{\"anchor\":\"q\",\"positive\":\"p\"}", &.{});
+    try expectMade(&m, "{\"query\":\"q\",\"positive\":\"p\",\"negative\":\"n\"}", "{\"anchor\":\"q\",\"positive\":\"p\",\"negative\":\"n\"}", &.{});
+    try testing.expect(anyFatal(make(&m, "{\"query\":\" \",\"positive\":\"p\"}", &room).faults));
+    m = suggest(.pairs, &.{ "question", "answer" }, "{\"question\":\"q\",\"answer\":\"a\"}");
+    try testing.expect(m.missing() == null and m.as(.instruction).missing() == null);
 
     m = detect(&.{"line"}, "{\"line\":\"x\"}");
     try testing.expect(m.form == .text and m.missing() == null);

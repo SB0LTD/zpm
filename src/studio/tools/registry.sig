@@ -25,6 +25,10 @@ pub const Effects = packed struct {
     }
 };
 
+/// What a call that uses the person's own screen needs. The app says it for
+/// each call; a later one is stricter.
+pub const Screen = enum(u8) { no, free, first, program, risky, always };
+
 pub const Tool = struct {
     /// What the model calls it: letters, digits, _ and -.
     name: []const u8,
@@ -44,6 +48,8 @@ pub const Tool = struct {
     /// It sends the user's work away for good: every call asks, at every
     /// level, and the answer is for that call alone.
     always_ask: bool = false,
+    /// It uses the person's screen, mouse and keyboard.
+    screen: Screen = .no,
     /// Changes when the definition or the server's address changes: a
     /// remembered approval is for one exact definition.
     fingerprint: u64 = 0,

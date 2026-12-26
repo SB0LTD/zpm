@@ -102,6 +102,7 @@ pub const Outcome = struct {
 pub const AddOptions = struct {
     chunk: chunking.Options = .{},
     extract: extract.Options = .{},
+    told: ?Told = null,
     events: ?Events = null,
     /// The full path when the document is a file to be watched for changes.
     path: []const u8 = "",
@@ -113,6 +114,15 @@ pub const AddOptions = struct {
     /// Read and cut a known document again although it did not change, for
     /// other `chunk` options.
     force: bool = false,
+};
+
+/// Words for files that hold none: the program looks at them.
+pub const Told = struct {
+    ctx: *anyopaque,
+    /// The kind of a file of this name when `words` knows it; else null.
+    takes: *const fn (ctx: *anyopaque, name: []const u8) ?extract.Format,
+    /// Markdown about the file, written into `out`.
+    words: *const fn (ctx: *anyopaque, path: []const u8, size: u64, modified_ms: i64, out: []u8) extract.Error![]const u8,
 };
 
 pub const Entry = struct {
@@ -363,25 +373,29 @@ pub fn Base(comptime c: Config) type {
             const full = sys.fullPath(path, &full_buf) catch return error.PathTooLong;
             const name = sys.baseName(full);
             if (extract.isSecret(name)) return error.SecretFile;
-            _ = try extract.formatOfName(name);
+            const seen: ?extract.Format = if (options.told) |t| t.takes(t.ctx, name) else null;
+            if (seen == null) _ = try extract.formatOfName(name);
             const st = sys.stat(full) catch |err| return if (err == error.NotFound) error.NoSuchFile else error.FileUnreadable;
             if (st.directory) return error.UnsupportedFormat;
             if (self.entryOfPath(full)) |d| if (d.size == st.size and d.modified_ms == st.modified_ms and options.replace == null and !options.force) {
                 return .{ .kind = .unchanged, .id = d.id, .passages = d.count, .text_bytes = d.text_len };
             };
-            if (st.size > b.file.len) return error.TooLarge;
+            if (seen == null and st.size > b.file.len) return error.TooLarge;
             try tell(options.events, .{ .stage = .reading, .name = name });
-            const bytes = sys.readFile(full, b.file) catch return error.FileUnreadable;
+            const bytes = if (seen == null) sys.readFile(full, b.file) catch return error.FileUnreadable else try options.told.?.words(options.told.?.ctx, full, st.size, st.modified_ms, b.file);
             var o = options;
             o.path = full;
             o.size = st.size;
             o.modified_ms = st.modified_ms;
+            o.extract.told = seen;
             return self.addBytes(name, bytes, o, b);
         }
 
         /// Add a document from memory. With a path that is known already, or
         /// `replace`, the document is brought up to date and keeps its id.
         pub fn addBytes(self: *Self, name: []const u8, bytes: []const u8, options: AddOptions, b: Buffers) Error!Outcome {
+            // (of the file itself, also when `bytes` are only words about it)
+            const size: u64 = if (options.extract.told != null) options.size else bytes.len;
             var hash: [32]u8 = undefined;
             hashOf(bytes, &hash) catch return error.DiskFailed;
             const old: ?*Entry = if (options.replace) |id| (self.entry(id) orelse return error.NoSuchDocument) else self.entryOfPath(options.path);
@@ -391,7 +405,7 @@ pub fn Base(comptime c: Config) type {
                     if (options.force) break;
                     // Only the date changed.
                     d.modified_ms = options.modified_ms;
-                    d.size = bytes.len;
+                    d.size = size;
                     try self.touch(d);
                     return .{ .kind = .unchanged, .id = d.id, .passages = d.count, .text_bytes = d.text_len };
                 }
@@ -406,6 +420,7 @@ pub fn Base(comptime c: Config) type {
             var d = document.Doc.init(b.doc);
             var pages: PageEvents = .{ .events = options.events, .name = name };
             var eo = options.extract;
+            eo.path = options.path;
             if (options.events != null and eo.progress == null) eo.progress = .{ .ctx = &pages, .call = PageEvents.call };
             const format = try extract.read(name, bytes, eo, b.work, &d);
             try tell(options.events, .{ .stage = .splitting, .name = name });
@@ -418,7 +433,7 @@ pub fn Base(comptime c: Config) type {
                 .rev = if (old) |o| o.rev +% 1 else 1,
                 .hash = hash,
                 .path_hash = pathHash(options.path),
-                .size = bytes.len,
+                .size = size,
                 .modified_ms = options.modified_ms,
                 .folder = options.folder,
                 .text_len = @intCast(d.len),

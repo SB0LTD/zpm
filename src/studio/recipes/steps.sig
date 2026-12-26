@@ -535,8 +535,8 @@ pub const table = [_]Info{
     .{
         .kind = .check_js,
         .group = .check,
-        .label = "JavaScript check",
-        .help = "Leaves out rows whose JavaScript cannot be read. Nothing of it is run.",
+        .label = "JavaScript and TypeScript check",
+        .help = "Leaves out rows whose code cannot be read. Nothing of it is run, and types are not checked.",
         .stem = "check",
         .inputs = &target_in,
         .output = .data,

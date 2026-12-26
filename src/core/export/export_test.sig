@@ -352,6 +352,16 @@ test "export: adapters merged into safetensors and GGUF, and as GGUF" {
         }
     }
     try testing.expect(std.mem.indexOf(u8, try load(p.path("out/config.json", .{})), "\"torch_dtype\":\"float32\"") != null);
+
+    // A model that makes vectors keeps how it does so.
+    try testing.expect(x.disk.makeFolder(p.path("model/1_Pooling", .{})));
+    const how = "{\"pooling_mode_cls_token\":false,\"pooling_mode_lasttoken\":true}";
+    try saveText(p.path("model/1_Pooling/config.json", .{}), how);
+    try runJob(.{ .source = source, .output = out, .name = "v", .method = .merged, .weights = .f32, .replace = true }, &seen);
+    try testing.expectEqualStrings(how, try load(p.path("out/1_Pooling/config.json", .{})));
+    try runJob(.{ .source = source, .output = out, .name = "v", .qualities = &.{.f32} }, &seen);
+    // (the number of its type, then 3: the last word)
+    try testing.expectEqualSlices(u8, &.{ 4, 0, 0, 0, 3, 0, 0, 0 }, (try keyBytes(try load(p.path("out/v-F32.gguf", .{})), "lfm3.pooling_type"))[0..8]);
 }
 
 /// A llama with biases, long context and a table for both ends; `split` is

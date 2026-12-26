@@ -277,6 +277,11 @@ pub const Job = struct {
             j.trouble = "";
             try keys.writeTokenizer(&b, c, o.adapter, o.source, &j.trouble, j.space);
             j.trouble = "";
+            if (try j.pooling()) |kind| {
+                var key: [80]u8 = undefined;
+                b.number(std.fmt.bufPrint(&key, "{s}.pooling_type", .{c.arch.name()}) catch unreachable, u32, kind);
+                try j.note("This model turns texts into vectors. The file is for programs that search with it; the chat has no use for it.", .{});
+            }
             if (j.adapter) |*a| {
                 const lost = try j.unusedTraining(a, outs);
                 if (lost > 0) try j.note("{d} trained tensors belong to parts that this file does not hold, and are left out.", .{lost});
@@ -919,6 +924,7 @@ pub const Job = struct {
         }
         try j.small("config.json", try j.withType(config_text));
         for (side_files) |name| try j.copySide(name);
+        try j.copyVectorFiles();
     }
 
     const side_files = [_][]const u8{ "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt", "tokenizer.model", "chat_template.jinja", "chat_template.json", "preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json" };
@@ -1019,6 +1025,48 @@ pub const Job = struct {
         try db.replaceAtomic(temp, path);
         j.watcher.output(j.watcher.context, path, bytes.len, false);
     }
+    const pooling_folder = "1_Pooling";
+    /// How sentence-transformers makes vectors with a model.
+    const vector_files = [_][]const u8{ "modules.json", "config_sentence_transformers.json", "sentence_bert_config.json", pooling_folder ++ "/config.json" };
+
+    /// One of those files, from the adapter or its model.
+    fn vectorFile(j: *Job, name: []const u8) Error!?[]const u8 {
+        for ([_]?[]const u8{ j.options.adapter, j.options.source }) |folder| {
+            return catalog.readText(try j.space.print("{s}/{s}", .{ folder orelse continue, name }), j.space) catch |err| switch (err) {
+                error.MissingFile => continue,
+                else => return err,
+            };
+        }
+        return null;
+    }
+    /// How the words of a text become one vector, as GGUF counts the ways:
+    /// the mean, the first or the last. Null: the model writes text.
+    fn pooling(j: *Job) Error!?u32 {
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        const how = json.Value.parse(try j.vectorFile(pooling_folder ++ "/config.json") orelse return null) orelse return null;
+        for ([_][]const u8{ "pooling_mode_mean_tokens", "pooling_mode_cls_token", "pooling_mode_lasttoken" }, [_][]const u8{ "mean", "cls", "lasttoken" }, 1..) |key, word, kind| {
+            if (how.get(key)) |v| if (v.boolean() orelse false) return @intCast(kind);
+            if (how.get("pooling_mode")) |v| if (v.is(word)) return @intCast(kind);
+        }
+        return null;
+    }
+    fn copyVectorFiles(j: *Job) Error!void {
+        for (vector_files) |name| {
+            const mark = j.space.mark();
+            defer j.space.release(mark);
+            const text = try j.vectorFile(name) orelse continue;
+            if (std.mem.startsWith(u8, name, pooling_folder)) {
+                const folder = try j.space.print("{s}/{s}", .{ j.options.output, pooling_folder });
+                if (!disk.makeFolder(folder)) {
+                    j.trouble = j.options.output;
+                    return error.OutputFolder;
+                }
+            }
+            try j.small(name, text);
+        }
+    }
+
     /// The adapter's own tokenizer files win: training may have added tokens.
     fn copySide(j: *Job, name: []const u8) Error!void {
         const mark = j.space.mark();
@@ -1084,6 +1132,7 @@ pub const Job = struct {
             const text = catalog.readText(try j.space.print("{s}/{s}", .{ folder, name }), j.space) catch |err| if (err == error.MissingFile) continue else return err;
             try j.small(name, text);
         }
+        try j.copyVectorFiles();
     }
 };
 

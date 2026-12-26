@@ -243,6 +243,9 @@ test "downloads: pause, resume, restart, damaged partial files" {
     // A restart knows the job, still paused, with its progress.
     try restart();
     try testing.expectEqual(paused.bytes_done, (try await(id, .paused)).bytes_done);
+    // It remembers its way, whatever is set by now.
+    try testing.expectEqual(downloads.Method.https, manager.get(id).?.method.?);
+    manager.setMethod(.automatic);
     reset(.slow);
     try manager.unpause(id);
     try awaitBytes(id, paused.bytes_done + 300_000);
@@ -341,6 +344,29 @@ test "downloads: pause, resume, restart, damaged partial files" {
         try expectWhole("n.gguf");
         try testing.expectEqual(body.len - c[1], served.load(.acquire));
     }
+}
+
+test "downloads: another way of fetching, going on or anew" {
+    try setUp(.slow);
+    defer tearDown();
+    const id = try addOne("w.gguf", .{ .sha256 = sha });
+    try awaitBytes(id, 1_200_000);
+    try testing.expectError(error.WrongState, manager.goOn(id, false, true));
+    try manager.pause(id);
+    const paused = try await(id, .paused);
+    manager.setMethod(.automatic);
+    reset(.slow);
+    try manager.goOn(id, false, false);
+    try awaitBytes(id, paused.bytes_done + 200_000);
+    try testing.expectEqual(downloads.Method.automatic, manager.get(id).?.method.?);
+    try manager.pause(id);
+    _ = try await(id, .paused);
+    manager.setMethod(.https);
+    reset(.honest);
+    try manager.goOn(id, false, true);
+    _ = try await(id, .done);
+    try testing.expectEqual(@as(u64, body.len), served.load(.acquire));
+    try expectWhole("w.gguf");
 }
 
 test "downloads: servers that cut off, lie or are busy" {

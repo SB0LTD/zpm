@@ -21,6 +21,9 @@ pub const Format = enum(u8) {
     pub const odp: Format = @enumFromInt(15);
     pub const rtf: Format = @enumFromInt(16);
     pub const mail: Format = @enumFromInt(17);
+    /// Known only by the words that the program found for them.
+    pub const picture: Format = @enumFromInt(18);
+    pub const film: Format = @enumFromInt(19);
 };
 
 pub const Error = document.Error || charset.Error || zip.Error || office.Error || books.Error || error{
@@ -36,6 +39,8 @@ pub const Error = document.Error || charset.Error || zip.Error || office.Error |
     /// Text whose fonts do not say which letters they show.
     Unreadable,
     NoText,
+    /// A picture or a film, and nobody there who could look at it.
+    NotSeen,
     TooLarge,
     TooMuchWork,
     Cancelled,
@@ -58,6 +63,7 @@ pub fn explain(err: Error) []const u8 {
         error.OnlyScans => "The document contains only pictures of pages. Reading them needs character recognition.",
         error.Unreadable => "The document does not say which letters its fonts show, so its text cannot be read.",
         error.NoText => "The document contains no text.",
+        error.NotSeen => "Nobody could look at this picture or film.",
         error.TooMuchWork => "The file takes too much work to read and may be made to do so.",
         error.Cancelled => "Stopped.",
     };
@@ -88,6 +94,28 @@ pub const Options = struct {
     progress: ?Progress = null,
     /// What a ZIP based file may unpack to in all.
     unpack_limit: u64 = 1 << 30,
+    /// The file `bytes` came from, for `sight`.
+    path: []const u8 = "",
+    sight: ?Sight = null,
+    /// `bytes` are words about a file of this kind, written as Markdown.
+    told: ?Format = null,
+};
+
+/// Eyes that the program lends: words for what is only a picture. What they
+/// return holds until the next call. Null: it was not looked at. Empty: there
+/// is nothing to read.
+pub const Sight = struct {
+    ctx: *anyopaque,
+    /// Read pages that have no text of their own.
+    scans: bool = true,
+    /// Describe pictures that stand in a document.
+    figures: bool = false,
+    /// Page `number` (from 1) of the PDF at `path`.
+    page: *const fn (ctx: *anyopaque, path: []const u8, number: u32, what: What) error{Cancelled}!?[]const u8,
+    /// A PNG or JPEG out of the document at `path`.
+    picture: *const fn (ctx: *anyopaque, path: []const u8, name: []const u8, bytes: []const u8) error{Cancelled}!?[]const u8,
+
+    pub const What = enum { scan, figures };
 };
 
 pub const Progress = struct {
@@ -145,6 +173,12 @@ pub fn formatOfName(name: []const u8) Error!?Format {
 /// Read `bytes` into `doc`, which starts empty.
 pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, doc: *document.Doc) Error!Format {
     if (isSecret(name)) return error.SecretFile;
+    if (options.told) |format| {
+        try doc.put(bytes);
+        try plain.readMarkdown(doc);
+        try finish(doc);
+        return format;
+    }
     if (std.mem.find(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) {
         try readPdf(bytes, options, work, doc);
         return .pdf;
@@ -159,6 +193,7 @@ pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, d
         const kind = office.kindOf(&a) orelse {
             const other = books.kindOf(&a) orelse return error.UnsupportedFormat;
             try books.read(other, &a, work.scratch, doc);
+            try figures(&a, options, work.scratch, doc);
             try finish(doc);
             return switch (other) {
                 .epub => .epub,
@@ -168,6 +203,7 @@ pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, d
             };
         };
         try office.read(kind, &a, work.scratch, doc);
+        try figures(&a, options, work.scratch, doc);
         try finish(doc);
         return switch (kind) {
             .docx => .docx,
@@ -222,6 +258,44 @@ pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, d
     return format;
 }
 
+/// The pictures of an office document or a book, after its text. On which
+/// page they stand is not said.
+fn figures(a: *zip.Archive, options: Options, scratch: []u8, doc: *document.Doc) Error!void {
+    const sight = options.sight orelse return;
+    if (!sight.figures) return;
+    var it = a.iterator();
+    while (it.next()) |e| {
+        const ext = extension(e.name);
+        if (e.isFolder() or !(std.ascii.eqlIgnoreCase(ext, "png") or std.ascii.eqlIgnoreCase(ext, "jpg") or std.ascii.eqlIgnoreCase(ext, "jpeg"))) continue;
+        // A damaged picture is left out; the text was read.
+        const bytes = a.extract(e, scratch) catch continue;
+        const slash = if (std.mem.findScalarLast(u8, e.name, '/')) |s| s + 1 else 0;
+        const name = e.name[slash..];
+        const words = std.mem.trim(u8, try sight.picture(sight.ctx, options.path, name, bytes) orelse continue, " \r\n\t");
+        if (words.len == 0) continue;
+        try doc.begin(.paragraph);
+        try doc.put("Picture ");
+        try doc.put(name);
+        try doc.put(": ");
+        try doc.put(words);
+        try doc.end(.paragraph, 0);
+        if (doc.block_count > 0) doc.mem.blocks[doc.block_count - 1].page = document.none;
+    }
+}
+/// Words that somebody read off a page: blocks set apart by empty lines.
+fn readOff(doc: *document.Doc, words: []const u8) Error!bool {
+    const from = doc.block_count;
+    var it = std.mem.splitSequence(u8, words, "\n\n");
+    while (it.next()) |part| {
+        const p = std.mem.trim(u8, std.mem.trimStart(u8, std.mem.trim(u8, part, " \r\n\t"), "#"), " \r\n\t");
+        if (p.len == 0) continue;
+        try doc.begin(.paragraph);
+        try doc.put(p);
+        try doc.end(.paragraph, 0);
+    }
+    return doc.block_count > from;
+}
+
 fn note(doc: *document.Doc, r: charset.Result) void {
     doc.notes.guessed_encoding = r.guessed;
     doc.notes.replaced_characters = r.replaced > 0;
@@ -273,7 +347,16 @@ fn readPdf(bytes: []const u8, options: Options, work: Work, doc: *document.Doc) 
         doc.len += page.text.len;
         if (page.guessed > 0) doc.notes.guessed_letters = true;
         if (page.damaged) doc.notes.damaged_parts = true;
-        switch (page.status) {
+        var status: document.PageStatus = switch (page.status) {
+            .text => if (page.damaged) .damaged else .text,
+            .empty => .empty,
+            .scan => .scan,
+            .unreadable => .unreadable,
+        };
+        if (options.sight) |sight| if (sight.scans and (status == .scan or status == .unreadable)) {
+            if (try sight.page(sight.ctx, options.path, @intCast(i + 1), .scan)) |words| status = if (try readOff(doc, words)) .text else .empty;
+        };
+        switch (status) {
             .scan => scans += 1,
             .unreadable => unreadable += 1,
             else => {},
@@ -298,12 +381,18 @@ fn readPdf(bytes: []const u8, options: Options, work: Work, doc: *document.Doc) 
             }
             while (at < page.text.len and page.text[at] == '\n') at += 1;
         }
-        doc.endPage(switch (page.status) {
-            .text => if (page.damaged) .damaged else .text,
-            .empty => .empty,
-            .scan => .scan,
-            .unreadable => .unreadable,
-        });
+        if (options.sight) |sight| if (sight.figures and page.status == .text and page.pictures > 0) {
+            if (try sight.page(sight.ctx, options.path, @intCast(i + 1), .figures)) |words| {
+                const w = std.mem.trim(u8, words, " \r\n\t");
+                if (w.len > 0) {
+                    try doc.begin(.paragraph);
+                    try doc.put("Pictures on this page: ");
+                    try doc.put(w);
+                    try doc.end(.paragraph, 0);
+                }
+            }
+        };
+        doc.endPage(status);
     }
     doc.notes.has_scans = scans > 0;
     doc.notes.has_unreadable_pages = unreadable > 0;
