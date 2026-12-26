@@ -17479,7 +17479,7 @@ pub fn Database(comptime config: Config) type {
         /// array of it), as rowTypeColumnUsed finds it.
         /// Whether ADD COLUMN fill `id` is a NULL literal (through casts).
         fn nullFill(self: *Self, id: u16) bool {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             var at = id;
             while (at != ast.none) {
                 const node = &pool.nodes[at];

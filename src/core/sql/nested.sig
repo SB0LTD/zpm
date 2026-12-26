@@ -82,7 +82,10 @@ fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
 /// node pool, plans and expansion texts, and the query workspace's
 /// statement scalars (its cells, refs and value bytes stay in place).
 pub fn workspace(stream: *Stream, ws: anytype) void {
-    const pool = &ws.nodes;
+    // The pool the statement's nodes live in: a statement parsed before
+    // its writer section (Workspace.override) has them in its own pool,
+    // where the nested statement parses too.
+    const pool = ws.pool();
     stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at", "window_partition", "window_partition_origin", "window_order", "window_order_origin", "targets", "names", "name_tags", "assignments", "column_defs", "actions", "index_elements", "returning_targets", "node_lists", "quote_names" });
     stream.prefix(&pool.windows, pool.window_len);
     stream.prefix(&pool.window_partition, pool.window_partition_len);
