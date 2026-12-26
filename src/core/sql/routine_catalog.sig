@@ -2012,7 +2012,14 @@ pub fn Catalog(comptime config: types.Config) type {
                         drop_cast_op => .cast,
                         else => .rule,
                     };
-                    const object = overlayFind(overlay, class, try decodeOid(payload)) orelse return error.ChangeRecordConflict;
+                    const oid = try decodeOid(payload);
+                    const object = overlayFind(overlay, class, oid) orelse {
+                        // Up to 0.5.0, DROP SCHEMA ... CASCADE logged a trigger's
+                        // drop twice in one record: with its function's drop
+                        // and with its table's.
+                        for (&overlay.objects) |*item| if (!item.live and item.class == class and item.oid == oid) return null;
+                        return error.ChangeRecordConflict;
+                    };
                     object.live = false;
                     overlay.counts[@intFromEnum(class)] -= 1;
                     return null;

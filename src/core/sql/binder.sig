@@ -3457,6 +3457,10 @@ pub fn Binder(comptime config: types.Config) type {
             // Integer cells need no conversion between int2/int4/int8 except
             // the range check, which assignment performs at store time.
             if (n.ty == target) return id;
+            if (target == .text and n.ty == .oid and n.reg != .none and mode != .implicit) {
+                try regText(context, id);
+                return id;
+            }
             // SQLite's affinities (sqlite_semantics): a string meeting a
             // number (compared, unioned, stored) is read as one, and a
             // number meeting a string is its text, in any context.
@@ -4632,6 +4636,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
+                        try regText(context, item);
                     }
                     n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
                     n.constant = listConstant(context, n.b);
@@ -4640,6 +4645,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 1) return error.UndefinedFunction;
                     // anyelement: an untyped literal is 42804.
                     if (context.node(n.b).ty == .unknown) return error.TypeMismatch;
+                    try regText(context, n.b);
                     if (try jsonCastCall(context, n.b)) |call| n.b = call;
                     n.ty = if (n.func == .to_json) .json else .jsonb;
                     n.constant = isConstant(context, n.b);
@@ -5683,6 +5689,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (first == .unknown and isJsonConstructorName(context, n)) {
                         try coerce(context, args[0], .text);
                     } else if (first == .unknown) return error.TypeMismatch;
+                    try regText(context, args[0]);
                     return if (kind == .json_agg) .json else .jsonb;
                 },
                 .json_object_agg, .jsonb_object_agg => {
@@ -10085,6 +10092,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var index: usize = 0;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                        try regText(context, item);
                         if (index == 0 and n.func == .concat_ws and !value.castable(context.node(item).ty, .text, .implicit)) return error.UndefinedFunction;
                         constant = constant and isConstant(context, item);
                         index += 1;
@@ -13061,6 +13069,8 @@ pub fn Binder(comptime config: types.Config) type {
                                 n.text.len = 2;
                                 return selectUserOperator(context, scope, id, "||");
                             }
+                            try regText(context, n.a);
+                            try regText(context, n.b);
                             n.ty = .text;
                         },
                         .contains, .contained => if (geometricType(context.node(n.a).ty) or geometricType(context.node(n.b).ty)) try geometricOperator(context, n) else if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (types.isArray(context.node(n.a).ty) or types.isArray(context.node(n.b).ty)) try arrayContainment(context, n) else try jsonOperator(context, n),
@@ -14386,18 +14396,26 @@ pub fn Binder(comptime config: types.Config) type {
             // is its output function's text, the object's name.
             const reg = context.node(id).reg;
             if (target == .text and ty == .oid and reg != .none) {
-                // In place, so a list holding `id` keeps it.
-                const inner = try context.pool.add(context.node(id).*);
-                context.node(inner).next = none;
-                const n = context.node(id);
-                const next = n.next;
-                n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
-                try context.pool.raise(id, inner);
+                try regText(context, id);
                 return id;
             }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// A reg type value becomes its output function's text, the object's
+        /// name, where PostgreSQL prints the value (format, concat, ||, the
+        /// JSON builders). In place, so a list holding `id` keeps it.
+        fn regText(context: *const Context, id: u16) Error!void {
+            const reg = context.node(id).reg;
+            if (reg == .none or context.node(id).ty != .oid) return;
+            const inner = try context.pool.add(context.node(id).*);
+            context.node(inner).next = none;
+            const n = context.node(id);
+            const next = n.next;
+            n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
+            try context.pool.raise(id, inner);
         }
 
         /// A string assigned to a reg type column: read by the type's input

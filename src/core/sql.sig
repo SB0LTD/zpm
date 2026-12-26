@@ -11491,9 +11491,10 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if ((CO.userType(o.kind) or o.kind == .collation or schemaDdlObject(o.kind)) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
-            // Comments on its collations go with them (B11 wave 6).
+            // Comments on its collations and types, and on its domains'
+            // constraints, go with them (B11 wave 6; round 22).
             for (&self.catalog_objects.items) |*o| {
-                if (o.kind == .collation and o.target == drop.oid and o.xmax.epoch != 0 and o.xmax_csn == 0 and current.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, current);
+                if ((o.kind == .collation or CO.userType(o.kind) or schemaDdlObject(o.kind)) and o.target == drop.oid and o.xmax.epoch != 0 and o.xmax_csn == 0 and current.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, current);
             }
             // The comment deletes above used write slots of their own: the
             // two pushes below are reserved again before any flag changes
@@ -11843,6 +11844,7 @@ pub fn Database(comptime config: Config) type {
             // The table's statistics objects take their comments along.
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .statistics and o.grantee == oid and O.visible(o, snap) and o.xmax.epoch == 0) try self.dropStatisticsComment(slot, o.oid, snap);
+                if (o.kind == .domain_constraint and o.target == oid and O.visible(o, snap)) try self.dropDomainConstraintComment(slot, o.oid, snap);
             }
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
@@ -19394,6 +19396,9 @@ pub fn Database(comptime config: Config) type {
                     for (&self.catalog_objects.items) |*o| {
                         if (o.kind == .domain_constraint and o.target == oid and o.flags & CO.domain_constraint_not_null != 0 and O.visible(o, snap)) count += 1;
                     }
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.kind == .domain_constraint and o.target == oid and o.flags & CO.domain_constraint_not_null != 0 and O.visible(o, snap)) try self.dropDomainConstraintComment(slot, o.oid, snap);
+                    }
                     try self.reserveWrites(slot, count);
                     for (&self.catalog_objects.items, 0..) |*o, position| {
                         if (o.kind == .domain_constraint and o.target == oid and o.flags & CO.domain_constraint_not_null != 0 and O.visible(o, snap)) self.objectDelete(slot, position, snap);
@@ -19435,6 +19440,7 @@ pub fn Database(comptime config: Config) type {
                         return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" of domain \"{s}\" does not exist", .{ name.slice(), wanted.slice() }).raise();
                     };
                     const not_null = self.catalog_objects.items[position].flags & CO.domain_constraint_not_null != 0;
+                    try self.dropDomainConstraintComment(slot, self.catalog_objects.items[position].oid, snap);
                     try self.reserveWrites(slot, if (not_null) 3 else 1);
                     self.objectDelete(slot, position, snap);
                     if (not_null) {
@@ -25937,6 +25943,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Drops the comment on statistics object `oid` with it.
+        /// A dropped domain constraint's COMMENT goes with it.
+        fn dropDomainConstraintComment(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!void {
+            const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_constraint, .target = oid };
+            const index = self.catalog_objects.findKey(&comment, snap) orelse return;
+            if (self.catalog_objects.items[index].xmax.epoch != 0) return;
+            try self.reserveWrites(slot, 1);
+            self.objectDelete(slot, index, snap);
+        }
+
         fn dropStatisticsComment(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!void {
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if (o.kind != .comment or o.grantee != CO.class_statistics or o.target != oid or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
@@ -37710,6 +37725,18 @@ pub fn Database(comptime config: Config) type {
             var writer = try V.Arrays.Writer.begin(out, &shape);
             for (values) |value| try writer.append(&intCell(value));
             array_module.markVector(&out.bytes, true);
+            return .{ .array = out.* };
+        }
+
+        /// vectorCell of OIDs longer than a cell.
+        fn longVectorCell(values: []const i64, out: *V.Text, sink: *X.RowSink) Error!V.Cell {
+            var shape: array_module.Shape = .{ .element = .oid, .ndim = 1 };
+            shape.dims[0] = @intCast(values.len);
+            shape.lbounds[0] = 0;
+            var writer = try V.Arrays.Writer.beginIn(out, &shape, sink.valueBytes());
+            for (values) |value| try writer.append(&intCell(value));
+            array_module.markVector(writer.buf.bytes, true);
+            try writer.finish(std.math.maxInt(usize));
             return .{ .array = out.* };
         }
 
@@ -55516,11 +55543,18 @@ pub fn Database(comptime config: Config) type {
             return self.park(slot, waits);
         }
 
+        /// Already dropped by this statement (DROP SCHEMA ... CASCADE: a
+        /// trigger with its function, then with its table).
+        fn droppedHere(stamp: *const tg.Stamp, snap: Snapshot) bool {
+            return stamp.xmax.epoch != 0 and stamp.xmax_csn == 0 and stamp.xmax_cid == snap.cid and snap.own(stamp.xmax);
+        }
+
         /// Marks object version `index` deleted by this statement.
         fn dropObject(self: *Self, slot: u16, class: tg.Class, index: usize, snap: Snapshot) Error!void {
             try self.reserveWrites(slot, 1);
             const tx = &self.txs[slot];
             const stamp = self.objects.stampOf(class, index);
+            if (droppedHere(stamp, snap)) return;
             stamp.xmax = tx.ref(slot);
             stamp.xmax_cid = snap.cid;
             stamp.xmax_csn = 0;
@@ -56387,12 +56421,12 @@ pub fn Database(comptime config: Config) type {
         /// flattened as PostgreSQL's flatten_set_variable_args does (a
         /// string's content, a search path's items as quoted identifiers
         /// joined by ", ").
-        fn routineConfig(routine: *const RC.Routine) Error!V.Cell {
+        fn routineConfig(routine: *const RC.Routine, region: ?*types.ValueBytes) Error!V.Cell {
             if (routine.setting_count == 0) return .null_value;
             var out: Text = .{};
             var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
             shape.dims[0] = @intCast(routine.setting_count);
-            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var writer = try V.Arrays.Writer.beginIn(&out, &shape, region);
             for (0..routine.setting_count) |index| {
                 const entry = routine.setting(index);
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
@@ -56406,6 +56440,7 @@ pub fn Database(comptime config: Config) type {
                 cell.text.len = text.len;
                 try writer.append(&cell);
             }
+            try writer.finish(std.math.maxInt(usize));
             return .{ .array = out };
         }
 
@@ -62720,6 +62755,7 @@ pub fn Database(comptime config: Config) type {
         /// Drops a routine or trigger for good: its COMMENT goes first
         /// (round 2; CREATE OR REPLACE keeps the OID and the comment).
         fn dropObjectGone(self: *Self, slot: u16, class: tg.Class, index: usize, snap: Snapshot) Error!void {
+            if (droppedHere(self.objects.stampOf(class, index), snap)) return;
             const comment_class: u32 = switch (class) {
                 .routine => CO.class_proc,
                 .trigger => CO.class_trigger,
@@ -67839,7 +67875,8 @@ pub fn Database(comptime config: Config) type {
                         self.objects.liveOf(class, index).* = false;
                         return;
                     }
-                    return error.ChangeRecordConflict;
+                    // Dropped by this record already (validateOp).
+                    return;
                 },
             }
             self.oid_counter = @max(self.oid_counter, oid + 1 - change_log.first_oid);
@@ -67874,12 +67911,23 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out.* };
         }
 
+        /// arrayCell of a list longer than a cell: out of line in the
+        /// statement's value region.
+        fn regionArrayCell(element: DataType, values: []const Cell, out: *V.Text, sink: *X.RowSink) Error!Cell {
+            var shape: array_module.Shape = .{ .element = element, .ndim = 1 };
+            shape.dims[0] = @intCast(values.len);
+            var writer = try V.Arrays.Writer.beginIn(out, &shape, sink.valueBytes());
+            for (values) |*value| try writer.append(value);
+            try writer.finish(std.math.maxInt(usize));
+            return .{ .array = out.* };
+        }
+
         /// proallargtypes / proargmodes / proargnames / provariadic of a
         /// user routine, in declaration order (NULL when every parameter
         /// is an unnamed or plain IN one, as in PostgreSQL).
         const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0, transforms: Cell = .null_value, parallel: u8 = 'u', support: u32 = 0 };
 
-        noinline fn procParameters(routine: *const RC.Routine, types_text: *V.Text, modes_text: *V.Text, names_text: *V.Text) Error!ProcParameters {
+        noinline fn procParameters(routine: *const RC.Routine, sink: *X.RowSink, types_text: *V.Text, modes_text: *V.Text, names_text: *V.Text) Error!ProcParameters {
             var out: ProcParameters = .{ .defaults = @intCast(routine.default_count) };
             const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
             var type_cells: [2 * config.routine_args]Cell = undefined;
@@ -67902,10 +67950,10 @@ pub fn Database(comptime config: Config) type {
                 if (mode == 'o' or mode == 'b' or mode == 't') output += 1;
             }
             if (routine.param_count != 0) {
-                out.all_types = try arrayCell(.oid, type_cells[0..declared], types_text);
-                out.modes = try arrayCell(.pg_internal_char, mode_cells[0..declared], modes_text);
+                if (sink.referencesColumn(25)) out.all_types = try regionArrayCell(.oid, type_cells[0..declared], types_text, sink);
+                if (sink.referencesColumn(26)) out.modes = try regionArrayCell(.pg_internal_char, mode_cells[0..declared], modes_text, sink);
             }
-            if (named) out.names = try arrayCell(.text, name_cells[0..declared], names_text);
+            if (named and sink.referencesColumn(27)) out.names = try regionArrayCell(.text, name_cells[0..declared], names_text, sink);
             return out;
         }
 
@@ -67916,7 +67964,7 @@ pub fn Database(comptime config: Config) type {
             var all_types: V.Text = .{};
             var modes: V.Text = .{};
             var names: V.Text = .{};
-            var parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            var parameters: ProcParameters = if (routine) |item| try procParameters(item, sink, &all_types, &modes, &names) else .{};
             if (routine) |item| parameters.parallel = RC.parallel_letters[item.parallel];
             parameters.support = support;
             var transform_text: V.Text = .{};
@@ -67944,7 +67992,7 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             }
             var argtypes: V.Text = .{};
-            cells[9] = try vectorCell(.oid, oids[0..count], &argtypes);
+            cells[9] = if (count <= 16) try vectorCell(.oid, oids[0..count], &argtypes) else try longVectorCell(oids[0..count], &argtypes, sink);
             var reference: [48]u8 = undefined;
             cells[23..30].* = .{ intCell(parameters.variadic), intCell(parameters.defaults), parameters.all_types, parameters.modes, parameters.names,
                 if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", defaults_oid)) else .null_value, .null_value };
@@ -68116,7 +68164,7 @@ pub fn Database(comptime config: Config) type {
                 const aggregate = routine.kind == 'a';
                 const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else if (regressNative(routine.language)) c_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine, if (sink.referencesColumn(20)) self.routineTransforms(routine.oid, snapshot) else "", if (sink.referencesColumn(22)) self.routineSupport(routine.oid, snapshot) else 0);
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = if (routine.windowFunction() != null) 'w' else routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), try definitionCell(argtypes[0..at], sink), if (aggregate) nameCell("aggregate_dummy") else if (sink.referencesColumn(10)) activityQueryCell(routine.body.slice(), sink) else nameCell(""), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine, sink.valueBytes()) else .null_value, routine, if (sink.referencesColumn(20)) self.routineTransforms(routine.oid, snapshot) else "", if (sink.referencesColumn(22)) self.routineSupport(routine.oid, snapshot) else 0);
             }
         }
 

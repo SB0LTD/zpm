@@ -3783,17 +3783,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 // a child or partition keeping its parent may take one (round 7);
                                 // so may a partitioned table (DefineIndex; round 14).
                                 (base.relkind != 'r' and base.relkind != 'p') or (base.parent != 0 and base.parent != definition.extras.parent) or
-                                definition.extras.index_count > vt.index_count or
                                 !types.same(definition.name.slice(), vt.name.slice()) or
                                 oidTaken(db, scratch, definition.primary_index_oid, 1)) return error.ChangeRecordConflict;
-                            // The table's indexes stay, in order, but the one
-                            // PRIMARY KEY USING INDEX made the key's.
-                            var held: usize = 0;
-                            for (definition.extras.indexes[0..definition.extras.index_count]) |*new| {
-                                while (held < vt.index_count and vt.index_oids[held] != new.oid) held += 1;
-                                if (held == vt.index_count) return error.ChangeRecordConflict;
-                                held += 1;
+                            // The table's indexes stay, but the one PRIMARY
+                            // KEY USING INDEX made the key's. ATTACH PARTITION
+                            // may add the parent's other indexes.
+                            var missing: usize = 0;
+                            for (vt.index_oids[0..vt.index_count]) |old| {
+                                for (definition.extras.indexes[0..definition.extras.index_count]) |*new| {
+                                    if (new.oid == old) break;
+                                } else missing += 1;
                             }
+                            if (missing > 1) return error.ChangeRecordConflict;
                             // The key is the only index-backed constraint the
                             // ALTER adds (CHECK and FOREIGN KEY may go with it,
                             // dropped columns may take constraints away).
