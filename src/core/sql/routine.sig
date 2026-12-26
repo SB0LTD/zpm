@@ -163,6 +163,8 @@ pub fn Routines(comptime config: types.Config) type {
             security_definer: bool = false,
             /// [NOT] LEAKPROOF (proleakproof; round 4, ddl lane).
             leakproof: bool = false,
+            /// COST n (procost); null when not given.
+            cost: ?f32 = null,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
             /// Its form (Routine.sql_form): 1 RETURN, 2 BEGIN ATOMIC, 3
@@ -395,6 +397,7 @@ pub fn Routines(comptime config: types.Config) type {
             /// none): 42P13 once the target is known to be a procedure.
             procedure_attribute: usize = 0,
             leakproof: ?bool = null,
+            cost: ?f32 = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
             /// (`name=` with an empty value) and RESET ALL.
@@ -1562,9 +1565,10 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("parallel")) {
                     if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
                 } else if (cursor.is("cost") or cursor.is("rows")) {
+                    const cost = cursor.is("cost");
                     try cursor.advance();
-                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
-                    try cursor.advance();
+                    const number = try costValue(cursor);
+                    if (cost) out.cost = number;
                 } else if (try cursor.take("as")) {
                     if (body) return error.Syntax;
                     body = true;
@@ -1805,6 +1809,17 @@ pub fn Routines(comptime config: types.Config) type {
         /// it with the session's current value (B11 wave 5).
         pub const from_current = "FROM CURRENT";
 
+        /// NumericOnly after COST / ROWS, as the float4 pg_proc keeps.
+        fn costValue(cursor: *Cursor) Error!f32 {
+            const negative = try cursor.takeSymbol(.minus);
+            if (!negative) _ = try cursor.takeSymbol(.plus);
+            const token = cursor.current;
+            if (token.kind != .integer and token.kind != .decimal) return error.Syntax;
+            const number = std.fmt.parseFloat(f32, token.raw(cursor.source)) catch return error.Syntax;
+            try cursor.advance();
+            return if (negative) -number else number;
+        }
+
         /// `SET name { TO | = } value [, ...]` or `SET name FROM CURRENT`:
         /// kept as `name=value`, the value's source text (a custom
         /// `prefix.name` too, B11 wave 5).
@@ -1927,9 +1942,10 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("parallel")) {
                     if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
                 } else if (cursor.is("cost") or cursor.is("rows")) {
+                    const cost = cursor.is("cost");
                     try cursor.advance();
-                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
-                    try cursor.advance();
+                    const number = try costValue(cursor);
+                    if (cost) out.cost = number;
                 } else if (try cursor.take("set")) {
                     try settingClause(cursor, out);
                 } else if (try cursor.take("reset")) {

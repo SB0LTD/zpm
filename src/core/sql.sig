@@ -30553,6 +30553,12 @@ pub fn Database(comptime config: Config) type {
                     if (routine.strict) writer.add(" STRICT");
                     if (routine.security_definer) writer.add(" SECURITY DEFINER");
                     if (routine.leakproof) writer.add(" LEAKPROOF");
+                    // COST differs from the language's default.
+                    if (routine.procost() != routine.defaultCost()) {
+                        var digits: [32]u8 = undefined;
+                        writer.add(" COST ");
+                        writer.add(@import("sql/functions_builtin.sig").formatG(routine.cost, &digits));
+                    }
                     if (routine.retset) writer.add(" ROWS 1000");
                     if (writer.len != options) {
                         // ROWS 1000 is the default for set-returning functions.
@@ -46066,7 +46072,13 @@ pub fn Database(comptime config: Config) type {
                 .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined),
                 .scan => {
                     if (try self.dmlIndexRows(&ctx, update.table, &update.index, snap)) |versions| {
+                        if (self.heapVisited(update.table, update.where, routine_catalog.tg_update, snap)) std.sort.heap(u32, versions, {}, std.sort.asc(u32));
                         for (versions) |version| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
+                    if (self.heapVisited(update.table, update.where, routine_catalog.tg_update, snap)) {
+                        var scan: HeapScan = .{ .table = table, .snap = snap, .high = table.version_high };
+                        while (scan.next()) |row| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, row, snap, joined);
                         return affected;
                     }
                     const high = table.row_high;
@@ -46076,6 +46088,43 @@ pub fn Database(comptime config: Config) type {
             return affected;
         }
 
+        /// Whether the order an UPDATE / DELETE visits its rows in shows:
+        /// the table has a row trigger for `event`, or WHERE calls a
+        /// routine. Such a scan goes over the versions as PostgreSQL's heap
+        /// holds them, where an updated row stands at its new version; every
+        /// other statement visits the rows where they are kept.
+        noinline fn heapVisited(self: *const Self, table_index: usize, where: u16, event: u8, snap: Snapshot) bool {
+            if (B.callsRoutine(self.workspace.pool(), where)) return true;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
+            const count = self.rowTriggerList(table_index, snap, &list);
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                if (self.rowTriggerMatches(trigger, table_index, routine_catalog.tg_before, event, snap) or
+                    self.rowTriggerMatches(trigger, table_index, 0, event, snap)) return true;
+            }
+            return false;
+        }
+
+        /// The rows of a table in the order of the versions `snap` sees.
+        const HeapScan = struct {
+            table: *const S.Table,
+            snap: Snapshot,
+            high: usize,
+            at: usize = 0,
+
+            fn next(self: *HeapScan) ?u32 {
+                while (self.at < self.high) {
+                    const version = self.at;
+                    self.at += 1;
+                    if (self.table.versions[version].rowLink() == 0) continue;
+                    const row = self.table.versions[version].rowSlot();
+                    const seen = S.visibleAt(self.table, row, self.snap) orelse continue;
+                    if (seen == version) return row;
+                }
+                return null;
+            }
+        };
+
         /// UPDATE / DELETE through an index path (wave 6 planner): the
         /// target's candidate versions in heap order, so rows are visited
         /// in a scan's order and WHERE, SET and key checks interleave as
@@ -46083,7 +46132,7 @@ pub fn Database(comptime config: Config) type {
         /// statement ends (nested statements keep refs below their floor).
         /// Null to scan: no path, a bound that cannot be evaluated, or more
         /// candidates than the workspace holds.
-        noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]const u32 {
+        noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]u32 {
             if (path.which == B.no_index and path.primary_list == ast.none) return null;
             const work = &self.workspace.query;
             if (work.ref_high <= work.ref_low) return null;
@@ -46103,7 +46152,12 @@ pub fn Database(comptime config: Config) type {
             var waits: L.Set = .{};
             // FOR NO KEY UPDATE strength; updateOne waits for FOR KEY SHARE
             // holders when the row's keys change.
-            const plan = try self.target(slot, update.table, version, snap, .no_key_update, &waits);
+            const plan = self.target(slot, update.table, version, snap, .no_key_update, &waits) catch |err| {
+                if (err != error.TriggeredDataChangeViolation) return err;
+                // The scan's qual comes first: a row it drops is not updated.
+                if (!try self.keepJoined(ctx, update.where, joined, S.borrowVersionRow(table, version, row_scratch))) return 0;
+                return self.triggeredChange("updated");
+            };
             if (plan == .authored) return 1;
             var old_cells = S.borrowVersionRow(table, version, row_scratch);
             if (!try self.keepJoined(ctx, update.where, joined, old_cells)) return 0;
@@ -46286,7 +46340,13 @@ pub fn Database(comptime config: Config) type {
                 .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined),
                 .scan => {
                     if (try self.dmlIndexRows(&ctx, delete.table, &delete.index, snap)) |versions| {
+                        if (self.heapVisited(delete.table, delete.where, routine_catalog.tg_delete, snap)) std.sort.heap(u32, versions, {}, std.sort.asc(u32));
                         for (versions) |version| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
+                    if (self.heapVisited(delete.table, delete.where, routine_catalog.tg_delete, snap)) {
+                        var scan: HeapScan = .{ .table = table, .snap = snap, .high = table.version_high };
+                        while (scan.next()) |row| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, row, snap, joined);
                         return affected;
                     }
                     const high = table.row_high;
@@ -46302,7 +46362,14 @@ pub fn Database(comptime config: Config) type {
             if (table.rows[row].newest == 0) return 0;
             const version = S.visibleAt(table, row, snap) orelse return 0;
             var waits: L.Set = .{};
-            const plan = try self.target(slot, delete.table, version, snap, .write, &waits);
+            const plan = self.target(slot, delete.table, version, snap, .write, &waits) catch |err| {
+                if (err != error.TriggeredDataChangeViolation) return err;
+                if (!try self.keepJoined(ctx, delete.where, joined, S.borrowVersionRow(table, version, row_scratch))) return 0;
+                // With a BEFORE ROW trigger GetTupleForTrigger finds the
+                // change, and its message is the one for an update; without
+                // one ExecDelete does.
+                return self.triggeredChange(if (self.beforeRowTriggers(delete.table, routine_catalog.tg_delete, snap)) "updated" else "deleted");
+            };
             if (plan == .authored) return 1;
             var old_cells = S.borrowVersionRow(table, version, row_scratch);
             if (!try self.keepJoined(ctx, delete.where, joined, old_cells)) return 0;
@@ -52595,11 +52662,18 @@ pub fn Database(comptime config: Config) type {
             return self.executeAclCell(edges.len, graph, snap, values);
         }
 
+        /// CreateFunction and AlterFunction: 22023 for COST 0 or less.
+        fn positiveCost(self: *Self, cost: f32) Error!void {
+            if (cost > 0) return;
+            return self.raiseWith(error.InvalidParameterValue).message("COST must be positive", .{}).raise();
+        }
+
         /// CREATE [OR REPLACE] FUNCTION / PROCEDURE: validates the signature
         /// and optionally analyzes the quoted body before writing its version.
         fn createRoutine(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, snap: Snapshot) Error!void {
             // CreateFunction: only a superuser defines a LEAKPROOF function.
             if (definition.leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
+            if (definition.cost) |cost| try self.positiveCost(cost);
             if (routineNamesUserTypes(definition)) return self.createUserTypedRoutine(slot, source, definition, snap);
             if (definition.has_setof_table) return self.createSetofRoutine(slot, source, definition, snap);
             return self.createRoutineFrom(slot, source, definition, snap);
@@ -53040,7 +53114,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .cost = definition.cost orelse 0, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -54254,6 +54328,10 @@ pub fn Database(comptime config: Config) type {
                     if (change.leakproof) |leakproof| {
                         if (leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
                         updated.leakproof = leakproof;
+                    }
+                    if (change.cost) |cost| {
+                        try self.positiveCost(cost);
+                        updated.cost = cost;
                     }
                     if (change.reset_all) {
                         updated.setting_count = 0;
@@ -64204,12 +64282,12 @@ pub fn Database(comptime config: Config) type {
                 for (cells[0..count], 0..) |*cell, index| cell.* = intCell(std.mem.readInt(u32, transforms[4 * index ..][0..4], .little));
                 parameters.transforms = try arrayCell(.oid, cells[0..count], &transform_text);
             }
-            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0, if (routine) |item| item.leakproof else false);
+            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0, if (routine) |item| item.leakproof else false, if (routine) |item| item.procost() else 0);
         }
 
         /// A pg_proc row with its parameter list given (`defaults_oid`: the
         /// routine whose ARGDEFAULTS reference the row carries).
-        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32, leakproof: bool) Error!void {
+        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32, leakproof: bool, cost: f32) Error!void {
             var cells: [30]Cell = undefined;
             @memcpy(cells[0..13], base);
             // proargtypes: the space-separated OIDs as an oidvector.
@@ -64230,7 +64308,7 @@ pub fn Database(comptime config: Config) type {
             // per-routine settings or planner support callback;
             // proleakproof is pg_proc.dat's.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
-                .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
+                .{ .float4 = if (cost != 0) cost else if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
                 .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof or (defaults_oid == 0 and base[0] == .integer and catalog_module.leakproofBuiltin(base[0].integer))), parameters.transforms, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
         }
@@ -64296,7 +64374,7 @@ pub fn Database(comptime config: Config) type {
                 parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
             }
             if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
-            return procRowParameters(sink, base, retset, false, .null_value, &parameters, 0, false);
+            return procRowParameters(sink, base, retset, false, .null_value, &parameters, 0, false, 0);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,

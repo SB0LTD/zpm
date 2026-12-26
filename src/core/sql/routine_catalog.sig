@@ -527,6 +527,9 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.proleakproof (round 4, ddl lane; bit 1 of the logged
             /// strictness byte).
             leakproof: bool = false,
+            /// pg_proc.procost as COST wrote it (0: the language's default,
+            /// procost()).
+            cost: f32 = 0,
             /// A SQL-standard body's form (prosqlbody; bits 2-3 of the
             /// logged strictness byte): 0 none (prosrc), 1 RETURN, 2 BEGIN
             /// ATOMIC, 3 BEGIN ATOMIC ending with a RETURN statement.
@@ -574,6 +577,16 @@ pub fn Catalog(comptime config: types.Config) type {
 
             pub fn args(self: *const Routine) []const u32 {
                 return self.arg_oids[0..self.arg_count];
+            }
+
+            /// pg_proc.procost: 1 for LANGUAGE internal and C, else 100,
+            /// unless COST was given (CreateFunction).
+            pub fn procost(self: *const Routine) f32 {
+                return if (self.cost != 0) self.cost else self.defaultCost();
+            }
+
+            pub fn defaultCost(self: *const Routine) f32 {
+                return if (nativeLanguage(self.language)) 1 else 100;
             }
 
             /// Whether the routine needs the extended record (op 80).
@@ -1278,7 +1291,9 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2));
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2) | (if (item.cost != 0) @as(u8, 16) else 0));
+            // COST, when the definition gave one (bit 4).
+            if (item.cost != 0) try out.int(u32, @bitCast(item.cost));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
                 try out.name(item.arg_names[index].slice());
@@ -1522,14 +1537,18 @@ pub fn Catalog(comptime config: types.Config) type {
             out.language = try reader.int(u8);
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
+            if (strict & 16 != 0) {
+                out.cost = @bitCast(try reader.int(u32));
+                if (!(out.cost > 0)) return error.InvalidChangeRecord;
+            }
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 15 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language and !(config.regress_helpers and out.language == regress_language)) or strict > 31 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
             out.strict = strict & 1 != 0;
             out.leakproof = strict & 2 != 0;
-            out.sql_form = strict >> 2;
+            out.sql_form = strict >> 2 & 3;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.

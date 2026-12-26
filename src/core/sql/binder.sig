@@ -28374,6 +28374,21 @@ pub fn Binder(comptime config: types.Config) type {
             return rowVolatileDefault(context, n.b);
         }
 
+        /// Whether expression `id` calls a user-defined function outside
+        /// its subqueries.
+        pub fn callsRoutine(pool: *const Ast.Pool, id: u16) bool {
+            if (id == none) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .function and n.func == .routine) return true;
+            if (callsRoutine(pool, n.a) or callsRoutine(pool, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = pool.nodes[item].next) if (callsRoutine(pool, item)) return true;
+                return false;
+            }
+            return callsRoutine(pool, n.b);
+        }
+
         /// A call of a VOLATILE user function, or one whose omitted
         /// arguments have a volatile DEFAULT (expand_function_arguments
         /// puts it into the call).
