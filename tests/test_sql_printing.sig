@@ -9,7 +9,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 16, .work_rows = 128, .name_bytes = 63, .text_bytes = 2048,
     .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 4096, .result_rows = 64,
-    .relations = 8, .routine_args = 16, .subqueries = 24, .ctes = 8, .rules = 8 });
+    .relations = 8, .routine_args = 16, .routine_bytes = 4096, .subqueries = 24, .ctes = 8, .rules = 8 });
 
 var assertions: usize = 0;
 var failed: usize = 0;
@@ -49,6 +49,24 @@ fn text(source: []const u8, wanted: []const u8) !void {
     if (std.mem.eql(u8, std.mem.trimEnd(u8, text_buffer[0..at], "\n"), std.mem.trimEnd(u8, wanted, "\n"))) return;
     failed += 1;
     std.debug.print("{s}\n--- got\n{s}\n--- want\n{s}\n---\n", .{ source, text_buffer[0..at], wanted });
+}
+
+
+var printed: [65536]u8 = undefined;
+
+/// The definition `query` shows, run again after `before` (null: it is a
+/// CREATE OR REPLACE), shows the same definition: printed text parses back
+/// to the same query.
+fn again(before: ?[]const u8, prefix: []const u8, query: []const u8) !void {
+    var result: DB.Result = .{};
+    try db.execute(query, &result);
+    const cell = result.row(0)[0].text.slice();
+    @memcpy(printed[0..prefix.len], prefix);
+    @memcpy(printed[prefix.len..][0..cell.len], cell);
+    const definition = printed[prefix.len..][0..cell.len];
+    if (before) |statement| try run(statement);
+    try run(printed[0 .. prefix.len + cell.len]);
+    try text(query, definition);
 }
 
 fn aggregateCalls() !void {
@@ -292,6 +310,7 @@ fn usingKeys() !void {
         \\   FROM uk
         \\  ORDER BY a USING ~<~ NULLS LAST, (b COLLATE "C") USING ~>~ NULLS FIRST;
     );
+    try again("drop view uk_v", "create view uk_v as ", "select pg_get_viewdef('uk_v'::regclass)");
 }
 
 fn ruleWithDml() !void {
@@ -334,6 +353,7 @@ fn ruleWithDml() !void {
         \\  RETURNING trgt.f1,
         \\    trgt.f2;
     );
+    try again("drop rule r7 on rules_src", "", "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r7'");
     try run(
         \\insert into rules_src values (1,2)
     );
@@ -363,6 +383,7 @@ fn functionSettings() !void {
         \\ SET local_preload_libraries TO 'Mixed/Case', 'c:/''a"/path', '', '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
         \\AS $function$select 1;$function$
     );
+    try again(null, "", "select pg_get_functiondef('func_with_set_params()'::regprocedure)");
 }
 
 fn mergeBodies() !void {
@@ -474,6 +495,7 @@ fn mergeBodies() !void {
         \\     n.filling;
         \\END
     );
+    try again(null, "", "select pg_get_functiondef('merge_sf_test()'::regprocedure)");
     try run(
         \\CREATE FUNCTION merge_sf_test2()
         \\ RETURNS void
@@ -508,6 +530,7 @@ fn mergeBodies() !void {
         \\     THEN DELETE;
         \\END
     );
+    try again(null, "", "select pg_get_functiondef('merge_sf_test2()'::regprocedure)");
 }
 
 fn dmlBodies() !void {
@@ -592,6 +615,7 @@ fn dmlBodies() !void {
         \\           WHERE (foo_1.* = n.*)) AS count;
         \\END
     );
+    try again(null, "", "select pg_get_functiondef('foo_update()'::regprocedure)");
 }
 
 fn fieldOfCall() !void {
@@ -615,6 +639,7 @@ fn fieldOfCall() !void {
     try text("select pg_get_indexdef('atref_idx'::regclass)", 
         \\CREATE INDEX atref_idx ON public.atref USING btree (((((atconst()).a)::numeric + (length(data))::numeric)))
     );
+    try again("drop index atref_idx", "", "select pg_get_indexdef('atref_idx'::regclass)");
 }
 
 pub fn main() !void {

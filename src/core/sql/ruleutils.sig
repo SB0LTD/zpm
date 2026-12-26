@@ -2264,6 +2264,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 n.next = next;
                 return;
             }
+            // `t.*::t`, as a whole-row Var of t prints: a value of the row
+            // type already, so no cast remains.
+            if (n.cast_type == .unknown and !n.star and n.name.len != 0 and self.node(n.a).kind == .column and self.node(n.a).star) {
+                try self.expr(scope, n.a);
+                const inner = self.node(n.a);
+                var level_scope = scope;
+                for (0..inner.level) |_| level_scope = level_scope.parent orelse return error.UnsupportedStatement;
+                const rte = &level_scope.rtes[inner.relation];
+                if (rte.kind != .relation and rte.kind != .old and rte.kind != .new) return error.UnsupportedStatement;
+                const schema = self.ident(n.qualifier);
+                const name = self.ident(n.name);
+                var named: Relation = .{};
+                if (!self.env.relation(self.env.ptr, if (n.qualifier.len != 0) schema.slice() else null, name.slice(), &named) or named.oid != rte.relation.oid) return error.UnsupportedStatement;
+                return elideCast(n, inner);
+            }
             const target = try castTarget(n);
             // transformTypeCast over ARRAY[...] (transformArrayExpr with the
             // cast's type): the elements are coerced to its element type

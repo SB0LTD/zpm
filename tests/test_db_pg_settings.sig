@@ -55,6 +55,25 @@ pub fn main() !void {
     try wantText(&result, 0, "off");
     try wantText(&result, 1, "bool");
     try wantText(&result, 2, "default");
+    // A function's SET clause of a setting the connection keeps holds for
+    // the call and is undone after it (proconfig, guc.c's GUC_ACTION_SAVE),
+    // outside a block and in one.
+    try one.execute("CREATE FUNCTION styled() RETURNS text LANGUAGE sql SET datestyle TO 'SQL, DMY' SET intervalstyle TO sql_standard " ++
+        "AS $$ SELECT date '2001-02-03' || ' ' || interval '1 day 2 hours' || ' ' || current_setting('datestyle') $$", &result);
+    const styled = "SELECT date '2001-02-03'::text, styled(), current_setting('datestyle'), interval '1 day 2 hours'::text";
+    for ([_]?[]const u8{ null, "BEGIN", null, "ROLLBACK", null }) |statement| {
+        if (statement) |command| {
+            try one.execute(command, &result);
+            continue;
+        }
+        try one.execute(styled, &result);
+        try wantText(&result, 0, "2001-02-03");
+        try wantText(&result, 1, "03/02/2001 1 2:00:00 SQL, DMY");
+        try wantText(&result, 2, "ISO, MDY");
+        try wantText(&result, 3, "1 day 02:00:00");
+    }
+    if (one.execute("CREATE FUNCTION bad() RETURNS int LANGUAGE sql SET datestyle TO 'nonsense' AS 'SELECT 1'", &result)) |_| return error.AcceptedBadStyle else |err| if (err != error.InvalidSettingValue) return err;
+    try one.execute("DROP FUNCTION styled()", &result);
     try one.execute("CREATE TABLE archive_base(id \"pg_catalog\".\"int4\" PRIMARY KEY, label \"text\")", &result);
     try one.execute("CREATE INDEX label_idx ON archive_base USING \"btree\" (label)", &result);
     try one.execute("BEGIN", &result);

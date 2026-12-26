@@ -1665,7 +1665,16 @@ fn viewReplacement() !void {
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v AS renamed FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
     try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v::bigint AS v FROM view_source", error.InvalidTableDefinition, "SELECT id,v FROM replace_me", "1|14");
-    try rejects("CREATE OR REPLACE VIEW replace_me AS SELECT id,v,v+1 AS extra FROM view_source", error.UnsupportedStatement, "SELECT id,v FROM replace_me", "1|14");
+    // A replacement may add columns; a dependent view's `*` was expanded
+    // when that view was created and keeps its row shape.
+    try run("CREATE VIEW widened AS SELECT id,v FROM view_source WHERE v>0");
+    try run("CREATE VIEW widened_child AS SELECT * FROM widened");
+    try run("CREATE OR REPLACE VIEW widened AS SELECT id,v,v+1 AS extra FROM view_source WHERE v>0");
+    try expect("SELECT * FROM widened", "1|7|8");
+    try expect("SELECT * FROM widened_child", "1|7");
+    try sameState(&.{ "SELECT * FROM widened", "SELECT * FROM widened_child" });
+    try run("DROP VIEW widened_child");
+    try run("DROP VIEW widened");
     try fails("CREATE OR REPLACE VIEW view_source AS SELECT 1 AS id", error.WrongObjectType);
     try run("CREATE MATERIALIZED VIEW replace_mat AS SELECT 1 AS id");
     try fails("CREATE OR REPLACE VIEW replace_mat AS SELECT 1 AS id", error.WrongObjectType);
@@ -1717,7 +1726,6 @@ fn viewReplacement() !void {
         "SELECT \"Quoted ID\",\"Value\" FROM \"View Space\".\"Replacement View\" ORDER BY \"Quoted ID\"",
         "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class='replace_me'::regclass",
     });
-    // Appending columns is safe without a dependent stored SELECT *.
     try run("DROP VIEW replace_child");
     try run("CREATE OR REPLACE VIEW replace_me AS SELECT id,v,v+1 AS extra FROM view_source");
     try expect("SELECT id,v,extra FROM replace_me ORDER BY id", "1|7|8;2|-3|-2");
