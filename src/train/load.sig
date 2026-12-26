@@ -15,7 +15,7 @@ const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
 pub const F = f32;
-pub const Error = error{ ConfigBroken, ModelUnsupported, WeightsBroken, WeightMissing, WeightShape, TooManyWeights, NothingToTrain } || files.Error || @import("memory.sig").Error;
+pub const Error = error{ ConfigBroken, ModelUnsupported, WeightsBroken, WeightMissing, WeightShape, TooManyWeights, NothingToTrain, OtherBase } || files.Error || @import("memory.sig").Error;
 
 pub const Modules = std.EnumSet(model.Module);
 pub const Adapter = struct {
@@ -378,7 +378,7 @@ pub const Loaded = struct {
         if (want.earlier) |e| {
             var all: usize = 0;
             for (e.weights.index[0..e.weights.count]) |*i| all += i.tensors.len;
-            if (all != l.count) return l.blame("the earlier adapter has parts that cannot learn here{s}", "", error.ModelUnsupported);
+            if (all != l.count) return l.blame("the adapter has parts that this model lacks, or that cannot learn here{s}", "", error.OtherBase);
         }
         l.why = "";
     }
@@ -577,9 +577,9 @@ pub const Loaded = struct {
         return e;
     }
     fn view(l: *Loaded, w: *const Weights, which: []const u8, rows: usize, cols: usize, dims: u8) Error!matrixes.Rows(F) {
-        const wrong = "the weight {s} has another size than the model says";
+        const own = w == &l.weights;
         if (w.boxes(which)) |t| {
-            if (t.n_dims != dims or t.dims[0] != cols or dims == 2 and t.dims[1] != rows) return l.blame(wrong, which, error.WeightShape);
+            if (t.n_dims != dims or t.dims[0] != cols or dims == 2 and t.dims[1] != rows) return if (own) l.blame("the weight {s} has another size than the model says", which, error.WeightShape) else l.blame("{s} has another size", which, error.OtherBase);
             const h = &w.header.?;
             const s = &l.config.shape;
             const turned = l.config.kind == .llama and (std.mem.endsWith(u8, which, "q_proj.weight") or std.mem.endsWith(u8, which, "k_proj.weight"));
@@ -595,7 +595,7 @@ pub const Loaded = struct {
         const v = w.find(which) orelse return l.blame("the weight {s} is missing", which, error.WeightMissing);
         const i = v.info;
         const right = if (dims == 1) i.n_dims == 1 and i.shape[0] == cols else i.n_dims == 2 and i.shape[0] == rows and i.shape[1] == cols;
-        if (!right) return l.blame(wrong, which, error.WeightShape);
+        if (!right) return if (own) l.blame("the weight {s} has another size than the model says", which, error.WeightShape) else l.blame("{s} has another size", which, error.OtherBase);
         return .{ .ptr = v.data.ptr, .stride = cols, .kind = switch (i.dtype) {
             .bf16 => .bf16,
             .f16 => .f16,

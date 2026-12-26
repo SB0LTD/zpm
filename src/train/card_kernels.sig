@@ -95,7 +95,13 @@ pub inline fn log(x: f32) f32 {
         : [x] "r" (x),
     );
 }
-inline fn whole(low: u32, high: u32) u64 {
+/// What is added to the scores of a row so that the largest sum is a word
+/// drawn by its chance: -log(-log(u)), after Gumbel. As `random.unit`, in 24 bits.
+pub inline fn luck(key: u64, i: u32) f32 {
+    const u = (real(@truncate(random.mix(key, i) >> 40)) + 0.5) * 0x1p-24;
+    return -log(-log(u));
+}
+pub inline fn whole(low: u32, high: u32) u64 {
     return low | @as(u64, high) << 32;
 }
 
@@ -232,6 +238,15 @@ pub const list = struct {
         if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1);
         at(u16, a.p[3])[i] = toBrain(y);
     }
+    /// Keys or values of new tokens go to their places among those that are
+    /// remembered. p: from [head][token][lane], to [head][place][lane] (bf16),
+    /// place of each token. n: lanes, tokens, places.
+    pub fn remember(i: u32, a: Args) void {
+        const token = i / a.n[0] % a.n[1];
+        const head: u64 = i / a.n[0] / a.n[1];
+        const place = at(u32, a.p[2])[token];
+        at(u16, a.p[1])[(head * a.n[2] + place) * a.n[0] + i % a.n[0]] = at(u16, a.p[0])[i];
+    }
     /// The way back of the turns. p: x, turns (0: none), segments, out.
     /// n: size, heads, kind of out, its line.
     pub fn turn_back(i: u32, a: Args) void {
@@ -244,7 +259,7 @@ pub const list = struct {
     inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32) f32 {
         if (turns == 0) return x[lane];
         const half = size / 2;
-        const place = token - at(u32, segments)[2 * @as(u64, token)];
+        const place = token -% at(u32, segments)[2 * @as(u64, token)];
         const t = at(f32, turns + 8 * (@as(u64, place) * half + lane % half));
         return if (lane < half) x[lane] * t[0] - x[lane + half] * t[1] * way else x[lane] * t[0] + x[lane - half] * t[1] * way;
     }

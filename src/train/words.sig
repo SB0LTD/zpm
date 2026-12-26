@@ -28,7 +28,8 @@ const Cut = enum {
     /// GPT-2's after every digit was cut out.
     gpt2_digits,
 };
-const Added = struct { text: []const u8, id: u32 };
+/// `sign`: no text, it only steers the model.
+const Added = struct { text: []const u8, id: u32, sign: bool = false };
 
 pub const Words = struct {
     vocabulary: *Vocabulary = undefined,
@@ -104,7 +105,7 @@ pub const Words = struct {
             const s = t.get("content").text(room[used..]) catch return w.no("added tokens", error.TokenizerBroken);
             if (s.len == 0) continue;
             if (s.ptr == room[used..].ptr) used += s.len;
-            w.added[n_added] = .{ .text = s, .id = @intCast(id) };
+            w.added[n_added] = .{ .text = s, .id = @intCast(id), .sign = t.get("special").yes(false) };
             n_added += 1;
             w.starts[s[0]] = true;
             texts[@intCast(id)] = s;
@@ -234,7 +235,7 @@ pub const Words = struct {
             if (t.len == 0 or t.len > 0xffff) continue;
             if (kind == 3 or kind == 4) {
                 if (n == w.added.len) return w.no("added tokens", error.TokenizerUnsupported);
-                w.added[n] = .{ .text = t.*, .id = @intCast(i) };
+                w.added[n] = .{ .text = t.*, .id = @intCast(i), .sign = kind == 3 };
                 n += 1;
                 w.starts[t.*[0]] = true;
                 s.* = @intCast(t.len);
@@ -350,6 +351,28 @@ pub const Words = struct {
         var scratch: [1024]u8 = undefined;
         const got = bpe.decodeToken(w.source(), w.vocabulary, id, &scratch, out) catch return "";
         return out[0..got.bytes_written];
+    }
+    /// The text of an answer without the model's signs; what does not fit is
+    /// left out, and what is no text becomes a question mark.
+    pub fn read(w: *const Words, ids: []const u32, out: []u8) []const u8 {
+        var n: usize = 0;
+        ids: for (ids) |id| {
+            for (w.added) |a| if (a.id == id and a.sign) continue :ids;
+            var b: [1024]u8 = undefined;
+            const s = w.decode(id, &b);
+            if (s.len > out.len - n) break;
+            @memcpy(out[n..][0..s.len], s);
+            n += s.len;
+        }
+        var i: usize = 0;
+        while (i < n) {
+            const size = std.unicode.utf8ByteSequenceLength(out[i]) catch 1;
+            if (out[i] < 0x80 or size > 1 and i + size <= n and std.unicode.utf8ValidateSlice(out[i..][0..size])) i += size else {
+                out[i] = '?';
+                i += 1;
+            }
+        }
+        return out[0..n];
     }
 };
 

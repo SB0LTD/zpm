@@ -13,6 +13,9 @@ const App = struct {
     n: usize = 0,
     wish: train.run.Wish = .go_on,
     broken: bool = false,
+    /// What the judge said and nobody has asked for yet.
+    scores: [64]struct { id: u64, x: f64 } = undefined,
+    scores_n: usize = 0,
 
     fn say(raw: *anyopaque, text: []const u8) void {
         const a: *App = @ptrCast(@alignCast(raw));
@@ -37,11 +40,28 @@ const App = struct {
             while (std.mem.indexOfScalar(u8, a.line[0..a.n], '\n')) |end| {
                 const v = train.json.Value.parse(a.line[0..end]);
                 if (v.get("type").is("stop")) a.wish = if (v.get("save").yes(false)) .stop_and_save else .stop;
+                if (v.get("type").is("judged")) if (v.get("id").int()) |id| if (id >= 0 and a.scores_n < a.scores.len) {
+                    a.scores[a.scores_n] = .{ .id = @intCast(id), .x = v.get("score").float() orelse std.math.nan(f64) };
+                    a.scores_n += 1;
+                };
                 std.mem.copyForwards(u8, &a.line, a.line[end + 1 .. a.n]);
                 a.n -= end + 1;
             }
         }
         return a.wish;
+    }
+    fn judged(raw: *anyopaque, id: u64) ?f64 {
+        const a: *App = @ptrCast(@alignCast(raw));
+        for (a.scores[0..a.scores_n], 0..) |s, i| if (s.id == id) {
+            a.scores_n -= 1;
+            a.scores[i] = a.scores[a.scores_n];
+            return s.x;
+        };
+        return null;
+    }
+    fn rest(raw: *anyopaque) void {
+        const a: *App = @ptrCast(@alignCast(raw));
+        a.host.sleepMs(5);
     }
     fn now(raw: *anyopaque) u64 {
         const a: *App = @ptrCast(@alignCast(raw));
@@ -96,7 +116,7 @@ fn run(init: std.process.Init) !u8 {
     const all = std.Thread.getCpuCount() catch 4;
     try pool.start(@max(1, all / 2 + all / 4));
     defer pool.stop();
-    job = .{ .studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now }, .pool = &pool, .folder = folder, .where = where };
+    job = .{ .studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest }, .pool = &pool, .folder = folder, .where = where };
     job.go(from) catch |e| {
         const known = train.run.explain(e);
         const own = e == error.Refused and job.why.len > 0;

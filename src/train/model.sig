@@ -12,6 +12,7 @@ const Pool = @import("task_pool").Pool;
 const quantize = @import("model_export").quantize;
 const matrix = @import("matrix.sig");
 const random = @import("random.sig");
+const luck = @import("card_kernels.sig").luck;
 const Memory = @import("memory.sig").Memory;
 
 pub const Module = enum(u8) { q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj };
@@ -105,6 +106,20 @@ pub const Line = struct {
     /// The word that should follow each token, or -1.
     targets: []const i32,
 };
+/// How answers are written: keys and values stay, so that a word costs one
+/// token and not the whole text again.
+pub const Recall = struct {
+    /// Where each token of the line is remembered.
+    places: []const u32,
+    /// With these the tokens are new words, each of its own answer: it looks
+    /// at two runs of places {first, count, first, count}, itself the last.
+    runs: []const [4]u32 = &.{},
+
+    /// How many tokens stand before a new word.
+    pub fn before(r: *const Recall, token: usize) usize {
+        return if (r.runs.len == 0) 0 else r.runs[token][1] + r.runs[token][3] - 1;
+    }
+};
 pub const Learn = struct {
     /// One over the words that count in the whole step.
     scale: f64,
@@ -175,6 +190,11 @@ pub fn Model(comptime F: type) type {
         pick_at: usize = 0,
         row_loss: []f64 = &.{},
         pulls: []f64 = &.{},
+        // Remembered tokens: [layer][place][group][head].
+        places: usize = 0,
+        keys: []F = &.{},
+        known: []F = &.{},
+        recall: ?*const Recall = null,
 
         /// What a layer keeps for its way back.
         const Work = struct {
@@ -259,6 +279,13 @@ pub fn Model(comptime F: type) type {
             self.d_seen = try memory.take(F, most * s.heads * s.head);
             self.rank_room = try memory.take(F, most * self.rank);
             self.d_picked = try memory.take(F, most * s.width);
+        }
+
+        pub fn remember(self: *Self, memory: *Memory, places: usize) Error!void {
+            const s = &self.shape;
+            self.places = places;
+            self.keys = try memory.take(F, s.layers * places * s.groups * s.head);
+            self.known = try memory.take(F, self.keys.len);
         }
 
         // ── Shared parts ────────────────────────────────────────────────────
@@ -488,8 +515,9 @@ pub fn Model(comptime F: type) type {
                 const h = s.m.shape.head;
                 const half = h / 2;
                 const seg = s.segments[part];
+                const first = if (s.m.recall) |r| r.before(part) else 0;
                 for (seg.start..seg.end) |t| {
-                    const at = (t - seg.start) * half;
+                    const at = (first + t - seg.start) * half;
                     const c = s.m.cos[at..][0..half];
                     const n = s.m.sin[at..][0..half];
                     for (0..s.heads) |k| {
@@ -567,6 +595,35 @@ pub fn Model(comptime F: type) type {
                 (M.Product{ .rows = end, .cols = h, .depth = count, .scale = root, .a = &pull, .a_stride = end, .a_turned = true, .b = .of(q, wide), .c = m.d_heads[1][from..].ptr, .c_stride = wide }).range(m.isa, 0, end, 0, h);
             }
         };
+        /// A new word and head looks at what is remembered.
+        const LookBack = struct {
+            m: *Self,
+            w: *const Work,
+            r: *const Recall,
+            keys: []const F,
+            values: []const F,
+            pub fn run(s: *const LookBack, part: usize) void {
+                const shape = &s.m.shape;
+                const h = shape.head;
+                const head = part % shape.heads;
+                const token = part / shape.heads;
+                const group = head * shape.groups / shape.heads;
+                const q = s.w.q[part * h ..][0..h];
+                const y = s.w.seen[part * h ..][0..h];
+                const runs = s.r.runs[token];
+                var room: [longest_segment]F = undefined;
+                const scores = room[0 .. runs[1] + runs[3]];
+                const root: F = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(h))));
+                for (scores, 0..) |*x, i| x.* = @floatCast(M.sumProduct(q, s.keys[at(shape, runs, i, group)..][0..h]) * root);
+                _ = M.softmax(scores);
+                @memset(y, 0);
+                for (scores, 0..) |x, i| M.add(y, s.values[at(shape, runs, i, group)..][0..h], x);
+            }
+            fn at(shape: *const Shape, runs: [4]u32, i: usize, group: usize) usize {
+                const place = if (i < runs[1]) runs[0] + i else runs[2] + i - runs[1];
+                return (place * shape.groups + group) * shape.head;
+            }
+        };
         pub const longest_segment = (256 << 10) / @sizeOf(F) * 4;
 
         // ── A layer ─────────────────────────────────────────────────────────
@@ -613,7 +670,18 @@ pub fn Model(comptime F: type) type {
             }
             self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = w.q, .heads = s.heads, .way = 1 });
             self.pool.each(line.segments.len, &Turn{ .m = self, .segments = line.segments, .x = w.k, .heads = s.groups, .way = 1 });
-            self.pool.each(line.segments.len * s.heads, &Look{ .m = self, .w = w, .segments = line.segments, .dy = null });
+            const looks = Look{ .m = self, .w = w, .segments = line.segments, .dy = null };
+            if (self.recall) |r| {
+                const narrow = s.groups * s.head;
+                const size = self.places * narrow;
+                const keys = self.keys[l * size ..][0..size];
+                const known = self.known[l * size ..][0..size];
+                for (r.places, 0..) |p, t| {
+                    @memcpy(keys[p * narrow ..][0..narrow], w.k[t * narrow ..][0..narrow]);
+                    @memcpy(known[p * narrow ..][0..narrow], w.v[t * narrow ..][0..narrow]);
+                }
+                if (r.runs.len > 0) self.pool.each(n * s.heads, &LookBack{ .m = self, .w = w, .r = r, .keys = keys, .values = known }) else self.pool.each(line.segments.len * s.heads, &looks);
+            } else self.pool.each(line.segments.len * s.heads, &looks);
             self.forwardLinear(l, .o_proj, w.seen, y, w.ranks[3], n, learn);
             self.sum(w.mid[0 .. n * s.width], x[0 .. n * s.width], y[0 .. n * s.width]);
             self.forwardNorm(&at.second, w.mid, w.h2, n);
@@ -816,18 +884,51 @@ pub fn Model(comptime F: type) type {
             }
             return self.words(line, self.between[self.shape.layers], null);
         }
-        /// The most likely next word after the line's last token.
-        pub fn next(self: *Self, line: *const Line) u32 {
-            const s = &self.shape;
+        /// Reads a line and remembers it. `draw` comes after it.
+        pub fn read(self: *Self, line: *const Line, r: *const Recall) error{Stopped}!void {
+            self.recall = r;
+            defer self.recall = null;
             self.lookUp(line, self.between[0], null);
-            for (0..s.layers) |l| self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], null);
-            const w = s.width;
-            M.norm(self.between[s.layers][(line.tokens.len - 1) * w ..][0..w], self.values(&self.last), @floatCast(s.eps), self.picked[0..w]);
-            const row = self.logits[0..s.vocab];
-            @memset(row, 0);
-            self.product(.{ .rows = 1, .cols = s.vocab, .depth = w, .a = self.picked.ptr, .a_stride = w, .b = self.outWeight(), .b_turned = true, .c = row.ptr, .c_stride = s.vocab });
-            return @intCast(std.mem.indexOfScalar(F, row, M.largest(row)).?);
+            for (0..self.shape.layers) |l| {
+                try self.check();
+                self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], null);
+            }
         }
+        /// A word after each of these tokens of the line that was read, by its
+        /// chance: `sharp` is one over the temperature, `key` tells one draw
+        /// from another. Only the first `count` words of the table are used.
+        pub fn draw(self: *Self, tokens: []const u32, keys: []const u64, sharp: f64, count: usize, out: []u32) error{Stopped}!void {
+            const s = &self.shape;
+            const w = s.width;
+            const x = self.between[s.layers];
+            var first: usize = 0;
+            while (first < tokens.len) : (first += self.logit_rows) {
+                const n = @min(self.logit_rows, tokens.len - first);
+                for (tokens[first..][0..n], 0..) |t, i| M.norm(x[t * w ..][0..w], self.values(&self.last), @floatCast(s.eps), self.picked[i * w ..][0..w]);
+                @memset(self.logits[0 .. n * s.vocab], 0);
+                self.product(.{ .rows = n, .cols = s.vocab, .depth = w, .a = self.picked.ptr, .a_stride = w, .b = self.outWeight(), .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
+                self.pool.each(n, &Draw{ .logits = self.logits, .line = s.vocab, .count = count, .keys = keys[first..], .sharp = @floatCast(sharp), .out = out[first..] });
+            }
+        }
+        const Draw = struct {
+            logits: []const F,
+            line: usize,
+            count: usize,
+            keys: []const u64,
+            sharp: f32,
+            out: []u32,
+            pub fn run(d: *const Draw, row: usize) void {
+                var best: f32 = -std.math.inf(f32);
+                d.out[row] = 0;
+                for (d.logits[row * d.line ..][0..d.count], 0..) |x, i| {
+                    const y = @as(f32, @floatCast(x)) * d.sharp + luck(d.keys[row], @intCast(i));
+                    if (y > best) {
+                        best = y;
+                        d.out[row] = @intCast(i);
+                    }
+                }
+            }
+        };
 
         /// As `loss`, and adds the gradients of `scale` times it to `g` of
         /// every parameter. After error.Stopped the gradients are of no use.

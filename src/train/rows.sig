@@ -21,9 +21,11 @@ pub const How = struct {
     system: []const u8 = "",
     /// Each answer is a row of its own, good or bad.
     alone: bool = false,
+    /// Of `instruction`: only the prompt, for the model to answer.
+    ask: bool = false,
 };
 /// On a token that is learned.
-const learned: u32 = 1 << 31;
+pub const learned: u32 = 1 << 31;
 /// Rows joined to one line at most.
 pub const most_joined = 1024;
 const most_messages = 1024;
@@ -38,6 +40,13 @@ pub const Rows = struct {
     split: []u32 = &.{},
     good: []bool = &.{},
     other: [][]const u32 = &.{},
+    /// Of rows to be answered: what is asked, and the right answer.
+    asked: [][]const u8 = &.{},
+    right: [][]const u8 = &.{},
+    /// The template itself has begun to think.
+    opened: bool = false,
+    /// Prompts that leave no room for an answer.
+    long: usize = 0,
     longest: usize = 0,
     total: u64 = 0,
     /// Rows that hold nothing to learn or cannot be read, and shortened ones.
@@ -47,6 +56,8 @@ pub const Rows = struct {
     why: []const u8 = "",
 
     messages: [most_messages]jinja.Message = undefined,
+    /// The question and the right answer of the last row.
+    said: [2][]const u8 = undefined,
     room: *jinja.Room = undefined,
     strings: []u8 = &.{},
     used: usize = 0,
@@ -66,6 +77,10 @@ pub const Rows = struct {
         r.list = try memory.take([]const u32, if (how.alone) 2 * count else count);
         if (pairs and !how.alone) r.split = try memory.take(u32, count);
         if (how.alone) r.good = try memory.take(bool, 2 * count);
+        if (how.ask) {
+            r.asked = try memory.take([]const u8, count);
+            r.right = try memory.take([]const u8, count);
+        }
         r.strings = try memory.take(u8, 4 * widest + 4096);
         const most = 4 * widest + (1 << 20);
         r.tokens = try memory.take(u32, most + 2);
@@ -98,6 +113,19 @@ pub const Rows = struct {
             };
             const size = @min(got, how.context);
             var any = false;
+            if (how.ask) {
+                if (size < got) {
+                    r.long += 1;
+                    r.skipped += 1;
+                    continue;
+                }
+                any = size > 0;
+                for ([_]*[]const u8{ &r.asked[n], &r.right[n] }, r.said) |to, s| {
+                    const own = try memory.take(u8, s.len);
+                    @memcpy(own, s);
+                    to.* = own;
+                }
+            }
             for (r.tokens[0..size], 0..) |t, i| any = any or i > 0 and t & learned != 0;
             if (!any) {
                 r.skipped += 1;
@@ -235,6 +263,17 @@ pub const Rows = struct {
             if (more.len > 0) {
                 whole = std.fmt.bufPrint(r.strings[r.used..], "{s}\n\n{s}", .{ ask, more }) catch return error.TextTooLong;
                 r.used += whole.len;
+            }
+            if (how.ask) {
+                r.said = .{ whole, try r.string(w, v.get("output")) };
+                if (how.system.len > 0) {
+                    r.messages[0] = .{ .role = "system", .content = how.system, .mark = from_user };
+                    count = 1;
+                }
+                r.messages[count] = .{ .role = "user", .content = whole, .mark = from_user };
+                const out = try r.room.render(template, &.{ .messages = r.messages[0 .. count + 1], .ask = true, .bos = w.bos_text, .eos = w.eos_text });
+                r.opened = std.mem.endsWith(u8, std.mem.trimEnd(u8, out.text, " \t\r\n"), "<think>");
+                return r.put(w, out.text, out.marks, 0);
             }
             r.messages[0] = .{ .role = "user", .content = whole, .mark = from_user };
             r.messages[1] = .{ .role = "assistant", .content = try r.string(w, v.get("output")), .mark = from_model };
@@ -437,6 +476,16 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     @memcpy(last[0..x.tokens.len], x.tokens);
     try t.expectEqualSlices(u32, last[0..x.tokens.len], other.next(&room).?.tokens);
     try t.expect(s.next(&room) == null and other.next(&room) == null);
+
+    // Only the prompt, for the model to answer.
+    S.rows = .{};
+    const asks = "{\"instruction\":\"ab\",\"input\":\"\",\"output\":\"ca\"}\n{\"instruction\":\"abcabcabc\",\"output\":\"c\"}\n";
+    try S.template.read(chat ++ "{% if add_generation_prompt %}<s>a\n{% endif %}");
+    try S.rows.read(&S.memory, &S.w, &S.template, asks, .{ .form = .instruction, .context = 14, .ask = true });
+    try t.expect(S.rows.list.len == 1 and S.rows.long == 1 and S.rows.skipped == 1 and !S.rows.opened);
+    try t.expectEqualSlices(u32, &.{ 6, 3, 5, 0, 1, 5, 7, 5, 6, 0, 5 }, S.rows.list[0]);
+    try t.expect(std.mem.eql(u8, S.rows.asked[0], "ab") and std.mem.eql(u8, S.rows.right[0], "ca"));
+    try S.template.read(S.w.template);
 
     // A good and a bad answer, side by side or each for itself.
     const pairs = "{\"prompt\":\"ab\",\"chosen\":\"c\",\"rejected\":\"ba\"}\n{\"prompt\":\"ab\",\"chosen\":\"c\"}\n" ++

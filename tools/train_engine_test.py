@@ -6,7 +6,8 @@ Parts, each about a minute on the processor: loss (the first loss against a calc
 own in numpy), again (a run that goes on ends with the same bytes), stop,
 full (all weights, by epochs, with evaluation), kinds (what each kind of adapter
 writes goes on where it ended), gguf (the same model out of other files), prefer
-(learning from preferences), events (the file for TensorBoard); on the card also usual (the
+(learning from preferences), base (an adapter on a base model named by hand), grpo
+(learning from rewards), judge (rewards from a judge), events (the file for TensorBoard); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
 import re, json, os, shutil, subprocess, sys, time
@@ -15,30 +16,31 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "events"] + ["ram", "usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "base", "grpo", "judge", "events"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
-def make(name, training={}, lora={}, form="instruction", held=False, base=None, only=None, **logging):
+def make(name, training={}, lora={}, form="instruction", held=False, base=None, only=None, rewards=None, **logging):
     d = os.path.join(work, name)
     if os.path.isdir(d): shutil.rmtree(d)
     os.makedirs(d)
     t = dict(method="qlora", limit="steps", max_steps=6, context=128, learning_rate=1e-3, batch_size=2, accumulation=1, warmup_steps=1, packing=False, keep_checkpoints=0)
     t.update(training)
     json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=base or model, local=True, gguf=str(base).endswith(".gguf"), adapter=base is not None and os.path.exists(os.path.join(base, "adapter_config.json"))), dataset=dict(form=form),
-                   training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging), open(os.path.join(d, "config.json"), "w"))
+                   training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging) | (dict(rewards=dict(answer_from="automatic", list=rewards)) if rewards else {}), open(os.path.join(d, "config.json"), "w"))
     row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."))[form]
     text = "".join(json.dumps(row(q, a)) + "\n" for q, a in rows[:only])
     open(os.path.join(d, "rows.jsonl"), "w").write(text)
     if held: open(os.path.join(d, "rows-evaluation.jsonl"), "w").write(text)
     return d
 
-def run(d, *more, stop_at=None, stop=None, close=False):
+def run(d, *more, stop_at=None, stop=None, close=False, judge=None):
     p = subprocess.Popen([exe, "--run", d, *device, *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=d)
     p.stdin.write(b'{"type":"go"}\n'); p.stdin.flush()
     out = []
     for line in p.stdout:
         x = json.loads(line); out.append(x)
+        if x["type"] == "judge" and judge: p.stdin.write(json.dumps(dict(type="judged", id=x["id"], score=judge(x))).encode() + b"\n"); p.stdin.flush()
         if x["type"] == "step" and x["step"] == stop_at:
             if close: p.stdin.close()
             else: p.stdin.write(json.dumps(stop).encode() + b"\n"); p.stdin.flush()
@@ -131,8 +133,8 @@ def full():
     a, b = tensors(os.path.join(d, "result", "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
     assert a.keys() == b.keys() and all(a[k].shape == b[k].shape for k in a) and os.path.exists(os.path.join(d, "result", "config.json"))
 still = dict(schedule="constant", warmup_steps=0, batch_size=1, learning_rate=5e-4)
-def step_losses(d, *more):
-    code, out = run(d, *more); assert code == 0, out[-1]
+def step_losses(d, *more, **how):
+    code, out = run(d, *more, **how); assert code == 0, out[-1]
     return [x["loss"] for x in only(out, "step")], out
 def kinds():
     # Four steps on one row are as three and one more that begins with the result.
@@ -175,6 +177,41 @@ def prefer():
     l, out = step_losses(make("prefer", how | dict(preference_method="dpo", max_steps=3), form="preference", base=old)); print("  dpo after that", l)
     assert abs(l[0] - np.log(2)) < 2e-3 and l[-1] < l[0]
     code, out = run(make("prefer", dict(method="preference"))); assert code == 1; print("  ", out[-1]["message"])
+def metrics(out):
+    m = {}; [m.setdefault(x["name"], []).append(x["value"]) for x in only(out, "metric")]; return m
+def base():
+    # The studio may say where the base model is; one that does not fit is refused.
+    old = os.path.join(work, "earlier"); shutil.rmtree(old, True)
+    d = make("base", still | dict(max_steps=2)); step_losses(d); shutil.move(os.path.join(d, "result"), old)
+    f = os.path.join(old, "adapter_config.json"); c = json.load(open(f)); c["base_model_name_or_path"] = "someone/some-model"; json.dump(c, open(f, "w"))
+    def on(folder):
+        d = make("base", still | dict(max_steps=1), base=old); f = os.path.join(d, "config.json"); c = json.load(open(f)); c["model"]["base"] = folder; json.dump(c, open(f, "w")); return run(d)
+    code, out = on(model); assert code == 0 and "someone/some-model" in str(only(out, "log")), out[-1]
+    other = os.environ.get("TRAIN_OTHER") or os.path.join(os.path.dirname(model), "qwen2.5-0.5b-instruct")
+    for wrong, said in (other, "does not fit the adapter"), (os.path.join(work, "nowhere"), "not on this computer"):
+        code, out = on(wrong); print("  ", out[-1]["message"]); assert code == 1 and said in out[-1]["message"]
+speak = dict(method="grpo", schedule="constant", warmup_steps=0, batch_size=8, accumulation=2, generations=8, answer_tokens=24, context=160, packing=True, learning_rate=2e-3, system_prompt="Answer in one sentence.")
+def grpo():
+    # Short answers are worth more: the mean of the rewards rises.
+    rules = [dict(kind="length", weight=2, value=10), dict(kind="pattern", weight=0.5, pattern="^\\w+")]
+    how = speak | dict(max_steps=12, save_every=6, evaluate_every=1)
+    d = make("grpo", how, rewards=rules, held=True); l, out = step_losses(d); m = metrics(out); f = os.path.join(d, "result", "adapter_model.safetensors"); first = open(f, "rb").read()
+    print("  ", {k: [round(x, 3) for x in v] for k, v in m.items()}, "ms", [x["ms"] for x in only(out, "step")]); print("  ", [x["text"] for x in only(out, "log")][-4:])
+    assert abs(m["KL"][0]) < 1e-6 and m["KL"][-1] > 0 and sum(m["Reward"][-3:]) > 1.15 * sum(m["Reward"][:3]) and max(m["Length of the answers"]) <= 24
+    assert all(abs(2 * a + 0.5 * b - c) < 1e-4 for a, b, c in zip(m["Not too long"], m["Matches the pattern"], m["Reward"])) and only(out, "evaluation")[-1]["loss"] == -m["Reward on rows held out"][-1]
+    # Going on gives the same bytes, and so does writing more or fewer at once.
+    after = step_losses(d, "--from", "checkpoints/6")[0]; assert after == l[6:] and open(f, "rb").read() == first
+    d = make("grpo", how | dict(fast_sampling=True, sampling_memory=0.2), rewards=rules, held=True); assert step_losses(d)[0] == l
+    for loss in "grpo", "bnpo", "dr_grpo":
+        x, out = step_losses(make("grpo", speak | dict(max_steps=2, grpo_loss=loss), dict(lora_kind="pissa") if loss == "grpo" else {}, rewards=rules)); print("  ", loss, x, metrics(out)["KL"]); assert abs(metrics(out)["KL"][0]) < 1e-6
+    # What cannot be done has a reason.
+    for more, rules, said in (dict(generations=5), rules, "multiple"), ({}, [dict(kind="pattern", weight=1, pattern="(a")], "cannot be read"), ({}, [dict(kind="exact", weight=0)], "weight"), (dict(answer_tokens=150), [dict(kind="exact", weight=1)], "no room"):
+        code, out = run(make("grpo", speak | more, rewards=rules)); print("  ", out[-1]["message"]); assert code == 1 and said in out[-1]["message"]
+def judge():
+    seen = []
+    def score(x): seen.append(x); return None if len(seen) == 3 else 1 / (1 + len(x["answer"]) / 20)
+    l, out = step_losses(make("judge", speak | dict(max_steps=3), rewards=[dict(kind="judge", weight=1, wants="Short answers are better.")]), judge=score); m = metrics(out); print("  ", m, seen[0])
+    assert len(seen) == 48 and seen[0]["wants"] == "Short answers are better." and seen[0]["question"] in [q for q, a in rows] and "gave no number" in str(only(out, "log")) and all(0 < x < 1 for x in m["Reward"])
 def events():
     d = make("events", dict(max_steps=3), event_files=True); l = step_losses(d)[0]
     folder = os.path.join(d, "events"); b = open(os.path.join(folder, os.listdir(folder)[0]), "rb").read()

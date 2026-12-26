@@ -49,6 +49,9 @@ pub const Plan = struct {
     keep_start: bool = false,
     dropout: bool,
     states: optimizer.Kind,
+    /// Not 0: it also writes answers, so many at once, of so many tokens with
+    /// their prompt, and remembers from `least` to `most` tokens in all.
+    answers: struct { rows: usize = 0, longest: usize = 0, least: usize = 0, most: usize = 0 } = .{},
 };
 
 /// `w16`: an adapter's matrix as the products read it.
@@ -126,6 +129,16 @@ pub const Engine = struct {
     sized: [2]u64 = @splat(0),
     dropped: u64 = 0,
     dropped_back: u64 = 0,
+    // Answers that are written.
+    places: usize = 0,
+    keys: u64 = 0,
+    known: u64 = 0,
+    runs: u64 = 0,
+    places_at: u64 = 0,
+    draw_keys: u64 = 0,
+    drawn: u64 = 0,
+    recall_room: u64 = 0,
+    recall: ?*const model.Recall = null,
     // The words that count.
     index: u64 = 0,
     picked: u64 = 0,
@@ -207,12 +220,14 @@ pub const Engine = struct {
     }
     /// After `init`: keeps the work of as many layers as `room` bytes hold.
     pub fn keepMore(e: *Engine, room: u64) Error!void {
-        const all = e.m.shape.layers;
-        const least = e.d.used;
-        if (all == e.work.len or least >= room) return;
-        try e.placed(e.work.len + 1);
-        const each = e.d.used - least;
-        try e.placed(@min(all, e.work.len - 1 + (room - least) / each));
+        const least = e.work.len;
+        if (e.d.used >= room) return;
+        var n = e.m.shape.layers;
+        while (n > least) : (n -= 1) {
+            try e.placed(n);
+            if (e.d.used <= room) return;
+        }
+        try e.placed(least);
     }
     fn placed(e: *Engine, kept: usize) Error!void {
         e.work = e.rooms[0..kept];
@@ -304,7 +319,9 @@ pub const Engine = struct {
         e.segments = try d.take(n * 8);
         e.ring = if (e.plan.inputs_away) card.input_slots else 0;
         for (e.between, 0..) |*b, i| b.* = if (e.ring > 0 and i >= e.ring) e.between[i - e.ring] else try d.take(e.inputBytes());
-        for (e.work) |*w| {
+        var spare: u64 = 0;
+        for (e.work, 0..) |*w, i| {
+            if (i == 1) spare = d.base + d.used;
             w.* = .{
                 .h = try d.take(matrixBytes(n, s.width)),
                 .q = try d.take(s.heads * n * e.lanes * 2),
@@ -325,6 +342,8 @@ pub const Engine = struct {
                 r.* = try d.take(matrixBytes(n, m.rank));
             };
         }
+        if (e.work.len == 1) spare = d.base + d.used;
+        try e.placeAnswers(spare);
         e.wide = try d.take(widest);
         e.seen32 = try d.take(n * size * 4);
         e.z = try d.take(matrixBytes(n, s.inner));
@@ -362,6 +381,27 @@ pub const Engine = struct {
         e.pulls = try d.take(n * 4);
         e.groups = try d.take(n * 12);
         e.sums = try d.take(e.numbers.len * 4);
+    }
+
+    /// While answers are written nothing is learned: what they need lies over
+    /// the work of all layers but the first, and goes past it when it must.
+    fn placeAnswers(e: *Engine, from: u64) Error!void {
+        const a = &e.plan.answers;
+        if (a.rows == 0) return;
+        const d = &e.d;
+        const s = &e.m.shape;
+        const each = s.layers * s.groups * e.lanes * 2;
+        var at = from;
+        for ([_]*u64{ &e.runs, &e.places_at, &e.draw_keys, &e.drawn, &e.recall_room }, [_]usize{ a.rows * 16, e.plan.most * 4, a.rows * 8, a.rows * 4, a.rows * s.heads * a.longest * 4 }) |x, bytes| {
+            x.* = at;
+            at += std.mem.alignForward(u64, bytes, 256);
+        }
+        const taken = d.base + d.used;
+        e.places = @max(a.least, @min(a.most, (taken -| at) / (2 * each)));
+        e.keys = at;
+        e.known = at + e.places * each;
+        at += e.places * each * 2;
+        if (at > taken) _ = try d.take(at - taken);
     }
 
     // ── To the card and back ────────────────────────────────────────────
@@ -743,7 +783,14 @@ pub const Engine = struct {
         try e.sort(e.y[0], w.k, s.groups, n, true);
         try e.forwardLinear(l, .v_proj, w.h, e.y[0], .f32, w.ranks[2], n, learn);
         try e.sort(e.y[0], w.v, s.groups, n, false);
-        try e.attend(.forward, n, .{ w.q, w.k, w.v, e.seen32, w.log, e.segments, 0, 0 });
+        const offset = l * e.places * s.groups * e.lanes * 2;
+        if (e.recall != null) for ([_]u64{ w.k, w.v }, [_]u64{ e.keys, e.known }) |from, to| {
+            try e.d.run(.remember, s.groups * n * e.lanes, args(.{ from, to + offset, e.places_at }, .{ e.lanes, n, e.places }, .{}));
+        };
+        if (e.recall != null and e.recall.?.runs.len > 0) {
+            const longest = e.plan.answers.longest;
+            try e.d.team(.recall, s.heads * n, longest * s.head * 2, args(.{ w.q, e.keys + offset, e.known + offset, e.seen32, e.runs, e.recall_room }, .{ n, s.heads, s.heads / s.groups, s.head, e.lanes, e.places, longest }, .{1 / @sqrt(@as(f64, @floatFromInt(s.head)))}));
+        } else try e.attend(.forward, n, .{ w.q, w.k, w.v, e.seen32, w.log, e.segments, 0, 0 });
         try e.convert(.f32, e.seen32, w.seen, n, size, false);
         try e.forwardLinear(l, .o_proj, w.seen, y, .f32, w.ranks[3], n, learn);
         try e.plus(x, y, w.mid, n * s.width);
@@ -925,14 +972,56 @@ pub const Engine = struct {
         if (e.ring > 0) try e.d.end(e.inputSlot(l));
     }
 
-    pub fn loss(e: *Engine, line: *const model.Line) Error!f64 {
+    /// As model.sig's `read` and `draw`.
+    pub fn read(e: *Engine, line: *const model.Line, r: *const model.Recall) Error!void {
+        e.recall = r;
+        defer e.recall = null;
+        const n = line.tokens.len;
         try e.start(line, null);
+        try e.d.put(e.places_at, std.mem.sliceAsBytes(r.places));
+        if (r.runs.len > 0) {
+            // Turned as if so many tokens stood before each in its segment.
+            for (0..n) |t| {
+                e.numbers[t * 2] = @as(u32, @intCast(t)) -% @as(u32, @intCast(r.before(t)));
+                e.numbers[t * 2 + 1] = @intCast(t + 1);
+            }
+            try e.d.put(e.segments, std.mem.sliceAsBytes(e.numbers[0 .. n * 2]));
+            try e.d.put(e.runs, std.mem.sliceAsBytes(r.runs));
+        }
+        try e.through(line);
+    }
+    pub fn draw(e: *Engine, tokens: []const u32, keys: []const u64, sharp: f64, count: usize, out: []u32) Error!void {
+        const s = &e.m.shape;
+        const w = s.width;
+        const n = tokens.len;
+        std.debug.assert(n <= e.plan.answers.rows);
+        try e.d.put(e.index, std.mem.sliceAsBytes(tokens));
+        try e.d.put(e.draw_keys, std.mem.sliceAsBytes(keys));
+        try e.take(e.between[s.layers], e.index, e.picked, n);
+        try e.forwardNorm(e.picked, e.gainOf(&e.m.last, e.last), w, n, e.picked16, .bf16);
+        const weight = try e.ready(if (s.tied) &e.m.table else &e.m.out, if (s.tied) e.table else e.out, s.vocab, w);
+        const wide = lineOf(s.vocab);
+        const thin = lineOf(w);
+        var first: usize = 0;
+        while (first < n) : (first += e.logit_rows) {
+            const rows = @min(e.logit_rows, n - first);
+            try e.multiply(.product, .{ .rows = rows, .cols = s.vocab, .inner = w, .x = e.picked16 + first * thin * 2, .x_line = thin, .w = weight, .w_line = thin, .out = e.logits, .out_line = wide });
+            try e.d.team(.choose, rows, s.vocab * 8, args(.{ e.logits, e.draw_keys + first * 8, e.drawn + first * 4 }, .{ count, wide }, .{sharp}));
+        }
+        try e.d.get(std.mem.sliceAsBytes(out[0..n]), e.drawn);
+    }
+    fn through(e: *Engine, line: *const model.Line) Error!void {
         for (0..e.m.shape.layers) |l| {
             try e.check();
             try e.begin(l, .up);
             try e.forwardLayer(l, &e.work[0], line.tokens.len, e.between[l], e.between[l + 1], null);
             try e.end(l);
         }
+    }
+
+    pub fn loss(e: *Engine, line: *const model.Line) Error!f64 {
+        try e.start(line, null);
+        try e.through(line);
         return e.wordLoss(line, e.between[e.m.shape.layers], null);
     }
     /// As model.sig's `train`: the loss, and the gradients are added up on

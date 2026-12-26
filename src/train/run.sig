@@ -17,6 +17,9 @@ const load = @import("load.sig");
 const model = @import("model.sig");
 const optimizer = @import("optimizer.sig");
 const prefer = @import("prefer.sig");
+const reinforce = @import("reinforce.sig");
+const rewards = @import("rewards.sig");
+const Answers = @import("answers.sig").Answers;
 const Events = @import("events.sig").Events;
 const random = @import("random.sig");
 const rows = @import("rows.sig");
@@ -25,7 +28,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"parameters":{"method":["qlora","lora","full","pretrain","preference"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"system_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
 
 /// The way to the studio and back.
@@ -36,6 +39,11 @@ pub const Studio = struct {
     ask: *const fn (*anyopaque) Wish,
     /// Milliseconds of a clock that never goes back.
     now: *const fn (*anyopaque) u64,
+    /// What the judge gave the answer that was sent under this number, once
+    /// it is known: 0 to 1, or not a number when it had no opinion.
+    judged: *const fn (*anyopaque, id: u64) ?f64,
+    /// Waits a few milliseconds.
+    rest: *const fn (*anyopaque) void,
 };
 pub const Wish = enum { go_on, stop, stop_and_save };
 pub const Error = error{ Stopped, Refused, CameApart, NoNumber } || card.Error || load.Error || rows.Error || checkpoint.Error;
@@ -50,6 +58,13 @@ const card_reserve = 256 << 20;
 /// More stays free when the user asked to recompute.
 const card_spare = 768 << 20;
 
+const most_rules = 8;
+/// Rows held out that are answered in an evaluation.
+const most_held = 64;
+/// Answers that the judge has at a time, and how long it may take for one.
+const most_judged = 16;
+const judge_ms = 300_000;
+
 const Settings = struct {
     form: rows.Form = .chat,
     /// The model's folder, or its GGUF file.
@@ -57,6 +72,7 @@ const Settings = struct {
     /// Of an adapter to go on with.
     adapter: []const u8 = "",
     prefer: ?prefer.Way = null,
+    grpo: ?reinforce.Way = null,
     system: []const u8 = "",
     event_files: bool = false,
     want: load.Want = undefined,
@@ -68,6 +84,7 @@ const Settings = struct {
     kind: optimizer.Kind = .eight,
     schedule: optimizer.Schedule = .linear,
     lines: u64 = 32,
+    accumulation: u64 = 8,
     warmup: u64 = 5,
     decay: f64 = 0.001,
     beta1: f64 = 0.9,
@@ -103,7 +120,7 @@ pub const Run = struct {
     s: Settings = .{},
     /// For people, when something went wrong.
     why: []const u8 = "",
-    text: [64 << 10]u8 = undefined,
+    text: [256 << 10]u8 = undefined,
     reason: [600]u8 = undefined,
     said: [700]u8 = undefined,
     config: files.Map = .{},
@@ -113,6 +130,26 @@ pub const Run = struct {
     /// Where the answers to other prompts are put together.
     other_room: rows.Room = undefined,
     good_of: []const bool = &.{},
+    // Answers that the model gives and learns from.
+    answers: Answers = .{},
+    patterns: rewards.Patterns = .{},
+    play: reinforce.Judge = undefined,
+    /// Its row of each prompt that is answered, and the reward of each answer.
+    asked: []u32 = &.{},
+    prompts: [][]const u32 = &.{},
+    worth: []f64 = &.{},
+    /// What each rule gave in all.
+    by_rule: [most_rules]f64 = @splat(0),
+    /// Prompts with their answers, as rows to learn.
+    tried: rows.Rows = .{},
+    tried_tokens: []u32 = &.{},
+    tried_order: []u32 = &.{},
+    tried_stream: rows.Stream = undefined,
+    reply: []u8 = &.{},
+    ends: [16]u32 = undefined,
+    ends_n: usize = 0,
+    judged: u64 = 0,
+    warned: bool = false,
     /// What the adapter is compared with.
     reference: model.With = .none,
     most: usize = 0,
@@ -146,6 +183,7 @@ pub const Run = struct {
             r.earlier.close();
             r.config.close();
             r.events.close();
+            r.patterns.close();
         }
         // Some memory stays for the rest of the computer.
         if (memory_now()) |free| r.memory.limit = free -| (1 << 30);
@@ -157,6 +195,7 @@ pub const Run = struct {
             return e;
         };
         r.s.context = @min(r.s.context, r.loaded.config.context);
+        if (r.s.grpo) |g| if (g.longest >= r.s.context) return r.refuse("The longest answer must be shorter than the texts this model was made for");
         r.phase("loading_data", "Turning the rows into tokens");
         try r.data();
         if (r.look() != .go_on) return r.bye();
@@ -259,9 +298,10 @@ pub const Run = struct {
         if (m.get("adapter").yes(false)) try r.goOn(m) else if (m.get("gguf").yes(false) and !load.Weights.isGguf(s.folder)) return r.refuse("Choose the model's .gguf file itself");
         s.form = std.meta.stringToEnum(rows.Form, all.get("dataset").get("form").word()) orelse return r.refuse("Rows of this form cannot be trained yet");
         const t = all.get("training");
-        const method = std.meta.stringToEnum(enum { qlora, lora, full, pretrain, preference }, t.get("method").word()) orelse return r.refuse("This method cannot be done yet");
+        const method = std.meta.stringToEnum(enum { qlora, lora, full, pretrain, preference, grpo }, t.get("method").word()) orelse return r.refuse("This method cannot be done yet");
         if (method == .pretrain and s.form != .text) return r.refuse("Continued pretraining needs rows with text");
         if ((method == .preference) != (s.form == .preference)) return r.refuse(if (method == .preference) "Preferences need rows with a good and a bad answer" else "Rows with a good and a bad answer are for the method Preferences");
+        if (method == .grpo and s.form != .instruction) return r.refuse("Learning from rewards needs rows with a question and its right answer");
         if (method == .full and r.s.adapter.len > 0) return r.refuse("An adapter cannot be trained in full. Choose LoRA or QLoRA");
         if (method == .preference) {
             var way: prefer.Way = .{ .beta = number(t, "beta", 0.1), .good = number(t, "kto_good", 1), .bad = number(t, "kto_bad", 1) };
@@ -271,6 +311,8 @@ pub const Run = struct {
                 if (v.there()) @field(way, x[1]) = std.meta.stringToEnum(@FieldType(prefer.Way, x[1]), v.word()) orelse return r.refuse("This way of learning from preferences is not known");
             }
             s.prefer = way;
+        }
+        if (method == .preference or method == .grpo) {
             const system = t.get("system_prompt");
             if (system.there()) s.system = system.text(try r.memory.take(u8, system.raw.len + 1)) catch return r.refuse("The system prompt cannot be read");
         }
@@ -281,7 +323,9 @@ pub const Run = struct {
         s.table_rate = number(t, "embedding_learning_rate", 0);
         s.kind = if (t.get("optimizer").is("adamw")) .full else if (!t.get("optimizer").there() or t.get("optimizer").is("adamw_8bit")) .eight else return r.refuse("This optimizer cannot be used yet");
         if (t.get("schedule").there()) s.schedule = std.meta.stringToEnum(optimizer.Schedule, t.get("schedule").word()) orelse return r.refuse("This schedule cannot be used yet");
-        s.lines = @max(1, whole(t, "batch_size", 4)) * @max(1, whole(t, "accumulation", 8));
+        s.accumulation = @max(1, whole(t, "accumulation", 8));
+        s.lines = @max(1, whole(t, "batch_size", 4)) * s.accumulation;
+        if (method == .grpo) try r.rewarding(t, all.get("rewards"));
         s.warmup = whole(t, "warmup_steps", 5);
         s.decay = number(t, "weight_decay", 0.001);
         s.beta1 = number(t, "beta1", 0.9);
@@ -309,7 +353,7 @@ pub const Run = struct {
         const l = all.get("lora");
         s.dropout = number(l, "lora_dropout", 0);
         s.plus = number(l, "lora_plus", 0);
-        s.want.four_bits = method == .qlora or method == .preference;
+        s.want.four_bits = method == .qlora or method == .preference or method == .grpo;
         if (s.adapter.len > 0) {
             const e = &r.earlier;
             s.want.adapter = e.adapter;
@@ -330,6 +374,41 @@ pub const Run = struct {
         if (a.kind == .loftq and !s.want.four_bits) return r.refuse("LoftQ makes up for the rounding to 4 bits: choose QLoRA, or another kind of adapter");
         s.want.adapter = a;
     }
+    /// The settings of learning from rewards.
+    fn rewarding(r: *Run, t: Json, given: Json) Error!void {
+        const s = &r.s;
+        var g: reinforce.Way = .{ .each = @intCast(whole(t, "generations", 4)), .longest = @intCast(whole(t, "answer_tokens", 256)), .temperature = number(t, "temperature", 1) };
+        if (g.each < 2 or g.each > 64) return r.refuse("Give 2 to 64 answers to each prompt");
+        if (g.longest < 1 or g.longest >= s.context) return r.refuse("The longest answer must be shorter than the context");
+        if (!(g.temperature > 0)) return r.refuse("The temperature must be above 0");
+        if (s.lines % g.each != 0) return r.refuse("Rows at once times batches must be a multiple of the answers to each prompt");
+        const kl = number(t, "kl", 0);
+        if (kl < 0) return r.refuse("The pull to the start cannot be below 0");
+        if (kl > 0) g.kl = kl;
+        if (t.get("grpo_loss").there()) g.loss = std.meta.stringToEnum(reinforce.Loss, t.get("grpo_loss").word()) orelse return r.refuse("This loss for learning from rewards is not known");
+        if (t.get("fast_sampling").yes(false)) g.share = std.math.clamp(number(t, "sampling_memory", 0.5), 0.1, 0.95);
+        const from = given.get("answer_from");
+        if (from.there()) g.from = std.meta.stringToEnum(rewards.From, from.word()) orelse return r.refuse("This place of the answer is not known");
+        const rules = try r.memory.take(rewards.Rule, most_rules);
+        var n: usize = 0;
+        var any = false;
+        var it = given.get("list").items();
+        while (it.next()) |x| : (n += 1) {
+            if (n == rules.len) return r.refuse("There are more than 8 rewards");
+            const kind = std.meta.stringToEnum(rewards.Kind, x.get("kind").word()) orelse return r.refuse("One of the rewards is not known");
+            const text = x.get(if (kind == .judge) "wants" else "pattern");
+            rules[n] = .{ .kind = kind, .weight = number(x, "weight", 1), .value = number(x, "value", 0), .text = if (text.there()) text.text(try r.memory.take(u8, text.raw.len)) catch return r.refuse("The text of a reward cannot be read") else "" };
+            any = any or rules[n].weight != 0;
+            if (kind == .pattern and rules[n].text.len == 0) return r.refuse("A reward needs its pattern");
+            if (kind == .length and !(rules[n].value > 0)) return r.refuse("The reward for short answers needs a length above 0");
+            const why = try rules[n].ready(&r.patterns) orelse continue;
+            r.why = std.fmt.bufPrint(&r.said, "This pattern of a reward cannot be read: {s}", .{clip(why, 400)}) catch "A pattern of a reward cannot be read";
+            return error.Refused;
+        }
+        if (!any) return r.refuse("At least one reward with a weight other than 0 is needed");
+        g.rules = rules[0..n];
+        s.grpo = g;
+    }
     /// The run begins with the adapter in `s.folder`.
     fn goOn(r: *Run, m: Json) Error!void {
         const s = &r.s;
@@ -337,7 +416,11 @@ pub const Run = struct {
         r.earlier.open(&r.memory, s.adapter, &r.why) catch |e| return e;
         // The studio may know better where the base model is now.
         const given = m.get("base");
-        s.folder = if (given.isString() and given.raw.len > 2) given.text(try r.memory.take(u8, given.raw.len)) catch return r.refuse("The base model's folder has no readable name") else r.earlier.base;
+        s.folder = r.earlier.base;
+        if (given.isString() and given.raw.len > 2) {
+            s.folder = given.text(try r.memory.take(u8, given.raw.len)) catch return r.refuse("The base model's folder has no readable name");
+            if (!std.mem.eql(u8, s.folder, r.earlier.base)) r.log("info", "The base model is {s}; the adapter names {s}", .{ clip(s.folder, 300), clip(r.earlier.base, 300) });
+        }
         var b: [4096]u8 = undefined;
         if (load.Weights.isGguf(s.folder) and files.exists(s.folder) or files.exists(try files.join(&b, s.folder, "config.json"))) return;
         r.why = std.fmt.bufPrint(&r.said, "The adapter belongs to the model {s}, which is not on this computer at that place", .{s.folder[0..@min(500, s.folder.len)]}) catch "The adapter's base model is not on this computer";
@@ -370,7 +453,7 @@ pub const Run = struct {
             r.why = r.template.problem();
             return e;
         };
-        const how: rows.How = .{ .form = r.s.form, .context = r.s.context, .answers_only = r.s.answers_only, .system = r.s.system, .alone = if (r.s.prefer) |p| p.method == .kto else false };
+        const how: rows.How = .{ .form = r.s.form, .ask = r.s.grpo != null, .context = r.s.context - if (r.s.grpo) |g| g.longest else 0, .answers_only = r.s.answers_only, .system = r.s.system, .alone = if (r.s.prefer) |p| p.method == .kto else false };
         var text = try files.Map.open(try r.path(&b, "rows.jsonl"));
         defer text.close();
         var held: files.Map = .{};
@@ -385,6 +468,7 @@ pub const Run = struct {
         const digest = hash.final();
         r.head.fingerprint = std.mem.readInt(u64, digest[0..8], .little);
         r.learn.read(&r.memory, &r.words, &r.template, text.bytes, how) catch |e| {
+            if (e == error.NoRows and r.learn.long > 0) return r.refuse("The prompts leave no room for an answer. Choose a longer context, or shorter answers");
             r.why = r.learn.why;
             return e;
         };
@@ -397,7 +481,31 @@ pub const Run = struct {
             for ([_]*const rows.Rows{ &r.learn, &r.held }) |x| for (x.list) |row| for (row) |t| if (t & 0x7fffffff >= r.loaded.config.shape.vocab) return r.refuse("The tokenizer has words that the model does not know");
         }
         r.log("info", "{d} rows, {d} tokens; {d} rows cut to {d} tokens, {d} left out", .{ r.learn.list.len, r.learn.total, r.learn.cut, r.s.context, r.learn.skipped });
+        if (r.learn.long > 0) r.log("warning", "{d} prompts are left out: they leave no room for an answer of {d} tokens", .{ r.learn.long, r.s.grpo.?.longest });
+        if (r.s.grpo != null) try r.findEnds();
         if (r.learn.skipped > 0 and r.learn.why.len > 0) r.log("warning", "The model's chat template refused a row: {s}", .{r.learn.why});
+    }
+
+    /// The words that end an answer.
+    fn findEnds(r: *Run) Error!void {
+        if (r.words.eos) |e| {
+            r.ends[0] = e;
+            r.ends_n = 1;
+        }
+        if (r.loaded.weights.header != null) return;
+        var b: [4096]u8 = undefined;
+        var map = files.Map.open(try files.join(&b, r.s.folder, "generation_config.json")) catch return;
+        defer map.close();
+        const v = Json.parse(map.bytes).get("eos_token_id");
+        var it = v.items();
+        var one: ?Json = if (v.isArray()) it.next() else v;
+        while (one) |x| : (one = if (v.isArray()) it.next() else null) {
+            const id = std.math.cast(u32, x.int() orelse continue) orelse continue;
+            if (r.ends_n == r.ends.len) return;
+            if (std.mem.indexOfScalar(u32, r.ends[0..r.ends_n], id) != null) continue;
+            r.ends[r.ends_n] = id;
+            r.ends_n += 1;
+        }
     }
 
     // ── The training ────────────────────────────────────────────────────
@@ -406,15 +514,20 @@ pub const Run = struct {
         const s = &r.s;
         const m = &r.loaded.model;
         const params = m.params;
-        const longest = @max(r.learn.longest, r.held.longest);
-        if (s.prefer) |way| {
+        const spoken: usize = if (s.grpo) |g| g.longest else 0;
+        const longest = @max(r.learn.longest, r.held.longest) + spoken;
+        // Rows of the stream in a step.
+        const each_step = if (s.grpo) |g| s.lines / g.each else s.lines;
+        if (s.prefer != null or s.grpo != null) {
             const a = &s.want.adapter.?;
             // With these the model without its adapter is not the one at the start.
             if (s.want.earlier != null or a.kind == .pissa or a.kind == .loftq) r.reference = .start;
-            if (!way.looksBack()) r.reference = .none;
+            if (s.prefer) |way| if (!way.looksBack()) {
+                r.reference = .none;
+            };
         }
-        const joined: usize = if (s.packing) @intCast(@max(longest, @min(s.context, r.learn.total))) else 0;
-        const most = @max(longest, joined);
+        const joined: usize = if (s.packing) @intCast(@max(longest, @min(s.context, if (s.grpo != null) s.lines * longest else r.learn.total))) else 0;
+        const most = @max(longest, joined, if (s.grpo) |g| g.each else 0);
         r.most = most;
         m.stop = .{ .context = r, .ask = enough };
         const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else if (e == error.Refused) error.Refused else r.blame(@errorCast(e));
@@ -424,6 +537,11 @@ pub const Run = struct {
                 return e;
             };
             try m.prepare(&r.memory, most, s.recompute, true, s.dropout > 0);
+            if (s.grpo != null) {
+                const a = r.answering(most);
+                const whole_need = a.most * m.shape.layers * m.shape.groups * m.shape.head * 2 * @sizeOf(F);
+                try m.remember(&r.memory, if (whole_need < (r.memory.limit - r.memory.used) / 4) a.most else a.least);
+            }
         }
         r.states = try r.memory.take(optimizer.State, params.len);
         var numbers: usize = 0;
@@ -433,14 +551,28 @@ pub const Run = struct {
         }
         r.header = try r.memory.take(u8, 4096 + params.len * 300);
         const room = try rows.Room.init(&r.memory, most);
+        if (s.grpo) |g| {
+            const all: usize = @max(s.lines, @min(most_held, r.held.list.len));
+            r.answers = try .init(&r.memory, all, g.longest, r.answering(most).rows, most);
+            r.play = try .init(&r.memory, g, all, most);
+            r.asked = try r.memory.take(u32, all);
+            r.prompts = try r.memory.take([]const u32, all);
+            r.worth = try r.memory.take(f64, all);
+            r.tried.list = try r.memory.take([]const u32, all);
+            r.tried_tokens = try r.memory.take(u32, all * longest);
+            r.tried_order = try r.memory.take(u32, all);
+            r.reply = try r.memory.take(u8, rewards.most_text);
+            r.log("info", "{d} answers to each prompt, of {d} tokens at most; {d} are written at once at most; the pull to the start is {d}", .{ g.each, g.longest, r.answers.side, g.kl });
+        }
         if (s.prefer) |way| {
             r.judge = try .init(&r.memory, way, rows.most_joined, most);
             if (way.measures()) r.other_room = try .init(&r.memory, most);
         }
         var limit: u64 = std.math.maxInt(u64);
         if (s.epochs) |e| limit = @max(1, @as(u64, @intFromFloat(@ceil(e * @as(f64, @floatFromInt(r.learn.list.len)) - 1e-6))));
-        var stream = try rows.Stream.init(&r.memory, &r.learn, s.seed, joined, limit);
-        const total = if (s.epochs != null) (stream.count() + s.lines - 1) / s.lines else s.steps;
+        var stream = try rows.Stream.init(&r.memory, &r.learn, s.seed, if (s.grpo != null) 0 else joined, limit);
+        const total = if (s.epochs != null) (stream.count() + each_step - 1) / each_step else s.steps;
+        const source = if (s.grpo != null) &r.tried_stream else &stream;
         var held: ?rows.Stream = if (r.held.list.len > 0) try rows.Stream.init(&r.memory, &r.held, null, joined, r.held.list.len) else null;
         const evaluate: u64 = if (held != null) @max(1, @as(u64, @intFromFloat(@round(s.evaluate_every * @as(f64, @floatFromInt(total)))))) else 0;
         if (s.patience > 0 and held != null) {
@@ -466,7 +598,7 @@ pub const Run = struct {
             var name: [40]u8 = undefined;
             r.head = try checkpoint.load(try r.path(&b, std.fmt.bufPrint(&name, "checkpoints/{d}", .{step}) catch unreachable), r.head.fingerprint, r.pieces);
             if (r.head.step != step) return error.Damaged;
-            for (0..r.head.step * s.lines) |_| _ = stream.next(null);
+            for (0..r.head.step * each_step) |_| _ = stream.next(null);
         }
         if (r.on_card) {
             r.engine.push(r.states) catch |e| return r.blame(e);
@@ -502,12 +634,17 @@ pub const Run = struct {
                 };
                 stream.given = before;
             };
+            if (s.grpo != null) r.tryOut(&stream, &room, step, joined) catch |e| {
+                if (e != error.Stopped) return r.blame(e);
+                stream.given = before;
+                return if (r.wish == .stop) r.bye() else r.finish(saved);
+            };
             for (0..s.lines) |i| {
                 if (r.look() == .stop) return r.bye();
-                const line = stream.next(&room) orelse break;
+                const line = source.next(&room) orelse break;
                 // Divided at the end, when it is known how many words count.
                 var how: model.Learn = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) };
-                loss += (if (s.prefer != null) r.compare(&line, &room, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
+                loss += (if (s.prefer != null) r.compare(&line, &room, &how) else if (s.grpo != null) r.follow(&line, &room, &how) else if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
                     if (r.wish == .stop) return r.bye();
                     // What is saved is the last whole step.
@@ -520,6 +657,11 @@ pub const Run = struct {
             if (s.prefer != null) {
                 loss = r.judge.totals.loss;
                 learned = r.judge.totals.count;
+            }
+            if (s.grpo != null) {
+                // How much each word counts is already in it.
+                loss = r.play.loss;
+                learned = 1;
             }
             const one = 1 / @as(f64, @floatFromInt(@max(1, learned)));
             loss *= one;
@@ -559,11 +701,12 @@ pub const Run = struct {
                 try r.events.add("learning_rate", step, s.rate * optimizer.rate(s.schedule, step, total, s.warmup));
                 try r.events.add("gradient", step, length);
                 if (s.prefer != null) try r.metrics(step);
+                if (s.grpo) |g| try r.tell(step, each_step * g.each);
             }
             if (r.look() != .go_on) break;
             if (evaluate > 0 and (step % evaluate == 0 or step == total)) {
                 r.phase("evaluating", "");
-                const now = r.evaluation(&held.?, &room) catch |e| {
+                const now = (if (s.grpo != null) r.exam(step) else r.evaluation(&held.?, &room)) catch |e| {
                     if (e != error.Stopped) return r.blame(e);
                     if (r.wish == .stop) return r.bye();
                     break;
@@ -603,10 +746,17 @@ pub const Run = struct {
             error.TooOld => "the NVIDIA card is older than the RTX 30 series",
             else => r.card.trouble(),
         }});
-        const plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind, .keep_start = r.reference == .start };
-        try r.engine.init(&r.memory, m, plan);
+        var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .states = s.kind, .keep_start = r.reference == .start };
         var room = (r.card.free() catch 0) -| card_reserve;
         if (s.budget > 0) room = @min(room, s.budget);
+        if (s.grpo) |g| {
+            plan.answers = r.answering(most);
+            const a = &plan.answers;
+            const place = m.shape.layers * m.shape.groups * (if (m.shape.head <= 64) @as(usize, 64) else 128) * 4;
+            const share: usize = @intFromFloat(@as(f64, @floatFromInt(room)) * g.share);
+            a.least = @max(a.least, @min(a.most, share / place));
+        }
+        try r.engine.init(&r.memory, m, plan);
         const e = &r.engine;
         const whole_run = e.d.used;
         if (s.recompute == .ram and e.d.used > room) try e.putInputsAway();
@@ -666,6 +816,15 @@ pub const Run = struct {
         if (r.why.len == 0) r.why = r.card.trouble();
         return if (e == error.CardFull) error.CardFull else error.CardFailed;
     }
+    /// What the engine has to remember of answers.
+    fn answering(r: *const Run, most: usize) @FieldType(card_model.Plan, "answers") {
+        const g = &r.s.grpo.?;
+        const held = @min(most_held, r.held.list.len);
+        const lines: usize = @intCast(r.s.lines);
+        const prompt = @max(r.learn.longest, r.held.longest);
+        const least = prompt + g.each * g.longest;
+        return .{ .rows = @max(g.each, @min(most, @max(lines, held))), .longest = prompt + g.longest, .least = least, .most = @max(least, lines / g.each * prompt + lines * g.longest, held * (prompt + g.longest)) };
+    }
     fn evaluation(r: *Run, held: *rows.Stream, room: *const rows.Room) card_model.Error!f64 {
         held.given = 0;
         var loss: f64 = 0;
@@ -686,7 +845,7 @@ pub const Run = struct {
         }
         while (held.next(room)) |line| {
             try r.lookBack(&line, room);
-            const n = try r.wordLosses(&line, .own);
+            const n = try r.wordLosses(&line, .own, j.losses);
             prefer.Judge.weigh(j, &line, j.losses[0..n], j.losses[0..n]);
         }
         return j.totals.loss / @as(f64, @floatFromInt(@max(1, j.totals.count)));
@@ -694,11 +853,11 @@ pub const Run = struct {
 
     // ── Preferences ─────────────────────────────────────────────────────
 
-    /// The losses of the line's words go to the judge's `losses`.
-    fn wordLosses(r: *Run, line: *const model.Line, with: model.With) card_model.Error!usize {
+    /// The losses of the line's words; how many there are.
+    fn wordLosses(r: *Run, line: *const model.Line, with: model.With, out: []f64) card_model.Error!usize {
         var n: usize = 0;
         for (line.targets) |t| n += @intFromBool(t >= 0);
-        const to = r.judge.losses[0..n];
+        const to = out[0..n];
         if (r.on_card) {
             r.engine.with = with;
             defer r.engine.with = .own;
@@ -720,7 +879,7 @@ pub const Run = struct {
             g.* = r.good_of[row];
         };
         if (!j.way.looksBack()) return;
-        const n = try r.wordLosses(line, r.reference);
+        const n = try r.wordLosses(line, r.reference, j.losses);
         prefer.Judge.sums(line, j.losses[0..n], j.before, null);
     }
     fn compare(r: *Run, line: *const model.Line, room: *const rows.Room, how: *model.Learn) card_model.Error!f64 {
@@ -743,7 +902,7 @@ pub const Run = struct {
             while (stream.others(room.rows[0..line.segments.len], &at, &r.other_room, r.most)) |other| {
                 const k = other.segments.len;
                 for ([_]model.With{ r.reference, .own }, [_]f64{ 1, -1 }) |with, sign| {
-                    const n = try r.wordLosses(&other, with);
+                    const n = try r.wordLosses(&other, with, j.losses);
                     prefer.Judge.sums(&other, j.losses[0..n], j.now, null);
                     for (j.now[0..k]) |x| total += sign * x;
                 }
@@ -769,6 +928,146 @@ pub const Run = struct {
             if (!std.math.isFinite(x[1]) or !pairs and j.way.kto != .kto and x[0][0] == 'M') continue;
             r.say("{{\"type\":\"metric\",\"name\":\"{s}\",\"step\":{d},\"value\":{f}}}", .{ x[0], step, Number{ .x = x[1] } });
             try r.events.add(x[0], step, x[1]);
+        }
+    }
+
+    // ── Rewards ──────────────────────────────────────────────────────────
+
+    /// Answers to the first `n` of `prompts`, `each` to one, which are rows of
+    /// `from`, and what they are worth.
+    fn sample(r: *Run, from: *const rows.Rows, n: usize, each: usize, key: u64) card_model.Error!void {
+        const g = &r.s.grpo.?;
+        for (r.prompts[0..n], r.asked[0..n]) |*p, row| p.* = from.list[row];
+        const ask: @import("answers.sig").Ask = .{ .prompts = r.prompts[0..n], .each = each, .sharp = 1 / g.temperature, .key = key, .words = @min(r.words.sizes.len, r.loaded.model.shape.vocab), .ends = r.ends[0..r.ends_n] };
+        if (r.on_card) try r.answers.write(&r.engine, &ask) else try r.answers.write(&r.loaded.model, &ask);
+        const worth = r.worth[0 .. n * each];
+        @memset(worth, 0);
+        r.by_rule = @splat(0);
+        for (g.rules, r.by_rule[0..g.rules.len]) |*rule, *total| {
+            if (rule.kind == .judge) {
+                try r.askJudge(rule, from, each, worth, total);
+                continue;
+            }
+            for (worth, 0..) |*w, i| {
+                const x = rule.worth(g.from, r.saidIn(from, i), from.right[r.asked[i / each]]) orelse blk: {
+                    r.warnOnce("A pattern took too long for an answer, which gets nothing for it", .{});
+                    break :blk 0;
+                };
+                w.* += rule.weight * x;
+                total.* += x;
+            }
+        }
+    }
+    /// The text of an answer; it stays until the next.
+    fn saidIn(r: *Run, from: *const rows.Rows, i: usize) []const u8 {
+        const before: []const u8 = if (from.opened) "<think>\n" else "";
+        @memcpy(r.reply[0..before.len], before);
+        return r.reply[0 .. before.len + r.words.read(r.answers.of(i), r.reply[before.len..]).len];
+    }
+    fn warnOnce(r: *Run, comptime f: []const u8, args: anytype) void {
+        if (r.warned) return;
+        r.warned = true;
+        r.log("warning", f, args);
+    }
+    /// The studio asks a model for its opinion on each answer.
+    fn askJudge(r: *Run, rule: *const rewards.Rule, from: *const rows.Rows, each: usize, worth: []f64, total: *f64) card_model.Error!void {
+        const some = 12000;
+        var first: usize = 0;
+        while (first < worth.len) : (first += most_judged) {
+            const part = worth[first..@min(worth.len, first + most_judged)];
+            const id = r.judged;
+            r.judged += part.len;
+            for (0..part.len) |k| {
+                const row = r.asked[(first + k) / each];
+                r.say("{{\"type\":\"judge\",\"id\":{d},\"wants\":\"{f}\",\"question\":\"{f}\",\"right\":\"{f}\",\"answer\":\"{f}\"}}", .{ id + k, Escaped{ .text = clip(rule.text, 2000) }, Escaped{ .text = clip(from.asked[row], some) }, Escaped{ .text = clip(from.right[row], some) }, Escaped{ .text = clip(r.saidIn(from, first + k), some) } });
+            }
+            for (part, 0..) |*w, k| {
+                const began = r.studio.now(r.studio.context);
+                const x = while (true) {
+                    if (r.studio.judged(r.studio.context, id + k)) |score| break score;
+                    if (enough(r)) return error.Stopped;
+                    if (r.studio.now(r.studio.context) -| began > judge_ms) break std.math.nan(f64);
+                    r.studio.rest(r.studio.context);
+                };
+                if (!std.math.isFinite(x)) {
+                    r.warnOnce("The judge gave no number for an answer, which gets nothing for it", .{});
+                    continue;
+                }
+                const fair = std.math.clamp(x, 0, 1);
+                w.* += rule.weight * fair;
+                total.* += fair;
+            }
+        }
+    }
+    /// The answers of a step, and the lines to learn from them.
+    fn tryOut(r: *Run, stream: *rows.Stream, room: *const rows.Room, step: u64, joined: usize) card_model.Error!void {
+        const g = &r.s.grpo.?;
+        var n: usize = 0;
+        while (n < r.s.lines / g.each) : (n += 1) {
+            if (stream.next(room) == null) break;
+            r.asked[n] = room.rows[0];
+        }
+        try r.sample(&r.learn, n, g.each, random.keyOf(r.s.seed, &.{ 0xa95e, step }));
+        const all = n * g.each;
+        r.play.begin(r.worth[0..all], r.answers.counts[0..all], @intCast(r.s.lines / r.s.accumulation));
+        var at: usize = 0;
+        for (r.tried.list[0..all], 0..) |*row, i| {
+            const prompt = r.prompts[i / g.each];
+            const answer = r.answers.of(i);
+            const to = r.tried_tokens[at..][0 .. prompt.len + answer.len];
+            @memcpy(to[0..prompt.len], prompt);
+            for (to[prompt.len..], answer) |*o, t| o.* = t | rows.learned;
+            row.* = to;
+            at += to.len;
+        }
+        r.tried_stream = .{ .rows = &r.tried, .order = r.tried_order[0..all], .seed = null, .joined = joined, .limit = all };
+        // An answer now and then, for people.
+        if (all > 0 and (std.math.isPowerOfTwo(step) or step % 50 == 0)) r.log("info", "To \"{s}\" it said \"{s}\", worth {d:.2}", .{ clip(r.learn.asked[r.asked[0]], 200), clip(r.saidIn(&r.learn, 0), 500), r.worth[0] });
+    }
+    fn follow(r: *Run, line: *const model.Line, room: *const rows.Room, how: *model.Learn) card_model.Error!f64 {
+        const j = &r.play;
+        _ = try r.wordLosses(line, r.reference, j.before);
+        j.rows = room.rows[0..line.segments.len];
+        how.judge = j.learns();
+        how.smoothing = 0;
+        return if (r.on_card) r.engine.train(line, how) else r.loaded.model.train(line, how);
+    }
+    /// The rows held out are answered once each; the better, the lower.
+    fn exam(r: *Run, step: u64) card_model.Error!f64 {
+        const n = @min(most_held, r.held.list.len);
+        for (r.asked[0..n], 0..) |*o, i| o.* = @intCast(i);
+        try r.sample(&r.held, n, 1, random.keyOf(r.s.seed, &.{0xe8a3}));
+        var mean: f64 = 0;
+        for (r.worth[0..n]) |x| mean += x / @as(f64, @floatFromInt(n));
+        r.measured("Reward on rows held out", step, mean);
+        return -mean;
+    }
+    fn measured(r: *Run, name: []const u8, step: u64, value: f64) void {
+        r.say("{{\"type\":\"metric\",\"name\":\"{s}\",\"step\":{d},\"value\":{f}}}", .{ name, step, Number{ .x = value } });
+        // A curve less is no reason to end the run.
+        r.events.add(name, step, value) catch {};
+    }
+    fn tell(r: *Run, step: u64, lines: u64) Error!void {
+        const g = &r.s.grpo.?;
+        // The last step of an epoch may have fewer.
+        const all: usize = @intCast(@min(lines, r.tried_stream.limit));
+        const one = 1 / @as(f64, @floatFromInt(@max(1, all)));
+        var worth: f64 = 0;
+        var length: f64 = 0;
+        for (r.worth[0..all], r.answers.counts[0..all]) |x, n| {
+            worth += x * one;
+            length += @as(f64, @floatFromInt(n)) * one;
+        }
+        r.measured("Reward", step, worth);
+        r.measured("Length of the answers", step, length);
+        r.measured("KL", step, r.play.kl / @as(f64, @floatFromInt(@max(1, r.play.words))));
+        if (g.rules.len == 1) return;
+        for (g.rules, 0..) |*rule, i| {
+            var before: usize = 0;
+            for (g.rules[0..i]) |*x| before += @intFromBool(x.kind == rule.kind);
+            var b: [60]u8 = undefined;
+            const name = if (before == 0) rule.kind.name() else std.fmt.bufPrint(&b, "{s} {d}", .{ rule.kind.name(), before + 1 }) catch unreachable;
+            r.measured(name, step, r.by_rule[i] * one);
         }
     }
 
@@ -894,6 +1193,13 @@ pub const Run = struct {
     }
 };
 
+/// The start of a text, up to a whole letter.
+fn clip(text: []const u8, most: usize) []const u8 {
+    if (text.len <= most) return text;
+    var n = most;
+    while (n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
+    return text[0..n];
+}
 /// A text inside the quotes of JSON.
 pub const Escaped = struct {
     text: []const u8,
@@ -931,6 +1237,7 @@ pub fn explain(e: Error) []const u8 {
         error.ConfigBroken, error.WeightsBroken => "The model's files are damaged or not complete",
         error.WeightMissing, error.WeightShape => "The model's files do not fit together",
         error.TooManyWeights => "The model has more parts than this program can hold",
+        error.OtherBase => "This base model does not fit the adapter. Choose the model with which the adapter was trained",
         error.NothingToTrain => "Choose at least one layer to train.",
         error.TokenizerBroken, error.TokenizerUnsupported => "The model's tokenizer cannot be used",
         error.TemplateBroken, error.TemplateUnsupported, error.TemplateTooLong, error.TemplateRefused => "The model's chat template cannot be used",

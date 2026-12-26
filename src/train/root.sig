@@ -30,6 +30,9 @@ test {
     _ = load;
     _ = @import("starts.sig");
     _ = @import("prefer.sig");
+    _ = @import("rewards.sig");
+    _ = @import("reinforce.sig");
+    _ = @import("answers.sig");
     _ = @import("events.sig");
     _ = rows;
     _ = run;

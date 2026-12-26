@@ -10,6 +10,7 @@ const kernels = @import("card_kernels.sig");
 const teams = @import("card_teams.sig");
 const play = @import("card_play.sig");
 const Engine = @import("card_model.sig").Engine;
+const answers = @import("answers.sig");
 const M = @import("matrix.sig").Matrix(f32);
 const Memory = @import("memory.sig").Memory;
 const model = @import("model.sig");
@@ -434,6 +435,40 @@ pub const Bench = struct {
             g.* = if (i % 3 == 0) -1 else @intCast(random.mix(2, i) % 300);
         }
         for (cases) |c| try b.whole(c[0], c[1]);
+        try b.speak();
+    }
+    /// Answers that are written: the processor's words, the same however much
+    /// is remembered and wherever the layers wait.
+    fn speak(b: *Bench) !void {
+        const Own = struct {
+            var made: model_test.Build(f32) = undefined;
+            var engine: Engine = undefined;
+        };
+        var shape = model_test.base;
+        shape.qk_norm = true;
+        Own.made = .{};
+        try Own.made.pool.start(3);
+        defer Own.made.pool.stop();
+        defer Own.made.memory.close();
+        try Own.made.make(.{ .shape = shape, .full = false, .adapter = true, .small = true });
+        const m = &Own.made.m;
+        try m.remember(&Own.made.memory, 24);
+        const states = try b.memory.take(optimizer.State, m.params.len);
+        for (states, m.params) |*s, *p| s.* = try .init(.full, b.memory, p.w.len);
+        var first: ?[42]u32 = null;
+        for ([_]usize{ 1, 3, 1 }, [_]usize{ 0, 0, 3 }, [_]usize{ 19, 19, 60 }) |kept, away, least| {
+            try Own.engine.init(b.memory, m, .{ .most = 24, .kept = kept, .away = away, .ahead = 1, .dropout = false, .states = .full, .answers = .{ .rows = 4, .longest = 13, .least = least, .most = 60 } });
+            const bytes = Own.engine.d.used;
+            const mark = b.d.used;
+            defer b.d.used = mark;
+            try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes }, try b.memory.take(u8, Own.engine.ramBytes()));
+            try Own.engine.push(states);
+            var got: [42]u32 = undefined;
+            // Where two words are almost alike 16 bits may choose the other.
+            try answers.check(b.memory, &Own.engine, m, &got, 1);
+            if (first) |x| try std.testing.expectEqualSlices(u32, &x, &got) else first = got;
+        }
+        if (b.print) std.debug.print("  answers: as on the processor\n", .{});
     }
     fn whole(b: *Bench, name: []const u8, what: model_test.Case) !void {
         var c = what;

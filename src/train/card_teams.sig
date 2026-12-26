@@ -27,7 +27,9 @@ pub const Team = enum {
     queries_back_128,
     keys_back_64,
     keys_back_128,
+    recall,
     words,
+    choose,
     adam8,
 };
 pub fn words(comptime k: Team) usize {
@@ -37,7 +39,7 @@ pub fn words(comptime k: Team) usize {
         .attend_128 => 128 * (128 + 8),
         .queries_back_64, .keys_back_64 => 160 * (64 + 8) + 64,
         .queries_back_128, .keys_back_128 => 160 * (128 + 8) + 64,
-        .words, .adam8 => 16,
+        .recall, .words, .choose, .adam8 => 16,
     };
 }
 pub inline fn body(comptime k: Team, t: u32, group: u32, a: Args, s: Shared) void {
@@ -52,7 +54,9 @@ pub inline fn body(comptime k: Team, t: u32, group: u32, a: Args, s: Shared) voi
         .queries_back_128 => attendBack(.queries, 128, t, group, &a, s),
         .keys_back_64 => attendBack(.keys, 64, t, group, &a, s),
         .keys_back_128 => attendBack(.keys, 128, t, group, &a, s),
+        .recall => recall(t, group, &a, s),
         .words => wordLoss(t, group, &a, s),
+        .choose => choose(t, group, &a, s),
         .adam8 => adam8(t, group, &a, s),
     }
 }
@@ -523,6 +527,63 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
     }
 }
 
+/// A block for one new token and head: it looks at the tokens before it that
+/// are remembered, in two runs of places, and at itself, the last of them.
+/// p: q [head][token][lanes], k, v [head][place][lanes] in bf16, out f32
+/// [token][head][size], runs [token]{first, count, first, count}, room for
+/// the scores of each block.
+/// n: tokens, heads, heads that share a head of keys, size of a head, lanes,
+/// places, scores of a block. f0: factor of the scores.
+inline fn recall(t: u32, group: u32, a: *const Args, s: Shared) void {
+    const Four = @Vector(4, u16);
+    const lanes = a.n[4];
+    const token = group % a.n[0];
+    const head = group / a.n[0];
+    const runs = at([4]u32, a.p[4])[token];
+    const count = runs[1] + runs[3];
+    const from = 2 * @as(u64, head / a.n[2]) * a.n[5] * lanes;
+    const score = at(f32, a.p[5] + 4 * @as(u64, group) * a.n[6]);
+    const q = at(Four, a.p[0] + 2 * (@as(u64, head) * a.n[0] + token) * lanes);
+    var most: f32 = low;
+    var i = t;
+    while (i < count) : (i += threads) {
+        const k = at(Four, a.p[1] + from + 2 * @as(u64, placeOf(runs, i)) * lanes);
+        var x: f32 = 0;
+        for (0..a.n[3] / 4) |l| {
+            const one = q[l];
+            const two = k[l];
+            inline for (range(4)) |j| x += kernels.fromBrain(one[j]) * kernels.fromBrain(two[j]);
+        }
+        x *= a.f[0];
+        score[i] = x;
+        most = @max(most, x);
+    }
+    most = together(.most, most, t, s, 0);
+    var sum: f32 = 0;
+    i = t;
+    while (i < count) : (i += threads) {
+        const x = kernels.exp(score[i] - most);
+        score[i] = x;
+        sum += x;
+    }
+    sum = together(.sum, sum, t, s, 0);
+    if (t >= a.n[3]) return;
+    const v = at(u16, a.p[2] + from) + t;
+    var out: f32 = 0;
+    i = 0;
+    // Several at a time are on their way from the memory.
+    while (i + 8 <= count) : (i += 8) {
+        var x: [8]f32 = undefined;
+        inline for (range(8)) |j| x[j] = score[i + j] * kernels.fromBrain(v[@as(u64, placeOf(runs, i + j)) * lanes]);
+        inline for (range(8)) |j| out += x[j];
+    }
+    while (i < count) : (i += 1) out += score[i] * kernels.fromBrain(v[@as(u64, placeOf(runs, i)) * lanes]);
+    at(f32, a.p[3])[(@as(u64, token) * a.n[1] + head) * a.n[3] + t] = out / sum;
+}
+inline fn placeOf(runs: [4]u32, i: u32) u32 {
+    return if (i < runs[1]) runs[0] + i else runs[2] + (i - runs[1]);
+}
+
 // ── The loss ────────────────────────────────────────────────────────────────
 
 /// A block for each row of scores: its loss, and the pull on the scores.
@@ -575,6 +636,29 @@ inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
         };
         to[k / 4] = d;
     }
+}
+
+/// A block for each row of scores: a word drawn by its chance.
+/// p: scores (f32), key of each row (two halves), the words. n: words, line.
+/// f0: one over the temperature.
+inline fn choose(t: u32, group: u32, a: *const Args, s: Shared) void {
+    const x = at(f32, a.p[0] + 4 * @as(u64, group) * a.n[1]);
+    const halves = at([2]u32, a.p[1])[group];
+    const key = kernels.whole(halves[0], halves[1]);
+    var best: f32 = low;
+    var word: u32 = 0;
+    var k = t;
+    while (k < a.n[0]) : (k += threads) {
+        const y = x[k] * a.f[0] + kernels.luck(key, k);
+        if (y > best) {
+            best = y;
+            word = k;
+        }
+    }
+    const top = together(.most, best, t, s, 0);
+    // Of equal ones the first.
+    const first = together(.most, if (best == top) -@as(f32, @floatFromInt(word)) else low, t, s, 0);
+    if (t == 0) at(u32, a.p[2])[group] = @intFromFloat(-first);
 }
 
 // ── The optimizer in 8 bits ─────────────────────────────────────────────────
