@@ -8,7 +8,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 20, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 1024, .catalog_objects = 96, .object_text_bytes = 600, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .relations = 8, .subqueries = 32, .ctes = 8, .routines = 16, .triggers = 12, .rules = 4, .routine_depth = 16, .nested_statements = 8, .work_rows = 256, .schemas = 6 });
+const DB = sql.Database(.{ .tables = 16, .columns = 20, .rows_per_table = 32, .tx_writes = 128, .name_bytes = 63, .text_bytes = 1024, .catalog_objects = 96, .object_text_bytes = 600, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 1024, .relations = 8, .subqueries = 32, .ctes = 8, .routines = 16, .triggers = 12, .rules = 4, .routine_depth = 16, .nested_statements = 8, .work_rows = 256, .schemas = 6 });
 
 const trace = false;
 var assertions: usize = 0;

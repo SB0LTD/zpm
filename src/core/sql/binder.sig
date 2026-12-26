@@ -2094,17 +2094,6 @@ pub fn Binder(comptime config: types.Config) type {
             /// planner lane), or none: the item is the one row with that
             /// key, read through the primary key instead of a scan.
             key: u16 = none,
-            /// On the first item only: an expression over the second item
-            /// equal to this table's primary key (reverseProbe, planner
-            /// lane), or none. The executor may then drive the first join
-            /// from the second item when that table is much the smaller.
-            reverse: u16 = none,
-            /// On the first item of a block of two items: the same
-            /// expression, also when the second item is LEFT JOINed and
-            /// the conjunct stands in its ON (reverseProbe, planner lane).
-            /// A grouped block may then fold its join's rows into their
-            /// groups while it reads the second table (Exec.foldGroup).
-            fold: u16 = none,
             /// A column of an earlier item equal to the first key element of
             /// ordered index `probe_index` of this table (B11 wave 5; only
             /// without a primary-key `probe`): the nested loop walks the
@@ -2242,7 +2231,7 @@ pub fn Binder(comptime config: types.Config) type {
 
             windows:[config.block_windows]Window=undefined,window_count:usize=0,
             /// The windows' keys, each window's contiguous.
-            window_partition:[config.block_window_keys]u16=undefined,window_partition_len:usize=0,
+            window_partition:[config.block_window_keys]u16=undefined,window_partition_len:u32=0,
             window_order:[config.block_window_keys]SortKey=undefined,window_order_len:usize=0,
             window_late:[]bool=&.{},
             window_origins:[]u16=&.{},
@@ -2252,6 +2241,17 @@ pub fn Binder(comptime config: types.Config) type {
             right: u16 = none,
             sources: [config.relations]Source = undefined,
             source_count: usize = 0,
+            /// An expression over the second item equal to the first item's
+            /// primary key (reverseProbe, planner
+            /// lane), or none. The executor may then drive the first join
+            /// from the second item when that table is much the smaller.
+            reverse: u16 = none,
+            /// In a block of two items: the same
+            /// expression, also when the second item is LEFT JOINed and
+            /// the conjunct stands in its ON (reverseProbe, planner lane).
+            /// A grouped block may then fold its join's rows into their
+            /// groups while it reads the second table (Exec.foldGroup).
+            fold: u16 = none,
             where: u16 = none,
             grouped: bool = false,
             rollup:bool=false,
@@ -2274,7 +2274,7 @@ pub fn Binder(comptime config: types.Config) type {
             /// target: they run in lockstep, as PostgreSQL 10's ProjectSet,
             /// and exhausted ones yield NULL (B11 wave 5, composite lane).
             set_calls: []u16 = &.{},
-            set_call_count: usize = 0,
+            set_call_count: u32 = 0,
             count: usize = 0,
             width: usize = 0,
             names: []V.Name = &.{},
@@ -2289,7 +2289,7 @@ pub fn Binder(comptime config: types.Config) type {
             order_count: usize = 0,
             distinct: Distinct = .none,
             distinct_on: [config.list_keys]u16 = undefined,
-            distinct_on_count: usize = 0,
+            distinct_on_count: u32 = 0,
             limit: u64 = 0xffffffffffffffff,
             offset: u64 = 0,
             /// References a column of an enclosing block (re-run per row).
@@ -2324,7 +2324,7 @@ pub fn Binder(comptime config: types.Config) type {
             with_ties: bool = false,
             ties_limit: u64 = 0xffffffffffffffff,
             tie_keys: [config.list_keys]SortKey = undefined,
-            tie_key_count: usize = 0,
+            tie_key_count: u32 = 0,
             /// Row locking in the general engine (B12 wave 7, ddl-compat;
             /// PostgreSQL LockRows): per FROM item, the strength this plan
             /// locks its rows with (none: not locked here) and the wait
@@ -20420,8 +20420,10 @@ pub fn Binder(comptime config: types.Config) type {
             // The table's access paths do not read a derived relation.
             source.key = none;
             source.probe = none;
-            source.reverse = none;
-            source.fold = none;
+            if (relation == 0) {
+                plans.items[s.plan].reverse = none;
+                plans.items[s.plan].fold = none;
+            }
             source.index_probe = none;
             source.probe_index = no_index;
             source.index = .{};
@@ -21970,7 +21972,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.ties_limit = p.limit;
             p.limit = 0xffffffffffffffff;
             for (keys, 0..) |key, index| p.tie_keys[index] = key;
-            p.tie_key_count = keys.len;
+            p.tie_key_count = @intCast(keys.len);
         }
 
         /// Whether expression `id` reads a column `level` query levels up.
@@ -25243,8 +25245,8 @@ pub fn Binder(comptime config: types.Config) type {
             s.sample_seed = seed;
             s.index = .{};
             s.key = none;
-            s.reverse = none;
-            s.fold = none;
+            p.reverse = none;
+            p.fold = none;
         }
 
         /// `SELECT *` over one relation as a plan of its own.
@@ -25920,8 +25922,8 @@ pub fn Binder(comptime config: types.Config) type {
                 } else at += 1;
             }
             source.* = .{ .plan = wrapper, .join = source.join, .on = source.on };
-            p.sources[0].reverse = none;
-            p.sources[0].fold = none;
+            p.reverse = none;
+            p.fold = none;
             try placeQuals(context, wrapper, &kept);
         }
 
@@ -26676,8 +26678,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.sample_method != 0 or source.lateral) continue;
                 if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
             };
-            p.sources[0].reverse = reverseProbe(context, p, false);
-            p.sources[0].fold = if (p.source_count != 2) none else if (p.sources[0].reverse != none) p.sources[0].reverse else reverseProbe(context, p, true);
+            p.reverse = reverseProbe(context, p, false);
+            p.fold = if (p.source_count != 2) none else if (p.reverse != none) p.reverse else reverseProbe(context, p, true);
             if (q.having != none) {
                 scope.windows=false;
                 scope.clause = .having;
@@ -27279,7 +27281,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if(p.window_count==p.windows.len) return over(context,.windows,error.StatementTooComplex);
                 if(partition_count>p.window_partition.len-p.window_partition_len or order_count>p.window_order.len-p.window_order_len) return over(context,.window_keys,error.StatementTooComplex);
                 win.partition_start=@intCast(p.window_partition_len);win.partition_count=partition_count;
-                @memcpy(p.window_partition[p.window_partition_len..][0..partition_count],partition[0..partition_count]);p.window_partition_len+=partition_count;
+                @memcpy(p.window_partition[p.window_partition_len..][0..partition_count],partition[0..partition_count]);p.window_partition_len+=@intCast(partition_count);
                 win.order_start=@intCast(p.window_order_len);win.order_count=order_count;
                 @memcpy(p.window_order[p.window_order_len..][0..order_count],order[0..order_count]);p.window_order_len+=order_count;
                 const next=n.next;const ty=n.ty;

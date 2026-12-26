@@ -19,7 +19,7 @@ const pg = @import("postgres");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 2048, .catalog_objects = 96, .object_text_bytes = 256,
-    .work_rows = 1024, .result_rows = 64 });
+    .tx_writes = 128, .work_rows = 1024, .result_rows = 64 });
 const Store = @import("db_store").Store(DB);
 const Session = pg.Session(Store.Connection);
 

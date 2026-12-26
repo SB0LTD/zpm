@@ -477,10 +477,13 @@ fn alterTypeTransactions() !void {
 
 // ---- crafted op 105 records ---------------------------------------------------
 
-/// The rows of a rewrite end where the row type's history begins (an
-/// object_create of kind row_history, round 22).
+/// The rows of a rewrite end where the table's settings begin (its new file
+/// number, op table_options with the table's OID), or the row type's history
+/// (an object_create of kind row_history); round 22.
 fn rowsEnd(bytes: []const u8) usize {
-    return std.mem.lastIndexOf(u8, bytes, &.{ 70, 171 }) orelse bytes.len;
+    var settings: [5]u8 = .{ 157, 0, 0, 0, 0 };
+    @memcpy(settings[1..], bytes[9..13]); // after the 8-byte header: op 105, OID
+    return std.mem.lastIndexOf(u8, bytes, &settings) orelse std.mem.lastIndexOf(u8, bytes, &.{ 70, 171 }) orelse bytes.len;
 }
 
 fn craftedRewrites() !void {

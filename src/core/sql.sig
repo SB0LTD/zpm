@@ -42434,7 +42434,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_class.relfilenode of a table with storage and these settings.
-        fn tableFileNumber(oid: u32, settings: []const u8) u32 {
+        pub fn tableFileNumber(oid: u32, settings: []const u8) u32 {
             const digits = rel_settings.find(settings, rel_settings.file_number_key) orelse return oid;
             return std.fmt.parseInt(u32, digits, 10) catch oid;
         }
@@ -49087,9 +49087,6 @@ pub fn Database(comptime config: Config) type {
                 const version = rewriteVersion(table, row, slot, epoch, cid) orelse continue;
                 try C.encodeRewriteRow(writer, table.rows[row].rowid, S.versionValues(table, version, &row_scratch));
             }
-            // Replay of the definition starts without settings, as an ALTER
-            // that rewrites nothing does (encodeAlter).
-            try C.encodeViewOptions(writer, table, self.rel_options.find(table.oid));
         }
 
         /// The version of row `row` a rewrite at command `cid` of the

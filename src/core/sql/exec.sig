@@ -3487,7 +3487,7 @@ pub fn Exec(comptime config: types.Config) type {
             const reverse_ratio: u64 = 64;
 
             /// A join of the first two items that the binder found
-            /// reversible (Source.reverse) may be driven from the second
+            /// reversible (Plan.reverse) may be driven from the second
             /// item when that table has at most an eighth of the first
             /// table's row slots. Not when the first item has a cheaper
             /// path of its own (a key, an index), nor for a block that runs
@@ -3495,7 +3495,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn reverseCandidate(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
                 if (p.source_count < 2 or p.general_join) return false;
                 const first = &p.sources[0];
-                if (first.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
+                if (p.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
                 const big = &self.tables[first.table orelse return false];
                 const small = &self.tables[p.sources[1].table orelse return false];
                 if (indexedSource(big, first)) return false;
@@ -3553,7 +3553,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const handle = self.work.refs[kept + index];
                     ctx.tuple[0] = null;
                     ctx.tuple[1] = self.rowOf(second, handle, tuple_rows.get(1));
-                    const key = try E.eval(&ctx, first.reverse);
+                    const key = try E.eval(&ctx, p.reverse);
                     if (key == .null_value) continue;
                     self.work.stream_stats.probes += 1;
                     const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
@@ -3794,7 +3794,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Whether the join of grouped block `p` may be folded from its
             /// second table (foldGroup): two base tables joined on the
-            /// first one's primary key (binder Source.fold), neither read
+            /// first one's primary key (binder Plan.fold), neither read
             /// through a key or an index, keys of types whose equal values
             /// are the same value, and aggregates whose result does not
             /// depend on the order of their inputs: counts, integer and
@@ -3804,7 +3804,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (self.work.written_only or p.source_count != 2 or p.general_join or p.correlated or !self.hashGroupable(p)) return false;
                 const first = &p.sources[0];
                 const second = &p.sources[1];
-                if (first.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
+                if (p.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
                 const kept = &self.tables[first.table orelse return false];
                 const read = &self.tables[second.table orelse return false];
                 if (indexedSource(kept, first) or indexedSource(read, second)) return false;
@@ -3866,7 +3866,7 @@ pub fn Exec(comptime config: types.Config) type {
                         ctx.tuple[0] = null;
                         ctx.tuple[1] = self.rowOf(second, version, tuple_rows.get(1));
                         ctx.row = null;
-                        const key = try E.eval(&ctx, first.fold);
+                        const key = try E.eval(&ctx, p.fold);
                         if (key == .null_value) continue;
                         self.work.stream_stats.dimension_probes += 1;
                         const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
