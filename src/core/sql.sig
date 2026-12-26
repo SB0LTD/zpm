@@ -41301,6 +41301,8 @@ pub fn Database(comptime config: Config) type {
                 defer self.seq_snap = saved_lookup;
                 self.seq_snap = self.ownWritesSnapshot(slot, snap);
                 try B.validateGenerated(&generated_context, index);
+                const own_context = self.bindContext(source, .standard, self.seq_snap);
+                try B.validateOwnRowDefaults(&own_context, index);
                 try B.validateConstraints(&generated_context, index);
             }
             {
@@ -41370,7 +41372,7 @@ pub fn Database(comptime config: Config) type {
                         break :blk &parent_cells;
                     };
                     var key: [S.partition_keys]Cell = undefined;
-                    const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                    const n = try self.partitionValues(parent, cells, &key, snap);
                     const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                     if (S.partitionContains(bound, key[0..n], hash))
                         return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
@@ -43567,7 +43569,7 @@ pub fn Database(comptime config: Config) type {
                             break :blk &parent_cells;
                         };
                         var key: [S.partition_keys]Cell = undefined;
-                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        const n = try self.partitionValues(parent, cells, &key, snap);
                         const hash: ?u64 = if (parent.partition.strategy == .hash) try self.partitionKeyHash(&parent.partition, key[0..n]) else null;
                         if (S.partitionContains(&table.partition, key[0..n], hash))
                             return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{other.name.slice()}).raise();
@@ -43594,7 +43596,7 @@ pub fn Database(comptime config: Config) type {
                             break :blk &parent_cells;
                         };
                         var key: [S.partition_keys]Cell = undefined;
-                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        const n = try self.partitionValues(parent, cells, &key, snap);
                         self.partitionKeyFits(index, key[0..n], snap) catch |err| {
                             if (err != error.CheckViolation) return err;
                             return self.raiseWith(error.CheckViolation).message("partition constraint of relation \"{s}\" is violated by some row", .{part.name.slice()}).raise();
@@ -46678,7 +46680,7 @@ pub fn Database(comptime config: Config) type {
                     row = &mapped;
                 } else row = cells;
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&parent.partition, row, &key);
+                const n = try self.partitionValues(parent, row, &key, snap);
                 const hash: ?u64 = if (parent.partition.strategy == .hash) ((try self.partitionKeyHash(&parent.partition, key[0..n])) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
@@ -46694,6 +46696,45 @@ pub fn Database(comptime config: Config) type {
                 try self.lockTable(slot, current, .row_exclusive);
             }
             return current;
+        }
+
+        /// The partition key's values of a row of partitioned table
+        /// `parent` (FormPartitionKeyDatum), in its own column numbering.
+        fn partitionValues(self: *const Self, parent: *const S.Table, cells: []const Cell, key: *[S.partition_keys]Cell, snap: Snapshot) Error!usize {
+            const partition = &parent.partition;
+            if (partition.expressions.len == 0 or partition.program.ready()) return S.partitionKeyValues(partition, cells, key);
+            return @constCast(self).partitionExpressions(parent, cells, key, snap);
+        }
+
+        /// partitionValues when an element is more than the routing program
+        /// evaluates (a row value, a function call): its expression is
+        /// bound in the statement's pool, as a partition's own CHECK is.
+        noinline fn partitionExpressions(self: *Self, parent: *const S.Table, cells: []const Cell, key: *[S.partition_keys]Cell, snap: Snapshot) Error!usize {
+            const partition = &parent.partition;
+            const index = for (self.tables[0..], 0..) |*table, position| {
+                if (table == parent) break position;
+            } else return error.InternalError;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var context = self.bindContext(partition.expressions.slice(), .standard, snap);
+            context.variables = null;
+            var sources: [S.partition_keys][]const u8 = undefined;
+            var roots: [S.partition_keys]u16 = undefined;
+            var key_types: [S.partition_keys]ast.Type = undefined;
+            _ = try B.bindPartitionKeyExpressions(&context, index, partition, &sources, &roots, &key_types);
+            var element: usize = 0;
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (column != S.expression_key) {
+                    key[position] = cells[column];
+                    continue;
+                }
+                var ctx = self.evalContext(sources[element]);
+                ctx.row = cells.ptr;
+                key[position] = try E.eval(&ctx, roots[element]);
+                element += 1;
+            }
+            return partition.key_count;
         }
 
         /// ExecFindPartition's 23514: `no partition of relation "p" found
@@ -46770,7 +46811,7 @@ pub fn Database(comptime config: Config) type {
                     row = &mapped;
                 }
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&parent.partition, row, &key);
+                const n = try self.partitionValues(parent, row, &key, snap);
                 try self.partitionKeyFits(current, key[0..n], snap);
                 current = parent_slot;
             }
@@ -69124,8 +69165,8 @@ pub fn Database(comptime config: Config) type {
                     ordinal += 1;
                 }
                 // A key the routing program cannot evaluate (a function
-                // call, a row value) still defines the table: routing a row
-                // through it is 0A000 (S.partitionKeyValues), as on replay.
+                // call, a row value) is bound again when a row is routed
+                // through it (partitionExpressions).
                 _ = S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program);
                 changed = true;
             }

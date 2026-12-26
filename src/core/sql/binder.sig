@@ -28316,6 +28316,35 @@ pub fn Binder(comptime config: types.Config) type {
             try validateDiscardedRows(context);
         }
 
+        /// Whether a DEFAULT's text casts to the row type of the table named
+        /// `table` that CREATE TABLE is about to make in `namespace` (no
+        /// other type goes by the name).
+        fn namesOwnRow(context: *const Context, text: []const u8, table: []const u8, namespace: u32) Error!bool {
+            if (context.dialect != .postgres or std.ascii.findIgnoreCase(text, table) == null) return false;
+            var sub = context.*;
+            sub.source = text;
+            const start = context.pool.len;
+            _ = try P.parseExpression(text, context.pool);
+            for (start..context.pool.len) |id| {
+                const n = context.node(@intCast(id));
+                if (n.kind != .cast or n.cast_type != .unknown or n.name.len == 0 or !std.mem.eql(u8, toName(&sub, n.name).slice(), table)) continue;
+                if (n.qualifier.len != 0 and try qualifierNamespace(&sub, n.qualifier) != namespace) continue;
+                if (try compositeNamed(&sub, n.name, n.qualifier) == null) return true;
+            }
+            return false;
+        }
+
+        /// The DEFAULTs CREATE TABLE left until the table's own row type
+        /// existed (AddRelationNewConstraints runs after
+        /// heap_create_with_catalog); `context` sees the new table.
+        pub fn validateOwnRowDefaults(context: *const Context, index: usize) Error!void {
+            const entry = &context.tables[index];
+            for (entry.columns[0..entry.column_count]) |*column| {
+                if (column.default_kind != .default or column.inherited or std.ascii.findIgnoreCase(column.expression.slice(), entry.name.slice()) == null) continue;
+                _ = try bindExpressionText(context, column, null, -1);
+            }
+        }
+
         fn plainTableDefinition(pool: *const Ast.Pool, create: *const Ast.CreateTable) bool {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
@@ -28664,8 +28693,12 @@ pub fn Binder(comptime config: types.Config) type {
                                 out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                                 out.sequence_count += 1;
                             },
-                            // Type-checked now; evaluated per row.
-                            .default => _ = try bindExpressionText(context, &column, null, -1),
+                            // Type-checked now; evaluated per row. One that
+                            // names this table's own row type waits for it
+                            // (validateOwnRowDefaults).
+                            .default => if (!try namesOwnRow(context, column.expression.slice(), table_name.slice(), namespace)) {
+                                _ = try bindExpressionText(context, &column, null, -1);
+                            },
                             else => {},
                         }
                         out.columns[index] = column;

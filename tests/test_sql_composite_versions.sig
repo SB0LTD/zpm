@@ -355,6 +355,150 @@ fn reset(comptime name: []const u8) !void {
     db.publishCommit(slot);
 }
 
+/// Round 23 (ranges lane): empty databases for a group of cases.
+fn fresh() void {
+    db = .{};
+    replica = .{};
+}
+
+/// CREATE TYPE ... AS RANGE over a table's row type, a composite type and
+/// arrays of them, and domains over arrays of a table's row type.
+fn rangesOverRows() !void {
+    fresh();
+    try run("CREATE TABLE rr(a text, b int)");
+    try run("CREATE TYPE rrange AS RANGE (SUBTYPE = rr)");
+    try run("CREATE TABLE hold(k int, r rrange, m rmultirange)");
+    try run("INSERT INTO hold VALUES (1, rrange('(a,1)', '(b,2)'), rmultirange(rrange('(a,1)', '(b,2)'), rrange('(c,3)', '(d,4)')))");
+    try both("SELECT r, lower(r), upper(r), (lower(r)).a FROM hold", "[\"(a,1)\",\"(b,2)\")|(a,1)|(b,2)|a");
+    try both("SELECT m FROM hold", "{[\"(a,1)\",\"(b,2)\"),[\"(c,3)\",\"(d,4)\")}");
+    try both("SELECT r @> '(a,5)'::rr, r @> ROW('c',0)::rr, r = '[\"(a,1)\",\"(b,2)\")'::rrange FROM hold", "t|f|t");
+    try both("SELECT pg_typeof(r)::text, pg_typeof(m)::text, pg_typeof(lower(r))::text FROM hold", "rrange|rmultirange|rr");
+    try fails("SELECT rrange('(b,1)', '(a,1)')", "22000", "range lower bound must be less than or equal to range upper bound");
+    try fails("ALTER TABLE rr ALTER COLUMN b TYPE bigint", "0A000", "cannot alter table \"rr\" because column \"hold.r\" uses its row type");
+    try fails("ALTER TABLE rr ADD COLUMN c rrange", "42P16", "composite type rr cannot be made a member of itself");
+    try fails("DROP TABLE rr", "2BP01", "cannot drop table rr because other objects depend on it");
+    try run("DROP TABLE hold");
+    try fails("DROP TABLE rr", "2BP01", "cannot drop table rr because other objects depend on it");
+    try same("detail", db.messages.text(.detail), "type rrange depends on type rr");
+    try run("DROP TABLE rr CASCADE");
+    try both("SELECT count(*) FROM pg_type WHERE typname IN ('rrange', 'rmultirange', 'rr')", "0");
+
+    // rowtypes_alter: ranges whose bounds were formed before an ALTER.
+    fresh();
+    try expect("CREATE TABLE rta_tab (a text, b bytea)", "");
+    try expect("CREATE TYPE rta_range AS RANGE (SUBTYPE = rta_tab)", "");
+    try expect("SELECT rta_range('(aaa,\\\\x46)', '(bbb,\\\\x46)')", "[\"(aaa,\"\"\\\\\\\\x46\"\")\",\"(bbb,\"\"\\\\\\\\x46\"\")\")");
+    try fails("DO $$ DECLARE v rta_range; BEGIN v := rta_range(ROW('aaa', '\\x46'::bytea)::rta_tab, ROW('bbb', '\\x46'::bytea)::rta_tab); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try fails("DO $$ DECLARE v rta_multirange; BEGIN v := rta_multirange(rta_range(ROW('aaa', '\\x46'::bytea)::rta_tab, ROW('bbb', '\\x46'::bytea)::rta_tab)); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try expect("DROP TYPE rta_range", "");
+    try expect("CREATE TYPE rta_range AS RANGE (SUBTYPE = rta_tab[])", "");
+    try expect("SELECT rta_range(ARRAY[ROW('a', NULL)::rta_tab], ARRAY[ROW('b', NULL)::rta_tab])", "[\"{\"\"(a,)\"\"}\",\"{\"\"(b,)\"\"}\")");
+    try fails("DO $$ DECLARE v rta_range; BEGIN v := rta_range(ARRAY[ROW('aaa', '\\x46'::bytea)::rta_tab], ARRAY[ROW('bbb', '\\x46'::bytea)::rta_tab]); ALTER TABLE rta_tab ALTER COLUMN b TYPE text; RAISE NOTICE 'v: %', v; END $$", "22P07", altered);
+    try expect("DROP TYPE rta_range", "");
+    try expect("DROP TABLE rta_tab", "");
+
+    // The same over a composite type and its array.
+    fresh();
+    try run("CREATE TYPE pt AS (x int, y int)");
+    try run("CREATE TYPE ptrange AS RANGE (SUBTYPE = pt)");
+    try run("CREATE TYPE ptsrange AS RANGE (SUBTYPE = pt[])");
+    try run("CREATE TABLE p(r ptrange, s ptsrange)");
+    try run("INSERT INTO p VALUES (ptrange(ROW(1,2), ROW(3,4)), ptsrange(ARRAY[ROW(1,2)::pt], ARRAY[ROW(3,4)::pt]))");
+    try both("SELECT r, s, (upper(s))[1] FROM p", "[\"(1,2)\",\"(3,4)\")|[\"{\"\"(1,2)\"\"}\",\"{\"\"(3,4)\"\"}\")|(3,4)");
+    try run("DROP TABLE p");
+    try run("DROP TYPE pt CASCADE");
+    try both("SELECT count(*) FROM pg_range WHERE rngtypid >= 16384", "0");
+
+    // alter_table: a domain over an array of the table's row type.
+    fresh();
+    try run("CREATE TABLE recur1 (f1 int)");
+    try run("CREATE DOMAIN array_of_recur1 AS recur1[]");
+    try fails("ALTER TABLE recur1 ADD COLUMN f2 array_of_recur1", "42P16", "composite type recur1 cannot be made a member of itself");
+    try run("CREATE TABLE holder(v array_of_recur1)");
+    try run("INSERT INTO holder VALUES (ARRAY[ROW(5)::recur1])");
+    try both("SELECT v, (v[1]).f1 FROM holder", "{(5)}|5");
+    try run("DROP TABLE holder");
+    try fails("DROP TABLE recur1", "2BP01", "cannot drop table recur1 because other objects depend on it");
+    try run("DROP TABLE recur1 CASCADE");
+    try both("SELECT count(*) FROM pg_type WHERE typname = 'array_of_recur1'", "0");
+    try expect("CREATE TEMP TABLE recur1 (f1 int)", "");
+    try expect("CREATE DOMAIN array_of_recur1 AS recur1[]", "");
+    try fails("ALTER TABLE recur1 ADD COLUMN f2 array_of_recur1", "42P16", "composite type recur1 cannot be made a member of itself");
+}
+
+/// Constants of a table's own row type in its partition key, its
+/// partitions' bounds and its column defaults (attribute_version).
+fn ownRows() !void {
+    fresh();
+    try run("CREATE TABLE rowself_tbl (a int, b int, k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN '(1,2,0)'::rowself_tbl ELSE '(3,4,0)'::rowself_tbl END))");
+    try run("CREATE TABLE rowself_tbl_1 PARTITION OF rowself_tbl FOR VALUES IN ('(1,2,0)')");
+    try run("CREATE TABLE rowself_tbl_2 PARTITION OF rowself_tbl FOR VALUES IN ('(3,4,0)')");
+    try run("INSERT INTO rowself_tbl VALUES (7, 8, 1), (9, 10, -1)");
+    try both("SELECT tableoid::regclass::text, * FROM rowself_tbl ORDER BY a", "rowself_tbl_1|7|8|1;rowself_tbl_2|9|10|-1");
+    try fails("INSERT INTO rowself_tbl_1 VALUES (1, 1, -1)", "23514", "new row for relation \"rowself_tbl_1\" violates partition constraint");
+    try run("UPDATE rowself_tbl SET k = -5 WHERE a = 7");
+    try both("SELECT tableoid::regclass::text, * FROM rowself_tbl ORDER BY a", "rowself_tbl_2|7|8|-5;rowself_tbl_2|9|10|-1");
+    try run("DROP TABLE rowself_tbl");
+    // create_table: the row itself is the key.
+    for ([_][]const u8{ "row(a, b)::partitioned", "partitioned" }) |key| {
+        var text: [128]u8 = undefined;
+        try run(try std.fmt.bufPrint(&text, "CREATE TABLE partitioned (a int, b int) PARTITION BY LIST (({s}))", .{key}));
+        try run("CREATE TABLE partitioned1 PARTITION OF partitioned FOR VALUES IN ('(1,2)')");
+        try run("INSERT INTO partitioned VALUES (1, 2)");
+        try both("SELECT tableoid::regclass::text, * FROM partitioned", "partitioned1|1|2");
+        try fails("INSERT INTO partitioned VALUES (2, 4)", "23514", "no partition of relation \"partitioned\" found for row");
+        try run("CREATE TABLE partitioned_d PARTITION OF partitioned DEFAULT");
+        try run("INSERT INTO partitioned VALUES (2, 4)");
+        try fails("CREATE TABLE partitioned2 PARTITION OF partitioned FOR VALUES IN ('(2,4)')", "23514", "updated partition constraint for default partition \"partitioned_d\" would be violated by some row");
+        try run("DROP TABLE partitioned");
+    }
+    try run("CREATE TABLE rowself_def (a int, b int DEFAULT ('(5,6)'::rowself_def).a)");
+    try run("INSERT INTO rowself_def (a) VALUES (1)");
+    try both("SELECT * FROM rowself_def", "1|5");
+    try fails("CREATE TABLE rowself_bad (a int, b int DEFAULT ('(x,6)'::rowself_bad).a)", "22P02", "invalid input syntax for type integer: \"x\"");
+}
+
+/// record_send, pg_column_compression, comparisons of unlike composite
+/// types and prepared statements over user types (rowtypes_alter).
+fn sentAndPrepared() !void {
+    fresh();
+    try expect("CREATE TYPE st AS (a int, b text)", "");
+    try expect("SELECT record_send(ROW(1, 'x')::st)", "\\x0000000200000017000000040000000100000019" ++ "0000000178");
+    try expect("SELECT record_send(ROW(NULL, 'x')::st)", "\\x0000000200000017ffffffff00000019" ++ "0000000178");
+    try expect("SELECT pg_column_compression('short'::text) IS NULL", "t");
+    try expect("CREATE TYPE rta_type AS (b bytea)", "");
+    try expect("CREATE FUNCTION rta_func() RETURNS rta_type LANGUAGE plpgsql AS $$ DECLARE r rta_type; BEGIN SELECT '\\x46'::bytea INTO r.b; ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text; RETURN r; END $$", "");
+    try fails("SELECT r, record_send(r) FROM (SELECT rta_func() AS r OFFSET 0) s", "22P07", altered);
+
+    // An indexed composite column against a parameter of another type.
+    try expect("CREATE TYPE rta_key AS (b text)", "");
+    try expect("CREATE FUNCTION rta_alter(int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text; RETURN true; END $$", "");
+    try expect("CREATE DOMAIN rta_dom AS integer CHECK (rta_alter(VALUE))", "");
+    try expect("CREATE TABLE rta_tab (k rta_key, gate integer)", "");
+    try expect("CREATE INDEX ON rta_tab (k, gate)", "");
+    try expect("PREPARE rta_plain(text) AS SELECT 1 FROM rta_tab WHERE k = $1::rta_type", "");
+    try expect("EXECUTE rta_plain('(\\\\x46)')", "");
+    try expect("INSERT INTO rta_tab VALUES (ROW(convert_from('\\x46', 'UTF8')), 1)", "");
+    try fails("EXECUTE rta_plain('(\\\\x46)')", "42804", "cannot compare dissimilar column types text and bytea at record column 1");
+    try expect("PREPARE rta_stmt(text, integer) AS SELECT 1 FROM rta_tab WHERE k = $1::rta_type AND gate = $2::rta_dom", "");
+    try fails("EXECUTE rta_stmt('(\\\\x46)', 1)", "22P07", altered);
+    try expect("DEALLOCATE rta_stmt", "");
+    try expect("DEALLOCATE rta_plain", "");
+
+    // Parameters of a composite and of an enum type.
+    try expect("CREATE TABLE par(id int)", "");
+    try expect("INSERT INTO par SELECT generate_series(1, 3)", "");
+    try expect("PREPARE low(rta_key) AS SELECT min($1::text || id) FROM par", "");
+    try expect("SELECT parameter_types::text FROM pg_prepared_statements WHERE name = 'low'", "{rta_key}");
+    try expect("EXECUTE low('(v)')", "(v)1");
+    try expect("EXECUTE low(NULL)", "NULL");
+    try expect("DEALLOCATE low", "");
+    try expect("CREATE TYPE mood AS ENUM ('sad', 'ok')", "");
+    try expect("PREPARE em(mood) AS SELECT $1, $1 > 'sad'", "");
+    try expect("EXECUTE em('ok')", "ok|t");
+    try expect("DEALLOCATE em", "");
+}
+
 fn contract() !void {
     try stored();
     try nested();
@@ -364,6 +508,9 @@ fn contract() !void {
     try unversioned();
     try variables();
     try mutated();
+    try rangesOverRows();
+    try ownRows();
+    try sentAndPrepared();
 }
 
 pub fn main(init: std.process.Init) !void {
