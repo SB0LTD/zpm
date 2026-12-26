@@ -122,6 +122,45 @@ pub const Engine = struct {
         return e.model.why;
     }
 
+    /// The chat template of a model that is not loaded, a file or a folder.
+    /// `room` is for that of a folder. Null: `problem` says why.
+    pub fn templateOf(e: *Engine, io: std.Io, path: []const u8, room: []u8) ?[]const u8 {
+        return e.findTemplate(io, path, room) catch |err| {
+            e.explain(err, .{ .context = 0 });
+            return null;
+        };
+    }
+    fn findTemplate(e: *Engine, io: std.Io, path: []const u8, room: []u8) anyerror![]const u8 {
+        const m = &e.model;
+        m.why = "";
+        if (folder.isOne(path)) {
+            var name: [4096]u8 = undefined;
+            const dir = std.Io.Dir.cwd();
+            if (dir.readFile(io, try std.fmt.bufPrint(&name, "{s}/chat_template.jinja", .{path}), room)) |all| {
+                return if (all.len < room.len) all else m.no("the chat template is too long", .{});
+            } else |_| {}
+            const half = room.len / 2;
+            const all = dir.readFile(io, try std.fmt.bufPrint(&name, "{s}/tokenizer_config.json", .{path}), room[0..half]) catch return m.no("the folder has no chat template", .{});
+            var given = train.json.Value.parse(all).get("chat_template");
+            if (given.isArray()) {
+                var it = given.items();
+                given = while (it.next()) |x| {
+                    var b: [16]u8 = undefined;
+                    if (std.mem.eql(u8, x.get("name").text(&b) catch "", "default")) break x.get("template");
+                } else return m.no("the folder has no usual chat template", .{});
+            }
+            if (!given.isString()) return m.no("the folder has no chat template", .{});
+            return given.text(room[half..]) catch m.no("the chat template is damaged or too long", .{});
+        }
+        e.head = try page_region.reserve(192 << 20);
+        e.space = .init(e.head.bytes);
+        e.maps[0] = try map(io, path);
+        m.space = &e.space;
+        m.part_count = 0;
+        try m.add(e.maps[0].memory);
+        return m.text("tokenizer.chat_template") orelse m.no("the file has no chat template", .{});
+    }
+
     /// `big`: the model that this one guesses for.
     fn load(e: *Engine, io: std.Io, path: []const u8, options: Options, big: ?*Engine, progress: anytype) anyerror!void {
         const m = &e.model;

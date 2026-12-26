@@ -20,8 +20,22 @@ pub const Family = struct {
     /// Which numbers of a head turn together: neighbours, as Llama's files
     /// hold q and k, or the first half with the second.
     turn: enum { neighbours, halves } = .halves,
-    /// q, k and v, and gate and up, lie in one matrix each.
+    /// The files hold q and k with the two halves of each head folded into
+    /// neighbours; as they were trained the halves turn together.
+    folded: bool = false,
+    /// q, k and v lie in one matrix; gate and up do.
     joined: bool = false,
+    joined_gate: bool = false,
+    /// What a part of a layer gives is normed, not what goes in, and q and k
+    /// are over all heads together.
+    norms_after: bool = false,
+    /// Every so many layers one does not turn its heads.
+    still_every: usize = 0,
+    /// Scores go no further than a limit, softly.
+    capped: bool = false,
+    /// The shares of all experts make 1, not those of the chosen; and one
+    /// more expert is shared by all tokens.
+    shared: bool = false,
     /// Words go in longer, by the root of the width.
     long_words: bool = false,
     /// What bends the gate.
@@ -36,12 +50,18 @@ pub const Family = struct {
 };
 pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
-    .{ .name = "llama", .turn = .neighbours, .experts = true },
+    .{ .name = "llama", .turn = .neighbours, .folded = true, .experts = true },
     .{ .name = "qwen2" },
     .{ .name = "qwen3" },
     .{ .name = "qwen3moe", .experts = true },
-    .{ .name = "granitemoe", .turn = .neighbours, .experts = true, .scaled = true },
-    .{ .name = "phi3", .joined = true },
+    .{ .name = "qwen2moe", .experts = true, .shared = true },
+    .{ .name = "granite", .turn = .neighbours, .folded = true, .scaled = true },
+    .{ .name = "granitemoe", .turn = .neighbours, .folded = true, .experts = true, .scaled = true },
+    .{ .name = "smollm3", .turn = .neighbours, .folded = true, .still_every = 4 },
+    .{ .name = "olmo2", .norms_after = true },
+    .{ .name = "glm4", .turn = .neighbours, .joined_gate = true },
+    .{ .name = "phi3", .joined = true, .joined_gate = true },
+    .{ .name = "gemma2", .long_words = true, .bend = .gelu, .wide_every = 2, .capped = true },
     .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
 };
 
@@ -74,6 +94,7 @@ pub const Added = struct { adapter: usize, down: Matrix, up: Matrix, scale: f32 
 pub const Vector = []const f32;
 
 pub const Layer = struct {
+    /// Empty, as `forward_norm`, when only what comes out is normed.
     attention_norm: Vector,
     q: Matrix,
     k: Matrix,
@@ -83,6 +104,7 @@ pub const Layer = struct {
     k_bias: Vector,
     v_bias: Vector,
     o_bias: Vector,
+    /// As long as a head, or as all together.
     q_norm: Vector,
     k_norm: Vector,
     forward_norm: Vector,
@@ -92,6 +114,12 @@ pub const Layer = struct {
     down: Matrix,
     /// Which experts a token goes to; empty in a plain layer.
     router: Matrix,
+    /// The expert that all tokens share, and what says how much of it each
+    /// gets; empty when there is none.
+    shared_gate: Matrix,
+    shared_up: Matrix,
+    shared_down: Matrix,
+    shared_router: Matrix,
     /// Of what attention and the forward part give, before it is added.
     after_attention: Vector,
     after_forward: Vector,
@@ -100,7 +128,7 @@ pub const Layer = struct {
 /// Whether the matrix of a layer with this name belongs to its experts, when
 /// it has any.
 pub fn ofExperts(comptime name: []const u8) bool {
-    const all = [_][]const u8{ "gate", "up", "down", "router" };
+    const all = [_][]const u8{ "gate", "up", "down", "router", "shared_gate", "shared_up", "shared_down", "shared_router" };
     return for (all) |x| {
         if (std.mem.eql(u8, x, name)) break true;
     } else false;
@@ -129,6 +157,9 @@ pub const Model = struct {
     turn_gain: f64,
     /// Factor of the scores of attention.
     score_scale: f32,
+    /// Limits of the scores of attention and of those of tokens; 0: none.
+    attention_cap: f32,
+    out_cap: f32,
     /// How many places back a layer sees, itself included, if not all.
     window: usize,
     experts: usize,
@@ -162,6 +193,10 @@ pub const Model = struct {
     /// Whether a layer sees only `window` places.
     pub fn near(m: *const Model, layer: usize) bool {
         return m.window > 0 and (m.family.wide_every == 0 or (layer + 1) % m.family.wide_every != 0);
+    }
+    /// Whether a layer leaves its heads as they are at every place.
+    pub fn still(m: *const Model, layer: usize) bool {
+        return m.family.still_every > 0 and (layer + 1) % m.family.still_every == 0;
     }
     /// `first` is the file, or the first of its parts. The bytes stay.
     pub fn open(m: *Model, space: *Storage, first: []const u8) Error!void {
@@ -244,13 +279,19 @@ pub const Model = struct {
             if (!m.family.experts) return m.no("a {s} model made of experts is not run here", .{m.family.name});
             m.experts = try m.count("expert_count");
             m.experts_used = try m.count("expert_used_count");
-            m.expert_inner = try m.countOr("expert_feed_forward_length", m.inner);
+            m.expert_inner = try m.countOr("expert_feed_forward_length", if (m.family.shared) m.inner / m.experts_used else m.inner);
             if (m.expert_inner > m.inner) return error.Damaged;
             if (m.experts > most_experts or m.experts_used > m.experts) return m.no("it has more than {d} experts", .{most_experts});
         };
-        m.window = try m.countOr("attention.sliding_window", 0);
-        // The largest Gemma 3 is the one that differs in this.
-        const scaled = if (m.family.wide_every != 0 and layers == 62) m.width / m.heads else m.head;
+        const shared = if (m.family.shared) try m.countOr("expert_shared_feed_forward_length", m.inner) else 0;
+        m.inner = @max(m.inner, shared);
+        m.window = try m.countOr("attention.sliding_window", if (m.family.wide_every == 2) 4096 else 0);
+        if (m.family.norms_after and m.window > 0) return m.no("some of its layers see only a window, which is not known here for {s}", .{m.family.name});
+        if (m.own("rope.dimension_sections") != null) return m.no("it gives its tokens places in a picture, which is not known here", .{});
+        m.attention_cap = if (m.family.capped) @floatCast(m.real("attn_logit_softcapping") orelse 50) else 0;
+        m.out_cap = if (m.family.capped) @floatCast(m.real("final_logit_softcapping") orelse 30) else 0;
+        // The largest Gemma 2 and Gemma 3 are the ones that differ in this.
+        const scaled = if (m.family.wide_every != 0 and layers == @as(usize, if (m.family.wide_every == 2) 46 else 62)) m.width / m.heads else m.head;
         m.score_scale = 1 / @sqrt(@as(f32, @floatFromInt(scaled)));
         m.word_gain = if (m.family.long_words) @sqrt(@as(f32, @floatFromInt(m.width))) else 1;
         m.part_gain = 1;
@@ -285,14 +326,15 @@ pub const Model = struct {
                 }
             };
             const all: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "attn_qkv.weight"), wide + 2 * narrow, m.width) else .{};
-            const both: Matrix = if (m.family.joined) try m.matrix(N.of(&b, i, "ffn_up.weight"), 2 * m.inner, m.width) else .{};
+            const both: Matrix = if (m.family.joined_gate) try m.matrix(N.of(&b, i, "ffn_up.weight"), 2 * m.inner, m.width) else .{};
             const router: Matrix = if (m.experts > 0 and m.tensor(N.of(&b, i, "ffn_gate_inp.weight")) != null) try m.matrix(N.of(&b, i, "ffn_gate_inp.weight"), m.experts, m.width) else .{};
             const inner = if (router.out > 0) m.expert_inner else m.inner;
-            if (router.out > 0 and m.tensor(N.of(&b, i, "ffn_up_shexp.weight")) != null) return m.no("its layers also have experts that all tokens share, which are not known here", .{});
+            const common = m.family.shared and router.out > 0;
+            if (router.out > 0 and !common and m.tensor(N.of(&b, i, "ffn_up_shexp.weight")) != null) return m.no("its layers also have experts that all tokens share, which are not known here", .{});
             const end = if (router.out > 0) "_exps.weight" else ".weight";
             const times = @max(1, router.out);
             l.* = .{
-                .attention_norm = try m.vector(N.of(&b, i, "attn_norm.weight"), m.width),
+                .attention_norm = if (m.family.norms_after) &.{} else try m.vector(N.of(&b, i, "attn_norm.weight"), m.width),
                 .q = if (m.family.joined) all.some(0, wide) else try m.matrix(N.of(&b, i, "attn_q.weight"), wide, m.width),
                 .k = if (m.family.joined) all.some(wide, narrow) else try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
                 .v = if (m.family.joined) all.some(wide + narrow, narrow) else try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
@@ -301,13 +343,17 @@ pub const Model = struct {
                 .k_bias = try m.maybe(N.of(&b, i, "attn_k.bias"), narrow),
                 .v_bias = try m.maybe(N.of(&b, i, "attn_v.bias"), narrow),
                 .o_bias = try m.maybe(N.of(&b, i, "attn_output.bias"), m.width),
-                .q_norm = try m.maybe(N.of(&b, i, "attn_q_norm.weight"), m.head),
-                .k_norm = try m.maybe(N.of(&b, i, "attn_k_norm.weight"), m.head),
-                .forward_norm = try m.vector(N.of(&b, i, "ffn_norm.weight"), m.width),
-                .gate = if (m.family.joined) both.some(0, m.inner) else try m.matrix(N.with(&b, i, "ffn_gate", end), times * inner, m.width),
-                .up = if (m.family.joined) both.some(m.inner, m.inner) else try m.matrix(N.with(&b, i, "ffn_up", end), times * inner, m.width),
+                .q_norm = try m.maybe(N.of(&b, i, "attn_q_norm.weight"), if (m.family.norms_after) wide else m.head),
+                .k_norm = try m.maybe(N.of(&b, i, "attn_k_norm.weight"), if (m.family.norms_after) narrow else m.head),
+                .forward_norm = if (m.family.norms_after) &.{} else try m.vector(N.of(&b, i, "ffn_norm.weight"), m.width),
+                .gate = if (m.family.joined_gate) both.some(0, m.inner) else try m.matrix(N.with(&b, i, "ffn_gate", end), times * inner, m.width),
+                .up = if (m.family.joined_gate) both.some(m.inner, m.inner) else try m.matrix(N.with(&b, i, "ffn_up", end), times * inner, m.width),
                 .down = try m.matrix(N.with(&b, i, "ffn_down", end), times * m.width, inner),
                 .router = router,
+                .shared_gate = if (common) try m.matrix(N.of(&b, i, "ffn_gate_shexp.weight"), shared, m.width) else .{},
+                .shared_up = if (common) try m.matrix(N.of(&b, i, "ffn_up_shexp.weight"), shared, m.width) else .{},
+                .shared_down = if (common) try m.matrix(N.of(&b, i, "ffn_down_shexp.weight"), m.width, shared) else .{},
+                .shared_router = if (common) try m.matrix(N.of(&b, i, "ffn_gate_inp_shexp.weight"), 1, m.width) else .{},
                 .after_attention = try m.maybe(N.of(&b, i, "post_attention_norm.weight"), m.width),
                 .after_forward = try m.maybe(N.of(&b, i, "post_ffw_norm.weight"), m.width),
             };
@@ -320,11 +366,10 @@ pub const Model = struct {
     fn readTurns(m: *Model, asked: usize) Error!void {
         const turned = try m.countOr("rope.dimension_count", m.head);
         if (turned > m.head or turned % 2 != 0) return error.Damaged;
-        if (turned != m.head and m.family.turn == .neighbours) return m.no("only a part of each head turns with the place", .{});
         const half = turned / 2;
         const base = m.real("rope.freq_base") orelse 10000;
         m.turn_gain = 1;
-        for (&m.turns, [2]f64{ base, if (m.family.wide_every > 0) m.real("rope.freq_base_swa") orelse 10000 else base }) |*all, b| {
+        for (&m.turns, [2]f64{ base, if (m.family.wide_every > 0) m.real("rope.freq_base_swa") orelse if (m.family.wide_every == 2) base else 10000 else base }) |*all, b| {
             all.* = m.space.take(f64, half) catch return error.NotEnoughMemory;
             for (all.*, 0..) |*t, i| t.* = std.math.pow(f64, b, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(turned)));
         }

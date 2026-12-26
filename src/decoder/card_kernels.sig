@@ -85,6 +85,11 @@ inline fn exp(x: f32) f32 {
     );
 }
 
+/// Goes towards `most` and never past it; 0: as it is.
+inline fn capped(x: f32, most: f32) f32 {
+    return if (most == 0) x else most * (2 / (1 + exp(-2 * x / most)) - 1);
+}
+
 // ── Packed weights ──────────────────────────────────────────────────────────
 
 /// 64 weights as they lie in memory, and what they are scaled with.
@@ -354,10 +359,13 @@ pub const list = struct {
         }
     }
     /// out = (y or 0) + x * f0 * share of the row. p: x, y or 0, out, a share
-    /// (f32) for each row. n: length of a line, how `out` is stored.
+    /// (f32) for each row. n: length of a line, how `out` is stored, 1 when
+    /// what stands for the share is 1 / (1 + exp(-share)).
     pub fn mix(i: u32, a: Args) void {
+        const given = at(f32, a.p[3])[i / a.n[0]];
+        const share = if (a.n[2] != 0) 1 / (1 + exp(-given)) else given;
         const y = if (a.p[1] != 0) at(f32, a.p[1])[i] else 0;
-        store(a.n[1], a.p[2], i, y + at(f32, a.p[0])[i] * (a.f[0] * at(f32, a.p[3])[i / a.n[0]]));
+        store(a.n[1], a.p[2], i, y + at(f32, a.p[0])[i] * (a.f[0] * share));
     }
     /// out = bent(gate) * up. p: gate, up, out. n: how `out` is stored, 1 to
     /// bend as Gemma does.
@@ -373,7 +381,9 @@ pub const list = struct {
     /// The experts that a row's router scores highest, the highest first, and
     /// the share of each: exp(score), so that those of a row make 1.
     /// An item is a row. p: scores (f32), where the experts' numbers go (u32),
-    /// and their shares (f32). n: experts, how many are chosen.
+    /// and their shares (f32). n: experts, how many are chosen, 1 when the
+    /// shares of all experts make 1 and not those of the chosen, 1 when the
+    /// numbers are there already.
     pub fn choose(i: u32, a: Args) void {
         const scores = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
         const to = at(u32, a.p[1] + 4 * @as(u64, i) * a.n[1]);
@@ -384,9 +394,9 @@ pub const list = struct {
         var sum: f32 = 0;
         var k: u32 = 0;
         while (k < a.n[1]) : (k += 1) {
-            var best: u32 = 0;
-            var most: f32 = -3.0e38;
-            var e: u32 = 0;
+            var best: u32 = if (a.n[3] != 0) to[k] else 0;
+            var most: f32 = if (a.n[3] != 0) scores[best] else -3.0e38;
+            var e: u32 = if (a.n[3] != 0) a.n[0] else 0;
             while (e < a.n[0]) : (e += 1) {
                 const x = scores[e];
                 const left = k == 0 or x < last or (x == last and e > before);
@@ -401,6 +411,11 @@ pub const list = struct {
             to[k] = best;
             shares[k] = exp(most - top);
             sum += shares[k];
+        }
+        if (a.n[2] != 0) {
+            sum = 0;
+            k = 0;
+            while (k < a.n[0]) : (k += 1) sum += exp(scores[k] - top);
         }
         k = 0;
         while (k < a.n[1]) : (k += 1) shares[k] /= sum;
@@ -499,7 +514,7 @@ const Hold = struct {
 
 pub const teams = struct {
     /// x / sqrt(mean of squares + f0) * gain. A block makes one row.
-    /// Width: a multiple of 4. p: x, gain, out, and 0 or what is added to x
+    /// Width: a multiple of 4. p: x, gain or 0 to leave x as it is, out, and 0 or what is added to x
     /// first, times f1. n: width, rows, rows side by side in a line, length of
     /// a line of x, a line of out, how `out` is stored.
     pub const norm = struct {
@@ -535,7 +550,7 @@ pub const teams = struct {
             sum = sumOf32(sum);
             if (t % 32 == 0) s[t / 32] = sum;
             wait();
-            const by = 1 / @sqrt((s[0] + s[1] + s[2] + s[3]) / real(a.n[0]) + a.f[0]);
+            const by = if (a.p[1] == 0) 1 else 1 / @sqrt((s[0] + s[1] + s[2] + s[3]) / real(a.n[0]) + a.f[0]);
             i = t;
             while (i < pieces) : (i += ahead * threads) {
                 var y: [ahead]Four = undefined;
@@ -543,7 +558,7 @@ pub const teams = struct {
                 inline for (UpTo(ahead).all) |j| {
                     const piece = @min(i + j * threads, pieces - 1);
                     y[j] = x[piece];
-                    gain[j] = at(Four, a.p[1])[piece];
+                    gain[j] = if (a.p[1] != 0) at(Four, a.p[1])[piece] else @splat(1);
                 }
                 inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
                     const to = @as(u64, row) * a.n[4] + inside + (i + j * threads) * 4;
@@ -833,7 +848,8 @@ pub const teams = struct {
     }
 
     // Attention. p: queries (f16: head, row, number), keys and values as
-    // kept.sig says, out (row, head, number). f0: factor of the scores. A
+    // kept.sig says, out (row, head, number). f0: factor of the scores, f1:
+    // their limit or 0. A
     // query at place p sees the keys up to p.
     // n: queries, 1: said below, length of a row of q, k and v (a multiple of
     // 32), heads, heads that share a group, length of a line of out, numbers
@@ -886,7 +902,7 @@ pub const teams = struct {
                             score += some * k[j].scale;
                         };
                     }
-                    score *= a.f[0];
+                    score = capped(score * a.f[0], a.f[1]);
                     if (score > most) {
                         const by = exp(most - score);
                         inline for (UpTo(part).all) |j| out[j] *= by;
@@ -1017,7 +1033,7 @@ pub const teams = struct {
                         const h = Hold.c(t % 32, i);
                         const column = key + n * 8 + h[1];
                         const place = a.n[1] + query + t / 32 * 16 + h[0];
-                        c[n][i] = if (column <= place and column < seen and place - column < a.n[9]) c[n][i] * a.f[0] else -3.0e38;
+                        c[n][i] = if (column <= place and column < seen and place - column < a.n[9]) capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
                         m[i >> 1] = @max(m[i >> 1], c[n][i]);
                     };
                     var by: [2]f32 = undefined;

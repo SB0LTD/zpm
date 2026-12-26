@@ -208,6 +208,16 @@ test "what an engine says of its load survives the trip" {
     try t.expectError(error.BadField, p.decodeEvent(start ++ "\"adapters\":[" ++ "{\"name\":\"a\",\"strength\":1}," ** 8 ++ "{\"name\":\"a\",\"strength\":1}]}", &text));
 }
 
+test "a chat template survives the trip" {
+    var out: [512]u8 = undefined;
+    var text: [256]u8 = undefined;
+    for ([_]p.Template{ .{ .thinking = true }, .{ .tools = true, .text = "{{ \"a\\n\" }}\n{%- if x -%}" } }) |template| {
+        const line = try p.writeTemplate(&out, template);
+        try t.expectEqualDeep(template, try p.decodeTemplate(line[0 .. line.len - 1], &text));
+    }
+    try t.expectError(error.UnknownEvent, p.decodeTemplate("{\"ev\":\"error\"}", &text));
+}
+
 test "a request without guesses survives the trip" {
     var out: [512]u8 = undefined;
     var store: p.RequestStore = undefined;

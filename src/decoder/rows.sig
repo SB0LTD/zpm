@@ -146,6 +146,10 @@ pub const Engine = struct {
     };
 };
 
+/// Goes towards `most` and never past it; 0: as it is.
+pub fn capped(x: f32, most: f32) f32 {
+    return if (most == 0) x else most * (2 / (1 + @exp(-2 * x / most)) - 1);
+}
 pub inline fn halves(from: [*]const f16) V {
     return @floatCast(@as(@Vector(8, f16), from[0..8].*));
 }

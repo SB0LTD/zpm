@@ -1,5 +1,5 @@
 //! Chat models of the Llama family out of a GGUF: Llama, Mistral, Qwen2,
-//! Qwen3, Phi, Gemma and Granite, also those made of experts.
+//! Qwen3, Phi, Gemma, Granite, OLMo, SmolLM and GLM, some also made of experts.
 pub const model = @import("model.sig");
 pub const text = @import("text.sig");
 pub const chat = @import("chat.sig");
@@ -20,6 +20,7 @@ pub const engine = @import("engine.sig");
 
 test {
     _ = text;
+    _ = chat;
     _ = calls;
     _ = guess;
     _ = @import("tests.sig");

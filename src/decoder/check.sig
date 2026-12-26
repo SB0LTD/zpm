@@ -11,6 +11,10 @@
 //! (on the card) `--step N` (tokens read at once),
 //! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
 //! front of the rest.
+//! Of a model made of experts `scores` also writes, to FILE.experts, which of
+//! them each token went to: u32 by layer, token and rank. `near` lets the
+//! second way take the experts of the first, so that a choice between two that
+//! are almost alike does not hide how near the rest is.
 //! On the card `near` holds its kernels for many tokens against those for one.
 const std = @import("std");
 const process = @import("sig_process");
@@ -23,6 +27,7 @@ var e: engine.Engine = .{};
 var slot: u32 = 0;
 var ids: [1 << 16]u32 = undefined;
 var text: [1 << 20]u8 = undefined;
+var choices: ?*const decoder.decoder.Choices = null;
 
 /// One argument at a time stands in a buffer; those that stay are copied.
 const Arguments = struct {
@@ -65,7 +70,7 @@ fn read(tokens: []const u32, most: usize) void {
 fn go(tokens: []const u32, at: usize, all: ?[]f32) void {
     var rows: [512]decoder.Row = undefined;
     for (rows[0..tokens.len], at..) |*row, place| row.* = .{ .slot = slot, .place = @intCast(place) };
-    e.decoder.read(.{ .tokens = tokens, .rows = rows[0..tokens.len], .prompt = tokens.len > 3, .scores = if (all != null) .each else .last, .to = all }, engine.Never{}) catch unreachable;
+    e.decoder.read(.{ .tokens = tokens, .rows = rows[0..tokens.len], .prompt = tokens.len > 3, .scores = if (all != null) .each else .last, .to = all, .choices = choices }, engine.Never{}) catch unreachable;
 }
 /// The largest difference, as a share of the spread of the scores.
 fn apart(a: []const f32, b: []const f32) f64 {
@@ -156,6 +161,12 @@ pub fn main(init: std.process.Init) !u8 {
         var region = try @import("page_region").reserve(4 * size * n);
         defer region.close();
         const all = try region.view(f32, 0, size * n);
+        const used = e.model.experts_used;
+        var chosen = try @import("page_region").reserve(@max(4, 4 * e.model.layers.len * n * used));
+        defer chosen.close();
+        @memset(chosen.bytes, 0);
+        const list: decoder.decoder.Choices = .{ .all = try chosen.view(u32, 0, e.model.layers.len * n * used), .places = n, .used = used };
+        if (used > 0) choices = &list;
         var at: usize = 0;
         while (at < n) {
             const k = @min(step, @min(e.decoder.batch, n - at));
@@ -163,6 +174,8 @@ pub fn main(init: std.process.Init) !u8 {
             at += k;
         }
         try cwd.writeFile(io, .{ .sub_path = to, .data = region.bytes[0 .. 4 * size * n] });
+        var name: [4096]u8 = undefined;
+        if (used > 0) try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.experts", .{to}), .data = std.mem.sliceAsBytes(list.all) });
         return 0;
     }
     if (std.mem.eql(u8, what, "same")) {
@@ -194,12 +207,35 @@ pub fn main(init: std.process.Init) !u8 {
         const Keep = struct {
             var first: [engine.most_vocabulary]f32 = undefined;
         };
+        const used = e.model.experts_used;
+        const count = e.model.layers.len * tokens.len * used;
+        var chosen = try @import("page_region").reserve(@max(4, 2 * 4 * count));
+        defer chosen.close();
+        @memset(chosen.bytes, 0);
+        var lists: [2]decoder.decoder.Choices = undefined;
+        for (&lists, 0..) |*x, i| x.* = .{ .all = try chosen.view(u32, 4 * i * count, count), .places = tokens.len, .used = used };
+        if (used > 0) choices = &lists[0];
         read(tokens, 100);
         const first = Keep.first[0..e.model.vocabulary];
         @memcpy(first, e.decoder.logits[0..e.model.vocabulary]);
         // On the card the exact path is the one for single tokens.
         e.decoder.engine.exact = true;
-        read(tokens, if (e.card.m != null) 1 else 100);
+        const other: usize = if (e.card.m != null) 1 else 100;
+        if (used > 0) {
+            choices = &lists[1];
+            read(tokens, other);
+            var differ: usize = 0;
+            for (0..e.model.layers.len) |l| for (0..tokens.len) |place| {
+                const mine = lists[1].of(l, place);
+                differ += for (lists[0].of(l, place)) |x| {
+                    if (std.mem.indexOfScalar(u32, mine, x) == null) break 1;
+                } else @as(usize, 0);
+            };
+            try out.print("experts: {d} of {d} choices differ; with its own choices at most {e:.2} apart\n", .{ differ, e.model.layers.len * tokens.len, apart(e.decoder.logits[0..e.model.vocabulary], first) });
+            lists[0].given = true;
+            choices = &lists[0];
+        }
+        read(tokens, other);
         const worst = apart(e.decoder.logits[0..e.model.vocabulary], first);
         try out.print("near: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 0.35) "PASS" else "FAIL" });
         return @intFromBool(worst >= 0.35);

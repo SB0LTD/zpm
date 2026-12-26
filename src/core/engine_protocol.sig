@@ -696,6 +696,36 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
     return finish(&w, out);
 }
 
+/// What an engine says of a chat template when it is started only for that.
+/// `text` is empty when the template came from the one who asks.
+pub const Template = struct { thinking: bool = false, tools: bool = false, text: []const u8 = "" };
+pub fn writeTemplate(out: []u8, template: Template) error{ Full, BadText }![]const u8 {
+    if (out.len == 0) return error.Full;
+    var w = json.Writer.init(out[0..@min(out.len - 1, max_line)]);
+    w.beginObject();
+    w.field("ev", "template");
+    w.key("thinking");
+    w.boolean(template.thinking);
+    w.key("tools");
+    w.boolean(template.tools);
+    if (template.text.len != 0) try putText(&w, "text", template.text);
+    return finish(&w, out);
+}
+/// UnknownEvent when the line is another event, as an error.
+pub fn decodeTemplate(line: []const u8, store: []u8) EventError!Template {
+    if (line.len > max_line) return error.LineTooLong;
+    if (!validObject(line)) return error.Malformed;
+    var fields: Fields = .{ .line = line, .store = store };
+    const kind = fields.find("ev") orelse return error.MissingField;
+    if (kind.kind != .string) return error.BadField;
+    if (!std.mem.eql(u8, line[kind.start..kind.end], "template")) return error.UnknownEvent;
+    return .{
+        .thinking = yes(fields.find("thinking") orelse return error.MissingField) catch return error.BadField,
+        .tools = yes(fields.find("tools") orelse return error.MissingField) catch return error.BadField,
+        .text = try fields.stringOr("text"),
+    };
+}
+
 /// What an engine says about its load beyond the first protocol.
 fn writeLoad(w: *json.Writer, ready: *const Ready) error{BadText}!void {
     inline for (.{ "model_context", "layers", "batch", "guesses" }) |name| {

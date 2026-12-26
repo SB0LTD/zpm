@@ -182,6 +182,10 @@ const Layer = struct {
     down: Held,
     /// Empty in a plain layer, and when the processor has the experts.
     router: Held,
+    shared_gate: Held,
+    shared_up: Held,
+    shared_down: Held,
+    shared_router: Held,
     attention_norm: u64,
     forward_norm: u64,
     after_attention: u64,
@@ -435,6 +439,10 @@ pub const Part = struct {
                 .up = if (without) .{} else try p.matrix(&from.up, &.{}, pool, room, progress),
                 .down = if (without) .{} else try p.matrix(&from.down, &.{}, pool, room, progress),
                 .router = if (without) .{} else try p.matrix(&from.router, &.{}, pool, room, progress),
+                .shared_gate = if (without) .{} else try p.matrix(&from.shared_gate, &.{}, pool, room, progress),
+                .shared_up = if (without) .{} else try p.matrix(&from.shared_up, &.{}, pool, room, progress),
+                .shared_down = if (without) .{} else try p.matrix(&from.shared_down, &.{}, pool, room, progress),
+                .shared_router = if (without) .{} else try p.matrix(&from.shared_router, &.{}, pool, room, progress),
                 .attention_norm = try p.vector(from.attention_norm),
                 .forward_norm = try p.vector(from.forward_norm),
                 .after_attention = try p.vector(from.after_attention),
@@ -546,19 +554,24 @@ pub const Part = struct {
             const pairs = n * m.head / 2;
             try p.join(p.x, given, l.attention_norm, p.normed[how], n, kind);
             try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.q, .to = p.q, .line = wide }, .{ .h = &l.k, .to = p.k, .line = narrow }, .{ .h = &l.v, .to = p.v, .line = narrow } });
-            if (l.q_norm != 0) {
+            const turning = if (m.still(p.first + i)) 0 else turned;
+            if (l.q_norm != 0 and m.family.norms_after) {
+                try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.heads * m.head, n, 1, wide, wide, 0 }, m.eps));
+                try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ m.groups * m.head, n, 1, narrow, narrow, 0 }, m.eps));
+            } else if (l.q_norm != 0) {
                 try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ m.head, n * m.heads, m.heads, wide, wide, 0 }, m.eps));
                 try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ m.head, n * m.groups, m.groups, narrow, narrow, 0 }, m.eps));
             }
-            try c.each(.turn, pairs * m.heads, argsOf(.{ p.q, p.heads, table }, .{ m.head, m.heads, wide, neighbours, n, 0, size, turned }, 0));
+            try c.each(.turn, pairs * m.heads, argsOf(.{ p.q, p.heads, table }, .{ m.head, m.heads, wide, neighbours, n, 0, size, turning }, 0));
             if (p.plan.kind == .f16) {
-                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, l.memory, table, p.v, values, p.rows }, .{ m.head, m.groups, narrow, neighbours, p.plan.context, both, size, turned }, 0));
+                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, l.memory, table, p.v, values, p.rows }, .{ m.head, m.groups, narrow, neighbours, p.plan.context, both, size, turning }, 0));
             } else {
-                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, m.groups, narrow, neighbours, n, 0, size, turned }, 0));
+                try c.each(.turn, pairs * m.groups, argsOf(.{ p.k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, m.groups, narrow, neighbours, n, 0, size, turning }, 0));
                 for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * m.groups * n, argsOf(.{ from, held, p.rows }, .{ size, m.groups, n, p.plan.context, both, @backingInt(p.plan.kind) }, 0));
             }
             var a = argsOf(.{ p.heads, l.memory, values, p.mixed[how], p.rows }, .{ n, ask.rows[0].place, size, m.heads, m.heads / m.groups, wide, m.head, p.plan.context, kind, sees, both, ask.rows[0].slot }, m.score_scale);
             if (ask.prompt) a.p[4] = 0;
+            a.f[1] = m.attention_cap;
             try c.team(switch (p.plan.kind) {
                 inline else => |k| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(k)) else @field(kernels.Team, "look_" ++ @tagName(k)),
             }, a);
@@ -573,7 +586,7 @@ pub const Part = struct {
             } else {
                 try p.join(p.x, p.fresh, l.forward_norm, p.normed[how], n, kind);
                 if (l.router.out > 0) {
-                    try p.experts(&work, l);
+                    try p.experts(&work, l, p.first + i, ask);
                 } else {
                     try p.times(&work, p.normed[how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
                     try c.each(.gated, n * inner, argsOf(.{ p.gate, p.up, p.bent[how] }, .{ kind, bend }, 0));
@@ -624,7 +637,7 @@ pub const Part = struct {
     }
     /// Each row at `normed` goes to the few experts that its router likes
     /// most; their answers, by their shares, go to `fresh`.
-    fn experts(p: *Part, w: *const Work, l: *const Layer) Error!void {
+    fn experts(p: *Part, w: *const Work, l: *const Layer, index: usize, ask: decoder.Ask) Error!void {
         const m = p.m.?;
         const c = &p.card;
         const used = m.experts_used;
@@ -634,7 +647,16 @@ pub const Part = struct {
         const bend: u32 = @backingInt(m.family.bend);
         const how = @intFromBool(w.prompt);
         try p.times(w, p.normed[how], width, &.{.{ .h = &l.router, .to = p.votes, .line = m.experts }});
-        try c.each(.choose, w.n, argsOf(.{ p.votes, p.chosen, p.parts }, .{ m.experts, used }, 0));
+        const told = if (ask.choices) |x| x.given else false;
+        if (told) {
+            for (ask.rows, 0..) |row, i| @memcpy(p.lists[i * used ..][0..used], ask.choices.?.of(index, row.place));
+            try c.put(p.chosen, std.mem.sliceAsBytes(p.lists[0..pairs]));
+        }
+        try c.each(.choose, w.n, argsOf(.{ p.votes, p.chosen, p.parts }, .{ m.experts, used, @intFromBool(m.family.shared), @intFromBool(told) }, 0));
+        if (ask.choices) |x| if (!told) {
+            try c.get(std.mem.sliceAsBytes(p.lists[0..pairs]), p.chosen);
+            for (ask.rows, 0..) |row, i| @memcpy(x.of(index, row.place), p.lists[i * used ..][0..used]);
+        };
         var where: u64 = 0;
         if (w.prompt) {
             // The rows of one expert go together: the processor sorts the
@@ -674,6 +696,13 @@ pub const Part = struct {
             try p.pairTimes(&l.down, p.bent[0], inner, pairs, 1, p.answers, width);
         }
         try c.each(.blend, w.n * width, argsOf(.{ p.answers, where, p.parts, p.fresh }, .{ width, used }, 0));
+        if (l.shared_router.out == 0) return;
+        const kind: u32 = @backingInt(@as(kernels.Store, if (w.prompt) .bf16 else .f32));
+        const line = kernels.lineOf(l.shared_down.in);
+        try p.times(w, p.normed[how], width, &.{ .{ .h = &l.shared_gate, .to = p.gate, .line = line }, .{ .h = &l.shared_up, .to = p.up, .line = line }, .{ .h = &l.shared_router, .to = p.votes, .line = 1 } });
+        try c.each(.gated, w.n * line, argsOf(.{ p.gate, p.up, p.bent[how] }, .{ kind, bend }, 0));
+        try p.times(w, p.bent[how], line, &.{.{ .h = &l.shared_down, .to = p.answers, .line = width }});
+        try c.each(.mix, w.n * width, argsOf(.{ p.answers, p.fresh, p.fresh, p.votes }, .{ width, 0, 1 }, 1));
     }
     /// The product of `n` rows with the matrix of one expert. `order`: which
     /// pairs they are, when `x` has a line for each row of the prompt.

@@ -86,7 +86,7 @@ pub const Text = struct {
         t.bos = t.known(m, "bos");
         t.eos = t.known(m, "eos");
         t.unknown = t.known(m, "unknown");
-        t.begins = m.flag("tokenizer.ggml.add_bos_token") orelse (t.way == .pieces or t.words.cut == .llama);
+        t.begins = m.flag("tokenizer.ggml.add_bos_token") orelse (t.way == .pieces or t.begins);
         inline for (.{ "eos", "eot", "eom" }) |name| if (t.known(m, name)) |id| t.addEnd(id);
         for ([_][]const u8{ "<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|endoftext|>", "<end_of_turn>", "<|end|>" }) |name| {
             if (t.special(name)) |id| if (t.kinds[id] == .control) t.addEnd(id);
@@ -111,12 +111,24 @@ pub const Text = struct {
 
     fn openPairs(t: *Text, m: *Model, list: exported.gguf.Items) !void {
         const pre = m.text("tokenizer.ggml.pre") orelse "default";
-        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", refact, tekken, @"gpt-4o", other };
+        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", refact, dbrx, @"smaug-bpe", glm4, @"chatglm-bpe", tekken, @"gpt-4o", other };
         const w = &t.words;
         switch (std.meta.stringToEnum(Pre, pre) orelse .other) {
             .@"llama-bpe", .llama3, .@"llama-v3" => {
                 w.cut = .llama;
                 w.whole = true;
+                t.begins = true;
+            },
+            .dbrx => w.cut = .llama,
+            .@"smaug-bpe" => {
+                w.cut = .llama;
+                w.whole = true;
+            },
+            .glm4, .@"chatglm-bpe" => {
+                w.cut = .llama;
+                w.whole = true;
+                // An answer ends where another begins to speak.
+                for ([_][]const u8{ "<|user|>", "<|observation|>" }) |name| if (t.special(name)) |id| t.addEnd(id);
             },
             .qwen2, .@"deepseek-r1-qwen" => {
                 w.cut = .qwen;

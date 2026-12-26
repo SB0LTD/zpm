@@ -118,11 +118,13 @@ pub const Adapter = struct {
         .{ .theirs = "mlp.down_proj", .ours = "ffn_down" },
     };
 
+    const joined_gate = plain[0..4].* ++ joined[2..4].*;
+
     fn readFolder(a: *Adapter, m: *Model, index: usize, folder: []const u8) !void {
         var space: exported.Storage = .init(a.region.?.bytes);
         // The model as its checkpoint would name it: the reader of adapters
         // asks for that.
-        const names: []const Name = if (m.family.joined) &joined else &plain;
+        const names: []const Name = if (m.family.joined) &joined else if (m.family.joined_gate) &joined_gate else &plain;
         const all = try space.take(exported.catalog.Tensor, m.layers.len * names.len + 1);
         const ours = try space.take([]const u8, all.len);
         var n: usize = 0;
@@ -151,7 +153,7 @@ pub const Adapter = struct {
             const name_of = ours[t.base];
             // Llama's files hold q and k with the two halves of each head
             // folded into neighbours.
-            const heads = if (m.family.turn != .neighbours) 0 else if (std.mem.endsWith(u8, name_of, "attn_q.weight")) m.heads else if (std.mem.endsWith(u8, name_of, "attn_k.weight")) m.groups else 0;
+            const heads = if (!m.family.folded) 0 else if (std.mem.endsWith(u8, name_of, "attn_q.weight")) m.heads else if (std.mem.endsWith(u8, name_of, "attn_k.weight")) m.groups else 0;
             if (heads > 0) {
                 const b: []f32 = @constCast(d.b);
                 const size = out / heads;
@@ -202,7 +204,7 @@ pub const Adapter = struct {
         const forward = l.router.out == 0;
         const one: *Matrix = switch (part) {
             .attn_qkv => return if (m.family.joined) .{ .to = .{ &l.q, &l.k, &l.v }, .count = 3 } else null,
-            .ffn_up => if (m.family.joined) return .{ .to = .{ &l.gate, &l.up, undefined }, .count = 2 } else if (forward) &l.up else return null,
+            .ffn_up => if (m.family.joined_gate) return .{ .to = .{ &l.gate, &l.up, undefined }, .count = 2 } else if (forward) &l.up else return null,
             .attn_q => &l.q,
             .attn_k => &l.k,
             .attn_v => &l.v,

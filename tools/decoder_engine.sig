@@ -46,6 +46,12 @@
 //!   decoder_engine --check-template FILE
 //!
 //! says whether a chat template works, without a model.
+//!
+//!   decoder_engine --show-template PATH
+//!
+//! says what the chat template of a model is, a file or a folder, without
+//! loading it. Both answer with one line and end; see `Template` in
+//! engine_protocol.sig.
 const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("sig_process");
@@ -81,12 +87,18 @@ fn failed(message: []const u8) !u8 {
     return 1;
 }
 
+fn tell(template: []const u8) !u8 {
+    host.write(protocol.writeTemplate(&Given.answer, .{ .thinking = it.chat.thinks(), .tools = it.chat.usesTools(), .text = template }) catch return failed("the chat template is too long or not text")) catch return 1;
+    return 0;
+}
+
 const Given = struct {
     var argument: [32768]u8 = undefined;
     var kept: [64 << 10]u8 = undefined;
     var used: usize = 0;
     var template: [512 << 10]u8 = undefined;
     var rooms: [6 << 20]u8 = undefined;
+    var answer: [protocol.max_line + 1]u8 = undefined;
     var adapters: [engine.most_adapters]engine.Options.Given = undefined;
 
     fn keep(text: []const u8) []const u8 {
@@ -105,13 +117,14 @@ pub fn main(init: std.process.Init) !u8 {
     var path: []const u8 = "";
     var template: []const u8 = "";
     var only_check = false;
+    var only_show = false;
     var adapters: usize = 0;
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var options: engine.Options = .{ .threads = @min(8, std.Thread.getCpuCount() catch 1) };
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, @"guess-always", exact };
+        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", guesses, @"guess-always", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -129,6 +142,10 @@ pub fn main(init: std.process.Init) !u8 {
         const value = try args.next() orelse wrong("an option needs a value");
         switch (option) {
             .model => path = Given.keep(value),
+            .@"show-template" => {
+                path = Given.keep(value);
+                only_show = true;
+            },
             .context => options.context = Given.number(value, "--context"),
             .parallel => options.slots = Given.number(value, "--parallel"),
             .threads => options.threads = Given.number(value, "--threads"),
@@ -167,12 +184,18 @@ pub fn main(init: std.process.Init) !u8 {
     options.adapters = Given.adapters[0..adapters];
     if (template.len > 0) options.template = std.Io.Dir.cwd().readFile(init.io, template, &Given.template) catch return failed("the file with the chat template can not be read");
     if (options.template) |t| if (t.len == Given.template.len) return failed("the chat template is too long");
+    if (only_show) {
+        // Room for a tokenizer_config.json with many tokens.
+        const room = decoder.reserve(32 << 20) catch return failed("there is not enough memory");
+        const text = it.templateOf(init.io, path, room.bytes) orelse return failed(it.problem());
+        it.chat.source = text;
+        return tell(text);
+    }
     if (only_check) {
         it.chat.open(options.template.?, &Given.rooms);
         var why: [500]u8 = undefined;
         if (it.chat.wrong(&why)) |message| return failed(message);
-        try host.write(try std.fmt.bufPrint(&line, "{{\"ev\":\"template\",\"thinking\":{},\"tools\":{}}}\n", .{ it.chat.thinks(), it.chat.usesTools() }));
-        return 0;
+        return tell("");
     }
     if (path.len == 0) wrong("--model is missing");
     if (options.context < 16) wrong("--context is too small");

@@ -6,6 +6,7 @@
 //! turns into one of the model's special tokens: only the template's own
 //! text does.
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("engine_protocol");
 const train = @import("train");
 const jinja = train.jinja;
@@ -69,6 +70,9 @@ pub const State = struct {
             const line = 1 + std.mem.count(u8, s.source[0..place], "\n");
             return std.fmt.bufPrint(out, "line {d} of the chat template {s}: {s}", .{ line, word, what }) catch broken;
         };
+        s.whole_len = 0;
+        s.putSource() catch return "the chat template is too long";
+        s.template.read(s.whole[0..s.whole_len]) catch return broken;
         const ask = [_]jinja.Message{.{ .role = "user", .content = "Hello", .mark = 1 }};
         const got = s.room.render(&s.template, &.{ .messages = &ask, .ask = true, .bos = s.bos, .eos = s.eos }) catch
             return std.fmt.bufPrint(out, broken ++ ": {s}", .{s.room.problem()}) catch broken;
@@ -79,10 +83,19 @@ pub const State = struct {
         return std.mem.indexOf(u8, s.source, word) != null;
     }
     pub fn thinks(s: *const State) bool {
-        return s.says("<think>");
+        // Those that also put marks around the answer are not known here.
+        return s.says("<think>") and !s.says("<response>");
     }
     pub fn usesTools(s: *const State) bool {
-        return s.says("tools");
+        // GLM writes its calls in a way that is not known here.
+        return s.says("tools") and !s.observes();
+    }
+    /// What a tool gives comes from a speaker of another name.
+    fn observes(s: *const State) bool {
+        return s.says("'observation'") or s.says("<|observation|>");
+    }
+    fn speaker(s: *const State, role: protocol.Role) []const u8 {
+        return if (role == .tool and s.observes()) "observation" else @tagName(role);
     }
 
     // ── What goes in front of the template ──────────────────────────────
@@ -94,6 +107,32 @@ pub const State = struct {
     }
     fn print(s: *State, comptime format: []const u8, args: anytype) !void {
         s.whole_len += (std.fmt.bufPrint(s.whole[s.whole_len..], format, args) catch return error.TextTooLong).len;
+    }
+    /// The template, with today's date where it asks for it.
+    fn putSource(s: *State) !void {
+        // Granite and SmolLM3 look into these whether they are there or not.
+        if (s.says(" in controls")) try s.put("{%- set controls = [] -%}");
+        if (s.says(" in system_message")) try s.put("{%- set system_message = '' -%}");
+        const word = "strftime_now(";
+        var rest = s.source;
+        while (std.mem.indexOf(u8, rest, word)) |at| {
+            const inside = std.mem.trimStart(u8, rest[at + word.len ..], " ");
+            const quoted = inside.len > 0 and (inside[0] == '\'' or inside[0] == '"');
+            const form = if (quoted) inside[1 .. std.mem.indexOfScalarPos(u8, inside, 1, inside[0]) orelse 1] else "";
+            const after = std.mem.trimStart(u8, inside[@min(inside.len, form.len + 2)..], " ");
+            var b: [128]u8 = undefined;
+            const date = if (form.len > 0 and after.len > 0 and after[0] == ')') dateAs(form, &b) else null;
+            if (date) |d| {
+                try s.put(rest[0..at]);
+                try s.print("'{s}'", .{d});
+                rest = after[1..];
+            } else {
+                // The template then says what it does not know.
+                try s.put(rest[0 .. at + word.len]);
+                rest = rest[at + word.len ..];
+            }
+        }
+        try s.put(rest);
     }
     /// A text from outside, by its place in the list the template is given.
     fn quote(s: *State, text: []const u8) !void {
@@ -184,7 +223,7 @@ pub const State = struct {
         if (plain) {
             for (chat.messages) |m| {
                 if (s.slot_count == s.slots.len) return error.TextTooLong;
-                s.slots[s.slot_count] = .{ .role = @tagName(m.role), .content = m.content, .mark = 1 };
+                s.slots[s.slot_count] = .{ .role = s.speaker(m.role), .content = m.content, .mark = 1 };
                 s.slot_count += 1;
             }
             if (chat.tools.len > 0) try s.put("{%- set sent = messages -%}{%- set messages = messages[:");
@@ -198,7 +237,7 @@ pub const State = struct {
             }
             for (chat.messages, 0..) |m, i| {
                 if (fold and i == 0) continue;
-                try s.print("{{'role': '{s}', 'content': ", .{@tagName(m.role)});
+                try s.print("{{'role': '{s}', 'content': ", .{s.speaker(m.role)});
                 if (fold and i == 1) {
                     if (s.text_len + chat.messages[0].content.len + m.content.len + 2 > s.texts.len) return error.TextTooLong;
                     const both = std.fmt.bufPrint(s.texts[s.text_len..], "{s}\n\n{s}", .{ chat.messages[0].content, m.content }) catch return error.TextTooLong;
@@ -228,8 +267,18 @@ pub const State = struct {
             try s.put("{%- set tools = ");
             try s.json(tools, 0);
             try s.put(" -%}");
+            // SmolLM3 takes each as a text of its own.
+            if (s.says("xml_tools")) {
+                try s.put("{%- set xml_tools = [");
+                var it = tools.items();
+                while (it.next()) |x| {
+                    try s.quote(x.raw);
+                    try s.put(", ");
+                }
+                try s.put("] -%}");
+            }
         }
-        try s.put(s.source);
+        try s.putSource();
         s.template.read(s.whole[0..s.whole_len]) catch |err| return s.failed(err, s.template.problem());
         return s.room.render(&s.template, &.{ .messages = s.slots[0..s.slot_count], .ask = true, .bos = s.bos, .eos = s.eos }) catch |err| return s.failed(err, s.room.problem());
     }
@@ -243,13 +292,67 @@ pub const State = struct {
         return err;
     }
 };
+/// Today, here, as `strftime` writes it; null for what is not known.
+fn dateAs(form: []const u8, out: []u8) ?[]const u8 {
+    if (builtin.os.tag != .windows) return null;
+    var now: Now = undefined;
+    GetLocalTime(&now);
+    return write(form, &now, out);
+}
+fn write(form: []const u8, now: *const Now, out: []u8) ?[]const u8 {
+    const months = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+    const days = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    if (now.month < 1 or now.month > 12 or now.weekday > 6) return null;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < form.len) : (i += 1) {
+        const c = form[i];
+        if (c == '\'' or c == '\\' or c < 32) return null;
+        var b: [8]u8 = undefined;
+        const piece: []const u8 = if (c != '%') form[i..][0..1] else blk: {
+            i += 1;
+            if (i == form.len) return null;
+            const two = switch (form[i]) {
+                'B' => break :blk months[now.month - 1],
+                'b' => break :blk months[now.month - 1][0..3],
+                'A' => break :blk days[now.weekday],
+                'a' => break :blk days[now.weekday][0..3],
+                'Y' => break :blk std.fmt.bufPrint(&b, "{d:0>4}", .{now.year}) catch return null,
+                'd' => now.day,
+                'm' => now.month,
+                'y' => now.year % 100,
+                'H' => now.hour,
+                'M' => now.minute,
+                'S' => now.second,
+                else => return null,
+            };
+            break :blk std.fmt.bufPrint(&b, "{d:0>2}", .{two}) catch return null;
+        };
+        if (piece.len > out.len - n) return null;
+        @memcpy(out[n..][0..piece.len], piece);
+        n += piece.len;
+    }
+    return out[0..n];
+}
+/// SYSTEMTIME of minwinbase.h.
+const Now = extern struct { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, thousandths: u16 };
+extern "kernel32" fn GetLocalTime(*Now) callconv(.winapi) void;
+
+test "dates as templates ask for them" {
+    const now: Now = .{ .year = 2026, .month = 2, .weekday = 1, .day = 9, .hour = 7, .minute = 5, .second = 0, .thousandths = 0 };
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("February 09, 2026", write("%B %d, %Y", &now, &b).?);
+    try std.testing.expectEqualStrings("Mon 09 Feb 26 07:05:00", write("%a %d %b %y %H:%M:%S", &now, &b).?);
+    try std.testing.expect(write("%Q", &now, &b) == null);
+}
+
 /// Why a request was refused, in plain words.
 pub fn reason(s: Dialect, err: anyerror) []const u8 {
     if (s.why_len > 0) return s.why[0..s.why_len];
     return switch (err) {
         error.TextTooLong => "the conversation or its tools are too large for the chat template",
         error.CannotThink => "this model was not taught to think before it answers",
-        error.NoTools => "this model's chat template has no place for tools",
+        error.NoTools => "this model's chat template has no place for tools, or one that is not known here",
         error.BadTools => "the tools are not a valid JSON list",
         error.BadCall => "an earlier tool call is not valid JSON",
         else => @errorName(err),
