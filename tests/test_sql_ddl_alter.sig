@@ -1222,10 +1222,10 @@ fn relationSettings() !void {
     try rejects("ALTER TABLE ul ALTER COLUMN b SET (nope = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
     try run("ALTER TABLE ul ADD COLUMN c INT");
     try run("ALTER TABLE ul DROP COLUMN a CASCADE");
-    try expect(attoptions, "b|{n_distinct=5};c|NULL");
+    try expect(attoptions, "........pg.dropped.1........|NULL;b|{n_distinct=5};c|NULL");
     try sameState(&.{attoptions});
     try run("ALTER TABLE ul ALTER COLUMN b RESET (n_distinct)");
-    try expect(attoptions, "b|NULL;c|NULL");
+    try expect(attoptions, "........pg.dropped.1........|NULL;b|NULL;c|NULL");
     // Partitioned tables have no storage of their own.
     try run("CREATE TABLE pt(a INT) PARTITION BY RANGE (a)");
     try rejects("ALTER TABLE pt SET LOGGED", error.WrongObjectType, options, "NULL");

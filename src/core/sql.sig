@@ -40075,7 +40075,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            try self.recordDropped(alter, source, snap);
+            try self.recordDropped(alter, source);
             // Owned sequences (identity, SERIAL) record their column: it must
             // keep its position (shifting it is 0A000). DROP COLUMN takes
             // the sequence its column owns along (an auto dependency,
@@ -40885,7 +40885,7 @@ pub fn Database(comptime config: Config) type {
         /// The table's dropped columns after `alter`: those before it and
         /// the columns it drops (docs/SQL_COLUMN_NUMBERS.md), kept as the
         /// new definition's text.
-        noinline fn recordDropped(self: *Self, alter: *const B.AlterTable, source: *const S.Table, snap: Snapshot) Error!void {
+        noinline fn recordDropped(self: *Self, alter: *const B.AlterTable, source: *const S.Table) Error!void {
             if (source.relkind != 'r' and source.relkind != 'p' and source.relkind != 'f') return;
             const drops = dropsColumns(source, alter);
             if (S.droppedColumns(source).len == 0 and !drops) return;
@@ -40905,7 +40905,6 @@ pub fn Database(comptime config: Config) type {
                 const info = types.typeInfo(column.data_type);
                 const letter = self.columnStorageSetting(source.oid, position + 1);
                 const local = attributeIsLocal(source, column);
-                const parents = self.inheritedColumnCount(source, column.name.slice(), snap);
                 try list.add(.{
                     .number = @intCast(number),
                     .len = @intCast(info.len),
@@ -40914,8 +40913,9 @@ pub fn Database(comptime config: Config) type {
                     .typmod = attributeTypmod(column.data_type, column.typmod, column.domain != 0),
                     .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
                     .local = local,
-                    // The parent may have dropped its column just before.
-                    .inherited_count = if (local) parents else @max(parents, 1),
+                    // An inherited column goes with its last parent's
+                    // (ATExecDropColumn: attinhcount == 1).
+                    .inherited_count = @intFromBool(!local),
                 });
             }
             text.len = list.len;

@@ -468,7 +468,7 @@ fn multipleInheritance() !void {
     try rejects("ALTER TABLE b DROP COLUMN more", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
     try rejects("ALTER TABLE d RENAME aa TO a2", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
     try run("ALTER TABLE a DROP COLUMN more");
-    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0");
+    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;........pg.dropped.5........|f|1");
     // Children need CASCADE (2BP01).
     try rejects("DROP TABLE a", error.DependentObjects, links, "b|a;c|a;d|a;d|b;d|c");
     try sameState(&.{ links, attributes, "SELECT tableoid::regclass::text, aa FROM a ORDER BY 2" });

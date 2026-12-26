@@ -980,9 +980,9 @@ fn comments() !void {
     try run("DROP VIEW tdd_view");
     try expect(count, "6");
     try run("ALTER TABLE tdd_a DROP COLUMN g");
-    try expect("SELECT col_description('tdd_a'::regclass, 2), col_description('tdd_a'::regclass, 3)", "value column|NULL");
+    try expect("SELECT col_description('tdd_a'::regclass, 2), col_description('tdd_a'::regclass, 3)", "NULL|value column");
     try run("ALTER TABLE tdd_a ADD COLUMN w INT");
-    try expect("SELECT col_description('tdd_a'::regclass, 2), col_description('tdd_a'::regclass, 3)", "value column|NULL");
+    try expect("SELECT col_description('tdd_a'::regclass, 2), col_description('tdd_a'::regclass, 3)", "NULL|value column");
     try sameState();
     // Dropping an object drops its comments (and a table's policies' comments).
     try run("DROP SEQUENCE tdd_seq");
