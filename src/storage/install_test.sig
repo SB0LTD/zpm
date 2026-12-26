@@ -761,7 +761,7 @@ test "a repair keeps the owner's files, in the new volume's own places" {
     try expectEqual(install.Phase.done, repair(sig));
     try expect(std.mem.eql(u8, bootPart(), &plain));
     try expectEqual(@as(usize, 0), job.keptCount() + job.left());
-    // An install keeps nothing.
+    // An install keeps nothing of what was on the drive.
     oldDrive(&old_volume);
     drive.allowed = .{ 0, BLOCKS - 1 };
     var c = config(.install, sig);
@@ -770,6 +770,98 @@ test "a repair keeps the owner's files, in the new volume's own places" {
     while (!job.over()) job.step();
     try expectEqual(install.Phase.done, job.phase);
     try expect(std.mem.eql(u8, bootPart(), &plain));
+}
+
+/// What the system an install is run from has of the owner's.
+const Home = struct {
+    wifi: ?[]const u8,
+    fn read(ctx: *anyopaque, name: *const [11]u8, out: []u8) bool {
+        const h: *const Home = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, name, WIFI)) return false;
+        const d = h.wifi orelse return false;
+        std.debug.assert(d.len == out.len);
+        @memcpy(out, d);
+        return true;
+    }
+};
+fn installFrom(h: *Home, signature: [64]u8) install.Phase {
+    var c = config(.install, signature);
+    c.keep = KEEP[0..1];
+    c.bring = .{ .ctx = h, .readFile = Home.read };
+    job.start(drive.disk(), c, &buffer);
+    while (!job.over()) job.step();
+    return job.phase;
+}
+
+test "a repair brings the owner's networks where the drive has none, and only there" {
+    const OTHER = ("47616c617879 " ++ "b2" ** 32 ++ "\n") ++ " " ** (4096 - 78);
+    const Case = struct { on_drive: []const u8, wifi: ?[]const u8, after: []const u8, brought: usize };
+    for ([_]Case{
+        .{ .on_drive = BLANK_KEY, .wifi = NETWORKS, .after = NETWORKS, .brought = 1 },
+        .{ .on_drive = OTHER, .wifi = NETWORKS, .after = OTHER, .brought = 0 },
+        .{ .on_drive = BLANK_KEY, .wifi = BLANK_KEY, .after = BLANK_KEY, .brought = 0 },
+        .{ .on_drive = BLANK_KEY, .wifi = null, .after = BLANK_KEY, .brought = 0 },
+        .{ .on_drive = BLANK_KEY, .wifi = "\x01" ** 4096, .after = BLANK_KEY, .brought = 0 },
+    }) |k| {
+        try prepare();
+        const sig = newImage(k.after, NV_KEPT, RECORD);
+        volume(&old_volume, 0, 40, 1, &.{ .{ .name = NV, .data = SWITCH }, .{ .name = WIFI, .data = k.on_drive }, .{ .name = TRIED, .data = RECORD } });
+        oldDrive(&old_volume);
+        var h = Home{ .wifi = k.wifi };
+        var c = config(.repair, sig);
+        c.keep = &KEEP;
+        c.bring = .{ .ctx = &h, .readFile = Home.read };
+        job.start(drive.disk(), c, &buffer);
+        while (!job.over()) job.step();
+        try expectEqual(install.Phase.done, job.phase);
+        try expect(std.mem.eql(u8, bootPart(), &expected));
+        try expectEqual(k.brought, job.brought);
+        try expectEqual(@as(usize, 0), job.left());
+        try expectEqual(@as(u32, 0), drive.outside);
+        try expect(forgotten());
+    }
+    // An old volume that does not read: as before, nothing from elsewhere.
+    try prepare();
+    const sig = newImage(BLANK_KEY, BLANK_TEXT, BLANK_TEXT);
+    @memset(&old_volume, 0x55);
+    oldDrive(&old_volume);
+    var h = Home{ .wifi = NETWORKS };
+    var c = config(.repair, sig);
+    c.keep = &KEEP;
+    c.bring = .{ .ctx = &h, .readFile = Home.read };
+    job.start(drive.disk(), c, &buffer);
+    while (!job.over()) job.step();
+    try expectEqual(install.Phase.done, job.phase);
+    try expect(std.mem.eql(u8, bootPart(), &plain) and job.brought == 0);
+}
+
+test "an install brings the owner's networks along; without them it is as ever" {
+    const sig = newImage(NETWORKS, BLANK_TEXT, BLANK_TEXT);
+    const Case = struct { wifi: ?[]const u8, kept: usize, left: usize };
+    for ([_]Case{
+        .{ .wifi = NETWORKS, .kept = 1, .left = 0 },
+        .{ .wifi = BLANK_KEY, .kept = 0, .left = 0 },
+        .{ .wifi = null, .kept = 0, .left = 1 },
+        .{ .wifi = "\x01" ** 4096, .kept = 0, .left = 1 },
+    }) |k| {
+        drive.fill(33);
+        var h = Home{ .wifi = k.wifi };
+        try expectEqual(install.Phase.done, installFrom(&h, sig));
+        try expectEqual(k.kept, job.keptCount());
+        try expectEqual(k.left, job.left());
+        try expect(std.mem.eql(u8, bootPart(), if (k.kept == 1) &expected else &plain));
+        try install.checkLayout(drive.disk(), SHAPE, &DATA_TYPE, &spare[0], &spare[1]);
+        for (drive.dirty) |x| try expect(!x);
+        try expect(forgotten());
+    }
+    // An image with no place for them: installed all the same.
+    const other = image(34);
+    drive.fill(35);
+    var h = Home{ .wifi = NETWORKS };
+    try expectEqual(install.Phase.done, installFrom(&h, other));
+    try expectEqual(@as(usize, 1), job.left());
+    try expect(std.mem.eql(u8, bootPart(), &stick.data));
+    try expect(forgotten());
 }
 
 test "a kept file of the wrong size, or damaged, is left behind and the others kept" {

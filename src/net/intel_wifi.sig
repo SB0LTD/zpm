@@ -240,13 +240,36 @@ pub fn phyCommand(b: *[32]u8, action: Action, channel: u8) void {
     b[12] = band(channel);
 }
 
-pub fn receiveChainCommand(b: *[32]u8, antennas: u32) void {
-    put32(b, 4, antennas << 1 | 1 << 10 | 1 << 12);
+/// `streams`: how many at once may come (1 without 802.11n).
+pub fn receiveChainCommand(b: *[32]u8, antennas: u32, streams: u32) void {
+    put32(b, 4, antennas << 1 | streams << 10 | streams << 12);
 }
 
 /// What the access point's beacons say about their own timing: needed to
 /// tell the firmware when to expect the next one.
 pub const Timing = struct { tsf: u64 = 0, heard_at: u32 = 0, interval: u16 = 100, dtim_count: u8 = 0, dtim_period: u8 = 0 };
+
+/// What an access point says about 802.11n ("HT"), at 20 MHz.
+pub const Ht = struct {
+    capability: u16 = 0,
+    /// Largest aggregate (bits 0-1) and the gap between its frames (2-4).
+    ampdu: u8 = 0,
+    /// MCS 0-7, and 8-15 on two streams.
+    mcs: [2]u8 = .{ 0, 0 },
+    /// Others here do not hear 802.11n: announce each frame to them.
+    protect: bool = false,
+};
+
+/// One access category's turn at the air.
+pub const Turn = struct { min: u16, max: u16, aifs: u8, txop: u16 };
+/// Best effort, background, video, voice: what 802.11 says without word
+/// from the access point (`txop` in µs).
+pub const default_turns = [4]Turn{
+    .{ .min = 15, .max = 1023, .aifs = 3, .txop = 0 },
+    .{ .min = 15, .max = 1023, .aifs = 7, .txop = 0 },
+    .{ .min = 7, .max = 15, .aifs = 2, .txop = 3008 },
+    .{ .min = 3, .max = 7, .aifs = 2, .txop = 1504 },
+};
 
 pub const Link = struct {
     mac: [6]u8,
@@ -259,6 +282,11 @@ pub const Link = struct {
     protect: bool = false,
     timing: Timing = .{},
     aid: u16 = 0,
+    /// Null: without 802.11n.
+    ht: ?Ht = null,
+    /// Frames carry a traffic class (WMM), and have a queue for it.
+    wmm: bool = false,
+    turns: [4]Turn = default_turns,
 };
 
 /// Bit per rate in the firmware's order: 1, 2, 5.5, 11, then 6 to 54 Mbit/s.
@@ -297,21 +325,18 @@ pub fn macCommand(b: *[148]u8, action: Action, link: Link) void {
     const acks = ackRates(link);
     put32(b, 32, acks.cck);
     put32(b, 36, acks.ofdm);
-    put32(b, 40, if (link.protect) 8 else 0);
+    const mixed = if (link.ht) |ht| ht.protect else false;
+    put32(b, 40, @as(u32, if (link.protect) 8 else 0) | @as(u32, if (mixed) 1 << 23 | 1 << 24 else 0));
     put32(b, 44, if (link.short_preamble) 0x20 else 0);
     put32(b, 48, if (link.short_slot or is5GHz(link.channel)) 0x10 else 0);
-    const Queue = struct { fifo: u3, min: u16, max: u16, aifs: u8, txop: u16 };
-    for ([_]Queue{
-        .{ .fifo = 1, .min = 15, .max = 1023, .aifs = 7, .txop = 0 },
-        .{ .fifo = 2, .min = 15, .max = 1023, .aifs = 3, .txop = 0 },
-        .{ .fifo = 3, .min = 7, .max = 15, .aifs = 2, .txop = 3008 },
-        .{ .fifo = 4, .min = 3, .max = 7, .aifs = 2, .txop = 1504 },
-    }) |q| {
-        const at = 60 + 8 * @as(usize, q.fifo);
+    if (link.aid != 0) put32(b, 56, @as(u32, if (link.wmm) 1 else 0) | @as(u32, if (link.ht != null) 2 else 0));
+    // (the firmware's order: background, best effort, video, voice)
+    for ([_]u3{ 2, 1, 3, 4 }, link.turns) |fifo, q| {
+        const at = 60 + 8 * @as(usize, fifo);
         put16(b, at, q.min);
         put16(b, at + 2, q.max);
         b[at + 4] = q.aifs;
-        b[at + 5] = @as(u8, 1) << q.fifo;
+        b[at + 5] = @as(u8, 1) << fifo;
         put16(b, at + 6, q.txop);
     }
     const t = link.timing;
@@ -337,10 +362,24 @@ pub fn bindingCommand(b: *[28]u8, action: Action) void {
     put32(b, 16, 0xffffffff);
 }
 
-pub fn stationCommand(b: *[48]u8, modify: bool, bssid: [6]u8) void {
+/// The access point's record; what it can do is said once it accepted us.
+pub fn stationCommand(b: *[48]u8, modify: bool, link: Link, antennas: u32) void {
     b[0] = @intFromBool(modify);
-    if (!modify) b[8..14].* = bssid;
-    put32(b, 24, 0x3c000000);
+    if (!modify) {
+        b[8..14].* = link.bssid;
+    }
+    // No aggregates until agreed, in any class: said with every change, as
+    // Linux does.
+    put16(b, 2, 0xffff);
+    var flags: u32 = 0;
+    var mask: u32 = 0x3c000000; // channel width, streams
+    if (modify) if (link.ht) |ht| {
+        mask |= 0xf << 19 | 7 << 23;
+        flags = @as(u32, ht.ampdu & 3) << 19 | @as(u32, ht.ampdu >> 2 & 7) << 23;
+        if (antennas > 1 and ht.mcs[1] != 0) flags |= 1 << 28;
+    };
+    put32(b, 20, flags);
+    put32(b, 24, mask);
 }
 
 pub fn drainCommand(b: *[48]u8, drain: bool) void {
@@ -349,10 +388,18 @@ pub fn drainCommand(b: *[48]u8, drain: bool) void {
     put32(b, 24, 1 << 12);
 }
 
-pub fn rateCommand(b: *[28]u8, rates: []const u8) void {
+/// What the firmware may choose from for each frame.
+pub fn rateCommand(b: *[28]u8, link: Link, antennas: u32) void {
     b[6] = 1; // one antenna for legacy rates
-    put16(b, 10, rateBits(rates, false));
+    put16(b, 10, rateBits(link.rates, false));
     put16(b, 24, 2346);
+    const ht = link.ht orelse return;
+    b[5] = 1;
+    b[6] = @truncate(antennas & 3);
+    b[7] = @intFromBool(ht.capability & 0x20 != 0); // the short guard interval
+    put16(b, 12, ht.mcs[0]);
+    if (@popCount(antennas & 3) > 1) put16(b, 18, ht.mcs[1]);
+    put16(b, 24, 3839);
 }
 
 pub fn keyCommand(b: *[80]u8, action: Action, id: u8, group: bool, key: [16]u8) void {
@@ -438,6 +485,9 @@ pub const Mpdu = struct {
     pn: u48 = 0,
     /// Which key opened it (packet numbers count per key).
     key_id: u2 = 0,
+    /// The chip took several frames sent as one apart: which this is (they
+    /// share a packet number). Null: it came alone.
+    part: ?u7 = null,
 
     pub fn parse(d: []const u8) ?Mpdu {
         if (d.len < 48) return null;
@@ -461,6 +511,7 @@ pub const Mpdu = struct {
             .channel = d[34],
             .heard_at = get32(d, 36),
             .encrypted = f[1] & 0x40 != 0,
+            .part = if (d[3] & 0x40 != 0) @truncate(d[4]) else null,
         };
         var start = hl;
         var end = len;
@@ -501,6 +552,9 @@ pub const Bss = struct {
     rsn_len: u8 = 0,
     group_cipher: u8 = 4,
     timing: Timing = .{},
+    ht: ?Ht = null,
+    wmm: bool = false,
+    turns: [4]Turn = default_turns,
 
     pub fn rsnElement(self: *const Bss) []const u8 {
         return self.rsn[0..self.rsn_len];
@@ -521,7 +575,38 @@ pub const Bss = struct {
             .protect = self.protect,
             .timing = self.timing,
             .aid = aid,
+            .ht = if (self.wmm) self.ht else null, // (802.11n needs WMM)
+            .wmm = self.wmm,
+            .turns = self.turns,
         };
+    }
+
+    /// The elements that say what an access point can do, from a beacon or
+    /// its answer to an association.
+    pub fn ability(self: *Bss, id: u8, v: []const u8) void {
+        switch (id) {
+            45 => if (v.len >= 26) {
+                const protect = if (self.ht) |h| h.protect else false;
+                self.ht = .{ .capability = get16(v, 0), .ampdu = v[2], .mcs = v[3..5].*, .protect = protect };
+            },
+            61 => if (v.len >= 3) if (self.ht) |*h| {
+                h.protect = v[2] & 1 != 0;
+            },
+            221 => if (v.len >= 7 and std.mem.eql(u8, v[0..5], &.{ 0x00, 0x50, 0xf2, 2, v[4] }) and v[4] <= 1) {
+                self.wmm = true;
+                if (v[4] != 1 or v.len < 24) return;
+                for (0..4) |i| {
+                    const r = v[8 + 4 * i ..][0..4];
+                    self.turns[r[0] >> 5 & 3] = .{
+                        .min = @intCast((@as(u32, 1) << @as(u4, @truncate(r[1]))) - 1),
+                        .max = @intCast((@as(u32, 1) << @as(u4, @truncate(r[1] >> 4))) - 1),
+                        .aifs = @max(r[0] & 15, 2),
+                        .txop = get16(r, 2) *| 32,
+                    };
+                }
+            },
+            else => {},
+        }
     }
 
     /// A beacon or probe response with a name; null for anything else.
@@ -568,6 +653,7 @@ pub const Bss = struct {
                 },
                 else => {},
             }
+            e.ability(rest[0], v);
             rest = rest[2 + len ..];
         }
         if (e.name_len == 0 or e.name[0] == 0 or std.mem.indexOfScalar(u8, &channel_order, e.channel) == null) return null;
@@ -662,7 +748,7 @@ pub const Memory = struct {
     /// addressed alike by the CPU and the device.
     rings: u64,
     firmware: u64,
-    pub const ring_pages = 804;
+    pub const ring_pages = 948;
     pub const firmware_pages = 480;
 };
 
@@ -684,6 +770,9 @@ pub fn Device(comptime Io: type) type {
         const at_cmd = 36 << 12;
         const at_tx = 164 << 12;
         const at_rx = 292 << 12;
+        // The second transmit queue's; its byte counts follow the first's.
+        const at_tx_tfd_2 = 804 << 12;
+        const at_tx_2 = 820 << 12;
         const slot = 2048;
 
         io: *Io,
@@ -705,11 +794,15 @@ pub fn Device(comptime Io: type) type {
         last_command: [2]u8 = .{ 0, 0 },
 
         rx_at: u16 = 0,
-        tx_at: u8 = 0,
-        tx_done: u8 = 0,
-        tx_queue: u8 = 0,
+        /// Everything without a traffic class, and best effort.
+        tx: [2]Queue = .{ .{}, .{} },
         tx_five: bool = false,
         tx_failed: u32 = 0,
+        /// Reports of frames sent several in one.
+        tx_joined: u32 = 0,
+        /// The last things the firmware said that nothing here listens to
+        /// (group << 8 | code), for the log when it stops sending.
+        unheard: [6]u16 = @splat(0),
 
         alive: enum { no, ok, bad } = .no,
         initialized: bool = false,
@@ -720,8 +813,18 @@ pub fn Device(comptime Io: type) type {
         faulted: bool = false,
         lmac_error: u32 = 0,
         umac_error: u32 = 0,
-        added: packed struct { phy: bool = false, mac: bool = false, binding: bool = false, station: bool = false, queue: bool = false, pairwise: bool = false, association: bool = false } = .{},
+        added: packed struct { phy: bool = false, mac: bool = false, binding: bool = false, station: bool = false, pairwise: bool = false, association: bool = false } = .{},
         group_keys: u4 = 0,
+
+        const Queue = struct {
+            added: bool = false,
+            id: u8 = 0,
+            at: u8 = 0,
+            done: u8 = 0,
+            /// When a frame last left it, or came to it while empty.
+            moved: u64 = 0,
+        };
+        const queue_class = [2]u8{ 15, 0 };
 
         // Registers.
         fn rd(d: *Self, reg: u32) u32 {
@@ -1127,7 +1230,8 @@ pub fn Device(comptime Io: type) type {
                 },
                 0x104 => d.initialized = true,
                 0x1c1 => if (Mpdu.parse(b)) |m| d.io.mpdu(m),
-                0x11c => d.transmitted(p.queue, b),
+                0x11c => d.transmitted(b),
+                0x1c5 => d.transmittedJoined(b),
                 0x10f => d.scanning = false,
                 0x4fe => d.faulted = true, // too hot: the firmware switched the radio off
                 0x1a2, 0x3f6 => if (b.len >= 8) {
@@ -1136,7 +1240,10 @@ pub fn Device(comptime Io: type) type {
                 0x3fb => if (b.len >= 16 and get32(b, 12) == 0) {
                     d.protection = if (get32(b, 4) == 1 and get32(b, 8) == 1) .held else .none;
                 },
-                else => {},
+                else => |what| if (p.notice and d.unheard[0] != what) {
+                    std.mem.copyBackwards(u16, d.unheard[1..], d.unheard[0 .. d.unheard.len - 1]);
+                    d.unheard[0] = what;
+                },
             }
         }
 
@@ -1170,7 +1277,8 @@ pub fn Device(comptime Io: type) type {
             phyCommand(d.fixed(1, 0x08, 32), .add, link.channel);
             try d.finish();
             d.added.phy = true;
-            receiveChainCommand(d.fixed(5, 0x08, 32), d.fw.rxAntennas());
+            const antennas = d.fw.rxAntennas();
+            receiveChainCommand(d.fixed(5, 0x08, 32), antennas, if (link.ht != null and @popCount(antennas) > 1) 2 else 1);
             try d.finish();
             macCommand(d.fixed(1, 0x28, 148), .add, link);
             try d.finish();
@@ -1179,24 +1287,12 @@ pub fn Device(comptime Io: type) type {
             try d.finish();
             try d.expect(0xffffffff, 0);
             d.added.binding = true;
-            stationCommand(d.fixed(1, 0x18, 48), false, link.bssid);
+            stationCommand(d.fixed(1, 0x18, 48), false, link, d.fw.txAntennas());
             try d.finish();
             try d.expect(0xff, 1);
             d.added.station = true;
-            const q = d.fixed(5, 0x17, 36);
-            put32(q, 4, 1);
-            q[8] = 15; // everything outside QoS
-            put32(q, 16, 5); // 256 frames
-            put64(q, 20, d.mem.rings + at_bytes);
-            put64(q, 28, d.mem.rings + at_tx_tfd);
-            try d.finish();
-            if (d.answer_len < 6) return error.BadAnswer;
-            const queue = get16(&d.answer, 0);
-            if (queue == 0 or queue > 127) return error.BadAnswer;
-            d.tx_queue = @intCast(queue);
-            d.tx_at = @truncate(get16(&d.answer, 4));
-            d.tx_done = d.tx_at;
-            d.added.queue = true;
+            try d.addQueue(0);
+            if (link.wmm) try d.addQueue(1);
             d.missed_beacons = 0;
             d.tx_five = is5GHz(link.channel);
             const s = d.begin(3, 0x05, 24);
@@ -1206,9 +1302,24 @@ pub fn Device(comptime Io: type) type {
             try d.finish();
         }
 
+        fn addQueue(d: *Self, i: u1) Error!void {
+            const q = d.fixed(5, 0x17, 36);
+            put32(q, 4, 1);
+            q[8] = queue_class[i];
+            put32(q, 16, 5); // 256 frames
+            put64(q, 20, d.mem.rings + at_bytes + @as(u64, i) * 1024);
+            put64(q, 28, d.mem.rings + @as(u64, if (i == 0) at_tx_tfd else at_tx_tfd_2));
+            try d.finish();
+            if (d.answer_len < 6) return error.BadAnswer;
+            const id = get16(&d.answer, 0);
+            if (id == 0 or id > 127) return error.BadAnswer;
+            const at_frame: u8 = @truncate(get16(&d.answer, 4));
+            d.tx[i] = .{ .added = true, .id = @intCast(id), .at = at_frame, .done = at_frame };
+        }
+
         /// The access point accepted us.
         pub fn associated(d: *Self, link: Link) Error!void {
-            stationCommand(d.fixed(1, 0x18, 48), true, link.bssid);
+            stationCommand(d.fixed(1, 0x18, 48), true, link, d.fw.txAntennas());
             try d.finish();
             try d.expect(0xff, 1);
             d.added.association = true;
@@ -1225,7 +1336,7 @@ pub fn Device(comptime Io: type) type {
             try d.finish();
             put16(d.begin(1, 0xa9, 40), 6, 25); // keep-alive, seconds
             try d.finish();
-            rateCommand(d.fixed(5, 0x0f, 28), link.rates);
+            rateCommand(d.fixed(5, 0x0f, 28), link, d.fw.txAntennas());
             try d.finish();
         }
 
@@ -1277,14 +1388,14 @@ pub fn Device(comptime Io: type) type {
                     try d.updateTiming(gone);
                     d.added.association = false;
                 }
-                if (d.added.queue) {
+                for (&d.tx, queue_class) |*queue, class| if (queue.added) {
                     const q = d.begin(5, 0x17, 36);
                     put32(q, 0, 1);
                     put32(q, 4, 1);
-                    put32(q, 8, 15);
+                    put32(q, 8, class);
                     try d.finish();
-                    d.added.queue = false;
-                }
+                    queue.added = false;
+                };
                 _ = d.begin(1, 0x19, 4);
                 try d.finish();
                 d.added.station = false;
@@ -1308,23 +1419,28 @@ pub fn Device(comptime Io: type) type {
 
         // Sending.
         pub fn queued(d: *const Self) u8 {
-            return d.tx_at -% d.tx_done;
+            return @max(d.tx[0].at -% d.tx[0].done, d.tx[1].at -% d.tx[1].done);
         }
-        /// A frame with a 24-byte 802.11 header, in two parts. Management,
+        /// A frame in two parts after its 802.11 header: 24 bytes, or 26 with
+        /// a traffic class (a data frame, where the link has WMM). Management,
         /// multicast and `slow` frames go at the band's lowest rate; the
         /// firmware picks the others'. With the header's protected bit the
         /// chip adds the CCMP header and encrypts.
-        pub fn send(d: *Self, header: *const [24]u8, parts: [2][]const u8, slow: bool) bool {
+        pub fn send(d: *Self, header: []const u8, parts: [2][]const u8, slow: bool) bool {
             const len = parts[0].len + parts[1].len;
-            if (!d.added.queue or d.faulted or len > slot - 64 or d.queued() >= 240) return false;
-            const where = d.mem.rings + at_tx + @as(u64, d.tx_at) * slot;
+            const class = header[0] & 0x8c == 0x88;
+            std.debug.assert(header.len == @as(usize, if (class) 26 else 24));
+            const queue = &d.tx[@intFromBool(class)];
+            if (!queue.added or d.faulted or len > slot - 64 or queue.at -% queue.done >= 240) return false;
+            const where = d.mem.rings + @as(u64, if (class) at_tx_2 else at_tx) + @as(u64, queue.at) * slot;
             const b = @as([*]u8, @ptrFromInt(where))[0..slot];
             @memset(b[0..64], 0);
             b[0] = 0x1c;
-            b[2] = d.tx_at;
-            b[3] = d.tx_queue;
-            put16(b, 4, @intCast(24 + len));
-            put16(b, 6, 12 << 8); // header length in half-words
+            b[2] = queue.at;
+            b[3] = queue.id;
+            put16(b, 4, @intCast(header.len + len));
+            // The header's length in half-words; two bytes fill 26 up to 28.
+            put16(b, 6, if (class) 13 << 8 | 1 << 13 else 12 << 8);
             const own_rate = slow or header[0] & 0x0c != 8 or header[4] & 1 != 0;
             var flags: u32 = if (header[1] & 0x40 == 0) 2 else 0;
             if (own_rate) {
@@ -1333,29 +1449,59 @@ pub fn Device(comptime Io: type) type {
                 put32(b, 20, if (d.tx_five) 0x4100 else 0x4000);
             }
             put32(b, 8, flags);
-            b[24..48].* = header.*;
+            @memcpy(b[24..][0..header.len], header);
             @memcpy(b[64..][0..parts[0].len], parts[0]);
             @memcpy(b[64 + parts[0].len ..][0..parts[1].len], parts[1]);
-            const t = d.at(*[256]u8, at_tx_tfd + @as(usize, d.tx_at) * 256);
+            const t = d.at(*[256]u8, @as(usize, if (class) at_tx_tfd_2 else at_tx_tfd) + @as(usize, queue.at) * 256);
             segment(t, 0, where, 20);
-            segment(t, 1, where + 20, 28);
+            segment(t, 1, where + 20, if (class) 32 else 28);
             segment(t, 2, where + 64, len);
             put16(t, 0, if (len == 0) 2 else 3);
-            const bytes = d.at(*[640]u8, at_bytes);
-            put16(bytes, 2 * @as(usize, d.tx_at), @intCast((24 + len + 3) / 4));
-            d.tx_at +%= 1;
+            const bytes = d.at(*[640]u8, @as(usize, at_bytes) + if (class) @as(usize, 1024) else 0);
+            put16(bytes, 2 * @as(usize, queue.at), @intCast((header.len + len + 3) / 4));
+            if (queue.at == queue.done) queue.moved = d.io.nowUs();
+            queue.at +%= 1;
             d.io.barrier();
-            d.wr(csr.write_pointer, @as(u32, d.tx_queue) << 16 | d.tx_at);
+            d.wr(csr.write_pointer, @as(u32, queue.id) << 16 | queue.at);
             return true;
         }
 
-        fn transmitted(d: *Self, queue: u8, b: []const u8) void {
-            if (!d.added.queue or queue != d.tx_queue or b.len < 48 or b[0] != 1) return;
+        /// Frames have waited this long and none left: the firmware no longer
+        /// sends (it gives up on a frame well before). Only a restart helps.
+        pub fn stuck(d: *Self, us: u64) bool {
+            const now = d.io.nowUs();
+            for (&d.tx) |*q| if (q.added and q.at != q.done and now -% q.moved > us) return true;
+            return false;
+        }
+
+        /// Everything before `next` has left queue `id`. (The firmware counts
+        /// on to 4096, past the ring's 256.)
+        fn left(d: *Self, id: u16, next: u8) void {
+            for (&d.tx) |*q| if (q.added and q.id == id) {
+                if (next == q.done or next -% q.done > q.at -% q.done) return;
+                q.done = next;
+                q.moved = d.io.nowUs();
+            };
+        }
+
+        /// Several frames sent in one and acknowledged together.
+        fn transmittedJoined(d: *Self, b: []const u8) void {
+            if (b.len < 32) return;
+            d.tx_joined +%= 1;
+            const n = get16(b, 28);
+            for (0..n) |i| {
+                const at_queue = 32 + 8 * i;
+                if (b.len < at_queue + 8) return;
+                d.left(get16(b, at_queue), @truncate(get16(b, at_queue + 2)));
+            }
+        }
+
+        fn transmitted(d: *Self, b: []const u8) void {
+            // (of several in one, `transmittedJoined` tells)
+            if (b.len < 48 or b[0] != 1) return;
             const status = b[40];
             if (status != 1 and status != 2) d.tx_failed +%= 1;
-            const next = get32(b, 44);
-            // Everything before `next` has left the queue.
-            if (next < ring and @as(u8, @intCast(next)) -% d.tx_done <= d.queued()) d.tx_done = @intCast(next);
+            d.left(get16(b, 36), @truncate(get32(b, 44)));
         }
 
         /// The firmware's own account of a fault: words from its two error
@@ -1386,6 +1532,7 @@ pub fn Device(comptime Io: type) type {
             d.clear(csr.control, 4);
             d.softReset();
             d.added = .{};
+            d.tx = .{ .{}, .{} };
             d.group_keys = 0;
             d.scanning = false;
         }
