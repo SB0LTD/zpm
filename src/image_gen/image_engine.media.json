@@ -1,0 +1,31 @@
+{
+ "protocol": 1,
+ "id": "sbai-image",
+ "name": "sbai pictures",
+ "program": "image_engine.exe",
+ "args": [],
+ "models": [
+  {
+   "id": "z-image-turbo",
+   "name": "Z-Image-Turbo",
+   "license": "Apache-2.0",
+   "note": "Follows prompts closely, in English and Chinese, and writes words into pictures. Needs an NVIDIA card with 8 GB.",
+   "path": "C:\\Just-Things\\Projects\\Models\\z-image-turbo",
+   "memory_mb": 7000,
+   "tasks": ["image"],
+   "workflows": ["create", "transform"],
+   "min_side": 256,
+   "max_side": 2048,
+   "grid": 16,
+   "max_pixels": 1572864,
+   "width": 1024,
+   "height": 1024,
+   "max_steps": 20,
+   "steps": 8,
+   "max_guidance": 0,
+   "max_count": 8,
+   "strength": 0.6,
+   "preview": true
+  }
+ ]
+}

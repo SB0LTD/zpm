@@ -1,0 +1,49 @@
+//! Pictures from words, on an NVIDIA card: Z-Image-Turbo (Apache-2.0).
+//!
+//!   text         the prompt's tokens and Qwen3-4B, which reads them
+//!   transformer  the picture model
+//!   vae          latents to pixels and back
+//!   schedule     steps and noise
+//!   device       the card, or the processor for tests
+//!   pipeline     all of it together
+const std = @import("std");
+pub const kernels = @import("kernels.sig");
+pub const device = @import("device.sig");
+pub const weights = @import("weights.sig");
+pub const nn = @import("nn.sig");
+pub const text = @import("text_encoder.sig");
+pub const transformer = @import("transformer.sig");
+pub const vae = @import("vae.sig");
+pub const schedule = @import("schedule.sig");
+pub const pipeline = @import("pipeline.sig");
+
+/// Memory straight from the system: too much for a program's image.
+pub const System = struct {
+    extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]align(4096) u8;
+    extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+
+    pub fn take(bytes: usize) error{OutOfMemory}![]align(4096) u8 {
+        // Reserved and committed, for reading and writing.
+        const p = VirtualAlloc(null, bytes, 0x3000, 4) orelse return error.OutOfMemory;
+        return p[0..bytes];
+    }
+    pub fn give(memory: []align(4096) u8) void {
+        _ = VirtualFree(memory.ptr, 0, 0x8000);
+    }
+};
+
+pub fn mapFile(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const size = try file.length(io);
+    if (size == 0) return error.Empty;
+    // Without `populate` Windows refuses, and all of the file would be read
+    // into the heap instead.
+    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = true });
+}
+
+test {
+    _ = schedule;
+    _ = pipeline;
+    _ = @import("tests.sig");
+}
