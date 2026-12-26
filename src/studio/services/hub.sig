@@ -185,6 +185,11 @@ fn validRevision(rev: []const u8) bool {
 }
 
 pub const default_base = "https://huggingface.co";
+pub const scope_base = "https://modelscope.cn";
+/// Whether this address is ModelScope, which speaks its own way.
+pub fn modelScope(base: []const u8) bool {
+    return text.findFold(base, "modelscope") != null;
+}
 
 /// Why an address can not stand in for the Hub; null when it can. Plain http
 /// is only for this computer: the exchange refuses it elsewhere as well.
@@ -225,12 +230,22 @@ pub const Client = struct {
     /// The last body was longer than the buffer.
     cut: bool = false,
 
+    /// ModelScope answers other questions than the hub and its copies do.
+    fn scope(self: *const Client) bool {
+        return modelScope(self.base);
+    }
+
+    fn branch(self: *const Client, revision: []const u8) []const u8 {
+        return if (self.scope() and std.mem.eql(u8, revision, "main")) "master" else revision;
+    }
+
     // ── Search ──
 
     pub fn search(self: *Client, kind: Kind, query: Query, rows: []Repo, arena: *text.Arena, page: *Page) Error![]Repo {
         if (query.limit == 0 or query.limit > 1000) return error.InvalidRequest;
         var url_buf: [4096]u8 = undefined;
         var b: text.Builder = .{ .buf = &url_buf };
+        if (self.scope()) return self.scopeSearch(&b, kind, query, 1, rows, arena, page);
         self.searchUrl(&b, kind, query) catch return error.InvalidRequest;
         return self.searchAt(b.text(), rows, arena, page);
     }
@@ -286,6 +301,7 @@ pub const Client = struct {
         self.last = "";
         const body = try self.get(url, false);
         const out = try readSearch(body, rows, arena);
+        if (self.scope()) self.scopeNext(url, out.len);
         self.takePage(page);
         self.last = body;
         return out;
@@ -293,7 +309,14 @@ pub const Client = struct {
     /// The rows of a search answer that was kept.
     pub fn readSearch(body: []const u8, rows: []Repo, arena: *text.Arena) Error![]Repo {
         var r = json.Reader.init(body);
-        if (r.next().kind != .begin_array) return error.BadAnswer;
+        var first = r.next();
+        // ModelScope: {"data":{"models":[...]}}.
+        if (first.kind == .begin_object) {
+            first = r.findKey("data") orelse return error.BadAnswer;
+            if (first.kind != .begin_object) return error.BadAnswer;
+            first = r.findKey(if (std.mem.find(u8, body, "\"datasets\"") != null and std.mem.find(u8, body, "\"models\"") == null) "datasets" else "models") orelse return error.BadAnswer;
+        }
+        if (first.kind != .begin_array) return error.BadAnswer;
         var n: usize = 0;
         while (true) {
             const t = r.next();
@@ -310,6 +333,17 @@ pub const Client = struct {
 
     pub fn repo(self: *Client, kind: Kind, id: []const u8, arena: *text.Arena) Error!Repo {
         var url_buf: [2048]u8 = undefined;
+        if (self.scope()) {
+            var a = try self.repoUrl(&url_buf, "/openapi/v1", kind, id);
+            var q = json.Reader.init(try self.get(a.text(), false));
+            if (q.next().kind != .begin_object) return error.BadAnswer;
+            const data = q.findKey("data") orelse return error.BadAnswer;
+            if (data.kind != .begin_object) return error.BadAnswer;
+            var out = try readRepo(&q, arena);
+            // (it has branches here, "master" being the usual one)
+            out.commit = "master";
+            return out;
+        }
         var b = try self.repoUrl(&url_buf, "/api", kind, id);
         b.put("?") catch return error.InvalidRequest;
         expand(&b, kind) catch return error.InvalidRequest;
@@ -323,7 +357,8 @@ pub const Client = struct {
         if (!validRepoId(id)) return error.InvalidRepoId;
         var b: text.Builder = .{ .buf = buf };
         b.put(self.base) catch return error.InvalidRequest;
-        b.put(prefix) catch return error.InvalidRequest;
+        // "/.": the kind is named, without anything before it.
+        if (!std.mem.eql(u8, prefix, "/.")) b.put(prefix) catch return error.InvalidRequest;
         // Pages of models have no prefix; the API always names the kind.
         b.put(if (kind == .dataset) "/datasets/" else if (prefix.len > 0) "/models/" else "/") catch return error.InvalidRequest;
         b.put(id) catch return error.InvalidRequest;
@@ -335,6 +370,7 @@ pub const Client = struct {
     pub fn files(self: *Client, kind: Kind, id: []const u8, revision: []const u8, rows: []File, arena: *text.Arena) Error![]File {
         if (!validRevision(revision)) return error.InvalidRequest;
         var url_buf: [2048]u8 = undefined;
+        if (self.scope()) return self.scopeFiles(&url_buf, kind, id, revision, rows, arena);
         var b = try self.repoUrl(&url_buf, "/api", kind, id);
         b.put("/tree/") catch return error.InvalidRequest;
         b.encoded(revision, false) catch return error.InvalidRequest;
@@ -373,9 +409,9 @@ pub const Client = struct {
     pub fn card(self: *Client, kind: Kind, id: []const u8, revision: []const u8, out: []u8) Error!Card {
         if (!validRevision(revision)) return error.InvalidRequest;
         var url_buf: [2048]u8 = undefined;
-        var b = try self.repoUrl(&url_buf, "", kind, id);
-        b.put("/raw/") catch return error.InvalidRequest;
-        b.encoded(revision, false) catch return error.InvalidRequest;
+        var b = try self.repoUrl(&url_buf, if (self.scope()) "/." else "", kind, id);
+        b.put(if (self.scope()) "/resolve/" else "/raw/") catch return error.InvalidRequest;
+        b.encoded(self.branch(revision), false) catch return error.InvalidRequest;
         b.put("/README.md") catch return error.InvalidRequest;
         const whole = self.buffer;
         defer self.buffer = whole;
@@ -388,12 +424,109 @@ pub const Client = struct {
     /// Address of a file's contents, for the download manager.
     pub fn fileUrl(self: *const Client, kind: Kind, id: []const u8, revision: []const u8, path: []const u8, out: []u8) Error![]const u8 {
         if (!validRevision(revision)) return error.InvalidRequest;
-        var b = try self.repoUrl(out, "", kind, id);
+        var b = try self.repoUrl(out, if (self.scope()) "/." else "", kind, id);
         b.put("/resolve/") catch return error.InvalidRequest;
-        b.encoded(revision, false) catch return error.InvalidRequest;
+        b.encoded(self.branch(revision), false) catch return error.InvalidRequest;
         b.put("/") catch return error.InvalidRequest;
         b.encoded(path, true) catch return error.InvalidRequest;
         return b.text();
+    }
+
+    fn scopeSearch(self: *Client, b: *text.Builder, kind: Kind, query: Query, number: u32, rows: []Repo, arena: *text.Arena, page: *Page) Error![]Repo {
+        writeScope(self.base, b, kind, query, number) catch return error.InvalidRequest;
+        return self.searchAt(b.text(), rows, arena, page);
+    }
+    fn writeScope(base: []const u8, b: *text.Builder, kind: Kind, query: Query, number: u32) text.Builder.Error!void {
+        try b.put(base);
+        try b.put(if (kind == .model) "/openapi/v1/models?page_number=" else "/openapi/v1/datasets?page_number=");
+        try b.number(number);
+        // At most 50.
+        try b.put("&page_size=");
+        try b.number(@min(query.limit, 50));
+        try b.put("&sort=");
+        try b.put(switch (query.sort) {
+            .trending => "default",
+            .downloads => "downloads",
+            .likes => "likes",
+            .created, .modified => "last_modified",
+        });
+        // It has no mark for formats that every repository carries: the word
+        // is in the names.
+        const gguf = for (query.filters) |f| {
+            if (text.eqlFold(f, "gguf")) break true;
+        } else false;
+        if (query.search.len > 0 or gguf) {
+            try b.put("&search=");
+            try b.encoded(query.search, false);
+            if (gguf and text.findFold(query.search, "gguf") == null) {
+                if (query.search.len > 0) try b.put("%20");
+                try b.put("GGUF");
+            }
+        }
+        if (query.author.len > 0) {
+            try b.put("&owner=");
+            try b.encoded(query.author, false);
+        }
+    }
+    /// The address of the page after this one, when this one was full.
+    fn scopeNext(self: *Client, url: []const u8, got: usize) void {
+        self.next_len = 0;
+        const number_at = (std.mem.find(u8, url, "page_number=") orelse return) + "page_number=".len;
+        const number_end = std.mem.findScalarPos(u8, url, number_at, '&') orelse return;
+        const size_at = (std.mem.find(u8, url, "page_size=") orelse return) + "page_size=".len;
+        const size_end = std.mem.findScalarPos(u8, url, size_at, '&') orelse return;
+        const number = text.parseU64(url[number_at..number_end]) orelse return;
+        const size = text.parseU64(url[size_at..size_end]) orelse return;
+        // It gives out 3000 at most.
+        if (got < size or (number + 1) * size > 3000) return;
+        const out = std.fmt.bufPrint(&self.next_buf, "{s}{d}{s}", .{ url[0..number_at], number + 1, url[number_end..] }) catch return;
+        self.next_len = out.len;
+    }
+    fn scopeFiles(self: *Client, url: []u8, kind: Kind, id: []const u8, revision: []const u8, rows: []File, arena: *text.Arena) Error![]File {
+        var b = try self.repoUrl(url, "/api/v1", kind, id);
+        b.put(if (kind == .model) "/repo/files?Recursive=true&Revision=" else "/repo/tree?Recursive=true&PageSize=500&Revision=") catch return error.InvalidRequest;
+        b.encoded(revision, false) catch return error.InvalidRequest;
+        return readScopeFiles(try self.get(b.text(), false), rows, arena);
+    }
+    /// {"Data":{"Files":[{"Path","Type","Size","Sha256"}]}}
+    pub fn readScopeFiles(body: []const u8, rows: []File, arena: *text.Arena) Error![]File {
+        var r = json.Reader.init(body);
+        if (r.next().kind != .begin_object) return error.BadAnswer;
+        const data = r.findKey("Data") orelse return error.BadAnswer;
+        if (data.kind != .begin_object) return error.BadAnswer;
+        const list = r.findKey("Files") orelse return error.BadAnswer;
+        if (list.kind != .begin_array) return error.BadAnswer;
+        var n: usize = 0;
+        while (true) {
+            const t = r.next();
+            if (t.kind == .end_array) return rows[0..n];
+            if (t.kind != .begin_object) return error.BadAnswer;
+            var out: File = .{ .path = "", .size = 0 };
+            var folder = false;
+            while (true) {
+                const k = r.next();
+                if (k.kind == .end_object) break;
+                if (k.kind != .string) return error.BadAnswer;
+                const key = r.str(k);
+                const v = r.next();
+                if (std.mem.eql(u8, key, "Path") and v.kind == .string) {
+                    out.path = arena.addJson(r.str(v)) catch |err| return mapText(err);
+                } else if (std.mem.eql(u8, key, "Type") and v.kind == .string) {
+                    folder = std.mem.eql(u8, r.str(v), "tree");
+                } else if (std.mem.eql(u8, key, "Size")) {
+                    out.size = numberOf(&r, v) orelse return error.BadAnswer;
+                } else if (std.mem.eql(u8, key, "Sha256") and v.kind == .string) {
+                    var sum: [32]u8 = undefined;
+                    if (@import("hashing.sig").parseHex(r.str(v), &sum)) out.digest = .{ .sha256 = sum };
+                }
+                _ = r.skip(v) orelse return error.BadAnswer;
+            }
+            if (folder) continue;
+            if (out.path.len == 0) return error.BadAnswer;
+            if (n == rows.len) return error.RowsFull;
+            rows[n] = out;
+            n += 1;
+        }
     }
 
     /// Ask who the token belongs to. TokenRejected when the Hub refuses it.
@@ -578,9 +711,9 @@ fn readRepo(r: *json.Reader, arena: *text.Arena) Error!Repo {
             out.downloads = numberOf(r, v) orelse 0;
         } else if (std.mem.eql(u8, key, "likes")) {
             out.likes = numberOf(r, v) orelse 0;
-        } else if (std.mem.eql(u8, key, "createdAt") and v.kind == .string) {
+        } else if ((std.mem.eql(u8, key, "createdAt") or std.mem.eql(u8, key, "created_at")) and v.kind == .string) {
             out.created_s = text.parseIsoTime(r.str(v));
-        } else if (std.mem.eql(u8, key, "lastModified") and v.kind == .string) {
+        } else if ((std.mem.eql(u8, key, "lastModified") or std.mem.eql(u8, key, "last_modified")) and v.kind == .string) {
             out.modified_s = text.parseIsoTime(r.str(v));
         } else if (std.mem.eql(u8, key, "private")) {
             out.private = v.kind == .true_;
@@ -747,4 +880,27 @@ pub fn groupQuants(files: []const File, rows: []Quant, group_of: []u16) error{Ro
         group_of[i] = @intCast(g);
     }
     return rows[0..n];
+}
+
+test "ModelScope: its addresses and its answers" {
+    var b_: [600]u8 = undefined;
+    var b: text.Builder = .{ .buf = &b_ };
+    try Client.writeScope("https://modelscope.cn", &b, .model, .{ .search = "small one", .filters = &.{"gguf"}, .limit = 48, .sort = .likes }, 2);
+    try std.testing.expectEqualStrings("https://modelscope.cn/openapi/v1/models?page_number=2&page_size=48&sort=likes&search=small%20one%20GGUF", b.text());
+    var c: Client = .{ .exchange = undefined, .buffer = &.{}, .base = "https://modelscope.cn" };
+    c.scopeNext(b.text(), 48);
+    try std.testing.expect(std.mem.find(u8, c.next_buf[0..c.next_len], "page_number=3&page_size=48&") != null);
+    c.scopeNext(b.text(), 47);
+    try std.testing.expectEqual(0, c.next_len);
+    var url: [200]u8 = undefined;
+    try std.testing.expectEqualStrings("https://modelscope.cn/models/a/b/resolve/master/x%20y.gguf", try c.fileUrl(.model, "a/b", "main", "x y.gguf", &url));
+    var room: [500]u8 = undefined;
+    var arena: text.Arena = .{ .buf = &room };
+    var files: [4]File = undefined;
+    const got = try Client.readScopeFiles("{\"Code\":200,\"Data\":{\"Files\":[{\"Path\":\"d\",\"Type\":\"tree\",\"Size\":0},{\"Path\":\"d/m.gguf\",\"Type\":\"blob\",\"Size\":7,\"Sha256\":\"" ++ "ab" ** 32 ++ "\"}]}}", &files, &arena);
+    try std.testing.expectEqual(1, got.len);
+    try std.testing.expect(got[0].digest == .sha256 and got[0].size == 7);
+    var rows: [3]Repo = undefined;
+    const found = try Client.readSearch("{\"success\":true,\"data\":{\"total_count\":1,\"models\":[{\"id\":\"a/b-GGUF\",\"downloads\":5,\"likes\":2,\"last_modified\":\"2026-01-02T00:00:00Z\",\"tags\":[\"gguf\"]}]}}", &rows, &arena);
+    try std.testing.expectEqual(5, found[0].downloads);
 }

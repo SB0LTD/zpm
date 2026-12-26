@@ -62,6 +62,8 @@ pub const Options = struct {
     /// Limit for the whole exchange, redirects included. 0 = none.
     total_ms: u32 = 0,
     max_redirects: u8 = 5,
+    /// The sink gets a redirect as it is; it is not followed.
+    show_redirect: bool = false,
     max_body: u64 = std.math.maxInt(u64),
     /// Permit http:// to hosts other than this computer.
     allow_plain_http: bool = false,
@@ -177,7 +179,7 @@ pub const Exchange = struct {
             try self.readHead(&resp);
             result.status = resp.status;
 
-            if (http.redirect.isRedirect(resp.status)) {
+            if (http.redirect.isRedirect(resp.status) and !opts.show_redirect) {
                 if (resp.header("location")) |location| {
                     if (result.redirects >= opts.max_redirects) return error.TooManyRedirects;
                     const hash = std.mem.findScalar(u8, location, '#') orelse location.len;

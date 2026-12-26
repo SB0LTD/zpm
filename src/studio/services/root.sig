@@ -10,6 +10,7 @@ pub const hub = @import("hub.sig");
 pub const record_log = @import("record_log.sig");
 pub const store = @import("store.sig");
 pub const secrets = @import("secrets.sig");
+pub const xet = @import("xet.sig");
 pub const downloads = @import("downloads.sig");
 pub const gguf_header = @import("gguf_header.sig");
 pub const inventory = @import("inventory.sig");
@@ -17,6 +18,7 @@ pub const api_keys = @import("api_keys.sig");
 pub const http_server = @import("http_server.sig");
 
 test {
+    _ = xet;
     _ = sys;
     _ = text;
     _ = hashing;

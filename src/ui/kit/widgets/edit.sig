@@ -1026,6 +1026,7 @@ fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
     const view = ui.list.clipRect();
     const sel = e.range();
     const ink = if (i.enabled) t.text else t.faint;
+    const bad: []const [2]u32 = if (v.multi and !o.code and !o.read_only and i.focused and pre == null) if (ui.spell) |x| x.wrong(x.ctx, e.str()) else &.{} else &.{};
     var k: usize = @intFromFloat(std.math.clamp(@floor((view.y - y0) / v.g.lead), 0, @as(f32, @floatFromInt(st.n_lines))));
     while (k < st.n_lines) : (k += 1) {
         const y = y0 + v.g.lead * @as(f32, @floatFromInt(k));
@@ -1050,6 +1051,18 @@ fn draw(v: View, i: ui_mod.Inter, o: EditOptions, pre: ?[2]usize) void {
         }
         if (e.marker) |m| under(v, x, base, y, s.str, l, m);
         if (l[0] < l[1]) _ = ui.sys.drawLine(ui.list, x, base, s.str, s.line, v.g.style, ink) catch |err| ui.fail(err);
+        for (bad, 0..) |q, w| {
+            // Not the word that is being typed.
+            if (q[1] <= l[0] or q[0] >= l[1] or q[1] == st.caret) continue;
+            const n = ui.sys.selection(s.str, s.line, @max(q[0], l[0]), @min(q[1], l[1]), v.g.style, &spans) catch 0;
+            for (spans[0..n]) |p| {
+                var at: f32 = 0;
+                while (at < p.w) : (at += 3) ui.ok(ui.list.circle(x + p.x + at + 1, base + 4 + @as(f32, if (@mod(at, 6) == 0) 0 else 1.2), 0.9, t.tone(.bad).ink));
+            }
+            ui.pushIndex(w + k * 1000);
+            defer ui.pop();
+            ui.describe(Rect.init(x, y, 2, 2), "misspelled", .{ .role = .status, .label = e.str()[q[0]..@min(q[1], st.len)] });
+        }
         if (pre) |p| if (p[1] > l[0] and p[0] < l[1]) {
             const n = ui.sys.selection(s.str, s.line, v.toShown(p[0]), v.toShown(p[1]), v.g.style, &spans) catch 0;
             for (spans[0..n]) |q| ui.ok(ui.list.rect(Rect.init(x + q.x, base + 3, q.w, 1.5), t.tone(.accent).ink));

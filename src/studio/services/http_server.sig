@@ -122,6 +122,9 @@ pub fn Server(comptime config: Config) type {
             access: Access = .inference,
             /// The handler reads the body itself, piece by piece.
             stream_body: bool = false,
+            /// A page that links elsewhere may lead to (a mail, a chat): it
+            /// opens as a page of its own, and nothing else is let through.
+            linked: bool = false,
             max_body: u64 = config.body_bytes,
         };
 
@@ -654,9 +657,16 @@ pub fn Server(comptime config: Config) type {
                 }
                 // Images, scripts and links from other pages have no Origin.
                 if (req.header("sec-fetch-site")) |site| {
-                    if (!text.eqlFold(site, "same-origin") and !text.eqlFold(site, "none")) return refusal;
+                    if (!text.eqlFold(site, "same-origin") and !text.eqlFold(site, "none") and !self.followed(req)) return refusal;
                 }
                 return null;
+            }
+
+            /// A person followed a link to a page that is meant for it.
+            fn followed(self: *Slot, req: *const Request) bool {
+                if (req.method != .GET or !text.eqlFold(req.header("sec-fetch-mode") orelse "", "navigate") or !text.eqlFold(req.header("sec-fetch-dest") orelse "", "document")) return false;
+                for (self.server.routes) |*r| if (r.linked and r.method == .GET and matchPath(r.path, req.path) != null) return true;
+                return false;
             }
 
             fn dispatch(self: *Slot, req: *Request, res: *Response) anyerror!void {

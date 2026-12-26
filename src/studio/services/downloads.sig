@@ -27,6 +27,7 @@ const http_types = @import("zpm_http");
 const hashing = @import("hashing.sig");
 const hub = @import("hub.sig");
 const secrets = @import("secrets.sig");
+const xet = @import("xet.sig");
 
 pub const Digest = hub.Digest;
 pub const max_path = 240;
@@ -159,7 +160,12 @@ pub const Snapshot = struct {
     }
 };
 
+/// How files of the hub are fetched. `automatic`: as pieces where the hub
+/// offers it, and plainly when that does not work.
+pub const Method = enum(u8) { https, xet, automatic };
+
 pub const Options = struct {
+    method: Method = .https,
     /// Bytes per second over all downloads; 0 = no limit.
     speed_limit: u64 = 0,
     /// Space that must remain free.
@@ -314,6 +320,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             cancel: net.Cancel = .{},
             file: ?usize = null,
             exchange: http.Exchange = .{},
+            by_pieces: xet.Fetch = .{},
             part: db_file.File = .{},
             index: db_file.File = .{},
             hasher: hashing.Hasher = undefined,
@@ -397,6 +404,12 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             defer self.mutex.unlock();
             self.options.speed_limit = bytes_per_second;
             self.paid_until = 0;
+        }
+
+        pub fn setMethod(self: *Self, method: Method) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.options.method = method;
         }
 
         // ── Commands ──
@@ -1184,6 +1197,38 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
             const have_token = j.authorize and self.options.token_fn != null and self.options.token_fn.?(self.options.token_ctx, &lane.secret);
             lane.skip = 0;
             lane.flushed_ms = sys.monotonicMs();
+            self.mutex.lock();
+            const method = self.options.method;
+            self.mutex.unlock();
+            // (only large files are kept as pieces, and those have this sum)
+            if (method != .https and f.digest == .sha256) {
+                lane.by_pieces.run(&lane.exchange, .{
+                    .prefix = j.url(),
+                    .url = b.text(),
+                    .start = lane.stored,
+                    .size = f.size,
+                    .bearer = if (have_token) lane.secret.reveal() else "",
+                    .cancel = &lane.cancel,
+                    .idle_ms = self.options.idle_ms,
+                    .roots_fn = self.options.roots_fn,
+                }, .{ .ctx = lane, .on_data = onData }) catch |err| {
+                    if (lane.fault != .none) return lane.fault;
+                    if (err == error.Cancelled or err == error.Stopped) return null;
+                    if (err != error.NotOffered and method == .xet) return switch (err) {
+                        error.TimedOut => .timed_out,
+                        error.Refused => if (have_token) .forbidden else .needs_token,
+                        error.NotFound => .not_found,
+                        error.RateLimited => .rate_limited,
+                        error.ServerError => .server_error,
+                        error.BadAnswer => .bad_answer,
+                        else => .offline,
+                    };
+                    // The plain way goes on from what is here.
+                    flush(lane, f) catch return self.diskFault(j.folder());
+                    if (lane.stored == f.size) return null;
+                };
+                if (lane.stored + lane.buf_len == f.size) return null;
+            }
             const result = lane.exchange.run(.{
                 .url = b.text(),
                 .bearer = if (have_token) lane.secret.reveal() else "",

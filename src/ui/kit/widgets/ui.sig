@@ -198,6 +198,8 @@ pub const Inter = struct {
 
 pub const Anim = struct { from: f32, to: f32, start: u64, ms: u32 };
 
+pub const Spell = struct { ctx: *anyopaque, wrong: *const fn (ctx: *anyopaque, str: []const u8) []const [2]u32 };
+
 /// About 1.4 MB: keep it in static storage and call `init`.
 pub const Ui = struct {
     // The frame.
@@ -205,6 +207,9 @@ pub const Ui = struct {
     sys: *text.System,
     theme: *const Theme,
     now: u64,
+    /// Set by the application: which bytes of a text are spelled wrong, in
+    /// order. Asked for the text area that has the focus.
+    spell: ?Spell = null,
     /// Milliseconds since the frame before, at most 100.
     dt: f32,
     frame: u32,
@@ -308,6 +313,7 @@ pub const Ui = struct {
     pub fn init(ui: *Ui) void {
         ui.* = undefined;
         ui.now = 0;
+        ui.spell = null;
         ui.frame = 0;
         ui.failure = null;
         ui.duplicate = null;
