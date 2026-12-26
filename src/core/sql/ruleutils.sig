@@ -5561,14 +5561,32 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn functionAliases(self: *const Self, printer: *Printer, scope: *const Scope, at: u8) Error!void {
             const rte = &scope.rtes[at];
             if (rte.coldefs and !rte.ordinality) return self.columnDefinitions(printer, scope, rte, at);
+            var slots: [max_alias_slots]AliasSlot = undefined;
+            var count: usize = 0;
+            try self.functionSlots(rte, &slots, &count);
             try printer.out.byte('(');
-            var name: Name = .{};
-            for (0..rte.width) |column| {
-                if (column != 0) try printer.add(", ");
-                try self.columnName(scope, at, column, &name);
-                try printer.quote(name.slice());
-            }
+            try self.aliasNames(printer, scope, at, slots[0..count]);
             try printer.out.byte(')');
+        }
+
+        /// The columns of a function entry: a function returning a table's
+        /// row type has the columns an ALTER TABLE of that table adds, and
+        /// loses those it drops (Relation.added, dropped).
+        fn functionSlots(self: *const Self, rte: *const Rte, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
+            var funcs: [max_rtfuncs]RtFunc = undefined;
+            const function_count = try self.rtFuncs(rte, &funcs);
+            var column: usize = 0;
+            for (funcs[0..function_count]) |f| {
+                var result: FromFunction = .{};
+                try self.rtFuncResult(f, &result);
+                const table = result.kind == .rowtype;
+                for (0..try self.rtFuncWidth(f, &result)) |own| {
+                    try pushSlot(slots, count, .{ .column = @intCast(column), .gone = table and result.rowtype.gone(own) });
+                    column += 1;
+                }
+                if (table) for (result.rowtype.added) |name| try pushSlot(slots, count, .{ .added = name });
+            }
+            while (column < rte.width) : (column += 1) try pushSlot(slots, count, .{ .column = @intCast(column) });
         }
 
         /// A column of an entry's alias list: one the entry has (`column`),
@@ -5584,7 +5602,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         fn leafSlots(self: *const Self, rte: *const Rte, slots: *[max_alias_slots]AliasSlot, count: *usize) Error!void {
-            _ = self;
+            if (rte.kind == .function and !rte.coldefs) return self.functionSlots(rte, slots, count);
             const table = rte.kind == .relation;
             for (0..rte.width) |column| try pushSlot(slots, count, .{ .column = @intCast(column), .gone = table and rte.relation.gone(column) });
             if (table) for (rte.relation.added) |name| try pushSlot(slots, count, .{ .added = name });

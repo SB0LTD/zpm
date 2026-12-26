@@ -33081,7 +33081,10 @@ pub fn Database(comptime config: Config) type {
         /// pg_catalog first, then the search path's first holder.
         fn inScopePath(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
             if (namespace == catalog_module.catalog_namespace) return true;
-            if (scope.stored_form) return namespace == catalog_module.public_namespace;
+            if (scope.stored_form) {
+                if (!scope.temporary) return namespace == catalog_module.public_namespace;
+                return namespace == scope.temp or namespace == catalog_module.public_namespace and self.catalog.findIn(scope.temp, name, scope.snap) == null;
+            }
             if (self.catalog.findSystemView(null, name) != null) return false;
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.scopePath(scope, true, &path);
@@ -36921,6 +36924,9 @@ pub fn Database(comptime config: Config) type {
             /// pg_catalog) is written qualified, as stored texts resolve
             /// through public (ddl-alter); display deparses it again.
             stored_form: bool = false,
+            /// The stored text is a temporary view's: it resolves through
+            /// the session's temporary schema, then public.
+            temporary: bool = false,
             /// A view text rewritten before RENAME / RENAME COLUMN / SET
             /// SCHEMA of a relation it reads: the relation prints as it
             /// will be named.
@@ -40768,7 +40774,9 @@ pub fn Database(comptime config: Config) type {
         /// DROP COLUMN of a column no view reads: a view whose text has
         /// column alias lists stores its text without the dropped column's
         /// alias (one outside the deparser's subset refuses the drop:
-        /// its other aliases would name other columns).
+        /// its other aliases would name other columns). A view calling a
+        /// function in FROM that returns the relation's row type reads the
+        /// relation's columns as well (process_function_rte_ref).
         noinline fn freezeDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             const source = &self.tables[alter.table];
             var names: [8][]const u8 = undefined;
@@ -40785,6 +40793,8 @@ pub fn Database(comptime config: Config) type {
                 dropped[origin] = false;
             };
             const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count], .dropped = if (drops) dropped[0..source.column_count] else &.{} };
+            var row_usage: B.ColumnUsage = .{ .table = alter.table };
+            self.rowTypeRoutines(source, &row_usage, snap);
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -40793,18 +40803,25 @@ pub fn Database(comptime config: Config) type {
                 if (view.pending_drop or view.relkind != 'v') continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
+                const stored = view.query.slice();
+                if (!depends) for (row_usage.row_routines[0..row_usage.row_routine_count]) |oid| {
+                    for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                        if (routine.live and routine.oid == oid and routine.stamp.visible(snap)) depends = depends or mentionsWord(stored, routine.name.slice());
+                    }
+                };
                 if (!depends) continue;
                 var aliased = false;
                 if (drops) {
-                    var reads: B.ColumnUsage = .{ .table = alter.table };
+                    var reads = row_usage;
                     try self.viewColumnUsage(slot, found.slot, &reads, snap);
                     aliased = reads.aliased;
                 }
-                if (self.temporaryNamespace(view.namespace)) {
+                const temporary = self.temporaryNamespace(view.namespace);
+                // Another session's temporary relations are not on the path.
+                if (temporary and view.namespace != self.ownTempNamespace()) {
                     if (aliased) return self.aliasedDrop(view);
                     continue;
                 }
-                const stored = view.query.slice();
                 var wanted = aliased or (name_count != 0 and (std.mem.indexOfScalar(u8, stored, '*') != null or mentionsWord(stored, "natural")));
                 for (names[0..name_count]) |name| wanted = wanted or mentionsWord(stored, name);
                 if (!wanted) continue;
@@ -40819,7 +40836,7 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
                 @memset(rewrite.constraints[view.constraint_count..], .{});
                 for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
-                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .added = &added };
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .temporary = temporary, .added = &added };
                 const buffer = &rewrite.extras.query.bytes;
                 const length = (deparseView(&scope, view, false, buffer) catch null) orelse {
                     if (aliased) return self.aliasedDrop(view);
