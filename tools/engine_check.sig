@@ -115,20 +115,14 @@ fn run(out: *Answer, request: p.Generate, cancel: Cancel) !void {
     };
 }
 
-/// The call in the form of JSON that most models write (Qwen2.5, Qwen3, Phi,
-/// Mistral): an object with a name and arguments. Null when there is none;
-/// else the object, and the text in front of its marker.
+/// A call in the one form that engines give JSON calls. Null when there is
+/// none; else the object, and the text in front of its marker.
 fn jsonCall(text: []const u8) ?struct { call: []const u8, before: []const u8 } {
-    for ([_][]const u8{ "<tool_call>", "[TOOL_CALLS]", "<|tool_call|>" }) |mark| {
-        const at = std.mem.indexOf(u8, text, mark) orelse continue;
-        const from = std.mem.indexOfScalarPos(u8, text, at, '{') orelse continue;
-        var to = from;
-        while (std.mem.indexOfScalarPos(u8, text, to, '}')) |end| : (to = end + 1) {
-            const call = text[from .. end + 1];
-            if (p.validObject(call)) return .{ .call = call, .before = std.mem.trim(u8, text[0..at], " \n") };
-        }
-    }
-    return null;
+    const open = "<tool_call>";
+    const at = std.mem.indexOf(u8, text, open) orelse return null;
+    const end = std.mem.indexOfPos(u8, text, at, "</tool_call>") orelse return null;
+    const call = std.mem.trim(u8, text[at + open.len .. end], " \r\n");
+    return if (p.validObject(call)) .{ .call = call, .before = std.mem.trim(u8, text[0..at], " \n") } else null;
 }
 
 fn numbers(answer: *const Answer) void {

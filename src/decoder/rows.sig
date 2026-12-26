@@ -27,6 +27,14 @@ pub const Engine = struct {
         return 1 + count * @max(in / 256 * @sizeOf(quantized.Q8KBlock), in / 32 * @sizeOf(quantized.Q80Block)) / @sizeOf(Room);
     }
 
+    /// A packed type that is opened number by number, which is slow.
+    pub fn slow(m: *const Matrix) bool {
+        const e: Engine = .{ .pool = undefined, .room = undefined };
+        return e.wayOf(m) == .open and switch (m.type) {
+            .f32, .f16, .bf16 => false,
+            else => true,
+        };
+    }
     fn wayOf(e: *const Engine, m: *const Matrix) Way {
         if (e.exact) return .open;
         return switch (m.type) {

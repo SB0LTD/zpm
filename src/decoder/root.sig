@@ -1,13 +1,23 @@
-//! Chat models of the Llama family out of a GGUF: Llama, Mistral, Qwen2 and
-//! Qwen3.
+//! Chat models of the Llama family out of a GGUF: Llama, Mistral, Qwen2,
+//! Qwen3, Phi and Gemma.
 pub const model = @import("model.sig");
 pub const text = @import("text.sig");
 pub const chat = @import("chat.sig");
 pub const rows = @import("rows.sig");
 pub const decoder = @import("decoder.sig");
+pub const calls = @import("calls.sig");
+pub const card = @import("card.sig");
+pub const kept = @import("kept.sig");
+pub const shelf = @import("shelf.sig");
+pub const Storage = @import("model_export").Storage;
+pub const reserve = @import("page_region").reserve;
+pub const json = @import("train").json;
+pub const Strengths = decoder.Strengths;
+pub const Row = decoder.Row;
 pub const engine = @import("engine.sig");
 
 test {
     _ = text;
+    _ = calls;
     _ = @import("tests.sig");
 }

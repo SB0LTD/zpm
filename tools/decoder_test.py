@@ -1,7 +1,8 @@
 """Proves src/decoder against a calculation of its own in numpy, 64 bit.
 
     decoder_test.py scores CHECK MODEL.gguf [safetensors FOLDER]
-    decoder_test.py engine ENGINE MODEL.gguf [more of the engine's arguments]
+    decoder_test.py engine ENGINE --model MODEL.gguf [more of the engine's arguments]
+    decoder_test.py options ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
     decoder_test.py noise CHECK
 
@@ -11,7 +12,8 @@ one for each family, so that also those are proved whose files are large.
 `scores` opens the GGUF here, with nothing of the engine's, and compares the
 scores after every token of a text, with every number as f32, on the fast
 paths, and, when CARD_RUN is set, on the card. With the folder of the model the GGUF was made of, the weights
-come from there instead. `engine` talks with the engine as an app does. CHECK
+come from there instead. `options` tries several answers at once, adapters,
+templates and conversations kept on the disk. `engine` talks with the engine as an app does. CHECK
 is src/decoder/check.sig, ENGINE is tools/decoder_engine.sig.
 """
 import json, os, struct, subprocess, sys, tempfile, time, unicodedata
@@ -129,8 +131,9 @@ def safetensors(folder):
 
 # -- The model -----------------------------------------------------------------
 
-def scores(g, ids, trained=None, coarse=False):
-    """`coarse`: both sides of the layers' products rounded to bf16, as the
+def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16"):
+    """`adapter`: what is added to matrices by name. `kept`: how keys and
+    values are rounded. `coarse`: both sides of the layers' products rounded to bf16, as the
     card has them when it reads many tokens at once."""
     arch = g.keys["general.architecture"]
     heads, groups = g.get("attention.head_count"), g.get("attention.head_count_kv")
@@ -139,7 +142,8 @@ def scores(g, ids, trained=None, coarse=False):
     eps, base = g.get("attention.layer_norm_rms_epsilon"), g.get("rope.freq_base") or 10000.0
     neighbours = arch == "llama" and trained is None
     gemma = arch == "gemma3"
-    weight = (lambda n: trained[n]) if trained else g.weight
+    plain = (lambda n: trained[n]) if trained else g.weight
+    weight = lambda n: plain(n) + adapter[n] if adapter and n in adapter else plain(n)
     has = (lambda n: n in trained) if trained else (lambda n: n in g.tensors)
     def times(x, name):
         both = x, weight(name)
@@ -177,6 +181,17 @@ def scores(g, ids, trained=None, coarse=False):
     bend = (lambda x: x / 2 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3)))) if gemma else silu
     after = lambda x, name: norm(x, weight(name)) if has(name) else x
 
+    def keep(x):
+        """In blocks of 32 with a scale of 16 bits each."""
+        if kept == "f16":
+            return x.astype(np.float16).astype(np.float64)
+        y = np.concatenate([x, np.zeros(x.shape[:-1] + (-size % 32,))], -1).reshape(x.shape[:-1] + (-1, 32))
+        most = np.take_along_axis(y, np.abs(y).argmax(-1)[..., None], -1)
+        by = (np.abs(most) / 127 if kept == "q8" else most / -8).astype(np.float16).astype(np.float64)
+        by[by == 0] = 1
+        y = np.clip(np.round(y / by), -127, 127) if kept == "q8" else np.clip(np.floor(y / by + 8.5), 0, 15) - 8
+        return (y * by).reshape(x.shape[:-1] + (-1,))[..., :size]
+
     def apart(y, count):
         return y.reshape(n, count, size).transpose(1, 0, 2)
 
@@ -200,6 +215,8 @@ def scores(g, ids, trained=None, coarse=False):
             q, k = norm(q, weight(b + "attn_q_norm.weight")), norm(k, weight(b + "attn_k_norm.weight"))
         whole = gemma and i % 6 == 5
         q, k = (turn(z, angle if whole or not gemma else near) for z in (q, k))
+        if kept != "f16":
+            k, v = keep(k), keep(v)
         k, v = np.repeat(k, heads // groups, 0), np.repeat(v, heads // groups, 0)
         s = q @ k.transpose(0, 2, 1) / np.sqrt(size)
         s = np.where((dist >= 0) & (whole | (dist < window)), s, -np.inf)
@@ -288,16 +305,60 @@ def make_noise(path, arch, seed=1):
     put("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, len(names)) + b"".join(map(s, names)))
     put("tokenizer.ggml.token_type", 9, struct.pack("<IQ", 5, len(names)) + struct.pack("<%di" % len(names), *[1] * (len(names) - 1), 3))
     put("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + s("h e"))
-    heads_, data, at = b"", b"", 0
-    for name, d in [(a, (b,)) for a, b in vectors.items()] + list(mats.items()):
-        x = 1 + r.random(d[0]) if len(d) == 1 else r.standard_normal(int(np.prod(d))) * (1.5 / np.sqrt(width))
+    write_gguf(path, keys, [(name, d, 1 + r.random(d[0]) if len(d) == 1 else r.standard_normal(int(np.prod(d))) * (1.5 / np.sqrt(width)))
+                            for name, d in [(a, (b,)) for a, b in vectors.items()] + list(mats.items())])
+
+
+def write_gguf(path, keys, tensors):
+    """`keys` are bytes already; the tensors go in as halves."""
+    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+    heads, data, at = b"", [], 0
+    for name, d, x in tensors:
         b = x.astype("<f2").tobytes()
         b += b"\0" * (-len(b) % 32)
-        heads_ += s(name) + struct.pack("<I%dQIQ" % len(d), len(d), *d, 1, at)
-        data += b
+        heads += s(name) + struct.pack("<I%dQIQ" % len(d), len(d), *d, 1, at)
+        data.append(b)
         at += len(b)
-    head = b"GGUF" + struct.pack("<IQQ", 3, len(vectors) + len(mats), len(keys)) + b"".join(keys) + heads_
-    open(path, "wb").write(head + b"\0" * (-len(head) % 32) + data)
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(keys)) + b"".join(keys) + heads
+    open(path, "wb").write(head + b"\0" * (-len(head) % 32) + b"".join(data))
+
+
+def make_adapters(folder, g, rank=6, alpha=9):
+    """The same random adapter as a GGUF and as PEFT writes it, and what it
+    adds to each matrix of the model."""
+    arch = g.keys["general.architecture"]
+    names = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj", "attn_qkv": "self_attn.qkv_proj",
+             "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.gate_up_proj" if arch == "phi3" else "mlp.up_proj", "ffn_down": "mlp.down_proj"}
+    rng, tensors, theirs, added = np.random.default_rng(7), [], {}, {}
+    for name, (dims, _, _) in g.tensors.items():
+        p = name.split(".")
+        if p[0] != "blk" or p[-1] != "weight" or p[2] not in names or len(dims) != 2:
+            continue
+        cols, rows = dims
+        a = rng.standard_normal((rank, cols)).astype("<f2").astype("<f4") * 0.05
+        b = rng.standard_normal((rows, rank)).astype("<f2").astype("<f4") * 0.05
+        a, b = a.astype("<f2").astype("<f4"), b.astype("<f2").astype("<f4")
+        full = "base_model.model.model.layers.%s.%s.lora_%%s.weight" % (p[1], names[p[2]])
+        theirs[full % "A"], theirs[full % "B"] = a, b
+        heads = {"attn_q": g.get("attention.head_count"), "attn_k": g.get("attention.head_count_kv")}.get(p[2])
+        if arch == "llama" and heads:
+            b = b.reshape(heads, 2, rows // heads // 2, rank).swapaxes(1, 2).reshape(rows, rank)
+        tensors += [(name + ".lora_a", (cols, rank), a), (name + ".lora_b", (rank, rows), b)]
+        added[name] = alpha / rank * b.astype(np.float64) @ a.astype(np.float64)
+    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+    text_ = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
+    write_gguf(os.path.join(folder, "adapter.gguf"), [text_("general.architecture", arch), text_("general.type", "adapter"), text_("adapter.type", "lora"), s("adapter.lora.alpha") + struct.pack("<If", 6, alpha)], tensors)
+    peft = os.path.join(folder, "peft")
+    os.mkdir(peft)
+    json.dump({"peft_type": "LORA", "r": rank, "lora_alpha": alpha, "target_modules": sorted({n.split(".")[-1] for n in names.values()}), "bias": "none"}, open(os.path.join(peft, "adapter_config.json"), "w"))
+    head, at = {}, 0
+    for name, x in theirs.items():
+        head[name] = {"dtype": "F32", "shape": list(x.shape), "data_offsets": [at, at + x.nbytes]}
+        at += x.nbytes
+    h = json.dumps(head).encode()
+    h += b" " * (-len(h) % 8)
+    open(os.path.join(peft, "adapter_model.safetensors"), "wb").write(struct.pack("<Q", len(h)) + h + b"".join(x.tobytes() for x in theirs.values()))
+    return os.path.join(folder, "adapter.gguf"), peft, added
 
 
 text = ("The river was wide and slow in summer. A man called Peter kept the ferry, and every morning he counted 17 boats; "
@@ -319,10 +380,11 @@ def tokens_of(check, model, said):
     return [int(i) for i in ids.split()], back
 
 
-def compare(check, model, folder=None, limit=2e-3, noise=False):
+def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), **other):
+    """`options` go to the program, `other` to the calculation here."""
     g = Gguf(model)
     ids = tokens_of(check, model, text)[0]
-    want = scores(g, ids, safetensors(folder) if folder else None)
+    want = scores(g, ids, safetensors(folder) if folder else None, **other)
     want -= want.mean(-1, keepdims=True)
 
     def apart(got):
@@ -336,8 +398,8 @@ def compare(check, model, folder=None, limit=2e-3, noise=False):
     if noise and os.environ.get("CARD_RUN"):
         # Scores of noise lie close together: what counts is that the card is
         # not further off than rounding to bf16 alone brings.
-        rms, _, same = apart(scores(g, ids, coarse=True))
-        most, least = max(limit, 1.5 * rms), min(0.98, same - 0.05)
+        rms, _, same = apart(scores(g, ids, coarse=True, **other))
+        most, least = max(limit, 1.5 * rms), min(0.98, same - (0.15 if other.get("kept") == "q4" else 0.05))
         print("bf16 alone   rms %.1e, likeliest the same %.0f%%" % (rms, 100 * same))
     # CARD_RUN: what a program that uses the card is started with.
     card = os.environ.get("CARD_RUN")
@@ -347,12 +409,12 @@ def compare(check, model, folder=None, limit=2e-3, noise=False):
     for way in ways:
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "scores")
-            run(*(card.split() if way not in ways[:2] else []), check, model, *way, "scores", path, *map(str, ids))
+            run(*(card.split() if way not in (["--exact"], ["--card", "0"]) else []), check, model, *options, *way, "scores", path, *map(str, ids))
             got = np.fromfile(path, "<f4").reshape(want.shape).astype(np.float64)
         rms, worst, same = apart(got)
         ok = rms < (limit if way == ["--exact"] else most) and same >= (1 - limit if way == ["--exact"] else least)
         good &= bool(ok)
-        print("%-12s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % (" ".join(way) or "card", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
+        print("%-24s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % (" ".join([*map(os.path.basename, options), *way]) or "card", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
     return good
 
 
@@ -471,6 +533,141 @@ def talk(args):
     sys.exit(len(failed))
 
 
+# -- The options ---------------------------------------------------------------
+
+def many(e, asks):
+    """Several requests at once; what each says and its last event."""
+    said, ends = {}, {}
+    for o in asks:
+        e.id += 1
+        said[e.id] = ""
+        e.send(op="generate", id=e.id, **o)
+    first = e.id - len(asks) + 1
+    while len(ends) < len(asks):
+        v = e.next()
+        if v["ev"] == "delta":
+            said[v["id"]] += v["text"]
+        if v["ev"] in ("done", "error"):
+            ends[v["id"]] = v
+    return [(said[i], ends[i]) for i in range(first, e.id + 1)]
+
+
+def close(e):
+    e.send(op="quit")
+    return e.p.wait(60)
+
+
+def options(args):
+    say = lambda x: [{"role": "user", "content": x}]
+    usual = dict(thinking=False, max_tokens=50, temperature=0.9, top_k=40, top_p=0.95)
+    asks = [dict(messages=say(x), seed=i, **usual) for i, x in enumerate(["Write a short poem about rain.", "What is the capital of France?", text + " Who kept the ferry?",
+            "Name three colours.", "Write a short poem about rain.", "Count from 1 to 20."])]
+    e = Engine(*args)
+    alone = [e.ask(**a)[0] for a in asks]
+    def speed(e, n):
+        start = time.time()
+        ends = many(e, [dict(messages=say("Write a long story about a ferry."), thinking=False, max_tokens=150, temperature=0.8, seed=i) for i in range(n)])
+        return sum(end["output_tokens"] for _, end in ends) / (time.time() - start)
+
+    one = speed(e, 1)
+    two = many(e, asks[:2])
+    expect("one too many is told to wait", two[0][0] == alone[0] and two[1][1].get("code") == "busy", two[1][1])
+    close(e)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        e = Engine(*args, "--parallel", "4", "--cache-dir", os.path.join(d, "kept"), "--cache-disk", "3000")
+        print(e.ready)
+        again = many(e, asks[:4])
+        expect("four at once say what each says alone", [a for a, _ in again] == alone[:4], [end["reason"] for _, end in again])
+        again = many(e, asks[2:])
+        expect("and in other company", [a for a, _ in again] == alone[2:])
+        print("one alone %.0f tokens/s, four together %.0f" % (one, speed(e, 4)))
+        # While one writes, another is stopped, and both keep apart.
+        for o in asks[0], dict(messages=say("Count from 1 to 1000."), thinking=False):
+            e.id += 1
+            e.send(op="generate", id=e.id, **o)
+        e.send(op="cancel", id=e.id)
+        ends, said = {}, ""
+        while len(ends) < 2:
+            v = e.next()
+            if v["ev"] == "delta" and v["id"] == e.id - 1:
+                said += v["text"]
+            if v["ev"] == "done":
+                ends[v["id"]] = v["reason"]
+        expect("a cancel stops only its own", ends[e.id] == "cancelled" and said == alone[0], ends)
+        long = say(text * 6 + "\nWho kept the ferry?")
+        first, _, end = e.ask(long, thinking=False, max_tokens=30, temperature=0)
+        expect("it ends", close(e) == 0)
+        print(sorted((f, os.path.getsize(os.path.join(d, "kept", f)) >> 10) for f in os.listdir(os.path.join(d, "kept"))))
+        e = Engine(*args, "--cache-dir", os.path.join(d, "kept"))
+        back, _, end = e.ask(long, thinking=False, max_tokens=30, temperature=0)
+        expect("a conversation kept over a new start", back == first and end["reused_tokens"] == end["prompt_tokens"] - 1, end)
+        close(e)
+        # Nothing is taken from another form of memory.
+        e = Engine(*args, "--cache-dir", os.path.join(d, "kept"), "--cache-type", "q8")
+        said, _, end = e.ask(long, thinking=False, max_tokens=30, temperature=0)
+        expect("memory in 8 bits", "Peter" in said and end["reused_tokens"] == 0, (said, end["prefill_ms"]))
+        close(e)
+        # With room for little more than one, the older ones go.
+        sizes = lambda: [os.path.getsize(os.path.join(d, "kept", f)) for f in os.listdir(os.path.join(d, "kept"))]
+        limit = (max(sizes()) >> 20) + 2
+        before = len(sizes())
+        e = Engine(*args, "--cache-dir", os.path.join(d, "kept"), "--cache-disk", str(limit))
+        e.ask(say(text * 5 + "\nWho rowed the bakers?"), thinking=False, max_tokens=5, temperature=0)
+        close(e)
+        expect("the disk's limit holds", 0 < len(sizes()) < before and sum(sizes()) <= limit << 20, (limit, sizes()))
+        for more in ["--cache-type", "q4"], ["--load", "read"], ["--load", "locked"], ["--batch", "64"]:
+            e = Engine(*args, *more)
+            said, _, end = e.ask(long, thinking=False, max_tokens=30, temperature=0)
+            # Small models lose their way with a memory of 4 bits: only shown.
+            expect(" ".join(more), more[1] == "q4" and end["ev"] == "done" or "Peter" in said and (more[0] != "--load" or said == first), (said, e.ready["notes"]))
+            close(e)
+
+        # Adapters that do nothing, and one that does.
+        g = Gguf(args[args.index("--model") + 1])
+        file, peft, _ = make_adapters(d, g)
+        e = Engine(*args, "--parallel", "2", "--lora", file, "--lora-strength", "0", "--lora", peft)
+        print(e.ready["adapters"])
+        off = dict(asks[0], adapters=[0, 0])
+        tuned = e.ask(**asks[0])[0]
+        base, _, _ = e.ask(**off)
+        expect("without its adapters a model is as before", base == alone[0] != tuned)
+        both = many(e, [asks[0], off])
+        expect("both side by side", [a for a, _ in both] == [tuned, base], tuned[:60])
+        expect("too many strengths are refused", e.ask(**dict(asks[0], adapters=[1, 1, 1]))[2].get("code") == "bad_request")
+        close(e)
+
+        put = lambda name, x: (open(os.path.join(d, name), "w").write(x), os.path.join(d, name))[1]
+        good = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant:"
+        e = Engine(*args, "--template", put("good", good))
+        said, _, end = e.ask(say("Hello"), thinking=False, max_tokens=5, temperature=0)
+        expect("a template of one's own", end["ev"] == "done" and end["prompt_tokens"] < 12, end)
+        close(e)
+        for bad, line in ("{% for m in messages %}\n{{ m.role }}\n{% endif %}", 3), ("one\n\n{% include 'x' %}\nmore", 3), ("{{ messages[0].content }}\n{{ 1 +", 2):
+            for way in [], ["--model", args[args.index("--model") + 1]]:
+                p = subprocess.run([args[0], *way, "--check-template" if not way else "--template", put("bad", bad)], capture_output=True)
+                v = json.loads(p.stdout.split(b"\n")[-2])
+                expect("a broken template names its line", p.returncode == 1 and "line %d " % line in v["message"], v["message"])
+
+        e = Engine(*args, "--context", "600")
+        turns = [{"role": "system", "content": "Answer briefly."}]
+        for i in range(16):
+            turns += [{"role": "user", "content": text}, {"role": "assistant", "content": "Yes."}]
+        turns += say("What is the capital of France?")
+        said, _, end = e.ask(turns, thinking=False, max_tokens=30, temperature=0)
+        expect("too long is refused", end.get("code") == "context_full")
+        e.id += 1
+        e.send(op="generate", id=e.id, messages=turns, shorten=True, thinking=False, max_tokens=30)
+        while (v := e.next())["ev"] != "prefill":
+            pass
+        dropped = v.get("dropped", 0)
+        while (v := e.next())["ev"] != "done":
+            pass
+        expect("or shortened when asked", 0 < dropped < 33 and dropped % 2 == 0 and v["prompt_tokens"] < 600 - 30, (dropped, v))
+        close(e)
+    print("FAIL" if failed else "PASS")
+    sys.exit(len(failed))
+
+
 # -- The tokenizer ---------------------------------------------------------------
 
 def tokens(check, model, path):
@@ -501,14 +698,22 @@ def main():
         sys.exit(0 if compare(sys.argv[2], sys.argv[3], *sys.argv[4:5]) else 1)
     if what == "noise":
         good = True
-        for arch in "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma3":
+        for arch in sys.argv[3:] or ("llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma3"):
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
                 path = os.path.join(d, "noise.gguf")
                 make_noise(path, arch)
                 print(arch, flush=True)
                 # Noise is less forgiving of keys and values kept in halves.
-                good = compare(sys.argv[2], path, limit=2e-2, noise=True) and good
+                try_ = lambda **o: compare(sys.argv[2], path, noise=True, **{"limit": 2e-2, **o})
+                good = try_() and good
+                good = try_(options=("--cache-type", "q8", "--slots", "3"), kept="q8") and good
+                good = try_(options=("--cache-type", "q4"), kept="q4", limit=6e-2) and good
+                file, peft, added = make_adapters(d, Gguf(path))
+                good = try_(options=("--lora", file, "0.7"), adapter={k: 0.7 * v for k, v in added.items()}) and good
+                good = try_(options=("--lora", peft, "0.5", "--lora", file, "0.2", "--slots", "2"), adapter={k: 0.7 * v for k, v in added.items()}) and good
         sys.exit(0 if good else 1)
+    if what == "options":
+        options(sys.argv[2:])
     if what == "engine":
         talk(sys.argv[2:])
 

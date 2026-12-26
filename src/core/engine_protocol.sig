@@ -20,6 +20,8 @@ pub const max_stops = 16;
 pub const max_stop_bytes = 256;
 /// In one request, all of its messages together.
 pub const max_pictures = 32;
+/// Adapters an engine may have loaded.
+pub const max_adapters = 8;
 const max_depth = 64;
 
 // ── Requests ────────────────────────────────────────────────────────────────
@@ -101,6 +103,12 @@ pub const Generate = struct {
     stop: []const []const u8 = &.{},
     /// Raw JSON array of tool definitions, or empty.
     tools: []const u8 = "",
+    /// How much of each loaded adapter, in their order; 0 is none of it, and
+    /// those left out get none. Null: what the engine was started with.
+    adapters: ?[]const f32 = null,
+    /// Leave out the oldest messages when the conversation does not fit; the
+    /// prefill events say how many were `dropped`.
+    shorten: bool = false,
 };
 
 pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
@@ -114,6 +122,7 @@ pub const RequestStore = struct {
     stops: [max_stops][]const u8,
     pictures: [max_pictures]Picture,
     picture_count: usize,
+    adapters: [max_adapters]f32,
     text: [max_line]u8,
     used: usize,
     /// The id of the last line, when it had one: a refusal can name it.
@@ -183,7 +192,7 @@ pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Reques
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, stop, tools, adapters, shorten };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -197,10 +206,19 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .repeat_penalty => out.sampling.repeat_penalty = try real(reader, value),
         .presence_penalty => out.sampling.presence_penalty = try real(reader, value),
         .seed => out.sampling.seed = try integer(u64, reader, value),
-        .thinking => out.thinking = switch (value.kind) {
-            .true_ => true,
-            .false_ => false,
-            else => return error.BadField,
+        .thinking => out.thinking = try yes(value),
+        .shorten => out.shorten = try yes(value),
+        .adapters => {
+            if (value.kind == .null_) return;
+            if (value.kind != .begin_array) return error.BadField;
+            var count: usize = 0;
+            while (true) : (count += 1) {
+                const item = reader.next();
+                if (item.kind == .end_array) break;
+                if (count == max_adapters) return error.BadField;
+                store.adapters[count] = try real(reader, item);
+            }
+            out.adapters = store.adapters[0..count];
         },
         .thinking_budget => out.thinking_budget = if (value.kind == .null_) null else try integer(u32, reader, value),
         .stop => {
@@ -342,6 +360,14 @@ fn integer(comptime T: type, reader: *const json.Reader, value: json.Token) Requ
     return std.fmt.parseInt(T, text, 10) catch error.BadField;
 }
 
+fn yes(value: json.Token) RequestError!bool {
+    return switch (value.kind) {
+        .true_ => true,
+        .false_ => false,
+        else => error.BadField,
+    };
+}
+
 fn real(reader: *const json.Reader, value: json.Token) RequestError!f32 {
     if (value.kind != .number) return error.BadField;
     const wide = std.fmt.parseFloat(f64, reader.str(value)) catch return error.BadField;
@@ -398,6 +424,20 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
                 w.endArray();
             }
             if (g.tools.len != 0) try rawValue(&w, "tools", g.tools);
+            if (g.adapters) |adapters| {
+                w.key("adapters");
+                w.beginArray();
+                for (adapters) |strength| {
+                    var digits: [128]u8 = undefined;
+                    if (!std.math.isFinite(strength)) return error.BadJson;
+                    w.raw(std.fmt.bufPrint(&digits, "{d}", .{strength}) catch unreachable);
+                }
+                w.endArray();
+            }
+            if (g.shorten) {
+                w.key("shorten");
+                w.boolean(true);
+            }
         },
     }
     return finish(&w, out);
@@ -474,10 +514,10 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
 pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false };
-pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features };
+pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features, parallel: u32 = 1 };
 /// `done` and `total` count the prompt's tokens, those `reused` from the
-/// last turn included.
-pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32 };
+/// last turn included; `dropped` counts messages left out.
+pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32, dropped: u32 = 0 };
 pub const Delta = struct { id: u64, channel: Channel, text: []const u8 };
 pub const Done = struct {
     id: u64,
@@ -529,6 +569,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             try putText(&w, "model", ready.model);
             number(&w, "context", ready.context);
             number(&w, "load_ms", ready.load_ms);
+            if (ready.parallel != 1) number(&w, "parallel", ready.parallel);
             w.key("features");
             w.beginArray();
             if (ready.features.cancel) w.string("cancel");
@@ -546,6 +587,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             number(&w, "done", prefill.done);
             number(&w, "total", prefill.total);
             number(&w, "reused", prefill.reused);
+            if (prefill.dropped != 0) number(&w, "dropped", prefill.dropped);
         },
         .delta => |delta| {
             w.field("ev", "delta");
@@ -602,6 +644,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .model = try fields.string("model"),
             .context = try fields.count(u32, "context"),
             .load_ms = try fields.count(u64, "load_ms"),
+            .parallel = if (fields.find("parallel") == null) 1 else try fields.count(u32, "parallel"),
             .features = features: {
                 var out: Features = .{};
                 const token = fields.find("features") orelse break :features out;
@@ -629,6 +672,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .done = try fields.count(u32, "done"),
             .total = try fields.count(u32, "total"),
             .reused = try fields.count(u32, "reused"),
+            .dropped = if (fields.find("dropped") == null) 0 else try fields.count(u32, "dropped"),
         } },
         .delta => .{ .delta = .{
             .id = try fields.count(u64, "id"),

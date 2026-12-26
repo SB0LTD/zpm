@@ -44,6 +44,37 @@ pub const State = struct {
         s.texts = memory[part..][0..part];
         s.room = .{ .bytes = memory[2 * part ..][0..part], .marks = memory[3 * part ..][0..part], .out = memory[4 * part ..][0..part], .out_marks = memory[5 * part ..][0..part] };
     }
+    /// What is wrong with the template, or null: it is taken apart, and a
+    /// question is put through it.
+    pub fn wrong(s: *State, out: []u8) ?[]const u8 {
+        const broken = "the chat template does not work";
+        s.template.read(s.source) catch |err| {
+            if (err == error.TemplateTooLong) return "the chat template is too long";
+            const what = s.template.problem();
+            const word = if (err == error.TemplateBroken) "is broken" else "uses something that is not known here";
+            // The message ends with the text around the place, which begins a
+            // little before it.
+            const mark = " near \"";
+            const at = std.mem.lastIndexOf(u8, what, mark) orelse what.len;
+            const near = what[@min(what.len, at + mark.len)..what.len -| 1];
+            var place: usize = 0;
+            for (0..s.source.len -| near.len + 1) |i| {
+                const same = for (near, s.source[i..][0..near.len]) |a, b| {
+                    if (a != b and !(a == ' ' and (b < 32 or b >= 127))) break false;
+                } else true;
+                if (!same) continue;
+                place = @min(s.source.len, i + @min(10, i));
+                break;
+            }
+            const line = 1 + std.mem.count(u8, s.source[0..place], "\n");
+            return std.fmt.bufPrint(out, "line {d} of the chat template {s}: {s}", .{ line, word, what }) catch broken;
+        };
+        const ask = [_]jinja.Message{.{ .role = "user", .content = "Hello", .mark = 1 }};
+        const got = s.room.render(&s.template, &.{ .messages = &ask, .ask = true, .bos = s.bos, .eos = s.eos }) catch
+            return std.fmt.bufPrint(out, broken ++ ": {s}", .{s.room.problem()}) catch broken;
+        if (std.mem.indexOf(u8, got.text, "Hello") == null) return "the chat template leaves out what the user says";
+        return null;
+    }
     fn says(s: *const State, word: []const u8) bool {
         return std.mem.indexOf(u8, s.source, word) != null;
     }

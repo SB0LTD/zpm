@@ -26,6 +26,10 @@ pub const Args = extern struct {
     f: [2]f32 = @splat(0),
 };
 pub const Kind = enum(u32) { f16, bf16, q4_0, q8_0, q4_k, q5_k, q6_k };
+/// How the keys and values of what was read are kept; see kept.sig.
+pub const Kept = enum(u32) { f16, q8, q4 };
+/// Rows of f32 that one launch of a `Vector` kernel takes at most.
+pub const together = 4;
 /// How results are stored.
 pub const Store = enum(u32) { f32, bf16, f16 };
 
@@ -260,15 +264,27 @@ inline fn fourBytes(comptime kind: []const u8, a: u32, b: u32, c: u32) u32 {
 
 // ── One thing for each item ─────────────────────────────────────────────────
 
+/// Which group in all, counted over the slots, a head of a row belongs to.
+/// `table`: slot and place of each row.
+inline fn placeGroup(table: u64, row: u32, groups: u32, head: u32) u32 {
+    return at(u32, table + 8 * @as(u64, row))[0] * groups + head;
+}
+/// The same for the row's place, counted in rows.
+inline fn placeOf(table: u64, row: u32, groups: u32, head: u32, places: u32) u64 {
+    return @as(u64, placeGroup(table, row, groups, head)) * places + at(u32, table + 8 * @as(u64, row))[1];
+}
+
 pub const list = struct {
     /// Turns pairs with their place and lays heads out for attention; of
     /// others (values) only the latter.
     /// p: from (f32: row, head, number), to (f16: head, row, number), cosine
     /// and sine for each turned pair of each row, others like `from`, or 0,
-    /// and where they go.
+    /// where they go, and for each row its slot and its place there, or 0
+    /// when row after row is written.
     /// n: numbers of a head, heads, length of a line of `from`, 1 if
-    /// neighbours turn together, rows of a head in `to`, the first row in
-    /// `to`, length of a row in `to`, pairs that turn. An item is a pair.
+    /// neighbours turn together, rows of a head in `to`, groups that a slot
+    /// has in `to`, length of a row in `to`, pairs that turn. An item is a
+    /// pair.
     pub fn turn(i: u32, a: Args) void {
         const pairs = a.n[0] / 2;
         const pair = i % pairs;
@@ -279,7 +295,7 @@ pub const list = struct {
         const one = if (side) pair else 2 * pair;
         const two = if (side) pair + a.n[7] else 2 * pair + 1;
         const from = 4 * (@as(u64, row) * a.n[2] + head * a.n[0]);
-        const to = 2 * (@as(u64, head) * a.n[4] + a.n[5] + row) * a.n[6];
+        const to = 2 * (if (a.p[5] == 0) @as(u64, head) * a.n[4] + row else placeOf(a.p[5], row, a.n[5], head, a.n[4])) * a.n[6];
         const x = at(f32, a.p[0] + from)[one];
         const y = at(f32, a.p[0] + from)[two];
         var c: f32 = 1;
@@ -295,6 +311,53 @@ pub const list = struct {
             at(u16, a.p[4] + to)[one] = @truncate(toHalf(at(f32, a.p[3] + from)[one]));
             at(u16, a.p[4] + to)[two] = @truncate(toHalf(at(f32, a.p[3] + from)[two]));
         }
+    }
+    /// Rounds rows of f16 to 8 or 4 bits and keeps them. An item is 32
+    /// numbers. p: from (head, row, number), to, slot and place of each row.
+    /// n: length of a row, heads, rows, places of a group, groups that a slot
+    /// has, `Kept`.
+    pub fn keep(i: u32, a: Args) void {
+        const blocks = a.n[0] / 32;
+        const b = i % blocks;
+        const head = i / blocks % a.n[1];
+        const row = i / blocks / a.n[1];
+        var x: [32]f32 = undefined;
+        var most: f32 = 0;
+        const from = a.p[0] + 2 * ((@as(u64, head) * a.n[2] + row) * a.n[0] + b * 32);
+        inline for (UpTo(4).all) |j| {
+            const got = eight(from + 16 * j);
+            inline for (UpTo(8).all) |k| {
+                const v = half(got[k / 2] >> (k % 2 * 16));
+                x[j * 8 + k] = v;
+                if (@abs(v) > @abs(most)) most = v;
+            }
+        }
+        const four = a.n[5] == @backingInt(Kept.q4);
+        const bits = a.p[1] + @as(u64, placeGroup(a.p[2], row, a.n[4], head)) * a.n[3] * (if (four) a.n[0] / 2 + a.n[0] / 16 else a.n[0] + a.n[0] / 16);
+        const place = at(u32, a.p[2] + 8 * @as(u64, row))[1];
+        const scale = toHalf(if (four) most / -8 else @abs(most) / 127);
+        const opened = half(scale);
+        const by = if (opened != 0) 1 / opened else 0;
+        const line: u64 = if (four) a.n[0] / 2 else a.n[0];
+        at(u16, bits + a.n[3] * line + @as(u64, place) * (a.n[0] / 16))[b] = @truncate(scale);
+        const to = at(u32, bits + place * line + b * @as(u64, if (four) 16 else 32));
+        if (four) {
+            inline for (UpTo(4).all) |j| {
+                var word: u32 = 0;
+                inline for (UpTo(8).all) |k| word |= @as(u32, @intFromFloat(@min(@max(@floor(x[j * 8 + k] * by + 8.5), 0), 15))) << (k * 4);
+                to[j] = word;
+            }
+        } else inline for (UpTo(8).all) |j| {
+            var word: u32 = 0;
+            inline for (UpTo(4).all) |k| word |= (@as(u32, @bitCast(@as(i32, @intFromFloat(@min(@max(@round(x[j * 4 + k] * by), -127), 127))))) & 255) << (k * 8);
+            to[j] = word;
+        }
+    }
+    /// out = (y or 0) + x * f0 * share of the row. p: x, y or 0, out, a share
+    /// (f32) for each row. n: length of a line, how `out` is stored.
+    pub fn mix(i: u32, a: Args) void {
+        const y = if (a.p[1] != 0) at(f32, a.p[1])[i] else 0;
+        store(a.n[1], a.p[2], i, y + at(f32, a.p[0])[i] * (a.f[0] * at(f32, a.p[3])[i / a.n[0]]));
     }
     /// out = bent(gate) * up. p: gate, up, out. n: how `out` is stored, 1 to
     /// bend as Gemma does.
@@ -440,16 +503,18 @@ pub const teams = struct {
         }
     };
 
-    /// out[row] = sum of w[row][k] * x[k] + bias, for one x and up to three
-    /// matrices of the same kind and inner size.
+    /// out[row] = sum of w[row][k] * x[k] + bias, for up to `most` rows x and
+    /// up to three matrices of the same kind and inner size. What a row gives
+    /// does not depend on the others.
     /// p: x (f32), then for each matrix w, bias or 0, out (f32).
-    /// n: inner size, bytes of a line, rows of each matrix.
+    /// n: inner size, bytes of a line, rows of each matrix, length of a line
+    /// of x, of a line of each out, how many x.
     /// Each thread takes 64 numbers of x along `rows` rows.
-    fn Vector(comptime kind: Kind) type {
+    fn Vector(comptime kind: Kind, comptime most: u32) type {
         return struct {
             const rows = 16;
             const ahead = 4;
-            pub const words = threads * rows;
+            pub const words = threads * rows * most;
             inline fn sets(a: Args) u32 {
                 return @max(1, threads / ((a.n[0] + 63) / 64));
             }
@@ -468,37 +533,40 @@ pub const teams = struct {
                 const matrix = if (all < one) a.p[1] else if (all < two) a.p[4] else a.p[7];
                 const bias = if (all < one) a.p[2] else if (all < two) a.p[5] else a.p[8];
                 const out = if (all < one) a.p[3] else if (all < two) a.p[6] else a.p[9];
+                const out_line = if (all < one) a.n[6] else if (all < two) a.n[7] else a.n[8];
                 const line = lineOf(a.n[0]);
                 const units = line / 64;
                 const some = sets(a);
                 const set = if (some == 1) 0 else t / units;
                 const first = (group * some + set) * rows;
                 var unit = if (some == 1) t else t % units;
-                for (0..rows) |r| s[r * threads + t] = 0;
+                inline for (UpTo(rows * most).all) |r| s[r * threads + t] = 0;
                 while (unit < units and set < some) : (unit += threads) {
                     const k = unit * 64;
-                    var x: [64]f32 = undefined;
-                    inline for (UpTo(16).all) |i| {
-                        const four = at(@Vector(4, f32), a.p[0] + 4 * @as(u64, k + i * 4))[0];
-                        inline for (UpTo(4).all) |j| x[i * 4 + j] = four[j];
-                    }
+                    var x: [most][64]f32 = undefined;
+                    inline for (UpTo(most).all) |q| inline for (UpTo(16).all) |i| {
+                        const four = at(@Vector(4, f32), a.p[0] + 4 * (@as(u64, @min(q, a.n[9] - 1)) * a.n[5] + k + i * 4))[0];
+                        inline for (UpTo(4).all) |j| x[q][i * 4 + j] = four[j];
+                    };
                     const plain = kind == .f16 or kind == .bf16;
-                    const column = if (plain) {} else Column.from(&x);
+                    var column: [most]if (plain) void else Column = undefined;
+                    if (!plain) inline for (UpTo(most).all) |q| {
+                        column[q] = Column.from(&x[q]);
+                    };
                     var r: u32 = 0;
                     while (r < rows and first + r < count) : (r += ahead) {
                         // Some rows are asked for before the first is needed.
                         var raw: [ahead]Raw = undefined;
                         inline for (UpTo(ahead).all) |i| raw[i] = fetch(kind, matrix + @as(u64, @min(first + r + i, count - 1)) * a.n[1], line, k);
                         inline for (UpTo(ahead).all) |j| {
-                            var sum: f32 = 0;
-                            if (plain) {
-                                const w = open(kind, &raw[j], k);
-                                inline for (UpTo(64).all) |i| sum = @mulAdd(f32, w[i], x[i], sum);
-                            } else {
-                                const w = bytesOf(kind, &raw[j], k);
-                                sum = column.dot(&w);
-                            }
-                            s[(r + j) * threads + t] += sum;
+                            const w = if (plain) open(kind, &raw[j], k) else bytesOf(kind, &raw[j], k);
+                            inline for (UpTo(most).all) |q| if (q == 0 or q < a.n[9]) {
+                                var sum: f32 = 0;
+                                if (plain) {
+                                    inline for (UpTo(64).all) |i| sum = @mulAdd(f32, w[i], x[q][i], sum);
+                                } else sum = column[q].dot(&w);
+                                s[(q * rows + r + j) * threads + t] += sum;
+                            };
                         }
                     }
                 }
@@ -507,22 +575,31 @@ pub const teams = struct {
                 while (o < some * rows) : (o += threads) {
                     const row = group * some * rows + o;
                     if (row >= count) return;
-                    var sum: f32 = if (bias != 0) at(f32, bias)[row] else 0;
-                    const from = o / rows * units;
-                    var i: u32 = 0;
-                    while (i < @min(units, threads)) : (i += 1) sum += s[o % rows * threads + from + i];
-                    at(f32, out)[row] = sum;
+                    inline for (UpTo(most).all) |q| if (q == 0 or q < a.n[9]) {
+                        var sum: f32 = if (bias != 0) at(f32, bias)[row] else 0;
+                        const from = o / rows * units;
+                        var i: u32 = 0;
+                        while (i < @min(units, threads)) : (i += 1) sum += s[(q * rows + o % rows) * threads + from + i];
+                        at(f32, out + 4 * @as(u64, q) * out_line)[row] = sum;
+                    };
                 }
             }
         };
     }
-    pub const vector_f16 = Vector(.f16);
-    pub const vector_bf16 = Vector(.bf16);
-    pub const vector_q4_0 = Vector(.q4_0);
-    pub const vector_q8_0 = Vector(.q8_0);
-    pub const vector_q4_k = Vector(.q4_k);
-    pub const vector_q5_k = Vector(.q5_k);
-    pub const vector_q6_k = Vector(.q6_k);
+    pub const vector_f16 = Vector(.f16, 1);
+    pub const vectors_f16 = Vector(.f16, together);
+    pub const vector_bf16 = Vector(.bf16, 1);
+    pub const vectors_bf16 = Vector(.bf16, together);
+    pub const vector_q4_0 = Vector(.q4_0, 1);
+    pub const vectors_q4_0 = Vector(.q4_0, together);
+    pub const vector_q8_0 = Vector(.q8_0, 1);
+    pub const vectors_q8_0 = Vector(.q8_0, together);
+    pub const vector_q4_k = Vector(.q4_k, 1);
+    pub const vectors_q4_k = Vector(.q4_k, together);
+    pub const vector_q5_k = Vector(.q5_k, 1);
+    pub const vectors_q5_k = Vector(.q5_k, together);
+    pub const vector_q6_k = Vector(.q6_k, 1);
+    pub const vectors_q6_k = Vector(.q6_k, together);
 
     /// The same for many x at once, on the tensor cores. A block makes 128
     /// rows (of x) and 128 columns (rows of w) and goes along the inner side.
@@ -607,243 +684,322 @@ pub const teams = struct {
     pub const product_q5_k = Product(.q5_k);
     pub const product_q6_k = Product(.q6_k);
 
-    // Attention. p: queries (f16: head, row, number), keys and values (f16:
-    // group, place, number), out (row, head, number). f0: factor of the
-    // scores. A query at place p sees the keys up to p.
-    // n: queries, place of the first, length of a row of q, k and v (a
-    // multiple of 16), heads, heads that share a group, length of a line of
-    // out, numbers of a head, places of a group, how `out` is stored, how many places back a
-    // query sees, itself included.
+    /// 32 numbers of a kept row, as they lie.
+    fn Cell(comptime kind: Kept) type {
+        return struct {
+            const pieces = switch (kind) {
+                .f16 => 4,
+                .q8 => 2,
+                .q4 => 1,
+            };
+            data: [pieces]Eight,
+            scale: f32,
 
-    /// For one or a few queries: a block makes 128 numbers of one query of one
-    /// head, and each thread goes along its own keys.
-    pub const look = struct {
-        const part = 128;
-        pub const words = 4 * (part + 8) + 512;
-        pub fn blocks(a: Args) u32 {
-            return a.n[0] * a.n[3] * ((a.n[6] + part - 1) / part);
-        }
-        inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
-            const parts = (a.n[6] + part - 1) / part;
-            const first = group % parts * part;
-            const head = group / parts % a.n[3];
-            const query = group / parts / a.n[3];
-            const size = a.n[2];
-            const kept = @as(u64, head / a.n[4]) * a.n[7] * size;
-            const q_room = 4 * (part + 8);
-            var i = t;
-            while (i < size) : (i += threads) s[q_room + i] = half(at(u16, a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size)[i]);
-            wait();
-            var out: [part]f32 = @splat(0);
-            var most: f32 = -3.0e38;
-            var sum: f32 = 0;
-            const place = a.n[1] + query;
-            var key = place + 1 - @min(place + 1, a.n[9]) + t;
-            while (key <= place) : (key += threads) {
-                const row = 2 * (kept + @as(u64, key) * size);
-                var score: f32 = 0;
-                // Whole rows are asked for before they are needed.
-                const pieces = part / 8;
-                var lane: u32 = 0;
-                while (lane < size) : (lane += part) {
-                    var k: [pieces]Eight = undefined;
-                    inline for (UpTo(pieces).all) |j| if (lane + j * 8 < size) {
-                        k[j] = eight(a.p[1] + row + 2 * (lane + j * 8));
-                    };
-                    inline for (UpTo(pieces).all) |j| if (lane + j * 8 < size) {
-                        inline for (UpTo(2).all) |l| {
-                            const q = getEight(@Vector(4, f32), s, q_room + lane + j * 8 + l * 4);
-                            inline for (UpTo(4).all) |o| score = @mulAdd(f32, q[o], half(k[j][l * 2 + o / 2] >> (o % 2 * 16)), score);
-                        }
-                    };
-                }
-                score *= a.f[0];
-                if (score > most) {
-                    const by = exp(most - score);
-                    inline for (UpTo(part).all) |j| out[j] *= by;
-                    sum *= by;
-                    most = score;
-                }
-                const share = exp(score - most);
-                sum += share;
-                var v: [pieces]Eight = undefined;
-                inline for (UpTo(pieces).all) |j| if (first + j * 8 < size) {
-                    v[j] = eight(a.p[2] + row + 2 * (first + j * 8));
-                };
-                inline for (UpTo(pieces).all) |j| if (first + j * 8 < size) {
-                    inline for (UpTo(8).all) |l| out[j * 8 + l] = @mulAdd(f32, share, half(v[j][l / 2] >> (l % 2 * 16)), out[j * 8 + l]);
+            /// Bytes of a group: of a row, and of all.
+            inline fn line(size: u32) u32 {
+                return switch (kind) {
+                    .f16 => 2 * size,
+                    .q8 => size,
+                    .q4 => size / 2,
                 };
             }
-            const peak = mostOf32(most);
-            if (t % 32 == 0) s[t / 32] = peak;
-            wait();
-            const by = exp(most - @max(@max(s[0], s[1]), @max(s[2], s[3])));
-            wait();
-            const row = t / 32 * (part + 8);
-            inline for (UpTo(part).all) |j| {
-                const x = sumOf32(out[j] * by);
-                if (t % 32 == j % 32) s[row + j] = x;
+            inline fn whole(size: u32, places: u32) u64 {
+                return @as(u64, places) * (line(size) + if (kind == .f16) 0 else size / 16);
             }
-            sum = sumOf32(sum * by);
-            if (t % 32 == 0) s[row + part] = sum;
-            wait();
-            if (first + t < a.n[6]) {
-                var x: [2]f32 = .{ 0, 0 };
-                inline for (UpTo(4).all) |w| {
-                    x[0] += s[w * (part + 8) + t];
-                    x[1] += s[w * (part + 8) + part];
+            /// `lane`: a multiple of 32.
+            inline fn fetch(group: u64, size: u32, places: u32, place: u32, lane: u32) @This() {
+                var c: @This() = undefined;
+                const from = group + @as(u64, place) * line(size) + line(lane);
+                inline for (UpTo(pieces).all) |i| c.data[i] = eight(from + 16 * i);
+                c.scale = if (kind == .f16) 1 else scaleAt(group, size, places, place, lane);
+                return c;
+            }
+            inline fn scaleAt(group: u64, size: u32, places: u32, place: u32, lane: u32) f32 {
+                return half(at(u16, group + @as(u64, places) * line(size) + @as(u64, place) * (size / 16))[lane / 32]);
+            }
+            /// Still without the scale.
+            inline fn number(c: *const @This(), comptime i: u32) f32 {
+                return switch (kind) {
+                    .f16 => half(c.data[i / 8][i % 8 / 2] >> (i % 2 * 16)),
+                    .q8 => byte(c.data[i / 16][i % 16 / 4] >> (i % 4 * 8)),
+                    .q4 => real(c.data[0][i / 8] >> (i % 8 * 4) & 15) - 8,
+                };
+            }
+            inline fn byte(x: u32) f32 {
+                return @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(x)))));
+            }
+            /// 8 numbers from `lane` on, a multiple of 8, as halves.
+            inline fn halves(group: u64, size: u32, places: u32, place: u32, lane: u32) Eight {
+                const from = group + @as(u64, place) * line(size) + line(lane);
+                if (kind == .f16) return eight(from);
+                const scale = scaleAt(group, size, places, place, lane);
+                var x: [8]f32 = undefined;
+                if (kind == .q8) {
+                    const got = at(@Vector(2, u32), from)[0];
+                    inline for (UpTo(8).all) |i| x[i] = byte(got[i / 4] >> (i % 4 * 8)) * scale;
+                } else {
+                    const got = at(u32, from)[0];
+                    inline for (UpTo(8).all) |i| x[i] = (real(got >> (i * 4) & 15) - 8) * scale;
                 }
-                store(a.n[8], a.p[3], @as(u64, query) * a.n[5] + head * a.n[6] + first + t, x[0] / x[1]);
+                var out: Eight = undefined;
+                inline for (UpTo(4).all) |i| out[i] = toHalf(x[2 * i]) | toHalf(x[2 * i + 1]) << 16;
+                return out;
             }
-        }
-    };
+        };
+    }
+
+    // Attention. p: queries (f16: head, row, number), keys and values as
+    // kept.sig says, out (row, head, number). f0: factor of the scores. A
+    // query at place p sees the keys up to p.
+    // n: queries, 1: said below, length of a row of q, k and v (a multiple of
+    // 32), heads, heads that share a group, length of a line of out, numbers
+    // of a head, places of a group, how `out` is stored, how many places back
+    // a query sees, itself included, groups that a slot has.
+
+    /// For one or a few queries, each of any slot: a block makes 128 numbers
+    /// of one query of one head, and each thread goes along its own keys.
+    /// p4: slot and place of each query.
+    fn Look(comptime kind: Kept) type {
+        return struct {
+            const part = 128;
+            pub const words = 4 * (part + 8) + 512;
+            pub fn blocks(a: Args) u32 {
+                return a.n[0] * a.n[3] * ((a.n[6] + part - 1) / part);
+            }
+            inline fn run(t: u32, index: u32, a: Args, s: Shared) void {
+                const parts = (a.n[6] + part - 1) / part;
+                const first = index % parts * part;
+                const head = index / parts % a.n[3];
+                const query = index / parts / a.n[3];
+                const size = a.n[2];
+                const C = Cell(kind);
+                const group = placeGroup(a.p[4], query, a.n[10], head / a.n[4]) * C.whole(size, a.n[7]);
+                const q_room = 4 * (part + 8);
+                var i = t;
+                while (i < size) : (i += threads) s[q_room + i] = half(at(u16, a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size)[i]);
+                wait();
+                var out: [part]f32 = @splat(0);
+                var most: f32 = -3.0e38;
+                var sum: f32 = 0;
+                const place = at(u32, a.p[4] + 8 * @as(u64, query))[1];
+                var key = place + 1 - @min(place + 1, a.n[9]) + t;
+                while (key <= place) : (key += threads) {
+                    var score: f32 = 0;
+                    // Whole rows are asked for before they are needed.
+                    const pieces = part / 32;
+                    var lane: u32 = 0;
+                    while (lane < size) : (lane += part) {
+                        var k: [pieces]C = undefined;
+                        inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
+                            k[j] = C.fetch(a.p[1] + group, size, a.n[7], key, lane + j * 32);
+                        };
+                        inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
+                            var some: f32 = 0;
+                            inline for (UpTo(8).all) |l| {
+                                const q = getEight(@Vector(4, f32), s, q_room + lane + j * 32 + l * 4);
+                                inline for (UpTo(4).all) |o| some = @mulAdd(f32, q[o], k[j].number(l * 4 + o), some);
+                            }
+                            score += some * k[j].scale;
+                        };
+                    }
+                    score *= a.f[0];
+                    if (score > most) {
+                        const by = exp(most - score);
+                        inline for (UpTo(part).all) |j| out[j] *= by;
+                        sum *= by;
+                        most = score;
+                    }
+                    const share = exp(score - most);
+                    sum += share;
+                    var v: [pieces]C = undefined;
+                    inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
+                        v[j] = C.fetch(a.p[2] + group, size, a.n[7], key, first + j * 32);
+                    };
+                    inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
+                        const by = share * v[j].scale;
+                        inline for (UpTo(32).all) |l| out[j * 32 + l] = @mulAdd(f32, by, v[j].number(l), out[j * 32 + l]);
+                    };
+                }
+                const peak = mostOf32(most);
+                if (t % 32 == 0) s[t / 32] = peak;
+                wait();
+                const by = exp(most - @max(@max(s[0], s[1]), @max(s[2], s[3])));
+                wait();
+                const row = t / 32 * (part + 8);
+                inline for (UpTo(part).all) |j| {
+                    const x = sumOf32(out[j] * by);
+                    if (t % 32 == j % 32) s[row + j] = x;
+                }
+                sum = sumOf32(sum * by);
+                if (t % 32 == 0) s[row + part] = sum;
+                wait();
+                if (first + t < a.n[6]) {
+                    var x: [2]f32 = .{ 0, 0 };
+                    inline for (UpTo(4).all) |w| {
+                        x[0] += s[w * (part + 8) + t];
+                        x[1] += s[w * (part + 8) + part];
+                    }
+                    store(a.n[8], a.p[3], @as(u64, query) * a.n[5] + head * a.n[6] + first + t, x[0] / x[1]);
+                }
+            }
+        };
+    }
+    pub const look_f16 = Look(.f16);
+    pub const look_q8 = Look(.q8);
+    pub const look_q4 = Look(.q4);
 
     /// For many queries, on the tensor cores: a block makes 128 numbers of 64
     /// queries of one head and goes along the keys, 32 at a time. The
-    /// shares are never written down.
-    pub const attend = struct {
-        const queries = 64;
-        const keys = 32;
-        const part = 128;
-        const pitch = (part + 8) / 2;
-        const v_pitch = (keys + 8) / 2;
-        const k_start = queries * pitch;
-        const v_start = k_start + keys * pitch;
-        pub const words = v_start + part * v_pitch;
-        const Scores = [4][4]f32;
+    /// shares are never written down. All are of one slot: n1 is the place of
+    /// the first and n11 the slot.
+    fn Attend(comptime kind: Kept) type {
+        return struct {
+            const queries = 64;
+            const keys = 32;
+            const part = 128;
+            const pitch = (part + 8) / 2;
+            const v_pitch = (keys + 8) / 2;
+            const k_start = queries * pitch;
+            const v_start = k_start + keys * pitch;
+            pub const words = v_start + part * v_pitch;
+            const Scores = [4][4]f32;
 
-        pub fn blocks(a: Args) u32 {
-            return a.n[3] * ((a.n[6] + part - 1) / part) * ((a.n[0] + queries - 1) / queries);
-        }
-        /// Rows of numbers from `lane` on, `count` of them, for the tensor cores.
-        inline fn lay(comptime count: u32, t: u32, from: u64, rows: u32, size: u32, lane: u32, s: Shared, start: u32) void {
-            var x: [count / 8]Eight = undefined;
-            inline for (UpTo(count / 8).all) |i| {
-                const piece = t + i * threads;
-                const inside = piece / 16 < rows and lane + piece % 16 * 8 < size;
-                const row = @min(piece / 16, rows - 1);
-                const got = eight(from + 2 * (@as(u64, row) * size + @min(lane + piece % 16 * 8, size - 8)));
-                x[i] = if (inside) got else @splat(0);
+            pub fn blocks(a: Args) u32 {
+                return a.n[3] * ((a.n[6] + part - 1) / part) * ((a.n[0] + queries - 1) / queries);
             }
-            inline for (UpTo(count / 8).all) |i| {
-                const piece = t + i * threads;
-                putEight(s, start + piece / 16 * pitch + piece % 16 * 4, x[i]);
+            /// Rows of numbers from `lane` on, `count` of them, for the tensor
+            /// cores: from `place` on in a group.
+            inline fn lay(comptime as: Kept, comptime count: u32, t: u32, from: u64, places: u32, place: u32, rows: u32, size: u32, lane: u32, s: Shared, start: u32) void {
+                var x: [count / 8]Eight = undefined;
+                inline for (UpTo(count / 8).all) |i| {
+                    const piece = t + i * threads;
+                    const inside = piece / 16 < rows and lane + piece % 16 * 8 < size;
+                    const row = @min(piece / 16, rows - 1);
+                    const got = Cell(as).halves(from, size, places, place + row, @min(lane + piece % 16 * 8, size - 8));
+                    x[i] = if (inside) got else @splat(0);
+                }
+                inline for (UpTo(count / 8).all) |i| {
+                    const piece = t + i * threads;
+                    putEight(s, start + piece / 16 * pitch + piece % 16 * 4, x[i]);
+                }
             }
-        }
-        inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
-            const tiles = (a.n[0] + queries - 1) / queries;
-            const parts = (a.n[6] + part - 1) / part;
-            const query = group % tiles * queries;
-            const first = group / tiles % parts * part;
-            const head = group / tiles / parts;
-            const size = a.n[2];
-            const rows = @min(queries, a.n[0] - query);
-            const kept = @as(u64, head / a.n[4]) * a.n[7] * size;
-            const q_from = a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size;
-            const seen = a.n[1] + query + rows;
+            inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
+                const tiles = (a.n[0] + queries - 1) / queries;
+                const parts = (a.n[6] + part - 1) / part;
+                const query = group % tiles * queries;
+                const first = group / tiles % parts * part;
+                const head = group / tiles / parts;
+                const size = a.n[2];
+                const rows = @min(queries, a.n[0] - query);
+                const kept = @as(u64, a.n[11] * a.n[10] + head / a.n[4]) * Cell(kind).whole(size, a.n[7]);
+                const q_from = a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size;
+                const seen = a.n[1] + query + rows;
 
-            var out: [16][4]f32 = @splat(@splat(0));
-            // For the two queries a thread knows of.
-            var most: [2]f32 = .{ -3.0e38, -3.0e38 };
-            var sum: [2]f32 = .{ 0, 0 };
-            if (size <= part) lay(queries, t, q_from, rows, size, 0, s, 0);
-            // The first that its first query sees.
-            var key: u32 = a.n[1] + query + 1 - @min(a.n[1] + query + 1, a.n[9]);
-            while (key < seen) : (key += keys) {
-                const now = @min(keys, seen - key);
-                const row = kept + @as(u64, key) * size;
-                var c: Scores = @splat(@splat(0));
-                var lane: u32 = 0;
-                while (lane < size) : (lane += part) {
-                    if (size > part) lay(queries, t, q_from, rows, size, lane, s, 0);
-                    lay(keys, t, a.p[1] + 2 * row, now, size, lane, s, k_start);
-                    if (lane == 0) values(t, a.p[2] + 2 * row, now, size, first, s);
-                    wait();
-                    inline for (UpTo(part / 16).all) |step| if (lane + step * 16 < size) {
-                        var q: [4]u32 = undefined;
+                var out: [16][4]f32 = @splat(@splat(0));
+                // For the two queries a thread knows of.
+                var most: [2]f32 = .{ -3.0e38, -3.0e38 };
+                var sum: [2]f32 = .{ 0, 0 };
+                if (size <= part) lay(.f16, queries, t, q_from, 0, 0, rows, size, 0, s, 0);
+                // The first that its first query sees.
+                var key: u32 = a.n[1] + query + 1 - @min(a.n[1] + query + 1, a.n[9]);
+                while (key < seen) : (key += keys) {
+                    const now = @min(keys, seen - key);
+                    var c: Scores = @splat(@splat(0));
+                    var lane: u32 = 0;
+                    while (lane < size) : (lane += part) {
+                        if (size > part) lay(.f16, queries, t, q_from, 0, 0, rows, size, lane, s, 0);
+                        lay(kind, keys, t, a.p[1] + kept, a.n[7], key, now, size, lane, s, k_start);
+                        if (lane == 0) values(t, a.p[2] + kept, a.n[7], key, now, size, first, s);
+                        wait();
+                        inline for (UpTo(part / 16).all) |step| if (lane + step * 16 < size) {
+                            var q: [4]u32 = undefined;
+                            inline for (UpTo(4).all) |i| {
+                                const h = Hold.a(t % 32, i);
+                                q[i] = @bitCast(s[(t / 32 * 16 + h[0]) * pitch + step * 8 + h[1] / 2]);
+                            }
+                            inline for (UpTo(4).all) |n| {
+                                var k: [2]u32 = undefined;
+                                inline for (UpTo(2).all) |i| {
+                                    const h = Hold.b(t % 32, i);
+                                    k[i] = @bitCast(s[k_start + (n * 8 + h[1]) * pitch + step * 8 + h[0] / 2]);
+                                }
+                                tensor("f16", q, k, &c[n]);
+                            }
+                        };
+                        if (lane + part < size) wait();
+                    }
+                    var m = most;
+                    inline for (UpTo(4).all) |n| inline for (UpTo(4).all) |i| {
+                        const h = Hold.c(t % 32, i);
+                        const column = key + n * 8 + h[1];
+                        const place = a.n[1] + query + t / 32 * 16 + h[0];
+                        c[n][i] = if (column <= place and column < seen and place - column < a.n[9]) c[n][i] * a.f[0] else -3.0e38;
+                        m[i >> 1] = @max(m[i >> 1], c[n][i]);
+                    };
+                    var by: [2]f32 = undefined;
+                    inline for (UpTo(2).all) |q| {
+                        m[q] = @max(m[q], other(m[q], 1));
+                        m[q] = @max(m[q], other(m[q], 2));
+                        by[q] = exp(most[q] - m[q]);
+                        most[q] = m[q];
+                        sum[q] *= by[q];
+                    }
+                    inline for (UpTo(16).all) |n| inline for (UpTo(4).all) |i| {
+                        out[n][i] *= by[i >> 1];
+                    };
+                    // Scores to shares, as the first matrix of the second
+                    // product: the numbers a thread holds of two results are those
+                    // it needs of one input.
+                    inline for (UpTo(2).all) |h2| {
+                        var p: [4]u32 = undefined;
                         inline for (UpTo(4).all) |i| {
-                            const h = Hold.a(t % 32, i);
-                            q[i] = @bitCast(s[(t / 32 * 16 + h[0]) * pitch + step * 8 + h[1] / 2]);
+                            const q = i & 1;
+                            const from = c[h2 * 2 + (i >> 1)];
+                            const x = exp(from[q * 2] - most[q]);
+                            const y = exp(from[q * 2 + 1] - most[q]);
+                            sum[q] += x + y;
+                            p[i] = toHalf(x) | toHalf(y) << 16;
                         }
-                        inline for (UpTo(4).all) |n| {
-                            var k: [2]u32 = undefined;
+                        inline for (UpTo(16).all) |n| if (first + n * 8 < size) {
+                            var v: [2]u32 = undefined;
                             inline for (UpTo(2).all) |i| {
                                 const h = Hold.b(t % 32, i);
-                                k[i] = @bitCast(s[k_start + (n * 8 + h[1]) * pitch + step * 8 + h[0] / 2]);
+                                v[i] = @bitCast(s[v_start + (n * 8 + h[1]) * v_pitch + h2 * 8 + h[0] / 2]);
                             }
-                            tensor("f16", q, k, &c[n]);
-                        }
-                    };
-                    if (lane + part < size) wait();
-                }
-                var m = most;
-                inline for (UpTo(4).all) |n| inline for (UpTo(4).all) |i| {
-                    const h = Hold.c(t % 32, i);
-                    const column = key + n * 8 + h[1];
-                    const place = a.n[1] + query + t / 32 * 16 + h[0];
-                    c[n][i] = if (column <= place and column < seen and place - column < a.n[9]) c[n][i] * a.f[0] else -3.0e38;
-                    m[i >> 1] = @max(m[i >> 1], c[n][i]);
-                };
-                var by: [2]f32 = undefined;
-                inline for (UpTo(2).all) |q| {
-                    m[q] = @max(m[q], other(m[q], 1));
-                    m[q] = @max(m[q], other(m[q], 2));
-                    by[q] = exp(most[q] - m[q]);
-                    most[q] = m[q];
-                    sum[q] *= by[q];
-                }
-                inline for (UpTo(16).all) |n| inline for (UpTo(4).all) |i| {
-                    out[n][i] *= by[i >> 1];
-                };
-                // Scores to shares, as the first matrix of the second
-                // product: the numbers a thread holds of two results are those
-                // it needs of one input.
-                inline for (UpTo(2).all) |h2| {
-                    var p: [4]u32 = undefined;
-                    inline for (UpTo(4).all) |i| {
-                        const q = i & 1;
-                        const from = c[h2 * 2 + (i >> 1)];
-                        const x = exp(from[q * 2] - most[q]);
-                        const y = exp(from[q * 2 + 1] - most[q]);
-                        sum[q] += x + y;
-                        p[i] = toHalf(x) | toHalf(y) << 16;
+                            tensor("f16", p, v, &out[n]);
+                        };
                     }
-                    inline for (UpTo(16).all) |n| if (first + n * 8 < size) {
-                        var v: [2]u32 = undefined;
-                        inline for (UpTo(2).all) |i| {
-                            const h = Hold.b(t % 32, i);
-                            v[i] = @bitCast(s[v_start + (n * 8 + h[1]) * v_pitch + h2 * 8 + h[0] / 2]);
-                        }
-                        tensor("f16", p, v, &out[n]);
+                    wait();
+                }
+                inline for (UpTo(2).all) |q| {
+                    const all = sum[q] + other(sum[q], 1);
+                    const by = 1 / (all + other(all, 2));
+                    const row = query + t / 32 * 16 + t % 32 / 4 + q * 8;
+                    if (row < a.n[0]) inline for (UpTo(16).all) |n| inline for (UpTo(2).all) |i| {
+                        const lane = first + n * 8 + t % 4 * 2 + i;
+                        if (lane < a.n[6]) store(a.n[8], a.p[3], @as(u64, row) * a.n[5] + head * a.n[6] + lane, out[n][q * 2 + i] * by);
                     };
                 }
-                wait();
             }
-            inline for (UpTo(2).all) |q| {
-                const all = sum[q] + other(sum[q], 1);
-                const by = 1 / (all + other(all, 2));
-                const row = query + t / 32 * 16 + t % 32 / 4 + q * 8;
-                if (row < a.n[0]) inline for (UpTo(16).all) |n| inline for (UpTo(2).all) |i| {
-                    const lane = first + n * 8 + t % 4 * 2 + i;
-                    if (lane < a.n[6]) store(a.n[8], a.p[3], @as(u64, row) * a.n[5] + head * a.n[6] + lane, out[n][q * 2 + i] * by);
-                };
+            /// 32 places of 128 numbers, turned: [number][place].
+            inline fn values(t: u32, from: u64, places: u32, place: u32, rows: u32, size: u32, first: u32, s: Shared) void {
+                const Halves = if (card) [*]addrspace(.shared) u16 else [*]u16;
+                const to: Halves = @ptrCast(s + v_start);
+                inline for (UpTo(4).all) |i| {
+                    const piece = t + i * threads;
+                    const lane = first + piece % 16 * 8;
+                    const got = Cell(kind).halves(from, size, places, place + @min(piece / 16, rows - 1), @min(lane, size - 8));
+                    const x: Eight = if (piece / 16 < rows and lane < size) got else @splat(0);
+                    inline for (UpTo(8).all) |j| to[(piece % 16 * 8 + j) * v_pitch * 2 + piece / 16] = @truncate(x[j / 2] >> (j % 2 * 16));
+                }
             }
-        }
-        /// 32 places of 128 numbers, turned: [number][place].
-        inline fn values(t: u32, from: u64, rows: u32, size: u32, first: u32, s: Shared) void {
-            const Halves = if (card) [*]addrspace(.shared) u16 else [*]u16;
-            const to: Halves = @ptrCast(s + v_start);
-            inline for (UpTo(4).all) |i| {
-                const piece = t + i * threads;
-                const lane = first + piece % 16 * 8;
-                const got = eight(from + 2 * (@as(u64, @min(piece / 16, rows - 1)) * size + @min(lane, size - 8)));
-                const x: Eight = if (piece / 16 < rows and lane < size) got else @splat(0);
-                inline for (UpTo(8).all) |j| to[(piece % 16 * 8 + j) * v_pitch * 2 + piece / 16] = @truncate(x[j / 2] >> (j % 2 * 16));
-            }
-        }
-    };
+        };
+    }
+    pub const attend_f16 = Attend(.f16);
+    pub const attend_q8 = Attend(.q8);
+    pub const attend_q4 = Attend(.q4);
 };
-pub const Team = enum { norm, vector_f16, vector_bf16, vector_q4_0, vector_q8_0, vector_q4_k, vector_q5_k, vector_q6_k, product_f16, product_bf16, product_q4_0, product_q8_0, product_q4_k, product_q5_k, product_q6_k, look, attend };
+pub const Team = enum { norm, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {

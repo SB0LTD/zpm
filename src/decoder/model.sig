@@ -45,6 +45,8 @@ pub const Matrix = struct {
     bytes: []const u8 = "",
     out: usize = 0,
     in: usize = 0,
+    /// What adapters add to its products.
+    added: []const Added = &.{},
 
     pub fn rowBytes(m: *const Matrix) usize {
         return m.bytes.len / m.out;
@@ -59,6 +61,10 @@ pub const Matrix = struct {
         return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in };
     }
 };
+/// The largest rank of an adapter.
+pub const most_rank = 1024;
+/// A pair of small matrices: scale * (x down') up' is added to a product.
+pub const Added = struct { adapter: usize, down: Matrix, up: Matrix, scale: f32 };
 /// Added to a layer's result; empty when the file has none.
 pub const Vector = []const f32;
 
@@ -343,10 +349,5 @@ pub const Model = struct {
         const out = m.space.take(f32, len) catch return error.NotEnoughMemory;
         exported.quantize.decodeRow(t.type, t.bytes, out) catch return error.Damaged;
         return out;
-    }
-
-    /// Bytes of one place in the memory of all layers.
-    pub fn placeBytes(m: *const Model) usize {
-        return m.layers.len * 2 * m.groups * m.head * @sizeOf(f16);
     }
 };

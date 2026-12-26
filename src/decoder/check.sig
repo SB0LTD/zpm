@@ -8,7 +8,9 @@
 //!   check MODEL speed [N]           tokens a second, with N tokens read
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
-//! (on the card) and `--step N` (tokens read at once) go in front of the rest.
+//! (on the card) `--step N` (tokens read at once),
+//! `--slots N`, `--cache-type T`, `--load WAY` and `--lora PATH STRENGTH` go in
+//! front of the rest.
 //! On the card `near` holds its kernels for many tokens against those for one.
 const std = @import("std");
 const process = @import("sig_process");
@@ -17,6 +19,8 @@ const decoder = @import("decoder");
 const engine = decoder.engine;
 
 var e: engine.Engine = .{};
+/// Which conversation: the last there is.
+var slot: u32 = 0;
 var ids: [1 << 16]u32 = undefined;
 var text: [1 << 20]u8 = undefined;
 
@@ -52,9 +56,16 @@ fn read(tokens: []const u32, most: usize) void {
     var at: usize = 0;
     while (at < tokens.len) {
         const n = @min(@min(most, e.decoder.batch), tokens.len - at);
-        e.decoder.read(tokens[at..][0..n], at, engine.Never{}, null) catch unreachable;
+        go(tokens[at..][0..n], at, null);
         at += n;
     }
+}
+/// The scores after the last token, or after each to `all`. A few go the way
+/// of an answer's tokens.
+fn go(tokens: []const u32, at: usize, all: ?[]f32) void {
+    var rows: [512]decoder.Row = undefined;
+    for (rows[0..tokens.len], at..) |*row, place| row.* = .{ .slot = slot, .place = @intCast(place) };
+    e.decoder.read(.{ .tokens = tokens, .rows = rows[0..tokens.len], .prompt = tokens.len > 3, .scores = if (all != null) .each else .last, .to = all }, engine.Never{}) catch unreachable;
 }
 /// The largest difference, as a share of the spread of the scores.
 fn apart(a: []const f32, b: []const f32) f64 {
@@ -77,6 +88,7 @@ pub fn main(init: std.process.Init) !u8 {
     const path = args.keep() orelse return 2;
     var options: engine.Options = .{ .threads = 16, .context = 2048 };
     var step: usize = 512;
+    var given: [engine.most_adapters]engine.Options.Given = undefined;
     const what = while (args.keep()) |a| {
         if (std.mem.eql(u8, a, "--exact")) options.exact = true else if (std.mem.eql(u8, a, "--threads")) {
             options.threads = try std.fmt.parseInt(usize, args.next().?, 10);
@@ -86,6 +98,17 @@ pub fn main(init: std.process.Init) !u8 {
             step = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--card")) {
             options.card = try std.fmt.parseInt(u64, args.next().?, 10) << 20;
+        } else if (std.mem.eql(u8, a, "--slots")) {
+            options.slots = try std.fmt.parseInt(usize, args.next().?, 10);
+            slot = @intCast(options.slots - 1);
+        } else if (std.mem.eql(u8, a, "--cache-type")) {
+            options.kind = std.meta.stringToEnum(@TypeOf(options.kind), args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--load")) {
+            options.weights = std.meta.stringToEnum(@TypeOf(options.weights), args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--lora")) {
+            const x = args.keep().?;
+            given[options.adapters.len] = .{ .path = x, .strength = try std.fmt.parseFloat(f32, args.next().?) };
+            options.adapters = given[0 .. options.adapters.len + 1];
         } else if (std.mem.eql(u8, a, "--context")) {
             options.context = try std.fmt.parseInt(usize, args.next().?, 10);
         } else break a;
@@ -102,7 +125,6 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &out_file.interface;
     defer out.flush() catch {};
     const cwd = std.Io.Dir.cwd();
-    const scores = &e.decoder;
 
     if (std.mem.eql(u8, what, "tokens")) {
         const all = try cwd.readFile(io, args.next().?, &text);
@@ -133,7 +155,7 @@ pub fn main(init: std.process.Init) !u8 {
         var at: usize = 0;
         while (at < n) {
             const k = @min(step, @min(e.decoder.batch, n - at));
-            try scores.read(ids[at..][0..k], at, engine.Never{}, all[at * size ..][0 .. k * size]);
+            go(ids[at..][0..k], at, all[at * size ..][0 .. k * size]);
             at += k;
         }
         try cwd.writeFile(io, .{ .sub_path = to, .data = region.bytes[0 .. 4 * size * n] });
@@ -146,20 +168,20 @@ pub fn main(init: std.process.Init) !u8 {
         };
         const first = Keep.first[0..e.model.vocabulary];
         read(tokens, 128);
-        @memcpy(first, scores.logits);
+        @memcpy(first, e.decoder.logits[0..e.model.vocabulary]);
         var worst: f64 = 0;
         // The card reads single tokens with other kernels: `near` is for them.
         const parts = [_]usize{ 7, 64, 1 };
         for (parts[0..if (e.card.m != null) 2 else 3]) |some| {
             read(tokens, some);
-            worst = @max(worst, apart(first, scores.logits));
+            worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
         }
         // And after a part of it was overwritten by another text.
         for (ids[150..200]) |*t| t.* ^= 1;
         read(tokens, 128);
         for (ids[150..200]) |*t| t.* ^= 1;
-        scores.read(tokens[150..200], 150, engine.Never{}, null) catch unreachable;
-        worst = @max(worst, apart(first, scores.logits));
+        go(tokens[150..200], 150, null);
+        worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
         try out.print("same: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 1e-5) "PASS" else "FAIL" });
         return @intFromBool(worst >= 1e-5);
     }
@@ -170,11 +192,11 @@ pub fn main(init: std.process.Init) !u8 {
         };
         read(tokens, 100);
         const first = Keep.first[0..e.model.vocabulary];
-        @memcpy(first, scores.logits);
+        @memcpy(first, e.decoder.logits[0..e.model.vocabulary]);
         // On the card the exact path is the one for single tokens.
         e.decoder.engine.exact = true;
         read(tokens, if (e.card.m != null) 1 else 100);
-        const worst = apart(scores.logits, first);
+        const worst = apart(e.decoder.logits[0..e.model.vocabulary], first);
         try out.print("near: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 0.35) "PASS" else "FAIL" });
         return @intFromBool(worst >= 0.35);
     }
@@ -186,7 +208,7 @@ pub fn main(init: std.process.Init) !u8 {
         const a = clock.nowNs();
         read(tokens[0..n], 512);
         const b = clock.nowNs();
-        for (0..32) |i| scores.read(tokens[n + i ..][0..1], n + i, engine.Never{}, null) catch unreachable;
+        for (0..32) |i| go(tokens[n + i ..][0..1], n + i, null);
         const c = clock.nowNs();
         try out.print("{d} threads: reads {d:.0} tokens/s, writes {d:.1} tokens/s\n", .{ options.threads, @as(f64, @floatFromInt(n)) * 1e9 / @as(f64, @floatFromInt(b - a)), 32e9 / @as(f64, @floatFromInt(c - b)) });
         return 0;
