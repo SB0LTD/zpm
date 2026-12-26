@@ -204,3 +204,21 @@ test "the template is found among other metadata, and a cut file is an error" {
     for (0..n) |size| try t.expectError(error.NotGguf, chat.readTemplate(.{ .context = &file, .size = size, .read_at = Slice.read }, &out));
     try t.expect(chat.detect("a template from elsewhere <|im_start|>") == null);
 }
+
+test "pictures stand in the text as the model's template puts them" {
+    const two = [_]chat.Message{.{ .role = .user, .content = "  look \n and tell  ", .pictures = &.{ .{ .at = 0, .source = .{ .path = "a" } }, .{ .at = 9, .source = .{ .path = "b" } } } }};
+    const mark = "<|vision_start|><|image_pad|><|vision_end|>";
+    var sink: chat.TextSink = .{ .out = &text };
+    try chat.render(.{ .dialect = .qwen35, .messages = &two }, &sink);
+    // Before the first picture nothing, so the spaces after it are inside.
+    try t.expectEqualStrings("<|im_start|>user\n" ++ mark ++ "  look \n " ++ mark ++ "and tell<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", sink.out[0..sink.len]);
+    const tool = [_]chat.Message{ .{ .role = .user, .content = "go" }, .{ .role = .tool, .content = " x ", .pictures = &.{.{ .at = 3, .source = .{ .path = "a" } }} } };
+    sink.len = 0;
+    try chat.render(.{ .dialect = .qwen35, .messages = &tool }, &sink);
+    try t.expectEqualStrings("<|im_start|>user\ngo<|im_end|>\n<|im_start|>user\n<tool_response>\nx " ++ mark ++ "\n</tool_response><|im_end|>\n", sink.out[0..std.mem.indexOf(u8, sink.out[0..sink.len], "<|im_start|>assistant").?]);
+    // Nobody to give the picture's tokens: refused, not left out.
+    var codec: Bytes = .{};
+    var tokens: [256]u32 = undefined;
+    var room: [256]u8 = undefined;
+    try t.expectError(error.NoVision, chat.encode(.{ .dialect = .qwen35, .messages = &two }, &codec, &room, &tokens));
+}

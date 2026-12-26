@@ -287,3 +287,49 @@ test "sampler: greedy with a penalty, seeds, and broken numbers" {
         try t.expectError(error.InvalidLogits, sampler.pick(&logits));
     }
 }
+
+const png_head = "iVBORw0KGgoAAAANSUhEUgAAA4QAAAGk";
+fn looking(comptime id: []const u8, comptime parts: []const u8) []const u8 {
+    return "{\"op\":\"generate\",\"id\":" ++ id ++ ",\"messages\":[{\"role\":\"user\",\"content\":[" ++ parts ++ "]}]}\n";
+}
+const image = "{\"type\":\"image\",\"data\":\"" ++ png_head ++ "\"}";
+
+test "pictures reach the model, in order, and are kept between turns" {
+    backend.io = std.testing.io;
+    defer backend.io = null;
+    try run(.{ .waits = &.{
+        looking("1", image ++ ",{\"type\":\"text\",\"text\":\"hi\"}"),
+        "{\"op\":\"generate\",\"id\":2,\"messages\":[{\"role\":\"user\",\"content\":[" ++ image ++ ",{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"reasoning\":\"\",\"content\":\"Picture 1: PNG, 900 x 420.\\nYou said: hi\"},{\"role\":\"user\",\"content\":\"more\"}]}\n",
+        // Another picture in the same place: nothing of the state is good.
+        "{\"op\":\"generate\",\"id\":3,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"data\":\"/9j/4AAQSkZJRgABAQAAAQAB\"},{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"reasoning\":\"\",\"content\":\"Picture 1: PNG, 900 x 420.\\nYou said: hi\"},{\"role\":\"user\",\"content\":\"more\"}]}\n",
+    } }, 4096);
+    try t.expect(std.mem.indexOf(u8, host.out[0..host.len], "\"vision\"") != null);
+    const one = try turn(1);
+    try t.expectEqualStrings("Picture 1: PNG, 900 x 420.\nYou said: hi", one.text);
+    const two = (try turn(2)).done.?;
+    try t.expect(two.reused_tokens > 40);
+    try t.expectEqual(0, (try turn(3)).done.?.reused_tokens);
+}
+
+test "a picture that cannot be read is refused by name, and the next answer comes" {
+    backend.io = std.testing.io;
+    defer backend.io = null;
+    try run(.{ .waits = &.{
+        looking("1", image ++ ",{\"type\":\"image\",\"path\":\"C:/no/such/file.png\"}"),
+        looking("2", "{\"type\":\"image\",\"data\":\"R0lGODlhAAAAAAAAAAAAAAAAAAAAAAAA\"}"),
+        looking("3", "{\"type\":\"image\",\"data\":\"not base64\"}"),
+        user("4", "well", ""),
+    } }, 4096);
+    const one = (try turn(1)).failed.?;
+    try t.expectEqualStrings(p.code.picture_unreadable, one.code);
+    try t.expectEqualStrings("picture 2 cannot be read", one.message);
+    try t.expectEqualStrings(p.code.picture_unsupported, (try turn(2)).failed.?.code);
+    try t.expectEqualStrings(p.code.picture_unreadable, (try turn(3)).failed.?.code);
+    try t.expectEqualStrings("You said: well", (try turn(4)).text);
+}
+
+test "an engine without eyes says so" {
+    try run(.{ .waits = &.{looking("1", image)} }, 4096);
+    try t.expectEqualStrings(p.code.no_vision, (try turn(1)).failed.?.code);
+    try t.expect(std.mem.indexOf(u8, host.out[0..host.len], "\"vision\"") == null);
+}

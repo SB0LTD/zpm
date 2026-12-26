@@ -169,7 +169,7 @@ test "every event survives the trip" {
     try t.expectError(error.BadText, p.writeEvent(&out, .{ .delta = .{ .id = 1, .channel = .text, .text = "\xe2\x82" } }));
     try t.expectError(error.Full, p.writeEvent(out[0..30], events[1]));
     // Unknown fields and features are ignored.
-    const ready = (try p.decodeEvent("{\"x\":[],\"features\":[\"vision\",\"cancel\"],\"load_ms\":1,\"context\":2,\"model\":\"m\",\"ev\":\"ready\"}", &text)).ready;
+    const ready = (try p.decodeEvent("{\"x\":[],\"features\":[\"sculpture\",\"cancel\"],\"load_ms\":1,\"context\":2,\"model\":\"m\",\"ev\":\"ready\"}", &text)).ready;
     try t.expectEqual(p.Features{ .cancel = true }, ready.features);
 }
 
@@ -283,4 +283,50 @@ test "stop strings found across pieces, the earliest first" {
     var out: [512]u8 = undefined;
     try t.expectEqualStrings("a", (try finder.push("a\n", &out)).text);
     try t.expectEqualStrings("\n", finder.finish());
+}
+
+test "a message with pictures keeps their places" {
+    const line = "{\"op\":\"generate\",\"id\":7,\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"text\",\"text\":\"a\\u00e9\"},{\"type\":\"image\",\"path\":\"C:\\\\x.png\"},{\"text\":\"bc\",\"type\":\"text\"}," ++
+        "{\"type\":\"image\",\"data\":\"AAAA\",\"name\":\"extra\"},{\"type\":\"text\",\"text\":\"d\"}]}," ++
+        "{\"role\":\"user\",\"content\":\"plain\"},{\"role\":\"tool\",\"content\":[{\"type\":\"image\",\"path\":\"y\"}]}]}";
+    const messages = (try p.decodeRequest(line, &store)).generate.messages;
+    try t.expectEqualStrings("a\u{e9}bcd", messages[0].content);
+    try t.expectEqual(2, messages[0].pictures.len);
+    try t.expectEqual(3, messages[0].pictures[0].at);
+    try t.expectEqualStrings("C:\\x.png", messages[0].pictures[0].source.path);
+    try t.expectEqual(5, messages[0].pictures[1].at);
+    try t.expectEqualStrings("AAAA", messages[0].pictures[1].source.data);
+    try t.expectEqualStrings("plain", messages[1].content);
+    try t.expectEqual(0, messages[1].pictures.len);
+    try t.expectEqualStrings("", messages[2].content);
+    try t.expectEqualStrings("y", messages[2].pictures[0].source.path);
+    // Out and in again.
+    var out: [1024]u8 = undefined;
+    const written = try p.writeRequest(&out, .{ .generate = .{ .id = 7, .messages = messages } });
+    var other: p.RequestStore = undefined;
+    const again = (try p.decodeRequest(written, &other)).generate.messages;
+    for (messages, again) |a, b| {
+        try t.expectEqualStrings(a.content, b.content);
+        try t.expectEqual(a.pictures.len, b.pictures.len);
+        for (a.pictures, b.pictures) |x, y| try t.expectEqualDeep(x, y);
+    }
+}
+
+test "parts that are not right are refused" {
+    const cases = [_]struct { []const u8, p.RequestError }{
+        .{ "{\"role\":\"user\",\"content\":[1]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"text\":\"x\"}]}", error.MissingField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"sound\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}", error.MissingField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":3}]}", error.BadField },
+        .{ "{\"role\":\"system\",\"content\":[{\"type\":\"image\",\"path\":\"x\"}]}", error.BadField },
+        .{ "{\"role\":\"assistant\",\"content\":[{\"type\":\"image\",\"path\":\"x\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[" ++ "{\"type\":\"image\",\"path\":\"x\"}," ** 32 ++ "{\"type\":\"image\",\"path\":\"x\"}]}", error.TooManyPictures },
+    };
+    for (cases) |case| {
+        var line: [4096]u8 = undefined;
+        try t.expectError(case[1], p.decodeRequest(try std.fmt.bufPrint(&line, "{{\"op\":\"generate\",\"id\":1,\"messages\":[{s}]}}", .{case[0]}), &store));
+    }
 }

@@ -3,7 +3,7 @@
 //! serving loop is the one the real engines use; a token here is one byte.
 //!
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
-//!               [--load-ms N] [--token-ms N] [--prefill-ms N]
+//!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!
 //! Without a scenario the last user message says what to do, so one running
 //! engine can show everything:
@@ -18,6 +18,12 @@
 //!   /error          the engine fails while it answers, and goes on
 //!   /crash          the engine faults while it answers
 //!   /exit N         the engine ends with that code while it answers
+//!
+//! Pictures are opened as a real engine would, by their headers alone: with
+//! some in the last user message, the plain answer begins with a line for
+//! each, "Picture 1: PNG, 640 x 480.", and a file that is missing or no
+//! picture is refused with the real codes. --vision 0 plays an engine that
+//! has no eyes.
 //!
 //! Scenarios, about the process itself:
 //!
@@ -35,8 +41,12 @@ const serve = @import("engine_serve");
 const stdio = @import("engine_stdio");
 
 const max_context = 1 << 17;
-/// Bytes, then the markers.
-const vocabulary = 256 + chat.markers.len;
+/// Bytes, then the markers, then the two around a picture.
+const vision_start = 256 + chat.markers.len;
+const vision_end = vision_start + 1;
+const vocabulary = vision_end + 1;
+/// A picture is two tokens: one that says so, and one with its number.
+const picture_token: u32 = 1 << 31;
 
 pub const Codec = struct {
     pub fn encode(_: *Codec, text: []const u8, out: []u32) error{TokenCapacity}!usize {
@@ -46,6 +56,8 @@ pub const Codec = struct {
     }
     pub fn special(_: *Codec, text: []const u8) ?u32 {
         for (chat.markers, 256..) |marker, id| if (std.mem.eql(u8, marker, text)) return @intCast(id);
+        if (std.mem.eql(u8, text, chat.vision_start)) return vision_start;
+        if (std.mem.eql(u8, text, chat.vision_end)) return vision_end;
         return null;
     }
     pub fn decode(_: *Codec, token: u32, out: []u8) error{UnknownToken}![]const u8 {
@@ -54,6 +66,7 @@ pub const Codec = struct {
             return out[0..1];
         }
         if (token >= vocabulary) return error.UnknownToken;
+        if (token >= vision_start) return out[0..0];
         const text = chat.markers[token - 256];
         // The control tokens show nothing; the others are text, as in Qwen.
         if (text[1] == '|') return out[0..0];
@@ -69,6 +82,11 @@ pub const Codec = struct {
 /// way a recurrent model would suffer from it: every token once, in order.
 pub const Backend = struct {
     host: ?*stdio.Host = null,
+    /// To open pictures with; null: no eyes.
+    io: ?std.Io = null,
+    seen_pictures: [protocol.max_pictures]Seen = @splat(.{}),
+    seen_count: usize = 0,
+    message: [max_context]u8 = undefined,
     token_ms: u32 = 0,
     prefill_ms: u32 = 0,
     history: [max_context]u8 = undefined,
@@ -86,6 +104,44 @@ pub const Backend = struct {
     resets: usize = 0,
 
     const im_end = 257;
+    const Seen = struct { key: u64 = 0, png: bool = false, width: u32 = 0, height: u32 = 0 };
+
+    pub fn sees(self: *const Backend) bool {
+        return self.io != null;
+    }
+
+    pub fn loadPicture(self: *Backend, _: bool, source: protocol.Picture.Source) ![2]u32 {
+        const io = self.io.?;
+        var head: [24]u8 = @splat(0);
+        const key = switch (source) {
+            .path => |path| key: {
+                const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.Unreadable;
+                defer file.close(io);
+                _ = file.readPositionalAll(io, &head, 0) catch return error.Unreadable;
+                break :key std.hash.Wyhash.hash(0, path);
+            },
+            .data => |data| key: {
+                const decoder = std.base64.standard.Decoder;
+                if (decoder.calcSizeForSlice(data)) |_| {} else |_| return error.Unreadable;
+                const some = data[0..@min(data.len, head.len / 3 * 4)];
+                decoder.decode(head[0 .. decoder.calcSizeForSlice(some) catch return error.Unreadable], some) catch return error.Unreadable;
+                break :key std.hash.Wyhash.hash(1, data);
+            },
+        };
+        var seen: Seen = .{ .key = key };
+        if (std.mem.startsWith(u8, &head, "\x89PNG")) {
+            seen = .{ .key = key, .png = true, .width = std.mem.readInt(u32, head[16..20], .big), .height = std.mem.readInt(u32, head[20..24], .big) };
+        } else if (!std.mem.startsWith(u8, &head, "\xff\xd8")) return error.UnknownFormat;
+        const at = for (self.seen_pictures[0..@min(self.seen_count, self.seen_pictures.len)], 0..) |old, i| {
+            if (old.key == key) break i;
+        } else at: {
+            // Numbers go round: the oldest picture is forgotten.
+            defer self.seen_count += 1;
+            break :at self.seen_count % self.seen_pictures.len;
+        };
+        self.seen_pictures[at] = seen;
+        return .{ picture_token | @as(u32, @intCast(at)) << 1, 2 };
+    }
 
     pub fn reset(self: *Backend) !void {
         self.len = 0;
@@ -131,10 +187,15 @@ pub const Backend = struct {
     }
 
     fn see(self: *Backend, token: u32) !void {
-        if (token >= vocabulary) return error.UnknownToken;
+        const picture = token & picture_token != 0;
+        if (!picture and token >= vocabulary) return error.UnknownToken;
         if (self.len == self.history.len) return error.ContextFull;
         // Markers as bytes that text here has no use for.
-        self.history[self.len] = if (token < 256) @intCast(token) else @intCast(token - 256 + 0xf8);
+        self.history[self.len] = if (picture)
+            (if (token & 1 == 0) 0xf5 else @intCast('A' + (token >> 1 & 63)))
+        else if (token < 256)
+            @intCast(token)
+        else if (token >= vision_start) @intCast(token - vision_start + 0xf6) else @intCast(token - 256 + 0xf8);
         self.len += 1;
     }
 
@@ -174,7 +235,22 @@ pub const Backend = struct {
         if (thinking) self.say("Let me think: \u{e9}\u{1F600}.</think>\n\n");
         const from = if (std.mem.lastIndexOf(u8, seen, open)) |at| at + open.len else seen.len;
         const to = std.mem.indexOfScalarPos(u8, seen, from, 0xf9) orelse seen.len;
-        const message = seen[from..to];
+        // The pictures' numbers apart from the text.
+        var shown: [protocol.max_pictures]u8 = undefined;
+        var shown_count: usize = 0;
+        var kept: usize = 0;
+        var i = from;
+        while (i < to) : (i += 1) {
+            if (seen[i] == 0xf6 and to - i >= 4 and shown_count < shown.len) {
+                shown[shown_count] = seen[i + 2] - 'A';
+                shown_count += 1;
+                i += 3;
+                continue;
+            }
+            self.message[kept] = seen[i];
+            kept += 1;
+        }
+        const message = self.message[0..kept];
         const argument = if (std.mem.indexOfScalar(u8, message, ' ')) |at| message[at + 1 ..] else "";
         const count = std.fmt.parseInt(usize, argument[0 .. std.mem.indexOfScalar(u8, argument, ' ') orelse argument.len], 10) catch 0;
         if (toolStep(seen)) |text| return self.say(text);
@@ -190,6 +266,14 @@ pub const Backend = struct {
             self.say(">\n<parameter=query>\nsig\n</parameter>\n</function>\n</tool_call>");
         } else {
             self.plain = self.script_len;
+            for (shown[0..shown_count], 1..) |which, number| {
+                const seen_one = self.seen_pictures[which];
+                var text: [96]u8 = undefined;
+                self.say(if (seen_one.png)
+                    std.fmt.bufPrint(&text, "Picture {d}: PNG, {d} x {d}.\n", .{ number, seen_one.width, seen_one.height }) catch unreachable
+                else
+                    std.fmt.bufPrint(&text, "Picture {d}: JPEG.\n", .{number}) catch unreachable);
+            }
             self.say("You said: ");
             self.say(message);
             if (std.mem.eql(u8, message, "/error")) self.end = .fail;
@@ -236,6 +320,7 @@ const Options = struct {
     model: []const u8 = "Fake 1B",
     context: u32 = 4096,
     load_ms: u32 = 0,
+    vision: bool = true,
 };
 
 fn wrong(message: []const u8) noreturn {
@@ -260,7 +345,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -268,11 +353,13 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--context" => options.context = number orelse wrong("--context takes a number"),
             .@"--load-ms" => options.load_ms = number orelse wrong("--load-ms takes a number"),
             .@"--token-ms" => backend.token_ms = number orelse wrong("--token-ms takes a number"),
+            .@"--vision" => options.vision = (number orelse wrong("--vision takes 0 or 1")) != 0,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
         }
     }
     streams = try .open();
     backend.host = &streams;
+    if (options.vision) backend.io = init.io;
     std.debug.print("fake_engine: loading\n", .{});
     for (0..5) |step| {
         try emit(.{ .loading = @as(f32, @floatFromInt(step)) / 4 });

@@ -148,6 +148,7 @@ pub fn answerStart(dialect: Dialect, thinking: bool) []const u8 {
 /// answer included. The sink gets
 ///   literal(text)  the template's own text: markers in it are tokens
 ///   data(text)     text from a message: never markers
+///   picture(i, k)  picture k of message i, its markers included
 ///   body(index)    may write a whole assistant body itself and answer true
 pub fn render(chat: Chat, sink: anytype) !void {
     if (chat.messages.len == 0) return error.NoMessages;
@@ -162,6 +163,22 @@ pub fn render(chat: Chat, sink: anytype) !void {
     }
     try sink.literal("<|im_start|>assistant\n");
     try sink.literal(answerStart(chat.dialect, chat.thinking));
+}
+
+/// A message's text with its pictures in their places. The templates join
+/// the parts first and then trim the whole, so that only what comes before
+/// the first picture and after the last loses its outer spaces.
+fn writeContent(message: Message, index: usize, trimmed: bool, sink: anytype) !void {
+    if (message.pictures.len == 0) return sink.data(if (trimmed) trim(message.content) else message.content);
+    var from: usize = 0;
+    for (message.pictures, 0..) |picture, k| {
+        const text = message.content[from..picture.at];
+        try sink.data(if (trimmed and k == 0) trimStart(text) else text);
+        from = picture.at;
+        try sink.picture(index, k);
+    }
+    const last = message.content[from..];
+    try sink.data(if (trimmed) trimEnd(last) else last);
 }
 
 fn renderQwen35(chat: Chat, sink: anytype) !void {
@@ -192,12 +209,11 @@ fn renderQwen35(chat: Chat, sink: anytype) !void {
     }
     const last_query = lastQuery(messages) orelse return error.NoUserMessage;
     for (messages, 0..) |message, i| {
-        const content = trim(message.content);
         switch (message.role) {
             .system => if (i != 0) return error.SystemNotFirst,
             .user => {
                 try sink.literal("<|im_start|>user\n");
-                try sink.data(content);
+                try writeContent(message, i, true, sink);
                 try sink.literal("<|im_end|>\n");
             },
             .assistant => {
@@ -217,7 +233,7 @@ fn renderQwen35(chat: Chat, sink: anytype) !void {
             .tool => {
                 if (i != 0 and messages[i - 1].role != .tool) try sink.literal("<|im_start|>user");
                 try sink.literal("\n<tool_response>\n");
-                try sink.data(content);
+                try writeContent(message, i, true, sink);
                 try sink.literal("\n</tool_response>");
                 if (i + 1 == messages.len or messages[i + 1].role != .tool) try sink.literal("<|im_end|>\n");
             },
@@ -234,6 +250,11 @@ fn lastQuery(messages: []const Message) ?usize {
         i -= 1;
         if (messages[i].role != .user) continue;
         const content = trim(messages[i].content);
+        // With a picture at either end the text is not all there is.
+        for (messages[i].pictures) |picture| {
+            const start = @intFromPtr(content.ptr) - @intFromPtr(messages[i].content.ptr);
+            if (picture.at <= start or picture.at >= start + content.len) return i;
+        }
         if (!(std.mem.startsWith(u8, content, "<tool_response>") and std.mem.endsWith(u8, content, "</tool_response>"))) return i;
     }
     return null;
@@ -286,7 +307,7 @@ fn renderQwen4(chat: Chat, sink: anytype) !void {
         switch (message.role) {
             .system, .user => {
                 try sink.literal(if (message.role == .system) "<|im_start|>system\n" else "<|im_start|>user\n");
-                try sink.data(message.content);
+                try writeContent(message, i, false, sink);
                 try sink.literal("<|im_end|>\n");
             },
             .assistant => {
@@ -302,7 +323,7 @@ fn renderQwen4(chat: Chat, sink: anytype) !void {
             },
             .tool => {
                 try sink.literal("<|im_start|>tool\n");
-                try sink.data(message.content);
+                try writeContent(message, i, false, sink);
                 try sink.literal("\n<|im_end|>\n");
             },
         }
@@ -521,7 +542,11 @@ fn writeEscaped(char: []const u8, sink: anytype) !void {
 
 /// Spaces off both ends as Python's strip() takes them, Unicode's included.
 fn trim(text: []const u8) []const u8 {
-    var out = trimStart(text);
+    return trimEnd(trimStart(text));
+}
+
+fn trimEnd(text: []const u8) []const u8 {
+    var out = text;
     while (out.len != 0) {
         var at = out.len - 1;
         while (at > 0 and out[at] & 0xc0 == 0x80) at -= 1;
@@ -559,6 +584,10 @@ pub const TextSink = struct {
     pub fn data(self: *TextSink, text: []const u8) error{TextFull}!void {
         return self.literal(text);
     }
+    /// As the template has it, before the marker is spread over the tokens.
+    pub fn picture(self: *TextSink, _: usize, _: usize) error{TextFull}!void {
+        return self.literal(vision_start ++ "<|image_pad|>" ++ vision_end);
+    }
     pub fn body(_: *TextSink, _: usize) error{TextFull}!bool {
         return false;
     }
@@ -569,11 +598,18 @@ pub const TextSink = struct {
 /// Every marker in the two templates that is one token.
 pub const markers = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>" };
 
+/// Around a picture's tokens. Not among `markers`, for the templates' own
+/// text never holds them.
+pub const vision_start = "<|vision_start|>";
+pub const vision_end = "<|vision_end|>";
+
 /// Renders into tokens. `Codec` has
 ///   encode(text, out: []u32) !usize
 ///   special(text) ?u32
 /// `text` holds the longest text between two markers. An earlier answer can
-/// be given as the very tokens the model wrote: `own` is asked for each.
+/// be given as the very tokens the model wrote: `own` is asked for each. It
+/// also gives a picture's tokens, where it can: picture(index, k) ![2]u32,
+/// the first and how many, counting up.
 pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
     return struct {
         const Self = @This();
@@ -617,6 +653,16 @@ pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
             if (ids.len > self.out.len - self.count) return error.TokenCapacity;
             @memcpy(self.out[self.count..][0..ids.len], ids);
             self.count += ids.len;
+        }
+
+        pub fn picture(self: *Self, index: usize, k: usize) !void {
+            if (!@hasDecl(Own, "picture")) return error.NoVision;
+            const run: [2]u32 = try self.own.picture(index, k);
+            try self.tokens(&.{self.codec.special(vision_start) orelse return error.MissingSpecialToken});
+            if (run[1] > self.out.len - self.count) return error.TokenCapacity;
+            for (self.out[self.count..][0..run[1]], run[0]..) |*token, id| token.* = @intCast(id);
+            self.count += run[1];
+            try self.tokens(&.{self.codec.special(vision_end) orelse return error.MissingSpecialToken});
         }
 
         pub fn body(self: *Self, index: usize) !bool {

@@ -18,11 +18,27 @@ pub const max_line = 1 << 20;
 pub const max_messages = 2048;
 pub const max_stops = 16;
 pub const max_stop_bytes = 256;
+/// In one request, all of its messages together.
+pub const max_pictures = 32;
 const max_depth = 64;
 
 // ── Requests ────────────────────────────────────────────────────────────────
 
 pub const Role = enum { system, user, assistant, tool };
+
+/// A picture in a message: `content` is then an array of parts, of
+///   {"type":"text","text":".."}
+///   {"type":"image","path":".."}   a file the engine can open: absolute
+///   {"type":"image","data":".."}   the file's bytes in base64
+/// and `at` says where in the joined text it stands. Order counts. Only user
+/// and tool messages have pictures, and only an engine whose features name
+/// "vision" reads them.
+pub const Picture = struct {
+    at: usize,
+    source: Source,
+
+    pub const Source = union(enum) { path: []const u8, data: []const u8 };
+};
 
 /// `reasoning`, `tool_calls` and `tool_call_id` are additions to the first
 /// protocol: an engine keeps its state between turns only when it sees its
@@ -30,6 +46,7 @@ pub const Role = enum { system, user, assistant, tool };
 pub const Message = struct {
     role: Role,
     content: []const u8 = "",
+    pictures: []const Picture = &.{},
     /// Null when the message does not say: qwen35 then looks for it in the
     /// content. Send what the engine streamed, even when it was empty.
     reasoning: ?[]const u8 = null,
@@ -80,13 +97,15 @@ pub const Generate = struct {
 
 pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
 
-pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyStops, StopTooLong, LineTooLong };
+pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyPictures, TooManyStops, StopTooLong, LineTooLong };
 
 /// What a decoded request points into. It can be reused once the request is
 /// finished with.
 pub const RequestStore = struct {
     messages: [max_messages]Message,
     stops: [max_stops][]const u8,
+    pictures: [max_pictures]Picture,
+    picture_count: usize,
     text: [max_line]u8,
     used: usize,
     /// The id of the last line, when it had one: a refusal can name it.
@@ -110,6 +129,7 @@ pub const RequestStore = struct {
 
 pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Request {
     store.used = 0;
+    store.picture_count = 0;
     store.id = null;
     if (line.len > max_line) return error.LineTooLong;
     if (!validObject(line)) return error.Malformed;
@@ -213,15 +233,85 @@ fn readMessages(store: *RequestStore, reader: *json.Reader, value: json.Token) R
                 continue;
             }) {
                 .role => role = if (field.kind == .string) std.meta.stringToEnum(Role, reader.str(field)) orelse return error.BadField else return error.BadField,
-                .content => message.content = if (field.kind == .null_) "" else try store.string(reader, field),
+                .content => if (field.kind == .begin_array) {
+                    try readParts(store, reader, message);
+                } else {
+                    message.pictures = &.{};
+                    message.content = if (field.kind == .null_) "" else try store.string(reader, field);
+                },
                 .reasoning => message.reasoning = if (field.kind == .null_) null else try store.string(reader, field),
                 .tool_calls => message.tool_calls = try rawArray(store, reader, field),
                 .tool_call_id => message.tool_call_id = if (field.kind == .null_) "" else try store.string(reader, field),
             }
         }
         message.role = role orelse return error.MissingField;
+        if (message.pictures.len != 0 and message.role != .user and message.role != .tool) return error.BadField;
     }
     return store.messages[0..count];
+}
+
+/// The parts of a message whose opening bracket has been read. Strings go
+/// into the store one after another, so its text is moved together after.
+fn readParts(store: *RequestStore, reader: *json.Reader, message: *Message) RequestError!void {
+    const first_picture = store.picture_count;
+    const Part = struct { text: []const u8 = "", source: ?Picture.Source = null };
+    const from = store.used;
+    var len: usize = 0;
+    while (true) {
+        const item = reader.next();
+        if (item.kind == .end_array) break;
+        if (item.kind != .begin_object) return error.BadField;
+        var part: Part = .{};
+        var kind: ?enum { text, image } = null;
+        const start = store.used;
+        while (true) {
+            const key = reader.next();
+            if (key.kind != .string) break;
+            const field = reader.next();
+            const Field = enum { type, text, path, data };
+            switch (std.meta.stringToEnum(Field, reader.str(key)) orelse {
+                _ = reader.skip(field) orelse return error.Malformed;
+                continue;
+            }) {
+                .type => kind = if (field.kind == .string) std.meta.stringToEnum(@TypeOf(kind.?), reader.str(field)) orelse return error.BadField else return error.BadField,
+                .text => part.text = try store.string(reader, field),
+                .path => part.source = .{ .path = try store.string(reader, field) },
+                .data => part.source = .{ .data = try store.string(reader, field) },
+            }
+        }
+        switch (kind orelse return error.MissingField) {
+            .text => {
+                // Down to the text before it; pictures keep what is theirs.
+                if (store.picture_count == first_picture) {
+                    std.mem.copyForwards(u8, store.text[from + len ..][0..part.text.len], part.text);
+                    store.used = from + len + part.text.len;
+                    len += part.text.len;
+                } else {
+                    // Turn [pictures][text] round into [text][pictures].
+                    const at = from + len;
+                    const own = @intFromPtr(part.text.ptr) - @intFromPtr(&store.text);
+                    if (own != start) std.mem.copyForwards(u8, store.text[start..][0..part.text.len], part.text);
+                    std.mem.rotate(u8, store.text[at..][0 .. start + part.text.len - at], start - at);
+                    for (store.pictures[first_picture..store.picture_count]) |*p| switch (p.source) {
+                        inline else => |*bytes| bytes.*.ptr += part.text.len,
+                    };
+                    store.used = start + part.text.len;
+                    len += part.text.len;
+                }
+            },
+            .image => {
+                if (store.picture_count == max_pictures) return error.TooManyPictures;
+                const source = part.source orelse return error.MissingField;
+                if (switch (source) {
+                    inline else => |bytes| bytes.len == 0,
+                }) return error.BadField;
+                store.pictures[store.picture_count] = .{ .at = len, .source = source };
+                store.picture_count += 1;
+            },
+        }
+    }
+    message.content = store.text[from..][0..len];
+    message.pictures = store.pictures[first_picture..store.picture_count];
 }
 
 /// An array kept as JSON; null and [] are empty.
@@ -270,7 +360,7 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             for (g.messages) |message| {
                 w.beginObject();
                 w.field("role", @tagName(message.role));
-                try putText(&w, "content", message.content);
+                if (message.pictures.len == 0) try putText(&w, "content", message.content) else try putParts(&w, message);
                 if (message.reasoning) |reasoning| try putText(&w, "reasoning", reasoning);
                 if (message.tool_calls.len != 0) try rawValue(&w, "tool_calls", message.tool_calls);
                 if (message.tool_call_id.len != 0) try putText(&w, "tool_call_id", message.tool_call_id);
@@ -299,6 +389,34 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
         },
     }
     return finish(&w, out);
+}
+
+fn putParts(w: *json.Writer, message: Message) error{BadText}!void {
+    w.key("content");
+    w.beginArray();
+    var from: usize = 0;
+    for (message.pictures) |picture| {
+        if (picture.at < from or picture.at > message.content.len) return error.BadText;
+        try putTextPart(w, message.content[from..picture.at]);
+        from = picture.at;
+        w.beginObject();
+        w.field("type", "image");
+        switch (picture.source) {
+            .path => |path| try putText(w, "path", path),
+            .data => |data| try putText(w, "data", data),
+        }
+        w.endObject();
+    }
+    try putTextPart(w, message.content[from..]);
+    w.endArray();
+}
+
+fn putTextPart(w: *json.Writer, text: []const u8) error{BadText}!void {
+    if (text.len == 0) return;
+    w.beginObject();
+    w.field("type", "text");
+    try putText(w, "text", text);
+    w.endObject();
 }
 
 fn finish(w: *json.Writer, out: []u8) error{Full}![]const u8 {
@@ -343,7 +461,7 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
-pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false };
 pub const Ready = struct { model: []const u8, context: u32, load_ms: u64, features: Features };
 /// `done` and `total` count the prompt's tokens, those `reused` from the
 /// last turn included.
@@ -372,6 +490,16 @@ pub const code = struct {
     pub const engine_failed = "engine_failed";
     pub const engine_lost = "engine_lost";
     pub const load_failed = "load_failed";
+    // About a picture; the message says which.
+    /// This engine has no eyes: no vision file was loaded.
+    pub const no_vision = "no_vision";
+    /// The file cannot be opened, or its base64 is not.
+    pub const picture_unreadable = "picture_unreadable";
+    /// Not a PNG or JPEG, or a rare kind of them.
+    pub const picture_unsupported = "picture_unsupported";
+    pub const picture_damaged = "picture_damaged";
+    /// Past a limit, or no memory for it.
+    pub const picture_too_large = "picture_too_large";
 };
 
 /// One event as a line, newline included.
@@ -395,6 +523,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.sampling) w.string("sampling");
             if (ready.features.thinking) w.string("thinking");
             if (ready.features.tools) w.string("tools");
+            if (ready.features.vision) w.string("vision");
             w.endArray();
         },
         .prefill => |prefill| {
@@ -468,11 +597,12 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                     const item = reader.next();
                     if (item.kind == .end_array) break;
                     if (item.kind != .string) return error.BadField;
-                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools }, reader.str(item)) orelse continue) {
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision }, reader.str(item)) orelse continue) {
                         .cancel => out.cancel = true,
                         .sampling => out.sampling = true,
                         .thinking => out.thinking = true,
                         .tools => out.tools = true,
+                        .vision => out.vision = true,
                     }
                 }
                 break :features out;

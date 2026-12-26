@@ -19,6 +19,13 @@
 //!            logits() ![]const f32         after the last token read
 //!            extends(tokens: usize) bool   optional: false when reading so
 //!                                          many more is slower than all
+//!            loadPicture(first: bool, source: protocol.Picture.Source) ![2]u32
+//!                                          optional: a picture's tokens, the
+//!                                          first and how many, counting up,
+//!                                          all above the vocabulary. The
+//!                                          same picture has the same ones.
+//!                                          `first`: a new request begins
+//!            sees() bool                   with loadPicture: whether it can
 //!   Codec    encode, special, decode, size: see chat_encode.QwenCodec
 //!   Host     write(bytes) !void, nowNs() u64,
 //!            tryRead(out) !?usize          null: nothing there; 0: the end
@@ -96,6 +103,8 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         reported_ns: u64,
         prompt_tokens: usize,
         reused: usize,
+        /// The first token of each of the request's pictures, and how many.
+        pictures: [protocol.max_pictures][2]u32,
 
         /// The backend must be loaded and its state empty.
         pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: Info) error{ContextTooLong}!void {
@@ -118,7 +127,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
-                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true },
+                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true, .vision = self.sees() },
             } });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
@@ -205,6 +214,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn writeAnswer(self: *Self, request: protocol.Generate) !void {
             const id = request.id;
             const start = self.host.nowNs();
+            if (!try self.loadPictures(request)) return;
             const count = self.encode(request) catch |err| {
                 const full = err == error.TokenCapacity;
                 return self.fail(id, if (full) protocol.code.context_full else protocol.code.bad_request, if (full) "the conversation does not fit the context" else @errorName(err));
@@ -313,6 +323,40 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
 
         // ── The prompt ──
 
+        fn sees(self: *Self) bool {
+            return if (@hasDecl(Backend, "loadPicture")) self.backend.sees() else false;
+        }
+
+        /// Read what the pictures point at while the request still stands in
+        /// the store. False: refused, and said why.
+        fn loadPictures(self: *Self, request: protocol.Generate) !bool {
+            var n: usize = 0;
+            for (request.messages) |message| for (message.pictures) |picture| {
+                if (!self.sees()) {
+                    try self.fail(request.id, protocol.code.no_vision, "this engine cannot see pictures: it was started without a vision file");
+                    return false;
+                }
+                if (@hasDecl(Backend, "loadPicture")) self.pictures[n] = self.backend.loadPicture(n == 0, picture.source) catch |err| {
+                    const code = protocol.code;
+                    const name: []const u8, const why: []const u8 = switch (@as(anyerror, err)) {
+                        error.Unreadable => .{ code.picture_unreadable, "cannot be read" },
+                        error.UnknownFormat => .{ code.picture_unsupported, "is neither PNG nor JPEG" },
+                        error.UnsupportedKind => .{ code.picture_unsupported, "is of a rare kind that is not read here" },
+                        error.TooThin => .{ code.picture_unsupported, "is too long and thin" },
+                        error.Damaged => .{ code.picture_damaged, "is damaged" },
+                        error.TooLarge => .{ code.picture_too_large, "is too large" },
+                        error.OutOfMemory, error.NoRoom => .{ code.picture_too_large, "needs more memory than there is" },
+                        else => return err,
+                    };
+                    var text: [96]u8 = undefined;
+                    try self.fail(request.id, name, std.fmt.bufPrint(&text, "picture {d} {s}", .{ n + 1, why }) catch unreachable);
+                    return false;
+                };
+                n += 1;
+            };
+            return true;
+        }
+
         fn encode(self: *Self, request: protocol.Generate) !usize {
             self.next_span_count = 0;
             const Sink = chat.TokenSink(Codec, Own);
@@ -325,6 +369,12 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         const Own = struct {
             server: *Self,
             messages: []const protocol.Message,
+
+            pub fn picture(own: Own, index: usize, k: usize) ![2]u32 {
+                var n = k;
+                for (own.messages[0..index]) |message| n += message.pictures.len;
+                return own.server.pictures[n];
+            }
 
             pub fn body(own: Own, sink: anytype, index: usize) !bool {
                 const self = own.server;

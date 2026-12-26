@@ -1,8 +1,7 @@
 // png_decode — pure-Sig PNG decoder to RGBA8.
 // Layer 0: Core. No allocator, no platform deps.
 //
-// Decodes the PNG spec's non-interlaced images across every color type and bit
-// depth into a tightly packed 8-bit RGBA buffer (row-major, top-left origin):
+// Decodes the PNG spec's images across every color type and bit depth into a tightly packed 8-bit RGBA buffer (row-major, top-left origin):
 //
 //   color type 0  greyscale            (1/2/4/8/16-bit)
 //   color type 2  truecolor RGB        (8/16-bit)
@@ -12,11 +11,11 @@
 //
 // All buffers are caller-provided. The caller sizes:
 //   • scratch   — holds the concatenated zlib/IDAT stream (>= sum of IDAT bytes)
-//   • raw       — holds the inflated filtered scanlines (>= (stride+1)*height)
+//   • raw       — holds the inflated filtered scanlines (>= rawBytes(info))
 //   • out       — holds the final RGBA8 image (>= width*height*4)
 //
-// Adam7 interlacing is detected and rejected (rare for UI screenshots); every
-// other conforming PNG decodes.
+// Adam7 interlaced images decode too. Checksums are not looked at here: ask
+// `checksumsHold` for a file that may be damaged.
 
 const inflate = @import("inflate");
 
@@ -50,6 +49,7 @@ pub const Info = struct {
     height: u32,
     color_type: u8,
     bit_depth: u8,
+    interlaced: bool = false,
 };
 
 pub const Decoded = struct {
@@ -78,7 +78,46 @@ pub fn readInfo(data: []const u8) PngError!Info {
         .height = be32(data, 20),
         .bit_depth = data[24],
         .color_type = data[25],
+        .interlaced = data[28] != 0,
     };
+}
+
+/// The seven passes of Adam7: first column and row, then the steps.
+const adam7 = [7][4]u8{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } };
+
+const Pass = struct { x: usize, y: usize, dx: usize, dy: usize, width: usize, height: usize, stride: usize };
+
+fn passOf(info: Info, index: usize) PngError!Pass {
+    const a = if (info.interlaced) adam7[index] else [4]u8{ 0, 0, 1, 1 };
+    const width: usize = (@as(usize, info.width) -| a[0] + a[2] - 1) / a[2];
+    const height: usize = (@as(usize, info.height) -| a[1] + a[3] - 1) / a[3];
+    const bits = @as(usize, try channels(info.color_type)) * info.bit_depth;
+    return .{ .x = a[0], .y = a[1], .dx = a[2], .dy = a[3], .width = width, .height = height, .stride = (bits * width + 7) / 8 };
+}
+
+/// Bytes of filtered scanlines, all passes: what `raw` must hold.
+pub fn rawBytes(info: Info) PngError!usize {
+    var total: usize = 0;
+    for (0..if (info.interlaced) 7 else 1) |i| {
+        const pass = try passOf(info, i);
+        if (pass.width != 0) total += (pass.stride + 1) * pass.height;
+    }
+    return total;
+}
+
+/// Whether every chunk up to IEND is there and has its right CRC-32.
+pub fn checksumsHold(data: []const u8) bool {
+    if (data.len < 8 or !eqlBytes(data[0..8], &SIGNATURE)) return false;
+    var pos: usize = 8;
+    while (data.len - pos >= 12) {
+        const len: usize = be32(data, pos);
+        if (len > data.len - pos - 12) return false;
+        const body = data[pos + 4 .. pos + 8 + len];
+        if (std.hash.Crc32.hash(body) != be32(data, pos + 8 + len)) return false;
+        if (eqlBytes(body[0..4], "IEND")) return true;
+        pos += 12 + len;
+    }
+    return false;
 }
 
 fn channels(color_type: u8) PngError!u8 {
@@ -116,6 +155,8 @@ pub fn decode(data: []const u8, scratch: []u8, raw: []u8, out: []u8) PngError!De
         else => return error.UnsupportedBitDepth,
     }
     const nchan = try channels(color_type);
+    if (if (color_type == 3) bit_depth == 16 else color_type != 0 and bit_depth < 8) return error.UnsupportedBitDepth;
+    if (data[28] > 1) return error.InterlaceUnsupported;
 
     // ── Walk chunks: gather IDAT into scratch, capture PLTE/tRNS, detect IHDR interlace ──
     var palette: [256][3]u8 = undefined;
@@ -135,8 +176,7 @@ pub fn decode(data: []const u8, scratch: []u8, raw: []u8, out: []u8) PngError!De
         const body = data[body_start .. body_start + clen];
 
         if (eqlBytes(ctype, "IHDR")) {
-            // interlace method is byte 12 of IHDR body
-            if (clen >= 13 and body[12] != 0) return error.InterlaceUnsupported;
+            // Read above.
         } else if (eqlBytes(ctype, "PLTE")) {
             palette_len = clen / 3;
             if (palette_len > 256) return error.BadChunk;
@@ -172,56 +212,66 @@ pub fn decode(data: []const u8, scratch: []u8, raw: []u8, out: []u8) PngError!De
 
     // ── Inflate the zlib stream (skip 2-byte zlib header) ──
     const bits_per_pixel = @as(usize, nchan) * @as(usize, bit_depth);
-    const stride = (bits_per_pixel * @as(usize, width) + 7) / 8; // bytes per scanline
-    const need_raw = (stride + 1) * @as(usize, height);
+    const need_raw = try rawBytes(info);
     if (raw.len < need_raw) return error.RawTooSmall;
 
     var inf = inflate.Inflate.init();
     const res = inf.decompress(scratch[2..idat_len], raw) catch return error.InflateFailed;
     if (res.out_produced < need_raw) return error.InflateFailed;
 
-    // ── Unfilter in place: raw holds (filter_byte + stride) per row ──
-    const bpp = (bits_per_pixel + 7) / 8; // bytes/pixel for filter, min 1
-    var y: usize = 0;
-    while (y < height) : (y += 1) {
-        const row_off = y * (stride + 1);
-        const filter = raw[row_off];
-        const cur = raw[row_off + 1 .. row_off + 1 + stride];
-        const prev_off = if (y == 0) 0 else (y - 1) * (stride + 1) + 1;
-        var i: usize = 0;
-        while (i < stride) : (i += 1) {
-            const a: i32 = if (i >= bpp) cur[i - bpp] else 0;
-            const b: i32 = if (y == 0) 0 else raw[prev_off + i];
-            const c: i32 = if (y == 0 or i < bpp) 0 else raw[prev_off + i - bpp];
-            const x: i32 = cur[i];
-            cur[i] = switch (filter) {
-                0 => @intCast(x & 0xff),
-                1 => @intCast((x + a) & 0xff),
-                2 => @intCast((x + b) & 0xff),
-                3 => @intCast((x + @divTrunc(a + b, 2)) & 0xff),
-                // Paeth: the stored byte is the RESIDUAL to add to the
-                // predictor, exactly like the other filters. (Previously this
-                // returned only paeth(a,b,c) and dropped `x`, which blacked out
-                // any Paeth-filtered scanline whose predictor was 0 — e.g. the
-                // first row of a page.)
-                4 => @intCast((x + paeth(a, b, c)) & 0xff),
-                else => return error.BadFilter,
-            };
-        }
-    }
-
-    // ── Expand each scanline to RGBA8 ──
     const need_out = @as(usize, width) * @as(usize, height) * 4;
     if (out.len < need_out) return error.OutputTooSmall;
-
-    y = 0;
-    while (y < height) : (y += 1) {
-        const row = raw[y * (stride + 1) + 1 .. y * (stride + 1) + 1 + stride];
-        const out_row = out[y * @as(usize, width) * 4 ..];
-        expandRow(row, out_row, width, color_type, bit_depth, nchan, &palette, palette_len, &trns, trns_len, trns_gray, trns_rgb);
+    const bpp = (bits_per_pixel + 7) / 8; // bytes/pixel for filter, min 1
+    var pass_raw = raw[0..need_raw];
+    for (0..if (info.interlaced) 7 else 1) |pass_index| {
+        const pass = try passOf(info, pass_index);
+        if (pass.width == 0) continue;
+        const stride = pass.stride;
+        // ── Unfilter in place: raw holds (filter_byte + stride) per row ──
+        for (0..pass.height) |y| {
+            const row_off = y * (stride + 1);
+            const cur = pass_raw[row_off + 1 ..][0..stride];
+            const above: ?[]const u8 = if (y == 0) null else pass_raw[row_off - stride ..][0..stride];
+            try unfilter(pass_raw[row_off], cur, above, bpp);
+        }
+        // ── Expand each scanline to RGBA8 ──
+        for (0..pass.height) |y| {
+            const row = pass_raw[y * (stride + 1) + 1 ..][0..stride];
+            const out_row = out[((pass.y + y * pass.dy) * @as(usize, width) + pass.x) * 4 ..];
+            expandRow(row, out_row, pass.width, pass.dx, color_type, bit_depth, nchan, &palette, palette_len, &trns, trns_len, trns_gray, trns_rgb);
+        }
+        pass_raw = pass_raw[(stride + 1) * pass.height ..];
     }
 
     return .{ .pixels = out[0..need_out], .width = width, .height = height };
+}
+
+/// The residuals of one row back to its bytes.
+fn unfilter(filter: u8, cur: []u8, above: ?[]const u8, bpp: usize) PngError!void {
+    switch (filter) {
+        0 => {},
+        1 => for (cur[@min(bpp, cur.len)..], 0..) |*v, i| {
+            v.* +%= cur[i];
+        },
+        2 => if (above) |up| for (cur, up) |*v, b| {
+            v.* +%= b;
+        },
+        3 => for (cur, 0..) |*v, i| {
+            const a: u32 = if (i >= bpp) cur[i - bpp] else 0;
+            const b: u32 = if (above) |up| up[i] else 0;
+            v.* +%= @intCast((a + b) / 2);
+        },
+        // Paeth: the stored byte is the RESIDUAL to add to the predictor,
+        // like the other filters. (Once this kept only the predictor and
+        // blacked out first rows.)
+        4 => for (cur, 0..) |*v, i| {
+            const a: i32 = if (i >= bpp) cur[i - bpp] else 0;
+            const b: i32 = if (above) |up| up[i] else 0;
+            const c: i32 = if (above != null and i >= bpp) above.?[i - bpp] else 0;
+            v.* +%= paeth(a, b, c);
+        },
+        else => return error.BadFilter,
+    }
 }
 
 fn sampleBits(row: []const u8, index: usize, bit_depth: u8) u16 {
@@ -253,7 +303,9 @@ fn scaleTo8(value: u16, bit_depth: u8) u8 {
 fn expandRow(
     row: []const u8,
     out_row: []u8,
-    width: u32,
+    width: usize,
+    /// Pixels from one of the row to the next.
+    step: usize,
     color_type: u8,
     bit_depth: u8,
     nchan: u8,
@@ -266,7 +318,7 @@ fn expandRow(
 ) void {
     var x: usize = 0;
     while (x < width) : (x += 1) {
-        const o = x * 4;
+        const o = x * step * 4;
         switch (color_type) {
             0 => { // greyscale
                 const raw_v = sampleBits(row, x, bit_depth);
