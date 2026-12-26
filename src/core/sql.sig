@@ -4610,6 +4610,11 @@ pub fn Database(comptime config: Config) type {
         ri_pairs: [config.triggers]RiPair = undefined,
         ri_len: u16 = 0,
         ri_base: u16 = 0,
+        /// The table and event of the running UPDATE / DELETE, and whether
+        /// a referential action deleted more of the same table's rows.
+        target_change: struct { table: u32 = std.math.maxInt(u32), event: u8 = 0, cascaded: bool = false } = .{},
+        /// The self-referencing cascade whose AFTER triggers fire now.
+        cascade: ?*const Cascade = null,
         routine_volatility: u8 = 0,
         /// session_replication_role for the running statement, read on
         /// the first trigger it checks (0 unknown, 1 origin, 2 replica).
@@ -7465,6 +7470,13 @@ pub fn Database(comptime config: Config) type {
                 memo.known = false;
                 self.source_memo = &memo;
             }
+            const outer_change = self.target_change;
+            defer self.target_change = outer_change;
+            self.target_change = switch (bound.*) {
+                .update => |*update| .{ .table = @intCast(update.table), .event = routine_catalog.tg_update },
+                .delete => |*delete| .{ .table = @intCast(delete.table), .event = routine_catalog.tg_delete },
+                else => .{},
+            };
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |create| blk: {
@@ -7572,6 +7584,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(insert.table, routine_catalog.tg_before, events, snap);
                     if (entries and !ruled) try self.modifyingCtes(slot, source, insert.table, events, snap);
                     const affected = try self.insertRows(slot, source, insert, snap);
+                    if (entries) try self.lateCtes(slot, source, insert.table, events, snap);
                     try self.afterTriggers(slot, self.statement_start, if (upsert) &insert.conflict.update.values else null, snap);
                     // fireASTriggers: AFTER UPDATE before AFTER INSERT.
                     const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
@@ -7611,6 +7624,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, original);
                     if (entries and !ruled) try self.modifyingCtes(slot, source, update.table, &.{routine_catalog.tg_update}, snap);
                     const affected = try self.updateRows(slot, source, update, original);
+                    if (entries) try self.lateCtes(slot, source, update.table, &.{routine_catalog.tg_update}, snap);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, original);
                     try self.modifyingCteStatements(update.table, &.{routine_catalog.tg_update}, null, original);
                     break :blk affected;
@@ -7639,6 +7653,7 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, original);
                     if (entries and !ruled) try self.modifyingCtes(slot, source, delete.table, &.{routine_catalog.tg_delete}, snap);
                     const affected = try self.deleteRows(slot, source, delete, original);
+                    if (entries) try self.lateCtes(slot, source, delete.table, &.{routine_catalog.tg_delete}, snap);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, original);
                     try self.modifyingCteStatements(delete.table, &.{routine_catalog.tg_delete}, null, original);
                     break :blk affected;
@@ -7751,7 +7766,7 @@ pub fn Database(comptime config: Config) type {
                     var after_events: [3]u8 = undefined;
                     const event_count = mergeEvents(merge, &before_events, &after_events);
                     try self.statementTriggers(merge.table, routine_catalog.tg_before, before_events[0..event_count], snap);
-                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, merge.table, before_events[0..event_count], snap);
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtesFiring(slot, source, snap, merge.table, before_events[0..event_count], .all);
                     var returned: MergeReturned = .{};
                     if (merge.returning.count != 0) {
                         // Sub-selects of the RETURNING list run with the
@@ -8136,7 +8151,7 @@ pub fn Database(comptime config: Config) type {
             };
             for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
             try self.statementTriggers(root, routine_catalog.tg_before, before_events[0..event_count], snap);
-            if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, root_source, root, before_events[0..event_count], snap);
+            if (self.workspace.plans.dml_len != 0) try self.modifyingCtesFiring(slot, root_source, snap, root, before_events[0..event_count], .all);
             self.merge_rows = 0;
             var returned: MergeReturned = .{};
             if (returns) {
@@ -8191,6 +8206,9 @@ pub fn Database(comptime config: Config) type {
             for (members[1..count]) |member| if (self.anyRule(member, snap)) return error.UnsupportedStatement;
             self.family_root = root;
             defer self.family_root = null;
+            const outer_change = self.target_change;
+            defer self.target_change = outer_change;
+            self.target_change = .{};
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
@@ -8242,6 +8260,12 @@ pub fn Database(comptime config: Config) type {
                     .delete => |*delete| try self.deleteRows(slot, source, delete, snap),
                     else => return error.UnsupportedStatement,
                 };
+            }
+            if (entries) {
+                // Each member's binding kept the entries' plans; bind the
+                // named table's for theirs.
+                const source = try self.bindFamily(original, mode, root, snap, &bound, through);
+                try self.lateCtes(slot, source, root, &.{event}, snap);
             }
             try self.afterTriggersIn(slot, self.statement_start, if (is_update) &root_assigned else null, snap, .{ .assigned_table = root });
             try self.modifyingCteStatements(root, &.{event}, true, snap);
@@ -9774,7 +9798,35 @@ pub fn Database(comptime config: Config) type {
         /// `main_table` / `main_events`: the statement's own target, whose
         /// BEFORE STATEMENT triggers fired already.
         fn modifyingCtes(self: *Self, slot: u16, source: []const u8, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
-            return self.modifyingCtesFiring(slot, source, snap, main_table, main_events);
+            return self.modifyingCtesFiring(slot, source, snap, main_table, main_events, .first);
+        }
+
+        const CtePass = enum { all, first, late };
+
+        /// Whether WITH entry `k` runs after the statement on `main_table`:
+        /// nothing reads it, so ExecPostprocessPlan runs it. Told apart
+        /// only where a trigger can see the order.
+        fn lateEntry(self: *const Self, k: usize, main_table: usize, snap: Snapshot) bool {
+            const plans = &self.workspace.plans;
+            if (memberEntry(&plans.dml[k]) or plans.dml[k] == .merge or self.replacedCte(&plans.dml[k], snap) or self.anyRule(main_table, snap)) return false;
+            for (plans.ctes[0..plans.cte_len]) |*definition| if (definition.dml == k and definition.references != 0) return false;
+            for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| if (trigger.live and trigger.stamp.visible(snap)) return true;
+            return false;
+        }
+
+        /// The entries modifyingCtes left (lateEntry), once the statement
+        /// wrote its rows and before any AFTER trigger fires.
+        fn lateCtes(self: *Self, slot: u16, source: []const u8, main_table: usize, main_events: []const u8, snap: Snapshot) Error!void {
+            const late = for (0..self.workspace.plans.dml_len) |k| {
+                if (self.lateEntry(k, main_table, snap)) break true;
+            } else false;
+            if (!late) return;
+            self.modifyingCtesFiring(slot, source, snap, main_table, main_events, .late) catch |err| {
+                // The statement's own rows are written: one that waits here
+                // starts over (restartStatement).
+                if (err == error.WouldBlock) self.nested_ran = true;
+                return err;
+            };
         }
 
         /// The AFTER STATEMENT triggers of an INSERT / UPDATE / DELETE /
@@ -9877,7 +9929,7 @@ pub fn Database(comptime config: Config) type {
         /// STATEMENT triggers (ExecModifyTable's fireBSTriggers and
         /// fireASTriggers, the AS events queued behind the row events).
         fn queryModifyingCtes(self: *Self, slot: u16, source: []const u8, snap: Snapshot) Error!void {
-            try self.modifyingCtesFiring(slot, source, snap, 0, &.{});
+            try self.modifyingCtesFiring(slot, source, snap, 0, &.{}, .all);
             try self.afterTriggers(slot, self.statement_start, null, snap);
             const plans = &self.workspace.plans;
             for (plans.dml[0..plans.dml_len]) |*dml| if (!memberEntry(dml) and !self.replacedCte(dml, snap)) switch (dml.*) {
@@ -9896,11 +9948,13 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        fn modifyingCtesFiring(self: *Self, slot: u16, source: []const u8, snap: Snapshot, main_table: usize, main_events: []const u8) Error!void {
+        fn modifyingCtesFiring(self: *Self, slot: u16, source: []const u8, snap: Snapshot, main_table: usize, main_events: []const u8, pass: CtePass) Error!void {
             const plans = &self.workspace.plans;
             const work = &self.workspace.query;
-            work.pinned_cells = 0;
-            work.pinned_refs = 0;
+            if (pass != .late) {
+                work.pinned_cells = 0;
+                work.pinned_refs = 0;
+            }
             const state = &self.modifying[slot];
             const tx = &self.txs[slot];
             // RewriteQuery checks every entry's rules before anything runs.
@@ -9915,6 +9969,7 @@ pub fn Database(comptime config: Config) type {
                 if (memberEntry(dml)) continue;
                 var next = k + 1;
                 while (next < plans.dml_len and memberEntry(&plans.dml[next])) next += 1;
+                if (pass != .all and self.lateEntry(k, main_table, snap) != (pass == .late)) continue;
                 if (self.replacedCte(dml, snap)) {
                     // A statement resumed after a wait cannot run the
                     // action a second time.
@@ -9935,7 +9990,16 @@ pub fn Database(comptime config: Config) type {
                         .delete => |*delete| self.cteEventFired(k, delete.table, routine_catalog.tg_delete, main_table, main_events, snap),
                         .merge => false,
                     };
-                    if (!fired) switch (dml.*) {
+                    // An entry after it in the list ran before a late one.
+                    const covered = fired or (pass == .late and for (k + 1..plans.dml_len) |other| {
+                        if (memberEntry(&plans.dml[other]) or self.lateEntry(other, main_table, snap)) continue;
+                        var mine: [3]u8 = undefined;
+                        var theirs: [3]u8 = undefined;
+                        const table, _ = cteEvents(dml, &mine);
+                        const other_table, const other_count = cteEvents(&plans.dml[other], &theirs);
+                        if (table == other_table and std.mem.indexOfScalar(u8, theirs[0..other_count], mine[0]) != null) break true;
+                    } else false);
+                    if (!covered) switch (dml.*) {
                         .insert => |*insert| {
                             const upsert = insert.conflict.action == .update;
                             const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
@@ -9979,7 +10043,12 @@ pub fn Database(comptime config: Config) type {
                     work.dml_rows[k] = try self.captureMerged(&merged, returning.count);
                     continue;
                 }
-                const last = if (next < plans.dml_len and state.started[next]) state.start[next] else @min(state.main, tx.write_len);
+                if (pass == .late) continue;
+                var after = next;
+                if (pass == .first) while (after < plans.dml_len and (memberEntry(&plans.dml[after]) or self.lateEntry(after, main_table, snap))) {
+                    after += 1;
+                };
+                const last = if (after < plans.dml_len and state.started[after]) state.start[after] else @min(state.main, tx.write_len);
                 // Through a family an UPDATE returns the rows it moved as
                 // their inserts (returnedWrite).
                 const outer_returning = self.family_returning;
@@ -10150,7 +10219,12 @@ pub fn Database(comptime config: Config) type {
             // inside the CALL / DO statement's subtransaction).
             // Data-modifying WITH entries wrote before it.
             const start = if (self.workspace.plans.dml_len != 0 and self.modifying[slot].main <= tx.write_len) @max(self.statement_start, self.modifying[slot].main) else self.statement_start;
-            const writes = tx.writes[start..tx.write_len];
+            // Entries nothing reads wrote after it.
+            var stop = tx.write_len;
+            for (0..self.workspace.plans.dml_len) |k| if (self.lateEntry(k, table_index, snap) and self.modifying[slot].started[k]) {
+                stop = @min(stop, self.modifying[slot].start[k]);
+            };
+            const writes = tx.writes[start..@max(start, stop)];
             var count: usize = 0;
             for (writes) |entry| if (self.returnedKind(entry.kind, kinds) and (entry.table == table_index or self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
                 count += 1;
@@ -57302,7 +57376,7 @@ pub fn Database(comptime config: Config) type {
             if (trigger.transitions() and timing == 0) {
                 if (self.transition_len == self.transition_windows.len) return error.StackDepthExceeded;
                 const owner = self.visibleTableSlot(trigger.table_oid, snap) orelse table_index;
-                self.transition_windows[self.transition_len] = .{ .table = owner, .slot = snap.slot, .start = self.statement_start, .end = self.txs[snap.slot].write_len, .cid = snap.cid, .event = event };
+                self.transition_windows[self.transition_len] = .{ .table = owner, .slot = snap.slot, .start = self.statement_start, .end = self.txs[snap.slot].write_len, .cid = snap.cid, .event = event, .cascade = if (self.cascade) |held| held.cid == snap.cid and held.table == owner and event == tg.tg_delete else false };
                 frame.variables.transition_old = trigger.old_table;
                 frame.variables.transition_new = trigger.new_table;
                 frame.variables.transition = self.transition_len;
@@ -57427,7 +57501,7 @@ pub fn Database(comptime config: Config) type {
 
         /// The window of a firing trigger with transition tables: the
         /// statement's write-set slice, command id and event.
-        pub const TransitionWindow = struct { table: usize = 0, slot: u16 = 0, start: usize = 0, end: usize = 0, cid: u32 = 0, event: u8 = 0 };
+        pub const TransitionWindow = struct { table: usize = 0, slot: u16 = 0, start: usize = 0, end: usize = 0, cid: u32 = 0, event: u8 = 0, cascade: bool = false };
 
         /// A transition table's rows: the row versions the statement wrote
         /// for the trigger's table (or its partitions), in write order; OLD
@@ -57444,7 +57518,13 @@ pub fn Database(comptime config: Config) type {
             var cells: [config.columns]V.Cell = @splat(.null_value);
             var position = window.start;
             const end = @min(window.end, tx.write_len);
+            var member: usize = 0;
             while (position < end) : (position += 1) {
+                if (window.cascade) if (self.cascade) |held| {
+                    while (member < held.positions.len and held.positions[member] < position) member += 1;
+                    if (member == held.positions.len) break;
+                    if (held.positions[member] != position or held.epochs[member] != held.current) continue;
+                };
                 var entry = tx.writes[position];
                 if (entry.table != window.table and !self.descends(entry.table, window.table)) continue;
                 if (self.writeCid(entry) != window.cid) continue;
@@ -57578,6 +57658,7 @@ pub fn Database(comptime config: Config) type {
         /// order with each action table's AFTER STATEMENT after its latest
         /// action (B11 wave 5).
         fn afterEvents(self: *Self, slot: u16, statement_table: usize, assigned: ?*const [config.columns]u16, events: []const u8, snap: Snapshot) Error!void {
+            if (self.target_change.cascaded and self.target_change.event == tg.tg_delete and try self.cascadeEvents(slot, statement_table, snap)) return;
             if (self.ri_len == self.ri_base and !self.cascadedWrites(slot, statement_table, snap)) {
                 try self.afterTriggers(slot, self.statement_start, assigned, snap);
                 return self.statementTriggersOf(statement_table, 0, events, assigned, snap);
@@ -57586,6 +57667,151 @@ pub fn Database(comptime config: Config) type {
             try self.statementTriggersOf(statement_table, 0, events, assigned, snap);
             try self.afterTriggersIn(slot, self.statement_start, null, snap, .{ .target = statement_table, .cascaded = true });
             try self.cascadedStatements(snap, null);
+        }
+
+        /// The rows a DELETE and its ON DELETE CASCADE on the same table
+        /// deleted: write positions, ascending, and the transition table
+        /// (from 1) each is in. `current`: the one the firing trigger reads.
+        const Cascade = struct {
+            table: usize,
+            cid: u32,
+            positions: []const u32,
+            epochs: []const u32,
+            current: u32 = 1,
+        };
+
+        /// The AFTER triggers of a DELETE whose cascades deleted rows of its
+        /// own table, in the order PostgreSQL's queue fires them: the
+        /// cascade of a row is an AFTER trigger too, ahead of the user's, so
+        /// the rows go level by level; a trigger that reads the transition
+        /// table closes it, and the next cascade then begins another with
+        /// its own statement triggers (GetAfterTriggersTableData,
+        /// cancel_prior_stmt_triggers). False: nothing fired, the caller
+        /// fires them in write order.
+        noinline fn cascadeEvents(self: *Self, slot: u16, table_index: usize, snap: Snapshot) Error!bool {
+            const tx = &self.txs[slot];
+            const table = &self.tables[table_index];
+            if (table.parent != 0 or self.ri_len != self.ri_base or self.queuedConditions(snap).count() != 0) return false;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
+            const triggers = list[0..self.rowTriggerList(table_index, snap, &list)];
+            for (triggers) |index| if (self.objects.triggers[index].constraint) return false;
+            const start = self.statement_start;
+            const stop = tx.write_len;
+            var count: usize = 0;
+            for (tx.writes[start..stop]) |entry| {
+                if (writeEvent(entry) == null or self.writeCid(entry) != snap.cid) continue;
+                if (entry.kind != .delete or entry.table != table_index) return false;
+                count += 1;
+            }
+            const work = &self.workspace.query;
+            if (count == 0 or work.ref_high -| work.ref_low < 5 * count) return false;
+            const base = work.ref_low;
+            const positions = work.refs[base..][0..count];
+            const parents = work.refs[base + count ..][0..count];
+            const levels = work.refs[base + 2 * count ..][0..count];
+            const epochs = work.refs[base + 3 * count ..][0..count];
+            // The transition table of the statement each row's cascade ran,
+            // while no later one took over its AFTER STATEMENT triggers.
+            const ends = work.refs[base + 4 * count ..][0..count];
+            work.ref_low += 5 * count;
+            defer work.ref_low = base;
+            const none = std.math.maxInt(u32);
+            var at: usize = 0;
+            for (tx.writes[start..stop], start..) |entry, position| {
+                if (writeEvent(entry) == null or self.writeCid(entry) != snap.cid) continue;
+                positions[at] = @intCast(position);
+                at += 1;
+            }
+            // A row's cascade writes before it: its parent is the next
+            // write or one of that row's ancestors.
+            var deepest: u32 = 0;
+            while (at > 0) {
+                at -= 1;
+                var parent: u32 = if (at + 1 < count) @intCast(at + 1) else none;
+                while (parent != none and !self.cascadedFrom(table, tx.writes[positions[at]].old, tx.writes[positions[parent]].old)) parent = parents[parent];
+                parents[at] = parent;
+                levels[at] = if (parent == none) 0 else levels[parent] + 1;
+                deepest = @max(deepest, levels[at]);
+                epochs[at] = 1;
+                ends[at] = 0;
+            }
+            if (self.routine_depth == 0) self.after_phase = true;
+            var cascade: Cascade = .{ .table = table_index, .cid = snap.cid, .positions = positions, .epochs = epochs };
+            const outer = self.cascade;
+            self.cascade = &cascade;
+            defer self.cascade = outer;
+            var open: u32 = 1;
+            var closed = false;
+            // The row whose cascade queued the open one's last (none: the
+            // statement itself).
+            var owner: u32 = none;
+            var statement: u32 = 1;
+            for (0..deepest + 2) |level| {
+                var from: usize = 0;
+                var child: usize = 0;
+                while (true) {
+                    // The rows of one statement: the DELETE's own, or the
+                    // cascade's of row `from` one level up.
+                    if (level != 0) {
+                        while (from < count and levels[from] != level - 1) from += 1;
+                        if (from == count) break;
+                    }
+                    const parent: u32 = if (level == 0) none else @intCast(from);
+                    while (child < count) : (child += 1) {
+                        if (levels[child] != level) continue;
+                        if (parents[child] != parent) break;
+                        if (closed) {
+                            closed = false;
+                            open += 1;
+                            try self.statementTriggers(table_index, tg.tg_before, &.{tg.tg_delete}, snap);
+                        } else if (owner == none) statement = 0 else ends[owner] = 0;
+                        owner = @intCast(child);
+                        ends[child] = open;
+                        for (parents, epochs) |other, *epoch| if (other == child) {
+                            epoch.* = open;
+                        };
+                        cascade.current = epochs[child];
+                        var old_row: E.Row = undefined;
+                        S.copyVersionRow(table, tx.writes[positions[child]].old, &old_row);
+                        for (triggers) |index| {
+                            try self.session.checkpoint();
+                            const trigger = &self.objects.triggers[index];
+                            if (!self.rowTriggerMatches(trigger, table_index, 0, tg.tg_delete, snap)) continue;
+                            if (!try self.triggerWhen(trigger, table_index, null, &old_row)) continue;
+                            _ = try self.callTrigger(trigger, table_index, 0, true, tg.tg_delete, null, &old_row, snap);
+                            if (trigger.transitions() and cascade.current == open) closed = true;
+                        }
+                    }
+                    const ended = if (level == 0) statement else ends[from];
+                    if (ended != 0) {
+                        cascade.current = ended;
+                        try self.statementTriggers(table_index, 0, &.{tg.tg_delete}, snap);
+                        if (ended == open) closed = true;
+                    }
+                    if (level == 0) break;
+                    from += 1;
+                }
+            }
+            // What fired is handled (afterTriggersIn's tail).
+            try self.afterTriggersIn(slot, tx.write_len, null, snap, .{});
+            return true;
+        }
+
+        /// Whether version `child` references version `parent` of the same
+        /// table through a foreign key that cascades deletes.
+        fn cascadedFrom(self: *const Self, table: *const S.Table, child: u32, parent: u32) bool {
+            _ = self;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.ref_oid != table.oid or constraint.on_delete != .cascade) continue;
+                const equal = for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
+                    var mine: V.Cell = undefined;
+                    var theirs: V.Cell = undefined;
+                    const cell = S.borrowVersionCell(table, child, column, &mine);
+                    if (cell.* == .null_value or keyOrder(cell, S.borrowVersionCell(table, parent, key, &theirs)) != 0) break false;
+                } else true;
+                if (equal) return true;
+            }
+            return false;
         }
 
         /// The statement wrote rows of other tables (referential actions).
@@ -57622,6 +57848,14 @@ pub fn Database(comptime config: Config) type {
         /// A referential action on `child` (`event` its DELETE or UPDATE)
         /// begins: its BEFORE STATEMENT triggers fire once per statement.
         fn referentialBegin(self: *Self, child: usize, event: u8, snap: Snapshot) Error!?usize {
+            // The statement's own table and event: its BEFORE STATEMENT
+            // triggers fired (before_stmt_triggers_fired), and the rows
+            // share its transition table until a trigger reads that
+            // (cascadeEvents).
+            if (self.target_change.table == child and self.target_change.event == event) {
+                self.target_change.cascaded = true;
+                return null;
+            }
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[child].oid, snap, &list);
             var statement_triggers = false;
