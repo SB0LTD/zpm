@@ -526,7 +526,8 @@ inline fn attendBack(comptime way: enum { queries, keys }, comptime lanes: u32, 
 // ── The loss ────────────────────────────────────────────────────────────────
 
 /// A block for each row of scores: its loss, and the pull on the scores.
-/// p: scores (f32), the right word of each row, loss, pull (bf16; 0: none).
+/// p: scores (f32), the right word of each row, loss, pull (bf16; 0: none),
+/// what each row's pull is multiplied by (0: nothing).
 /// n: words, line of both. f0: scale, f1: smoothing.
 inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
     const n = a.n[0];
@@ -562,6 +563,7 @@ inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
     }
     if (a.p[3] == 0) return;
     const by = 1 / sum;
+    const scale = a.f[0] * if (a.p[4] != 0) at(f32, a.p[4])[group] else 1;
     const to = at(@Vector(4, u16), a.p[3] + 2 * @as(u64, group) * a.n[1]);
     k = t * 4;
     while (k < a.n[1]) : (k += threads * 4) {
@@ -569,7 +571,7 @@ inline fn wordLoss(t: u32, group: u32, a: *const Args, s: Shared) void {
         var d: @Vector(4, u16) = @splat(0);
         inline for (range(4)) |i| if (k + i < n) {
             const goal = a.f[1] * even + if (k + i == right) 1 - a.f[1] else 0;
-            d[i] = kernels.toBrain((kernels.exp(four[i] - top) * by - goal) * a.f[0]);
+            d[i] = kernels.toBrain((kernels.exp(four[i] - top) * by - goal) * scale);
         };
         to[k / 4] = d;
     }

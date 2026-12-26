@@ -419,6 +419,9 @@ pub const Bench = struct {
             .{ "adapters, dropout, noise, 4 bits", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } } },
             .{ "adapters, all layers wait in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .away = 3 } },
             .{ "adapters, two layers wait in RAM, two kept", .{ .shape = model_test.base, .full = false, .adapter = true, .away = 2, .kept = 2 } },
+            .{ "DoRA, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .dora = true, .small = true, .inputs_away = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } } },
+            .{ "DoRA, layers and inputs in RAM", .{ .shape = model_test.base, .full = false, .adapter = true, .dora = true, .away = 3, .inputs_away = true, .kept = 2 } },
+            .{ "words weighed by their losses", .{ .shape = model_test.base, .judged = true, .learn = .{ .scale = 1 } } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
             .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
             .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
@@ -432,7 +435,9 @@ pub const Bench = struct {
         }
         for (cases) |c| try b.whole(c[0], c[1]);
     }
-    fn whole(b: *Bench, name: []const u8, c: model_test.Case) !void {
+    fn whole(b: *Bench, name: []const u8, what: model_test.Case) !void {
+        var c = what;
+        if (c.judged) c.learn.judge = model_test.judge;
         const Own = struct {
             var made: model_test.Build(f32) = undefined;
             var engine: Engine = undefined;
@@ -444,7 +449,7 @@ pub const Bench = struct {
         try Own.made.make(c);
         const m = &Own.made.m;
         const line = if (c.most == long.n) &long.line else &model_test.line;
-        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .ahead = 1, .dropout = c.learn.dropout > 0, .states = .full });
+        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .states = .full });
         const bytes = Own.engine.d.used;
         const mark = b.d.used;
         defer b.d.used = mark;
@@ -452,6 +457,27 @@ pub const Bench = struct {
         const states = try b.memory.take(optimizer.State, m.params.len);
         for (states, m.params) |*s, *p| s.* = try .init(.full, b.memory, p.w.len);
         try Own.engine.push(states);
+        try Own.engine.renew();
+        if (c.dora) {
+            // Passes without the adapter, and with it as it began.
+            try m.keepStart(b.memory);
+            try Own.engine.keepStart();
+            const p = &m.params[m.layers[0].linear[0].b];
+            for (p.w) |*x| x.* += 0.3;
+            try Own.engine.push(states);
+            m.renew();
+            try Own.engine.renew();
+            var seen: [3]f64 = undefined;
+            for (std.enums.values(model.With), &seen) |with, *o| {
+                m.with = with;
+                Own.engine.with = with;
+                o.* = try m.loss(line);
+                try b.compare("  loss of another adapter", &.{@floatCast(try Own.engine.loss(line))}, &.{@floatCast(o.*)}, 3e-3);
+            }
+            m.with = .own;
+            Own.engine.with = .own;
+            if (seen[0] == seen[1] or seen[0] == seen[2] or seen[1] == seen[2]) return error.SameLoss;
+        }
 
         const want = try m.loss(line);
         const plain = try Own.engine.loss(line);

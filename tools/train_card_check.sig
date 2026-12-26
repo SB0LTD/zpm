@@ -4,7 +4,8 @@
 //!   train_card_check models             whole passes against the processor
 //!   train_card_check speed SIZE CONTEXT [LINES|parts|LINES+LAYERS]
 //!   train_card_check products ROWS COLUMNS INNER  how fast the products are
-//!       with +LAYERS so many layers wait in RAM, else as few as must
+//!       with +LAYERS so many layers wait in RAM, else as few as must; with
+//!       an i at the end the inputs of the layers wait there as well
 //!   train_card_check size SIZE CONTEXT        the memory only, without a card
 //!
 //! `speed` trains adapters on a model of made-up weights, SIZE one of 135m,
@@ -105,7 +106,8 @@ fn shapeOf(name: []const u8) ?model.Shape {
     };
 }
 
-fn speed(size: []const u8, context: usize, more: []const u8, only_size: bool) !bool {
+fn speed(size: []const u8, context: usize, all_more: []const u8, only_size: bool) !bool {
+    const more = std.mem.trimEnd(u8, all_more, "i");
     const s = shapeOf(size) orelse return error.WrongArguments;
     const rank = 16;
     const random = train.random;
@@ -150,6 +152,7 @@ fn speed(size: []const u8, context: usize, more: []const u8, only_size: bool) !b
     // Without a card: the least that it takes.
     if (!only_size) {
         const room = try the_card.free() -| (512 << 20);
+        if (std.mem.endsWith(u8, all_more, "i")) try engine.putInputsAway();
         if (std.mem.findScalar(u8, more, '+')) |at| try engine.putAway(try std.fmt.parseInt(usize, more[at + 1 ..], 10)) else _ = try engine.fit(room);
         try engine.keepMore(room);
         print("{d} layers wait in RAM, {d} MB\n", .{ engine.plan.away, engine.ramBytes() >> 20 });

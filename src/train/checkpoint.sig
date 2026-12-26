@@ -7,7 +7,6 @@
 //!
 //!     "SBAITRN1"  Head  u64 count  count * u64 length  the pieces  SHA-256
 const std = @import("std");
-const db = @import("db_file");
 const Sha256 = @import("sha256").Sha256;
 const files = @import("files.sig");
 
@@ -29,7 +28,7 @@ pub const Head = extern struct {
     since_best: u64 = 0,
 };
 const Counted = struct {
-    out: *db.File,
+    out: *files.Out,
     hash: Sha256 = .init(),
     bytes: u64 = 0,
     fn put(c: *Counted, bytes: []const u8) Error!void {
@@ -37,7 +36,7 @@ const Counted = struct {
         while (rest.len > 0) {
             const n = @min(rest.len, 4 << 20);
             c.hash.update(rest[0..n]);
-            try c.out.appendAll(rest[0..n]);
+            try c.out.put(rest[0..n]);
             c.bytes += n;
             rest = rest[n..];
         }
@@ -48,7 +47,7 @@ const Counted = struct {
 pub fn save(folder: *files.Folder, head: Head, pieces: []const []const u8) Error!void {
     std.debug.assert(pieces.len <= most_pieces);
     var b: [4096]u8 = undefined;
-    var out = try db.File.createExclusive(try files.join(&b, folder.path(), file_name));
+    var out = try files.Out.make(try files.join(&b, folder.path(), file_name));
     defer out.close();
     var c: Counted = .{ .out = &out };
     try c.put(magic);
@@ -57,8 +56,8 @@ pub fn save(folder: *files.Folder, head: Head, pieces: []const []const u8) Error
     for (pieces) |p| try c.put(std.mem.asBytes(&@as(u64, p.len)));
     for (pieces) |p| try c.put(p);
     const digest = c.hash.final();
-    try out.appendAll(&digest);
-    try out.sync();
+    try out.put(&digest);
+    try out.end();
     folder.bytes += c.bytes + digest_len;
 }
 

@@ -8,6 +8,7 @@
 const std = @import("std");
 const kernels = @import("tts_kokoro").kernels;
 const Pool = @import("task_pool").Pool;
+const quantize = @import("model_export").quantize;
 
 const panel = kernels.PANEL;
 /// Inner length taken at once: a panel's part stays in the first cache.
@@ -17,8 +18,12 @@ const rows_most = 96;
 /// Columns one part packs.
 const cols_most = 256;
 
-pub const Kind = enum { real, bf16, f16 };
+pub const Kind = enum { real, bf16, f16, boxed };
 
+/// scale b a: a has `rank` rows of `cols`, b rows of `rank`.
+pub fn Low(comptime F: type) type {
+    return struct { a: []const F, b: []const F, rank: usize, cols: usize, scale: F };
+}
 /// Rows of numbers in memory, `stride` numbers apart.
 pub fn Rows(comptime F: type) type {
     return struct {
@@ -26,13 +31,57 @@ pub fn Rows(comptime F: type) type {
         ptr: [*]align(1) const u8,
         stride: usize,
         kind: Kind = .real,
+        /// Of `boxed`: then parts begin at a multiple of 256.
+        type: quantize.Type = .q4_0,
+        /// Not 0: rows of heads of this size whose pairs lie side by side, as
+        /// in the GGUF files of Llama.
+        pairs: usize = 0,
+        /// Row 0 is this one.
+        above: usize = 0,
+        /// Something of low rank that is added to what is stored.
+        more: ?*const Low(F) = null,
 
         pub fn of(ptr: [*]const F, stride: usize) Self {
             return .{ .ptr = @ptrCast(ptr), .stride = stride };
         }
         /// `out.len` numbers of a row; stored as F they are not copied.
         pub inline fn part(self: *const Self, row: usize, first: usize, out: []F) []align(1) const F {
-            const at = row * self.stride + first;
+            const got = self.stored(row, first, out);
+            const low = self.more orelse return got;
+            if (got.ptr != @as([*]align(1) const F, @ptrCast(out.ptr))) for (out, got) |*o, x| {
+                o.* = x;
+            };
+            const r = low.rank;
+            for (0..r) |k| Matrix(F).add(out, low.a[k * low.cols + first ..][0..out.len], low.b[(self.above + row) * r + k] * low.scale);
+            return out;
+        }
+        pub fn lineOf(self: *const Self, row: usize) usize {
+            const line = self.above + row;
+            if (self.pairs == 0) return line;
+            const i = line % self.pairs;
+            const half = self.pairs / 2;
+            return line - i + i % half * 2 + i / half;
+        }
+        /// What cannot be read becomes no number, which the packing and the
+        /// losses then find.
+        fn unbox(self: *const Self, line: usize, first: usize, out: []F) void {
+            const size: usize = @intCast(self.type.rowBytes(self.stride) catch return @memset(out, std.math.nan(F)));
+            const from = self.ptr + line * size + first / self.type.blockLen() * self.type.blockBytes();
+            var at: usize = 0;
+            while (at < out.len) : (at += 256) {
+                var bytes: [2048]u8 = undefined;
+                var x: [256]f32 = undefined;
+                const n = @min(256, out.len - at);
+                const some = std.mem.alignForward(usize, n, self.type.blockLen());
+                const len = some / self.type.blockLen() * self.type.blockBytes();
+                @memcpy(bytes[0..len], from[at / self.type.blockLen() * self.type.blockBytes() ..][0..len]);
+                quantize.decodeRow(self.type, bytes[0..len], x[0..some]) catch @memset(&x, std.math.nan(f32));
+                for (out[at..][0..n], x[0..n]) |*o, v| o.* = @floatCast(v);
+            }
+        }
+        inline fn stored(self: *const Self, row: usize, first: usize, out: []F) []align(1) const F {
+            const line = self.lineOf(row);
+            const at = line * self.stride + first;
             switch (self.kind) {
                 .real => {
                     const from: [*]align(1) const F = @ptrCast(self.ptr + at * @sizeOf(F));
@@ -46,6 +95,7 @@ pub fn Rows(comptime F: type) type {
                     const from: [*]align(1) const f16 = @ptrCast(self.ptr + at * 2);
                     for (out, from[0..out.len]) |*o, x| o.* = x;
                 },
+                .boxed => self.unbox(line, first, out),
             }
             return out;
         }

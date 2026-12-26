@@ -4,7 +4,9 @@
 
 Parts, each about a minute on the processor: loss (the first loss against a calculation of its
 own in numpy), again (a run that goes on ends with the same bytes), stop,
-full (all weights, by epochs, with evaluation); on the card also usual (the
+full (all weights, by epochs, with evaluation), kinds (what each kind of adapter
+writes goes on where it ended), gguf (the same model out of other files), prefer
+(learning from preferences), events (the file for TensorBoard); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
 import re, json, os, shutil, subprocess, sys, time
@@ -13,19 +15,20 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full"] + ["ram", "usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "events"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
-def make(name, training={}, lora={}, form="instruction", held=False):
+def make(name, training={}, lora={}, form="instruction", held=False, base=None, only=None, **logging):
     d = os.path.join(work, name)
     if os.path.isdir(d): shutil.rmtree(d)
     os.makedirs(d)
     t = dict(method="qlora", limit="steps", max_steps=6, context=128, learning_rate=1e-3, batch_size=2, accumulation=1, warmup_steps=1, packing=False, keep_checkpoints=0)
     t.update(training)
-    json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=model, local=True, gguf=False, adapter=False), dataset=dict(form=form),
-                   training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1)), open(os.path.join(d, "config.json"), "w"))
-    text = "".join(json.dumps(dict(instruction=q, input="", output=a) if form == "instruction" else dict(text=q + " " + a)) + "\n" for q, a in rows)
+    json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=base or model, local=True, gguf=str(base).endswith(".gguf"), adapter=base is not None and os.path.exists(os.path.join(base, "adapter_config.json"))), dataset=dict(form=form),
+                   training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging), open(os.path.join(d, "config.json"), "w"))
+    row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."))[form]
+    text = "".join(json.dumps(row(q, a)) + "\n" for q, a in rows[:only])
     open(os.path.join(d, "rows.jsonl"), "w").write(text)
     if held: open(os.path.join(d, "rows-evaluation.jsonl"), "w").write(text)
     return d
@@ -127,6 +130,80 @@ def full():
     assert e[-1] < e[0] and os.listdir(os.path.join(d, "checkpoints")) == [str(only(out, "step")[-1]["step"])]
     a, b = tensors(os.path.join(d, "result", "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
     assert a.keys() == b.keys() and all(a[k].shape == b[k].shape for k in a) and os.path.exists(os.path.join(d, "result", "config.json"))
+still = dict(schedule="constant", warmup_steps=0, batch_size=1, learning_rate=5e-4)
+def step_losses(d, *more):
+    code, out = run(d, *more); assert code == 0, out[-1]
+    return [x["loss"] for x in only(out, "step")], out
+def kinds():
+    # Four steps on one row are as three and one more that begins with the result.
+    for kind, method, limit in ("lora", "lora", 2e-3), ("dora", "qlora", 2e-3), ("pissa", "lora", 0.02), ("pissa", "qlora", 0.1), ("loftq", "qlora", 0.25):
+        how = still | dict(method=method); l = dict(lora_kind=kind)
+        whole = step_losses(make("kinds", how | dict(max_steps=4), l, only=1))[0]
+        d = make("kinds", how | dict(max_steps=3), l, only=1); part = step_losses(d)[0]; assert part == whole[:3], (part, whole)
+        a = tensors(os.path.join(d, "result", "adapter_model.safetensors")); c = json.load(open(os.path.join(d, "result", "adapter_config.json")))
+        twice = 1 + (kind in ("pissa", "loftq")); q = "base_model.model.model.layers.3.self_attn.q_proj.lora_"
+        assert len(a) == 30 * 7 * (2 + (kind == "dora")) and c["r"] == 8 * twice and c["lora_alpha"] == 16 * twice and c["use_dora"] == (kind == "dora")
+        assert a[q + "A.weight"].shape[0] == a[q + "B.weight"].shape[1] == 8 * twice and all(np.isfinite(x).all() for x in a.values())
+        old = os.path.join(work, "earlier"); shutil.rmtree(old, True); shutil.move(os.path.join(d, "result"), old)
+        after, out = step_losses(make("kinds", how | dict(max_steps=1, method="lora" if kind == "loftq" else method), base=old, only=1))
+        print(f"  {kind} on {method}: {whole}, gone on from the result {after}"); assert whole[3] < whole[0] and abs(after[0] - whole[3]) < limit * whole[0] and "goes on with the adapter" in str(out)
+    # What it cannot do has a reason.
+    code, out = run(make("kinds", dict(method="lora"), dict(lora_kind="loftq"))); assert code == 1 and "LoftQ" in out[-1]["message"]
+    c = json.load(open(os.path.join(old, "adapter_config.json"))); c["base_model_name_or_path"] = "someone/some-model"; json.dump(c, open(os.path.join(old, "adapter_config.json"), "w"))
+    code, out = run(make("kinds", base=old)); assert code == 1 and "someone/some-model" in out[-1]["message"]; print("  ", out[-1]["message"])
+def gguf():
+    # Other files of the same model: the same words, nearly the same losses.
+    folder = os.environ.get("TRAIN_GGUF") or model + "-gguf"
+    here = {}
+    for method in "lora", "qlora": here[method], out = step_losses(make("gguf", still | dict(method=method, max_steps=3))); said = [x["text"] for x in only(out, "log") if "tokens" in x["text"]][0]
+    for name, method, limit in ("f16", "lora", 4e-3), ("Q8_0", "lora", 0.03), ("f16", "qlora", 4e-3), ("Q4_K_M", "qlora", 0.3):
+        found = [x for x in os.listdir(folder) if x.lower().endswith(name.lower() + ".gguf")]
+        if not found: print("  no", name); continue
+        l, out = step_losses(make("gguf", still | dict(method=method, max_steps=3), base=os.path.join(folder, found[0])))
+        print(f"  {found[0]}, {method}: {l}; of the original {here[method]}"); assert near(l[:1], here[method][:1], limit) and near(l, here[method], 0.05 + limit) and said in str(out), (said, out)
+def prefer():
+    first = dict(dpo=np.log(2), ipo=25, hinge=1, kto=0.5, apo_zero_unpaired=np.log(2))
+    for way, more in ("dpo", {}), ("dpo", dict(dpo_loss="ipo")), ("dpo", dict(dpo_loss="hinge")), ("orpo", {}), ("kto", {}), ("kto", dict(kto_loss="apo_zero_unpaired")):
+        how = dict(method="preference", preference_method=way, schedule="constant", warmup_steps=0, batch_size=4, packing=True, learning_rate=3e-4, max_steps=5, evaluate_every=1, system_prompt="Answer in one sentence.") | more
+        l, out = step_losses(make("prefer", how, form="preference", held=True))
+        m = {}; [m.setdefault(x["name"], []).append(x["value"]) for x in only(out, "metric")]
+        name = list(more.values())[0] if more else way; e = only(out, "evaluation")[-1]["loss"]
+        print(f"  {name}: {l}, held out {e}, {m}")
+        assert l[-1] < l[0] and e < l[0] * 1.01 and (name == "orpo" or abs(l[0] - first[name]) < 2e-3 * first[name]) and m["Reward of good answers"][-1] > m["Reward of bad answers"][-1]
+    # An adapter that goes on is compared with what it was, not with the model alone.
+    old = os.path.join(work, "earlier"); shutil.rmtree(old, True); shutil.move(os.path.join(work, "prefer", "result"), old)
+    l, out = step_losses(make("prefer", how | dict(preference_method="dpo", max_steps=3), form="preference", base=old)); print("  dpo after that", l)
+    assert abs(l[0] - np.log(2)) < 2e-3 and l[-1] < l[0]
+    code, out = run(make("prefer", dict(method="preference"))); assert code == 1; print("  ", out[-1]["message"])
+def events():
+    d = make("events", dict(max_steps=3), event_files=True); l = step_losses(d)[0]
+    folder = os.path.join(d, "events"); b = open(os.path.join(folder, os.listdir(folder)[0]), "rb").read()
+    def crc(x):
+        c = 0xffffffff
+        for y in x:
+            c ^= y
+            for _ in range(8): c = c >> 1 ^ (0x82f63b78 if c & 1 else 0)
+        c ^= 0xffffffff; return ((c >> 15 | c << 17) + 0xa282ead8) & 0xffffffff
+    def fields(x):
+        i = 0; o = {}
+        def number():
+            nonlocal i; v = s = 0
+            while True:
+                y = x[i]; i += 1; v |= (y & 127) << s; s += 7
+                if y < 128: return v
+        while i < len(x):
+            k = number(); n = {1: 8, 5: 4}.get(k & 7)
+            if k & 7 == 0: o[k >> 3] = number(); continue
+            n = n or number(); o[k >> 3] = x[i:i + n]; i += n
+        return o
+    at = 0; got = []
+    while at < len(b):
+        n = int.from_bytes(b[at:at + 8], "little"); x = b[at + 12:at + 12 + n]
+        assert int.from_bytes(b[at + 8:at + 12], "little") == crc(b[at:at + 8]) and int.from_bytes(b[at + 12 + n:at + 16 + n], "little") == crc(x)
+        got.append(fields(x)); at += 16 + n
+    assert got[0][3] == b"brain.Event:2" and abs(np.frombuffer(got[0][1], np.float64)[0] - time.time()) < 300
+    values = [(e[2], fields(fields(e[5])[1])) for e in got[1:]]
+    assert [s for s, v in values if v[1] == b"loss"] == [1, 2, 3] and near([float(np.frombuffer(v[2], np.float32)[0]) for s, v in values if v[1] == b"loss"], l, 1e-5)
 def ram():
     # Layers that wait in RAM change where they lie and no byte of the result.
     def go(*how, **more):
@@ -137,6 +214,7 @@ def ram():
     code, out, same = go(offload="count", offload_layers=1000, prefetch=0, max_steps=3); assert same == first and "wait in RAM" in str(only(out, "log"))
     need = float(re.search("with ([0-9]+) MB of its", str(only(out, "log"))).group(1))
     code, out, same = go(offload="auto", memory_budget=(need - 1) / 1024, recompute="on"); assert same == first
+    code, out, same = go(offload="auto", memory_budget=(need + 4) / 1024, recompute="ram"); assert same == first and "inputs of the layers wait in RAM" in str(only(out, "log"))
     few = go(offload="auto", memory_budget=0.187); assert few[2] == first
     code, out, _ = go("--device", "card", offload="off", memory_budget=0.05); assert code == 1; print("  ", out[-1]); assert "was told to use" in str(out[-1])
     code, out, same = go("--device", "best", memory_budget=0.05); assert code == 0 and "on the processor" in str(only(out, "log"))

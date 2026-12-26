@@ -33,7 +33,12 @@ pub const Shape = struct {
 };
 pub const Segment = struct { start: u32, end: u32 };
 pub const no_param = std.math.maxInt(u32);
-pub const Recompute = enum { off, on };
+/// `ram`: also the inputs of the layers wait in RAM, for the card.
+pub const Recompute = enum { off, on, ram };
+
+/// Which adapter a pass goes through: the one that learns, none, or it as it
+/// was in the beginning.
+pub const With = enum { own, none, start };
 
 /// Something that learns.
 pub fn Param(comptime F: type) type {
@@ -43,6 +48,8 @@ pub fn Param(comptime F: type) type {
         cols: usize = 0,
         w: []F = &.{},
         g: []F = &.{},
+        /// What it was in the beginning, when that is still asked for.
+        start: []F = &.{},
         decay: bool = true,
         /// Which learning rate it follows.
         group: enum { usual, second_factor, table } = .usual,
@@ -69,6 +76,13 @@ pub fn Linear(comptime F: type) type {
         /// Adapter: a is rank x in, b is out x rank.
         a: u32 = no_param,
         b: u32 = no_param,
+        /// DoRA: the length of each row of weight and adapter together.
+        length: u32 = no_param,
+        /// How long they are without it; counts as fixed on the way back.
+        now: []F = &.{},
+        now_start: []F = &.{},
+        /// What the adapter began with when that was not nothing.
+        start: ?*const matrix.Low(F) = null,
     };
 }
 pub fn Norm(comptime F: type) type {
@@ -100,7 +114,12 @@ pub const Learn = struct {
     noise: f64 = 0,
     /// Tells the random numbers of this line from all others.
     key: u64 = 0,
+    /// Instead of `scale` and without `smoothing`: how much each word pulls,
+    /// from all their losses.
+    judge: ?Judge = null,
 };
+/// `losses` and `pulls` have a place for each word that counts, in order.
+pub const Judge = struct { context: *anyopaque, weigh: *const fn (*anyopaque, *const Line, losses: []const f64, pulls: []f64) void };
 
 pub fn Model(comptime F: type) type {
     const M = matrix.Matrix(F);
@@ -120,6 +139,7 @@ pub fn Model(comptime F: type) type {
         /// Of an adapter: alpha over rank, or over its root.
         scale: F = 1,
         rank: usize = 0,
+        with: With = .own,
         /// Turns per position, one for each pair of a head.
         turns: []const f64 = &.{},
         /// Asked between layers; true ends the pass with error.Stopped.
@@ -142,6 +162,8 @@ pub fn Model(comptime F: type) type {
         d_groups: [2][]F = @splat(&.{}),
         d_seen: []F = &.{},
         rank_room: []F = &.{},
+        /// DoRA: what a layer gave, and the pull on it.
+        sized: [2][]F = @splat(&.{}),
         dropped: []F = &.{},
         // The words that count.
         logits: []F = &.{},
@@ -152,6 +174,7 @@ pub fn Model(comptime F: type) type {
         /// First of the words whose logits are worked on now.
         pick_at: usize = 0,
         row_loss: []f64 = &.{},
+        pulls: []f64 = &.{},
 
         /// What a layer keeps for its way back.
         const Work = struct {
@@ -178,7 +201,7 @@ pub fn Model(comptime F: type) type {
             self.recompute = recompute;
             self.between = try memory.take([]F, s.layers + 1);
             for (self.between, 0..) |*b, i| b.* = if (learns or i < 2) try memory.take(F, most * s.width) else self.between[i % 2];
-            self.work = try memory.take(Work, if (recompute == .on or !learns) 1 else s.layers);
+            self.work = try memory.take(Work, if (recompute != .off or !learns) 1 else s.layers);
             for (self.work) |*w| {
                 w.* = .{
                     .h = try memory.take(F, most * s.width),
@@ -212,7 +235,9 @@ pub fn Model(comptime F: type) type {
             };
             var widest: usize = 0;
             var longest: usize = 0;
+            var sized: usize = 0;
             for (self.layers) |*l| for (&l.linear) |*x| {
+                if (x.length != no_param) sized = @max(sized, x.out);
                 if (x.weight == .packed_rows) widest = @max(widest, x.in * x.out);
                 longest = @max(longest, x.in);
             };
@@ -222,8 +247,10 @@ pub fn Model(comptime F: type) type {
             self.logits = try memory.take(F, self.logit_rows * s.vocab);
             self.picked = try memory.take(F, most * s.width);
             self.picks = try memory.take(u32, most);
-            self.row_loss = try memory.take(f64, self.logit_rows);
+            self.row_loss = try memory.take(f64, most);
             if (!learns) return;
+            self.pulls = try memory.take(f64, most);
+            for (&self.sized) |*x| x.* = try memory.take(F, most * sized);
             self.d_x = try memory.take(F, most * s.width);
             self.d_y = try memory.take(F, most * s.width);
             for (&self.d_inner) |*d| d.* = try memory.take(F, most * s.inner);
@@ -281,7 +308,7 @@ pub fn Model(comptime F: type) type {
         }
 
         pub fn dropKey(key: u64, layer: usize, module: Module) u64 {
-            return random.mix(key, layer * 16 + @intFromEnum(module) + 1);
+            return random.mix(key, layer * 16 + @backingInt(module) + 1);
         }
         const Drop = struct {
             from: [*]const F,
@@ -301,20 +328,81 @@ pub fn Model(comptime F: type) type {
             }
         };
 
+        /// After every change of the weights: DoRA's lengths.
+        pub fn renew(self: *Self) void {
+            const Lengths = struct {
+                m: *const Self,
+                at: *const Linear(F),
+                from: matrix.Rows(F),
+                pub fn run(s: *const @This(), row: usize) void {
+                    const r = s.m.rank;
+                    const a = s.m.params[s.at.a].w;
+                    const b = s.m.params[s.at.b].w[row * r ..][0..r];
+                    var total: f64 = 0;
+                    var at: usize = 0;
+                    while (at < s.at.in) : (at += 256) {
+                        var x: [256]F = undefined;
+                        const n = @min(256, s.at.in - at);
+                        const got = s.from.part(row, at, x[0..n]);
+                        for (x[0..n], got) |*o, v| o.* = v;
+                        for (b, 0..) |v, k| M.add(x[0..n], a[k * s.at.in + at ..][0..n], v * s.m.scale);
+                        total += M.sumProduct(x[0..n], x[0..n]);
+                    }
+                    s.at.now[row] = @floatCast(@max(@sqrt(total), 1e-12));
+                }
+            };
+            for (self.layers) |*l| for (&l.linear) |*x| if (x.length != no_param) {
+                self.each(x.out, &Lengths{ .m = self, .at = x, .from = self.rowsOf(&x.weight, x.out, x.in) });
+            };
+        }
+        /// The adapter as it is now is the start.
+        pub fn keepStart(self: *Self, memory: *Memory) Error!void {
+            for (self.layers) |*l| for (&l.linear) |*x| {
+                for ([_]u32{ x.a, x.b, x.length }) |i| if (i != no_param) {
+                    const p = &self.params[i];
+                    p.start = try memory.take(F, p.w.len);
+                    @memcpy(p.start, p.w);
+                };
+                x.now_start = try memory.take(F, x.now.len);
+                @memcpy(x.now_start, x.now);
+            };
+        }
+        fn used(self: *const Self, param: u32) []F {
+            const p = &self.params[param];
+            return if (self.with == .start) p.start else p.w;
+        }
+        const Sized = struct {
+            m: *const Self,
+            at: *const Linear(F),
+            from: []const F,
+            to: []F,
+            pub fn run(s: *const Sized, row: usize) void {
+                const n = s.at.out;
+                for (s.to[row * n ..][0..n], s.from[row * n ..][0..n], s.m.used(s.at.length), if (s.m.with == .start) s.at.now_start else s.at.now) |*o, x, l, was| o.* = x * l / was;
+            }
+        };
+
         fn forwardLinear(self: *Self, l: usize, module: Module, x: []const F, y: []F, ranks: []F, n: usize, learn: ?*const Learn) void {
-            const at = &self.layers[l].linear[@intFromEnum(module)];
-            @memset(y[0 .. n * at.out], 0);
-            self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.rowsOf(&at.weight, at.out, at.in), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+            const at = &self.layers[l].linear[@backingInt(module)];
+            const r = self.rank;
+            const adapter = at.a != no_param and self.with != .none;
+            if (adapter) {
+                const from = self.droppedOf(l, module, at.in, x, n, learn);
+                @memset(ranks[0 .. n * r], 0);
+                self.product(.{ .rows = n, .cols = r, .depth = at.in, .a = from.ptr, .a_stride = at.in, .b = .of(self.used(at.a).ptr, at.in), .b_turned = true, .c = ranks.ptr, .c_stride = r });
+            }
+            self.bare(at, x, y, ranks, n);
+            if (at.length != no_param and adapter) self.each(n, &Sized{ .m = self, .at = at, .from = y, .to = y });
             if (at.bias.len > 0 or at.bias_param != no_param) {
                 const bias = if (at.bias_param == no_param) at.bias else self.params[at.bias_param].w;
                 for (0..n) |t| M.add(y[t * at.out ..][0..at.out], bias, 1);
             }
-            if (at.a == no_param) return;
-            const r = self.rank;
-            const from = self.droppedOf(l, module, at.in, x, n, learn);
-            @memset(ranks[0 .. n * r], 0);
-            self.product(.{ .rows = n, .cols = r, .depth = at.in, .a = from.ptr, .a_stride = at.in, .b = .of(self.params[at.a].w.ptr, at.in), .b_turned = true, .c = ranks.ptr, .c_stride = r });
-            self.product(.{ .rows = n, .cols = at.out, .depth = r, .scale = self.scale, .a = ranks.ptr, .a_stride = r, .b = .of(self.params[at.b].w.ptr, r), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+        }
+        /// y = x through weight and adapter.
+        fn bare(self: *Self, at: *const Linear(F), x: []const F, y: []F, ranks: []const F, n: usize) void {
+            @memset(y[0 .. n * at.out], 0);
+            self.product(.{ .rows = n, .cols = at.out, .depth = at.in, .a = x.ptr, .a_stride = at.in, .b = self.rowsOf(&at.weight, at.out, at.in), .b_turned = true, .c = y.ptr, .c_stride = at.out });
+            if (at.a != no_param and self.with != .none) self.product(.{ .rows = n, .cols = at.out, .depth = self.rank, .scale = self.scale, .a = ranks.ptr, .a_stride = self.rank, .b = .of(self.used(at.b).ptr, self.rank), .b_turned = true, .c = y.ptr, .c_stride = at.out });
         }
         fn droppedOf(self: *Self, l: usize, module: Module, in: usize, x: []const F, n: usize, learn: ?*const Learn) []const F {
             const p = if (learn) |k| k.dropout else 0;
@@ -323,11 +411,21 @@ pub fn Model(comptime F: type) type {
             return self.dropped;
         }
         /// dx += the pull through the layer; its own gradients as well.
-        fn backLinear(self: *Self, l: usize, module: Module, x: []const F, dy: []const F, dx: []F, ranks: []const F, n: usize, learn: *const Learn) void {
-            const at = &self.layers[l].linear[@intFromEnum(module)];
+        fn backLinear(self: *Self, l: usize, module: Module, x: []const F, pull: []const F, dx: []F, ranks: []const F, n: usize, learn: *const Learn) void {
+            const at = &self.layers[l].linear[@backingInt(module)];
+            var dy = pull;
+            if (at.length != no_param) {
+                self.bare(at, x, self.sized[0], ranks, n);
+                const g = self.params[at.length].g;
+                for (0..n) |t| for (g, self.sized[0][t * at.out ..][0..at.out], pull[t * at.out ..][0..at.out], at.now) |*o, y, d, was| {
+                    o.* += y * d / was;
+                };
+                self.each(n, &Sized{ .m = self, .at = at, .from = pull, .to = self.sized[1] });
+                dy = self.sized[1];
+            }
             self.product(.{ .rows = n, .cols = at.in, .depth = at.out, .a = dy.ptr, .a_stride = at.out, .b = self.rowsOf(&at.weight, at.out, at.in), .c = dx.ptr, .c_stride = at.in });
             if (at.weight == .param) self.product(.{ .rows = at.out, .cols = at.in, .depth = n, .a = dy.ptr, .a_stride = at.out, .a_turned = true, .b = .of(x.ptr, at.in), .c = self.params[at.weight.param].g.ptr, .c_stride = at.in });
-            if (self.gradient(at.bias_param)) |g| for (0..n) |t| M.add(g, dy[t * at.out ..][0..at.out], 1);
+            if (self.gradient(at.bias_param)) |g| for (0..n) |t| M.add(g, pull[t * at.out ..][0..at.out], 1);
             if (at.a == no_param) return;
             const r = self.rank;
             const a = &self.params[at.a];
@@ -622,25 +720,28 @@ pub fn Model(comptime F: type) type {
         const WordRows = struct {
             m: *Self,
             targets: []const i32,
-            scale: f64,
-            smoothing: f64,
+            /// Null: only the losses.
+            learn: ?*const Learn,
             pub fn run(s: *const WordRows, i: usize) void {
                 const v = s.m.shape.vocab;
                 const row = s.m.logits[i * v ..][0..v];
-                const target: usize = @intCast(s.targets[s.m.picks[s.m.pick_at + i]]);
+                const word = s.m.pick_at + i;
+                const smoothing = if (s.learn) |k| k.smoothing else 0;
+                const target: usize = @intCast(s.targets[s.m.picks[word]]);
                 const right = row[target];
                 var total: f64 = 0;
-                if (s.smoothing > 0) for (row) |x| {
+                if (smoothing > 0) for (row) |x| {
                     total += x;
                 };
                 const top: f64 = M.softmax(row);
                 const even = 1 / @as(f64, @floatFromInt(v));
-                s.m.row_loss[i] = (1 - s.smoothing) * (top - right) + if (s.smoothing > 0) s.smoothing * (top - total * even) else 0;
-                if (s.scale == 0) return;
-                const scale: F = @floatCast(s.scale);
-                const share: F = @floatCast(s.smoothing * even);
+                s.m.row_loss[word] = (1 - smoothing) * (top - right) + if (smoothing > 0) smoothing * (top - total * even) else 0;
+                const k = s.learn orelse return;
+                const by = if (k.judge == null) k.scale else s.m.pulls[word];
+                const scale: F = @floatCast(by);
+                const share: F = @floatCast(smoothing * even);
                 for (row) |*x| x.* = (x.* - share) * scale;
-                row[target] -= @floatCast((1 - s.smoothing) * s.scale);
+                row[target] -= @floatCast((1 - smoothing) * by);
             }
         };
         /// Fills `picks`; the number of words that count.
@@ -670,27 +771,38 @@ pub fn Model(comptime F: type) type {
             const eps: F = @floatCast(s.eps);
             for (self.picks[0..n], 0..) |t, i| M.norm(x[t * w ..][0..w], gain, eps, self.picked[i * w ..][0..w]);
             if (learn != null) @memset(self.d_picked[0 .. n * w], 0);
-            const weight = self.outWeight();
+            if (learn) |k| if (k.judge) |j| {
+                self.wordScores(line, n, null);
+                j.weigh(j.context, line, self.row_loss[0..n], self.pulls[0..n]);
+            };
+            self.wordScores(line, n, learn);
             var total: f64 = 0;
-            self.pick_at = 0;
-            while (self.pick_at < n) : (self.pick_at += self.logit_rows) {
-                const count = @min(self.logit_rows, n - self.pick_at);
-                const from = self.picked[self.pick_at * w ..].ptr;
-                @memset(self.logits[0 .. count * s.vocab], 0);
-                self.product(.{ .rows = count, .cols = s.vocab, .depth = w, .a = from, .a_stride = w, .b = weight, .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
-                self.pool.each(count, &WordRows{ .m = self, .targets = line.targets, .scale = if (learn) |k| k.scale else 0, .smoothing = if (learn) |k| k.smoothing else 0 });
-                for (self.row_loss[0..count]) |v| total += v;
-                if (learn == null) continue;
-                self.product(.{ .rows = count, .cols = w, .depth = s.vocab, .a = self.logits.ptr, .a_stride = s.vocab, .b = weight, .c = self.d_picked[self.pick_at * w ..].ptr, .c_stride = w });
-                const own = if (s.tied) self.table else self.out;
-                if (own == .param) self.product(.{ .rows = s.vocab, .cols = w, .depth = count, .a = self.logits.ptr, .a_stride = s.vocab, .a_turned = true, .b = .of(from, w), .c = self.params[own.param].g.ptr, .c_stride = w });
-            }
+            for (self.row_loss[0..n]) |v| total += v;
             if (learn != null) {
                 @memset(self.d_x[0 .. line.tokens.len * w], 0);
                 const g = self.gradient(self.last.param);
                 for (self.picks[0..n], 0..) |t, i| M.normBack(x[t * w ..][0..w], gain, eps, self.d_picked[i * w ..][0..w], self.d_x[t * w ..][0..w], g);
             }
             return total;
+        }
+
+        /// The losses of the picked words; with `learn` also the pulls on them.
+        fn wordScores(self: *Self, line: *const Line, n: usize, learn: ?*const Learn) void {
+            const s = &self.shape;
+            const w = s.width;
+            const weight = self.outWeight();
+            self.pick_at = 0;
+            while (self.pick_at < n) : (self.pick_at += self.logit_rows) {
+                const count = @min(self.logit_rows, n - self.pick_at);
+                const from = self.picked[self.pick_at * w ..].ptr;
+                @memset(self.logits[0 .. count * s.vocab], 0);
+                self.product(.{ .rows = count, .cols = s.vocab, .depth = w, .a = from, .a_stride = w, .b = weight, .b_turned = true, .c = self.logits.ptr, .c_stride = s.vocab });
+                self.pool.each(count, &WordRows{ .m = self, .targets = line.targets, .learn = learn });
+                if (learn == null) continue;
+                self.product(.{ .rows = count, .cols = w, .depth = s.vocab, .a = self.logits.ptr, .a_stride = s.vocab, .b = weight, .c = self.d_picked[self.pick_at * w ..].ptr, .c_stride = w });
+                const own = if (s.tied) self.table else self.out;
+                if (own == .param) self.product(.{ .rows = s.vocab, .cols = w, .depth = count, .a = self.logits.ptr, .a_stride = s.vocab, .a_turned = true, .b = .of(from, w), .c = self.params[own.param].g.ptr, .c_stride = w });
+            }
         }
 
         /// The loss of a line, summed over its words that count; nothing is
@@ -734,7 +846,7 @@ pub fn Model(comptime F: type) type {
                 l -= 1;
                 try self.check();
                 // The last layer's work is still there.
-                if (self.recompute == .on and l + 1 < s.layers) self.forwardLayer(l, self.workOf(l), line, self.between[l], self.d_y, how);
+                if (self.recompute != .off and l + 1 < s.layers) self.forwardLayer(l, self.workOf(l), line, self.between[l], self.d_y, how);
                 self.backLayer(l, self.workOf(l), line, how);
             }
             if (self.table == .param) {

@@ -4,6 +4,7 @@
 //! three ways these families cut a text into pieces.
 const std = @import("std");
 const gguf = @import("gguf");
+const head = @import("model_export").gguf;
 const bpe = @import("tokenizer");
 const index = @import("tokenizer_index");
 const unicode = @import("unicode");
@@ -73,7 +74,7 @@ pub const Words = struct {
         const file = Value.parse(main);
         const model = file.get("model");
         if (!file.there() or !model.get("vocab").isObject()) return w.no("vocabulary", error.TokenizerBroken);
-        if (model.get("type").there() and !model.get("type").is("BPE") or model.get("byte_fallback").yes(false)) return w.no("kind", error.TokenizerUnsupported);
+        if (model.get("type").there() and !model.get("type").is("BPE") or model.get("byte_fallback").yes(false)) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
         w.whole = model.get("ignore_merges").yes(false);
         try w.normalizer(file.get("normalizer"));
         try w.cutter(file.get("pre_tokenizer"));
@@ -190,6 +191,73 @@ pub const Words = struct {
             };
         }
         if (t.isString()) w.template = t.text(try memory.take(u8, t.raw.len)) catch return w.no("chat template", error.TokenizerBroken);
+    }
+    /// Out of a GGUF file, whose `file` stays in place. Its lists already lie
+    /// as the indexes read them.
+    pub fn openGguf(w: *Words, memory: *Memory, file: []const u8, h: *const head.Header) Error!void {
+        w.* = .{ .table = .{ .bytes = file } };
+        const By = struct {
+            h: *const head.Header,
+            fn text(s: @This(), name: []const u8) []const u8 {
+                return (s.h.find(name) orelse return "").str() orelse "";
+            }
+            fn id(s: @This(), name: []const u8, count: usize) ?u32 {
+                const v = (s.h.find(name) orelse return null).unsigned() orelse return null;
+                return if (v < count) @intCast(v) else null;
+            }
+            fn list(s: @This(), name: []const u8) ?head.Items {
+                return (s.h.find(name) orelse return null).items();
+            }
+        };
+        const k: By = .{ .h = h };
+        if (!std.mem.eql(u8, k.text("tokenizer.ggml.model"), "gpt2")) return w.no("its kind is not one of GPT-2, Llama 3 and Qwen", error.TokenizerUnsupported);
+        const pre = k.text("tokenizer.ggml.pre");
+        const known = [_]struct { []const u8, Cut }{ .{ "qwen2", .qwen }, .{ "llama-bpe", .llama }, .{ "llama3", .llama }, .{ "llama-v3", .llama }, .{ "smollm", .gpt2_digits }, .{ "gpt-2", .gpt2 } };
+        w.cut = for (known) |x| {
+            if (std.mem.eql(u8, x[0], pre)) break x[1];
+        } else return w.no("way of cutting", error.TokenizerUnsupported);
+        w.nfc = w.cut == .qwen;
+        w.whole = w.cut == .llama;
+        var tokens = k.list("tokenizer.ggml.tokens") orelse return w.no("vocabulary", error.TokenizerBroken);
+        const merges = k.list("tokenizer.ggml.merges") orelse return w.no("merges", error.TokenizerBroken);
+        var kinds = k.list("tokenizer.ggml.token_type") orelse return w.no("added tokens", error.TokenizerBroken);
+        if (tokens.kind != .string or merges.kind != .string or tokens.count > 1 << 18 or kinds.count != tokens.count) return w.no("vocabulary", error.TokenizerUnsupported);
+        const count: usize = @intCast(tokens.count);
+        const texts = try memory.take([]const u8, count);
+        w.sizes = try memory.take(u16, count);
+        w.added = try memory.take(Added, 8192);
+        var n: usize = 0;
+        for (texts, w.sizes, 0..) |*t, *s, i| {
+            t.* = tokens.nextStr() orelse return w.no("vocabulary", error.TokenizerBroken);
+            // 3: a sign of the model's own, 4: added by its makers.
+            const kind = kinds.nextUnsigned() orelse 1;
+            if (t.len == 0 or t.len > 0xffff) continue;
+            if (kind == 3 or kind == 4) {
+                if (n == w.added.len) return w.no("added tokens", error.TokenizerUnsupported);
+                w.added[n] = .{ .text = t.*, .id = @intCast(i) };
+                n += 1;
+                w.starts[t.*[0]] = true;
+                s.* = @intCast(t.len);
+            } else for (t.*) |c| {
+                s.* += @intFromBool(c & 0xc0 != 0x80);
+            }
+        }
+        w.added = w.added[0..n];
+        w.vocabulary = &(try memory.take(Vocabulary, 1))[0];
+        w.merges = &(try memory.take(Merges, 1))[0];
+        const at = struct {
+            fn f(all: []const u8, x: []const u8) u64 {
+                return @intFromPtr(x.ptr) - @intFromPtr(all.ptr);
+            }
+        }.f;
+        w.vocabulary.build(w.source(), .{ .present = true, .element_type = 8, .count = count, .data_offset = at(file, tokens.bytes) }) catch return w.no("vocabulary", error.TokenizerUnsupported);
+        w.merges.build(w.source(), .{ .present = true, .element_type = 8, .count = merges.count, .data_offset = at(file, merges.bytes) }, w.vocabulary) catch return w.no("merges", error.TokenizerUnsupported);
+        w.bos = k.id("tokenizer.ggml.bos_token_id", count);
+        w.eos = k.id("tokenizer.ggml.eos_token_id", count);
+        if (w.bos) |b| w.bos_text = texts[b];
+        if (w.eos) |e| w.eos_text = texts[e];
+        w.begins = w.bos != null and if (h.find("tokenizer.ggml.add_bos_token")) |x| x.unsigned() == 1 else w.cut == .llama;
+        w.template = k.text("tokenizer.chat_template");
     }
     fn no(w: *Words, what: []const u8, err: Error) Error {
         w.trouble = what;

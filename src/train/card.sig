@@ -106,7 +106,19 @@ pub const Device = struct {
             .card => |c| try c.fetch(slot, to, from),
         }
     }
-    /// What is started from here on waits until the slot is filled.
+    /// What a slot holds goes to RAM beside the running work, after what was
+    /// started up to here.
+    pub fn leave(d: *Device, slot: usize, from: u64, to: []u8) Error!void {
+        switch (d.kind) {
+            .counted => unreachable,
+            .played => try d.get(to, from),
+            .card => |c| {
+                try d.end(slot);
+                try c.leave(slot, from, to);
+            },
+        }
+    }
+    /// What is started from here on waits until the slot is filled, or left.
     pub fn begin(d: *Device, slot: usize) Error!void {
         if (d.kind == .card) try d.kind.card.begin(slot);
     }
@@ -163,6 +175,7 @@ const Driver = struct {
     cuEventElapsedTime_v2: *const fn (*f32, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
     cuEventDestroy_v2: *const fn (?*anyopaque) callconv(.c) c_int,
     cuMemcpyHtoDAsync_v2: *const fn (u64, *const anyopaque, usize, ?*anyopaque) callconv(.c) c_int,
+    cuMemcpyDtoHAsync_v2: *const fn (*anyopaque, u64, usize, ?*anyopaque) callconv(.c) c_int,
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
 };
 const out_of_memory = 2;
@@ -172,8 +185,9 @@ const jit_error_log_bytes = 6;
 const blocking_sync = 4;
 /// A stream that does not wait for what runs without one.
 const stream_of_its_own = 1;
-/// Slots for layers that wait in RAM.
+/// Slots for layers that wait in RAM, and after them for their inputs.
 pub const most_slots = 9;
+pub const input_slots = 3;
 
 /// Copies beside the running work, and how long they and the waiting took.
 const Aside = struct {
@@ -186,7 +200,7 @@ const Aside = struct {
         what: enum { nothing, copy, wait } = .nothing,
     };
     stream: ?*anyopaque = null,
-    slots: [most_slots]Slot = @splat(.{}),
+    slots: [most_slots + input_slots]Slot = @splat(.{}),
     spans: [256]Span = @splat(.{}),
     next: usize = 0,
     /// Milliseconds so far.
@@ -291,6 +305,18 @@ pub const Card = struct {
         try c.check("cuStreamWaitEvent", d.cuStreamWaitEvent(s, at.used, 0));
         try c.check("cuEventRecord", d.cuEventRecord(x.from, s));
         try c.check("cuMemcpyHtoDAsync", d.cuMemcpyHtoDAsync_v2(to, from.ptr, from.len, s));
+        try c.check("cuEventRecord", d.cuEventRecord(x.to, s));
+        try c.check("cuEventRecord", d.cuEventRecord(at.ready, s));
+        x.what = .copy;
+    }
+    fn leave(c: *Card, slot: usize, from: u64, to: []u8) Error!void {
+        const d = &c.driver;
+        const at = &c.aside.slots[slot];
+        const s = c.aside.stream;
+        const x = c.span();
+        try c.check("cuStreamWaitEvent", d.cuStreamWaitEvent(s, at.used, 0));
+        try c.check("cuEventRecord", d.cuEventRecord(x.from, s));
+        try c.check("cuMemcpyDtoHAsync", d.cuMemcpyDtoHAsync_v2(to.ptr, from, to.len, s));
         try c.check("cuEventRecord", d.cuEventRecord(x.to, s));
         try c.check("cuEventRecord", d.cuEventRecord(at.ready, s));
         x.what = .copy;

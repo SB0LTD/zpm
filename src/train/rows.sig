@@ -11,12 +11,16 @@ const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
 pub const Error = error{ NoTemplate, NoRows } || jinja.Error || words.Error;
-pub const Form = enum { chat, instruction, text };
+pub const Form = enum { chat, instruction, text, preference };
 pub const How = struct {
     form: Form,
     /// Longer rows are cut.
     context: usize,
     answers_only: bool = true,
+    /// Of `preference`: put before a prompt that has none of its own.
+    system: []const u8 = "",
+    /// Each answer is a row of its own, good or bad.
+    alone: bool = false,
 };
 /// On a token that is learned.
 const learned: u32 = 1 << 31;
@@ -28,6 +32,12 @@ const from_model = 2;
 
 pub const Rows = struct {
     list: [][]const u32 = &.{},
+    /// Of `preference`: where the bad answer begins, after the good one, both
+    /// with the prompt. With `alone` whether the row is a good one, and its
+    /// prompt with the answer to another.
+    split: []u32 = &.{},
+    good: []bool = &.{},
+    other: [][]const u32 = &.{},
     longest: usize = 0,
     total: u64 = 0,
     /// Rows that hold nothing to learn or cannot be read, and shortened ones.
@@ -52,7 +62,10 @@ pub const Rows = struct {
             count += 1;
             widest = @max(widest, l.len);
         }
-        r.list = try memory.take([]const u32, count);
+        const pairs = how.form == .preference;
+        r.list = try memory.take([]const u32, if (how.alone) 2 * count else count);
+        if (pairs and !how.alone) r.split = try memory.take(u32, count);
+        if (how.alone) r.good = try memory.take(bool, 2 * count);
         r.strings = try memory.take(u8, 4 * widest + 4096);
         const most = 4 * widest + (1 << 20);
         r.tokens = try memory.take(u32, most + 2);
@@ -64,6 +77,17 @@ pub const Rows = struct {
         lines.reset();
         while (lines.next()) |l| {
             r.used = 0;
+            if (pairs) {
+                n = r.pair(memory, w, template, Json.parse(l), &how, n) catch |e| switch (e) {
+                    error.NotEnoughMemory => return error.NotEnoughMemory,
+                    else => {
+                        if (r.why.len == 0) r.why = r.room.problem();
+                        r.skipped += 1;
+                        continue;
+                    },
+                };
+                continue;
+            }
             const got = r.row(w, template, Json.parse(l), &how) catch |e| switch (e) {
                 error.NotEnoughMemory => return error.NotEnoughMemory,
                 else => {
@@ -89,9 +113,93 @@ pub const Rows = struct {
         }
         r.list = r.list[0..n];
         if (n == 0) return error.NoRows;
+        if (!how.alone) return;
+        r.other = try memory.take([]const u32, n);
+        for (r.other, r.list, 0..) |*o, own, i| {
+            // The next answer of the same kind belongs to another prompt.
+            const from = r.list[(i + 2) % n];
+            const ask = own[0..promptOf(own)];
+            const reply = from[promptOf(from)..];
+            const both = try memory.take(u32, @min(ask.len + reply.len, how.context));
+            @memcpy(both[0..ask.len], ask);
+            @memcpy(both[ask.len..], reply[0 .. both.len - ask.len]);
+            o.* = both;
+            r.longest = @max(r.longest, both.len);
+        }
     }
 
+    /// Tokens before the first that is learned.
+    fn promptOf(row_tokens: []const u32) usize {
+        for (row_tokens, 0..) |t, i| if (t & learned != 0) return i;
+        return row_tokens.len;
+    }
     const Bad = error{BadRow} || Error;
+    /// Both answers of a row, with their prompt. The number of rows after it.
+    fn pair(r: *Rows, memory: *Memory, w: *const words.Words, template: *const jinja.Template, v: Json, how: *const How, n: usize) Bad!usize {
+        const first = try r.answer(w, template, v, "chosen", "rejected", how, 0);
+        const both = try r.answer(w, template, v, "rejected", "chosen", how, first);
+        const sizes = [2]usize{ @min(first, how.context), @min(both - first, how.context) };
+        const parts = [2][]const u32{ r.tokens[0..sizes[0]], r.tokens[first..][0..sizes[1]] };
+        for (parts) |p| if (p.len == 0 or promptOf(p) == 0 or promptOf(p) == p.len) return error.BadRow;
+        if (sizes[0] < first or sizes[1] < both - first) r.cut += 1;
+        const size = sizes[0] + sizes[1];
+        const keep = try memory.take(u32, size);
+        @memcpy(keep[0..sizes[0]], parts[0]);
+        @memcpy(keep[sizes[0]..], parts[1]);
+        r.total += size;
+        if (how.alone) {
+            r.list[n] = keep[0..sizes[0]];
+            r.list[n + 1] = keep[sizes[0]..];
+            r.good[n] = true;
+            r.good[n + 1] = false;
+            r.longest = @max(r.longest, sizes[0], sizes[1]);
+            return n + 2;
+        }
+        r.list[n] = keep;
+        r.split[n] = @intCast(sizes[0]);
+        r.longest = @max(r.longest, size);
+        return n + 1;
+    }
+    fn answer(r: *Rows, w: *const words.Words, template: *const jinja.Template, v: Json, which: []const u8, against: []const u8, how: *const How, first: usize) Bad!usize {
+        const own = v.get(which);
+        const ask = v.get("prompt");
+        // Messages that both have belong to the prompt.
+        var same: usize = 0;
+        var a = own.items();
+        var b = v.get(against).items();
+        while (a.next()) |x| : (same += 1) if (!std.mem.eql(u8, x.raw, (b.next() orelse break).raw)) break;
+        var count: usize = 0;
+        if (how.system.len > 0) {
+            r.messages[0] = .{ .role = "system", .content = how.system, .mark = from_user };
+            count = 1;
+        }
+        if (same == 0 and ask.there()) {
+            if (ask.isArray()) try r.messagesOf(w, ask, most_messages, &count) else {
+                r.messages[count] = .{ .role = "user", .content = try r.string(w, ask), .mark = from_user };
+                count += 1;
+            }
+        }
+        if (own.isArray()) try r.messagesOf(w, own, same, &count) else {
+            r.messages[count] = .{ .role = "assistant", .content = try r.string(w, own), .mark = from_model };
+            count += 1;
+        }
+        // Its own system message counts more.
+        const from: usize = @intFromBool(how.system.len > 0 and std.mem.eql(u8, r.messages[1].role, "system"));
+        const out = try r.room.render(template, &.{ .messages = r.messages[from..count], .bos = w.bos_text, .eos = w.eos_text });
+        return r.put(w, out.text, out.marks, first);
+    }
+    /// The first `asked` of these messages, and what is not the model's, are
+    /// not learned.
+    fn messagesOf(r: *Rows, w: *const words.Words, list: Json, asked: usize, count: *usize) Bad!void {
+        var it = list.items();
+        var i: usize = 0;
+        while (it.next()) |m| : (i += 1) {
+            if (count.* + 2 > r.messages.len) return error.BadRow;
+            const role = m.get("role");
+            r.messages[count.*] = .{ .role = role.word(), .content = try r.string(w, m.get("content")), .mark = if (role.is("assistant") and i >= asked) from_model else from_user };
+            count.* += 1;
+        }
+    }
     fn string(r: *Rows, w: *const words.Words, v: Json) Bad![]const u8 {
         var s = v.text(r.strings[r.used..]) catch return error.BadRow;
         if (s.ptr == r.strings[r.used..].ptr) r.used += s.len;
@@ -205,9 +313,22 @@ pub const Room = struct {
     tokens: []u32,
     targets: []i32,
     segments: []model.Segment,
+    /// The row of each segment.
+    rows: []u32,
 
     pub fn init(memory: *Memory, most: usize) error{NotEnoughMemory}!Room {
-        return .{ .tokens = try memory.take(u32, most), .targets = try memory.take(i32, most), .segments = try memory.take(model.Segment, most_joined) };
+        return .{ .tokens = try memory.take(u32, most), .targets = try memory.take(i32, most), .segments = try memory.take(model.Segment, most_joined), .rows = try memory.take(u32, most_joined) };
+    }
+    fn segment(r: *const Room, row: []const u32, which: usize, at: usize, part: usize) void {
+        r.segments[part] = .{ .start = @intCast(at), .end = @intCast(at + row.len) };
+        r.rows[part] = @intCast(which);
+        for (row, 0..) |t, i| {
+            r.tokens[at + i] = t & ~learned;
+            r.targets[at + i] = if (i + 1 < row.len and row[i + 1] & learned != 0) @intCast(row[i + 1] & ~learned) else -1;
+        }
+    }
+    fn line(r: *const Room, n: usize, parts: usize) model.Line {
+        return .{ .tokens = r.tokens[0..n], .segments = r.segments[0..parts], .targets = r.targets[0..n] };
     }
 };
 pub const Stream = struct {
@@ -224,35 +345,48 @@ pub const Stream = struct {
     pub fn init(memory: *Memory, rows: *const Rows, seed: ?u64, joined: usize, limit: u64) error{NotEnoughMemory}!Stream {
         return .{ .rows = rows, .order = try memory.take(u32, rows.list.len), .seed = seed, .joined = joined, .limit = limit };
     }
-    fn look(s: *Stream) ?[]const u32 {
+    fn look(s: *Stream) ?usize {
         if (s.given >= s.limit) return null;
         const at: usize = @intCast(s.given % s.order.len);
         if (at == 0) {
             for (s.order, 0..) |*o, i| o.* = @intCast(i);
             if (s.seed) |seed| random.shuffle(u32, random.keyOf(seed, &.{ 0x0eda, s.given / s.order.len }), s.order);
         }
-        return s.rows.list[s.order[at]];
+        return s.order[at];
     }
     /// The next line, or only past it when there is no room. Null: the end.
     pub fn next(s: *Stream, room: ?*const Room) ?model.Line {
         var n: usize = 0;
         var parts: usize = 0;
-        while (s.look()) |row| {
+        const split = s.rows.split;
+        const each: usize = if (split.len > 0) 2 else 1;
+        while (s.look()) |which| {
+            const row = s.rows.list[which];
             if (parts > 0 and (n + row.len > s.joined or parts == most_joined)) break;
             if (room) |r| {
-                r.segments[parts] = .{ .start = @intCast(n), .end = @intCast(n + row.len) };
-                for (row, 0..) |t, i| {
-                    r.tokens[n + i] = t & ~learned;
-                    r.targets[n + i] = if (i + 1 < row.len and row[i + 1] & learned != 0) @intCast(row[i + 1] & ~learned) else -1;
-                }
+                if (each == 2) r.segment(row[split[which]..], which, n + split[which], parts + 1);
+                r.segment(if (each == 2) row[0..split[which]] else row, which, n, parts);
             }
             n += row.len;
-            parts += 1;
+            parts += each;
             s.given += 1;
         }
         if (parts == 0) return null;
-        const r = room orelse return .{ .tokens = &.{}, .segments = &.{}, .targets = &.{} };
-        return .{ .tokens = r.tokens[0..n], .segments = r.segments[0..parts], .targets = r.targets[0..n] };
+        return if (room) |r| r.line(n, parts) else .{ .tokens = &.{}, .segments = &.{}, .targets = &.{} };
+    }
+    /// The prompts of these rows with answers to others, as many as fit in
+    /// `most` tokens; `at` moves on. Null: the end.
+    pub fn others(s: *const Stream, list: []const u32, at: *usize, room: *const Room, most: usize) ?model.Line {
+        var n: usize = 0;
+        var parts: usize = 0;
+        while (at.* < list.len) : (at.* += 1) {
+            const row = s.rows.other[list[at.*]];
+            if (parts > 0 and n + row.len > most) break;
+            room.segment(row, list[at.*], n, parts);
+            n += row.len;
+            parts += 1;
+        }
+        return if (parts == 0) null else room.line(n, parts);
     }
     /// Lines from here to the end.
     pub fn count(s: *Stream) u64 {
@@ -272,7 +406,7 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
         var rows: Rows = .{};
     };
     defer S.memory.close();
-    const main = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"u\":3,\"\u{120}\":4,\"\u{10a}\":5},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<s>\"},{\"id\":7,\"content\":\"<e>\"}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false}}";
+    const main = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"u\":3,\"\u{120}\":4,\"\u{10a}\":5,\"s\":8},\"merges\":[]},\"added_tokens\":[{\"id\":6,\"content\":\"<s>\"},{\"id\":7,\"content\":\"<e>\"}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false}}";
     const chat = "{% for m in messages %}<s>{{ m.role[0] }}\n{{ m.content }}\n<e>\n{% endfor %}";
     try S.w.open(&S.memory, main, "{\"eos_token\":\"<e>\"}", chat);
     try S.template.read(S.w.template);
@@ -303,4 +437,27 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     @memcpy(last[0..x.tokens.len], x.tokens);
     try t.expectEqualSlices(u32, last[0..x.tokens.len], other.next(&room).?.tokens);
     try t.expect(s.next(&room) == null and other.next(&room) == null);
+
+    // A good and a bad answer, side by side or each for itself.
+    const pairs = "{\"prompt\":\"ab\",\"chosen\":\"c\",\"rejected\":\"ba\"}\n{\"prompt\":\"ab\",\"chosen\":\"c\"}\n" ++
+        "{\"chosen\":[{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"assistant\",\"content\":\"b\"}],\"rejected\":[{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"assistant\",\"content\":\"a\"}]}\n";
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, pairs, .{ .form = .preference, .context = 40, .system = "c" });
+    try t.expect(S.rows.list.len == 2 and S.rows.skipped == 1);
+    const ask = [_]u32{ 6, 3, 5, 0, 1, 5, 7, 5, 6, 0, 5 };
+    const both = S.rows.list[0];
+    const cut = S.rows.split[0];
+    try t.expect(std.mem.endsWith(u32, both[0..cut], &(ask ++ .{ 2 | l, 5 | l, 7 | l, 5 })));
+    try t.expect(std.mem.endsWith(u32, both, &(ask ++ .{ 1 | l, 0 | l, 5 | l, 7 | l, 5 })));
+    // The message of the system stands before both.
+    try t.expect(cut > ask.len + 4 and std.mem.eql(u32, both[0 .. cut - 15], both[cut..][0 .. cut - 15]));
+    var two = try Stream.init(&S.memory, &S.rows, null, 0, 2);
+    const wide = try Room.init(&S.memory, 100);
+    const got = two.next(&wide).?;
+    try t.expect(got.segments.len == 2 and got.segments[1].start == cut and got.tokens.len == both.len);
+
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, pairs, .{ .form = .preference, .context = 40, .alone = true });
+    try t.expectEqualSlices(bool, &.{ true, false, true, false }, S.rows.good[0..S.rows.list.len]);
+    try t.expectEqualSlices(u32, &(ask ++ .{ 1 | l, 5 | l, 7 | l, 5 }), S.rows.other[0]);
 }

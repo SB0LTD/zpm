@@ -28,6 +28,9 @@ test {
     _ = checkpoint;
     _ = watch;
     _ = load;
+    _ = @import("starts.sig");
+    _ = @import("prefer.sig");
+    _ = @import("events.sig");
     _ = rows;
     _ = run;
     _ = words;

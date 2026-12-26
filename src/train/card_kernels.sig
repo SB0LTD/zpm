@@ -262,6 +262,36 @@ pub const list = struct {
         out[0] = at(f32, a.p[2])[i];
         out[1] = s;
     }
+    /// DoRA: how long a row of a weight is with its adapter, which is the
+    /// item. p: weight, a, b (bf16), out. n: columns, rank, line of the weight
+    /// and of a, line of b. f0: strength.
+    pub fn lengths(i: u32, a: Args) void {
+        const w = at(u16, a.p[0]) + @as(u64, i) * a.n[2];
+        const b = at(u16, a.p[2]) + @as(u64, i) * a.n[3];
+        var sum: f32 = 0;
+        for (0..a.n[0]) |k| {
+            var x: f32 = 0;
+            for (0..a.n[1]) |r| x += fromBrain(b[r]) * fromBrain(at(u16, a.p[1])[r * a.n[2] + k]);
+            x = fromBrain(w[k]) + x * a.f[0];
+            sum += x * x;
+        }
+        at(f32, a.p[3])[i] = @max(@sqrt(sum), 1e-12);
+    }
+    /// out = x length / now + bias, per column. p: x, lengths, now, bias (0:
+    /// none), out. n: columns, line of both, kind of both.
+    pub fn sized(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        if (c >= a.n[0]) return store(a.n[2], a.p[4], i, 0);
+        const x = load(a.n[2], a.p[0], i) * at(f32, a.p[1])[c] / at(f32, a.p[2])[c];
+        store(a.n[2], a.p[4], i, if (a.p[3] != 0) x + at(f32, a.p[3])[c] else x);
+    }
+    /// Per column: out += sum of x y / now. p: x, y (bf16), now, out.
+    /// n: line, rows.
+    pub fn column_products(i: u32, a: Args) void {
+        var sum: f32 = 0;
+        for (0..a.n[1]) |row| sum += fromBrain(at(u16, a.p[0])[row * a.n[0] + i]) * fromBrain(at(u16, a.p[1])[row * a.n[0] + i]);
+        at(f32, a.p[3])[i] += sum / at(f32, a.p[2])[i];
+    }
     /// out[row] = x[index[row]], or zeros. p: x, index, out. n: width.
     pub fn take(i: u32, a: Args) void {
         const from = at(u32, a.p[1])[i / a.n[0]];

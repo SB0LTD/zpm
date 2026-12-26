@@ -4,6 +4,9 @@
 const std = @import("std");
 const safetensors = @import("safetensors");
 const quantize = @import("model_export").quantize;
+const gguf = @import("model_export").gguf;
+const Storage = @import("model_export").Storage;
+const starts = @import("starts.sig");
 const Pool = @import("task_pool").Pool;
 const Json = @import("json.sig").Value;
 const model = @import("model.sig");
@@ -18,12 +21,65 @@ pub const Modules = std.EnumSet(model.Module);
 pub const Adapter = struct {
     rank: usize,
     alpha: f64,
+    kind: enum { lora, dora, pissa, loftq } = .lora,
     /// The strength is alpha over the root of the rank (rsLoRA).
     root: bool = false,
     modules: Modules = .full,
     /// The table of words and the last layer learn as a whole beside it.
     table: bool = false,
     out: bool = false,
+
+    pub fn scale(a: *const Adapter) f64 {
+        const rank: f64 = @floatFromInt(a.rank);
+        return a.alpha / if (a.root) @sqrt(rank) else rank;
+    }
+};
+/// An adapter that learned before, in PEFT's files.
+pub const Earlier = struct {
+    adapter: Adapter = .{ .rank = 0, .alpha = 0, .modules = .empty },
+    weights: Weights = .{},
+    config: files.Map = .{},
+    /// The model it belongs to, as its files name it.
+    base: []const u8 = "",
+
+    pub fn open(e: *Earlier, memory: *Memory, folder: []const u8, why: *[]const u8) Error!void {
+        var b: [4096]u8 = undefined;
+        why.* = "the adapter's files are not whole";
+        e.config = try files.Map.open(try files.join(&b, folder, "adapter_config.json"));
+        const c = Json.parse(e.config.bytes);
+        why.* = "this kind of adapter cannot be trained on; LoRA and DoRA can";
+        if (!c.get("peft_type").is("LORA")) return error.ModelUnsupported;
+        for ([_][]const u8{ "rank_pattern", "alpha_pattern", "megatron_config", "layer_replication", "trainable_token_indices" }) |name| {
+            const v = c.get(name);
+            var any = v.members();
+            if (v.there() and !v.is("null") and !std.mem.eql(u8, v.raw, "null") and any.next() != null) return error.ModelUnsupported;
+        }
+        for ([_][]const u8{ "fan_in_fan_out", "lora_bias" }) |name| if (c.get(name).yes(false)) return error.ModelUnsupported;
+        if (c.get("bias").there() and !c.get("bias").is("none")) return error.ModelUnsupported;
+        why.* = "the adapter does not say its rank and strength";
+        const rank = c.get("r").int() orelse return error.ConfigBroken;
+        if (rank < 1 or rank > 4096) return error.ConfigBroken;
+        e.adapter.rank = @intCast(rank);
+        e.adapter.alpha = c.get("lora_alpha").float() orelse return error.ConfigBroken;
+        e.adapter.root = c.get("use_rslora").yes(false);
+        if (c.get("use_dora").yes(false)) e.adapter.kind = .dora;
+        why.* = "the adapter does not name its base model";
+        const base = c.get("base_model_name_or_path");
+        e.base = base.text(try memory.take(u8, base.raw.len + 1)) catch return error.ConfigBroken;
+        why.* = "the adapter's weights are not readable";
+        try e.weights.add(try files.join(&b, folder, "adapter_model.safetensors"), try memory.take(safetensors.TensorInfo, most_tensors));
+        for (std.enums.values(model.Module)) |m| for (e.weights.index[0..e.weights.count]) |*i| for (i.tensors) |*t| {
+            var x: [40]u8 = undefined;
+            if (std.mem.indexOf(u8, t.name, std.fmt.bufPrint(&x, ".{t}.lora_A.", .{m}) catch unreachable) != null) e.adapter.modules.insert(m);
+        };
+        e.adapter.table = e.weights.has("base_model.model.model.embed_tokens.weight");
+        e.adapter.out = e.weights.has("base_model.model.lm_head.weight");
+        why.* = "";
+    }
+    pub fn close(e: *Earlier) void {
+        e.weights.close();
+        e.config.close();
+    }
 };
 pub const Want = struct {
     /// Null: every weight learns.
@@ -31,6 +87,8 @@ pub const Want = struct {
     /// Frozen matrices are packed to 4 bits.
     four_bits: bool = false,
     seed: u64 = 0,
+    /// The adapter goes on from here; `adapter` is its own.
+    earlier: ?*const Earlier = null,
 };
 
 pub const Config = struct {
@@ -40,6 +98,61 @@ pub const Config = struct {
     context: usize,
     theta: f64,
     stretch: ?struct { factor: f64, low: f64, high: f64, from: f64 } = null,
+
+    /// Of a GGUF file: what its names begin with.
+    pub fn ofGguf(h: *const gguf.Header, w: *const Weights, why: *[]const u8) Error!Config {
+        const By = struct {
+            h: *const gguf.Header,
+            arch: []const u8,
+            fn key(s: @This(), name: []const u8) ?*const gguf.Key {
+                var b: [200]u8 = undefined;
+                return s.h.find(std.fmt.bufPrint(&b, "{s}.{s}", .{ s.arch, name }) catch return null);
+            }
+            fn whole(s: @This(), name: []const u8, usual: ?usize) Error!usize {
+                const v = (s.key(name) orelse return usual orelse error.ConfigBroken).unsigned() orelse return error.ConfigBroken;
+                return if (v < 1 or v > 1 << 40) error.ConfigBroken else @intCast(v);
+            }
+            fn real(s: @This(), name: []const u8, usual: f64) f64 {
+                return (s.key(name) orelse return usual).float() orelse usual;
+            }
+        };
+        why.* = "the GGUF file does not say what it is";
+        const s: By = .{ .h = h, .arch = (h.find("general.architecture") orelse return error.ConfigBroken).str() orelse return error.ConfigBroken };
+        why.* = "this kind of model cannot be trained yet; Llama, Mistral, Qwen2 and Qwen3 can";
+        const kind = std.meta.stringToEnum(@FieldType(Config, "kind"), s.arch) orelse return error.ModelUnsupported;
+        if (s.key("expert_count")) |k| if ((k.unsigned() orelse 0) > 0) return error.ModelUnsupported;
+        why.* = "its way of stretching the context is not supported";
+        if (s.key("rope.scaling.type")) |k| if (!std.mem.eql(u8, k.str() orelse "", "none")) return error.ModelUnsupported;
+        why.* = "the GGUF file lacks a size, or one makes no sense";
+        const heads = try s.whole("attention.head_count", null);
+        const width = try s.whole("embedding_length", null);
+        const table = w.boxes("model.embed_tokens.weight") orelse return error.WeightMissing;
+        const out: Config = .{
+            .kind = kind,
+            .context = try s.whole("context_length", 2048),
+            .theta = s.real("rope.freq_base", 10000),
+            .shape = .{
+                .vocab = std.math.cast(usize, table.dims[1]) orelse return error.ConfigBroken,
+                .width = width,
+                .layers = try s.whole("block_count", null),
+                .heads = heads,
+                .groups = try s.whole("attention.head_count_kv", heads),
+                .head = try s.whole("attention.key_length", width / heads),
+                .inner = try s.whole("feed_forward_length", null),
+                .eps = s.real("attention.layer_norm_rms_epsilon", 1e-6),
+                .qk_norm = kind == .qwen3,
+                .tied = w.boxes("lm_head.weight") == null,
+            },
+        };
+        try out.check();
+        why.* = "";
+        return out;
+    }
+    fn check(c: *const Config) Error!void {
+        const s = &c.shape;
+        if (s.head % 2 != 0 or s.head > 4096 or s.heads % s.groups != 0 or s.layers > 1024 or s.heads > 4096 or s.vocab > 1 << 24 or s.width > 1 << 17 or s.inner > 1 << 20) return error.ConfigBroken;
+        if (!(c.theta > 1)) return error.ConfigBroken;
+    }
 
     /// `why` says what is not supported, for people.
     pub fn read(text: []const u8, why: *[]const u8) Error!Config {
@@ -77,12 +190,10 @@ pub const Config = struct {
                 .tied = c.get("tie_word_embeddings").yes(false),
             },
         };
-        const s = &out.shape;
-        if (s.head % 2 != 0 or s.head > 4096 or s.heads % s.groups != 0 or s.layers > 1024 or s.heads > 4096 or s.vocab > 1 << 24 or s.width > 1 << 17 or s.inner > 1 << 20) return error.ConfigBroken;
         // Newer files keep the turns in one object, older ones in two places.
         const new = c.get("rope_parameters");
         if (new.get("rope_theta").float()) |t| out.theta = t;
-        if (!(out.theta > 1)) return error.ConfigBroken;
+        try out.check();
         const rope = if (new.there()) new else c.get("rope_scaling");
         const type_name = if (rope.get("rope_type").there()) rope.get("rope_type") else rope.get("type");
         if (type_name.is("llama3")) {
@@ -125,9 +236,22 @@ pub const Weights = struct {
     maps: [most_files]files.Map = @splat(.{}),
     index: [most_files]safetensors.Index = undefined,
     count: usize = 0,
+    /// The one file is a GGUF.
+    header: ?gguf.Header = null,
 
+    pub fn isGguf(path: []const u8) bool {
+        return path.len > 5 and std.ascii.eqlIgnoreCase(path[path.len - 5 ..], ".gguf");
+    }
+    /// `folder` may be a GGUF file.
     pub fn open(w: *Weights, memory: *Memory, folder: []const u8) Error!void {
         var b: [4096]u8 = undefined;
+        if (isGguf(folder)) {
+            w.maps[0] = try files.Map.open(folder);
+            w.count = 1;
+            var space: Storage = .init(try memory.take(u8, 16 << 20));
+            w.header = gguf.read(w.maps[0].bytes, w.maps[0].bytes.len, &space) catch return error.WeightsBroken;
+            return;
+        }
         const room = try memory.take(safetensors.TensorInfo, most_tensors);
         const single = try files.join(&b, folder, "model.safetensors");
         if (files.exists(single)) return w.add(single, room);
@@ -160,6 +284,34 @@ pub const Weights = struct {
     pub fn close(w: *Weights) void {
         for (w.maps[0..w.count]) |*m| m.close();
         w.count = 0;
+        w.header = null;
+    }
+    pub fn has(w: *const Weights, name: []const u8) bool {
+        return w.find(name) != null or w.boxes(name) != null;
+    }
+    /// The tensor of a GGUF that has this name in the original files.
+    fn boxes(w: *const Weights, name: []const u8) ?*const gguf.TensorInfo {
+        const h = if (w.header) |*x| x else return null;
+        var b: [160]u8 = undefined;
+        const own = ownName(name, &b) orelse return null;
+        for (h.tensors) |*t| if (std.mem.eql(u8, t.name, own)) return t;
+        return null;
+    }
+    fn ownName(name: []const u8, b: *[160]u8) ?[]const u8 {
+        const ends = [_][2][]const u8{ .{ "model.embed_tokens.weight", "token_embd.weight" }, .{ "lm_head.weight", "output.weight" }, .{ "model.norm.weight", "output_norm.weight" } };
+        for (ends) |e| if (std.mem.eql(u8, name, e[0])) return e[1];
+        const start = "model.layers.";
+        if (!std.mem.startsWith(u8, name, start)) return null;
+        const dot = std.mem.indexOfScalarPos(u8, name, start.len, '.') orelse return null;
+        const last = std.mem.lastIndexOfScalar(u8, name, '.').?;
+        if (last <= dot) return null;
+        const parts = [_][2][]const u8{
+            .{ "self_attn.q_proj", "attn_q" },      .{ "self_attn.k_proj", "attn_k" },           .{ "self_attn.v_proj", "attn_v" },      .{ "self_attn.o_proj", "attn_output" },
+            .{ "mlp.gate_proj", "ffn_gate" },       .{ "mlp.up_proj", "ffn_up" },                .{ "mlp.down_proj", "ffn_down" },       .{ "input_layernorm", "attn_norm" },
+            .{ "self_attn.q_norm", "attn_q_norm" }, .{ "post_attention_layernorm", "ffn_norm" }, .{ "self_attn.k_norm", "attn_k_norm" },
+        };
+        for (parts) |p| if (std.mem.eql(u8, name[dot + 1 .. last], p[0])) return std.fmt.bufPrint(b, "blk.{s}.{s}{s}", .{ name[start.len..dot], p[1], name[last..] }) catch null;
+        return null;
     }
     fn find(w: *const Weights, name: []const u8) ?safetensors.TensorView {
         for (w.index[0..w.count]) |*i| if (i.view(name)) |v| return v;
@@ -188,24 +340,33 @@ pub const Loaded = struct {
         l.pool = pool;
         l.want = want;
         var b: [4096]u8 = undefined;
-        {
+        l.why = "the GGUF file is not readable";
+        try l.weights.open(memory, folder);
+        if (l.weights.header) |*h| {
+            l.config = try Config.ofGguf(h, &l.weights, &l.why);
+            if (want.adapter == null) return l.blame("all weights can only learn from the original model{s}", "", error.ModelUnsupported);
+        } else {
             var config = try files.Map.open(try files.join(&b, folder, "config.json"));
             defer config.close();
             l.config = try Config.read(config.bytes, &l.why);
         }
-        try l.weights.open(memory, folder);
         const s = &l.config.shape;
         const full = want.adapter == null;
-        l.params = try memory.take(model.Param(F), 8 + s.layers * 2 * (model.module_count + 4));
+        l.params = try memory.take(model.Param(F), 8 + s.layers * 3 * (model.module_count + 4));
         l.model = .{ .shape = s.*, .pool = pool };
         if (want.adapter) |a| {
             if (a.rank == 0 or a.modules.count() == 0) return error.NothingToTrain;
-            const rank: f64 = @floatFromInt(a.rank);
             l.model.rank = a.rank;
-            l.model.scale = @floatCast(a.alpha / if (a.root) @sqrt(rank) else rank);
+            l.model.scale = @floatCast(a.scale());
         }
         const turns = try memory.take(f64, s.head / 2);
         for (turns, 0..) |*t, i| t.* = l.config.turn(i);
+        if (l.weights.header) |*h| for (h.tensors) |*t| if (std.mem.eql(u8, t.name, "rope_freqs.weight")) {
+            // By how much each pair turns slower.
+            if (t.type != .f32 or t.dims[0] != turns.len) return l.blame("the weight {s} is not readable", t.name, error.WeightsBroken);
+            const by: [*]align(1) const f32 = @ptrCast(l.weights.maps[0].bytes.ptr + @as(usize, @intCast(h.data + t.offset)));
+            for (turns, by[0..turns.len]) |*x, y| x.* /= y;
+        };
         l.model.turns = turns;
         l.model.table = try l.matrix("model.embed_tokens.weight", s.vocab, s.width, full or want.adapter.?.table or s.tied and want.adapter.?.out, null);
         // Some files keep a table of their own although the config says tied.
@@ -214,6 +375,11 @@ pub const Loaded = struct {
         l.model.layers = try memory.take(model.Layer(F), s.layers);
         for (l.model.layers, 0..) |*x, i| try l.layer(x, i);
         l.model.params = l.params[0..l.count];
+        if (want.earlier) |e| {
+            var all: usize = 0;
+            for (e.weights.index[0..e.weights.count]) |*i| all += i.tensors.len;
+            if (all != l.count) return l.blame("the earlier adapter has parts that cannot learn here{s}", "", error.ModelUnsupported);
+        }
         l.why = "";
     }
     pub fn close(l: *Loaded) void {
@@ -223,16 +389,131 @@ pub const Loaded = struct {
     /// room for the gradients.
     pub fn here(l: *Loaded) Error!void {
         for (l.model.params) |*p| p.g = try l.memory.take(F, p.w.len);
-        for (l.model.layers) |*x| for (&x.linear) |*o| if (o.weight == .packed_rows) {
-            const to = try l.memory.take(u8, o.out * (o.in / 32 * 18));
-            if (!pack(l.pool, o.source.?, o.out, o.in, to)) {
+        for (l.model.layers) |*x| for (&x.linear) |*o| switch (o.weight) {
+            .param => {},
+            .packed_rows => |p| if (p.bytes.len == 0) {
+                const to = try l.memory.take(u8, o.out * (o.in / 32 * 18));
+                if (!pack(l.pool, o.source.?, o.out, o.in, to)) {
+                    l.why = not_numbers;
+                    return error.WeightsBroken;
+                }
+                o.weight.packed_rows.bytes = to;
+            },
+            .plain => |r| if (r.more != null) {
+                const to = try l.memory.take(u16, o.out * o.in);
+                l.pool.each(o.out, &Half{ .from = r, .cols = o.in, .to = to });
+                o.weight.plain = .{ .ptr = @ptrCast(to.ptr), .stride = o.in, .kind = .bf16 };
+            },
+        };
+    }
+    /// Works out what the adapters begin with where that hangs on the model.
+    /// `stop` is asked between the matrices; true ends it, and so the run.
+    pub fn begin(l: *Loaded, context: *anyopaque, stop: *const fn (*anyopaque, done: usize, total: usize) bool) Error!bool {
+        const a = l.want.adapter orelse return true;
+        if (l.want.earlier != null or a.kind == .lora) return true;
+        var out: usize = 0;
+        var in: usize = 0;
+        var total: usize = 0;
+        for (l.model.layers) |*x| for (&x.linear) |*o| if (o.a != model.no_param) {
+            out = @max(out, o.out);
+            in = @max(in, o.in);
+            total += 1;
+        };
+        const whole = a.kind != .dora;
+        const room = try l.memory.take(F, if (whole) out * in else 0);
+        if (a.rank > starts.most_rank) return l.blame("this start of an adapter takes ranks up to 512{s}", "", error.NothingToTrain);
+        var finder = try starts.Finder.init(l.memory, l.pool, if (whole) out else 1, if (whole) in else 1, if (whole) a.rank else 1);
+        var done: usize = 0;
+        for (l.model.layers, 0..) |*x, i| for (&x.linear, 0..) |*o, m| {
+            if (o.a == model.no_param) continue;
+            if (stop(context, done, total)) return false;
+            done += 1;
+            const small = o.weight == .packed_rows and o.weight.packed_rows.bytes.len == 0;
+            const from = switch (o.weight) {
+                .plain => |r| r,
+                .packed_rows => o.source.?,
+                .param => continue,
+            };
+            var bad: std.atomic.Value(bool) = .init(false);
+            l.pool.each(o.out, &Row{ .from = from, .cols = o.in, .small = small, .what = a.kind, .to = room, .lengths = if (a.kind == .dora) l.params[o.length].w else &.{}, .bad = &bad });
+            if (bad.load(.acquire)) {
                 l.why = not_numbers;
                 return error.WeightsBroken;
             }
-            o.weight.packed_rows.bytes = to;
+            if (!whole) continue;
+            const wa = l.params[o.a].w;
+            const wb = l.params[o.b].w;
+            finder.find(room[0 .. o.out * o.in], o.out, o.in, a.rank, random.keyOf(l.want.seed, &.{ 0x57a7, i, m }), wa, wb);
+            const by: F = @floatCast(1 / @sqrt(a.scale()));
+            for (wa) |*v| v.* *= by;
+            for (wb) |*v| v.* *= by;
+            // The result is written as what was learned beyond this.
+            const a0 = try l.memory.take(F, wa.len);
+            const b0 = try l.memory.take(F, wb.len);
+            @memcpy(a0, wa);
+            for (b0, wb) |*v, w| v.* = -w;
+            const low = &(try l.memory.take(matrixes.Low(F), 1))[0];
+            low.* = .{ .a = a0, .b = b0, .rank = a.rank, .cols = o.in, .scale = l.model.scale };
+            o.start = low;
+            // A direction that is not there can still learn, as in LoRA.
+            for (0..a.rank) |k| if (M.sumProduct(wa[k * o.in ..][0..o.in], wa[k * o.in ..][0..o.in]) == 0) {
+                const top = 1 / @sqrt(@as(f64, @floatFromInt(o.in)));
+                for (wa[k * o.in ..][0..o.in], 0..) |*v, at| v.* = @floatCast((random.unit(random.keyOf(l.want.seed, &.{ 0x10ad, i, m, k }), at) * 2 - 1) * top);
+            };
+            if (a.kind == .loftq) continue;
+            if (o.weight == .packed_rows) {
+                o.source.?.more = low;
+                o.weight.packed_rows.bytes = &.{};
+            } else o.weight.plain.more = low;
         };
+        return true;
     }
+    const Row = struct {
+        from: matrixes.Rows(F),
+        cols: usize,
+        small: bool,
+        what: @FieldType(Adapter, "kind"),
+        to: []F,
+        lengths: []F,
+        bad: *std.atomic.Value(bool),
+        pub fn run(s: *const Row, row: usize) void {
+            var total: f64 = 0;
+            var at: usize = 0;
+            while (at < s.cols) : (at += 256) {
+                var x: [256]F = undefined;
+                var small: [256]F = undefined;
+                const n = @min(256, s.cols - at);
+                const got = s.from.part(row, at, x[0..n]);
+                for (x[0..n], got) |*o, y| o.* = y;
+                if (s.small and s.what != .pissa) {
+                    var bytes: [256 / 32 * 18]u8 = undefined;
+                    const part = bytes[0 .. n / 32 * 18];
+                    quantize.encodeRow(.q4_0, x[0..n], part, null, null) catch return s.bad.store(true, .release);
+                    model.unpackRow(.q4_0, part, small[0..n]);
+                    for (x[0..n], small[0..n]) |*o, y| o.* = if (s.what == .loftq) o.* - y else y;
+                }
+                for (x[0..n]) |v| total += @as(f64, v) * v;
+                if (s.lengths.len == 0) @memcpy(s.to[row * s.cols + at ..][0..n], x[0..n]);
+            }
+            if (!std.math.isFinite(total)) s.bad.store(true, .release);
+            if (s.lengths.len > 0) s.lengths[row] = @floatCast(@max(@sqrt(total), 1e-12));
+        }
+    };
     pub const not_numbers = "a weight holds something that is not a number";
+
+    const Half = struct {
+        from: matrixes.Rows(F),
+        cols: usize,
+        to: []u16,
+        pub fn run(s: *const Half, row: usize) void {
+            var at: usize = 0;
+            while (at < s.cols) : (at += 256) {
+                var x: [256]F = undefined;
+                const n = @min(256, s.cols - at);
+                for (s.to[row * s.cols + at ..][0..n], s.from.part(row, at, x[0..n])) |*o, v| o.* = files.brain(v);
+            }
+        }
+    };
 
     fn layer(l: *Loaded, x: *model.Layer(F), i: usize) Error!void {
         x.* = .{};
@@ -255,19 +536,31 @@ pub const Loaded = struct {
             o.* = .{ .out = size[0], .in = size[1] };
             o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, if (l.want.four_bits) &o.source else null);
             const bias = name(&b, "model.layers.{d}.{s}.{t}.bias", .{ i, part, m });
-            if (l.weights.find(bias) != null) {
+            if (l.weights.has(bias)) {
                 const v = try l.vector(bias, size[0]);
                 o.bias = v.gain;
                 o.bias_param = v.param;
             }
-            if (l.want.adapter) |a| if (a.modules.contains(m)) {
-                o.a = try l.param(name(&b, "base_model.model.model.layers.{d}.{s}.{t}.lora_A.weight", .{ i, part, m }), a.rank, size[1]);
+            const a_name = name(&b, "base_model.model.model.layers.{d}.{s}.{t}.lora_A.weight", .{ i, part, m });
+            if (l.want.adapter) |a| if (if (l.want.earlier) |e| e.weights.has(a_name) else a.modules.contains(m)) {
+                o.a = try l.param(a_name, a.rank, size[1]);
                 const p = &l.params[o.a];
-                const key = random.keyOf(l.want.seed, &.{ 0x10ad, i, @intFromEnum(m) });
+                const key = random.keyOf(l.want.seed, &.{ 0x10ad, i, @backingInt(m) });
                 const top = 1 / @sqrt(@as(f64, @floatFromInt(size[1])));
-                for (p.w, 0..) |*w, at| w.* = @floatCast((random.unit(key, at) * 2 - 1) * top);
+                if (l.want.earlier == null) for (p.w, 0..) |*w, at| {
+                    w.* = @floatCast((random.unit(key, at) * 2 - 1) * top);
+                };
                 o.b = try l.param(name(&b, "base_model.model.model.layers.{d}.{s}.{t}.lora_B.weight", .{ i, part, m }), size[0], a.rank);
                 l.params[o.b].group = .second_factor;
+                if (a.kind == .dora) {
+                    o.length = try l.param(name(&b, "base_model.model.model.layers.{d}.{s}.{t}.lora_magnitude_vector", .{ i, part, m }), 1, size[0]);
+                    l.params[o.length].decay = false;
+                    o.now = try l.memory.take(F, size[0]);
+                }
+                if (l.want.earlier) |e| for ([_]u32{ o.a, o.b, o.length }) |at| if (at != model.no_param) {
+                    const q = &l.params[at];
+                    l.pool.each(q.rows, &Copy{ .from = try l.view(&e.weights, q.name, q.rows, q.cols, if (at == o.length) 1 else 2), .cols = q.cols, .to = q.w });
+                };
             };
         }
         x.first = try l.norm(name(&b, "model.layers.{d}.input_layernorm.weight", .{i}), s.width);
@@ -283,15 +576,32 @@ pub const Loaded = struct {
         l.why = std.fmt.bufPrint(&l.why_room, f, .{which}) catch which;
         return e;
     }
-    fn view(l: *Loaded, which: []const u8, rows: usize, cols: usize) Error!safetensors.TensorView {
-        const v = l.weights.find(which) orelse return l.blame("the weight {s} is missing", which, error.WeightMissing);
-        const i = v.info;
-        const right = if (rows == 1) i.n_dims == 1 and i.shape[0] == cols else i.n_dims == 2 and i.shape[0] == rows and i.shape[1] == cols;
-        if (!right) return l.blame("the weight {s} has another size than config.json says", which, error.WeightShape);
-        switch (i.dtype) {
-            .f32, .bf16, .f16 => return v,
-            else => return l.blame("the weight {s} is not made of 16 or 32 bit numbers", which, error.ModelUnsupported),
+    fn view(l: *Loaded, w: *const Weights, which: []const u8, rows: usize, cols: usize, dims: u8) Error!matrixes.Rows(F) {
+        const wrong = "the weight {s} has another size than the model says";
+        if (w.boxes(which)) |t| {
+            if (t.n_dims != dims or t.dims[0] != cols or dims == 2 and t.dims[1] != rows) return l.blame(wrong, which, error.WeightShape);
+            const h = &w.header.?;
+            const s = &l.config.shape;
+            const turned = l.config.kind == .llama and (std.mem.endsWith(u8, which, "q_proj.weight") or std.mem.endsWith(u8, which, "k_proj.weight"));
+            // Mistral's files call themselves llama as well, and turn alike.
+            if (t.type != .f32 and t.type != .f16 and t.type != .bf16 and !t.type.quantized()) return l.blame("the weight {s} is stored in a way that cannot be read", which, error.ModelUnsupported);
+            return .{ .ptr = w.maps[0].bytes.ptr + @as(usize, @intCast(h.data + t.offset)), .stride = cols, .pairs = if (turned) s.head else 0, .type = t.type, .kind = switch (t.type) {
+                .f32 => .real,
+                .f16 => .f16,
+                .bf16 => .bf16,
+                else => .boxed,
+            } };
         }
+        const v = w.find(which) orelse return l.blame("the weight {s} is missing", which, error.WeightMissing);
+        const i = v.info;
+        const right = if (dims == 1) i.n_dims == 1 and i.shape[0] == cols else i.n_dims == 2 and i.shape[0] == rows and i.shape[1] == cols;
+        if (!right) return l.blame(wrong, which, error.WeightShape);
+        return .{ .ptr = v.data.ptr, .stride = cols, .kind = switch (i.dtype) {
+            .bf16 => .bf16,
+            .f16 => .f16,
+            .f32 => .real,
+            else => return l.blame("the weight {s} is not made of 16 or 32 bit numbers", which, error.ModelUnsupported),
+        } };
     }
     fn param(l: *Loaded, which: []const u8, rows: usize, cols: usize) Error!u32 {
         const text = try l.memory.take(u8, which.len);
@@ -301,33 +611,27 @@ pub const Loaded = struct {
         l.count += 1;
         return @intCast(l.count - 1);
     }
-    fn stored(v: safetensors.TensorView, cols: usize) matrixes.Rows(F) {
-        return .{ .ptr = v.data.ptr, .stride = cols, .kind = switch (v.info.dtype) {
-            .bf16 => .bf16,
-            .f16 => .f16,
-            else => .real,
-        } };
-    }
-
     fn matrix(l: *Loaded, which: []const u8, rows: usize, cols: usize, learns: bool, small: ?*?matrixes.Rows(F)) Error!model.Weight(F) {
-        const v = try l.view(which, rows, cols);
-        const from = stored(v, cols);
+        const from = try l.view(&l.weights, which, rows, cols, 2);
         if (learns) {
             var b: [160]u8 = undefined;
             // Whole weights in an adapter have its way of naming.
             const at = try l.param(if (l.want.adapter == null) which else name(&b, "base_model.model.{s}", .{which}), rows, cols);
-            l.pool.each(rows, &Copy{ .from = from, .cols = cols, .to = l.params[at].w });
+            const own = if (l.want.earlier) |e| try l.view(&e.weights, l.params[at].name, rows, cols, 2) else from;
+            l.pool.each(rows, &Copy{ .from = own, .cols = cols, .to = l.params[at].w });
             if (std.mem.eql(u8, which, "model.embed_tokens.weight")) l.params[at].group = .table;
             return .{ .param = at };
         }
         if (small) |source| if (cols % 32 == 0) {
             source.* = from;
+            // Already as it is wanted.
+            if (from.kind == .boxed and from.type == .q4_0 and from.pairs == 0) return .{ .packed_rows = .{ .type = .q4_0, .bytes = @alignCast(from.ptr[0 .. rows * (cols / 32 * 18)]) } };
             return .{ .packed_rows = .{ .type = .q4_0, .bytes = &.{} } };
         };
         return .{ .plain = from };
     }
     fn vector(l: *Loaded, which: []const u8, n: usize) Error!model.Norm(F) {
-        const from = stored(try l.view(which, 1, n), n);
+        const from = try l.view(&l.weights, which, 1, n, 1);
         if (l.want.adapter == null) {
             const at = try l.param(which, 1, n);
             l.params[at].decay = false;
@@ -352,6 +656,7 @@ pub const Loaded = struct {
         }
     };
     const matrixes = @import("matrix.sig");
+    const M = matrixes.Matrix(F);
 };
 
 /// Rows to 4 bits; false when there is something that is not a number.
@@ -432,6 +737,11 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
     const line: model.Line = .{ .tokens = &.{ 1, 5, 9, 3 }, .segments = &.{.{ .start = 0, .end = 4 }}, .targets = &.{ 5, 9, 3, -1 } };
     var losses: [4]f64 = undefined;
     const all: Want = .{ .adapter = null };
+    const never = struct {
+        fn stop(_: *anyopaque, _: usize, _: usize) bool {
+            return false;
+        }
+    }.stop;
     const lora: Adapter = .{ .rank = 4, .alpha = 8 };
     for (&losses, [_]Want{ all, .{ .adapter = lora }, .{ .adapter = lora, .four_bits = true }, all }, 0..) |*loss, want, i| {
         if (i == 0 or i == 3) {
@@ -464,6 +774,50 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
     try t.expect(losses[2] != losses[1]);
     try t.expectApproxEqAbs(losses[1], losses[2], 0.2);
     try t.expectEqual(losses[0], losses[3]);
+
+    // The other kinds: DoRA begins as LoRA in 4 bits, the starts mend it.
+    for ([_]@FieldType(Adapter, "kind"){ .dora, .loftq, .pissa }) |kind| {
+        S.one = .{};
+        defer S.one.close();
+        var a = lora;
+        a.kind = kind;
+        a.rank = 8;
+        try S.one.open(&S.memory, &S.pool, dir, .{ .adapter = a, .four_bits = true });
+        try t.expect(try S.one.begin(&S.one, never));
+        try S.one.here();
+        try S.one.model.prepare(&S.memory, 4, .on, true, false);
+        S.one.model.renew();
+        const loss = try S.one.model.loss(&line);
+        try t.expectEqual(loss, try S.one.model.train(&line, &.{ .scale = 1 }));
+        if (kind == .dora) try t.expectApproxEqAbs(losses[2], loss, 1e-5) else {
+            // Rounded weight and adapter together are nearer than it alone.
+            const x = &S.one.model.layers[0].linear[0];
+            const from = tensors[4].numbers;
+            var off: [2]f64 = @splat(0);
+            for (0..w) |row| {
+                var alone: [w]f32 = undefined;
+                var part: [18]u8 = undefined;
+                try quantize.encodeRow(.q4_0, from[row * w ..][0..w], &part, null, null);
+                model.unpackRow(.q4_0, &part, @as([]f32, &alone));
+                var both: [w]f32 = undefined;
+                model.unpackRow(.q4_0, x.weight.packed_rows.bytes[row * 18 ..][0..18], @as([]f32, &both));
+                for (0..a.rank) |r| @import("matrix.sig").Matrix(f32).add(&both, S.one.params[x.a].w[r * w ..][0..w], S.one.params[x.b].w[row * a.rank + r] * S.one.model.scale);
+                for (from[row * w ..][0..w], alone, both) |v, y, z| {
+                    off[0] += (v - y) * (v - y);
+                    off[1] += (v - z) * (v - z);
+                }
+            }
+            try t.expect(off[1] < 0.8 * off[0]);
+            for (S.one.model.layers[0].linear) |o| try t.expect(o.start != null);
+        }
+        for (S.one.model.params) |p| {
+            var moved: f64 = 0;
+            // B is still nothing there.
+            if (kind == .dora and std.mem.endsWith(u8, p.name, "lora_A.weight")) continue;
+            for (p.g) |g| moved += @abs(g);
+            try t.expect(moved > 0);
+        }
+    }
 
     // What is wrong has a name, and a list cannot lead elsewhere.
     for ([_][]const u8{ "{\"weight_map\":{\"x\":\"../a.safetensors\"}}", "{\"weight_map\":{\"x\":\"a.safetensors\"}}" }, [_]Error{ error.WeightsBroken, error.WeightMissing }) |index, want| {

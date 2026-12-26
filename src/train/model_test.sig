@@ -13,12 +13,18 @@ pub const Case = struct {
     bias: bool = false,
     full: bool = true,
     adapter: bool = false,
+    /// With the lengths of DoRA.
+    dora: bool = false,
     learn: model.Learn = .{ .scale = 1.0 / 7.0 },
     recompute: model.Recompute = .on,
     /// For the card: layers whose work it keeps.
     kept: usize = 1,
     /// And whose frozen matrices wait in RAM.
     away: usize = 0,
+    /// The inputs of the layers wait there too.
+    inputs_away: bool = false,
+    /// Learns the sum of the squares of the words' losses.
+    judged: bool = false,
     /// Frozen weights in 4 bits.
     small: bool = false,
     /// Longest line.
@@ -86,6 +92,10 @@ pub fn Build(comptime F: type) type {
                     if (c.adapter and !(i == 1 and k == 4)) {
                         x.a = try b.param("a", 3, size[1], 0.5, 0);
                         x.b = try b.param("b", size[0], 3, 0.5, 0);
+                        if (c.dora) {
+                            x.length = try b.param("length", 1, size[0], 0.4, 0.9);
+                            x.now = try b.memory.take(F, size[0]);
+                        }
                     }
                 }
                 inline for (.{ "first", "second", "q", "k" }, .{ s.width, s.width, s.head, s.head }) |name, n| {
@@ -94,6 +104,7 @@ pub fn Build(comptime F: type) type {
             }
             b.m.params = b.params[0..b.n];
             try b.m.prepare(&b.memory, c.most, c.recompute, true, c.learn.dropout > 0);
+            b.m.renew();
         }
     };
 }
@@ -101,7 +112,19 @@ pub const tokens = [_]u32{ 3, 7, 7, 1, 30, 22, 9, 4, 11, 2, 39, 0, 5, 6, 8, 3, 1
 const targets = [_]i32{ -1, 7, 1, -1, 22, 9, -1, 11, 2, -1, 0, 5, -1, 8, 3, 17, 21, -1 };
 pub const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 11 }, .{ .start = 11, .end = 18 } } };
 
-fn check(c: Case) !void {
+var squares: f64 = 0;
+fn weigh(_: *anyopaque, _: *const model.Line, losses: []const f64, pulls: []f64) void {
+    squares = 0;
+    for (losses, pulls) |x, *p| {
+        squares += x * x;
+        p.* = 2 * x;
+    }
+}
+pub const judge: model.Judge = .{ .context = @ptrCast(&squares), .weigh = weigh };
+
+fn check(what: Case) !void {
+    var c = what;
+    if (c.judged) c.learn.judge = judge;
     const S = struct {
         var b: Build(f64) = undefined;
     };
@@ -126,9 +149,11 @@ fn check(c: Case) !void {
             const old = p.w[at];
             const h = 1e-5;
             p.w[at] = old + h;
-            const up = try m.train(&line, &c.learn);
+            var up = try m.train(&line, &c.learn);
+            if (c.judged) up = squares;
             p.w[at] = old - h;
-            const down = try m.train(&line, &c.learn);
+            var down = try m.train(&line, &c.learn);
+            if (c.judged) down = squares;
             p.w[at] = old;
             const want = (up - down) / (2 * h) * c.learn.scale;
             if (@abs(want - g[at]) > 1e-8 + 1e-6 * @abs(want)) {
@@ -157,6 +182,12 @@ test "gradients: adapters with dropout and noise, frozen weights in 4 bits" {
     var s = base;
     s.qk_norm = true;
     for ([_]model.Recompute{ .on, .off }) |r| try check(.{ .shape = s, .full = false, .adapter = true, .small = true, .recompute = r, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } });
+}
+test "gradients: DoRA with dropout, in 4 bits" {
+    try check(.{ .shape = base, .full = false, .adapter = true, .dora = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } });
+}
+test "gradients: words weighed by their losses" {
+    try check(.{ .shape = base, .judged = true, .learn = .{ .scale = 1 } });
 }
 test "gradients: adapters beside trained weights" {
     try check(.{ .shape = base, .adapter = true });

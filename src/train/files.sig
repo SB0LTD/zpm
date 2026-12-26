@@ -8,6 +8,7 @@ const windows = builtin.os.tag == .windows;
 
 const Win = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) *anyopaque;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn GetFileSizeEx(*anyopaque, *i64) callconv(.winapi) c_int;
     extern "kernel32" fn CreateFileMappingW(*anyopaque, ?*anyopaque, u32, u32, u32, ?*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn MapViewOfFile(*anyopaque, u32, u32, u32, usize) callconv(.winapi) ?[*]const u8;
@@ -40,6 +41,27 @@ const Wide = struct {
 
 pub const Error = error{ FileMissing, FileUnreadable, FolderProblem, NotEnoughSpace } || db.Error;
 
+/// The last thing that did not work: what, the file, the system's number.
+pub var trouble: []const u8 = "";
+pub var trouble_error: anyerror = error.None;
+var trouble_room: [1000]u8 = undefined;
+fn failed(what: []const u8, path: []const u8, e: Error) Error {
+    const code = if (windows) Win.GetLastError() else 0;
+    const words = switch (code) {
+        2, 3 => " (it is not there)",
+        5 => " (not allowed)",
+        8, 14, 1450, 1455 => " (too little memory)",
+        32, 33 => " (another program uses it)",
+        39, 112 => " (the disk is full)",
+        1117, 23 => " (the disk could not read it)",
+        else => "",
+    };
+    const end = path[path.len - @min(path.len, 700) ..];
+    trouble_error = e;
+    trouble = std.fmt.bufPrint(&trouble_room, "{s} {s}: Windows error {d}{s}", .{ what, end, code, words }) catch what;
+    return e;
+}
+
 /// A whole file to read. Only pages that are looked at take memory, and the
 /// system may drop them again.
 pub const Map = struct {
@@ -49,14 +71,14 @@ pub const Map = struct {
         if (!windows) return error.UnsupportedPlatform;
         var wide: Wide = .{};
         const file = Win.CreateFileW(wide.of(path) orelse return error.FileMissing, 0x80000000, 7, null, 3, 0x80, null);
-        if (@intFromPtr(file) == Win.invalid) return error.FileMissing;
+        if (@intFromPtr(file) == Win.invalid) return failed("opening", path, error.FileMissing);
         defer _ = Win.CloseHandle(file);
         var size: i64 = 0;
-        if (Win.GetFileSizeEx(file, &size) == 0) return error.FileUnreadable;
+        if (Win.GetFileSizeEx(file, &size) == 0) return failed("measuring", path, error.FileUnreadable);
         if (size == 0) return .{};
-        const map = Win.CreateFileMappingW(file, null, 2, 0, 0, null) orelse return error.FileUnreadable;
+        const map = Win.CreateFileMappingW(file, null, 2, 0, 0, null) orelse return failed("mapping", path, error.FileUnreadable);
         defer _ = Win.CloseHandle(map);
-        const ptr = Win.MapViewOfFile(map, 4, 0, 0, 0) orelse return error.FileUnreadable;
+        const ptr = Win.MapViewOfFile(map, 4, 0, 0, 0) orelse return failed("mapping", path, error.FileUnreadable);
         return .{ .bytes = ptr[0..@intCast(size)] };
     }
     pub fn close(m: *Map) void {
@@ -91,7 +113,7 @@ fn list(path: []const u8, out: []Name) Error![]Name {
     const all = std.fmt.bufPrint(&b, "{s}/*", .{path}) catch return error.PathTooLong;
     var found: Win.Found = undefined;
     const h = Win.FindFirstFileW(wide.of(all) orelse return error.PathTooLong, &found);
-    if (@intFromPtr(h) == Win.invalid) return error.FolderProblem;
+    if (@intFromPtr(h) == Win.invalid) return failed("listing", path, error.FolderProblem);
     defer _ = Win.FindClose(h);
     var n: usize = 0;
     while (true) {
@@ -116,9 +138,9 @@ pub fn removeFolder(path: []const u8) Error!void {
     var wide: Wide = .{};
     for (try list(path, &names)) |*n| {
         if (n.folder) return error.FolderProblem;
-        if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return error.FileRemoveFailed;
+        if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
     }
-    if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return error.FileRemoveFailed;
+    if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return failed("deleting", path, error.FileRemoveFailed);
 }
 /// The steps of the checkpoints in a folder, lowest first.
 pub fn steps(path: []const u8, out: []u64) []u64 {
@@ -138,6 +160,27 @@ pub fn steps(path: []const u8, out: []u64) []u64 {
     return out[0..n];
 }
 
+/// A new file that is written from start to end.
+pub const Out = struct {
+    file: db.File,
+    path: []const u8,
+
+    /// `path` stays as it is until `close`.
+    pub fn make(path: []const u8) Error!Out {
+        return .{ .path = path, .file = db.File.createExclusive(path) catch |e| return failed("making", path, e) };
+    }
+    pub fn put(o: *Out, bytes: []const u8) Error!void {
+        o.file.appendAll(bytes) catch |e| return failed("writing", o.path, e);
+    }
+    /// All of it is on the disk.
+    pub fn end(o: *Out) Error!void {
+        o.file.sync() catch |e| return failed("writing", o.path, e);
+    }
+    pub fn close(o: *Out) void {
+        o.file.close();
+    }
+};
+
 /// A folder that is made under another name: `begin`, write into `path`,
 /// `finish`. What an earlier try left behind is removed first.
 pub const Folder = struct {
@@ -152,17 +195,17 @@ pub const Folder = struct {
         if (exists(s)) try removeFolder(s);
         // Room for the system and the studio's own files stays free.
         if (disk.freeSpace(disk.parent(real))) |free| if (free < need + (64 << 20)) return error.NotEnoughSpace;
-        if (!disk.makeFolder(s)) return error.FolderProblem;
+        if (!disk.makeFolder(s)) return failed("making", s, error.FolderProblem);
     }
     pub fn path(f: *const Folder) []const u8 {
         return f.buf[0..f.len];
     }
     pub fn file(f: *Folder, name: []const u8, bytes: []const u8) Error!void {
         var b: [4096]u8 = undefined;
-        var out = try db.File.createExclusive(try join(&b, f.path(), name));
+        var out = try Out.make(try join(&b, f.path(), name));
         defer out.close();
-        try out.appendAll(bytes);
-        try out.sync();
+        try out.put(bytes);
+        try out.end();
         f.bytes += bytes.len;
     }
     pub fn finish(f: *Folder) Error!void {
@@ -170,7 +213,7 @@ pub const Folder = struct {
         if (exists(f.real)) try removeFolder(f.real);
         var a: Wide = .{};
         var b: Wide = .{};
-        if (Win.MoveFileExW(a.of(f.path()) orelse return error.PathTooLong, b.of(f.real) orelse return error.PathTooLong, 8) == 0) return error.FileRenameFailed;
+        if (Win.MoveFileExW(a.of(f.path()) orelse return error.PathTooLong, b.of(f.real) orelse return error.PathTooLong, 8) == 0) return failed("naming", f.real, error.FileRenameFailed);
     }
     /// After an error: leaves nothing behind.
     pub fn drop(f: *Folder) void {
@@ -200,9 +243,12 @@ pub const Tensor = struct {
     dims: u8 = 2,
     bytes: []const u8 = "",
     numbers: []const f32 = &.{},
+    /// Not empty: comes after each `line` numbers, itself so many at a time.
+    beside: []const f32 = &.{},
+    line: usize = 0,
 
     pub fn size(t: *const Tensor) usize {
-        return if (t.numbers.len > 0) t.numbers.len * t.kind.size() else t.bytes.len;
+        return if (t.numbers.len > 0) (t.numbers.len + t.beside.len) * t.kind.size() else t.bytes.len;
     }
 };
 /// `header` is room for the names.
@@ -220,29 +266,41 @@ pub fn writeTensors(f: *Folder, name: []const u8, tensors: []const Tensor, heade
     while (w.end % 8 != 0) w.writeByte(' ') catch return error.PathTooLong;
     std.mem.writeInt(u64, header[0..8], w.end, .little);
     var b: [4096]u8 = undefined;
-    var out = try db.File.createExclusive(try join(&b, f.path(), name));
+    var out = try Out.make(try join(&b, f.path(), name));
     defer out.close();
-    try out.appendAll(header[0 .. 8 + w.end]);
+    try out.put(header[0 .. 8 + w.end]);
     for (tensors) |*t| {
         if (t.numbers.len == 0) {
-            try out.appendAll(t.bytes);
+            try out.put(t.bytes);
+        } else if (t.beside.len > 0) {
+            var room: [16 << 10]f32 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < t.numbers.len) : (i += t.line) for ([_][]const f32{ t.numbers, t.beside }) |x| for (x[i..][0..t.line]) |v| {
+                room[n] = v;
+                n += 1;
+                if (n < room.len) continue;
+                try out.put(std.mem.sliceAsBytes(&room));
+                n = 0;
+            };
+            try out.put(std.mem.sliceAsBytes(room[0..n]));
         } else if (t.kind == .F32) {
-            try out.appendAll(std.mem.sliceAsBytes(t.numbers));
+            try out.put(std.mem.sliceAsBytes(t.numbers));
         } else {
             var part: [16 << 10]u16 = undefined;
             var i: usize = 0;
             while (i < t.numbers.len) : (i += part.len) {
                 const n = @min(part.len, t.numbers.len - i);
                 for (part[0..n], t.numbers[i..][0..n]) |*o, x| o.* = if (t.kind == .F16) @bitCast(@as(f16, @floatCast(x))) else brain(x);
-                try out.appendAll(std.mem.sliceAsBytes(part[0..n]));
+                try out.put(std.mem.sliceAsBytes(part[0..n]));
             }
         }
     }
-    try out.sync();
+    try out.end();
     f.bytes += 8 + w.end + at;
 }
 /// To the nearest, ties to even.
-fn brain(x: f32) u16 {
+pub fn brain(x: f32) u16 {
     const b: u32 = @bitCast(x);
     if (x != x) return 0x7fc0;
     return @intCast((@as(u64, b) + 0x7fff + (b >> 16 & 1)) >> 16);
@@ -262,6 +320,8 @@ test "a folder appears when it is whole" {
     var m = try Map.open(try join(&b, dir, "x.safetensors"));
     try std.testing.expect(std.mem.endsWith(u8, m.bytes, "\x80\x3f\x00\xc0\xcd\x3dab"));
     m.close();
+    try std.testing.expectError(error.FileMissing, Map.open(dir ++ "/none"));
+    try std.testing.expectEqualStrings("opening " ++ dir ++ "/none: Windows error 2 (it is not there)", trouble);
     try removeFolder(dir);
     try std.testing.expect(!exists(dir));
 }
