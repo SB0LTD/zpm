@@ -1007,7 +1007,12 @@ pub const Room = struct {
                 if (by == .text) return r.member(of, r.str(by.text));
                 const i = try r.number(by);
                 if (of != .list and of != .text) return if (of == .undefined) .undefined else r.unknown("a part of", @tagName(of));
-                const s = try r.items(of);
+                if (of == .text) {
+                    const n_points: i64 = @intCast(points(r.str(of.text)));
+                    const k = if (i < 0) i + n_points else i;
+                    return if (k < 0 or k >= n_points) .undefined else .{ .text = r.signs(of.text, k, k + 1) };
+                }
+                const s = of.list;
                 const k = if (i < 0) i + s.len else i;
                 return if (k < 0 or k >= s.len) .undefined else r.values[s.at + @as(u32, @intCast(k))];
             },
@@ -1164,9 +1169,20 @@ pub const Room = struct {
         return .undefined;
     }
 
+    /// The signs `from` to `to` of a text that has as many.
+    fn signs(r: *const Room, t: Text, from: i64, to: i64) Text {
+        var at = t.at;
+        var start = at;
+        for (0..@intCast(to)) |i| {
+            if (i == from) start = at;
+            at += std.unicode.utf8ByteSequenceLength(r.bytes[at]) catch 1;
+        }
+        return .{ .at = start, .len = at - start };
+    }
     fn slice(r: *Room, n: *const Node) Error!Value {
         const of = try r.eval(n.a);
-        const s = try r.items(of);
+        // A text may be long: its signs are counted, not listed.
+        const s: Span = if (of == .text) .{ .len = @intCast(points(r.str(of.text))) } else try r.items(of);
         const count: i64 = s.len;
         const step = if (n.d == 0) 1 else try r.number(try r.eval(n.d));
         if (step == 0) return r.unknown("a slice with step", "0");
@@ -1180,10 +1196,7 @@ pub const Room = struct {
         const start = if (from == .none) (if (step > 0) 0 else count - 1) else ends(try r.number(from), count, if (step > 0) 0 else -1, if (step > 0) count else count - 1);
         const end = if (to == .none) (if (step > 0) count else -1) else ends(try r.number(to), count, if (step > 0) 0 else -1, if (step > 0) count else count - 1);
         if (of == .text and step == 1) {
-            if (start >= end) return .{ .text = .{} };
-            const a = r.values[s.at + @as(u32, @intCast(start))].text;
-            const b = r.values[s.at + @as(u32, @intCast(end - 1))].text;
-            return .{ .text = .{ .at = a.at, .len = b.at + b.len - a.at } };
+            return .{ .text = if (start >= end) .{} else r.signs(of.text, start, end) };
         }
         if (of == .text) return r.unknown("a text slice with a step", "");
         const out = r.values_n;
@@ -1519,10 +1532,7 @@ pub const Room = struct {
                 }
                 try r.add(t, "\"", 0);
             },
-            .int => |x| {
-                var b: [24]u8 = undefined;
-                try r.add(t, std.fmt.bufPrint(&b, "{d}", .{x}) catch unreachable, 0);
-            },
+            .int, .real => t.len += (try r.textOf(v)).len,
             .list => |s| {
                 try r.add(t, "[", 0);
                 for (0..s.len) |i| {
@@ -1623,6 +1633,7 @@ test "jinja: blocks, lines, loops, scopes, marks" {
     try expect("{% macro f(a, b='-') %}{{ a }}{{ b }}{% endmacro %}{{ f('x') + f('y', b='!') }}{{ [1,2]|length }}{{ messages|map(attribute='role')|join(',') }}", in, "x-y!2user,assistant");
     try expect("{% for m in messages[::-1] if m.role != 'user' %}{{ loop.length }}{{ m.role }}{% else %}none{% endfor %}{{ 'a' if tools else 'b' }}{{ {'k': [1, true, none]}|tojson }}", in, "1assistantb{\"k\": [1, true, null]}");
     try expect("{% for i in range(3) %}{% if i == 1 %}{% continue %}{% endif %}{{ i }}{{ '\\n' if not loop.last }}{% endfor %}", in, "0\n2");
+    try expect("{{ [0.5, -2]|tojson }}{{ messages[1].content[-2:] }}{{ messages[1].content[0] }}{{ messages[1].content[9] is defined }}", in, "[0.5, -2]okyFalse");
 }
 test "jinja: what it cannot do is an error with a name" {
     const S = struct {

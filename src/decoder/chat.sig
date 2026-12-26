@@ -1,0 +1,313 @@
+//! A conversation in the form its model was taught, made by the chat
+//! template that lies in the model's own file. This stands in the place of
+//! chat_encode for the engine server: same names, another way.
+//!
+//! What comes from outside, a message or the description of a tool, never
+//! turns into one of the model's special tokens: only the template's own
+//! text does.
+const std = @import("std");
+const protocol = @import("engine_protocol");
+const train = @import("train");
+const jinja = train.jinja;
+const Value = train.json.Value;
+
+pub const max_token_bytes = 512;
+/// The model's template and all that running it needs.
+pub const Dialect = *State;
+
+pub const State = struct {
+    /// As it stands in the model's file.
+    source: []const u8 = "",
+    bos: []const u8 = "",
+    eos: []const u8 = "",
+    /// A conversation begins with `bos`, whether the template says so or not.
+    begins: bool = false,
+    template: jinja.Template = undefined,
+    room: jinja.Room = undefined,
+    /// The template with what a request adds in front.
+    whole: []u8 = &.{},
+    whole_len: usize = 0,
+    slots: [protocol.max_messages]jinja.Message = undefined,
+    slot_count: usize = 0,
+    /// Texts whose escapes were taken out.
+    texts: []u8 = &.{},
+    text_len: usize = 0,
+    /// Why the last request could not be put into words.
+    why: [260]u8 = undefined,
+    why_len: usize = 0,
+
+    /// `memory` is cut into six rooms and stays.
+    pub fn open(s: *State, source: []const u8, memory: []u8) void {
+        s.source = source;
+        const part = memory.len / 6;
+        s.whole = memory[0..part];
+        s.texts = memory[part..][0..part];
+        s.room = .{ .bytes = memory[2 * part ..][0..part], .marks = memory[3 * part ..][0..part], .out = memory[4 * part ..][0..part], .out_marks = memory[5 * part ..][0..part] };
+    }
+    fn says(s: *const State, word: []const u8) bool {
+        return std.mem.indexOf(u8, s.source, word) != null;
+    }
+    pub fn thinks(s: *const State) bool {
+        return s.says("<think>");
+    }
+    pub fn usesTools(s: *const State) bool {
+        return s.says("tools");
+    }
+
+    // ── What goes in front of the template ──────────────────────────────
+
+    fn put(s: *State, text: []const u8) !void {
+        if (text.len > s.whole.len - s.whole_len) return error.TextTooLong;
+        @memcpy(s.whole[s.whole_len..][0..text.len], text);
+        s.whole_len += text.len;
+    }
+    fn print(s: *State, comptime format: []const u8, args: anytype) !void {
+        s.whole_len += (std.fmt.bufPrint(s.whole[s.whole_len..], format, args) catch return error.TextTooLong).len;
+    }
+    /// A text from outside, by its place in the list the template is given.
+    fn quote(s: *State, text: []const u8) !void {
+        const simple = text.len <= 32 and for (text) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') break false;
+        } else true;
+        if (simple) return s.print("'{s}'", .{text});
+        if (s.slot_count == s.slots.len) return error.TextTooLong;
+        s.slots[s.slot_count] = .{ .role = "", .content = text, .mark = 1 };
+        try s.print("sent[{d}].content", .{s.slot_count});
+        s.slot_count += 1;
+    }
+    fn unescape(s: *State, v: Value) ![]const u8 {
+        const t = v.text(s.texts[s.text_len..]) catch |err| return if (err == error.BadJson) error.BadTools else error.TextTooLong;
+        if (t.ptr == s.texts[s.text_len..].ptr) s.text_len += t.len;
+        return t;
+    }
+    fn json(s: *State, v: Value, depth: usize) !void {
+        if (depth > 40) return error.TextTooLong;
+        if (v.isObject()) {
+            try s.put("{");
+            var it = v.members();
+            while (it.next()) |m| {
+                try s.quote(try s.unescape(m.key));
+                try s.put(": ");
+                try s.json(m.value, depth + 1);
+                try s.put(", ");
+            }
+            return s.put("}");
+        }
+        if (v.isArray()) {
+            try s.put("[");
+            var it = v.items();
+            while (it.next()) |x| {
+                try s.json(x, depth + 1);
+                try s.put(", ");
+            }
+            return s.put("]");
+        }
+        if (v.isString()) return s.quote(try s.unescape(v));
+        if (!v.there() or std.mem.eql(u8, v.raw, "null")) return s.put("none");
+        const whole = v.int();
+        if (whole) |x| return s.print("{d}", .{x});
+        try s.put(v.raw);
+    }
+    fn calls(s: *State, raw: []const u8) !void {
+        const all = Value.parse(raw);
+        if (!all.isArray()) return error.BadCall;
+        try s.put(", 'tool_calls': [");
+        var it = all.items();
+        while (it.next()) |c| {
+            const f = c.get("function");
+            if (!f.isObject()) return error.BadCall;
+            try s.put("{'type': 'function', 'id': ");
+            try s.quote(if (c.get("id").isString()) try s.unescape(c.get("id")) else "");
+            try s.put(", 'function': {'name': ");
+            try s.quote(try s.unescape(f.get("name")));
+            try s.put(", 'arguments': ");
+            // Often they come as a text that holds the JSON.
+            var given = f.get("arguments");
+            if (given.isString()) {
+                const inner = try s.unescape(given);
+                const parsed = Value.parse(inner);
+                if (parsed.isObject()) {
+                    given = parsed;
+                } else {
+                    try s.quote(inner);
+                    try s.put("}}, ");
+                    continue;
+                }
+            }
+            if (given.there()) try s.json(given, 0) else try s.put("{}");
+            try s.put("}}, ");
+        }
+        try s.put("]");
+    }
+
+    fn run(s: *State, chat: Chat, fold: bool) !jinja.Room.Result {
+        s.whole_len = 0;
+        s.slot_count = 0;
+        s.text_len = 0;
+        if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking});
+        const plain = !fold and for (chat.messages) |m| {
+            if (m.tool_calls.len > 0 or m.tool_call_id.len > 0 or m.reasoning != null) break false;
+        } else true;
+        if (plain) {
+            for (chat.messages) |m| {
+                if (s.slot_count == s.slots.len) return error.TextTooLong;
+                s.slots[s.slot_count] = .{ .role = @tagName(m.role), .content = m.content, .mark = 1 };
+                s.slot_count += 1;
+            }
+            if (chat.tools.len > 0) try s.put("{%- set sent = messages -%}{%- set messages = messages[:");
+            if (chat.tools.len > 0) try s.print("{d}] -%}}", .{chat.messages.len});
+        } else {
+            try s.put("{%- set sent = messages -%}{%- set messages = [");
+            for (chat.messages, 0..) |m, i| {
+                if (fold and i == 0) continue;
+                try s.print("{{'role': '{s}', 'content': ", .{@tagName(m.role)});
+                if (fold and i == 1) {
+                    if (s.text_len + chat.messages[0].content.len + m.content.len + 2 > s.texts.len) return error.TextTooLong;
+                    const both = std.fmt.bufPrint(s.texts[s.text_len..], "{s}\n\n{s}", .{ chat.messages[0].content, m.content }) catch return error.TextTooLong;
+                    s.text_len += both.len;
+                    try s.quote(both);
+                } else try s.quote(m.content);
+                if (m.reasoning) |r| {
+                    try s.put(", 'reasoning_content': ");
+                    try s.quote(r);
+                }
+                if (m.tool_call_id.len > 0) {
+                    try s.put(", 'tool_call_id': ");
+                    try s.quote(m.tool_call_id);
+                }
+                if (m.tool_calls.len > 0) try s.calls(m.tool_calls);
+                try s.put("}, ");
+            }
+            try s.put("] -%}");
+        }
+        if (chat.tools.len > 0) {
+            const tools = Value.parse(chat.tools);
+            if (!tools.isArray()) return error.BadTools;
+            try s.put("{%- set tools = ");
+            try s.json(tools, 0);
+            try s.put(" -%}");
+        }
+        try s.put(s.source);
+        s.template.read(s.whole[0..s.whole_len]) catch |err| return s.failed(err, s.template.problem());
+        return s.room.render(&s.template, &.{ .messages = s.slots[0..s.slot_count], .ask = true, .bos = s.bos, .eos = s.eos }) catch |err| return s.failed(err, s.room.problem());
+    }
+    fn failed(s: *State, err: jinja.Error, detail: []const u8) jinja.Error {
+        const why = switch (err) {
+            error.TemplateRefused => std.fmt.bufPrint(&s.why, "the model's chat template refuses this conversation: {s}", .{detail}),
+            error.TextTooLong => std.fmt.bufPrint(&s.why, "the conversation or its tools are too large for the chat template", .{}),
+            else => std.fmt.bufPrint(&s.why, "the model's chat template uses something that is not known here: {s}", .{detail}),
+        } catch "the model's chat template does not work";
+        s.why_len = why.len;
+        return err;
+    }
+};
+/// Why a request was refused, in plain words.
+pub fn reason(s: Dialect, err: anyerror) []const u8 {
+    if (s.why_len > 0) return s.why[0..s.why_len];
+    return switch (err) {
+        error.TextTooLong => "the conversation or its tools are too large for the chat template",
+        error.CannotThink => "this model was not taught to think before it answers",
+        error.NoTools => "this model's chat template has no place for tools",
+        error.BadTools => "the tools are not a valid JSON list",
+        error.BadCall => "an earlier tool call is not valid JSON",
+        else => @errorName(err),
+    };
+}
+
+pub const Chat = struct {
+    dialect: Dialect,
+    messages: []const protocol.Message,
+    tools: []const u8 = "",
+    thinking: bool = true,
+    scratch: []u8,
+};
+
+pub fn render(chat: Chat, sink: anytype) !void {
+    const s = chat.dialect;
+    s.why_len = 0;
+    if (chat.thinking and !s.thinks()) return error.CannotThink;
+    if (chat.tools.len > 0 and !s.usesTools()) return error.NoTools;
+    const got = s.run(chat, false) catch |err| again: {
+        // Many models know no system message; its text then goes in front of
+        // the first question.
+        const m = chat.messages;
+        if (err != error.TemplateRefused or m.len < 2 or m[0].role != .system or m[1].role != .user) return err;
+        const why = s.why_len;
+        break :again s.run(chat, true) catch {
+            s.why_len = why;
+            return err;
+        };
+    };
+    if (s.begins and s.bos.len > 0 and !std.mem.startsWith(u8, got.text, s.bos)) try sink.literal(s.bos);
+    var at: usize = 0;
+    while (at < got.text.len) {
+        const mark = got.marks[at];
+        const end = std.mem.indexOfNonePos(u8, got.marks, at, &.{mark}) orelse got.text.len;
+        if (mark == 0) try sink.literal(got.text[at..end]) else try sink.data(got.text[at..end]);
+        at = end;
+    }
+    const open = std.mem.endsWith(u8, std.mem.trimEnd(u8, got.text, " \r\n"), "<think>");
+    if (chat.thinking and !open) try sink.literal("<think>\n");
+    if (!chat.thinking and open) try sink.literal("\n</think>\n\n");
+}
+
+/// What ends the thinking of a request that used its budget.
+pub fn thinkingEnd(dialect: Dialect) []const u8 {
+    return if (dialect.thinks()) "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n" else "";
+}
+/// Earlier answers go through the template again, so none is kept as tokens.
+pub fn answerKey(_: Dialect, _: protocol.Message, _: []u8) ?u64 {
+    return null;
+}
+pub fn answerStart(_: Dialect, _: bool) []const u8 {
+    return "";
+}
+
+pub const NoOwnTokens = struct {};
+
+/// Turns what `render` writes into tokens.
+pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
+    return struct {
+        const Self = @This();
+        codec: *Codec,
+        own: Own,
+        out: []u32,
+        count: usize = 0,
+        text: []u8,
+        text_len: usize = 0,
+
+        /// A message's text, or what else came from outside.
+        pub fn data(self: *Self, bytes: []const u8) !void {
+            if (bytes.len > self.text.len - self.text_len) return error.TextTooLong;
+            @memcpy(self.text[self.text_len..][0..bytes.len], bytes);
+            self.text_len += bytes.len;
+        }
+        /// The template's own words, where the added tokens stand for themselves.
+        pub fn literal(self: *Self, bytes: []const u8) !void {
+            var from: usize = 0;
+            var at: usize = 0;
+            while (at < bytes.len) {
+                const found = self.codec.addedAt(bytes[at..]) orelse {
+                    at += 1;
+                    continue;
+                };
+                try self.data(bytes[from..at]);
+                try self.tokens(&.{found.id});
+                at += found.text.len;
+                from = at;
+            }
+            try self.data(bytes[from..]);
+        }
+        pub fn tokens(self: *Self, ids: []const u32) !void {
+            try self.flush();
+            if (ids.len > self.out.len - self.count) return error.TokenCapacity;
+            @memcpy(self.out[self.count..][0..ids.len], ids);
+            self.count += ids.len;
+        }
+        pub fn flush(self: *Self) !void {
+            if (self.text_len == 0) return;
+            self.count += try self.codec.encode(self.text[0..self.text_len], self.out[self.count..]);
+            self.text_len = 0;
+        }
+    };
+}

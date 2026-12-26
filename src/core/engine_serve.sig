@@ -30,6 +30,9 @@
 //!                                          `first`: a new request begins
 //!            sees() bool                   with loadPicture: whether it can
 //!   Codec    encode, special, decode, size: see chat_encode.QwenCodec
+//!            chat                          optional: a module that takes
+//!                                          chat_encode's place; `reason` in it
+//!                                          says why a request was refused
 //!   Host     write(bytes) !void, nowNs() u64,
 //!            tryRead(out) !?usize          null: nothing there; 0: the end
 //!            waitRead(out) !usize
@@ -37,7 +40,7 @@
 //! Layer 0. The server is large and holds every buffer: keep it static.
 const std = @import("std");
 const protocol = @import("engine_protocol");
-const chat = @import("chat_encode");
+const usual_chat = @import("chat_encode");
 const sampling = @import("sampling");
 
 /// Given to a backend whose prompt pass is long.
@@ -58,16 +61,22 @@ pub const Chunk = struct { read: usize, token: u32 = 0 };
 /// one after them.
 pub const Step = struct { accepted: [2]u32 = undefined, count: usize = 0, next: u32 };
 
-pub const Info = struct {
-    model: []const u8,
-    context: usize,
-    load_ms: u64,
-    dialect: chat.Dialect,
-};
+pub const Info = InfoFor(usual_chat);
+pub fn InfoFor(comptime chat: type) type {
+    return struct {
+        model: []const u8,
+        context: usize,
+        load_ms: u64,
+        dialect: chat.Dialect,
+        thinking: bool = true,
+        tools: bool = true,
+    };
+}
 
 pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type, comptime max_context: usize, comptime max_vocabulary: usize) type {
     return struct {
         const Self = @This();
+        const chat = if (@hasDecl(Codec, "chat")) Codec.chat else usual_chat;
         const max_spans = 512;
         const ends_thinking = @hasDecl(Backend, "ends_thinking") and Backend.ends_thinking;
         /// An answer in the prompt, as the model wrote it.
@@ -76,7 +85,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         backend: *Backend,
         codec: *Codec,
         host: *Host,
-        info: Info,
+        info: InfoFor(chat),
         ends: [2]?u32,
         /// Closes the thinking of a request that used its budget.
         closing: [128]u32,
@@ -114,7 +123,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         pictures: [protocol.max_pictures][2]u32,
 
         /// The backend must be loaded and its state empty.
-        pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: Info) !void {
+        pub fn init(self: *Self, backend: *Backend, codec: *Codec, host: *Host, info: InfoFor(chat)) !void {
             if (info.context == 0 or info.context > max_context) return error.ContextTooLong;
             self.backend = backend;
             self.codec = codec;
@@ -141,7 +150,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
-                .features = .{ .cancel = true, .sampling = true, .thinking = true, .tools = true, .vision = self.sees(), .thinking_budget = ends_thinking, .presence_penalty = true },
+                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true },
             } });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
@@ -231,7 +240,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             if (!try self.loadPictures(request)) return;
             const count = self.encode(request) catch |err| {
                 const full = err == error.TokenCapacity;
-                return self.fail(id, if (full) protocol.code.context_full else protocol.code.bad_request, if (full) "the conversation does not fit the context" else @errorName(err));
+                return self.fail(id, if (full) protocol.code.context_full else protocol.code.bad_request, if (full) "the conversation does not fit the context" else if (@hasDecl(chat, "reason")) chat.reason(self.info.dialect, err) else @errorName(err));
             };
             var message: [160]u8 = undefined;
             if (count >= self.info.context) return self.fail(id, protocol.code.context_full, std.fmt.bufPrint(&message, "the conversation takes {d} tokens and the context holds {d}", .{ count, self.info.context }) catch unreachable);
