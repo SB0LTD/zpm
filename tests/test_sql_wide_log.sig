@@ -64,9 +64,9 @@ const narrow_workload = [_][]const u8{
 /// sequences take their OIDs before their table's (PostgreSQL's order), so
 /// s1.ser's records carry other OID values in the same bytes. Round 22:
 /// p's ALTERs also log its row type's history (row_history), and a rewrite
-/// its file number; every other record is unchanged.
-const narrow_hash: u64 = 0xe425ed7d4ee5db52;
-const narrow_bytes: usize = 3119;
+/// its file number (relation_state); every other record is unchanged.
+const narrow_hash: u64 = 0x2b886ba0e657f404;
+const narrow_bytes: usize = 3125;
 
 var narrow_primary: Narrow = .{};
 var narrow_replica: Narrow = .{};
