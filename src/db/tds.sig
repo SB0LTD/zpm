@@ -485,8 +485,8 @@ pub fn Session(comptime DB: type) type {
                 if (comptime !@hasDecl(DB, "bindAuthenticatedRole")) return .failed else {
                     db.bindAuthenticatedRole(lookup.verifier.identity()) catch |err| return switch (err) {
                         error.RoleCannotLogin => .cannot_login,
-                        error.TooManyConnectionsForRole => .too_many,
-                        error.InsufficientPrivilege => .no_connect,
+                        error.TooManyConnectionsForRole, error.TooManyConnectionsForDatabase => .too_many,
+                        error.InsufficientPrivilege, error.DatabaseConnectionsDisabled => .no_connect,
                         else => .failed,
                     };
                     if (comptime @hasDecl(DB, "finalizePostgresLogin")) db.finalizePostgresLogin();

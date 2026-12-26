@@ -1944,7 +1944,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // verified: SASLFinal, AuthenticationOk, then the FATAL
                 // (NOLOGIN 28000, CONNECTION LIMIT 53300, no CONNECT 42501).
                 if (startup_request.bind_role and scram_final != null and (err == error.RoleCannotLogin or
-                    err == error.TooManyConnectionsForRole or err == error.InsufficientPrivilege))
+                    err == error.TooManyConnectionsForRole or err == error.InsufficientPrivilege or databaseRefusal(err)))
                 {
                     const p = try w.begin('R');
                     try w.u32be(12);
@@ -1955,7 +1955,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     w.end(ok);
                     if (err == error.InsufficientPrivilege) {
                         try connectDenied(w, startup_request.database);
-                    } else try roleRefused(w, err, startup_request.user);
+                    } else try roleRefused(w, err, if (databaseRefusal(err)) startup_request.database else startup_request.user);
                     return false;
                 }
                 // A refused startup setting is reported after authentication,
@@ -2041,7 +2041,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
                         db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
                             if (err != error.InsufficientPrivilege and err != error.RoleCannotLogin and
-                                err != error.TooManyConnectionsForRole) return err;
+                                err != error.TooManyConnectionsForRole and !databaseRefusal(err)) return err;
                             // Authenticated, but refused by InitPostgres:
                             // AuthenticationOk, then the FATAL (NOLOGIN 28000,
                             // CONNECTION LIMIT 53300, no CONNECT 42501).
@@ -2052,10 +2052,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             const ok = try w.begin('R');
                             try w.u32be(0);
                             w.end(ok);
+                            const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
                             if (err == error.InsufficientPrivilege) {
-                                const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
                                 try connectDenied(w, name);
-                            } else try roleRefused(w, err, auth.verifier.identity());
+                            } else if (databaseRefusal(err)) try roleRefused(w, err, name) else try roleRefused(w, err, auth.verifier.identity());
                             auth.state = .failed;
                             return true;
                         };
@@ -4662,6 +4662,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .alter_operator => "ALTER OPERATOR",
                 .drop_language => "DROP LANGUAGE",
                 .drop_database => "DROP DATABASE",
+                .alter_database => "ALTER DATABASE",
         .drop_access_method => "DROP ACCESS METHOD",
                 .create_access_method => "CREATE ACCESS METHOD",
                 .create_event_trigger => "CREATE EVENT TRIGGER",
@@ -4968,9 +4969,20 @@ fn connectDenied(w: *Writer, database: []const u8) !void {
 }
 
 /// InitializeSessionUserId's refusals of an authenticated role.
+/// CheckMyDatabase's refusals that name the database.
+fn databaseRefusal(err: anyerror) bool {
+    return err == error.DatabaseConnectionsDisabled or err == error.TooManyConnectionsForDatabase;
+}
+
 fn roleRefused(w: *Writer, err: anyerror, role: []const u8) !void {
     var message: [160]u8 = undefined;
     const name = role[0..@min(role.len, 64)];
+    if (err == error.DatabaseConnectionsDisabled) {
+        return fatal(w, "55000", std.fmt.bufPrint(&message, "database \"{s}\" is not currently accepting connections", .{name}) catch "database is not currently accepting connections");
+    }
+    if (err == error.TooManyConnectionsForDatabase) {
+        return fatal(w, "53300", std.fmt.bufPrint(&message, "too many connections for database \"{s}\"", .{name}) catch "too many connections for database");
+    }
     if (err == error.RoleCannotLogin) {
         return fatal(w, "28000", std.fmt.bufPrint(&message, "role \"{s}\" is not permitted to log in", .{name}) catch "role is not permitted to log in");
     }

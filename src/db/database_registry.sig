@@ -164,12 +164,31 @@ pub fn Registry(comptime Store: type, comptime name_capacity: usize) type {
             };
         }
 
+        /// ALTER DATABASE's names and owners, after the engine committed
+        /// them (it checked that the name is free). During one update two
+        /// entries may hold one name: `unique` tells when all are done.
+        pub fn describe(self: *Self, id: Id, name: []const u8, owner: u32) Error!void {
+            if (name.len == 0 or name.len > name_capacity) return error.InvalidDatabaseName;
+            if (owner == 0) return error.InvalidDatabaseIdentity;
+            const entry = try self.get(id, .ready);
+            entry.owner = owner;
+            entry.name_len = name.len;
+            std.mem.copyForwards(u8, entry.name[0..name.len], name);
+        }
+
+        pub fn unique(self: *const Self) bool {
+            for (self.entries, 0..) |*entry, index| {
+                if (entry.state != .empty and self.find(entry.name[0..entry.name_len]).? != index) return false;
+            }
+            return true;
+        }
+
         pub fn lookup(self: *const Self, name: []const u8) ?Metadata {
             return self.metadataAt(self.find(name) orelse return null);
         }
 
         /// Caller holds the registry guard for the duration of this borrow.
-        pub fn readyStoreAt(self: *const Self, index: usize) ?*const Store {
+        pub fn readyStoreAt(self: *const Self, index: usize) ?*Store {
             if (index >= self.entries.len or self.entries[index].state != .ready) return null;
             return self.entries[index].store;
         }

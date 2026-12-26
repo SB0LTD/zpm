@@ -134,13 +134,14 @@ pub const DatabaseCatalogRow = struct {
     name: []const u8,
     is_template: bool = false,
     allow_connections: bool = true,
+    /// Other sessions using it (0 for the statement's own database).
+    clients: u32 = 0,
     /// With use_session_database_name and session_rows: this row is the
     /// store's own database, listed under the session's database name.
     session: bool = false,
 };
 pub const DatabaseCatalogProvider = struct {
     context: ?*const anyopaque = null,
-    capacity: usize,
     row: *const fn (?*const anyopaque, usize) ?DatabaseCatalogRow,
     /// A single-store listener may admit aliases for its only database.
     use_session_database_name: bool = false,
@@ -150,6 +151,16 @@ pub const DatabaseCatalogProvider = struct {
     /// database is hidden behind it. Without it every row is the session's
     /// database (the provider's single-row form).
     session_rows: bool = false,
+    capacity: u16,
+    /// This store's own database (its row's oid). 0: the row whose name is
+    /// the session's database.
+    oid: u32 = 0,
+    /// The engine (a Database of the same type) that holds the database of
+    /// row `index`, null for this one, a free row or one still opening.
+    /// With it roles, memberships, role settings, tablespaces, database
+    /// attributes and database grants are the whole cluster's: a commit
+    /// that changes them goes through beginShared.
+    peer: ?*const fn (?*const anyopaque, usize) ?*anyopaque = null,
 };
 
 /// A pg_database entry as the session sees it: its name and whether it is
@@ -161,7 +172,7 @@ pub const DatabaseEntry = struct { row: DatabaseCatalogRow, name: []const u8, cu
 pub fn databaseEntry(provider: DatabaseCatalogProvider, index: usize, session_database: []const u8) ?DatabaseEntry {
     const row = provider.row(provider.context, index) orelse return null;
     if (!provider.use_session_database_name)
-        return .{ .row = row, .name = row.name, .current = types.same(row.name, session_database) };
+        return .{ .row = row, .name = row.name, .current = if (provider.oid != 0) row.oid == provider.oid else types.same(row.name, session_database) };
     if (row.session or !provider.session_rows) return .{ .row = row, .name = session_database, .current = true };
     if (types.same(row.name, session_database)) return null;
     return .{ .row = row, .name = row.name, .current = false };

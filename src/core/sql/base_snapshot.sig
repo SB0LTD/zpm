@@ -615,7 +615,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             };
             const Counts = struct { tables: u32 = 0, sequences: u32 = 0 };
 
-            const role_kinds = [_]objects.Kind{ .role, .member, .role_settings };
+            const role_kinds = [_]objects.Kind{ .role, .member, .role_settings, .database, .peer_database_acl, .shared_version };
             const early_kinds = [_]objects.Kind{ .schema_owner, .schema_acl_state, .schema_acl, .fdw, .server, .publication, .publication_schema, .extension, .database_acl, .builtin_routine_acl, .default_acl, .routine_default_acl, .large_object_default_acl };
             const type_kinds = [_]objects.Kind{ .collation, .enum_type, .domain, .domain_constraint, .composite_type, .type_acl };
             const late_kinds = [_]objects.Kind{ .relation, .acl, .column_acl, .policy, .statistics, .publication_table, .sequence_acl, .large_object, .large_object_acl };
