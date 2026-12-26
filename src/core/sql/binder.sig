@@ -15779,6 +15779,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // A constant is located at its token (exprLocation).
                 .int_literal, .decimal_literal, .text_literal => frameStart(context, id),
                 .bool_literal => if (n.text.len != 0) n.text.start else null,
+                // A whole-row reference is located at its name.
+                .row_constructor => if (n.star and n.name.len != 0) identStart(n.name) else null,
                 else => null,
             };
         }
@@ -24203,10 +24205,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (path_ty != .jsonpath and !value.stringType(path_ty)) {
                 // transformJsonValueExpr's 42804 at the path.
                 const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
-                // A whole-row Var is located at its name (round 11 json).
-                const path_node = context.node(column.a);
-                const whole_row: ?usize = if (path_node.kind == .row_constructor and path_node.star and path_node.name.len != 0) identStart(path_node.name) else null;
-                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a) orelse whole_row) |at| builder.position(at) else builder).raise();
+                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a)) |at| builder.position(at) else builder).raise();
             }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
