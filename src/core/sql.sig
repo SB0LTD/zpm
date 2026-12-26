@@ -116,6 +116,7 @@ const catalog_module = @import("sql/catalog.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
 const system_views = @import("sql/system_views.sig");
+const base_typmod = @import("sql/base_typmod.sig");
 const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
@@ -2120,7 +2121,7 @@ pub fn Database(comptime config: Config) type {
                 if (column == S.expression_key or column >= parent.column_count) return true;
                 const data_type = partition.key_types[position];
                 if (data_type == .text or data_type == .varchar) {
-                    if (partition.collations[position] != 0 or parent.columns[column].collation != 0) return true;
+                    if (partition.collations[position] != 0 or parent.columns[column].collationOid() != 0) return true;
                 }
                 limits[position] = pruneLimit(scope, parent.columns[column].name.slice(), data_type);
                 if (limits[position].exact()) |cell| key[position] = cell else exact = false;
@@ -5654,7 +5655,7 @@ pub fn Database(comptime config: Config) type {
             } else if (comptime S.integral_enabled) {
                 try self.rebindCopyBanks(source);
                 for (self.tables[0..], source.tables[0..]) |*dst, *src| {
-                    if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) else S.releaseTypedRows(dst);
+                    if (src.live) try S.prepareTypedRows(dst, src.columns[0..src.column_count], S.DefinitionSize.of(src)) else S.releaseTypedRows(dst);
                 }
             } else for (self.tables[0..], source.tables[0..]) |*dst, *src| {
                 if (src.live and !copyBankFits(dst, src)) return error.WorkspaceCapacity;
@@ -5687,7 +5688,7 @@ pub fn Database(comptime config: Config) type {
             for (self.tables[0..], source.tables[0..]) |*dst, *src| {
                 if (!src.live) continue;
                 S.planBank(dst, .{ .rows = src.rows.len, .versions = src.versions.len, .runs = src.index_count });
-                S.prepareTypedRows(dst, src.columns[0..src.column_count], src.query.len) catch |err| {
+                S.prepareTypedRows(dst, src.columns[0..src.column_count], S.DefinitionSize.of(src)) catch |err| {
                     for (self.tables[0..]) |*table| S.releaseTypedRows(table);
                     return err;
                 };
@@ -5700,7 +5701,7 @@ pub fn Database(comptime config: Config) type {
             for (self.tables[0..]) |*table| S.releaseDefinition(table);
             for (self.tables[0..], source.tables[0..]) |*dst, *src| {
                 if (!src.live) continue;
-                S.prepareDefinition(dst, src.column_count, src.query.len) catch |err| {
+                S.prepareDefinition(dst, S.DefinitionSize.of(src)) catch |err| {
                     for (self.tables[0..]) |*table| {
                         table.live = false;
                         S.releaseDefinition(table);
@@ -12111,7 +12112,7 @@ pub fn Database(comptime config: Config) type {
                     if (!used[old]) continue;
                     const position = std.mem.indexOfScalar(S.ColumnNumber, sources, @intCast(old)) orelse return false;
                     const name = &after.columns[position].name;
-                    if (!types.same(column.name.slice(), name.slice())) text = try B.renamedExpression(text.slice(), column.name.slice(), name.slice());
+                    if (!types.same(column.name.slice(), name.slice())) text = try B.renamedExpression(&self.session, text.slice(), column.name.slice(), name.slice());
                 }
                 if (out.len + text.len + 1 > config.text_bytes) return error.TextCapacity;
                 if (out.len != 0) {
@@ -15258,7 +15259,7 @@ pub fn Database(comptime config: Config) type {
             writer.writeAll(") ") catch return error.StatementTooComplex;
             writer.writeAll(create.of_rest.slice(source)) catch return error.StatementTooComplex;
             const text = buffer[0..writer.end];
-            var parsed = try P.parse(text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             if (parsed != .create_table) return error.Syntax;
             // transformColumnDefinition (cxt->ofType): no identity or
             // generated column in a typed table (0A000).
@@ -18229,7 +18230,7 @@ pub fn Database(comptime config: Config) type {
                 try writer.quoted(table.name.slice());
                 try writer.add(" CASCADE");
                 const statement_snap = self.routineSnapshot(slot, true);
-                var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
+                var parsed = try P.parseWithOptions(text[0..len], self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
                 try self.body(slot, text[0..len], &parsed, statement_snap, result, .{ .mode = .standard });
             }
         }
@@ -18271,7 +18272,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 try writer.add(" CASCADE");
                 const statement_snap = self.routineSnapshot(slot, true);
-                var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
+                var parsed = try P.parseWithOptions(text[0..len], self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
                 try self.body(slot, text[0..len], &parsed, statement_snap, result, .{ .mode = .standard });
             }
         }
@@ -21367,7 +21368,7 @@ pub fn Database(comptime config: Config) type {
             const statement_text = text[0..at];
             const result = self.routine_result orelse return error.UnsupportedStatement;
             const snap = self.routineSnapshot(slot, true);
-            var parsed = try P.parse(statement_text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(statement_text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             try self.body(slot, statement_text, &parsed, snap, result, .{ .mode = .standard });
         }
 
@@ -28489,6 +28490,7 @@ pub fn Database(comptime config: Config) type {
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
                 .domain_base_type => return self.domainBaseType(object, snap, out),
+                .base_type_modifier => return self.baseTypeModifier(object, sub, snap, out),
                 .text_search_catalog => {
                     const catalog = self.textSearchCatalog();
                     const bytes = std.mem.asBytes(&catalog);
@@ -28535,6 +28537,15 @@ pub fn Database(comptime config: Config) type {
             if (out.len < 4) return error.TextCapacity;
             std.mem.writeInt(u32, out[0..4], current, .little);
             return 4;
+        }
+
+        /// printTypmod for the base type `oid` (or its array type): what
+        /// its typmod_out function writes, `(n)` without one.
+        fn baseTypeModifier(self: *const Self, oid: u32, typmod: i32, snap: Snapshot, out: []u8) Error!?usize {
+            const index = self.catalog_objects.byOid(.base_type, oid, snap) orelse
+                (if (oid == 0) null else self.catalog_objects.byOid(.base_type, oid - 1, snap)) orelse return null;
+            const info = self.catalog_objects.items[index].baseInfo() orelse return null;
+            return try base_typmod.text(info.typmod_out, typmod, out);
         }
 
         /// An operator family or class, built-in or user: its access
@@ -33885,6 +33896,8 @@ pub fn Database(comptime config: Config) type {
             options: Cell = .null_value,
             /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
             storage: u8 = 0,
+            /// A user base type column's atttypmod (Column.userTypmod).
+            user_typmod: i32 = -1,
         };
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
@@ -33900,7 +33913,7 @@ pub fn Database(comptime config: Config) type {
             const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (types.userBaseType(types.typeOfData(data_type))) types.userBaseOid(data_type, typmod) else if (range_column) types.userRangeOid(data_type, typmod) else if (marked != 0) marked else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
                 @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
             else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column or typmod < -1) -1 else typmod;
+            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column or typmod < -1) metadata.user_typmod else typmod;
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{
@@ -34504,7 +34517,7 @@ pub fn Database(comptime config: Config) type {
                         .name = column.name.slice(),
                         .attnum = index + 1,
                         .data_type = column.data_type,
-                        .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
+                        .collation = if (column.collationOid() != 0) column.collationOid() else collation.typeCollation(types.typeOfData(column.data_type)),
                         .method = column_statistics.methodOf(types.typeOfData(column.data_type)),
                     };
                     if (table.relkind != 'p') try self.tableStatistics(&item, members[0..1], snapshot, view, sink);
@@ -35477,13 +35490,14 @@ pub fn Database(comptime config: Config) type {
                             .pg_attribute => {
                                 try attributeRow(sink, oid, column.name.slice(), column.data_type, column.typmod, attnum, .{
                                     .not_null = column.not_null,
+                                    .user_typmod = column.userTypmod(),
                                     .identity = identity,
                                     .generated = if (kind != .generated) 0 else if (column.virtual) 'v' else 's',
                                     .has_expression = has_expression,
                                     .local = attributeIsLocal(table, column),
                                     .inherited_count = self.inheritedColumnCount(table, column.name.slice(), snapshot),
                                     .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot, sink.valueBytes()) else .null_value,
-                                    .collation = column.collation,
+                                    .collation = column.collationOid(),
                                     .domain = column.domain,
                                     .options = try self.columnOptionsCell(oid, attnum),
                                     .storage = self.columnStorageSetting(oid, attnum),
@@ -35659,7 +35673,7 @@ pub fn Database(comptime config: Config) type {
         fn columnIndexKey(table: *const S.Table, column: S.ColumnNumber, explicit: ?u32) IndexKey {
             const definition = &table.columns[column];
             const default_collation = collation.typeCollation(types.typeOfData(definition.data_type));
-            const declared = if (definition.collation != 0) definition.collation else default_collation;
+            const declared = if (definition.collationOid() != 0) definition.collationOid() else default_collation;
             return .{ .data_type = definition.data_type, .typmod = definition.typmod, .collation = explicit orelse declared, .attribute = column };
         }
 
@@ -35788,11 +35802,11 @@ pub fn Database(comptime config: Config) type {
             self.writeIndexDefinition(scope, table, schema_name, entry, false, &writer);
             const definition: V.Cell = if (!writer.shortened) try E.textCell(writer.slice()) else wide: {
                 const region = sink.valueBytes() orelse return error.TextCapacity;
-                const available = region.available();
+                const available = region.hold();
                 var wide: CatalogTextWriter = .{ .out = available, .quote_all = scope.session.quote_all_identifiers };
                 self.writeIndexDefinition(scope, table, schema_name, entry, false, &wide);
+                region.settle(available, if (wide.shortened) 0 else wide.len);
                 if (wide.shortened) return error.WorkspaceCapacity;
-                region.used += wide.len;
                 break :wide .{ .text = V.Text.fromValueBytes(available[0..wide.len]) };
             };
             try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(entry.name), .null_value, definition });
@@ -36617,7 +36631,7 @@ pub fn Database(comptime config: Config) type {
                 var own_collation: u32 = 0;
                 if (column != S.expression_key) {
                     text.ident(table.columns[column].name.slice());
-                    own_collation = table.columns[column].collation;
+                    own_collation = table.columns[column].collationOid();
                 } else {
                     const source = parts.next() orelse "";
                     var buffer: [512]u8 = undefined;
@@ -38978,11 +38992,13 @@ pub fn Database(comptime config: Config) type {
             const sequence_oid_base = change_log.first_oid + self.oid_counter;
             self.oid_counter += @intCast(create.sequence_count);
             S.planCreate(table, &create.extras);
-            try S.prepareTypedRows(table, columns, create.extras.query.len);
+            try S.prepareTypedRows(table, columns, .{ .columns = columns.len, .text = create.extras.query.len, .constraints = create.constraint_count, .indexes = create.extras.index_count });
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
+            errdefer if (!table.live) S.forgetDefinition(table);
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
+            try VS.ownTexts(self, table);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
             self.syncHeapLayout(table.oid);
             _ = try self.compileKeyPrograms(index, snap, .{ .partition = .without });
@@ -39979,8 +39995,9 @@ pub fn Database(comptime config: Config) type {
                 if (!S.keysFit(source, created)) return if (S.oversizedKey(source, created)) |bytes| self.indexRowSize(created, bytes) else error.IndexCapacity;
             };
             S.planBank(copy, .{ .rows = source.rows.len, .versions = source.versions.len, .runs = alter.extras.index_count });
-            try S.prepareTypedRows(copy, alter.columns[0..alter.count], alter.extras.query.len);
+            try S.prepareTypedRows(copy, alter.columns[0..alter.count], .{ .columns = alter.count, .text = alter.extras.query.len, .constraints = alter.constraint_count, .indexes = alter.extras.index_count });
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
+            errdefer if (!copy.live) S.forgetDefinition(copy);
             copy.namespace = alter.namespace orelse source.namespace;
             if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
@@ -39991,6 +40008,7 @@ pub fn Database(comptime config: Config) type {
                 if (constraint.kind == .foreign and constraint.ref_oid == 0) constraint.ref_oid = copy.oid;
             }
             S.setExtras(copy, &alter.extras);
+            try VS.ownTexts(self, copy);
             // Expression elements bind against the new columns (ALTER
             // COLUMN TYPE re-binds them, wave 6) into each index's key
             // program before any tree is built.
@@ -40814,7 +40832,7 @@ pub fn Database(comptime config: Config) type {
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
             const text = self.tables[view].query.slice();
-            var parsed = try P.parse(text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             switch (parsed) {
                 .select, .query => {},
                 else => return error.UnsupportedStatement,
@@ -44684,7 +44702,7 @@ pub fn Database(comptime config: Config) type {
         /// Parses a COPY statement; a syntax error is described as gram.y
         /// does (and COPY TO's WHERE is refused there).
         fn parseCopy(self: *Self, source: []const u8) Error!A.Copy {
-            const parsed = P.parse(source, self.workspace.pool(), .standard) catch |err| {
+            const parsed = P.parseWithOptions(source, self.workspace.pool(), .{ .literal_limit = self.literalLimit() }) catch |err| {
                 if (err == error.Syntax) {
                     // gram.y refuses COPY (SELECT ... INTO ...) by name.
                     if (std.mem.indexOfScalar(u8, source, '(')) |open| if (copySelectInto(source[open + 1 ..]))
@@ -44809,7 +44827,7 @@ pub fn Database(comptime config: Config) type {
         /// rewriter (copyto.c, all 0A000): the rule actions replacing it,
         /// a utility action, and its RETURNING list.
         fn copyQueryRules(self: *Self, text: []const u8, snap: Snapshot) Error!void {
-            const parsed = P.parse(text, self.workspace.pool(), .standard) catch return;
+            const parsed = P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() }) catch return;
             var event: u8 = undefined;
             var returning = false;
             var schema: ?ast.Ident = null;
@@ -51034,7 +51052,7 @@ pub fn Database(comptime config: Config) type {
                 if (end - start > config.routine_bytes) return err;
                 @memcpy(buffer[0..prefix.len], prefix);
                 @memcpy(buffer[prefix.len..][0 .. end - start], source[start..end]);
-                _ = P.parse(buffer[0 .. prefix.len + end - start], pool, .standard) catch return err;
+                _ = P.parseWithOptions(buffer[0 .. prefix.len + end - start], pool, .{ .literal_limit = self.literalLimit() }) catch return err;
             };
         }
 
@@ -51066,7 +51084,7 @@ pub fn Database(comptime config: Config) type {
                 var routine: R.Statement = undefined;
                 return R.parse(text, self.workspace.pool(), &routine);
             }
-            _ = try P.parse(text, self.workspace.pool(), .standard);
+            _ = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
         }
 
         /// PL/pgSQL's exec_cast_value through pg_cast: a WITH FUNCTION cast
@@ -51894,7 +51912,7 @@ pub fn Database(comptime config: Config) type {
         /// CALL / DO itself counts until a COMMIT / ROLLBACK in it began a
         /// new transaction that has run nothing yet).
         noinline fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
-            const parsed = try P.parse(text, self.workspace.pool(), .standard);
+            const parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             const modes = switch (parsed) {
                 .control => |command| switch (command) {
                     .set_transaction => |modes| modes,
@@ -52054,7 +52072,7 @@ pub fn Database(comptime config: Config) type {
             // would fire.
             tx.fk_replica = self.replicationReplica();
             if (routineExplainText(text)) return self.routineExplain(slot, frame, text, snap, capture, read_only, staging, portal);
-            var parsed = try P.parse(text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             // SET [LOCAL] runs in a volatile routine (the routine's own SET
             // clauses restore at exit); other transaction control is 0A000.
             if (parsed == .control) switch (parsed.control) {
@@ -53614,7 +53632,7 @@ pub fn Database(comptime config: Config) type {
                     if (routine == .call) try self.sqlCallOutputs(definition, &routine.call, snap);
                     continue;
                 }
-                var parsed = P.parse(text, self.workspace.pool(), .standard) catch |err| {
+                var parsed = P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() }) catch |err| {
                     if (shift) |offset| {
                         const pool = self.workspace.pool();
                         if (pool.syntax_kind != .none) {
@@ -58724,7 +58742,7 @@ pub fn Database(comptime config: Config) type {
             var statements: R.Statements = .{ .source = action };
             while (try statements.next()) |span| {
                 const text = action[span.start..span.end];
-                _ = try P.parse(text, self.workspace.pool(), .standard);
+                _ = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
                 const pool = self.workspace.pool();
                 // OLD and NEW are not in a locking clause's reach
                 // (transformLockingClause's inFromCl test).
@@ -58768,7 +58786,7 @@ pub fn Database(comptime config: Config) type {
                 const text = action[span.start..span.end];
                 // A WITH list has columns of its own.
                 if (types.keyword(R.firstWordOf(text), "with")) continue;
-                const parsed_action = P.parse(text, self.workspace.pool(), .standard) catch continue;
+                const parsed_action = P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() }) catch continue;
                 if (parsed_action != .insert or parsed_action.insert.source != .values) continue;
                 const pool = self.workspace.pool();
                 // The RETURNING list and the ON CONFLICT clause read the
@@ -59880,7 +59898,7 @@ pub fn Database(comptime config: Config) type {
             try appendText(&text, &used, ".");
             try appendQuoted(&text, &used, table.name.slice());
             const query_text = text[0..used];
-            var parsed = try P.parse(query_text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(query_text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             const source = try expandRelations(self, &self.workspace, query_text, snap, &parsed, self.session.role, &self.session);
             if (parsed == .select) {
                 const top_query = parsed.select;
@@ -60267,6 +60285,7 @@ pub fn Database(comptime config: Config) type {
                 .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
                 .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
                 .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
+                .table_indexes => report.message("a table has more than {d} indexes besides its keys' (the table_indexes limit, a build option)", .{config.table_indexes}),
                 .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
                 .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
                 .windows => report.message("the statement has more than {d} window definitions, or a query block more than {d} window functions (the windows and block_windows limits, build options)", .{ config.windows, config.block_windows }),
@@ -62965,7 +62984,7 @@ pub fn Database(comptime config: Config) type {
             const snap = self.routine_snap;
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
-            var parsed = try P.parse(text, self.workspace.pool(), .standard);
+            var parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             switch (parsed) {
                 .select => {
                     const top = parsed.select;

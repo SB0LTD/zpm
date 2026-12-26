@@ -2142,6 +2142,20 @@ pub const ValueBytes = struct {
         self.used += out.len;
         return out;
     }
+
+    /// Half of what is left, held for a text whose writer evaluates values
+    /// of its own (deparsing a literal): those go above it. `settle` keeps
+    /// what was written and gives back the rest.
+    pub fn hold(self: *ValueBytes) []u8 {
+        const room = self.available();
+        const held = room[0 .. room.len - room.len / 2];
+        self.used += held.len;
+        return held;
+    }
+
+    pub fn settle(self: *ValueBytes, held: []const u8, written: usize) void {
+        self.used = @intFromPtr(held.ptr) - @intFromPtr(self.bytes.ptr) + written;
+    }
 };
 
 /// Budget for an ordered snapshot of the catalog's large-object ACLs.
@@ -2452,6 +2466,25 @@ pub fn Values(comptime config: Config) type {
             /// conislocal / convalidated of the NOT NULL constraint, packed
             /// into one byte (the column keeps its 128-byte size).
             not_null_state: NotNullState = .{},
+
+            /// A user base type column's atttypmod, which its type's
+            /// typmod_in made (`widget(42,13)`): `typmod` holds the type's
+            /// OID, and the type has no collation, so `collation` keeps the
+            /// modifier with this bit set (collation OIDs stay below it).
+            const user_typmod_bit: u32 = 1 << 31;
+
+            pub fn setUserTypmod(self: *Column, modifier: i32) void {
+                self.collation = if (modifier < 0) 0 else user_typmod_bit | @as(u32, @intCast(modifier));
+            }
+
+            pub fn userTypmod(self: *const Column) i32 {
+                return if (self.collation & user_typmod_bit != 0) @intCast(self.collation & ~user_typmod_bit) else -1;
+            }
+
+            /// The column's own collation (0: its type's default).
+            pub fn collationOid(self: *const Column) u32 {
+                return if (self.collation & user_typmod_bit != 0) 0 else self.collation;
+            }
         };
 
         pub const NotNullState = packed struct(u8) {
@@ -2827,6 +2860,8 @@ pub const Limit = enum(u8) {
     tables,
     /// Config.table_constraints: constraints of one table.
     table_constraints,
+    /// Config.table_indexes: secondary indexes of one table.
+    table_indexes,
     /// Config.statement_parameters: declared parameters of PREPARE.
     statement_parameters,
     /// Config.predicates: leaf predicates of one WHERE.

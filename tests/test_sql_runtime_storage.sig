@@ -27,7 +27,7 @@ const config: sql.Config = .{
     .tables = max_tables, .columns = max_columns, .rows_per_table = 2, .text_bytes = 16, .name_bytes = 32,
     .workspace_row_cells = 16, .integer_bits = 32, .work_rows = 256, .result_rows = 64, .tx_writes = 8192,
     .nulls_first_ascending = false, .expr_nodes = 8192, .expansion_bytes = 16384, .key_columns = 32, .view_dependencies = 64,
-    .table_indexes = 8, .external_indexes = 8,
+    .table_indexes = 24, .external_indexes = 24,
 };
 const Db = sql.Database(config);
 
@@ -324,6 +324,22 @@ fn body() !void {
     try run("CREATE UNIQUE INDEX big2_id_v ON big2 (id, v)");
     inserted = 0;
     while (inserted < 3000) : (inserted += 250) try run(try insertRows("big2", inserted + 1, 250));
+    // More than eight indexes on one table (sqljson_queryfuncs.out 1300):
+    // only that table holds storage and definition room for them.
+    const plain_definition = primary.definitionWords(slotIndex(&primary, "s8").?);
+    for (0..config.table_indexes) |index| {
+        var buffer: [96]u8 = undefined;
+        try run(try std.fmt.bufPrint(&buffer, "CREATE INDEX s9_{d} ON s9 ((v + {d}))", .{ index, index }));
+    }
+    try fails(&primary, "CREATE INDEX s9_more ON s9 (v)", error.IndexCapacity);
+    try check(std.mem.eql(u8, primary.messages.text(.message), "a table has more than 24 indexes besides its keys' (the table_indexes limit, a build option)"));
+    try run("INSERT INTO s9 VALUES (500, 77)");
+    try check(try scalar(&primary, "SELECT id FROM s9 WHERE v + 23 = 100") == 500);
+    try check(primary.indexConsistent("s9").? and primary.indexTreesValid("s9").?);
+    const one_index = primary.definitionWords(slotIndex(&primary, "big").?) - plain_definition;
+    const many_indexes = primary.definitionWords(slotIndex(&primary, "s9").?) - plain_definition;
+    try check(one_index != 0 and many_indexes > 20 * one_index and many_indexes < 28 * one_index);
+    report("definition of a table: {d} bytes, {d} more per index", .{ plain_definition * 8, one_index * 8 });
     try check(try scalar(&primary, "SELECT COUNT(*) FROM big") == 6000);
     try check(try scalar(&primary, "SELECT SUM(v) FROM big WHERE v = 300") == 300);
     try check(try scalar(&primary, "SELECT COUNT(*) FROM big2 WHERE v = 9") == 1);

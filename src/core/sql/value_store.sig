@@ -104,6 +104,22 @@ pub fn Store(comptime config: types.Config) type {
             return V.relocated(&cell, try keep(db, bytes));
         }
 
+        /// Moves a definition's long texts into the heap (their owner is
+        /// the table slot, which markValues visits): called when the
+        /// definition is installed, with nothing advancing the epoch while
+        /// the texts move.
+        pub fn ownTexts(db: anytype, table: *S.Table) Error!void {
+            const Own = struct {
+                fn text(target: @TypeOf(db), long: *V.Text) Error!void {
+                    const bytes = long.slice();
+                    if (target.value_heap.owns(bytes)) return;
+                    long.* = V.Text.fromValueBytes(try keep(target, bytes));
+                }
+            };
+            db.value_heap.advance();
+            try S.tableTexts(table, db, Own.text);
+        }
+
         /// ownedCell for several cells kept together: all of them survive a
         /// collection until the next epoch.
         pub fn ownCells(db: anytype, cells: []V.Cell) Error!void {
@@ -165,9 +181,15 @@ pub fn Store(comptime config: types.Config) type {
                     const kept = keep(self.db, bytes) catch |err| return if (err == error.ProgramLimitExceeded) err else error.WorkspaceCapacity;
                     value.* = V.relocated(value, kept);
                 }
+                fn text(self: @This(), long: *V.Text) Error!void {
+                    if (!self.source.value_heap.contains(long.slice().ptr)) return;
+                    const kept = keep(self.db, long.slice()) catch |err| return if (err == error.ProgramLimitExceeded) err else error.WorkspaceCapacity;
+                    long.* = V.Text.fromValueBytes(kept);
+                }
             };
             for (db.tables[0..]) |*table| {
                 if (!table.live) continue;
+                try S.tableTexts(table, Move{ .db = db, .source = source }, Move.text);
                 try S.moveKeptValues(table, Move{ .db = db, .source = source }, Move.cell);
                 var index: usize = 0;
                 while (index < table.version_high) : (index += 1) {

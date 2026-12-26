@@ -200,6 +200,46 @@ pub fn Storage(comptime config: types.Config) type {
             }
         };
 
+        /// Longest text of one definition part (a CHECK, DEFAULT or
+        /// generation expression, an index's expressions or predicate):
+        /// the change log's u16 length.
+        pub const definition_text_bytes: usize = 0xffff;
+
+        /// A definition text over `bytes`: inline up to Config.text_bytes,
+        /// past it a reference the engine moves to the value heap when the
+        /// definition is installed (Database.ownDefinition). `bytes` must
+        /// stay readable until then.
+        pub fn definitionText(bytes: []const u8) Error!V.Text {
+            if (bytes.len > definition_text_bytes) return error.ProgramLimitExceeded;
+            if (comptime config.text_bytes < @sizeOf(usize)) if (bytes.len > config.text_bytes) return error.TextCapacity;
+            return V.Text.fromValueBytes(bytes);
+        }
+
+        /// Visits every definition text kept outside its owner's inline
+        /// bytes (longer than Config.text_bytes).
+        pub fn longTexts(columns: []V.Column, constraints: []Constraint, indexes: []Index, context: anytype, comptime visit: fn (@TypeOf(context), *V.Text) Error!void) Error!void {
+            for (columns) |*column| if (column.expression.indirect()) try visit(context, &column.expression);
+            for (constraints) |*constraint| if (constraint.expression.indirect()) try visit(context, &constraint.expression);
+            for (indexes) |*index| {
+                if (index.expressions.indirect()) try visit(context, &index.expressions);
+                if (index.predicate.indirect()) try visit(context, &index.predicate);
+            }
+        }
+
+        /// longTexts of a table slot (one that holds no table has none).
+        pub fn tableTexts(table: *Table, context: anytype, comptime visit: fn (@TypeOf(context), *V.Text) Error!void) Error!void {
+            try longTexts(table.columns[0..@min(table.columns.len, table.column_count)], table.constraints[0..table.constraint_count], table.indexes[0..table.index_count], context, visit);
+        }
+
+        /// The slot holds no definition any more: its long texts are
+        /// garbage at the next value-heap collection.
+        pub fn forgetDefinition(table: *Table) void {
+            exclusive.require();
+            table.column_count = 0;
+            table.constraint_count = 0;
+            table.index_count = 0;
+        }
+
         pub fn presenceWords(rows:usize) Error!usize {
             return presenceWordsFor(rows, config.columns);
         }
@@ -3285,14 +3325,15 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             // A banked slot takes runs for indexes the definition adds.
             try ensureRuns(table, extras.index_count);
-            const block = try takeRedefinition(table, columns.len, extras.query.len);
+            const size: DefinitionSize = .{ .columns = columns.len, .text = extras.query.len, .constraints = constraints.len, .indexes = extras.index_count };
+            const block = try takeRedefinition(table, size);
             errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
-            installRedefinition(table, block, columns.len, extras.query.len);
+            installRedefinition(table, block, size);
             if (comptime dynamic_schema and integral_enabled) if (integralBank(table)) {
                 if (IntegralLayout.forColumns(columns, table.mixed_version_rows)) |layout| storeLayout(table, &layout);
             };
@@ -3315,14 +3356,15 @@ pub fn Storage(comptime config: types.Config) type {
             exclusive.require();
             // A banked slot takes runs for indexes the definition adds.
             try ensureRuns(table, extras.index_count);
-            const block = try takeRedefinition(table, columns.len, extras.query.len);
+            const size: DefinitionSize = .{ .columns = columns.len, .text = extras.query.len, .constraints = constraints.len, .indexes = extras.index_count };
+            const block = try takeRedefinition(table, size);
             errdefer if (comptime dynamic_schema) table.schema_arena.?.release(block);
             if (typedSlot(table)) {
                 try relayoutTypedInPlace(table, columns, sources, fills);
             } else for (table.versions[0..table.version_high], 0..) |*entry, version| {
                 if (entry.rowLink() != 0) relayoutVersion(table, table, version, sources, fills);
             }
-            installRedefinition(table, block, columns.len, extras.query.len);
+            installRedefinition(table, block, size);
             if (comptime dynamic_schema and integral_enabled) if (integralBank(table)) {
                 if (IntegralLayout.forColumns(columns, table.mixed_version_rows)) |layout| storeLayout(table, &layout);
             };
@@ -4412,10 +4454,26 @@ pub fn Storage(comptime config: types.Config) type {
         const definition_parts = .{ V.Column, OrderProof, IntegerBounds, Rollup, ScanCodec, ColumnSummary, ColumnNumber, V.Cell, bool } ++
             (if (integral_enabled) .{ usize, bool } else .{});
 
-        /// u64 words of the definition block of a table with `count`
-        /// columns: each part's entries plus room to align it.
-        pub fn definitionWords(count: usize, text: usize) usize {
-            var words: usize = (text + 7) / 8 + listWords();
+        /// Entries of a definition: its columns, the bytes of its view
+        /// text, its constraints and its indexes. A block holds exactly
+        /// these, so a table pays for the lists it has and not for
+        /// Config.table_constraints and table_indexes.
+        pub const DefinitionSize = struct {
+            columns: usize,
+            text: usize = 0,
+            constraints: usize = 0,
+            indexes: usize = 0,
+
+            pub fn of(table: *const Table) DefinitionSize {
+                return .{ .columns = table.column_count, .text = table.query.len, .constraints = table.constraint_count, .indexes = table.index_count };
+            }
+        };
+
+        /// u64 words of the definition block of a table of `size`: each
+        /// part's entries plus room to align it.
+        pub fn definitionWords(size: DefinitionSize) usize {
+            const count = size.columns;
+            var words: usize = (size.text + 7) / 8 + listWords(size.constraints, size.indexes);
             inline for (definition_parts) |T| {
                 words += (count * @sizeOf(T) + 7) / 8;
                 if (@alignOf(T) > 8) words += @alignOf(T) / 8;
@@ -4423,34 +4481,41 @@ pub fn Storage(comptime config: types.Config) type {
             return SchemaArena.rounded(words);
         }
 
-        /// Bytes of definition blocks per column and per table at most:
-        /// a set of tables with `columns` columns together takes no more
-        /// than tables x definitionFixedWords + columns x
-        /// definitionColumnBytes / 8 (+ one word per part and table).
+        /// Bytes of definition blocks per column and per table: a set of
+        /// tables with `columns` columns together takes no more than tables
+        /// x definitionFixedWords + columns x definitionColumnBytes / 8 (+
+        /// one word per part and table), as long as its tables have
+        /// planned_indexes indexes each on average.
         pub fn definitionColumnBytes() usize {
             var bytes: usize = 0;
             inline for (definition_parts) |T| bytes += @sizeOf(T);
             return bytes;
         }
 
-        /// Words of a table's constraint and index lists (full capacity).
-        fn listWords() usize {
-            var words: usize = (constraint_capacity * @sizeOf(Constraint) + 7) / 8 + (index_capacity * @sizeOf(Index) + 7) / 8;
+        /// Words of a table's constraint and index lists.
+        fn listWords(constraints: usize, indexes: usize) usize {
+            var words: usize = (constraints * @sizeOf(Constraint) + 7) / 8 + (indexes * @sizeOf(Index) + 7) / 8;
             if (@alignOf(Constraint) > 8) words += @alignOf(Constraint) / 8;
             if (@alignOf(Index) > 8) words += @alignOf(Index) / 8;
             return words;
         }
 
+        /// Indexes per table a schema memory plan counts on: a higher
+        /// Config.table_indexes lets single tables have more without
+        /// reserving them for every table.
+        const planned_indexes: usize = @min(index_capacity, 8);
+
         pub fn definitionFixedWords() usize {
-            var words: usize = SchemaArena.min_words + listWords() + 1;
+            var words: usize = SchemaArena.min_words + listWords(constraint_capacity, planned_indexes) + 1;
             inline for (definition_parts) |T| words += 1 + if (@alignOf(T) > 8) @alignOf(T) / 8 else 0;
             return words;
         }
 
         /// Points a table's columns and per-column state at `block`,
-        /// `count` entries each, all set to their empty values.
-        fn carveDefinition(table: *Table, block: []u64, count: usize, text: usize) void {
+        /// one entry per column each, all set to their empty values.
+        fn carveDefinition(table: *Table, block: []u64, size: DefinitionSize) void {
             exclusive.require();
+            const count = size.columns;
             var bytes: []u8 = mem.sliceAsBytes(block);
             table.columns = takeAligned(V.Column, &bytes, count);
             table.column_order = takeAligned(OrderProof, &bytes, count);
@@ -4458,8 +4523,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.rollups = takeAligned(Rollup, &bytes, count);
             table.scan_codec = takeAligned(ScanCodec, &bytes, count);
             table.summary.columns = takeAligned(ColumnSummary, &bytes, count);
-            table.constraints = takeAligned(Constraint, &bytes, constraint_capacity);
-            table.indexes = takeAligned(Index, &bytes, index_capacity);
+            table.constraints = takeAligned(Constraint, &bytes, size.constraints);
+            table.indexes = takeAligned(Index, &bytes, size.indexes);
             @memset(table.constraints, .{});
             @memset(table.indexes, .{});
             table.alter_parts = .{
@@ -4475,7 +4540,7 @@ pub fn Storage(comptime config: types.Config) type {
                 @memset(table.integral_layout.offsets, 0);
                 @memset(table.integral_layout.wide_columns, false);
             }
-            table.query = .{ .bytes = bytes[0..text] };
+            table.query = .{ .bytes = bytes[0..size.text] };
             @memset(table.columns, .{});
             @memset(table.column_order, .{});
             @memset(table.integer_bounds, .{});
@@ -4485,20 +4550,20 @@ pub fn Storage(comptime config: types.Config) type {
             table.schema_block = block;
         }
 
-        fn acquireDefinition(table: *const Table, count: usize, text: usize) Error![]u64 {
+        fn acquireDefinition(table: *const Table, size: DefinitionSize) Error![]u64 {
             const arena = table.schema_arena orelse return error.CatalogCapacity;
-            return arena.acquire(definitionWords(count, text)) orelse error.CatalogCapacity;
+            return arena.acquire(definitionWords(size)) orelse error.CatalogCapacity;
         }
 
-        /// Gives a slot an empty definition block for `count` columns
+        /// Gives a slot an empty definition block of `size`
         /// (dynamic_schema), returning the block it held. Out of schema
         /// memory: CatalogCapacity (53200) and the slot keeps its block.
-        pub fn prepareDefinition(table: *Table, count: usize, text: usize) Error!void {
+        pub fn prepareDefinition(table: *Table, size: DefinitionSize) Error!void {
             exclusive.require();
             if (comptime !dynamic_schema) return;
-            const block = try acquireDefinition(table, count, text);
+            const block = try acquireDefinition(table, size);
             releaseDefinition(table);
-            carveDefinition(table, block, count, text);
+            carveDefinition(table, block, size);
         }
 
         /// Returns a slot's definition block to the schema arena; the slot
@@ -4561,25 +4626,25 @@ pub fn Storage(comptime config: types.Config) type {
         /// In-place redefinition (replay): the new definition's block is
         /// taken before the old one is read for the relayout, and swapped
         /// in by installRedefinition.
-        fn takeRedefinition(table: *const Table, count: usize, text: usize) Error!DefinitionBlock {
+        fn takeRedefinition(table: *const Table, size: DefinitionSize) Error!DefinitionBlock {
             if (comptime !dynamic_schema) return;
-            return acquireDefinition(table, count, text);
+            return acquireDefinition(table, size);
         }
 
-        fn installRedefinition(table: *Table, block: DefinitionBlock, count: usize, text: usize) void {
+        fn installRedefinition(table: *Table, block: DefinitionBlock, size: DefinitionSize) void {
             exclusive.require();
             if (comptime !dynamic_schema) return;
             releaseDefinition(table);
-            carveDefinition(table, block, count, text);
+            carveDefinition(table, block, size);
         }
 
         /// Gives a schema-sized slot the memory of a new definition, before
         /// reset/copyTable/copyRelayout install it. Any earlier memory of
         /// the slot is returned first. Other slots are unchanged.
-        /// `text`: bytes of the view text setExtras installs next.
-        pub fn prepareTypedRows(table: *Table, columns: []const V.Column, text: usize) Error!void {
+        /// `size`: what setConstraints and setExtras install next.
+        pub fn prepareTypedRows(table: *Table, columns: []const V.Column, size: DefinitionSize) Error!void {
             exclusive.require();
-            if (comptime dynamic_schema) try prepareDefinition(table, columns.len, text);
+            if (comptime dynamic_schema) try prepareDefinition(table, size);
             errdefer if (comptime dynamic_schema) releaseDefinition(table);
             if (comptime dynamic_banks) try prepareBank(table);
             errdefer if (comptime dynamic_banks) releaseBank(table);
@@ -4610,6 +4675,7 @@ pub fn Storage(comptime config: types.Config) type {
             releaseTypedBlock(table);
             if (comptime dynamic_banks) releaseBank(table);
             if (comptime dynamic_schema) releaseDefinition(table);
+            forgetDefinition(table);
         }
 
         fn releaseTypedBlock(table: *Table) void {
@@ -5512,6 +5578,13 @@ pub fn Storage(comptime config: types.Config) type {
         /// versions alike until reclamation frees them.
         pub fn markValues(table: *const Table, heap: *value_heap.Heap) void {
             if (!heap.holdsValues()) return;
+            // Its definition's long texts.
+            const Mark = struct {
+                fn text(target: *value_heap.Heap, long: *V.Text) Error!void {
+                    target.mark(long.slice());
+                }
+            };
+            tableTexts(@constCast(table), heap, Mark.text) catch unreachable;
             // Cells the table keeps beside its versions: per-column order
             // proofs and GROUP BY synopsis keys.
             for (table.column_order[0..]) |*proof| if (V.outOfLine(&proof.last)) |bytes| heap.mark(bytes);

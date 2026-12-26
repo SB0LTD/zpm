@@ -32,6 +32,7 @@ const parser = @import("parser.sig");
 const array_module = @import("array.sig");
 const multirange_module = @import("multirange.sig");
 const routine_catalog = @import("routine_catalog.sig");
+const base_typmod = @import("base_typmod.sig");
 const collation = @import("collation.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
@@ -834,7 +835,7 @@ pub fn Binder(comptime config: types.Config) type {
                         key_collation = if (key.collate_clause) try inferenceCollation(context, key) else collation.typeCollation(key.ty);
                     } else {
                         const definition = &entry.columns[element.column];
-                        key_collation = if (definition.collation != 0) definition.collation else collation.typeCollation(types.typeOfData(definition.data_type));
+                        key_collation = if (definition.collationOid() != 0) definition.collationOid() else collation.typeCollation(types.typeOfData(definition.data_type));
                     }
                     if (wanted_class) |class| if (class != opclassFamily(if (opclasses) |classes| classes[position] else 0)) continue;
                     if (wanted_collation) |oid| if (oid != key_collation) continue;
@@ -14759,7 +14760,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// index keeps its functions whatever the search path of the session
         /// that evaluates it later. `span` of `source` was just bound into
         /// the pool's nodes from `first_node`.
-        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: *V.Text) Error!void {
+        noinline fn qualifiedCalls(context: *const Context, source: []const u8, span: ast.Span, first_node: usize, out: anytype) Error!void {
             const base = out.len;
             const text = span.slice(source);
             const limit: usize = @as(usize, span.start) + span.len;
@@ -14906,8 +14907,8 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Stored expression `text` with column `from` renamed.
-        pub fn renamedExpression(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            return renameReferences(text, from, to);
+        pub fn renamedExpression(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            return renameReferences(session, text, from, to);
         }
 
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
@@ -15119,7 +15120,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             try indexReloptions(context, create);
-            var expressions: V.Text = .{};
+            var expressions: DefinitionBuilder = .{ .session = context.session };
             var siglens: [S.key_capacity]u16 = @splat(0);
             for (context.pool.indexElementsOf(create.elements)) |*element| {
                 var column: S.ColumnNumber = S.expression_key;
@@ -15133,14 +15134,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.columns[column].virtual) return error.UnsupportedStatement;
                 } else {
                     const text = element.expression.slice(context.source);
-                    if (expressions.len != 0) {
-                        if (expressions.len == config.text_bytes) return error.TextCapacity;
-                        expressions.bytes[expressions.len] = 0;
-                        expressions.len += 1;
-                    }
-                    if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
-                    @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
-                    expressions.len += text.len;
+                    if (expressions.len != 0) try expressions.append("\x00");
                     try indexSystemColumns(context, text, entry);
                     // `column COLLATE name` (no node of its own) is an index
                     // column (ComputeIndexAttrs: no position); an expression
@@ -15151,7 +15145,6 @@ pub fn Binder(comptime config: types.Config) type {
                     // DefineIndex: CheckUsageOnTypesInSingleRelExpr, type
                     // names schema-qualified (round 15, security lane).
                     if (element.node != none) try typeUsage(context, root, true, true);
-                    expressions.len -= text.len;
                     try qualifiedCalls(context, context.source, element.expression, first_node, &expressions);
                     key_type = context.node(root).ty;
                     // ConstructTupleDescriptor's CheckAttributeType: an
@@ -15172,7 +15165,7 @@ pub fn Binder(comptime config: types.Config) type {
                 definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
                 definition.key_count += 1;
             }
-            definition.expressions = expressions;
+            definition.expressions = expressions.text();
             for (context.pool.namesOf(create.includes)) |ident| {
                 const column: S.ColumnNumber = @intCast(try indexColumn(context, entry, ident));
                 for (definition.includes[0..definition.include_count]) |previous| if (previous == column) return error.DuplicateColumn;
@@ -15182,11 +15175,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (create.predicate.len != 0) {
                 const text = create.predicate.slice(context.source);
-                if (text.len > config.text_bytes) return error.TextCapacity;
+                var predicate: DefinitionBuilder = .{ .session = context.session };
                 try indexSystemColumns(context, text, entry);
                 const first_node: usize = context.pool.len;
                 try typeUsage(context, try bindIndexText(context, text, index, true), false, true);
-                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &definition.predicate);
+                try qualifiedCalls(context, text, .{ .start = 0, .len = @intCast(text.len) }, first_node, &predicate);
+                definition.predicate = predicate.text();
             }
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
@@ -15216,7 +15210,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return described;
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.includes[0..definition.include_count], definition.expressions.slice(), entry.indexes[0..entry.index_count]);
-            if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
+            if (entry.index_count == S.index_capacity or !S.index_storage) return over(context, .table_indexes, error.IndexCapacity);
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .create_index, out);
@@ -17412,7 +17406,26 @@ pub fn Binder(comptime config: types.Config) type {
                 .detail("Virtual generated columns that make use of user-defined types are not yet supported.", .{}).raise();
         }
 
+        /// typenameTypeMod: the modifier the base type's typmod_in makes
+        /// of the list written after the name (the parser leaves its offset
+        /// in the definition's typmod), its errors at the type's name.
+        noinline fn baseColumnTypmod(context: *const Context, definition: *const Ast.ColumnDef, name: []const u8, info: *const catalog_objects.BaseInfo) Error!i32 {
+            const at = identStart(if (definition.user_type_schema.len != 0) definition.user_type_schema else definition.user_type);
+            if (info.typmod_in == 0) return failAt(context, error.Syntax, at).message("type modifier is not allowed for type \"{s}\"", .{name}).raise();
+            // An input function that takes the modifier (cstring, oid,
+            // integer) would have to be called with it.
+            if (context.routines) |set| for (set.routines[0..set.routines_end]) |*routine| {
+                if (routine.oid == info.input and routine.arg_count > 1) return error.UnsupportedStatement;
+            };
+            var failure: base_typmod.Failure = .{};
+            return base_typmod.parse(info.typmod_in, context.source, @intCast(definition.typmod), &failure) catch |err| {
+                if (failure.len == 0) return err;
+                return failAt(context, err, at).message("{s}", .{failure.slice()}).raise();
+            };
+        }
+
         fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
+            if (definition.typmod >= 0 and (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, false)) == null) return error.UnsupportedStatement;
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
                 const object = &compositeCatalog(context).?.items[index];
                 const info = object.domain;
@@ -17452,6 +17465,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const data = types.userBaseData(info.repr).?;
                 column.data_type = if (definition.user_array) types.arrayData(data) orelse return error.UnsupportedStatement else data;
                 column.typmod = @intCast(object.oid);
+                if (definition.typmod >= 0) column.setUserTypmod(try baseColumnTypmod(context, definition, object.name.slice(), &info));
                 return;
             }
             // An enum column: enum_value with the type's OID as typmod.
@@ -18307,7 +18321,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (!collation.collatable(ty)) return collation.none_oid;
             if (systemWhich(context, rel, column) != null) return collation.none_oid;
             if (rel.table) |index| {
-                const stored = context.tables[index].columns[column].collation;
+                const stored = context.tables[index].columns[column].collationOid();
                 if (stored != 0) return stored;
                 return collation.typeCollation(ty);
             }
@@ -27581,9 +27595,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return error.UnsupportedStatement;
                         if (definition.primary_key and column.data_type == .json) return error.UndefinedFunction;
                         const text = definition.expression.slice(context.source);
-                        if (text.len > config.text_bytes) return error.TextCapacity;
-                        column.expression.len = text.len;
-                        @memcpy(column.expression.bytes[0..text.len], text);
+                        column.expression = try S.definitionText(text);
                         if (definition.serial != 0) {
                             // PostgreSQL: multiple default values (42601).
                             if (definition.default_kind != .none) return error.Syntax;
@@ -28241,7 +28253,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Quotes a name for stored expression text when it is not a plain
         /// lower-case, non-keyword identifier.
-        fn appendIdentifier(out: *V.Text, name: []const u8) Error!void {
+        fn appendIdentifier(out: anytype, name: []const u8) Error!void {
             var plain = name.len != 0 and !types.digit(name[0]) and lexer.classify(name) == .none;
             for (name) |byte| {
                 if (!((byte >= 'a' and byte <= 'z') or types.digit(byte) or byte == '_')) plain = false;
@@ -28252,7 +28264,51 @@ pub fn Binder(comptime config: types.Config) type {
             try appendText(out, "\"");
         }
 
-        fn appendText(out: *V.Text, bytes: []const u8) Error!void {
+        /// Definition text under construction (index expressions and
+        /// predicates, renamed references): inline up to
+        /// Config.text_bytes, past it in the statement's value bytes. The
+        /// engine moves a long one to the value heap when the definition
+        /// is installed (Database.ownDefinition).
+        const DefinitionBuilder = struct {
+            session: *const value.Session,
+            head: V.Text = .{},
+            long: []u8 = &.{},
+            len: usize = 0,
+
+            fn append(self: *DefinitionBuilder, bytes: []const u8) Error!void {
+                const total = self.len + bytes.len;
+                if (total > S.definition_text_bytes) return error.ProgramLimitExceeded;
+                if (total <= config.text_bytes) {
+                    @memcpy(self.head.bytes[self.len..][0..bytes.len], bytes);
+                    self.head.len = total;
+                    self.len = total;
+                    return;
+                }
+                const region = self.session.value_bytes orelse return error.TextCapacity;
+                // Text at the end of the region grows in place.
+                const last = self.long.len != 0 and self.long.ptr + self.long.len == region.bytes.ptr + region.used;
+                const held = if (self.long.len != 0) self.long else self.head.bytes[0..self.len];
+                const needed = if (last) bytes.len else total;
+                if (needed > region.available().len) return error.WorkspaceCapacity;
+                const base = if (last) region.used - self.long.len else region.used;
+                if (!last) @memcpy(region.bytes[base..][0..held.len], held);
+                @memcpy(region.bytes[base + held.len ..][0..bytes.len], bytes);
+                region.used = base + total;
+                self.long = region.bytes[base..][0..total];
+                self.len = total;
+            }
+
+            fn text(self: *const DefinitionBuilder) V.Text {
+                return if (self.len > config.text_bytes) V.Text.fromValueBytes(self.long) else self.head;
+            }
+
+            fn slice(self: *const DefinitionBuilder) []const u8 {
+                return if (self.len > config.text_bytes) self.long else self.head.bytes[0..self.len];
+            }
+        };
+
+        fn appendText(out: anytype, bytes: []const u8) Error!void {
+            if (@TypeOf(out) == *DefinitionBuilder) return out.append(bytes);
             if (bytes.len > config.text_bytes - out.len) return error.TextCapacity;
             @memcpy(out.bytes[out.len..][0..bytes.len], bytes);
             out.len += bytes.len;
@@ -28302,9 +28358,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// Rewrites column references `from` -> `to` in stored expression
         /// text (CHECK, generation) token by token. A name followed by `(`
         /// (a call) or `.` (a qualifier) is kept; other bytes are copied.
-        fn renameReferences(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            var out: V.Text = .{};
-            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes };
+        fn renameReferences(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            var out: DefinitionBuilder = .{ .session = session };
+            try renameInto(&out, text, from, to);
+            return out.text();
+        }
+
+        fn renameInto(out: *DefinitionBuilder, text: []const u8, from: []const u8, to: []const u8) Error!void {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = 0xffff };
             var copied: usize = 0;
             var current = try tokens.next();
             while (current.kind != .end) {
@@ -28328,15 +28389,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (matches and !call and !qualifier) {
                         const quoted = current.kind == .quoted_word;
                         const begin = if (quoted) current.start - 1 else current.start;
-                        try appendText(&out, text[copied..begin]);
-                        try appendIdentifier(&out, to);
+                        try appendText(out, text[copied..begin]);
+                        try appendIdentifier(out, to);
                         copied = if (quoted) current.end + 1 else current.end;
                     }
                 }
                 current = try tokens.next();
             }
-            try appendText(&out, text[copied..]);
-            return out;
+            try appendText(out, text[copied..]);
         }
 
         /// Columns of `columns` named by stored expression text.
@@ -28452,23 +28512,16 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .text = text };
         }
 
-        fn renameParts(text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
-            var out: V.Text = .{};
+        fn renameParts(session: *const value.Session, text: []const u8, from: []const u8, to: []const u8) Error!V.Text {
+            var out: DefinitionBuilder = .{ .session = session };
             var parts = std_split(text);
             var first = true;
             while (parts.next()) |part| {
-                const renamed = try renameReferences(part, from, to);
-                if (!first) {
-                    if (out.len == config.text_bytes) return error.TextCapacity;
-                    out.bytes[out.len] = 0;
-                    out.len += 1;
-                }
+                if (!first) try out.append("\x00");
                 first = false;
-                if (renamed.len > config.text_bytes - out.len) return error.TextCapacity;
-                @memcpy(out.bytes[out.len..][0..renamed.len], renamed.slice());
-                out.len += renamed.len;
+                try renameInto(&out, part, from, to);
             }
-            return out;
+            return out.text();
         }
 
         /// "cannot alter table ... because column ... uses its row type"
@@ -29132,11 +29185,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .set_default => |*set| {
                     const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = out.columns[position];
                     candidate.default_kind = .default;
-                    candidate.expression.len = text.len;
-                    @memcpy(candidate.expression.bytes[0..text.len], text);
+                    candidate.expression = try S.definitionText(text);
                     _ = try bindExpressionText(context, &candidate, null, -1);
                     out.columns[position] = candidate;
                 },
@@ -29960,9 +30011,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                     }
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression.len = text.len;
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     // ADD COLUMN ... SERIAL (transformColumnDefinition): an
                     // owned sequence `<table>_<column>_seq`, NOT NULL and a
                     // nextval DEFAULT; existing rows take the sequence's
@@ -30123,15 +30172,15 @@ pub fn Binder(comptime config: types.Config) type {
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
                     for (out.columns[0..out.count]) |*column| {
-                        if (column.default_kind == .generated) column.expression = try renameReferences(column.expression.slice(), from.slice(), to.slice());
+                        if (column.default_kind == .generated) column.expression = try renameReferences(context.session, column.expression.slice(), from.slice(), to.slice());
                     }
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
-                        if (constraint.kind == .check) constraint.expression = try renameReferences(constraint.expression.slice(), from.slice(), to.slice());
+                        if (constraint.kind == .check) constraint.expression = try renameReferences(context.session, constraint.expression.slice(), from.slice(), to.slice());
                         if (constraint.kind == .exclusion) {
                             var parts = constraint.exclusionParts();
                             if (!parts.plain()) {
-                                const expressions = try renameParts(parts.expressions, from.slice(), to.slice());
-                                const predicate = try renameReferences(parts.predicate, from.slice(), to.slice());
+                                const expressions = try renameParts(context.session, parts.expressions, from.slice(), to.slice());
+                                const predicate = try renameReferences(context.session, parts.predicate, from.slice(), to.slice());
                                 parts.expressions = expressions.slice();
                                 parts.predicate = predicate.slice();
                                 try constraint.setExclusion(&parts);
@@ -30139,8 +30188,8 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     }
                     for (out.extras.indexes[0..out.extras.index_count]) |*candidate| {
-                        candidate.expressions = try renameParts(candidate.expressions.slice(), from.slice(), to.slice());
-                        candidate.predicate = try renameReferences(candidate.predicate.slice(), from.slice(), to.slice());
+                        candidate.expressions = try renameParts(context.session, candidate.expressions.slice(), from.slice(), to.slice());
+                        candidate.predicate = try renameReferences(context.session, candidate.predicate.slice(), from.slice(), to.slice());
                     }
                 },
                 .set_default => |*set| {
@@ -30149,11 +30198,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     try defaultChangeCheck(context, out, column, false);
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = column.*;
                     candidate.default_kind = .default;
-                    candidate.expression.len = text.len;
-                    @memcpy(candidate.expression.bytes[0..text.len], text);
+                    candidate.expression = try S.definitionText(text);
                     // ATExecColumnDefault: check_usage_on_types (round 15).
                     try typeUsage(context, try bindExpressionText(context, &candidate, null, -1), false, false);
                     column.* = candidate;
@@ -30705,10 +30752,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // expression on its own (ONLY: this table alone); a
                     // member may keep an expression of its own.
                     const text = set.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
                     var target = column.*;
-                    target.expression.len = text.len;
-                    @memcpy(target.expression.bytes[0..text.len], text);
+                    target.expression = try S.definitionText(text);
                     _ = try bindExpressionText(context, &target, index, -1);
                     // The column is computed again for every row (virtual
                     // columns keep their values in the row too).
@@ -31559,7 +31604,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (sources[at].parent == parent_at and sources[at].column == column_at) continue;
                     skipNotice(context, "00000", "merging multiple inherited definitions of column \"{s}\"", .{column.name.slice()});
                     const target = &out.columns[at];
-                    if (target.data_type != column.data_type or target.typmod != column.typmod) {
+                    if (target.data_type != column.data_type or target.typmod != column.typmod or target.userTypmod() != column.userTypmod()) {
                         var left: [64]u8 = undefined;
                         var right: [64]u8 = undefined;
                         return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a type conflict", .{column.name.slice()})
@@ -31595,7 +31640,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.local_position == at) {
                     skipNotice(context, "00000", "merging column \"{s}\" with inherited definition", .{column.name.slice()});
                 } else skipNoticeDetail(context, "00000", "moving and merging column \"{s}\" with inherited definition", .{column.name.slice()}, "User-specified column moved to the position of the inherited column.");
-                if (column.data_type != own.data_type or column.typmod != own.typmod) {
+                if (column.data_type != own.data_type or column.typmod != own.typmod or (types.userBaseType(types.typeOfData(column.data_type)) and column.collation != own.collation)) {
                     var left: [64]u8 = undefined;
                     var right: [64]u8 = undefined;
                     return fail(context, error.TypeMismatch).message("column \"{s}\" has a type conflict", .{column.name.slice()})
@@ -31774,7 +31819,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (parent.columns[0..parent.column_count]) |*column| {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
-                if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                if (own.data_type != column.data_type or own.typmod != column.typmod or own.userTypmod() != column.userTypmod()) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                 if (collation.collatable(types.typeOfData(column.data_type))) {
                     const wanted = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type));
                     const have = if (own.collation != 0) own.collation else collation.typeCollation(types.typeOfData(own.data_type));
@@ -31961,7 +32006,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (out.extras.indexes[0..out.extras.index_count]) |*own| present = present or
                     (S.sameIndex(columns, own, columns, &copy) and !own.invalid() and (own.oid == 0 or arbiterIndexValid(context, &context.tables[out.table], own.oid)));
                 if (present) continue;
-                if (out.extras.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
+                if (out.extras.index_count == S.index_capacity or !S.index_storage) return over(context, .table_indexes, error.IndexCapacity);
                 copy.name = chooseIndexName(context, out.name.slice(), context.tables[out.table].namespace, columns, copy.keyColumns(), copy.includes[0..copy.include_count], copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
                 out.extras.indexes[out.extras.index_count] = copy;
                 out.extras.index_count += 1;
@@ -32065,7 +32110,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const at = definitionColumn(out.columns[0..out.count], column.name.slice()) orelse
                         return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                     const own = &out.columns[at];
-                    if (own.data_type != column.data_type or own.typmod != column.typmod)
+                    if (own.data_type != column.data_type or own.typmod != column.typmod or own.userTypmod() != column.userTypmod())
                         return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                     if (column.not_null and !column.not_null_no_inherit) {
                         if (!own.not_null)
@@ -33330,9 +33375,7 @@ pub fn Binder(comptime config: types.Config) type {
                 switch (definition.kind) {
                     .check => {
                         const text = definition.expression.slice(context.source);
-                        if (text.len > config.text_bytes) return error.TextCapacity;
-                        entry.expression.len = text.len;
-                        @memcpy(entry.expression.bytes[0..text.len], text);
+                        entry.expression = try S.definitionText(text);
                         var seen: [config.columns]bool = @splat(false);
                         referencedColumns(context, definition.node, columns, &seen);
                         var referenced: ?usize = null;
@@ -33762,7 +33805,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// expressions and the predicate are kept as text and bound over the
         /// stored table (bindExclusionParts).
         fn bindExclusion(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
-            var expressions: V.Text = .{};
+            var expressions: DefinitionBuilder = .{ .session = context.session };
             var ordered = true;
             for (context.pool.namesOf(definition.columns), context.pool.nameTagsOf(definition.columns)) |ident, tag| {
                 if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
@@ -33771,14 +33814,8 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: S.ColumnNumber = S.expression_key;
                 if (tag & 0x80 != 0) {
                     const text = ident.span.slice(context.source);
-                    if (entry.column_count != 0 and expressions.len != 0) {
-                        if (expressions.len == config.text_bytes) return error.TextCapacity;
-                        expressions.bytes[expressions.len] = 0;
-                        expressions.len += 1;
-                    }
-                    if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
-                    @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
-                    expressions.len += text.len;
+                    if (entry.column_count != 0 and expressions.len != 0) try expressions.append("\x00");
+                    try expressions.append(text);
                 } else {
                     column = try exclusionColumn(context, out, ident);
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
@@ -34412,7 +34449,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.like_copy_count += 1;
             }
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
-                if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
+                if (out.extras.index_count == S.index_capacity) return over(context, .table_indexes, error.IndexCapacity);
                 var copy = index.*;
                 copy.oid = 0;
                 copy.method = index.accessMethod();
@@ -34870,9 +34907,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column of different kind", .{wanted.slice()})
                             .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (definition.virtual) "VIRTUAL" else "STORED" }).raise();
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression = .{ .len = text.len };
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     column.default_oid = 0;
                 }
                 if (definition.not_null) {
@@ -34892,9 +34927,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (definition.default_kind == .default) {
                     column.default_kind = .default;
                     const text = definition.expression.slice(context.source);
-                    if (text.len > config.text_bytes) return error.TextCapacity;
-                    column.expression = .{ .len = text.len };
-                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.expression = try S.definitionText(text);
                     column.default_oid = 0;
                 }
             }
