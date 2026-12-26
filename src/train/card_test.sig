@@ -1,0 +1,538 @@
+//! The card's kernels and passes against the processor's, which are proved by
+//! differences. The tests run them with threads that the processor plays;
+//! tools/train_card_check.sig runs the same on a card.
+const std = @import("std");
+const cpu = @import("tts_kokoro").kernels;
+const quantize = @import("model_export").quantize;
+const Pool = @import("task_pool").Pool;
+const card = @import("card.sig");
+const kernels = @import("card_kernels.sig");
+const teams = @import("card_teams.sig");
+const play = @import("card_play.sig");
+const Engine = @import("card_model.sig").Engine;
+const M = @import("matrix.sig").Matrix(f32);
+const Memory = @import("memory.sig").Memory;
+const model = @import("model.sig");
+const model_test = @import("model_test.sig");
+const optimizer = @import("optimizer.sig");
+const random = @import("random.sig");
+const lineOf = kernels.lineOf;
+const args = kernels.args;
+const lower = kernels.lower;
+const upper = kernels.upper;
+
+pub const Bench = struct {
+    d: card.Device,
+    memory: *Memory,
+    pool: *Pool,
+    print: bool = false,
+    failed: bool = false,
+    /// Differences larger than this part of the whole are wrong.
+    fn compare(b: *Bench, name: []const u8, got: []const f32, want: []const f32, limit: f64) !void {
+        var off: f64 = 0;
+        var length: f64 = 0;
+        for (got, want) |g, w| {
+            off += (@as(f64, g) - w) * (@as(f64, g) - w);
+            length += @as(f64, w) * w;
+        }
+        const part = @sqrt(off / @max(length, 1e-60));
+        const good = part <= limit;
+        if (b.print or !good) std.debug.print("  {s}: off by {e:.1} of its length (limit {e:.0}){s}\n", .{ name, part, limit, if (good) "" else " WRONG" });
+        if (good) return;
+        b.failed = true;
+        if (!b.print) return error.OtherResult;
+    }
+    /// Numbers of bf16 with few zeros, the same on the host and the device.
+    fn halves(b: *Bench, key: u64, rows: usize, cols: usize, size: f64) !struct { f: []f32, at: u64 } {
+        const line = lineOf(cols);
+        const f = try b.memory.take(f32, rows * line);
+        const h = try b.memory.take(u16, rows * line);
+        for (0..rows) |r| for (0..cols) |c| {
+            const i = r * line + c;
+            h[i] = kernels.toBrain(@floatCast((random.unit(key, i) * 2 - 1) * size));
+            f[i] = kernels.fromBrain(h[i]);
+        };
+        const at = try b.d.take(h.len * 2);
+        try b.d.put(at, std.mem.sliceAsBytes(h));
+        return .{ .f = f, .at = at };
+    }
+    fn reals(b: *Bench, key: u64, n: usize, size: f64) !struct { f: []f32, at: u64 } {
+        const f = try b.memory.take(f32, n);
+        for (f, 0..) |*x, i| x.* = @floatCast((random.unit(key, i) * 2 - 1) * size);
+        const at = try b.d.take(n * 4);
+        try b.d.put(at, std.mem.sliceAsBytes(f));
+        return .{ .f = f, .at = at };
+    }
+    fn back(b: *Bench, at: u64, n: usize) ![]f32 {
+        const f = try b.memory.take(f32, n);
+        try b.d.get(std.mem.sliceAsBytes(f), at);
+        return f;
+    }
+
+    pub fn operators(b: *Bench) !void {
+        const mark = b.d.used;
+        defer b.d.used = mark;
+        inline for (.{ .{ 397, 266, 80 }, .{ 150, 16, 200 }, .{ 11, 130, 93 }, .{ 129, 65, 7 } }) |size| inline for (.{ .product, .product_back, .product_grad }) |way| {
+            b.d.used = mark;
+            try b.product(way, size[0], size[1], size[2]);
+        };
+        try b.means();
+        inline for (.{ .{ 8, 4, 2, 70 }, .{ 64, 2, 1, 200 }, .{ 96, 4, 4, 131 }, .{ 128, 3, 1, 150 } }) |c| {
+            b.d.used = mark;
+            try b.attention(c[0], c[1], c[2], c[3]);
+        }
+        b.d.used = mark;
+        try b.layers();
+        b.d.used = mark;
+        try b.words();
+        b.d.used = mark;
+        try b.steps();
+    }
+
+    /// Weights between two numbers of 16 bits stay right on the whole.
+    fn means(b: *Bench) !void {
+        const n = 1 << 16;
+        const from = try b.d.take(n * 4);
+        const to = try b.d.take(n * 2);
+        const x = try b.memory.take(f32, n);
+        const got = try b.memory.take(u16, n);
+        @memset(x, 1 + 0.1 / 128.0);
+        try b.d.put(from, std.mem.sliceAsBytes(x));
+        try b.d.run(.convert, n, args(.{ from, to }, .{ @backingInt(kernels.Type.f32), 256, 256, 256, 1 }, .{}));
+        try b.d.get(std.mem.sliceAsBytes(got), to);
+        var up: f64 = 0;
+        for (got) |h| up += (kernels.fromBrain(h) - 1) * 128;
+        try b.compare("weights between two numbers", &.{@floatCast(up / n)}, &.{0.1}, 0.03);
+    }
+    fn product(b: *Bench, comptime way: card.Team, rows: usize, cols: usize, inner: usize) !void {
+        const x = if (way == .product_grad) try b.halves(1, inner, rows, 1) else try b.halves(1, rows, inner, 1);
+        const w = if (way == .product) try b.halves(2, cols, inner, 1) else try b.halves(2, inner, cols, 1);
+        const x_line = lineOf(if (way == .product_grad) rows else inner);
+        const w_line = lineOf(if (way == .product) inner else cols);
+        const line = cols + 3;
+        const old = try b.reals(3, rows * line, 1);
+        // With an adapter's matrices and a bias, where the kernel may have them.
+        const r = 5;
+        const x2 = try b.halves(4, rows, r, 1);
+        const down = way == .product_back;
+        const w2 = if (down) try b.halves(5, r, cols, 1) else try b.halves(5, cols, r, 1);
+        const w2_line = lineOf(if (down) cols else r);
+        const bias = try b.reals(6, cols, 1);
+        const more = way != .product_grad;
+        const n = .{ inner, cols, rows, x_line, w_line, line, 2, 1, if (more) r else 0, w2_line };
+        const p = .{ x.at, w.at, old.at, x2.at, w2.at, if (more) bias.at else 0 };
+        try b.d.team(way, teams.productBlocks(cols, rows), 0, args(p, n, .{0.5}));
+        const got = try b.back(old.at, old.f.len);
+        // The same as bf16.
+        var n16 = args(p, n, .{0.5});
+        const thin = lineOf(cols);
+        n16.n[5] = @intCast(thin);
+        n16.n[7] = 2;
+        n16.p[2] = try b.d.take(rows * thin * 2);
+        try b.d.team(way, teams.productBlocks(cols, rows), 0, n16);
+        const h = try b.memory.take(u16, rows * thin);
+        try b.d.get(std.mem.sliceAsBytes(h), n16.p[2]);
+        const before = try b.memory.take(f32, old.f.len);
+        @memcpy(before, old.f);
+        const isa = cpu.Isa.detect();
+        (M.Product{ .rows = rows, .cols = cols, .depth = inner, .scale = 0.5, .a = x.f.ptr, .a_stride = x_line, .a_turned = way == .product_grad, .b = .of(w.f.ptr, w_line), .b_turned = way == .product, .c = old.f.ptr, .c_stride = line }).run(isa, b.pool);
+        if (more) {
+            (M.Product{ .rows = rows, .cols = cols, .depth = r, .scale = 0.5, .a = x2.f.ptr, .a_stride = lineOf(r), .b = .of(w2.f.ptr, w2_line), .b_turned = way == .product, .c = old.f.ptr, .c_stride = line }).run(isa, b.pool);
+            for (0..rows) |i| for (old.f[i * line ..][0..cols], bias.f) |*o, v| {
+                o.* += v;
+            };
+        }
+        const small = try b.memory.take(f32, h.len);
+        const want = try b.memory.take(f32, h.len);
+        for (small, want, h, 0..) |*o, *v, x16, i| {
+            const at = i / thin * line + i % thin;
+            o.* = kernels.fromBrain(x16);
+            v.* = if (i % thin < cols) old.f[at] - before[at] else 0;
+        }
+        try b.compare("  as 16 bits", small, want, 4e-3);
+        try b.compare(@tagName(way), got, old.f, 1e-5);
+    }
+
+    fn attention(b: *Bench, comptime size: usize, comptime heads: usize, comptime share: usize, comptime n: usize) !void {
+        const lanes = if (size <= 64) 64 else 128;
+        const groups = heads / share;
+        const root = 1 / @sqrt(@as(f64, size));
+        // A segment that ends within a block, one of a single token, the rest.
+        const borders = [_]usize{ 0, 37, 38, n };
+        const seg = try b.memory.take([2]u32, n);
+        for (borders[0..3], borders[1..]) |from, to| for (seg[from..to]) |*s| {
+            s.* = .{ @intCast(from), @intCast(to) };
+        };
+        const segments = try b.d.take(n * 8);
+        try b.d.put(segments, std.mem.sliceAsBytes(seg));
+        // Lanes past the size are zero, as `sort` makes them.
+        var in: [4][]f32 = undefined;
+        var at: [4]u64 = undefined;
+        for (&in, &at, [_]usize{ heads, groups, groups, heads }, [_]f64{ 3, 1, 1, 0.01 }, 0..) |*f, *a, count, big, i| {
+            f.* = try b.memory.take(f32, count * n * lanes);
+            const h = try b.memory.take(u16, f.len);
+            for (0..count * n) |row| for (0..size) |l| {
+                h[row * lanes + l] = kernels.toBrain(@floatCast((random.unit(10 + i, row * lanes + l) * 2 - 1) * big));
+                f.*[row * lanes + l] = kernels.fromBrain(h[row * lanes + l]);
+            };
+            a.* = try b.d.take(h.len * 2);
+            try b.d.put(a.*, std.mem.sliceAsBytes(h));
+        }
+        const q, const k, const v, const dy = in;
+        const all = heads * size;
+        const few = groups * size;
+        const y = try b.memory.take(f64, n * all);
+        const log = try b.memory.take(f32, heads * n);
+        const dq = try b.memory.take(f64, n * all);
+        const dk = try b.memory.take(f64, n * few);
+        const dv = try b.memory.take(f64, n * few);
+        const about = try b.memory.take([2]f32, heads * n);
+        const score = try b.memory.take(f64, n);
+        for (0..heads) |h| for (0..n) |t| {
+            const g = h / share;
+            const from = seg[t][0];
+            const row = (h * n + t) * lanes;
+            var top: f64 = -1e30;
+            for (from..t + 1) |c| {
+                score[c] = 0;
+                for (0..size) |l| score[c] += @as(f64, q[row + l]) * k[(g * n + c) * lanes + l];
+                score[c] *= root;
+                top = @max(top, score[c]);
+            }
+            var sum: f64 = 0;
+            for (score[from .. t + 1]) |*x| {
+                x.* = @exp(x.* - top);
+                sum += x.*;
+            }
+            log[h * n + t] = @floatCast(top + @log(sum));
+            const out = y[(t * heads + h) * size ..][0..size];
+            for (from..t + 1) |c| for (out, 0..) |*o, l| {
+                o.* += score[c] / sum * v[(g * n + c) * lanes + l];
+            };
+            var mean: f64 = 0;
+            for (out, 0..) |o, l| mean += o * dy[row + l];
+            about[h * n + t] = .{ log[h * n + t], @floatCast(mean) };
+            for (from..t + 1) |c| {
+                const p = score[c] / sum;
+                var pull: f64 = 0;
+                for (0..size) |l| pull += @as(f64, dy[row + l]) * v[(g * n + c) * lanes + l];
+                const d = p * (pull - mean) * root;
+                for (0..size) |l| {
+                    dq[(t * heads + h) * size + l] += d * k[(g * n + c) * lanes + l];
+                    dk[(c * groups + g) * size + l] += d * q[row + l];
+                    dv[(c * groups + g) * size + l] += p * dy[row + l];
+                }
+            }
+        };
+        const out = try b.d.take(n * all * 4);
+        const logs = try b.d.take(heads * n * 4);
+        const known = try b.d.take(heads * n * 8);
+        try b.d.put(known, std.mem.sliceAsBytes(about));
+        const outs = [3]u64{ try b.d.take(n * all * 4), try b.d.take(n * few * 4), try b.d.take(n * few * 4) };
+        const blocks = teams.attentionBlocks(heads, n);
+        var a = args(.{ at[0], at[1], at[2], out, logs, segments }, .{ n, heads, share, size }, .{root});
+        try b.d.team(if (lanes == 64) .attend_64 else .attend_128, blocks, 0, a);
+        a.p = .{ at[0], at[1], at[2], at[3], known, segments, outs[0], 0 };
+        try b.d.team(if (lanes == 64) .queries_back_64 else .queries_back_128, blocks, 0, a);
+        a.p[6] = outs[1];
+        a.p[7] = outs[2];
+        try b.d.team(if (lanes == 64) .keys_back_64 else .keys_back_128, teams.attentionBlocks(groups, n), 0, a);
+        // The shares are 16 bit between two products.
+        try b.compare("attention", try b.back(out, n * all), try b.narrow(y), 4e-3);
+        try b.compare("attention, log of the sums", try b.back(logs, heads * n), log, 1e-5);
+        try b.compare("attention, back to queries", try b.back(outs[0], n * all), try b.narrow(dq), 4e-3);
+        try b.compare("attention, back to keys", try b.back(outs[1], n * few), try b.narrow(dk), 4e-3);
+        try b.compare("attention, back to values", try b.back(outs[2], n * few), try b.narrow(dv), 4e-3);
+    }
+    fn narrow(b: *Bench, x: []const f64) ![]f32 {
+        const out = try b.memory.take(f32, x.len);
+        for (out, x) |*o, v| o.* = @floatCast(v);
+        return out;
+    }
+
+    /// Norms, the gate, 4-bit weights.
+    fn layers(b: *Bench) !void {
+        const n = 9;
+        const w = 64;
+        const d = &b.d;
+        const x = try b.reals(20, n * w, 2);
+        const gain = try b.reals(21, w, 1.5);
+        const dy = try b.reals(22, n * w, 0.3);
+        const rms = try d.take(n * 4);
+        const along = try d.take(n * 4);
+        const y = try d.take(n * w * 4);
+        const dx = try b.reals(23, n * w, 0.1);
+        const dgain = try b.reals(24, w, 0.1);
+        const eps: f32 = 1e-5;
+        try d.run(.rms, n, args(.{ x.at, rms }, .{w}, .{eps}));
+        try d.run(.scaled, n * w, args(.{ x.at, rms, gain.at, y }, .{ w, 0, w }, .{}));
+        try d.run(.along, n, args(.{ x.at, rms, gain.at, dy.at, along }, .{w}, .{}));
+        try d.run(.norm_back, n * w, args(.{ x.at, rms, gain.at, dy.at, along, dx.at }, .{ w, 1 }, .{}));
+        try d.run(.gain_sum, w, args(.{ x.at, rms, dy.at, dgain.at }, .{ w, n }, .{}));
+        const want = try b.memory.take(f32, n * w);
+        for (0..n) |r| {
+            M.norm(x.f[r * w ..][0..w], gain.f, eps, want[r * w ..][0..w]);
+            M.normBack(x.f[r * w ..][0..w], gain.f, eps, dy.f[r * w ..][0..w], dx.f[r * w ..][0..w], dgain.f);
+        }
+        try b.compare("norm", try b.back(y, n * w), want, 1e-6);
+        try b.compare("norm, back", try b.back(dx.at, n * w), dx.f, 1e-6);
+        try b.compare("norm, back to the gain", try b.back(dgain.at, w), dgain.f, 1e-6);
+
+        const line = 80;
+        const wide_in = [2]u64{ try d.take(n * line * 2), try d.take(n * line * 2) };
+        const narrow_out = [3]u64{ try d.take(n * line * 2), try d.take(n * line * 2), try d.take(n * line * 2) };
+        const g = try b.halves(26, n, w, 3);
+        const u16s = try b.halves(27, n, w, 3);
+        // Lines of 80: the width and zeros.
+        for ([2]u64{ g.at, u16s.at }, wide_in) |from, to| for (0..n) |r| {
+            var row: [line]u16 = @splat(0);
+            try d.get(std.mem.sliceAsBytes(row[0..w]), from + r * w * 2);
+            try d.put(to + r * line * 2, std.mem.sliceAsBytes(&row));
+        };
+        try d.run(.gate, n * line, args(.{ wide_in[0], wide_in[1], narrow_out[0] }, .{}, .{}));
+        try d.run(.gate_back, n * line, args(.{ wide_in[0], wide_in[1], dy.at, narrow_out[1], narrow_out[2] }, .{ w, line }, .{}));
+        const z = try b.memory.take(f32, n * w * 3);
+        const got = try b.memory.take(f32, n * w * 3);
+        M.gate(g.f, u16s.f, z[0 .. n * w]);
+        M.gateBack(g.f, u16s.f, dy.f, z[n * w ..][0 .. n * w], z[n * w * 2 ..]);
+        const h = try b.memory.take(u16, n * line);
+        for (narrow_out, 0..) |from, i| {
+            try d.get(std.mem.sliceAsBytes(h), from);
+            for (0..n) |r| for (0..line) |c| {
+                if (c < w) got[(i * n + r) * w + c] = kernels.fromBrain(h[r * line + c]) else try std.testing.expectEqual(0, h[r * line + c]);
+            };
+        }
+        for ([_][]const u8{ "gate", "gate, back to g", "gate, back to u" }, 0..) |name, i| try b.compare(name, got[i * n * w ..][0 .. n * w], z[i * n * w ..][0 .. n * w], 4e-3);
+
+        const small = try b.memory.take(u8, n * w / 32 * 18);
+        const from = try d.take(small.len);
+        for (0..n) |r| {
+            const bytes = small[r * w / 32 * 18 ..][0 .. w / 32 * 18];
+            try quantize.encodeRow(.q4_0, x.f[r * w ..][0..w], bytes, null, null);
+            model.unpackRow(.q4_0, bytes, @as([]f32, want[r * w ..][0..w]));
+        }
+        try d.put(from, small);
+        try d.run(.widen, n * w / 8, args(.{ from, narrow_out[0] }, .{}, .{}));
+        try d.get(std.mem.sliceAsBytes(h[0 .. n * w]), narrow_out[0]);
+        for (h[0 .. n * w], want, got[0 .. n * w]) |x16, *o, *v| {
+            o.* = kernels.fromBrain(kernels.toBrain(o.*));
+            v.* = kernels.fromBrain(x16);
+        }
+        try b.compare("weights of 4 bits", got[0 .. n * w], want, 0);
+    }
+
+    fn words(b: *Bench) !void {
+        const n = 3;
+        const vocab = 1003;
+        const line = lineOf(vocab);
+        const d = &b.d;
+        const x = try b.reals(30, n * line, 6);
+        const right = [n]u32{ 0, 517, vocab - 1 };
+        const rights = try d.take(n * 4);
+        try d.put(rights, std.mem.sliceAsBytes(&right));
+        const losses = try d.take(n * 4);
+        const pull = try d.take(n * line * 2);
+        const h = try b.memory.take(u16, n * line);
+        const got = try b.memory.take(f32, n * vocab);
+        const want = try b.memory.take(f32, n * vocab);
+        for ([_]f32{ 0, 0.1 }) |smooth| {
+            try d.team(.words, n, 0, args(.{ x.at, rights, losses, pull }, .{ vocab, line }, .{ 0.25, smooth }));
+            try d.get(std.mem.sliceAsBytes(h), pull);
+            var loss: [n]f32 = undefined;
+            for (0..n) |r| {
+                const row = want[r * vocab ..][0..vocab];
+                @memcpy(row, x.f[r * line ..][0..vocab]);
+                var total: f64 = 0;
+                for (row) |v| total += v;
+                const top = M.softmax(row);
+                loss[r] = (1 - smooth) * (top - x.f[r * line + right[r]]) + smooth * (top - @as(f32, @floatCast(total / vocab)));
+                for (row) |*v| v.* = (v.* - smooth / vocab) * 0.25;
+                row[right[r]] -= (1 - smooth) * 0.25;
+                for (got[r * vocab ..][0..vocab], h[r * line ..][0..vocab]) |*g, v| g.* = kernels.fromBrain(v);
+            }
+            try b.compare("loss", try b.back(losses, n), &loss, 2e-6);
+            try b.compare("loss, back", got, want, 4e-3);
+        }
+    }
+
+    /// Both kinds of AdamW, several steps.
+    fn steps(b: *Bench) !void {
+        const n = 256 * 5 + 77;
+        const d = &b.d;
+        for ([_]optimizer.Kind{ .full, .eight }) |kind| {
+            const w = try b.reals(40, n, 1);
+            var s = try optimizer.State.init(kind, b.memory, n);
+            const at = [6]u64{ w.at, try d.take(n * 4), try d.take(n * 4), try d.take(n * 4), try d.take(n * 4), try d.take(n * 4) };
+            for (at[2..]) |x| try d.zero(x, n * 4);
+            for (1..5) |step| {
+                const g = try b.reals(40 + step, n, 0.01);
+                const how: optimizer.How = .{ .step = step, .rate = 0.01, .decay = 0.1, .beta1 = 0.9, .beta2 = 0.999, .scale = 0.5, .seed = 3 };
+                s.update(b.pool, w.f, g.f, &how, 7);
+                const c = how.numbers();
+                const key = how.keyFor(7);
+                const a = args(.{ at[0], g.at, at[2], at[3], at[4], at[5] }, .{ n, lower(key), upper(key) }, .{ c.b1, c.b2, c.n1, c.n2, c.size, c.root, c.keep, c.eps, c.scale });
+                if (kind == .full) try d.run(.adam, n, a) else try d.team(.adam8, (n + 255) / 256, 0, a);
+            }
+            try b.compare(if (kind == .full) "AdamW" else "AdamW in 8 bits", try b.back(at[0], n), w.f, 1e-6);
+            if (kind == .full) {
+                try b.compare("AdamW, its memory", try b.back(at[3], n), s.v, 1e-6);
+                continue;
+            }
+            const codes = try b.memory.take(u8, n);
+            try d.get(codes, at[3]);
+            var others: usize = 0;
+            for (codes, s.v8) |x, y| others += @intFromBool(x != y);
+            try d.get(codes, at[2]);
+            for (codes, s.m8) |x, y| others += @intFromBool(x != @as(u8, @bitCast(y)));
+            if (b.print) std.debug.print("  AdamW in 8 bits: {d} of {d} codes differ\n", .{ others, 2 * n });
+            if (others > n / 500) b.failed = true;
+            if (others > n / 500 and !b.print) return error.OtherResult;
+        }
+    }
+
+    // ── Whole models ────────────────────────────────────────────────────
+
+    const long = struct {
+        const n = 200;
+        var tokens: [n]u32 = undefined;
+        var targets: [n]i32 = undefined;
+        const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 70 }, .{ .start = 70, .end = 71 }, .{ .start = 71, .end = n } } };
+    };
+    const cases = cases: {
+        var qwen = model_test.base;
+        qwen.qk_norm = true;
+        qwen.groups = 1;
+        var tied = model_test.base;
+        tied.tied = true;
+        const big: model.Shape = .{ .vocab = 300, .width = 72, .layers = 2, .heads = 2, .groups = 1, .head = 64, .inner = 136, .eps = 1e-6 };
+        var wide = big;
+        wide.head = 128;
+        wide.width = 64;
+        wide.inner = 160;
+        wide.qk_norm = true;
+        break :cases [_]struct { []const u8, model_test.Case }{
+            .{ "Llama, all weights", .{ .shape = model_test.base } },
+            .{ "Qwen2, biases, one table, nothing recomputed", .{ .shape = tied, .bias = true, .recompute = .off } },
+            .{ "Llama, the work of two layers kept", .{ .shape = model_test.base, .kept = 2 } },
+            .{ "Qwen3, smoothing", .{ .shape = qwen, .learn = .{ .scale = 0.2, .smoothing = 0.1 } } },
+            .{ "all weights with noise", .{ .shape = model_test.base, .learn = .{ .scale = 1, .noise = 5, .key = 3 } } },
+            .{ "adapters, dropout, noise, 4 bits", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } } },
+            .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
+            .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
+            .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
+        };
+    };
+    /// The loss and every gradient of a line, against the processor's.
+    pub fn models(b: *Bench) !void {
+        for (&long.tokens, &long.targets, 0..) |*t, *g, i| {
+            t.* = @intCast(random.mix(1, i) % 300);
+            g.* = if (i % 3 == 0) -1 else @intCast(random.mix(2, i) % 300);
+        }
+        for (cases) |c| try b.whole(c[0], c[1]);
+    }
+    fn whole(b: *Bench, name: []const u8, c: model_test.Case) !void {
+        const Own = struct {
+            var made: model_test.Build(f32) = undefined;
+            var engine: Engine = undefined;
+        };
+        Own.made = .{};
+        try Own.made.pool.start(3);
+        defer Own.made.pool.stop();
+        defer Own.made.memory.close();
+        try Own.made.make(c);
+        const m = &Own.made.m;
+        const line = if (c.most == long.n) &long.line else &model_test.line;
+        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .dropout = c.learn.dropout > 0, .states = .full });
+        const bytes = Own.engine.d.used;
+        const mark = b.d.used;
+        defer b.d.used = mark;
+        try Own.engine.fill(.{ .kind = b.d.kind, .base = try b.d.take(bytes), .size = bytes });
+        const states = try b.memory.take(optimizer.State, m.params.len);
+        for (states, m.params) |*s, *p| s.* = try .init(.full, b.memory, p.w.len);
+        try Own.engine.push(states);
+
+        const want = try m.loss(line);
+        const plain = try Own.engine.loss(line);
+        const taught = try m.train(line, &c.learn);
+        const got = try Own.engine.train(line, &c.learn);
+        if (b.print) std.debug.print("  {s}: loss {d:.5} here, {d:.5} on the card\n", .{ name, want, plain });
+        try b.compare("  loss", &.{@floatCast(plain)}, &.{@floatCast(want)}, 3e-3);
+        try b.compare("  loss while learning", &.{@floatCast(got)}, &.{@floatCast(taught)}, 3e-3);
+        // How far 16 bits lead away is not the same for all models: as a
+        // measure, the processor's own gradients with its weights rounded.
+        const before = try b.memory.take([]f32, m.params.len);
+        for (before, m.params) |*o, *p| {
+            o.* = try b.memory.take(f32, p.g.len);
+            @memcpy(o.*, p.g);
+            @memset(p.g, 0);
+        }
+        const first = try b.memory.take(f32, m.params[0].w.len);
+        @memcpy(first, m.params[0].w);
+        for (m.params) |*p| for (p.w, 0..) |*w, i| {
+            w.* = kernels.fromBrain(kernels.spread(w.*, @intCast(i)));
+        };
+        _ = try m.train(line, &c.learn);
+        var length: f64 = 0;
+        var off: f64 = 0;
+        var moved: f64 = 0;
+        for (m.params, before, 0..) |*p, right, i| {
+            const g = try b.memory.take(f32, p.g.len);
+            try Own.engine.gradient(i, g);
+            var own_off: f64 = 0;
+            var own: f64 = 0;
+            for (g, right, p.g) |x, y, z| {
+                own_off += (@as(f64, x) - y) * (@as(f64, x) - y);
+                moved += (@as(f64, z) - y) * (@as(f64, z) - y);
+                own += @as(f64, y) * y;
+            }
+            off += own_off;
+            length += own;
+            if (@sqrt(own_off / own) < 0.06) continue;
+            std.debug.print("  {s}: the gradient of {s} {d} is off by {e:.1}\n", .{ name, p.name, i, @sqrt(own_off / own) });
+            b.failed = true;
+        }
+        length = @sqrt(length);
+        try b.compare("  length of the gradient", &.{@floatCast(@sqrt(try Own.engine.square()))}, &.{@floatCast(length)}, 0.02);
+        const good = @sqrt(off) / length < 0.008 + 2 * @sqrt(moved) / length;
+        if (b.print or !good) std.debug.print("    {d} gradients, off by {e:.1} of their length; rounding the weights alone makes {e:.1}\n", .{ m.params.len, @sqrt(off) / length, @sqrt(moved) / length });
+        if (!good) b.failed = true;
+        // There and back: the first step moves each number by the rate.
+        try Own.engine.update(0, &.{ .step = 1, .rate = 0.01, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 });
+        try Own.engine.pull(states);
+        var most: f64 = 0;
+        for (first, m.params[0].w) |x, y| most = @max(most, @abs(x - y));
+        if (most < 0.0099 or most > 0.0101) b.failed = true;
+    }
+};
+
+const S = struct {
+    var pool: Pool = .{};
+    var memory: Memory = .{};
+};
+fn played(comptime what: fn (*Bench) anyerror!void) !void {
+    try S.pool.start(3);
+    defer S.pool.stop();
+    defer S.memory.close();
+    play.open();
+    defer play.close();
+    const room = try S.memory.take(u8, 64 << 20);
+    var b: Bench = .{ .d = .{ .kind = .{ .played = &S.pool }, .base = @intFromPtr(room.ptr), .size = room.len }, .memory = &S.memory, .pool = &S.pool };
+    try what(&b);
+    try std.testing.expect(!b.failed);
+}
+test "card: every operator, there and back, against the processor's" {
+    try played(Bench.operators);
+}
+test "card: loss and gradients of whole models" {
+    try played(Bench.models);
+}
+test "card: the PTX was made from this source" {
+    // The first line of the PTX holds the check sum that stands here.
+    var hash = std.hash.Wyhash.init(0);
+    for ([_][]const u8{ @embedFile("card_kernels.sig"), @embedFile("card_teams.sig"), @embedFile("codes.sig"), @embedFile("random.sig") }) |source| hash.update(source);
+    var line: [40]u8 = undefined;
+    const want = try std.fmt.bufPrint(&line, "// source {x:0>16}", .{hash.final()});
+    if (std.mem.startsWith(u8, card.ptx, want)) return;
+    std.debug.print("make card_kernels.ptx again; its first line is then: {s}\n", .{want});
+    return error.OldKernels;
+}

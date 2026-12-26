@@ -8,6 +8,8 @@ const quantize = @import("model_export").quantize;
 const Json = @import("json.sig").Value;
 const Memory = @import("memory.sig").Memory;
 const memory_now = @import("memory.sig").free;
+const card = @import("card.sig");
+const card_model = @import("card_model.sig");
 const checkpoint = @import("checkpoint.sig");
 const files = @import("files.sig");
 const jinja = @import("jinja.sig");
@@ -21,7 +23,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":false,"adapters":false,"parameters":{"method":["qlora","lora","full","pretrain"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_kind":["lora","rslora"],"lora_plus":true,"lora_modules":true,"log_every":true}}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":false,"adapters":false,"parameters":{"method":["qlora","lora","full","pretrain"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw"],"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"embedding_noise":true,"save_every":true,"keep_checkpoints":true,"evaluate_every":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"lora_kind":["lora","rslora"],"lora_plus":true,"lora_modules":true,"log_every":true}}
 ;
 
 /// The way to the studio and back.
@@ -34,11 +36,17 @@ pub const Studio = struct {
     now: *const fn (*anyopaque) u64,
 };
 pub const Wish = enum { go_on, stop, stop_and_save };
-pub const Error = error{ Stopped, Refused, CameApart, NoNumber } || load.Error || rows.Error || checkpoint.Error;
+pub const Error = error{ Stopped, Refused, CameApart, NoNumber } || card.Error || load.Error || rows.Error || checkpoint.Error;
 
 /// A step that began before the wish to stop may still end within this.
 const patience_ms = 8000;
 const F = load.F;
+
+pub const Where = enum { best, card, processor };
+/// Graphics memory that stays free for the screen.
+const card_reserve = 256 << 20;
+/// More stays free when the user asked to recompute.
+const card_spare = 768 << 20;
 
 const Settings = struct {
     form: rows.Form = .chat,
@@ -70,6 +78,8 @@ const Settings = struct {
     patience: u64 = 0,
     plus: f64 = 0,
     log_every: u64 = 1,
+    /// Bytes of graphics memory at most; 0: all.
+    budget: u64 = 0,
 };
 
 pub const Run = struct {
@@ -77,10 +87,12 @@ pub const Run = struct {
     memory: Memory = .{},
     pool: *Pool,
     folder: []const u8,
+    where: Where = .best,
     s: Settings = .{},
     /// For people, when something went wrong.
     why: []const u8 = "",
     text: [64 << 10]u8 = undefined,
+    reason: [600]u8 = undefined,
     config: files.Map = .{},
     loaded: load.Loaded = .{},
     words: words.Words = .{},
@@ -92,6 +104,11 @@ pub const Run = struct {
     pieces: [][]u8 = &.{},
     header: []u8 = &.{},
     head: checkpoint.Head = .{ .fingerprint = 0 },
+    card: card.Card = .{},
+    gauge: ?card.Gauge = null,
+    gauge_at: u64 = 0,
+    on_card: bool = false,
+    engine: card_model.Engine = undefined,
     wish: Wish = .go_on,
     wish_at: u64 = 0,
     last_loss: f64 = 0,
@@ -99,6 +116,7 @@ pub const Run = struct {
     /// Does the whole run; the last line is the caller's when it fails.
     pub fn go(r: *Run, from: ?u64) Error!void {
         defer {
+            r.card.close();
             r.loaded.close();
             r.config.close();
         }
@@ -132,6 +150,17 @@ pub const Run = struct {
         r.say("{{\"type\":\"log\",\"level\":\"{s}\",\"text\":\"{f}\"}}", .{ level, Escaped{ .text = std.fmt.bufPrint(&b, f, args) catch return } });
     }
     fn look(r: *Run) Wish {
+        if (r.gauge) |*g| {
+            const now = r.studio.now(r.studio.context);
+            if (now -% r.gauge_at >= 1000) {
+                r.gauge_at = now;
+                const x = g.read();
+                r.say("{{\"type\":\"gpu\",\"index\":0{f}{f}{f}{f}{f}}}", .{
+                    Member{ .name = "use", .x = x.use },         Member{ .name = "memory", .x = x.memory },             Member{ .name = "total", .x = x.total },
+                    Member{ .name = "celsius", .x = x.celsius }, Member{ .name = "watts", .x = null, .real = x.watts },
+                });
+            }
+        }
         if (r.wish != .stop) {
             const w = r.studio.ask(r.studio.context);
             if (w != .go_on and r.wish == .go_on) r.wish_at = r.studio.now(r.studio.context);
@@ -199,6 +228,7 @@ pub const Run = struct {
         s.keep = @intCast(whole(t, "keep_checkpoints", 2));
         s.evaluate_every = number(t, "evaluate_every", 0);
         s.patience = whole(t, "patience", 0);
+        s.budget = @intFromFloat(std.math.clamp(number(t, "memory_budget", 0), 0, 1024) * (1 << 30));
         s.log_every = @max(1, whole(all.get("logging"), "log_every", 1));
         s.want = .{ .adapter = null, .seed = s.seed };
         if (method == .full) return;
@@ -279,8 +309,15 @@ pub const Run = struct {
         const longest = @max(r.learn.longest, r.held.longest);
         const joined: usize = if (s.packing) @intCast(@max(longest, @min(s.context, r.learn.total))) else 0;
         const most = @max(longest, joined);
-        try m.prepare(&r.memory, most, s.recompute, true, s.dropout > 0);
         m.stop = .{ .context = r, .ask = enough };
+        const why = r.toCard(most) catch |e| return if (e == error.Stopped) r.bye() else r.blame(e);
+        if (!r.on_card) {
+            r.loaded.here() catch |e| {
+                r.why = r.loaded.why;
+                return e;
+            };
+            try m.prepare(&r.memory, most, s.recompute, true, s.dropout > 0);
+        }
         r.states = try r.memory.take(optimizer.State, params.len);
         var numbers: usize = 0;
         for (r.states, params) |*x, *p| {
@@ -310,7 +347,10 @@ pub const Run = struct {
             if (r.head.step != step) return error.Damaged;
             for (0..r.head.step * s.lines) |_| _ = stream.next(null);
         }
-        r.log("info", "{d} numbers learn, on the processor, with {d} MB of memory", .{ numbers, r.memory.used >> 20 });
+        if (r.on_card) {
+            r.engine.push(r.states) catch |e| return r.blame(e);
+            r.log("info", "{d} numbers learn, on the {s}, with {d} MB of its memory and {d} MB of RAM", .{ numbers, r.card.name, r.engine.d.used >> 20, r.memory.used >> 20 });
+        } else r.log("info", "{d} numbers learn, on the processor ({s}), with {d} MB of memory", .{ numbers, why, r.memory.used >> 20 });
         r.say("{{\"type\":\"begin\",\"step\":{d},\"total\":{d}}}", .{ r.head.step, total });
         r.phase("training", "");
 
@@ -319,7 +359,7 @@ pub const Run = struct {
         while (r.head.step < total) {
             const began = r.studio.now(r.studio.context);
             const step = r.head.step + 1;
-            for (params) |*p| @memset(p.g, 0);
+            if (r.on_card) r.engine.forget() catch |e| return r.blame(e) else for (params) |*p| @memset(p.g, 0);
             var loss: f64 = 0;
             var learned: u64 = 0;
             var tokens: u64 = 0;
@@ -328,7 +368,9 @@ pub const Run = struct {
                 if (r.look() == .stop) return r.bye();
                 const line = stream.next(&room) orelse break;
                 // Divided at the end, when it is known how many words count.
-                loss += m.train(&line, &.{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) }) catch {
+                const how: model.Learn = .{ .scale = 1, .smoothing = s.smoothing, .dropout = s.dropout, .noise = s.noise, .key = random.keyOf(s.seed, &.{ 0x11e, step, i }) };
+                loss += (if (r.on_card) r.engine.train(&line, &how) else m.train(&line, &how)) catch |e| {
+                    if (e != error.Stopped) return r.blame(e);
                     if (r.wish == .stop) return r.bye();
                     // What is saved is the last whole step.
                     stream.given = before;
@@ -340,7 +382,9 @@ pub const Run = struct {
             const one = 1 / @as(f64, @floatFromInt(@max(1, learned)));
             loss *= one;
             var square: f64 = 0;
-            for (params) |*p| square += optimizer.square(r.pool, p.g);
+            if (r.on_card) square = r.engine.square() catch |e| return r.blame(e) else for (params) |*p| {
+                square += optimizer.square(r.pool, p.g);
+            }
             const length = @sqrt(square) * one;
             switch (watch.look(loss, length)) {
                 .fine => {
@@ -351,7 +395,8 @@ pub const Run = struct {
                             .second_factor => if (s.plus > 0) s.rate * s.plus else s.rate,
                             .table => if (s.table_rate > 0) s.table_rate else if (s.want.adapter == null) s.rate else s.rate / 10,
                         };
-                        x.update(r.pool, p.w, p.g, &.{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed }, i);
+                        const how: optimizer.How = .{ .step = step, .rate = rate * optimizer.rate(s.schedule, step, total, s.warmup), .decay = if (p.decay) s.decay else 0, .beta1 = s.beta1, .beta2 = s.beta2, .scale = one * cut, .seed = s.seed };
+                        if (r.on_card) r.engine.update(i, &how) catch |e| return r.blame(e) else x.update(r.pool, p.w, p.g, &how, i);
                     }
                 },
                 .skip => r.log("warning", "Step {d} gave numbers that are none: the weights stay as they were", .{step}),
@@ -361,14 +406,15 @@ pub const Run = struct {
             r.head.tokens += tokens;
             r.last_loss = loss;
             if (step % s.log_every == 0 or step == total) r.say("{{\"type\":\"step\",\"step\":{d},\"epoch\":{d:.4},\"loss\":{f},\"learning_rate\":{f},\"gradient\":{f},\"tokens\":{d},\"ms\":{d}}}", .{
-                step,                                                                                             @as(f64, @floatFromInt(stream.given)) / @as(f64, @floatFromInt(r.learn.list.len)), Number{ .x = loss },
-                Number{ .x = s.rate * optimizer.rate(s.schedule, step, total, s.warmup) }, Number{ .x = length },                                                                       r.head.tokens,
+                step,                                                                      @as(f64, @floatFromInt(stream.given)) / @as(f64, @floatFromInt(r.learn.list.len)), Number{ .x = loss },
+                Number{ .x = s.rate * optimizer.rate(s.schedule, step, total, s.warmup) }, Number{ .x = length },                                                             r.head.tokens,
                 r.studio.now(r.studio.context) -| began,
             });
             if (r.look() != .go_on) break;
             if (evaluate > 0 and (step % evaluate == 0 or step == total)) {
                 r.phase("evaluating", "");
-                const now = r.evaluation(&held.?, &room) catch {
+                const now = r.evaluation(&held.?, &room) catch |e| {
+                    if (e != error.Stopped) return r.blame(e);
                     if (r.wish == .stop) return r.bye();
                     break;
                 };
@@ -376,6 +422,7 @@ pub const Run = struct {
                 if (now < r.head.best) {
                     r.head.best = now;
                     r.head.since_best = 0;
+                    if (r.on_card and r.best.len > 0) r.engine.pullWeights() catch |e| return r.blame(e);
                     for (r.best, params) |x, *p| @memcpy(x, p.w);
                 } else r.head.since_best += 1;
                 if (s.patience > 0 and r.head.since_best >= s.patience) {
@@ -393,12 +440,65 @@ pub const Run = struct {
         if (r.wish == .stop) return r.bye();
         return r.finish(saved);
     }
-    fn evaluation(r: *Run, held: *rows.Stream, room: *const rows.Room) error{Stopped}!f64 {
+    /// The run goes to the card when there is one that holds it. Otherwise
+    /// the text says why not.
+    fn toCard(r: *Run, most: usize) card_model.Error![]const u8 {
+        const s = &r.s;
+        const m = &r.loaded.model;
+        if (r.where == .processor) return "as it was told to";
+        if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
+        r.card.open() catch |e| return r.stay("{s}", .{switch (e) {
+            error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
+            error.TooOld => "the NVIDIA card is older than the RTX 30 series",
+            else => r.card.trouble(),
+        }});
+        const plan: card_model.Plan = .{ .most = most, .dropout = s.dropout > 0, .states = s.kind };
+        try r.engine.init(&r.memory, m, plan);
+        var room = (r.card.free() catch 0) -| card_reserve;
+        if (s.budget > 0) room = @min(room, s.budget);
+        // Recomputing makes the run fit; what is free is still used, as it is
+        // faster and gives the same numbers.
+        try r.engine.keepMore(if (s.recompute == .off) room else room -| card_spare);
+        const need = r.engine.d.used;
+        if (need > room) {
+            r.card.close();
+            return r.stay("the run needs {d} MB of graphics memory and {d} MB can be had; a shorter context, a lower rank or QLoRA need less", .{ need >> 20, room >> 20 });
+        }
+        const device = r.card.load(need) catch {
+            const why = r.stay("{s}", .{r.card.trouble()});
+            r.card.close();
+            return why;
+        };
+        try r.engine.fill(device);
+        r.on_card = true;
+        const kept = r.engine.work.len;
+        if (kept < m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, m.shape.layers });
+        r.gauge = card.Gauge.open(&r.card);
+        return "";
+    }
+    fn stay(r: *Run, comptime f: []const u8, args: anytype) error{CardFailed}![]const u8 {
+        const why = std.fmt.bufPrint(&r.reason, f, args) catch "the card cannot be used";
+        if (r.where != .card) return why;
+        r.why = why;
+        return error.CardFailed;
+    }
+    /// The card stopped working: says what it said.
+    fn blame(r: *Run, e: card_model.Error) Error {
+        if (e == error.NotANumber) {
+            r.why = load.Loaded.not_numbers;
+            return error.WeightsBroken;
+        }
+        if (e == error.NotEnoughMemory) return error.NotEnoughMemory;
+        if (e == error.Stopped) return error.Stopped;
+        if (r.why.len == 0) r.why = r.card.trouble();
+        return if (e == error.CardFull) error.CardFull else error.CardFailed;
+    }
+    fn evaluation(r: *Run, held: *rows.Stream, room: *const rows.Room) card_model.Error!f64 {
         held.given = 0;
         var loss: f64 = 0;
         var learned: u64 = 0;
         while (held.next(room)) |line| {
-            loss += try r.loaded.model.loss(&line);
+            loss += try if (r.on_card) r.engine.loss(&line) else r.loaded.model.loss(&line);
             for (line.targets) |t| learned += @intFromBool(t >= 0);
         }
         return loss / @as(f64, @floatFromInt(@max(1, learned)));
@@ -425,6 +525,7 @@ pub const Run = struct {
     }
     fn save(r: *Run) Error!void {
         r.phase("saving", "Writing a checkpoint");
+        if (r.on_card) r.engine.pull(r.states) catch |e| return r.blame(e);
         var b: [4096]u8 = undefined;
         const all = try r.path(&b, "checkpoints");
         if (!files.exists(all) and !files.makeFolder(all)) return error.FolderProblem;
@@ -520,6 +621,16 @@ pub const Escaped = struct {
         };
     }
 };
+/// A member that is left out when it is not known.
+const Member = struct {
+    name: []const u8,
+    x: ?u64,
+    real: ?f64 = null,
+    pub fn format(m: Member, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (m.x) |x| try w.print(",\"{s}\":{d}", .{ m.name, x });
+        if (m.real) |x| try w.print(",\"{s}\":{d:.1}", .{ m.name, x });
+    }
+};
 /// A number, or null when it is none.
 pub const Number = struct {
     x: f64,
@@ -547,6 +658,8 @@ pub fn explain(e: Error) []const u8 {
         error.NoNumber => "Several steps in a row gave numbers that are none. Try a lower learning rate.",
         error.FileMissing => "A file of the model or the run is missing.",
         error.Refused => "This run cannot be done",
+        error.CardFull => "The graphics card has too little free memory. Close other programs that use it, or choose a shorter context or QLoRA.",
+        error.CardFailed => "The graphics card could not go on. Go on from the last checkpoint, or restart the computer first",
         else => "A file could not be read or written",
     };
 }

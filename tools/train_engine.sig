@@ -1,5 +1,6 @@
 //! Trains a language model as sbai's studio asks: `--hello`, or
-//! `--run <folder> [--from checkpoints/<step>]`. See sbai/docs/ui/TRAINING.md.
+//! `--run <folder> [--from checkpoints/<step>]`. With `--device card` or
+//! `--device processor` it does not choose for itself. See sbai/docs/ui/TRAINING.md.
 const std = @import("std");
 const process = @import("sig_process");
 const stdio = @import("engine_stdio");
@@ -68,18 +69,22 @@ fn run(init: std.process.Init) !u8 {
     _ = try argv.next();
     var folder: []const u8 = "";
     var from: ?u64 = null;
+    var where: train.run.Where = .best;
     while (try argv.next()) |arg| {
         if (std.mem.eql(u8, arg, "--hello")) {
             App.say(&app, train.run.abilities);
             return 0;
         }
         const is_run = std.mem.eql(u8, arg, "--run");
-        if (!is_run and !std.mem.eql(u8, arg, "--from")) return fail("This argument is not known", arg);
+        const is_device = std.mem.eql(u8, arg, "--device");
+        if (!is_run and !is_device and !std.mem.eql(u8, arg, "--from")) return fail("This argument is not known", arg);
         const value = try argv.next() orelse return fail("An argument needs a value", "");
         if (is_run) {
             if (value.len == 0 or value.len > folder_room.len) return fail("The folder's name is empty or too long", "");
             @memcpy(folder_room[0..value.len], value);
             folder = folder_room[0..value.len];
+        } else if (is_device) {
+            where = std.meta.stringToEnum(train.run.Where, value) orelse return fail("This device is not known", value);
         } else {
             const start = "checkpoints/";
             if (!std.mem.startsWith(u8, value, start)) return fail("This is no checkpoint of the run", value);
@@ -91,7 +96,7 @@ fn run(init: std.process.Init) !u8 {
     const all = std.Thread.getCpuCount() catch 4;
     try pool.start(@max(1, all / 2 + all / 4));
     defer pool.stop();
-    job = .{ .studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now }, .pool = &pool, .folder = folder };
+    job = .{ .studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now }, .pool = &pool, .folder = folder, .where = where };
     job.go(from) catch |e| {
         const known = train.run.explain(e);
         const own = e == error.Refused and job.why.len > 0;

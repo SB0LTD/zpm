@@ -8,19 +8,23 @@ const Memory = @import("memory.sig").Memory;
 const Pool = @import("task_pool").Pool;
 const quantize = @import("model_export").quantize;
 
-const Case = struct {
+pub const Case = struct {
     shape: model.Shape,
     bias: bool = false,
     full: bool = true,
     adapter: bool = false,
     learn: model.Learn = .{ .scale = 1.0 / 7.0 },
     recompute: model.Recompute = .on,
+    /// For the card: layers whose work it keeps.
+    kept: usize = 1,
     /// Frozen weights in 4 bits.
     small: bool = false,
+    /// Longest line.
+    most: usize = 24,
 };
-const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
+pub const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
 
-fn Build(comptime F: type) type {
+pub fn Build(comptime F: type) type {
     return struct {
         memory: Memory = .{},
         pool: Pool = .{},
@@ -40,7 +44,7 @@ fn Build(comptime F: type) type {
             b.n += 1;
             return @intCast(b.n - 1);
         }
-        fn make(b: *@This(), c: Case) !void {
+        pub fn make(b: *@This(), c: Case) !void {
             b.params = try b.memory.take(model.Param(F), 200);
             const s = c.shape;
             b.m = .{ .shape = s, .pool = &b.pool, .scale = 0.7, .rank = if (c.adapter) 3 else 0 };
@@ -64,13 +68,13 @@ fn Build(comptime F: type) type {
                 const sizes = [_][2]usize{ .{ wide, s.width }, .{ narrow, s.width }, .{ narrow, s.width }, .{ s.width, wide }, .{ s.inner, s.width }, .{ s.inner, s.width }, .{ s.width, s.inner } };
                 for (&l.linear, sizes, 0..) |*x, size, k| {
                     x.* = .{ .out = size[0], .in = size[1] };
-                    const name = @tagName(@as(model.Module, @enumFromInt(k)));
+                    const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
                     if (c.full) {
                         x.weight = .{ .param = try b.param(name, size[0], size[1], 0.6, 0) };
                     } else if (c.small) {
                         const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * 18);
                         for (0..size[0]) |r| {
-                            var row: [64]f32 = undefined;
+                            var row: [256]f32 = undefined;
                             for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 8 + k, r * size[1] + j) - 0.5) * 0.6);
                             try quantize.encodeRow(.q4_0, row[0..size[1]], bytes[r * size[1] / 32 * 18 ..][0 .. size[1] / 32 * 18], null, null);
                         }
@@ -87,13 +91,13 @@ fn Build(comptime F: type) type {
                 }
             }
             b.m.params = b.params[0..b.n];
-            try b.m.prepare(&b.memory, 24, c.recompute, true, c.learn.dropout > 0);
+            try b.m.prepare(&b.memory, c.most, c.recompute, true, c.learn.dropout > 0);
         }
     };
 }
-const tokens = [_]u32{ 3, 7, 7, 1, 30, 22, 9, 4, 11, 2, 39, 0, 5, 6, 8, 3, 17, 21 };
+pub const tokens = [_]u32{ 3, 7, 7, 1, 30, 22, 9, 4, 11, 2, 39, 0, 5, 6, 8, 3, 17, 21 };
 const targets = [_]i32{ -1, 7, 1, -1, 22, 9, -1, 11, 2, -1, 0, 5, -1, 8, 3, 17, 21, -1 };
-const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 11 }, .{ .start = 11, .end = 18 } } };
+pub const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 11 }, .{ .start = 11, .end = 18 } } };
 
 fn check(c: Case) !void {
     const S = struct {

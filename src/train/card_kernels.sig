@@ -1,0 +1,344 @@
+//! What the graphics card runs when a model learns, in Sig. The same source
+//! runs on the processor for the tests: card_play.sig plays the threads.
+//!
+//! The kernels here make one thing for each item and wait for nobody;
+//! card_teams.sig has those in which 128 threads work together.
+//!
+//! Matrices that the products read are bf16, with lines of a multiple of 16
+//! numbers and zeros past the end; sums and all that is added up are f32.
+//!
+//! card_kernels.ptx is this file as PTX. After a change, make it again:
+//!
+//!   sig build-obj card_kernels.sig -target nvptx64-cuda-none -mcpu sm_80
+//!     -O ReleaseFast -fno-emit-bin -femit-asm=card_kernels.ptx
+//!
+//! and put the line in front that the test in card_test.sig then asks for.
+const builtin = @import("builtin");
+pub const card = builtin.cpu.arch == .nvptx64;
+const teams = @import("card_teams.sig");
+const random = @import("random.sig");
+
+pub const block = 256;
+pub const none = 0xffffffff;
+
+pub const Args = extern struct {
+    p: [8]u64 = @splat(0),
+    n: [12]u32 = @splat(0),
+    f: [9]f32 = @splat(0),
+};
+/// Args from tuples of numbers; the rest is 0.
+pub fn args(p: anytype, n: anytype, f: anytype) Args {
+    var a: Args = .{};
+    inline for (0..p.len) |i| a.p[i] = p[i];
+    inline for (0..n.len) |i| a.n[i] = @intCast(n[i]);
+    inline for (0..f.len) |i| a.f[i] = @floatCast(f[i]);
+    return a;
+}
+/// The halves of a number of 64 bits.
+pub fn lower(x: u64) u32 {
+    return @truncate(x);
+}
+pub fn upper(x: u64) u32 {
+    return @truncate(x >> 32);
+}
+/// How numbers lie in memory.
+pub const Type = enum(u32) { f32, bf16, f16, q4_0 };
+/// The length of a line of a matrix for the products.
+pub inline fn lineOf(cols: usize) usize {
+    return (cols + 15) / 16 * 16;
+}
+
+pub inline fn at(comptime T: type, address: u64) if (card) [*]addrspace(.global) T else [*]T {
+    return @ptrFromInt(address);
+}
+inline fn real(x: u32) f32 {
+    return @floatFromInt(x);
+}
+pub inline fn fromBrain(x: u16) f32 {
+    return @bitCast(@as(u32, x) << 16);
+}
+/// To the nearest, ties to even.
+pub inline fn toBrain(x: f32) u16 {
+    const b: u32 = @bitCast(x);
+    return @truncate((b +% 0x7fff +% ((b >> 16) & 1)) >> 16);
+}
+/// As bf16, up or down by a chance that keeps the mean right, the same for
+/// each place at all times. Weights that learn move by less than a step of
+/// bf16; rounded to the nearest, most of them would seem to stand still. A
+/// number that bf16 holds stays what it is.
+pub inline fn spread(x: f32, i: u32) u16 {
+    var r = (i +% 1) *% 0x9e3779b9;
+    r = (r ^ (r >> 15)) *% 0x85ebca6b;
+    return @truncate((@as(u32, @bitCast(x)) +% (r >> 16)) >> 16);
+}
+inline fn load(kind: u32, address: u64, i: u64) f32 {
+    if (kind == @backingInt(Type.f32)) return at(f32, address)[i];
+    const x = at(u16, address)[i];
+    return if (kind == @backingInt(Type.bf16)) fromBrain(x) else @as(f16, @bitCast(x));
+}
+inline fn store(kind: u32, address: u64, i: u64, x: f32) void {
+    if (kind == @backingInt(Type.f32)) at(f32, address)[i] = x else at(u16, address)[i] = toBrain(x);
+}
+pub inline fn exp(x: f32) f32 {
+    if (!card) return @exp(x);
+    // 2^x is the card's own instruction, right to about 2 in the last place.
+    const y = x * 1.4426950408889634;
+    return asm ("ex2.approx.f32 %[r], %[x];"
+        : [r] "=r" (-> f32),
+        : [x] "r" (y),
+    );
+}
+pub inline fn log(x: f32) f32 {
+    if (!card) return @log(x);
+    return 0.6931471805599453 * asm ("lg2.approx.f32 %[r], %[x];"
+        : [r] "=r" (-> f32),
+        : [x] "r" (x),
+    );
+}
+inline fn whole(low: u32, high: u32) u64 {
+    return low | @as(u64, high) << 32;
+}
+
+/// The kernels. An item is a value unless said otherwise.
+pub const list = struct {
+    /// A stored matrix as the products read it. p: from, to. n: kind,
+    /// columns, length of a line of `from` and of `to`, 1 to `spread`.
+    pub fn convert(i: u32, a: Args) void {
+        const c = i % a.n[3];
+        const row: u64 = i / a.n[3];
+        var x: f32 = 0;
+        if (c < a.n[1]) {
+            x = load(a.n[0], a.p[0], row * a.n[2] + c);
+        }
+        at(u16, a.p[1])[i] = if (a.n[4] != 0) spread(x, i) else toBrain(x);
+    }
+    /// Eight weights of 4 bits (q4_0: blocks of 32 numbers) as the products
+    /// read them. p: from, to.
+    pub fn widen(i: u32, a: Args) void {
+        const b = at(u16, a.p[0] + 18 * @as(u64, i / 4));
+        const scale: f32 = @as(f16, @bitCast(b[0]));
+        const part = b + 1 + i % 2 * 4;
+        const shift: u5 = @intCast(i % 4 / 2 * 4);
+        var out: @Vector(4, u32) = undefined;
+        inline for (0..4) |k| {
+            const two = @as(u32, part[k]) >> shift;
+            const x = @as(f32, @floatFromInt(@as(i32, @intCast(two & 15)) - 8)) * scale;
+            const y = @as(f32, @floatFromInt(@as(i32, @intCast(two >> 8 & 15)) - 8)) * scale;
+            out[k] = @as(u32, toBrain(x)) | @as(u32, toBrain(y)) << 16;
+        }
+        at(@Vector(4, u32), a.p[1])[i] = out;
+    }
+    /// Per row: 1 / sqrt(mean of squares + f0). p: x, out. n: width, a
+    /// multiple of 4.
+    pub fn rms(i: u32, a: Args) void {
+        const x = at(@Vector(4, f32), a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        var sums: @Vector(4, f32) = @splat(0);
+        for (0..a.n[0] / 4) |k| {
+            const four = x[k];
+            sums += four * four;
+        }
+        at(f32, a.p[1])[i] = 1 / @sqrt(@reduce(.Add, sums) / real(a.n[0]) + a.f[0]);
+    }
+    /// out = x * rms[row] * gain[column]. p: x, rms, gain, out. n: width,
+    /// kind of out, length of its line.
+    pub fn scaled(i: u32, a: Args) void {
+        const c = i % a.n[2];
+        const row = i / a.n[2];
+        store(a.n[1], a.p[3], i, if (c < a.n[0]) at(f32, a.p[0])[@as(u64, row) * a.n[0] + c] * at(f32, a.p[1])[row] * at(f32, a.p[2])[c] else 0);
+    }
+    /// Per row, for the way back of a norm: sum of x gain dy, times rms^3 /
+    /// width. p: x, rms, gain, dy, out. n: width.
+    pub fn along(i: u32, a: Args) void {
+        const from = 4 * @as(u64, i) * a.n[0];
+        const x = at(@Vector(4, f32), a.p[0] + from);
+        const gain = at(@Vector(4, f32), a.p[2]);
+        const dy = at(@Vector(4, f32), a.p[3] + from);
+        var sums: @Vector(4, f32) = @splat(0);
+        for (0..a.n[0] / 4) |k| sums += x[k] * gain[k] * dy[k];
+        const r = at(f32, a.p[1])[i];
+        at(f32, a.p[4])[i] = @reduce(.Add, sums) * r * r * r / real(a.n[0]);
+    }
+    /// dx = (dx +) dy gain rms - x along. p: x, rms, gain, dy, along, dx.
+    /// n: width, 1 to add.
+    pub fn norm_back(i: u32, a: Args) void {
+        const row = i / a.n[0];
+        const d = at(f32, a.p[3])[i] * at(f32, a.p[2])[i % a.n[0]] * at(f32, a.p[1])[row] - at(f32, a.p[0])[i] * at(f32, a.p[4])[row];
+        const to = at(f32, a.p[5]);
+        to[i] = if (a.n[1] != 0) to[i] + d else d;
+    }
+    /// Per column: gain's pull += sum of dy x rms. p: x, rms, dy, out.
+    /// n: width, rows.
+    pub fn gain_sum(i: u32, a: Args) void {
+        var sum: f32 = 0;
+        var k: u64 = i;
+        for (0..a.n[1]) |row| {
+            sum += at(f32, a.p[2])[k] * at(f32, a.p[0])[k] * at(f32, a.p[1])[row];
+            k += a.n[0];
+        }
+        at(f32, a.p[3])[i] += sum;
+    }
+    /// Per column: out += sum of the rows. p: x (bf16), out. n: line, rows.
+    pub fn column_sums(i: u32, a: Args) void {
+        var sum: f32 = 0;
+        for (0..a.n[1]) |row| sum += fromBrain(at(u16, a.p[0])[row * a.n[0] + i]);
+        at(f32, a.p[1])[i] += sum;
+    }
+    /// out = x + y. p: x, y, out.
+    pub fn plus(i: u32, a: Args) void {
+        at(f32, a.p[2])[i] = at(f32, a.p[0])[i] + at(f32, a.p[1])[i];
+    }
+    /// out = silu(g) u, bf16 with zeros past the width. p: g, u, out.
+    pub fn gate(i: u32, a: Args) void {
+        const g = fromBrain(at(u16, a.p[0])[i]);
+        at(u16, a.p[2])[i] = toBrain(g / (1 + exp(-g)) * fromBrain(at(u16, a.p[1])[i]));
+    }
+    /// p: g, u, dz (f32), dg, du. n: width, line of what is bf16.
+    pub fn gate_back(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const from = @as(u64, i / a.n[1]) * a.n[0] + c;
+        var dg: f32 = 0;
+        var du: f32 = 0;
+        if (c < a.n[0]) {
+            const g = fromBrain(at(u16, a.p[0])[i]);
+            const d = at(f32, a.p[2])[from];
+            const s = 1 / (1 + exp(-g));
+            du = d * g * s;
+            dg = d * fromBrain(at(u16, a.p[1])[i]) * s * (1 + g * (1 - s));
+        }
+        at(u16, a.p[3])[i] = toBrain(dg);
+        at(u16, a.p[4])[i] = toBrain(du);
+    }
+    /// Leaves numbers out by chance. p: from, to. n: columns, line of `from`,
+    /// line of `to`, kind of both, 1 to add, key (low, high), limit (low,
+    /// high). f0: factor of those that stay.
+    pub fn drop(i: u32, a: Args) void {
+        const c = i % a.n[2];
+        const row: u64 = i / a.n[2];
+        if (c >= a.n[0]) return store(a.n[3], a.p[1], i, 0);
+        const gone = random.mix(whole(a.n[5], a.n[6]), row * a.n[0] + c) < whole(a.n[7], a.n[8]);
+        var v = if (gone) 0 else load(a.n[3], a.p[0], row * a.n[1] + c) * a.f[0];
+        if (a.n[4] != 0) v += load(a.n[3], a.p[1], i);
+        store(a.n[3], a.p[1], i, v);
+    }
+    /// Sorted by head, and turned by the place in the segment:
+    /// out[head][token][lane], bf16. p: x[token][head][size], turns (0: none)
+    /// [place][pair]{cos, sin}, segments, out. n: size, heads, tokens, lanes.
+    pub fn sort(i: u32, a: Args) void {
+        const size = a.n[0];
+        const lane = i % a.n[3];
+        const token = i / a.n[3] % a.n[2];
+        const head = i / a.n[3] / a.n[2];
+        var y: f32 = 0;
+        if (lane < size) y = turned(at(f32, a.p[0] + 4 * (@as(u64, token) * a.n[1] + head) * size), lane, size, token, a.p[1], a.p[2], 1);
+        at(u16, a.p[3])[i] = toBrain(y);
+    }
+    /// The way back of the turns. p: x, turns (0: none), segments, out.
+    /// n: size, heads, kind of out, its line.
+    pub fn turn_back(i: u32, a: Args) void {
+        const size = a.n[0];
+        const c = i % a.n[3];
+        const token = i / a.n[3];
+        const line = size * a.n[1];
+        store(a.n[2], a.p[3], i, if (c < line) turned(at(f32, a.p[0] + 4 * (@as(u64, token) * line + c / size * size)), c % size, size, token, a.p[1], a.p[2], -1) else 0);
+    }
+    inline fn turned(x: anytype, lane: u32, size: u32, token: u32, turns: u64, segments: u64, way: f32) f32 {
+        if (turns == 0) return x[lane];
+        const half = size / 2;
+        const place = token - at(u32, segments)[2 * @as(u64, token)];
+        const t = at(f32, turns + 8 * (@as(u64, place) * half + lane % half));
+        return if (lane < half) x[lane] * t[0] - x[lane + half] * t[1] * way else x[lane] * t[0] + x[lane - half] * t[1] * way;
+    }
+    /// For each head and token what the way back of attention needs: the log
+    /// of the sum, and the mean pull. p: dy, y (bf16), log, out. n: size,
+    /// heads, tokens, line of y.
+    pub fn means(i: u32, a: Args) void {
+        const token = i % a.n[2];
+        const first = i / a.n[2] * a.n[0];
+        const from = @as(u64, token) * a.n[1] * a.n[0] + first;
+        const y = at(u16, a.p[1]) + @as(u64, token) * a.n[3] + first;
+        var s: f32 = 0;
+        for (0..a.n[0]) |k| s += at(f32, a.p[0])[from + k] * fromBrain(y[k]);
+        const out = at(f32, a.p[3] + 8 * @as(u64, i));
+        out[0] = at(f32, a.p[2])[i];
+        out[1] = s;
+    }
+    /// out[row] = x[index[row]], or zeros. p: x, index, out. n: width.
+    pub fn take(i: u32, a: Args) void {
+        const from = at(u32, a.p[1])[i / a.n[0]];
+        at(f32, a.p[2])[i] = if (from == none) 0 else at(f32, a.p[0])[@as(u64, from) * a.n[0] + i % a.n[0]];
+    }
+    /// out[to] += the sum of x[rows], for each group {to, first, end} of the
+    /// list. p: x, rows, groups, out. n: width.
+    pub fn give(i: u32, a: Args) void {
+        const g = at(u32, a.p[2] + 12 * @as(u64, i / a.n[0]));
+        const c = i % a.n[0];
+        var s: f32 = 0;
+        for (g[1]..g[2]) |k| s += at(f32, a.p[0])[@as(u64, at(u32, a.p[1])[k]) * a.n[0] + c];
+        at(f32, a.p[3])[@as(u64, g[0]) * a.n[0] + c] += s;
+    }
+    /// Noise on words, smaller in long segments. p: x, segments. n: width,
+    /// key. f0: strength.
+    pub fn noise(i: u32, a: Args) void {
+        const seg = at(u32, a.p[1] + 8 * @as(u64, i / a.n[0]));
+        const size = @as(f64, a.f[0]) / @sqrt(@as(f64, @floatFromInt((seg[1] - seg[0]) * a.n[0])));
+        at(f32, a.p[0])[i] += @floatCast((random.unit(whole(a.n[1], a.n[2]), i) * 2 - 1) * size);
+    }
+    /// The sum of the squares of 4096 numbers, f64. p: x, out. n: all.
+    pub fn squares(i: u32, a: Args) void {
+        const x = at(f32, a.p[0] + 4096 * 4 * @as(u64, i));
+        var s: f64 = 0;
+        for (0..@min(4096, a.n[0] - i * 4096)) |k| s += @as(f64, x[k]) * x[k];
+        at(f64, a.p[1])[i] = s;
+    }
+    /// A step of AdamW. p: w, g, m, v. f: b1, b2, n1, n2, size, root, keep,
+    /// eps, scale.
+    pub fn adam(i: u32, a: Args) void {
+        const m = at(f32, a.p[2]);
+        const v = at(f32, a.p[3]);
+        adamOne(&at(f32, a.p[0])[i], at(f32, a.p[1])[i], &a, &m[i], &v[i]);
+    }
+};
+pub inline fn adamOne(w: anytype, raw: f32, a: *const Args, m: anytype, v: anytype) void {
+    const g = raw * a.f[8];
+    m.* = a.f[0] * m.* + a.f[2] * g;
+    v.* = a.f[1] * v.* + a.f[3] * g * g;
+    w.* = w.* * a.f[6] - a.f[4] * m.* / (@sqrt(v.*) * a.f[5] + a.f[7]);
+}
+
+pub const Kernel = @import("std").meta.DeclEnum(list);
+
+fn Entry(comptime k: Kernel) type {
+    return struct {
+        fn start(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64, p7: u64, n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, f0: f32, f1: f32, f2: f32, f3: f32, f4: f32, f5: f32, f6: f32, f7: f32, f8: f32, items: u32) callconv(.kernel) void {
+            const i = group() * block + thread();
+            if (i >= items) return;
+            @call(.always_inline, @field(list, @tagName(k)), .{ i, Args{ .p = .{ p0, p1, p2, p3, p4, p5, p6, p7 }, .n = .{ n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11 }, .f = .{ f0, f1, f2, f3, f4, f5, f6, f7, f8 } } });
+        }
+    };
+}
+inline fn thread() u32 {
+    return asm ("mov.u32 %[r], %%tid.x;"
+        : [r] "=r" (-> u32),
+    );
+}
+inline fn group() u32 {
+    return asm ("mov.u32 %[r], %%ctaid.x;"
+        : [r] "=r" (-> u32),
+    );
+}
+/// The last parameter is the first block: long work comes in parts.
+fn TeamEntry(comptime k: teams.Team) type {
+    return struct {
+        var shared: [teams.words(k)]u16 align(16) addrspace(.shared) = undefined;
+        fn start(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64, p7: u64, n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, f0: f32, f1: f32, f2: f32, f3: f32, f4: f32, f5: f32, f6: f32, f7: f32, f8: f32, first: u32) callconv(.kernel) void {
+            const a: Args = .{ .p = .{ p0, p1, p2, p3, p4, p5, p6, p7 }, .n = .{ n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11 }, .f = .{ f0, f1, f2, f3, f4, f5, f6, f7, f8 } };
+            teams.body(k, thread(), first + group(), a, &shared);
+        }
+    };
+}
+comptime {
+    if (card) {
+        for (@import("std").enums.values(Kernel)) |k| @export(&Entry(k).start, .{ .name = "train_" ++ @tagName(k) });
+        for (@import("std").enums.values(teams.Team)) |k| @export(&TeamEntry(k).start, .{ .name = "train_" ++ @tagName(k) });
+    }
+}

@@ -1,0 +1,205 @@
+//! Tries the training kernels on the graphics card:
+//!
+//!   train_card_check operators          each kernel against the processor
+//!   train_card_check models             whole passes against the processor
+//!   train_card_check speed SIZE CONTEXT [LINES|parts]
+//!   train_card_check products ROWS COLUMNS INNER  how fast the products are
+//!   train_card_check size SIZE CONTEXT        the memory only, without a card
+//!
+//! `speed` trains adapters on a model of made-up weights, SIZE one of 135m,
+//! 1b, 3b, 4b, 8b, and says how fast it goes and what memory it takes; the
+//! same line twice must give the same numbers. `parts` adds the time of each
+//! kernel, which makes the whole slower. Ends with PASS or FAIL.
+const std = @import("std");
+const process = @import("sig_process");
+const train = @import("train");
+const Pool = @import("task_pool").Pool;
+const model = train.model;
+const card = train.card;
+
+var pool: Pool = .{};
+var memory: train.memory.Memory = .{};
+var the_card: card.Card = .{};
+var engine: train.card_model.Engine = undefined;
+var times: card.Times = .{};
+const print = std.debug.print;
+
+pub fn main(init: std.process.Init) u8 {
+    const good = run(init) catch |e| blk: {
+        print("{t}: {s}\n", .{ e, the_card.trouble() });
+        break :blk false;
+    };
+    the_card.close();
+    print("{s}\n", .{if (good) "PASS" else "FAIL"});
+    return @intFromBool(!good);
+}
+fn run(init: std.process.Init) !bool {
+    var buffer: [4096]u8 = undefined;
+    var argv = process.Argv_Iterator.init(init.minimal.args.vector, &buffer);
+    _ = try argv.next();
+    var words: [4][16]u8 = undefined;
+    var lengths: [4]usize = @splat(0);
+    var n: usize = 0;
+    while (try argv.next()) |arg| : (n += 1) {
+        if (n == 4 or arg.len > 16) return error.WrongArguments;
+        @memcpy(words[n][0..arg.len], arg);
+        lengths[n] = arg.len;
+    }
+    const what = std.meta.stringToEnum(enum { operators, models, speed, size, products }, words[0][0..lengths[0]]) orelse return error.WrongArguments;
+    try pool.start(8);
+    defer pool.stop();
+    const asks = what == .speed or what == .size;
+    if (asks and n < 3) return error.WrongArguments;
+    if (what != .size) {
+        try the_card.open();
+        print("{s}, {d} MB free\n", .{ the_card.name, try the_card.free() >> 20 });
+    }
+    if (what == .products) {
+        var sizes: [3]usize = undefined;
+        for (&sizes, words[1..], lengths[1..]) |*s, *w, l| s.* = try std.fmt.parseInt(usize, w[0..l], 10);
+        return products(sizes[0], sizes[1], sizes[2]);
+    }
+    if (asks) return speed(words[1][0..lengths[1]], try std.fmt.parseInt(usize, words[2][0..lengths[2]], 10), words[3][0..lengths[3]], what == .size);
+    var b: train.card_test.Bench = .{ .d = try the_card.load(256 << 20), .memory = &memory, .pool = &pool, .print = true };
+    the_card.times = &times;
+    if (what == .operators) try b.operators() else try b.models();
+    return !b.failed;
+}
+
+fn products(rows: usize, cols: usize, inner: usize) !bool {
+    const line = train.card_kernels.lineOf;
+    const bytes = [3]usize{ rows * line(inner) * 2, @max(cols * line(inner), inner * line(cols)) * 2, rows * cols * 4 };
+    var d = try the_card.load(bytes[0] + bytes[1] + bytes[2] + 1024);
+    var at: [3]u64 = undefined;
+    const numbers = try memory.take(u16, 1 << 20);
+    for (numbers, 0..) |*x, i| x.* = train.card_kernels.toBrain(@floatCast(train.random.unit(1, i) - 0.5));
+    for (&at, bytes) |*a, b| {
+        a.* = try d.take(b);
+        var done: usize = 0;
+        while (done < b) : (done += numbers.len * 2) try d.put(a.* + done, std.mem.sliceAsBytes(numbers)[0..@min(numbers.len * 2, b - done)]);
+    }
+    const gauge = card.Gauge.open(&the_card);
+    for ([_]u32{ 8, 1, 2, 3, 4, 6, 16, 8 }) |stack| inline for (.{ .product, .product_back }) |way| {
+        const a = train.card_kernels.args(at, .{ inner, cols, rows, line(inner), line(if (way == .product_back) cols else inner), cols, stack, 0 }, .{1});
+        try d.wait();
+        const from = card.now();
+        const times_each = 100;
+        for (0..times_each) |_| try d.team(way, train.card_teams.productBlocks(cols, rows), 128 * 128 * inner, a);
+        const now: card.Gauge.Now = if (gauge) |*g| g.read() else .{};
+        try d.wait();
+        const s = @as(f64, @floatFromInt(card.now() - from)) / 1e9;
+        print("  {t}, {d} high: {d:.2} ms, {d:.2} million million products a second, {d} MHz, {d:.0} W, {d} C\n", .{ way, stack, s * 1000 / times_each, @as(f64, @floatFromInt(rows * cols * inner * times_each)) / s / 1e12, now.megahertz orelse 0, now.watts orelse 0, now.celsius orelse 0 });
+    };
+    return true;
+}
+fn shapeOf(name: []const u8) ?model.Shape {
+    const Name = enum { @"135m", @"1b", @"3b", @"4b", @"8b" };
+    return switch (std.meta.stringToEnum(Name, name) orelse return null) {
+        .@"135m" => .{ .vocab = 49152, .width = 576, .layers = 30, .heads = 9, .groups = 3, .head = 64, .inner = 1536, .eps = 1e-5, .tied = true },
+        .@"1b" => .{ .vocab = 128256, .width = 2048, .layers = 16, .heads = 32, .groups = 8, .head = 64, .inner = 8192, .eps = 1e-5, .tied = true },
+        .@"3b" => .{ .vocab = 128256, .width = 3072, .layers = 28, .heads = 24, .groups = 8, .head = 128, .inner = 8192, .eps = 1e-5, .tied = true },
+        .@"4b" => .{ .vocab = 151936, .width = 2560, .layers = 36, .heads = 32, .groups = 8, .head = 128, .inner = 9728, .eps = 1e-6, .qk_norm = true, .tied = true },
+        .@"8b" => .{ .vocab = 151936, .width = 4096, .layers = 36, .heads = 32, .groups = 8, .head = 128, .inner = 12288, .eps = 1e-6, .qk_norm = true },
+    };
+}
+
+fn speed(size: []const u8, context: usize, more: []const u8, only_size: bool) !bool {
+    const s = shapeOf(size) orelse return error.WrongArguments;
+    const rank = 16;
+    const random = train.random;
+    // Every matrix is made of the same few numbers: only their count matters.
+    const row = try memory.take(f32, @max(s.width, s.inner));
+    for (row, 0..) |*x, i| x.* = @floatCast((random.unit(1, i) - 0.5) * 0.04);
+    const blocks = try memory.take(u8, s.inner * s.width / 32 * 18);
+    for (blocks, 0..) |*b, i| b.* = @truncate(random.mix(2, i));
+    for (0..blocks.len / 18) |i| std.mem.writeInt(u16, blocks[i * 18 ..][0..2], @bitCast(@as(f16, 0.002)), .little);
+    const ones = try memory.take(f32, @max(s.width, s.head));
+    @memset(ones, 1);
+    const turns = try memory.take(f64, s.head / 2);
+    for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 1e6, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
+    const layers = try memory.take(model.Layer(f32), s.layers);
+    const params = try memory.take(model.Param(f32), s.layers * model.module_count * 2);
+    var numbers: usize = 0;
+    const wide = s.heads * s.head;
+    const narrow = s.groups * s.head;
+    const sizes = [_][2]usize{ .{ wide, s.width }, .{ narrow, s.width }, .{ narrow, s.width }, .{ s.width, wide }, .{ s.inner, s.width }, .{ s.inner, s.width }, .{ s.width, s.inner } };
+    for (layers, 0..) |*l, i| {
+        l.* = .{ .first = .{ .gain = ones[0..s.width] }, .second = .{ .gain = ones[0..s.width] } };
+        if (s.qk_norm) {
+            l.q = .{ .gain = ones[0..s.head] };
+            l.k = .{ .gain = ones[0..s.head] };
+        }
+        for (&l.linear, sizes, 0..) |*x, z, k| {
+            const at: u32 = @intCast((i * model.module_count + k) * 2);
+            x.* = .{ .out = z[0], .in = z[1], .weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = blocks[0 .. z[0] * z[1] / 32 * 18] } }, .a = at, .b = at + 1 };
+            for (params[at..][0..2], [_][2]usize{ .{ rank, z[1] }, .{ z[0], rank } }, 0..) |*p, q, both| {
+                p.* = .{ .rows = q[0], .cols = q[1], .w = try memory.take(f32, q[0] * q[1]) };
+                for (p.w, 0..) |*w, j| w.* = if (both == 0) row[j % row.len] else 0;
+                numbers += p.w.len;
+            }
+        }
+    }
+    const rows: train.matrix.Rows(f32) = .of(row.ptr, 0);
+    const S = struct {
+        var m: model.Model(f32) = undefined;
+    };
+    S.m = .{ .shape = s, .pool = &pool, .table = .{ .plain = rows }, .out = .{ .plain = rows }, .last = .{ .gain = ones[0..s.width] }, .layers = layers, .params = params, .scale = 2, .rank = rank, .turns = turns };
+    try engine.init(&memory, &S.m, .{ .most = context, .dropout = false, .states = .eight });
+    // Without a card: the least that it takes.
+    if (!only_size) try engine.keepMore(try the_card.free() -| (512 << 20));
+    print("{s} at {d}: {d} million numbers learn, {d} MB of graphics memory, the work of {d} of {d} layers kept\n", .{ size, context, numbers / 1_000_000, engine.d.used >> 20, engine.work.len, s.layers });
+    if (only_size) return true;
+    if (engine.d.used > try the_card.free()) {
+        print("that is more than there is\n", .{});
+        return false;
+    }
+    var from = card.now();
+    try engine.fill(try the_card.load(engine.d.used));
+    const states = try memory.take(train.optimizer.State, params.len);
+    for (states, params) |*x, *p| x.* = try .init(.eight, &memory, p.w.len);
+    try engine.push(states);
+    print("loaded in {d} ms\n", .{(card.now() - from) / 1_000_000});
+    const gauge = card.Gauge.open(&the_card);
+    const tokens = try memory.take(u32, context);
+    const targets = try memory.take(i32, context);
+    for (tokens, targets, 0..) |*t, *g, i| {
+        t.* = @intCast(random.mix(3, i) % s.vocab);
+        g.* = @intCast(random.mix(4, i) % s.vocab);
+    }
+    const line: model.Line = .{ .tokens = tokens, .targets = targets, .segments = &.{.{ .start = 0, .end = @intCast(context) }} };
+    if (std.mem.eql(u8, more, "parts")) the_card.times = &times;
+    const lines = std.fmt.parseInt(usize, more, 10) catch 4;
+    var first: [2]f64 = undefined;
+    var good = true;
+    from = card.now();
+    var done: usize = 0;
+    for (0..lines) |i| {
+        try engine.forget();
+        const began = card.now();
+        const loss = try engine.train(&line, &.{ .scale = 1 });
+        try engine.d.wait();
+        const ms = (card.now() - began) / 1_000_000;
+        const square = try engine.square();
+        const now: card.Gauge.Now = if (gauge) |*g| g.read() else .{};
+        const heat = now.celsius orelse 0;
+        print("  line {d}: {d} ms, loss {d:.4}, gradient {e:.6}, {d} C, {d} MHz\n", .{ i, ms, loss / @as(f64, @floatFromInt(context)), @sqrt(square), heat, now.megahertz orelse 0 });
+        if (i == 0) first = .{ loss, square } else good = good and first[0] == loss and first[1] == square;
+        good = good and std.math.isFinite(loss) and std.math.isFinite(square) and square > 0;
+        // The first line waits for the driver to make the kernels ready.
+        if (i == 0) from = card.now() else done += context;
+        // The card itself holds 87 C by going slower, as in a long run.
+        if (heat >= 90) {
+            print("the card is too hot to go on\n", .{});
+            break;
+        }
+        if (card.now() - from > 150 * std.time.ns_per_s) break;
+    }
+    if (done > 0) print("{d} tokens a second\n", .{done * std.time.ns_per_s / (card.now() - from)});
+    const before = card.now();
+    for (0..params.len) |i| try engine.update(i, &.{ .step = 1, .rate = 1e-4, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 });
+    try engine.d.wait();
+    print("the optimizer: {d} ms\n", .{(card.now() - before) / 1_000_000});
+    for (times.list[0..times.n]) |*t| print("  {s}: {d} times, {d} ms\n", .{ t.name, t.count, t.ns / 1_000_000 });
+    if (!good) print("the same line gave other numbers, or none\n", .{});
+    return good;
+}

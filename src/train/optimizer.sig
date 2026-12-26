@@ -11,6 +11,7 @@ const std = @import("std");
 const Pool = @import("task_pool").Pool;
 const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
+const codes = @import("codes.sig");
 
 pub const Schedule = enum { linear, cosine, constant_with_warmup, constant };
 
@@ -30,7 +31,7 @@ pub fn rate(schedule: Schedule, step: u64, total: u64, warmup: u64) f64 {
 }
 
 pub const Kind = enum { full, eight };
-const block = 256;
+const block = codes.block;
 const part = 64 * block;
 
 pub const How = struct {
@@ -44,6 +45,26 @@ pub const How = struct {
     /// The gradients are multiplied by this first.
     scale: f64 = 1,
     seed: u64 = 0,
+
+    pub const Numbers = struct { b1: f32, b2: f32, n1: f32, n2: f32, size: f32, root: f32, keep: f32, eps: f32, scale: f32 };
+    pub fn numbers(h: *const How) Numbers {
+        const t: f64 = @floatFromInt(h.step);
+        return .{
+            .b1 = @floatCast(h.beta1),
+            .b2 = @floatCast(h.beta2),
+            .n1 = @floatCast(1 - h.beta1),
+            .n2 = @floatCast(1 - h.beta2),
+            .size = @floatCast(h.rate / (1 - std.math.pow(f64, h.beta1, t))),
+            .root = @floatCast(1 / @sqrt(1 - std.math.pow(f64, h.beta2, t))),
+            .keep = @floatCast(1 - h.rate * h.decay),
+            .eps = @floatCast(h.eps),
+            .scale = @floatCast(h.scale),
+        };
+    }
+    /// Of the random numbers of one parameter in this step.
+    pub fn keyFor(h: *const How, key: u64) u64 {
+        return random.keyOf(h.seed, &.{ key, h.step });
+    }
 };
 
 /// The two memories of one parameter.
@@ -65,7 +86,7 @@ pub const State = struct {
     }
 
     pub fn update(s: *State, pool: *Pool, w: []f32, g: []const f32, how: *const How, key: u64) void {
-        const by = By{ .s = s, .w = w, .g = g, .how = how, .key = random.keyOf(how.seed, &.{ key, how.step }) };
+        const by = By{ .s = s, .w = w, .g = g, .how = how, .key = how.keyFor(key) };
         pool.each((w.len + part - 1) / part, &by);
     }
     const By = struct {
@@ -93,21 +114,12 @@ pub const State = struct {
                 for (m, s.m8[from..end]) |*x, c| x.* = m_grid[@as(u8, @bitCast(c))] * s.m_scale[k];
                 for (v, s.v8[from..end]) |*x, c| x.* = v_grid[c] * s.v_scale[k];
             }
-            const b1: f32 = @floatCast(h.beta1);
-            const b2: f32 = @floatCast(h.beta2);
-            const n1: f32 = @floatCast(1 - h.beta1);
-            const n2: f32 = @floatCast(1 - h.beta2);
-            const t: f64 = @floatFromInt(h.step);
-            const size: f32 = @floatCast(h.rate / (1 - std.math.pow(f64, h.beta1, t)));
-            const root: f32 = @floatCast(1 / @sqrt(1 - std.math.pow(f64, h.beta2, t)));
-            const keep: f32 = @floatCast(1 - h.rate * h.decay);
-            const eps: f32 = @floatCast(h.eps);
-            const scale: f32 = @floatCast(h.scale);
+            const c = h.numbers();
             for (b.w[from..end], b.g[from..end], m, v) |*w, raw, *mm, *vv| {
-                const g = raw * scale;
-                mm.* = b1 * mm.* + n1 * g;
-                vv.* = b2 * vv.* + n2 * g * g;
-                w.* = w.* * keep - size * mm.* / (@sqrt(vv.*) * root + eps);
+                const g = raw * c.scale;
+                mm.* = c.b1 * mm.* + c.n1 * g;
+                vv.* = c.b2 * vv.* + c.n2 * g * g;
+                w.* = w.* * c.keep - c.size * mm.* / (@sqrt(vv.*) * c.root + c.eps);
             }
             if (!eight) return;
             var top_m: f32 = 0;
@@ -116,55 +128,37 @@ pub const State = struct {
                 top_m = @max(top_m, @abs(x));
                 top_v = @max(top_v, y);
             }
-            const sm = above(top_m);
-            const sv = above(top_v);
+            const sm = codes.above(top_m);
+            const sv = codes.above(top_v);
             s.m_scale[k] = sm;
             s.v_scale[k] = sv;
             for (m, v, s.m8[from..end], s.v8[from..end], from..) |x, y, *cm, *cv, at| {
                 const chance = random.mix(b.key, at);
-                const a = toCode(@abs(x) / sm, 127, m_grid[0..128], @truncate(chance));
+                const a = codes.pick(@abs(x) / sm, 127, ofDirection, @truncate(chance));
                 cm.* = if (x < 0) -@as(i8, @intCast(a)) else @intCast(a);
-                cv.* = toCode(y / sv, 255, &v_grid, @truncate(chance >> 32));
+                cv.* = @intCast(codes.pick(y / sv, 255, ofSize, @truncate(chance >> 32)));
             }
         }
     };
 };
-fn above(x: f32) f32 {
-    if (!(x > 0)) return 1;
-    return @floatCast(std.math.scalbn(@as(f64, 1), @intFromFloat(@ceil(@log2(@as(f64, x))))));
-}
-/// One of the two codes around `x`, of 0 to 1.
-inline fn toCode(x: f32, comptime top: comptime_int, grid: []const f32, chance: u32) u8 {
-    var root = @sqrt(@sqrt(x));
-    if (top == 255) root = @sqrt(root);
-    var c: u32 = @intFromFloat(@min(top, root * top));
-    // The root is rounded: find the true neighbour.
-    if (c < top and grid[c + 1] <= x) c += 1;
-    if (c > 0 and grid[c] > x) c -= 1;
-    if (c == top) return top;
-    const share = (x - grid[c]) / (grid[c + 1] - grid[c]);
-    return @intCast(c + @intFromBool(@as(f64, @floatFromInt(chance)) * 0x1p-32 < share));
-}
 const m_grid: [256]f32 = blk: {
     @setEvalBranchQuota(10_000);
     var out: [256]f32 = undefined;
-    for (&out, 0..) |*o, i| {
-        const c: i8 = @bitCast(@as(u8, i));
-        const x = @as(f64, @floatFromInt(c)) / 127;
-        o.* = @floatCast(x * x * x * if (c < 0) -x else x);
-    }
+    for (&out, 0..) |*o, i| o.* = codes.direction(@bitCast(@as(u8, i)));
     break :blk out;
 };
 const v_grid: [256]f32 = blk: {
     @setEvalBranchQuota(10_000);
     var out: [256]f32 = undefined;
-    for (&out, 0..) |*o, i| {
-        const x = @as(f64, @floatFromInt(i)) / 255;
-        const y = x * x;
-        o.* = @floatCast(y * y * y * y);
-    }
+    for (&out, 0..) |*o, i| o.* = codes.size(i);
     break :blk out;
 };
+inline fn ofDirection(c: u32) f32 {
+    return m_grid[c];
+}
+inline fn ofSize(c: u32) f32 {
+    return v_grid[c];
+}
 
 /// The gradient's length over parts that are added up in order, so that it
 /// does not hang on the threads.

@@ -62,6 +62,8 @@ pub fn Linear(comptime F: type) type {
         out: usize = 0,
         in: usize = 0,
         weight: Weight(F) = undefined,
+        /// What a packed weight is made from, as long as it has no bytes.
+        source: ?matrix.Rows(F) = null,
         bias: []const F = &.{},
         bias_param: u32 = no_param,
         /// Adapter: a is rank x in, b is out x rank.
@@ -278,7 +280,7 @@ pub fn Model(comptime F: type) type {
             }
         }
 
-        fn dropKey(key: u64, layer: usize, module: Module) u64 {
+        pub fn dropKey(key: u64, layer: usize, module: Module) u64 {
             return random.mix(key, layer * 16 + @intFromEnum(module) + 1);
         }
         const Drop = struct {
@@ -596,7 +598,7 @@ pub fn Model(comptime F: type) type {
         fn check(self: *Self) error{Stopped}!void {
             if (self.stop) |s| if (s.ask(s.context)) return error.Stopped;
         }
-        fn lookUp(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
+        pub fn lookUp(self: *Self, line: *const Line, x: []F, learn: ?*const Learn) void {
             const w = self.shape.width;
             const rows: matrix.Rows(F) = switch (self.table) {
                 .plain => |r| r,

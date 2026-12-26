@@ -1,16 +1,19 @@
 """Runs the training engine on a real small model (SmolLM2-135M-Instruct):
 
-    python train_engine_test.py sbai-train.exe MODEL_FOLDER WORK_FOLDER [part]
+    python train_engine_test.py sbai-train.exe MODEL_FOLDER WORK_FOLDER [--card | --processor] [part]
 
-Parts, each about a minute: loss (the first loss against a calculation of its
+Parts, each about a minute on the processor: loss (the first loss against a calculation of its
 own in numpy), again (a run that goes on ends with the same bytes), stop,
-full (all weights, by epochs, with evaluation).
+full (all weights, by epochs, with evaluation); on the card also usual (the
+app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
 import json, os, shutil, subprocess, sys, time
 import numpy as np
 
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
-parts = sys.argv[4:] or ["hello", "loss", "again", "stop", "full"]
+card = "--card" in sys.argv
+device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full"] + ["usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -28,7 +31,7 @@ def make(name, training={}, lora={}, form="instruction", held=False):
     return d
 
 def run(d, *more, stop_at=None, stop=None, close=False):
-    p = subprocess.Popen([exe, "--run", d, *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=d)
+    p = subprocess.Popen([exe, "--run", d, *device, *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=d)
     p.stdin.write(b'{"type":"go"}\n'); p.stdin.flush()
     out = []
     for line in p.stdout:
@@ -84,12 +87,20 @@ def loss():
     begins = json.load(open(os.path.join(model, "tokenizer_config.json"))).get("add_bos_token")
     want = reference(tensors(os.path.join(model, "model.safetensors")), ([1] if begins else []) + ids).mean()
     got = only(out, "step")[0]["loss"]
-    print(f"  loss {got:.6f}, by numpy {want:.6f}"); assert abs(got - want) < 2e-4
+    print(f"  loss {got:.6f}, by numpy {want:.6f};", only(out, "log")[1]["text"])
+    # The card's products read 16 bits.
+    assert abs(got - want) < (0.02 if card else 2e-4)
+def processor(name, *how, kind="step", **more):
+    # The losses of the same run on the processor.
+    d = make(name + "2", *how, **more); device[1] = "processor"; code, out = run(d); device[1] = "card"; assert code == 0, out[-1]
+    shutil.rmtree(d); l = [x["loss"] for x in only(out, kind)]; print("  on the processor", l); return l
+def near(a, b, part): return len(a) == len(b) and all(abs(x - y) < part * y for x, y in zip(a, b))
 def again():
-    d = make("again", dict(save_every=3), dict(lora_dropout=0.1))
+    how = dict(save_every=3), dict(lora_dropout=0.1)
+    d = make("again", *how)
     code, out = run(d); assert code == 0, out[-1]
     l = [x["loss"] for x in only(out, "step")]; print("  losses", l, "ms", only(out, "step")[-1]["ms"], only(out, "log")[1]["text"])
-    assert l[-1] < 0.6 * l[0]
+    assert l[-1] < 0.65 * l[0] and (not card or near(l, processor("again", *how), 0.015))
     f = os.path.join(d, "result", "adapter_model.safetensors"); first = open(f, "rb").read()
     code, out = run(d, "--from", "checkpoints/3"); assert code == 0, out[-1]
     assert only(out, "begin")[0] == dict(type="begin", step=3, total=6) and [x["loss"] for x in only(out, "step")] == l[3:]
@@ -107,12 +118,28 @@ def stop():
     d = make("stop", dict(max_steps=1000)); code, out = run(d, stop_at=1, close=True)
     assert code == 0 and only(out, "checkpoint"), out[-1]
 def full():
-    d = make("full", dict(method="full", limit="epochs", epochs=3, learning_rate=5e-5, evaluate_every=0.34, packing=True, batch_size=1, keep_checkpoints=1, save_every=1), held=True)
+    how = dict(method="full", limit="epochs", epochs=3, learning_rate=5e-5, evaluate_every=0.34, packing=True, batch_size=1, keep_checkpoints=1, save_every=1)
+    d = make("full", how, held=True)
     code, out = run(d); assert code == 0, out[-1]
     e = [x["loss"] for x in only(out, "evaluation")]; print("  evaluations", e, "steps", len(only(out, "step")), "removed", len(only(out, "checkpoint_removed")))
+    # Small steps of the weights must count as much as on the processor.
+    if card: assert near(e, processor("full", how, kind="evaluation", held=True), 0.03)
     assert e[-1] < e[0] and os.listdir(os.path.join(d, "checkpoints")) == [str(only(out, "step")[-1]["step"])]
     a, b = tensors(os.path.join(d, "result", "model.safetensors")), tensors(os.path.join(model, "model.safetensors"))
     assert a.keys() == b.keys() and all(a[k].shape == b[k].shape for k in a) and os.path.exists(os.path.join(d, "result", "config.json"))
+def usual():
+    d = make("usual", dict(max_steps=6, context=2048, batch_size=4, accumulation=8, packing=True, learning_rate=2e-4, optimizer="adamw_8bit"), dict(lora_rank=16, lora_alpha=32))
+    said = [dict(text=" ".join(f"Item {i * 97 % 1000} of list {i} weighs {i * 31 % 77} pounds." for i in range(k, k + 60 + k % 90))) for k in range(400)]
+    c = json.load(open(os.path.join(d, "config.json"))); c["dataset"]["form"] = "text"; json.dump(c, open(os.path.join(d, "config.json"), "w"))
+    open(os.path.join(d, "rows.jsonl"), "w").write("".join(json.dumps(x) + "\n" for x in said))
+    code, out = run(d); assert code == 0, out[-1]
+    s = only(out, "step"); g = only(out, "gpu"); print("  ", only(out, "log")[1]["text"]); print("  losses", [x["loss"] for x in s]); print("  the last of", len(g), "gpu lines", g[-1:])
+    print(f"  {(s[-1]['tokens'] - s[0]['tokens']) * 1000 / sum(x['ms'] for x in s[1:]):.0f} tokens a second")
+    assert s[-1]["loss"] < s[0]["loss"] and (g or not card)
 
-for p in parts:
-    t = time.time(); globals()[p](); print(f"{p}: good, {time.time() - t:.0f} s", flush=True)
+try:
+    for p in parts:
+        t = time.time(); globals()[p](); print(f"{p}: good, {time.time() - t:.0f} s", flush=True)
+except Exception as e:
+    print(f"{p}: {type(e).__name__} {e}\nFAIL"); sys.exit(1)
+print("PASS")

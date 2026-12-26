@@ -180,7 +180,9 @@ pub const Loaded = struct {
     why: []const u8 = "",
     why_room: [200]u8 = undefined,
 
-    /// `l` must stay where it is; `close` also after an error.
+    /// `l` must stay where it is; `close` also after an error. Weights for 4
+    /// bits are only looked up, and there is no room for gradients yet: see
+    /// `here`.
     pub fn open(l: *Loaded, memory: *Memory, pool: *Pool, folder: []const u8, want: Want) Error!void {
         l.memory = memory;
         l.pool = pool;
@@ -205,9 +207,9 @@ pub const Loaded = struct {
         const turns = try memory.take(f64, s.head / 2);
         for (turns, 0..) |*t, i| t.* = l.config.turn(i);
         l.model.turns = turns;
-        l.model.table = try l.matrix("model.embed_tokens.weight", s.vocab, s.width, full or want.adapter.?.table or s.tied and want.adapter.?.out, false);
+        l.model.table = try l.matrix("model.embed_tokens.weight", s.vocab, s.width, full or want.adapter.?.table or s.tied and want.adapter.?.out, null);
         // Some files keep a table of their own although the config says tied.
-        if (!s.tied) l.model.out = try l.matrix("lm_head.weight", s.vocab, s.width, full or want.adapter.?.out, false);
+        if (!s.tied) l.model.out = try l.matrix("lm_head.weight", s.vocab, s.width, full or want.adapter.?.out, null);
         l.model.last = try l.norm("model.norm.weight", s.width);
         l.model.layers = try memory.take(model.Layer(F), s.layers);
         for (l.model.layers, 0..) |*x, i| try l.layer(x, i);
@@ -217,6 +219,20 @@ pub const Loaded = struct {
     pub fn close(l: *Loaded) void {
         l.weights.close();
     }
+    /// The processor does the work: packs what is to have 4 bits, and makes
+    /// room for the gradients.
+    pub fn here(l: *Loaded) Error!void {
+        for (l.model.params) |*p| p.g = try l.memory.take(F, p.w.len);
+        for (l.model.layers) |*x| for (&x.linear) |*o| if (o.weight == .packed_rows) {
+            const to = try l.memory.take(u8, o.out * (o.in / 32 * 18));
+            if (!pack(l.pool, o.source.?, o.out, o.in, to)) {
+                l.why = not_numbers;
+                return error.WeightsBroken;
+            }
+            o.weight.packed_rows.bytes = to;
+        };
+    }
+    pub const not_numbers = "a weight holds something that is not a number";
 
     fn layer(l: *Loaded, x: *model.Layer(F), i: usize) Error!void {
         x.* = .{};
@@ -237,7 +253,7 @@ pub const Loaded = struct {
                 else => "mlp",
             };
             o.* = .{ .out = size[0], .in = size[1] };
-            o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, l.want.four_bits);
+            o.weight = try l.matrix(name(&b, "model.layers.{d}.{s}.{t}.weight", .{ i, part, m }), size[0], size[1], l.want.adapter == null, if (l.want.four_bits) &o.source else null);
             const bias = name(&b, "model.layers.{d}.{s}.{t}.bias", .{ i, part, m });
             if (l.weights.find(bias) != null) {
                 const v = try l.vector(bias, size[0]);
@@ -281,7 +297,7 @@ pub const Loaded = struct {
         const text = try l.memory.take(u8, which.len);
         @memcpy(text, which);
         const n = std.math.mul(usize, rows, cols) catch return error.NotEnoughMemory;
-        l.params[l.count] = .{ .name = text, .rows = rows, .cols = cols, .w = try l.memory.take(F, n), .g = try l.memory.take(F, n) };
+        l.params[l.count] = .{ .name = text, .rows = rows, .cols = cols, .w = try l.memory.take(F, n) };
         l.count += 1;
         return @intCast(l.count - 1);
     }
@@ -292,9 +308,8 @@ pub const Loaded = struct {
             else => .real,
         } };
     }
-    const matrixes = @import("matrix.sig");
 
-    fn matrix(l: *Loaded, which: []const u8, rows: usize, cols: usize, learns: bool, small: bool) Error!model.Weight(F) {
+    fn matrix(l: *Loaded, which: []const u8, rows: usize, cols: usize, learns: bool, small: ?*?matrixes.Rows(F)) Error!model.Weight(F) {
         const v = try l.view(which, rows, cols);
         const from = stored(v, cols);
         if (learns) {
@@ -305,14 +320,10 @@ pub const Loaded = struct {
             if (std.mem.eql(u8, which, "model.embed_tokens.weight")) l.params[at].group = .table;
             return .{ .param = at };
         }
-        if (small and cols % 32 == 0) {
-            const row = cols / 32 * 18;
-            const to = try l.memory.take(u8, rows * row);
-            var bad: std.atomic.Value(bool) = .init(false);
-            l.pool.each(rows, &Pack{ .from = from, .cols = cols, .row = row, .to = to, .bad = &bad });
-            if (bad.load(.acquire)) return l.blame("the weight {s} holds something that is not a number", which, error.WeightsBroken);
-            return .{ .packed_rows = .{ .type = .q4_0, .bytes = to } };
-        }
+        if (small) |source| if (cols % 32 == 0) {
+            source.* = from;
+            return .{ .packed_rows = .{ .type = .q4_0, .bytes = &.{} } };
+        };
         return .{ .plain = from };
     }
     fn vector(l: *Loaded, which: []const u8, n: usize) Error!model.Norm(F) {
@@ -340,13 +351,18 @@ pub const Loaded = struct {
             };
         }
     };
-    const Pack = struct {
-        from: matrixes.Rows(F),
+    const matrixes = @import("matrix.sig");
+};
+
+/// Rows to 4 bits; false when there is something that is not a number.
+pub fn pack(pool: *Pool, from: @import("matrix.sig").Rows(F), rows: usize, cols: usize, to: []u8) bool {
+    const Job = struct {
+        from: @TypeOf(from),
         cols: usize,
         row: usize,
         to: []u8,
         bad: *std.atomic.Value(bool),
-        pub fn run(p: *const Pack, row: usize) void {
+        pub fn run(p: *const @This(), row: usize) void {
             var at: usize = 0;
             while (at < p.cols) : (at += 256) {
                 var x: [256]F = undefined;
@@ -359,7 +375,10 @@ pub const Loaded = struct {
             }
         }
     };
-};
+    var bad: std.atomic.Value(bool) = .init(false);
+    pool.each(rows, &Job{ .from = from, .cols = cols, .row = cols / 32 * 18, .to = to, .bad = &bad });
+    return !bad.load(.acquire);
+}
 
 test "config: what is taken, what is refused with a reason" {
     const t = std.testing;
@@ -429,6 +448,7 @@ test "a folder comes in: frozen, packed, learning, and in two files" {
         S.one = .{};
         defer S.one.close();
         try S.one.open(&S.memory, &S.pool, dir, want);
+        try S.one.here();
         try t.expectEqual(if (want.adapter == null) names.len else @as(usize, 14), S.one.count);
         try S.one.model.prepare(&S.memory, 4, .on, true, false);
         loss.* = try S.one.model.loss(&line);

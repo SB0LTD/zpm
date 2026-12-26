@@ -1,4 +1,4 @@
-//! Training of language models on the CPU. `run.sig` holds the whole job,
+//! Training of language models, on an NVIDIA card or the processor. `run.sig` holds the whole job,
 //! `tools/train_engine.sig` is the program around it.
 pub const matrix = @import("matrix.sig");
 pub const model = @import("model.sig");
@@ -14,6 +14,11 @@ pub const watch = @import("watch.sig");
 pub const load = @import("load.sig");
 pub const rows = @import("rows.sig");
 pub const run = @import("run.sig");
+pub const card = @import("card.sig");
+pub const card_kernels = @import("card_kernels.sig");
+pub const card_teams = @import("card_teams.sig");
+pub const card_model = @import("card_model.sig");
+pub const card_test = @import("card_test.sig");
 
 test {
     _ = matrix;
@@ -30,4 +35,5 @@ test {
     _ = jinja;
     _ = optimizer;
     _ = @import("model_test.sig");
+    _ = card_test;
 }
