@@ -6,8 +6,8 @@ const std = @import("std");
 const sql = @import("sql");
 const DB = sql.Database(.{ .tables = 16, .columns = 12, .rows_per_table = 16, .text_bytes = 1024, .expr_nodes = 1024, .work_rows = 512 });
 var db: DB = .{};
-var catalog_db: DB = .{};
 var result: DB.Result = .{};
+var wide_result: WideDB.Result = .{};
 var assertions: usize = 0;
 var failures: usize = 0;
 
@@ -17,9 +17,13 @@ fn check(ok: bool) bool {
     return ok;
 }
 
-fn run(d: *DB, statements: []const []const u8) void {
+fn resultOf(d: anytype) *@TypeOf(d.*).Result {
+    return if (@TypeOf(d.*) == DB) &result else &wide_result;
+}
+
+fn run(d: anytype, statements: []const []const u8) void {
     for (statements) |source| {
-        d.execute(source, &result) catch |err| {
+        d.execute(source, resultOf(d)) catch |err| {
             _ = check(false);
             std.debug.print("FAIL {s}\n  {s} {s}\n", .{ source, @errorName(err), if (d.messages.describes(err)) d.messages.text(.message) else "" });
             continue;
@@ -29,23 +33,25 @@ fn run(d: *DB, statements: []const []const u8) void {
 }
 
 /// Rows formatted as `a|b|...`, one string per row.
-fn rows(d: *DB, source: []const u8, expected: []const []const u8) void {
-    d.execute(source, &result) catch |err| {
+fn rows(d: anytype, source: []const u8, expected: []const []const u8) void {
+    d.execute(source, resultOf(d)) catch |err| {
         _ = check(false);
         std.debug.print("FAIL {s}\n  {s} {s}\n", .{ source, @errorName(err), if (d.messages.describes(err)) d.messages.text(.message) else "" });
         return;
     };
-    if (!check(result.row_count == expected.len)) std.debug.print("FAIL {s}\n  {d} rows, want {d}\n", .{ source, result.row_count, expected.len });
-    for (0..result.row_count) |i| {
+    const answer = resultOf(d);
+    if (!check(answer.row_count == expected.len)) std.debug.print("FAIL {s}\n  {d} rows, want {d}\n", .{ source, answer.row_count, expected.len });
+    for (0..answer.row_count) |i| {
         var line: [4096]u8 = undefined;
         var used: usize = 0;
-        for (result.row(i)[0..result.column_count], 0..) |*cell, column| {
+        for (answer.row(i)[0..answer.column_count], 0..) |*cell, column| {
             if (column != 0) {
                 line[used] = '|';
                 used += 1;
             }
-            var buffer: [DB.Io.format_bytes]u8 = undefined;
-            const text = if (cell.* == .null_value) "NULL" else DB.Io.format(cell, false, &d.session, &buffer) catch "?";
+            const Io = @TypeOf(d.*).Io;
+            var buffer: [Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else Io.format(cell, false, &d.session, &buffer) catch "?";
             @memcpy(line[used..][0..text.len], text);
             used += text.len;
         }
@@ -58,8 +64,8 @@ fn rows(d: *DB, source: []const u8, expected: []const []const u8) void {
 }
 
 /// The statement fails with `message` and `detail`.
-fn refuses(d: *DB, source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) void {
-    if (d.execute(source, &result)) |_| {
+fn refuses(d: anytype, source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) void {
+    if (d.execute(source, resultOf(d))) |_| {
         _ = check(false);
         std.debug.print("FAIL accepted: {s}\n", .{source});
     } else |err| {
@@ -106,8 +112,45 @@ fn syntaxForms() void {
     rows(d, "SELECT pg_get_viewdef('doc2', true)", &.{" SELECT '<a/>'::xml OPERATOR(other.||) '<b/>'::xml AS c;"});
 }
 
+const WideDB = sql.Database(.{ .tables = 12, .columns = 40, .rows_per_table = 16, .text_bytes = 512, .expr_nodes = 1024, .work_rows = 512 });
+var wide_db: WideDB = .{};
+
+/// merge.sql: the sizes of a system catalog, by MERGE and through a view.
+fn relationSizes() void {
+    const d = &wide_db;
+    const read = "SELECT reltuples, relpages FROM pg_class WHERE oid = 'pg_depend'::regclass";
+    rows(d, "MERGE INTO pg_class c USING (SELECT 'pg_depend'::regclass AS oid) AS j ON j.oid = c.oid WHEN MATCHED THEN UPDATE SET reltuples = reltuples + 1 RETURNING j.oid::regclass::text, c.reltuples", &.{"pg_depend|0"});
+    rows(d, read, &.{"0|0"});
+    run(d, &.{"CREATE VIEW classv AS SELECT * FROM pg_class"});
+    rows(d, "MERGE INTO classv c USING pg_namespace n ON n.oid = c.relnamespace WHEN MATCHED AND c.oid = 'pg_depend'::regclass THEN UPDATE SET reltuples = reltuples - 1 RETURNING c.oid", &.{"2608"});
+    rows(d, read, &.{"-1|0"});
+    rows(d, "UPDATE classv SET reltuples = 7, relpages = 3 WHERE relname = 'pg_depend' RETURNING relname::text, reltuples + 1, relpages", &.{"pg_depend|8|3"});
+    rows(d, read, &.{"7|3"});
+    // A second matching source row is an error for MERGE, not for UPDATE.
+    refuses(d, "MERGE INTO pg_class c USING (VALUES (1), (2)) v(n) ON c.relname = 'pg_depend' WHEN MATCHED THEN UPDATE SET reltuples = v.n", error.CardinalityViolation, "MERGE command cannot affect row a second time", "");
+    rows(d, "UPDATE pg_class SET reltuples = v.n FROM (VALUES (5), (6)) v(n) WHERE relname = 'pg_depend' RETURNING n", &.{"5"});
+    rows(d, read, &.{"5|3"});
+    // Undone with its transaction.
+    const slot = d.begin() catch unreachable;
+    d.statement(slot, "UPDATE pg_class SET reltuples = 9 WHERE relname = 'pg_depend'", &wide_result, .{}) catch {
+        _ = check(false);
+    };
+    d.abort(slot);
+    rows(d, read, &.{"5|3"});
+    // Everything that defines a relation stays refused, by any form.
+    refuses(d, "MERGE INTO pg_class c USING (VALUES (1)) v(n) ON c.relname = 'pg_depend' WHEN MATCHED THEN UPDATE SET relname = 'x'", error.InsufficientPrivilege, "permission denied for table pg_class", "");
+    refuses(d, "MERGE INTO pg_class c USING (VALUES (1)) v(n) ON c.relname = 'pg_depend' WHEN MATCHED THEN DELETE", error.InsufficientPrivilege, "permission denied for table pg_class", "");
+    refuses(d, "DELETE FROM pg_attribute", error.InsufficientPrivilege, "permission denied for table pg_attribute", "");
+    // attoptions = NULL where there are none.
+    run(d, &.{ "CREATE TYPE pair AS (a int, b int)", "UPDATE pg_catalog.pg_attribute SET attoptions = NULL WHERE attrelid = 'pair'::regclass" });
+    run(d, &.{ "CREATE ROLE plain", "SET ROLE plain" });
+    refuses(d, "MERGE INTO pg_class c USING (VALUES (1)) v(n) ON c.relname = 'pg_depend' WHEN MATCHED THEN UPDATE SET reltuples = 1", error.InsufficientPrivilege, "permission denied for table pg_class", "");
+    run(d, &.{"RESET ROLE"});
+}
+
 pub fn main() !void {
     syntaxForms();
+    relationSizes();
     if (failures != 0) {
         std.debug.print("SQL-CATALOG-WRITES: {d} of {d} assertions failed\n", .{ failures, assertions });
         return error.CatalogWritesContractFailed;

@@ -264,6 +264,14 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// pg_proc.protrftypes of a routine (CREATE FUNCTION ... TRANSFORM FOR
     /// TYPE): the routine in `target`, the type OIDs in text (4 bytes each).
     routine_transform = 164,
+    // Catalogs lane (round 22): kinds 180 and 181.
+    /// relpages and reltuples a superuser gave a system catalog: its OID
+    /// in `target`, reltuples (float4 bits) in `flags`, relpages in
+    /// `grant_flags`. A user relation's are activity.RelationSize.
+    catalog_size = 180,
+    /// A pg_depend row a superuser deleted: view `grantee`'s dependency on
+    /// column number `sub` of relation `target`.
+    depend_removed = 181,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -4405,6 +4413,8 @@ pub fn Objects(comptime config: types.Config) type {
         /// A trigger_state object was inserted since the store opened: the
         /// row write paths look for one only then.
         trigger_states: bool = false,
+        /// The same for catalog_size and depend_removed objects.
+        catalog_writes: bool = false,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4436,6 +4446,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
                 .trigger_state => a.target == b.target and a.grantee == b.grantee,
+                .catalog_size => a.target == b.target,
+                .depend_removed => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub,
                 .fk_clone => a.oid == b.oid,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
@@ -4593,6 +4605,24 @@ pub fn Objects(comptime config: types.Config) type {
             o.xmax_csn = 0;
             if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
             if (o.kind == .trigger_state) self.trigger_states = true;
+            if (o.kind == .catalog_size or o.kind == .depend_removed) self.catalog_writes = true;
+        }
+
+        /// The sizes given to system catalog `oid` (catalog_size).
+        pub fn catalogSize(self: *const Self, oid: u32, snap: storage.Snapshot) ?*const Object {
+            if (!self.catalog_writes) return null;
+            for (&self.items) |*o| if (o.kind == .catalog_size and o.target == oid and visible(o, snap)) return o;
+            return null;
+        }
+
+        /// Whether view `view`'s dependency on column number `number` of
+        /// relation `table` was deleted (depend_removed).
+        pub fn dependencyRemoved(self: *const Self, view: u32, table: u32, number: i32, snap: storage.Snapshot) bool {
+            if (!self.catalog_writes) return false;
+            for (&self.items) |*o| {
+                if (o.kind == .depend_removed and o.target == table and o.grantee == view and o.sub == number and visible(o, snap)) return true;
+            }
+            return false;
         }
 
         /// The recorded tgenabled of table `table`'s clone of row trigger
@@ -5048,6 +5078,7 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
                 raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or
+                raw == @intFromEnum(Kind.catalog_size) or raw == @intFromEnum(Kind.depend_removed) or
                 (raw >= @intFromEnum(Kind.transform) and raw <= @intFromEnum(Kind.routine_transform)) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
@@ -5095,6 +5126,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 .index_inherits => o.oid == 0 and o.target != 0 and o.grantee != 0 and o.target != o.grantee and o.sub == 0,
                 .trigger_state => o.oid == 0 and o.target != 0 and o.sub == 0,
+                .catalog_size => o.oid == 0 and o.target != 0 and o.target < first_oid and o.grantee == 0 and o.sub == 0,
+                .depend_removed => o.oid == 0 and o.target >= first_oid and o.grantee >= first_oid and o.sub > 0,
                 .fk_clone => o.oid >= first_oid and o.target != 0 and o.grantee != 0 and o.sub != 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
                 // legacy grantor) or the grantor's OID. Grant rows carry
@@ -5246,6 +5279,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .index_inherits => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .trigger_state => !has_name and o.owner == 0 and (o.flags == 'O' or o.flags == 'D' or o.flags == 'R' or o.flags == 'A') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .catalog_size => !has_name and o.owner == 0 and o.role_count == 0 and o.text_len == 0,
+                .depend_removed => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .fk_clone => has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
@@ -5786,7 +5821,7 @@ pub fn Objects(comptime config: types.Config) type {
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
                     .trigger_state => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
-                    .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
+                    .fk_clone, .depend_removed => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);
                         const member_live = self.roleExists(grantee);

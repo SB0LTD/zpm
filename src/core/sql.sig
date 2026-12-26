@@ -7206,7 +7206,15 @@ pub fn Database(comptime config: Config) type {
             var also_after: ?usize = null;
             const work_bounds = viewBounds(&self.workspace.query);
             defer restoreBounds(&self.workspace.query, work_bounds);
-            if (self.dmlView(original, parsed, snap)) |view| {
+            // A superuser's write of a system catalog, named directly (below)
+            // or through a view: a query whose rows are carried out.
+            var write: CatalogWrite = .{};
+            var catalog_query: ?[]const u8 = null;
+            if (self.dmlView(original, parsed, snap)) |view| through: {
+                if (explain == null and parsed.* != .insert) {
+                    catalog_query = try self.catalogWrite(original, &statement_copy, &write, view, snap);
+                    if (catalog_query != null) break :through;
+                }
                 // restrict_nonsystem_relation_kind applies to writes through a
                 // view as well as reads (55000), before any INSTEAD OF trigger,
                 // rule or automatic rewrite runs.
@@ -7298,11 +7306,9 @@ pub fn Database(comptime config: Config) type {
                     return;
                 }
             }
-            // UPDATE pg_class SET reltuples / relpages: a query whose rows
-            // are kept as the relations' sizes.
-            var size_set: RelationSizeSet = .{};
-            const sizes = if (explain == null and view_owner == null and statement_copy == .update) try self.relationSizeUpdate(original, &statement_copy, &size_set, snap) else null;
-            if (sizes) |rewritten| {
+            if (catalog_query == null and explain == null and view_owner == null and (statement_copy == .update or statement_copy == .delete or statement_copy == .merge))
+                catalog_query = try self.catalogWrite(original, &statement_copy, &write, null, snap);
+            if (catalog_query) |rewritten| {
                 if (self.txs[slot].read_only) return self.readOnlyFailure(parsed);
                 text = rewritten;
             }
@@ -7412,10 +7418,7 @@ pub fn Database(comptime config: Config) type {
                         self.workspace.query.pinned_cells = 0;
                         self.workspace.query.pinned_refs = 0;
                     }
-                    if (sizes != null) {
-                        self.outcome = .{ .affected = try self.storeRelationSizes(slot, source, root, size_set, snap), .command = .update };
-                        return;
-                    }
+                    if (catalog_query != null) return self.applyCatalogWrite(slot, source, root, &write, snap);
                     if (plans.dml_len != 0) try self.queryModifyingCtes(slot, source, snap);
                     return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
@@ -11557,7 +11560,7 @@ pub fn Database(comptime config: Config) type {
                 .publication_table, .publication_schema => o.grantee == oid,
                 .index_inherits => o.target == oid or o.grantee == oid,
                 .trigger_state => o.target == oid,
-                .fk_clone => o.target == oid or o.grantee == oid,
+                .fk_clone, .depend_removed => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
@@ -33973,12 +33976,13 @@ pub fn Database(comptime config: Config) type {
         /// storage, owned by the bootstrap superuser. Generated from
         /// catalog.bootstrap_relations, nothing stored; listed first, as a
         /// sequential scan of PostgreSQL's pg_class meets them first.
-        noinline fn bootstrapClassRows(self: *const Self, sink: *X.RowSink) Error!void {
+        noinline fn bootstrapClassRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             for (catalog_module.bootstrap_relations) |relation| {
                 if (relation.view == .pg_database and self.catalog.databases == null) continue;
                 try classRow(sink, relation.oid, @tagName(relation.view), catalog_module.catalog_namespace, 'r', catalog_module.viewColumns(relation.view).len, .{
                     .has_index = true,
                     .row_type = catalog_module.bootstrapRowType(relation.oid),
+                    .size = if (self.catalog_objects.catalogSize(relation.oid, snapshot)) |size| .{ .tuples = @bitCast(size.flags), .pages = @bitCast(size.grant_flags) } else .{},
                 });
             }
         }
@@ -34416,7 +34420,7 @@ pub fn Database(comptime config: Config) type {
             if (try self.fixedSchemaViewRows(session_values, snapshot, view, sink)) return;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
-            if (view == .pg_class) try self.bootstrapClassRows(sink);
+            if (view == .pg_class) try self.bootstrapClassRows(snapshot, sink);
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
@@ -48056,7 +48060,7 @@ pub fn Database(comptime config: Config) type {
                 .operator => self.temporaryNamespace(object.target),
                 .index_inherits => self.temporaryIndex(object.target),
                 .trigger_state => self.temporaryOid(object.target),
-                .fk_clone => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
+                .fk_clone, .depend_removed => self.temporaryOid(object.target) or self.temporaryOid(object.grantee),
                 else => false,
             };
         }
@@ -63117,34 +63121,43 @@ pub fn Database(comptime config: Config) type {
             self.relation_sizes_open = open;
         }
 
-        /// A superuser may write any catalog in PostgreSQL. The columns of
-        /// pg_class that hold no definition, relpages and reltuples, can be
-        /// written here: `UPDATE pg_class SET reltuples = v ... WHERE c`
-        /// becomes the query `SELECT oid, v, ... FROM pg_class ... WHERE c`,
-        /// whose rows storeRelationSizes keeps. Returns the text that query
-        /// reads, or null for every other statement, which resolveTarget
-        /// refuses.
-        noinline fn relationSizeUpdate(self: *Self, original: []const u8, parsed: *A.Statement, set: *RelationSizeSet, snap: Snapshot) Error!?[]const u8 {
-            const update = &parsed.update;
-            if (self.dialect != .postgres or !types.same(identName(original, update.table).slice(), "pg_class")) return null;
-            if (update.schema) |schema| if (!types.same(identName(original, schema).slice(), "pg_catalog")) return null;
-            if (!self.privilegedRole(snap) or self.dependRelation(original, update.schema, update.table, snap) != null) return null;
-            if (update.returning.targets.len != 0 or update.with != ast.none or update.current_of != null) return null;
+        /// A superuser may write any catalog in PostgreSQL. RamSQL computes
+        /// its catalogs, so a write is accepted where the change has a
+        /// meaning here (CatalogWrite.Kind) and refused by resolveTarget
+        /// otherwise. An accepted UPDATE, DELETE or MERGE becomes the query
+        /// `SELECT key..., new value..., RETURNING list FROM catalog ...
+        /// WHERE ...`, whose rows applyCatalogWrite carries out. `view`: the
+        /// statement names this view, a plain SELECT from the catalog.
+        /// Returns the text that query reads, or null.
+        noinline fn catalogWrite(self: *Self, original: []const u8, parsed: *A.Statement, write: *CatalogWrite, view: ?usize, snap: Snapshot) Error!?[]const u8 {
+            if (self.dialect != .postgres) return null;
             const pool = self.workspace.pool();
-            const items = pool.assignmentsOf(update.assignments);
-            for (items) |*item| {
-                if (item.indirection != ast.none or pool.nodes[item.value].kind == .default_value) return null;
-                const column = identName(original, item.column);
-                const place = if (types.same(column.slice(), "reltuples")) &set.tuples else if (types.same(column.slice(), "relpages")) &set.pages else return null;
-                if (place.* != 0) return null;
-                set.count += 1;
-                place.* = set.count;
+            const Written = struct { schema: ?ast.Ident, table: ast.Ident, alias: ?ast.Ident, only: bool, assignments: ast.Run, where: u16, also: u16 = ast.none, from: u16, returning: *const A.Returning };
+            const named: Written = switch (parsed.*) {
+                .update => |*update| if (update.with != ast.none or update.current_of != null) return null else
+                    .{ .schema = update.schema, .table = update.table, .alias = update.alias, .only = update.only, .assignments = update.assignments, .where = update.where, .from = update.from, .returning = &update.returning },
+                .delete => |*delete| if (delete.with != ast.none or delete.current_of != null) return null else
+                    .{ .schema = delete.schema, .table = delete.table, .alias = delete.alias, .only = delete.only, .assignments = .{}, .where = delete.where, .from = delete.using, .returning = &delete.returning },
+                .merge => |*merge| blk: {
+                    if (merge.with != ast.none or merge.when_count != 1) return null;
+                    const when = &merge.whens[0];
+                    if (!when.matched or when.by_source or (when.action != .update and when.action != .delete)) return null;
+                    break :blk .{ .schema = merge.table.schema, .table = merge.table.name, .alias = merge.table.alias, .only = merge.only,
+                        .assignments = if (when.action == .update) when.assignments else .{}, .where = merge.on, .also = when.condition, .from = merge.source, .returning = &merge.returning };
+                },
+                else => return null,
+            };
+            const deletes = parsed.* == .delete or (parsed.* == .merge and parsed.merge.whens[0].action == .delete);
+            if (view == null) {
+                const name = identName(original, named.table);
+                write.kind = CatalogWrite.kindOf(name.slice()) orelse return null;
+                if (named.schema) |schema| if (!types.same(identName(original, schema).slice(), "pg_catalog")) return null;
+                if (self.dependRelation(original, named.schema, named.table, snap) != null) return null;
             }
-            const sources: usize = if (update.from == ast.none) 0 else pool.queries[update.from].item_count;
-            if (sources + 1 > config.relations) return null;
+            if (!self.privilegedRole(snap)) return null;
 
             const work = &self.workspace.query;
-            const limit = original.len + 16;
+            const limit = original.len + 512 + if (view) |index| self.tables[index].query.slice().len else 0;
             const need = nested_module.cellsFor(Cell, limit);
             if (work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return work.short(.work_cells);
             const at = work.cells.len - work.top_cells - work.pinned_cells - need;
@@ -63153,14 +63166,52 @@ pub fn Database(comptime config: Config) type {
             const bytes: [*]u8 = @ptrCast(&work.cells[at]);
             var text: RewriteText = .{ .bytes = bytes[0..limit], .len = 0 };
             _ = try text.add(original);
-            const oid = try text.ident("oid");
+            var shown: CatalogShape = .{};
+            if (view) |index| if (!try self.catalogView(index, &text, &shown, snap)) return null;
+            if (view != null) write.kind = shown.kind;
+            if (deletes != (write.kind == .dependency)) return null;
+
+            // The assigned columns.
+            const items = pool.assignmentsOf(named.assignments);
+            var assigned: [2]Name = undefined;
+            for (items) |*item| {
+                if (item.indirection != ast.none or pool.nodes[item.value].kind == .default_value) return null;
+                const written = identName(original, item.column);
+                const column = if (view != null) shown.base(self, written.slice()) orelse return null else written.slice();
+                const place = switch (write.kind) {
+                    .sizes => if (types.same(column, "reltuples")) &write.tuples else if (types.same(column, "relpages")) &write.pages else return null,
+                    // Column options are only taken away.
+                    .options => if (types.same(column, "attoptions") and pool.nodes[item.value].kind == .null_literal) &write.tuples else return null,
+                    .dependency => return null,
+                };
+                if (place.* != 0) return null;
+                assigned[write.values] = written;
+                write.values += 1;
+                place.* = @intCast(write.kind.keys().len + write.values - 1);
+            }
+            const sources: usize = if (named.from == ast.none) 0 else pool.queries[named.from].item_count;
+            if (sources + 1 > config.relations) return null;
+            write.joined = sources != 0;
+            write.command = switch (parsed.*) {
+                .update => .update,
+                .delete => .delete,
+                else => .merge,
+            };
+            // RETURNING shows the new row: an assigned column is its new
+            // value. OLD and NEW, and `*` over a changed row, have no form
+            // here.
+            const returned = pool.returningOf(named.returning.targets);
+            if (named.returning.old_alias != null or named.returning.new_alias != null) return null;
+            for (returned) |*item| if (item.star) {
+                if (!deletes or parsed.* == .merge) return null;
+            } else if (oldOrNew(pool, original, item.expr) or containsKind(pool, item.expr, .scalar_subquery) or containsKind(pool, item.expr, .exists_subquery) or containsKind(pool, item.expr, .in_subquery)) return null;
 
             const root = try pool.newQuery();
             const q = &pool.queries[root];
-            q.items[0] = .{ .schema = update.schema, .name = update.table, .alias = update.alias, .only = update.only };
+            q.items[0] = .{ .schema = named.schema, .name = named.table, .alias = named.alias, .only = named.only };
             for (0..sources) |index| {
                 const item = &q.items[index + 1];
-                item.* = pool.queries[update.from].items[index];
+                item.* = pool.queries[named.from].items[index];
                 if (item.group_end != ast.none) item.group_end += 1;
                 if (index == 0) {
                     item.join = .cross;
@@ -63168,52 +63219,288 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             q.item_count = sources + 1;
-            q.where = update.where;
-            try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .column, .name = oid, .qualifier = update.alias orelse update.table }) });
-            for (items, 1..) |*item, position| {
-                const ty: types.Type = if (set.tuples == position) .float4 else .int4;
+            q.where = if (named.also == ast.none) named.where else if (named.where == ast.none) named.also else
+                try pool.add(.{ .kind = .and_op, .a = named.where, .b = named.also });
+            const qualifier = named.alias orelse named.table;
+            for (write.kind.keys()) |key| {
+                const column = if (view != null) shown.exposed(self, key) orelse return null else key;
+                try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .column, .name = try text.ident(column), .qualifier = qualifier }) });
+            }
+            for (items, write.kind.keys().len..) |*item, position| {
+                const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == position) .float4 else .int4;
                 try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = -1, .a = item.value }) });
+            }
+            write.returning = returned.len != 0;
+            for (returned) |*item| {
+                if (!item.star) for (items, 0..) |*value, position| {
+                    const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == write.kind.keys().len + position) .float4 else .int4;
+                    substituteColumn(pool, original, item.expr, assigned[position].slice(), identName(original, qualifier).slice(), value.value, ty) catch return null;
+                };
+                try pool.pushTarget(q, item.*);
             }
             pool.complex = true;
             parsed.* = .{ .query = root };
             return text.bytes[0..text.len];
         }
 
-        /// Output columns of relationSizeUpdate's query (0: not assigned;
-        /// column 0 is the relation's OID).
-        const RelationSizeSet = struct { tuples: u8 = 0, pages: u8 = 0, count: u8 = 0 };
+        /// What a write of a system catalog changes here.
+        const CatalogWrite = struct {
+            kind: Kind = .sizes,
+            command: types.CommandTag = .update,
+            /// Output columns holding the new reltuples and relpages (0: not
+            /// assigned; the first ones are the row's key).
+            tuples: u8 = 0,
+            pages: u8 = 0,
+            values: u8 = 0,
+            /// FROM / USING items may meet a row more than once.
+            joined: bool = false,
+            returning: bool = false,
 
-        /// Keeps the rows of relationSizeUpdate's query for the transaction
-        /// (settleRelationSizes). Only a table, a materialized view or a
-        /// view has a place for them.
-        noinline fn storeRelationSizes(self: *Self, slot: u16, source: []const u8, root: u16, set: RelationSizeSet, snap: Snapshot) Error!usize {
+            const Kind = enum {
+                /// pg_class.reltuples and relpages: they hold no definition.
+                sizes,
+                /// pg_attribute.attoptions = NULL.
+                options,
+                /// DELETE of a view's dependency on a column (pg_depend).
+                dependency,
+
+                fn keys(self: Kind) []const []const u8 {
+                    return switch (self) {
+                        .sizes => &.{"oid"},
+                        .options => &.{ "attrelid", "attnum" },
+                        .dependency => &.{ "classid", "objid", "objsubid", "refclassid", "refobjid", "refobjsubid", "deptype" },
+                    };
+                }
+
+                fn columnsOf(self: Kind) []const catalog_module.ViewColumn {
+                    return catalog_module.viewColumns(switch (self) {
+                        .sizes => .pg_class,
+                        .options => .pg_attribute,
+                        .dependency => .pg_depend,
+                    });
+                }
+            };
+
+            fn kindOf(name: []const u8) ?Kind {
+                return if (types.same(name, "pg_class")) .sizes else if (types.same(name, "pg_attribute")) .options else if (types.same(name, "pg_depend")) .dependency else null;
+            }
+        };
+
+        /// A view that is a plain SELECT from a catalog, as far as writes
+        /// through it go: every one of its columns is a column of the
+        /// catalog (view_query_is_auto_updatable).
+        const CatalogShape = struct {
+            kind: CatalogWrite.Kind = .sizes,
+            view: usize = 0,
+            /// The catalog column behind each view column.
+            columns: [config.columns]u8 = @splat(0),
+
+            /// The catalog column view column `name` shows.
+            fn base(self: *const CatalogShape, db: *const Self, name: []const u8) ?[]const u8 {
+                const table = &db.tables[self.view];
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (types.same(column.name.slice(), name)) return self.kind.columnsOf()[self.columns[position]].name;
+                }
+                return null;
+            }
+
+            /// The view column showing catalog column `name`.
+            fn exposed(self: *const CatalogShape, db: *const Self, name: []const u8) ?[]const u8 {
+                const table = &db.tables[self.view];
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (types.same(self.kind.columnsOf()[self.columns[position]].name, name)) return column.name.slice();
+                }
+                return null;
+            }
+        };
+
+        noinline fn catalogView(self: *Self, view: usize, text: *RewriteText, out: *CatalogShape, snap: Snapshot) Error!bool {
+            const table = &self.tables[view];
+            if (table.relkind != 'v' or !self.catalog_objects.superuser(self.catalog_objects.owner(table.oid, snap), snap) or self.anyRule(view, snap)) return false;
+            for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }) |event| if (self.insteadTriggers(view, event, snap)) return false;
+            if (!mentionsWord(table.query.slice(), "pg_class") and !mentionsWord(table.query.slice(), "pg_attribute") and !mentionsWord(table.query.slice(), "pg_depend")) return false;
+            _ = try text.add(" ");
+            const start = try text.add(table.query.slice());
+            const pool = self.workspace.pool();
+            const q = &pool.queries[try P.parseQueryAt(text.bytes[0..text.len], start, text.len, pool)];
+            const source = text.bytes[0..text.len];
+            if (q.distinct or q.distinct_on_count != 0 or q.group_count != 0 or q.grouping_sets != ast.none or q.rollup or q.having != ast.none or
+                q.set_op != .none or q.cte_count != 0 or q.limit_present or q.offset_present or q.values != ast.none or q.item_count != 1) return false;
+            const item = &q.items[0];
+            if (item.query != ast.none or item.function != ast.none or item.column_aliases != ast.none or item.sample_method != 0) return false;
+            if (item.schema) |schema| if (!types.same(identName(source, schema).slice(), "pg_catalog")) return false;
+            out.view = view;
+            out.kind = CatalogWrite.kindOf(identName(source, item.name).slice()) orelse return false;
+            if (self.dependRelation(source, item.schema, item.name, snap) != null) return false;
+            const columns = out.kind.columnsOf();
+            var count: usize = 0;
+            for (q.targets[0..q.count]) |*column| {
+                if (column.star) {
+                    if (count + columns.len > table.column_count) return false;
+                    for (0..columns.len) |position| out.columns[count + position] = @intCast(position);
+                    count += columns.len;
+                    continue;
+                }
+                const n = &pool.nodes[column.expr];
+                if (n.kind != .column or n.star or count == table.column_count) return false;
+                const name = identName(source, n.name);
+                out.columns[count] = for (columns, 0..) |*candidate, position| {
+                    if (types.same(candidate.name, name.slice())) break @intCast(position);
+                } else return false;
+                count += 1;
+            }
+            return count == table.column_count;
+        }
+
+        /// A column of the OLD or NEW row under `id`.
+        fn oldOrNew(pool: *const A.Pool, source: []const u8, id: u16) bool {
+            if (id == ast.none) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .column) {
+                const name = identName(source, if (n.qualifier.len != 0) n.qualifier else n.name);
+                return types.same(name.slice(), "old") or types.same(name.slice(), "new");
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) if (oldOrNew(pool, source, item)) return true;
+            }
+            return false;
+        }
+
+        /// The references to the target's column `name` under `id` become
+        /// its new value (a copy of `value`, cast to the column's type).
+        fn substituteColumn(pool: *A.Pool, source: []const u8, id: u16, name: []const u8, relation: []const u8, value: u16, ty: types.Type) Error!void {
+            if (id == ast.none) return;
+            const n = pool.nodes[id];
+            if (n.kind == .column) {
+                if (n.star) return error.UnsupportedStatement;
+                if (!types.same(identName(source, n.name).slice(), name)) return;
+                if (n.qualifier.len != 0 and !types.same(identName(source, n.qualifier).slice(), relation)) return;
+                const copy = try copyTree(pool, value);
+                pool.nodes[id] = .{ .kind = .cast, .cast_type = ty, .typmod = -1, .a = copy, .next = n.next };
+                return;
+            }
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) {
+                    const following = pool.nodes[item].next;
+                    try substituteColumn(pool, source, item, name, relation, value, ty);
+                    item = following;
+                }
+            }
+        }
+
+        /// Runs catalogWrite's query and carries out its rows for the
+        /// transaction; the RETURNING list becomes the statement's rows.
+        noinline fn applyCatalogWrite(self: *Self, slot: u16, source: []const u8, root: u16, write: *const CatalogWrite, snap: Snapshot) Error!void {
             reader_exclusion.require();
-            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
-            const depth = self.txs[slot].userSavepoints();
-            if (depth > std.math.maxInt(u8)) return error.StatementTooComplex;
+            const work = &self.workspace.query;
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, root, snap, &self.session, work);
+            const keys = write.kind.keys().len;
+            var kept: usize = 0;
             for (0..list.count) |position| {
                 try self.session.checkpoint();
-                const row = X.rowAt(&self.workspace.query, list, position);
-                const oid: u32 = @intCast(row[0].integer);
-                const index = self.visibleTableSlot(oid, snap) orelse
-                    return self.raiseWith(error.UnsupportedStatement).message("the statistics of relation {d} cannot be changed", .{oid})
-                        .detail("Only tables, views and materialized views keep a changed relpages or reltuples.", .{}).raise();
-                const stats = self.tableStats(index);
-                if (stats.pending_slot != 0 and stats.pending_slot != @as(u32, slot) + 1)
-                    return self.raiseWith(error.SerializationFailure).message("could not serialize access due to concurrent update", .{}).raise();
-                var size = stats.sizeFor(slot);
-                for ([_]u8{ set.tuples, set.pages }, [_][]const u8{ "reltuples", "relpages" }) |column, name| {
-                    if (column != 0 and row[column] == .null_value)
-                        return self.raiseWith(error.NotNullViolation).message("null value in column \"{s}\" of relation \"pg_class\" violates not-null constraint", .{name}).raise();
+                const row = X.rowAt(work, list, position);
+                if (write.joined) if (for (0..kept) |earlier| {
+                    if (sameCatalogRow(X.rowAt(work, list, earlier)[0..keys], row[0..keys])) break true;
+                } else false) {
+                    // The first joined row decides; MERGE refuses a second.
+                    if (write.command == .merge) return self.raiseWith(error.CardinalityViolation).message("MERGE command cannot affect row a second time", .{})
+                        .hint("Ensure that not more than one source row matches any one target row.", .{}).raise();
+                    continue;
+                };
+                switch (write.kind) {
+                    .sizes => try self.storeRelationSize(slot, row, write, snap),
+                    .options => try self.clearColumnOptions(row, snap),
+                    .dependency => return error.UnsupportedStatement,
                 }
-                if (set.tuples != 0) size.tuples = row[set.tuples].float4;
-                if (set.pages != 0) size.pages = @intCast(row[set.pages].integer);
-                stats.pending = size;
-                stats.pending_slot = slot + 1;
-                stats.pending_depth = @intCast(depth);
-                self.relation_sizes_open = true;
+                work.refs[list.start + kept] = work.refs[list.start + position];
+                kept += 1;
             }
-            return list.count;
+            self.outcome = .{ .affected = kept, .command = write.command };
+            if (!write.returning) return;
+            const p = &self.workspace.plans.items[root];
+            const first = keys + write.values;
+            const width = p.count - first;
+            if (width > config.columns) return error.ColumnCapacity;
+            if (work.cell_high - work.cell_low < kept * width) return work.short(.work_cells);
+            const base = work.cell_low;
+            work.cell_low += kept * width;
+            for (0..kept) |position| @memcpy(work.cells[base + position * width ..][0..width], X.rowAt(work, list, position)[first..][0..width]);
+            const returned = &self.outcome.returning;
+            returned.count = width;
+            returned.rows = kept;
+            returned.base = base;
+            returned.non_null_columns = .empty;
+            for (0..width) |column| {
+                returned.names[column] = p.names[first + column];
+                returned.types[column] = types.dataTypeOf(p.tys[first + column]);
+                returned.typmods[column] = p.typmods[first + column];
+            }
+        }
+
+        fn sameCatalogRow(a: []const Cell, b: []const Cell) bool {
+            for (a, b) |*x, *y| {
+                if (x.* == .integer and y.* == .integer and x.integer != y.integer) return false;
+                if (x.* == .pg_internal_char and y.* == .pg_internal_char and x.pg_internal_char != y.pg_internal_char) return false;
+            }
+            return true;
+        }
+
+        /// The new reltuples / relpages of one pg_class row. A table, a
+        /// view or a materialized view has a place for them; a system
+        /// catalog's are a catalog object.
+        noinline fn storeRelationSize(self: *Self, slot: u16, row: [*]const Cell, write: *const CatalogWrite, snap: Snapshot) Error!void {
+            const oid: u32 = @intCast(row[0].integer);
+            for ([_]u8{ write.tuples, write.pages }, [_][]const u8{ "reltuples", "relpages" }) |column, name| {
+                if (column != 0 and row[column] == .null_value)
+                    return self.raiseWith(error.NotNullViolation).message("null value in column \"{s}\" of relation \"pg_class\" violates not-null constraint", .{name}).raise();
+            }
+            if (for (catalog_module.bootstrap_relations) |relation| {
+                if (relation.oid == oid) break true;
+            } else false) {
+                const latest = self.ownWritesSnapshot(slot, snap);
+                var object: O.Object = .{ .kind = .catalog_size, .target = oid };
+                var size: activity.RelationSize = .{};
+                if (self.catalog_objects.findKey(&object, latest)) |index| {
+                    const old = &self.catalog_objects.items[index];
+                    if (old.xmax.epoch != 0) return self.raiseWith(error.SerializationFailure).message("could not serialize access due to concurrent update", .{}).raise();
+                    size = .{ .tuples = @bitCast(old.flags), .pages = @bitCast(old.grant_flags) };
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, index, snap);
+                }
+                if (write.tuples != 0) size.tuples = row[write.tuples].float4;
+                if (write.pages != 0) size.pages = @intCast(row[write.pages].integer);
+                object.flags = @bitCast(size.tuples);
+                object.grant_flags = @bitCast(size.pages);
+                try self.reserveWrites(slot, 1);
+                _ = try self.objectInsert(slot, &object, false, snap);
+                return;
+            }
+            const depth = self.txs[slot].userSavepoints();
+            if (depth > std.math.maxInt(u8)) return error.StatementTooComplex;
+            const index = self.visibleTableSlot(oid, snap) orelse
+                return self.raiseWith(error.UnsupportedStatement).message("the statistics of relation {d} cannot be changed", .{oid})
+                    .detail("Only tables, views, materialized views and system catalogs keep a changed relpages or reltuples.", .{}).raise();
+            const stats = self.tableStats(index);
+            if (stats.pending_slot != 0 and stats.pending_slot != @as(u32, slot) + 1)
+                return self.raiseWith(error.SerializationFailure).message("could not serialize access due to concurrent update", .{}).raise();
+            var size = stats.sizeFor(slot);
+            if (write.tuples != 0) size.tuples = row[write.tuples].float4;
+            if (write.pages != 0) size.pages = @intCast(row[write.pages].integer);
+            stats.pending = size;
+            stats.pending_slot = slot + 1;
+            stats.pending_depth = @intCast(depth);
+            self.relation_sizes_open = true;
+        }
+
+        /// attoptions = NULL of one pg_attribute row: nothing to do where
+        /// the column has none. ALTER TABLE takes a table column's away.
+        noinline fn clearColumnOptions(self: *Self, row: [*]const Cell, snap: Snapshot) Error!void {
+            const oid: u32 = @intCast(row[0].integer);
+            if (self.visibleTableSlot(oid, snap) == null or try self.columnOptionsCell(oid, row[1].integer) == .null_value) return;
+            return self.raiseWith(error.UnsupportedStatement).message("the options of column {d} of relation {d} cannot be changed in pg_attribute", .{ row[1].integer, oid })
+                .hint("Use ALTER TABLE ... ALTER COLUMN ... RESET.", .{}).raise();
         }
 
         fn countTuples(self: *Self, index: usize, inserted: usize, updated: usize, deleted: usize) void {
