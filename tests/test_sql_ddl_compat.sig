@@ -525,6 +525,26 @@ fn columnStatistics() !void {
     try expect(expression_rows, "ixs_expr|0|-1|{1,4,8}");
     try exec("REINDEX TABLE CONCURRENTLY ixs");
     try expect("SELECT starelid::regclass::text, count(*) FROM pg_statistic WHERE starelid IN ('ixs_expr'::regclass, 'ixs_plain'::regclass) GROUP BY starelid", "ixs_expr|1");
+    // create_index.sql: ALTER TABLE keeps the statistics of the columns and
+    // indexes it does not touch, and forgets a retyped column's. A new
+    // column and a new index have none before the next ANALYZE.
+    const kept_rows = "SELECT tablename, CASE WHEN tablename = 'ixs' THEN attname::text END FROM pg_stats WHERE tablename LIKE 'ixs%' ORDER BY 1, 2";
+    try expect(kept_rows, "ixs|c1;ixs|c2;ixs_expr|NULL");
+    try exec("ALTER TABLE ixs ALTER c2 TYPE text");
+    try expect(kept_rows, "ixs|c1;ixs_expr|NULL");
+    try exec("ALTER TABLE ixs ADD COLUMN c3 int DEFAULT 5");
+    try exec("CREATE INDEX ixs_new ON ixs ((c1 + 1))");
+    try expect(kept_rows, "ixs|c1;ixs_expr|NULL");
+    try expect("SELECT analyze_count, n_tup_ins FROM pg_stat_user_tables WHERE relname = 'ixs'", "1|3");
+    // Undone, the column has its statistics again.
+    const undone = try db.begin();
+    _ = try run(undone, "ALTER TABLE ixs ALTER c1 TYPE text");
+    try expectOn(undone, kept_rows, "");
+    db.abort(undone);
+    try expect(kept_rows, "ixs|c1;ixs_expr|NULL");
+    try exec("ANALYZE ixs");
+    try expect(kept_rows, "ixs|c1;ixs|c2;ixs|c3;ixs_expr|NULL;ixs_new|NULL");
+    try exec("DROP INDEX ixs_new");
     try exec("ALTER INDEX ixs_expr ALTER COLUMN 1 SET STATISTICS 0");
     try expect(expression_rows, "");
     try exec("DROP TABLE ixs");
