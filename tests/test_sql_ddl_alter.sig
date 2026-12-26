@@ -2452,18 +2452,27 @@ fn alterLocks() !void {
     try run("ALTER TABLE la RESET (autovacuum_enabled)");
     try expect(options, "NULL");
     try sameState(&.{options});
-    // The fillfactor a table has already changes no ctid; another one does,
-    // and waits for everybody.
+    // A new fillfactor is for rows to come: those there keep their ctids,
+    // and nobody waits.
     const fill = try db.begin();
-    try statement(fill, "ALTER TABLE la SET (fillfactor = 100)");
+    try statement(fill, "ALTER TABLE la SET (autovacuum_enabled = off, fillfactor = 20)");
     try same(try rows(fill, held), "la|ShareUpdateExclusiveLock;pg_toast|ShareUpdateExclusiveLock");
+    try expect("SELECT count(ctid) FROM la", "3");
     db.abort(fill);
-    const reader = try db.begin();
-    try same(try rows(reader, "SELECT count(ctid) FROM la"), "3");
-    const refill = try db.begin();
-    try parks(refill, "ALTER TABLE la SET (fillfactor = 20)");
-    db.abort(refill);
-    db.abort(reader);
+    try expect(options, "NULL");
+    try run("CREATE TABLE lf (a int, b uuid, c uuid)");
+    try run("INSERT INTO lf (a) SELECT g FROM generate_series(1, 14) g");
+    const last = "SELECT ctid FROM lf ORDER BY ctid DESC LIMIT 1";
+    try expect(last, "(0,14)");
+    try run("ALTER TABLE lf SET (fillfactor = 10)");
+    try expect(last, "(0,14)");
+    try run("VACUUM FULL lf");
+    try expect("SELECT count(*) > 0 FROM lf WHERE ctid > '(0,14)'", "t");
+    try run("TRUNCATE lf");
+    try run("ALTER TABLE lf RESET (fillfactor)");
+    try run("INSERT INTO lf (a) SELECT g FROM generate_series(1, 14) g");
+    try expect("SELECT count(DISTINCT (ctid::text::point)[0]) FROM lf", "1");
+    try run("DROP TABLE lf");
     // Reading system columns locks the table as any read does.
     for ([_][]const u8{ "SELECT ctid FROM la", "SELECT a.ctid FROM la a JOIN la b ON a.ctid = b.ctid", "SELECT (SELECT count(xmin) FROM la)" }) |read| {
         const system = try db.begin();
@@ -2513,7 +2522,20 @@ fn foreignKeyLocks() !void {
     // The other way round the DELETE waits, and then knows the key.
     const first = try db.begin();
     try statement(first, add);
-    try same(try rows(first, held), "la|AccessShareLock;la|ShareRowExclusiveLock;la_pkey|AccessShareLock;lb_pkey|AccessShareLock");
+    try same(try rows(first, held), "la|AccessShareLock;la|ShareRowExclusiveLock;la_pkey|AccessShareLock;lb|ShareRowExclusiveLock;lb_pkey|AccessShareLock");
+    // Readers of both tables go on, without the key; writers wait.
+    try expect("SELECT count(*) FROM la, lb WHERE la.f1 = lb.f1", "1");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname = 'nv'", "0");
+    try expect("SELECT count(*) FROM information_schema.table_constraints WHERE constraint_name = 'nv'", "0");
+    try expect("SELECT relname, relhastriggers FROM pg_class WHERE relname IN ('la', 'lb') ORDER BY 1", "la|f;lb|f");
+    try same(try rows(first, "SELECT relname, relhastriggers FROM pg_class WHERE relname IN ('la', 'lb') ORDER BY 1"), "la|t;lb|t");
+    const writer = try db.begin();
+    try parks(writer, "INSERT INTO lb VALUES (9, 9)");
+    db.abort(writer);
+    // Whoever trips over the key waits to see whether it stays.
+    const dropper = try db.begin();
+    try parks(dropper, "ALTER TABLE la DROP COLUMN f1");
+    db.abort(dropper);
     const late = try db.begin();
     try parks(late, "DELETE FROM la WHERE f1 = 1");
     try commit(first);
@@ -2523,7 +2545,7 @@ fn foreignKeyLocks() !void {
     // NOT VALID reads no row of the altered table.
     const unchecked = try db.begin();
     try statement(unchecked, add ++ " NOT VALID");
-    try same(try rows(unchecked, held), "la|ShareRowExclusiveLock;la_pkey|AccessShareLock");
+    try same(try rows(unchecked, held), "la|ShareRowExclusiveLock;la_pkey|AccessShareLock;lb|ShareRowExclusiveLock");
     try commit(unchecked);
     try expect(state, pending);
     // VALIDATE: writers of both tables go on; the others see the mark gone
@@ -2553,6 +2575,176 @@ fn foreignKeyLocks() !void {
     try commit(mixed);
     try expect("SELECT convalidated FROM pg_constraint WHERE conname = 'positive'", "t");
     try sameState(&.{ "SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'lb'::regclass ORDER BY 1", "SELECT * FROM lb ORDER BY f3" });
+    try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
+}
+
+/// ADD FOREIGN KEY on the table itself: undone by a savepoint, an abort and
+/// a failed check, several at once, next to other changes, and replayed.
+fn foreignKeyInPlace() !void {
+    reset();
+    const keys = "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY 1";
+    try run("CREATE TABLE pa (id int PRIMARY KEY, up int)");
+    try run("CREATE TABLE pc (a int, b int, c int)");
+    try run("INSERT INTO pa VALUES (1, 1), (2, 1)");
+    try run("INSERT INTO pc VALUES (1, 2, 7)");
+    const tx = try db.begin();
+    try statement(tx, "ALTER TABLE pc ADD CONSTRAINT k1 FOREIGN KEY (a) REFERENCES pa");
+    try db.savepoint(tx, "s");
+    try statement(tx, "ALTER TABLE pc ADD CONSTRAINT k2 FOREIGN KEY (b) REFERENCES pa, ADD CONSTRAINT k3 FOREIGN KEY (a) REFERENCES pa NOT VALID");
+    try same(try rows(tx, "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"), "3");
+    _ = try db.rollbackTo(tx, "s");
+    try same(try rows(tx, "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"), "1");
+    try statement(tx, "ALTER TABLE pa ADD CONSTRAINT self FOREIGN KEY (up) REFERENCES pa ON DELETE CASCADE");
+    try statement(tx, "INSERT INTO pc VALUES (2, 2, 2)");
+    try commit(tx);
+    try expect(keys, "k1|FOREIGN KEY (a) REFERENCES pa(id);self|FOREIGN KEY (up) REFERENCES pa(id) ON DELETE CASCADE");
+    try sameState(&.{ keys, "SELECT * FROM pc ORDER BY a" });
+    const undone = try db.begin();
+    try statement(undone, "ALTER TABLE pc ADD CONSTRAINT k2 FOREIGN KEY (b) REFERENCES pa");
+    db.abort(undone);
+    try rejects("ALTER TABLE pc ADD CONSTRAINT bad FOREIGN KEY (c) REFERENCES pa", error.ForeignKeyViolation, keys, "k1|FOREIGN KEY (a) REFERENCES pa(id);self|FOREIGN KEY (up) REFERENCES pa(id) ON DELETE CASCADE");
+    // More than the list has room for, and a rewrite after it.
+    for ([_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m6" }) |name| {
+        var text: [96]u8 = undefined;
+        try run(try std.fmt.bufPrint(&text, "ALTER TABLE pc ADD CONSTRAINT {s} FOREIGN KEY (b) REFERENCES pa", .{name}));
+    }
+    const mixed = try db.begin();
+    try statement(mixed, "ALTER TABLE pc ADD CONSTRAINT m7 FOREIGN KEY (b) REFERENCES pa");
+    try statement(mixed, "ALTER TABLE pc DROP CONSTRAINT m1, ADD COLUMN d int DEFAULT 4");
+    try statement(mixed, "ALTER TABLE pc ADD CONSTRAINT m8 FOREIGN KEY (a) REFERENCES pa");
+    try commit(mixed);
+    try expect("SELECT string_agg(conname::text, ',' ORDER BY conname) FROM pg_constraint WHERE contype = 'f'", "k1,m2,m3,m4,m5,m6,m7,m8,self");
+    try rejects("DELETE FROM pa WHERE id = 2", error.ForeignKeyViolation, "SELECT count(*) FROM pa", "2");
+    try sameState(&.{ keys, "SELECT * FROM pc ORDER BY a" });
+    // The clones of a key to a partitioned table.
+    try run("CREATE TABLE pp (id int PRIMARY KEY) PARTITION BY RANGE (id)");
+    try run("CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE pr (a int)");
+    try run("ALTER TABLE pr ADD CONSTRAINT kp FOREIGN KEY (a) REFERENCES pp");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conrelid = 'pr'::regclass", "2");
+    try rejects("INSERT INTO pr VALUES (3)", error.ForeignKeyViolation, "SELECT count(*) FROM pr", "0");
+    try sameState(&.{keys});
+    try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
+}
+
+fn databaseRow(_: ?*const anyopaque, index: usize) ?sql.DatabaseCatalogRow {
+    return if (index == 0) .{ .oid = 5, .owner = 10, .name = "postgres" } else null;
+}
+
+/// UPDATE pg_database SET datacl: the grants on the database, one entry
+/// written many times included (database.sql).
+fn databaseAcl() !void {
+    reset();
+    const provider: sql.DatabaseCatalogProvider = .{ .capacity = 1, .row = &databaseRow, .use_session_database_name = true };
+    db.setDatabaseCatalog(provider);
+    replica.setDatabaseCatalog(provider);
+    defer {
+        db.setDatabaseCatalog(null);
+        replica.setDatabaseCatalog(null);
+    }
+    const acl = "SELECT datacl FROM pg_database WHERE datname = current_database()";
+    const counted = "SELECT cardinality(datacl), datacl[1], datacl[cardinality(datacl)] FROM pg_database WHERE datname = current_database()";
+    const mine = " WHERE datname = current_database()";
+    const owner = "(SELECT datdba FROM pg_database WHERE datname = current_database())";
+    const grants = "SELECT has_database_privilege('dba_u', current_database(), 'CREATE'), has_database_privilege('dba_u', current_database(), 'CONNECT')";
+    try run("CREATE ROLE dba_u");
+    try expect(acl, "NULL");
+    const many = try db.begin();
+    try statement(many, "UPDATE pg_database SET datacl = array_fill(makeaclitem(" ++ owner ++ ", " ++ owner ++ ", 'USAGE', false), ARRAY[3])" ++ mine);
+    const inside = try rows(many, "SELECT cardinality(datacl), datacl[1]::text = datacl[3]::text, datacl[1]::text LIKE '%=U/%' FROM pg_database WHERE datname = current_database()");
+    try same(inside, "3|t|t");
+    try expect(acl, "NULL");
+    db.abort(many);
+    try expect(acl, "NULL");
+    try run("UPDATE pg_database SET datacl = array_fill(makeaclitem(" ++ owner ++ ", " ++ owner ++ ", 'USAGE', false), ARRAY[3])" ++ mine);
+    try expect("SELECT cardinality(datacl) FROM pg_database WHERE datname = current_database()", "3");
+    try sameState(&.{counted});
+    // What it says holds: PUBLIC lost CONNECT, dba_u gets CREATE.
+    try expect(grants, "f|f");
+    try run("UPDATE pg_database SET datacl = ARRAY[makeaclitem(" ++ owner ++ ", " ++ owner ++ ", 'CREATE, TEMP, CONNECT', false), makeaclitem('dba_u'::regrole, " ++ owner ++ ", 'CREATE', true)]" ++ mine);
+    try expect(grants, "t|f");
+    try sameState(&.{ acl, grants });
+    try run("GRANT CONNECT ON DATABASE postgres TO dba_u");
+    try expect(grants, "t|t");
+    try sameState(&.{ acl, grants });
+    try rejects("UPDATE pg_database SET datname = 'x'" ++ mine, error.InsufficientPrivilege, grants, "t|t");
+    try rejects("DELETE FROM pg_database", error.InsufficientPrivilege, grants, "t|t");
+    try rejects("UPDATE pg_database SET datacl = ARRAY[NULL::aclitem]" ++ mine, error.NullValueNotAllowed, grants, "t|t");
+    try run("UPDATE pg_database SET datacl = NULL" ++ mine);
+    try expect(acl, "NULL");
+    try sameState(&.{ acl, grants });
+    try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
+}
+
+/// ALTER INDEX ... RENAME locks the index, not its table.
+fn indexRenames() !void {
+    reset();
+    const held = "SELECT l.locktype, l.relation::regclass::text, l.objid::regclass::text, l.mode FROM pg_locks l WHERE (l.locktype = 'relation' AND l.relation >= 16384) OR l.locktype = 'object' ORDER BY 1, 2";
+    const names = "SELECT indexname FROM pg_indexes WHERE tablename LIKE 'ri%' ORDER BY 1";
+    try run("CREATE TABLE ri (a int PRIMARY KEY, b int CONSTRAINT ri_u UNIQUE, c int)");
+    try run("CREATE INDEX ri_c ON ri (c)");
+    try run("INSERT INTO ri VALUES (1, 1, 1), (2, 2, 2)");
+    try run("ALTER TABLE ri CLUSTER ON ri_c");
+    // An index's name is a relation's: no table gets it.
+    try rejects("CREATE TABLE ri_c (a int)", error.TableExists, "SELECT count(*) FROM ri", "2");
+    try rejects("CREATE TABLE ri_pkey (a int)", error.TableExists, "SELECT count(*) FROM ri", "2");
+    try rejects("ALTER TABLE ri RENAME TO ri_u", error.TableExists, "SELECT count(*) FROM ri", "2");
+    try expect(names, "ri_c;ri_pkey;ri_u");
+    const tx = try db.begin();
+    try statement(tx, "ALTER INDEX ri_c RENAME TO ri_d");
+    try same(try rows(tx, held), "object|NULL|ri|ShareUpdateExclusiveLock;relation|ri_d|NULL|ShareUpdateExclusiveLock");
+    try same(try rows(tx, names), "ri_d;ri_pkey;ri_u");
+    // Everybody else has the old name, and goes on reading and writing.
+    try expect(names, "ri_c;ri_pkey;ri_u");
+    try expect("SELECT 'ri_c'::regclass::text, to_regclass('ri_d') IS NULL, pg_get_indexdef('ri_c'::regclass)", "ri_c|t|CREATE INDEX ri_c ON public.ri USING btree (c)");
+    try expect("SELECT c FROM ri WHERE c = 2", "2");
+    try run("INSERT INTO ri VALUES (3, 3, 3)");
+    // Neither name is free, and the table's definition is held.
+    const other = try db.begin();
+    try parks(other, "CREATE TABLE ri_c (a int)");
+    db.abort(other);
+    const second = try db.begin();
+    try parks(second, "CREATE TABLE ri_d (a int)");
+    db.abort(second);
+    const third = try db.begin();
+    try parks(third, "DROP INDEX ri_c");
+    db.abort(third);
+    const fourth = try db.begin();
+    try parks(fourth, "ALTER TABLE ri ADD COLUMN d int");
+    db.abort(fourth);
+    try db.savepoint(tx, "s");
+    try statement(tx, "ALTER INDEX ri_d RENAME TO ri_e");
+    try statement(tx, "ALTER INDEX ri_pkey RENAME TO ri_key");
+    try statement(tx, "ALTER INDEX ri_u RENAME TO ri_v");
+    try same(try rows(tx, "SELECT conname FROM pg_constraint WHERE conrelid = 'ri'::regclass AND contype <> 'n' ORDER BY 1"), "ri_key;ri_v");
+    try expect("SELECT conname FROM pg_constraint WHERE conrelid = 'ri'::regclass AND contype <> 'n' ORDER BY 1", "ri_pkey;ri_u");
+    try expect(names, "ri_c;ri_pkey;ri_u");
+    _ = try db.rollbackTo(tx, "s");
+    try same(try rows(tx, names), "ri_d;ri_pkey;ri_u");
+    db.abort(tx);
+    try expect(names, "ri_c;ri_pkey;ri_u");
+    try expect("SELECT indexrelid::regclass::text FROM pg_index WHERE indisclustered", "ri_c");
+    // ALTER TABLE's form asks for more, on the index alone.
+    const table = try db.begin();
+    try statement(table, "ALTER TABLE ri_c RENAME TO ri_x");
+    try statement(table, "ALTER INDEX ri_pkey RENAME TO ri_key");
+    try same(try rows(table, "SELECT relation::regclass::text, mode FROM pg_locks WHERE locktype = 'relation' AND relation >= 16384 ORDER BY 1"), "ri_key|ShareUpdateExclusiveLock;ri_x|AccessExclusiveLock");
+    try statement(table, "ALTER TABLE ri ADD COLUMN d int DEFAULT 4");
+    try commit(table);
+    try expect(names, "ri_key;ri_u;ri_x");
+    try expect("SELECT indexrelid::regclass::text FROM pg_index WHERE indisclustered", "ri_x");
+    try sameState(&.{ names, "SELECT * FROM ri ORDER BY a", "SELECT indexrelid::regclass::text FROM pg_index WHERE indisclustered" });
+    try run("ALTER INDEX ri_u RENAME TO ri_w");
+    try run("ALTER INDEX ri_x RENAME TO ri_c");
+    try sameState(&.{ names, "SELECT conname FROM pg_constraint WHERE conrelid = 'ri'::regclass AND contype <> 'n' ORDER BY 1" });
+    try rejects("ALTER INDEX ri_c RENAME TO ri_w", error.TableExists, names, "ri_c;ri_key;ri_w");
+    // A partitioned index, by itself.
+    try run("CREATE TABLE rip (a int) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE rip1 PARTITION OF rip FOR VALUES FROM (0) TO (10)");
+    try run("CREATE INDEX rip_a ON rip (a)");
+    try run("ALTER INDEX rip_a RENAME TO rip_b");
+    try expect("SELECT indexname FROM pg_indexes WHERE tablename LIKE 'rip%' ORDER BY 1", "rip1_a_idx;rip_b");
+    try sameState(&.{names});
     try check(db.usage().transactions == 0 and db.usage().row_locks == 0 and db.usage().table_locks == 0);
 }
 
@@ -2866,6 +3058,9 @@ pub fn main() !void {
     try detachedChecks();
     try alterLocks();
     try foreignKeyLocks();
+    try foreignKeyInPlace();
+    try indexRenames();
+    try databaseAcl();
     try round20Generated();
     try round20Families();
     try round20Near();

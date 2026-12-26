@@ -502,12 +502,16 @@ fn craftedRecords() !void {
     try replayFails(objectRecord(&bytes, 102, 3, table, role, 0, 10, 2, 0, ""), error.ChangeRecordConflict);
     try replayFails(objectRecord(&bytes, 101, 3, 99999, role, 0, 10, 256, 0, ""), error.ChangeRecordConflict);
     try replayFails(objectRecord(&bytes, 101, 3, 99999, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
-    // Database rows (wave 6): only the current database (target 1), its
-    // privileges, PUBLIC without options, owner-issued rows from the
+    // Database rows (wave 6): only the current database (target 1),
+    // known privileges, PUBLIC without options, owner-issued rows from the
     // bootstrap owner, known grantees.
     const connect: u32 = 1 << 11;
     try replayFails(objectRecord(&bytes, 103, 1, table, role, 0, 10, connect, 0, ""), error.InvalidChangeRecord);
-    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, 10, 1 << 20, 0, ""), error.InvalidChangeRecord);
+    // An entry written many times (UPDATE pg_database) says how often: twice
+    // or more, in four bytes.
+    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, 10, connect, 0, "\x01\x00\x00\x00"), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, 10, connect, 0, "\x02\x00\x00"), error.InvalidChangeRecord);
     try replayFails(objectRecord(&bytes, 103, 1, 1, 0, 0, 10, connect, connect, ""), error.InvalidChangeRecord);
     try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, role, connect, 0, ""), error.InvalidChangeRecord);
     try replayFails(objectRecord(&bytes, 103, 0, 1, role, 0, 10, connect, 0, ""), error.InvalidChangeRecord);

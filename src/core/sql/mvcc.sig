@@ -105,8 +105,11 @@ pub fn Mvcc(comptime config: types.Config) type {
         /// `alter_settings`: the settings of table slot `table` changed in
         /// place; `new` is the key of the list before (Database.undoSettings).
         /// `validate_constraint`: constraint number `old` of table slot
-        /// `table` was validated in place.
-        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role, event_when, alter_settings, validate_constraint };
+        /// `table` was validated in place. `add_constraint`: constraint
+        /// number `old` was added in place. `rename_index`: an index was
+        /// renamed in place; `old` is its entry of Database.index_renames.
+        /// The four keep their command id: `new`, `old` of alter_settings.
+        pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page, rename_schema, event_role, event_when, alter_settings, validate_constraint, add_constraint, rename_index };
 
         /// `table` is the table slot (catalog relation, sequence slot);
         /// `old`/`new` are version indices. It is 16 bits once tables or
@@ -491,6 +494,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                     .event_role, .event_when => {},
                     .alter_settings => if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.undoSettings(entry.new, db.tables[entry.table].oid),
                     .validate_constraint => db.tables[entry.table].constraints[entry.old].not_valid = true,
+                    .add_constraint => S.removeLastConstraint(&db.tables[entry.table]),
+                    .rename_index => if (comptime @hasDecl(@TypeOf(db.*), "undoIndexRename")) db.undoIndexRename(entry.old),
                     .large_object_page => {
                         const pages = &db.large_pages.?;
                         pages.rollback(&.{pages.changeFromVersions(entry.old, entry.new)});
@@ -597,7 +602,10 @@ pub fn Mvcc(comptime config: types.Config) type {
                             S.scanPublish(table, @intCast(index), false);
                             version.publishDeletion(csn);
                         }
-                        if (entry.kind == .truncate) S.publishTruncate(table, csn);
+                        if (entry.kind == .truncate) {
+                            S.publishTruncate(table, csn);
+                            if (comptime @hasDecl(@TypeOf(db.*), "moveHeapLayout")) db.moveHeapLayout(entry.table);
+                        }
                     },
                     .alter_table => {
                         const old = &db.tables[entry.old];
@@ -639,7 +647,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                     .create_object, .drop_object => db.stampObject(entry.kind == .create_object, entry.new, entry.table, csn),
                     .object_insert => db.catalog_objects.stampInsert(entry.new, csn),
                     .object_delete => db.catalog_objects.stampDelete(entry.old, csn),
-                    .event_role, .event_when, .validate_constraint => {},
+                    .event_role, .event_when, .validate_constraint, .add_constraint => {},
+                    .rename_index => if (comptime @hasDecl(@TypeOf(db.*), "undoIndexRename")) db.keepIndexRename(entry.old),
                     .alter_settings => if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.keepSettings(entry.new),
                     .large_object_page => {
                         const pages = &db.large_pages.?;

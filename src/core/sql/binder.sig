@@ -1263,6 +1263,11 @@ pub fn Binder(comptime config: types.Config) type {
             /// ALTER INDEX ... RENAME of a constraint's index: a non-owner
             /// is told the index's name (RangeVarCallbackForAlterRelation).
             index_rename: bool = false,
+            /// Settings.rename_index: a secondary index by its number, a
+            /// constraint's by the constraint's, or the primary key written
+            /// with its column, which has no constraint of its own yet.
+            /// `index_command`: written ALTER INDEX, not ALTER TABLE.
+            renamed: struct { kind: enum { secondary, constraint, implicit } = .secondary, at: u32 = 0, index_command: bool = false } = .{},
             /// ALTER INDEX parent ATTACH PARTITION child: the child and
             /// parent index OIDs; the table is left as it is (round 7).
             attach_index: ?[2]u32 = null,
@@ -1280,7 +1285,12 @@ pub fn Binder(comptime config: types.Config) type {
                 toast: bool = false,
                 /// VALIDATE CONSTRAINT of CHECKs and foreign keys.
                 validate: bool = false,
-                _: u3 = 0,
+                /// ADD FOREIGN KEY to a plain table: under SHARE ROW
+                /// EXCLUSIVE.
+                add_foreign: bool = false,
+                /// The RENAME TO of an index (`renamed`).
+                rename_index: bool = false,
+                _: u1 = 0,
             };
         };
 
@@ -1370,7 +1380,27 @@ pub fn Binder(comptime config: types.Config) type {
         /// that resolves in schema `schema` (not public): stored qualified.
         pub const ViewQualifier = struct { at: usize, schema: []const u8 };
 
+        /// An index whose RENAME TO another transaction may still undo
+        /// (Database.index_renames): the table holds the new name, `old` is
+        /// the one everybody else sees and nobody may take.
+        pub const IndexRename = struct {
+            used: bool = false,
+            slot: u16 = 0,
+            table: u32 = 0,
+            oid: u32 = 0,
+            old: V.Name = .{},
+            /// Order of the renames, for an index renamed twice.
+            serial: u32 = 0,
+            /// The rename took the table's lock for itself: no lock on the
+            /// table PostgreSQL would have (pg_locks).
+            guard: bool = false,
+            /// The primary key had no constraint of its own before.
+            implicit: bool = false,
+        };
+
         pub const Context = struct {
+            /// The renames in progress.
+            index_renames: []const IndexRename = &.{},
             /// Records column references of one base table (ddl-alter).
             column_usage: ?*ColumnUsage = null,
             view_qualifiers: []const ViewQualifier = &.{},
@@ -14946,6 +14976,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// An index-like relation name in `namespace`: a table's primary key
         /// or UNIQUE constraint index, or a secondary index.
         fn indexNameTaken(context: *const Context, namespace: u32, name: []const u8) bool {
+            for (context.index_renames) |*rename| {
+                if (rename.used and rename.slot != context.snapshot.slot and context.tables[rename.table].namespace == namespace and types.same(rename.old.slice(), name)) return true;
+            }
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| {
@@ -15724,6 +15757,12 @@ pub fn Binder(comptime config: types.Config) type {
                         continue;
                     };
                 }
+                // CLUSTER ON names the index too.
+                if (from) |old| if (std.mem.startsWith(u8, item, RS.cluster_key ++ "=") and types.same(item[RS.cluster_key.len + 1 ..], old)) {
+                    try list.add(&.{ RS.cluster_key, "=", name });
+                    changed = true;
+                    continue;
+                };
                 try list.add(&.{item});
             }
             for (siglens, 1..) |siglen, number| if (siglen != 0) {
@@ -28642,7 +28681,7 @@ pub fn Binder(comptime config: types.Config) type {
                             return err;
                         };
                     }
-                    if (context.catalog.findIn(namespace, table_name.slice(), context.snapshot) != null) {
+                    if (relationNameTaken(context, namespace, table_name.slice())) {
                         const described = relationExists(context, table_name.slice(), create.if_not_exists);
                         if (create.if_not_exists) return setBound(bound, .noop, if (create.as_query != none) .create_table_as else .create_table);
                         return described;
@@ -30717,7 +30756,7 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
-        fn bindIndexRename(context: *const Context, namespace: u32, name: []const u8, to: V.Name, bound: *Bound) Error!bool {
+        fn bindIndexRename(context: *const Context, namespace: u32, name: []const u8, to: V.Name, index_command: bool, bound: *Bound) Error!bool {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| {
@@ -30739,12 +30778,19 @@ pub fn Binder(comptime config: types.Config) type {
                 bound.* = .{ .alter_table = out };
                 alterOfInto(context, slot, .alter_table, out);
                 out.index_rename = true;
+                try indexOpclassOptions(context, entry, to.slice(), name, &.{}, out);
+                out.settings.in_place = true;
+                out.settings.rename_index = true;
+                out.renamed.index_command = index_command;
                 if (secondary) |at| {
+                    out.renamed.at = @intCast(at);
                     out.extras.indexes[at].name = to;
-                    try indexOpclassOptions(context, entry, to.slice(), name, &.{}, out);
                 } else if (constraint) |at| {
+                    out.renamed.kind = .constraint;
+                    out.renamed.at = @intCast(at);
                     out.constraints[at].name = to;
                 } else {
+                    out.renamed.kind = .implicit;
                     if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                     var primary: S.Constraint = .{ .kind = .primary, .name = to, .column_count = 1 };
                     primary.columns[0] = @intCast(entry.primary_column.?);
@@ -30779,7 +30825,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // temporary table's index lives in pg_temp).
                 const index_namespace = indexPathNamespace(context, alter.table.schema, alter.table.name) catch namespace;
                 if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
-                    .rename_table => |ident| if (try bindIndexRename(context, index_namespace, wanted.slice(), toName(context, ident), bound)) return,
+                    .rename_table => |ident| if (try bindIndexRename(context, index_namespace, wanted.slice(), toName(context, ident), alter.index, bound)) return,
                     .attach_partition => |attach| if (try bindIndexAttach(context, alter, index_namespace, wanted.slice(), attach.table, bound)) return,
                     .column_option => |*option| if (option.option == .index_statistics) {
                         if (try bindIndexStatistics(context, index_namespace, wanted.slice(), option, bound)) return;
@@ -31820,7 +31866,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .rename_table => |ident| {
                     const name = toName(context, ident);
-                    if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return relationExists(context, name.slice(), false);
+                    if (relationNameTaken(context, entry.namespace, name.slice())) return relationExists(context, name.slice(), false);
                     // Dependent views: the engine writes their text again.
                     for (out.columns[0..out.count]) |*column| freezeNotNullName(out.name, column);
                     // PostgreSQL keeps the index name `<old>_pkey`.
@@ -32172,6 +32218,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.name.slice(), out.columns[0..out.count]);
             if (context.family_target == null) try bindSettings(context, alter, entry, out);
             if (validatesInPlace(context, alter, entry, out)) out.settings = .{ .in_place = true, .validate = true };
+            if (addsForeignInPlace(context, alter, entry)) out.settings = .{ .in_place = true, .add_foreign = true };
             return;
         }
 
@@ -32412,7 +32459,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
             @memcpy(out.extras.reloptions.bytes[0..final.len], final);
             out.extras.reloptions.len = @intCast(final.len);
-            out.settings = settingsLock(context, alter, current, final);
+            out.settings = settingsLock(context, alter);
         }
 
         /// Whether the settings `alter` writes need only PostgreSQL's SHARE
@@ -32421,11 +32468,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// key check or write reads any of them; ANALYZE, CLUSTER and the
         /// planner's estimates do, so concurrent readers and writers get the
         /// same rows with the old list and the new. Not so:
-        /// - a new fillfactor: ctid is computed from it
-        ///   (Storage.heapTuplesPerPage), so a transaction that read a ctid
-        ///   would find another row there. It keeps ACCESS EXCLUSIVE.
         /// - user_catalog_table: ACCESS EXCLUSIVE in PostgreSQL too.
-        fn settingsLock(context: *const Context, alter: *const Ast.AlterTable, before: []const u8, after: []const u8) AlterTable.Settings {
+        /// A new fillfactor is for rows to come, as in PostgreSQL: the ctids
+        /// of a table with rows stay (Database.syncHeapLayout).
+        fn settingsLock(context: *const Context, alter: *const Ast.AlterTable) AlterTable.Settings {
             var out: AlterTable.Settings = .{ .recorded = true, .in_place = true };
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .cluster_on => out.cluster_index = true,
@@ -32438,7 +32484,6 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => return .{ .recorded = true },
             };
-            if (RS.fillfactor(before) != RS.fillfactor(after)) return .{ .recorded = true };
             return out;
         }
 
@@ -32448,6 +32493,16 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.family_target != null or entry.relkind != 'r' or entry.parent != 0) return false;
             for (context.pool.actionsOf(alter.actions)) |*action| if (action.* != .validate_constraint) return false;
             for (out.check_not_null[0..out.count]) |flagged| if (flagged) return false;
+            return !hasChildren(context, entry.oid);
+        }
+
+        /// ADD FOREIGN KEY alone, to a plain table outside every family:
+        /// Database.addForeignInPlace.
+        fn addsForeignInPlace(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table) bool {
+            if (context.family_target != null or entry.relkind != 'r' or entry.parent != 0 or alter.actions.len == 0) return false;
+            for (context.pool.actionsOf(alter.actions)) |*action| {
+                if (action.* != .add_constraint or alter.constraints[action.add_constraint].kind != .foreign) return false;
+            }
             return !hasChildren(context, entry.oid);
         }
 

@@ -1036,6 +1036,34 @@ pub fn kindPrivileges(kind: Kind) u32 {
 pub const acl_letter_bits = [_]u32{ priv_insert, priv_select, priv_update, priv_delete, priv_truncate, priv_references, priv_trigger, priv_execute, priv_usage, priv_create, priv_temporary, priv_connect, priv_set, priv_alter_system, priv_maintain };
 pub const acl_letters = "arwdDxtXUCTcsAm";
 
+/// The privilege an aclitem letter stands for (0: none).
+pub fn aclFlag(letter: u8) u32 {
+    for (acl_letter_bits, acl_letters) |bit, known| if (known == letter) return bit;
+    return 0;
+}
+
+/// Every privilege an aclitem can name.
+pub const acl_all: u32 = blk: {
+    var all: u32 = 0;
+    for (acl_letter_bits) |bit| all |= bit;
+    break :blk all;
+};
+
+/// How often a database's ACL row stands in datacl: an UPDATE of
+/// pg_database may write one entry many times over, and the row keeps the
+/// number (little-endian in its text) instead of as many rows. GRANT never
+/// writes one twice.
+pub fn aclRepeats(o: anytype) u32 {
+    if (o.text_len != 4) return 1;
+    var count: u32 = 0;
+    for (o.text[0..4], 0..) |byte, at| count |= @as(u32, byte) << @intCast(8 * at);
+    return count;
+}
+
+fn repeatsValid(o: anytype) bool {
+    return o.text_len == 0 or (o.text_len == 4 and aclRepeats(o) > 1);
+}
+
 /// Writes the aclitem privilege letters of `flags` with `*` after each
 /// privilege whose grant option `options` holds.
 pub fn aclLetters(flags: u32, options: u32, out: *[2 * acl_letters.len]u8) []const u8 {
@@ -5551,15 +5579,16 @@ pub fn Objects(comptime config: types.Config) type {
                 .sequence_acl, .type_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
                     grantRowValid(&o, kindPrivileges(o.kind)),
                 // Owner-issued language rows name the bootstrap superuser.
-                .peer_database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
-                    grantRowValid(&o, database_privileges),
+                .peer_database_acl => !has_name and o.role_count == 0 and repeatsValid(&o) and o.owner != 0 and
+                    grantRowValid(&o, acl_all),
                 // datname (empty: the name CREATE DATABASE gave), datdba,
                 // the attribute bits and datconnlimit in grant_flags.
                 .database => o.owner != 0 and o.flags & ~(database_is_template | database_allow_connections) == 0 and
                     @as(i32, @bitCast(o.grant_flags)) >= -1 and o.role_count == 0 and o.text_len == 0 and o.split == 0,
                 .shared_version => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 8 and o.split == 0,
-                .database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
-                    (o.sub != 0 or o.target == database_target or o.owner == bootstrap_role) and grantRowValid(&o, sharedAclPrivileges(o.target)),
+                .database_acl => !has_name and o.role_count == 0 and (o.text_len == 0 or (o.target == database_target and repeatsValid(&o))) and o.owner != 0 and
+                    (o.sub != 0 or o.target == database_target or o.owner == bootstrap_role) and
+                    grantRowValid(&o, if (o.target == database_target) acl_all else sharedAclPrivileges(o.target)),
                 .default_acl => !has_name and o.owner == o.target and o.role_count == 0 and o.split == 0 and defaultAclRowValid(&o),
                 .column_acl => !has_name and o.role_count == 0 and o.owner != 0 and o.split == 0 and
                     (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and columnRowValid(&o),

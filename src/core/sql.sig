@@ -4429,6 +4429,10 @@ pub fn Database(comptime config: Config) type {
         /// (Tx.structural) commits or rolls back: a pinned checkpoint image
         /// read before and after it would mix catalogs, so it stops.
         catalog_epoch: u64 = 0,
+        /// Indexes renamed in place by open transactions (renameIndexInPlace).
+        index_renames: [index_rename_capacity]B.IndexRename = @splat(.{}),
+        index_rename_count: u32 = 0,
+        index_rename_serial: u32 = 0,
         /// Globally pending log-ahead values, including live owners. Any
         /// acknowledged consumer must persist them before publication; later
         /// cache hits need no record once that watermark has been published.
@@ -7230,7 +7234,7 @@ pub fn Database(comptime config: Config) type {
             const catalog_rank = self.routineCatalogRank(snap);
             self.relation_path_len = @intCast(self.relationPath(snap, &self.relation_path_items));
             const inlined = self.workspace.inline_count != 0 and source.ptr == &self.workspace.expansion and source.len == self.workspace.inline_source_len;
-            return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
+            return .{ .index_renames = if (self.index_rename_count != 0) &self.index_renames else &.{}, .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
                 .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{},
@@ -7526,6 +7530,10 @@ pub fn Database(comptime config: Config) type {
             var bound: B.Bound = undefined;
             // NOTICEs binding raised precede its error, as PostgreSQL's.
             B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                if (self.unsettledDefinition(slot, &statement_copy, err)) |other| {
+                    self.pending_notices.clear();
+                    return self.objectPark(slot, other);
+                }
                 self.flushPendingNotices();
                 return err;
             };
@@ -7852,8 +7860,11 @@ pub fn Database(comptime config: Config) type {
                         break :blk 0;
                     }
                     // A table this transaction created or rewrote is its
-                    // own already: VALIDATE CONSTRAINT works on a copy.
-                    if (definition.settings.in_place and !(definition.settings.validate and self.tables[definition.table].pending_create)) {
+                    // own already: all but the settings work on a copy.
+                    const settings = definition.settings;
+                    if (settings.in_place and !((settings.validate or settings.add_foreign or settings.rename_index) and self.tables[definition.table].pending_create) and
+                        !(settings.rename_index and self.index_rename_count == index_rename_capacity))
+                    {
                         try self.alterInPlace(slot, definition, snap);
                         break :blk 0;
                     }
@@ -26092,7 +26103,7 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') continue;
                     const table = &self.tables[found.slot];
                     if (table.namespace != namespace) continue;
-                    var entries = IndexEntries.init(table);
+                    var entries = IndexEntries.seenBy(self, table, snap.slot);
                     while (entries.next()) |entry| {
                         if (types.same(entry.name, index_name.slice())) return .{ .slot = found.slot, .oid = entry.oid };
                     }
@@ -29125,6 +29136,12 @@ pub fn Database(comptime config: Config) type {
             return best;
         }
 
+        fn aclItemRepeats(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, key: AclKey, snapshot: Snapshot) u32 {
+            if (kind != .database_acl and kind != .peer_database_acl) return 1;
+            const index = if (key.rank != 0) key.index else self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot) orelse return 1;
+            return CO.aclRepeats(&self.catalog_objects.items[index]);
+        }
+
         fn aclRoleName(self: *const Self, role: u32, snapshot: Snapshot) Error![]const u8 {
             if (role == CO.public_role) return "";
             return self.catalog_objects.roleName(role, snapshot) orelse error.UndefinedObject;
@@ -29146,19 +29163,20 @@ pub fn Database(comptime config: Config) type {
             }
             var count: u32 = 0;
             var key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
-            while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += 1;
+            while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += self.aclItemRepeats(kind, object_oid, owner, current, snapshot);
             var inline_buffer: [config.text_bytes]u8 = undefined;
             var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) {
+                const repeats = self.aclItemRepeats(kind, object_oid, owner, current, snapshot);
                 if (current.rank == 0) {
                     const marker = self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot);
                     const options = if (marker) |index| self.catalog_objects.items[index].grant_flags & ~CO.acl_explicit_owner else 0;
-                    try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
+                    for (0..repeats) |_| try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
                     continue;
                 }
                 const row = &self.catalog_objects.items[current.index];
-                try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
+                for (0..repeats) |_| try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
             }
             return writer.finish();
         }
@@ -33545,7 +33563,7 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (table.namespace != namespace) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (types.same(entry.name, name)) return entry.oid;
                 }
@@ -34657,7 +34675,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.oid == oid) return .{ .name = table.name.slice(), .namespace = table.namespace };
                 if (oid == 0) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (entry.oid != oid) continue;
                     if (entry.name.len > config.name_bytes) return null;
@@ -35771,7 +35789,7 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,
-                .foreign => properties.has_trigger = true,
+                .foreign => properties.has_trigger = properties.has_trigger or !self.addedElsewhere(table, constraint, snapshot),
                 .primary => {},
             };
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
@@ -35812,7 +35830,7 @@ pub fn Database(comptime config: Config) type {
                 if (relation.kind == 'S') continue;
                 const child = &self.tables[relation.slot];
                 for (child.constraints[0..child.constraint_count]) |*constraint| {
-                    if (constraint.kind == .foreign and constraint.ref_oid == table.oid) {
+                    if (constraint.kind == .foreign and constraint.ref_oid == table.oid and !self.addedElsewhere(child, constraint, snapshot)) {
                         properties.has_trigger = true;
                         break :referenced;
                     }
@@ -36304,7 +36322,7 @@ pub fn Database(comptime config: Config) type {
                         try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
                 }
                 for (table.constraints[0..table.constraint_count]) |*item| {
-                    if (item.kind != .foreign or item.oid == 0) continue;
+                    if (item.kind != .foreign or item.oid == 0 or self.addedElsewhere(table, item, snapshot)) continue;
                     const referenced = &self.tables[self.visibleTableSlot(item.ref_oid, snapshot) orelse continue];
                     for (item.keyColumns()) |column| {
                         try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
@@ -37419,7 +37437,9 @@ pub fn Database(comptime config: Config) type {
         /// One pg_database row (its own frame: the ACL cell and the row's
         /// cells stay off the catalog-row path's stack).
         noinline fn databaseRow(self: *const Self, entry: *const DatabaseView, snapshot: Snapshot, sink: *X.RowSink) Error!void {
-            const acl = if (entry.current)
+            const acl = if (!sink.referencesColumn(catalog_module.pg_database_acl_column))
+                Cell.null_value
+            else if (entry.current)
                 try self.aclCell(.database_acl, CO.database_target, entry.owner, snapshot, sink.valueBytes())
             else
                 try self.aclCell(.peer_database_acl, entry.oid, entry.owner, snapshot, sink.valueBytes());
@@ -37740,7 +37760,7 @@ pub fn Database(comptime config: Config) type {
                         if (files) class.file = self.fileNumber(table.oid, 0, snapshot);
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, S.attributeCount(table), class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class, if (files) .{ self.fileNumber(table.oid, 1, snapshot), self.fileNumber(table.oid, 2, snapshot) } else @splat(0));
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| {
                             // Partition indexes (round 7, ddl lane): only a
                             // partition's or partitioned table's index links.
@@ -37755,18 +37775,19 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .pg_index => {
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
                         if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) try toastIndexRow(sink, toast.toastIndexOf(table.oid), toast.toastOf(table.oid));
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
                         if (table.primary_constraint_oid != 0) {
-                            try self.constraintRow(sink, table, table.primary_constraint_oid, pkey.slice(), primary, .primary, 0, snapshot, pool);
+                            try self.constraintRow(sink, table, table.primary_constraint_oid, self.indexNameFor(S.primaryIndexOid(table), pkey.slice(), snapshot.slot), primary, .primary, 0, snapshot, pool);
                         }
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
-                            if (constraint.kind == .primary) continue;
-                            try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, 0, snapshot, pool);
+                            if (constraint.kind == .primary or (constraint.kind == .foreign and self.addedElsewhere(table, constraint, snapshot))) continue;
+                            const constraint_name = if (constraint.kind == .unique or constraint.kind == .exclusion) self.indexNameFor(index_catalog.uniqueIndexOid(constraint.oid), constraint.name.slice(), snapshot.slot) else constraint.name.slice();
+                            try self.constraintRow(sink, table, constraint.oid, constraint_name, constraint, constraint.kind, 0, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'f') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
                             if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit, !column.not_null_state.invalid);
@@ -37776,7 +37797,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_indexes => {
                         var text: [512]u8 = undefined;
                         const quote_all = session_values.quote_all_identifiers;
-                        var entries = IndexEntries.init(table);
+                        var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                         while (entries.next()) |entry| try self.indexesRow(&scope, sink, table, &entry, schema_name);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .exclusion) continue;
@@ -37816,7 +37837,7 @@ pub fn Database(comptime config: Config) type {
                         for (S.parentsOf(table, &parents), 0..) |parent, position| try sink.add(&.{ intCell(oid), intCell(parent), intCell(S.parentSeqno(&table.parent_seqnos, position)), boolCell(false) });
                         // Partition indexes attached to their parents' (round 7).
                         if (table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none)) {
-                            var entries = IndexEntries.init(table);
+                            var entries = IndexEntries.seenBy(self, table, snapshot.slot);
                             while (entries.next()) |own| if (self.entryIndexParent(table, &own, snapshot)) |parent| {
                                 try sink.add(&.{ intCell(own.oid), intCell(parent), intCell(1), boolCell(false) });
                             };
@@ -37984,6 +38005,23 @@ pub fn Database(comptime config: Config) type {
             primary_keys: [config.columns]S.ColumnNumber = undefined,
             primary_count: usize = 0,
             step: usize = 0,
+            /// Whose names the entries show (seenBy); null: the table's.
+            viewer: ?*const Self = null,
+            viewer_slot: u16 = 0,
+
+            /// The entries with the names transaction `slot` sees.
+            fn seenBy(db: *const Self, table: *const S.Table, slot: u16) IndexEntries {
+                var out = init(table);
+                if (db.index_rename_count != 0) out.viewer = db;
+                out.viewer_slot = slot;
+                return out;
+            }
+
+            fn next(self: *IndexEntries) ?IndexEntry {
+                var entry = self.nextStored() orelse return null;
+                if (self.viewer) |db| entry.name = db.indexNameFor(entry.oid, entry.name, self.viewer_slot);
+                return entry;
+            }
 
             fn init(table: *const S.Table) IndexEntries {
                 var out: IndexEntries = .{ .table = table };
@@ -37994,7 +38032,7 @@ pub fn Database(comptime config: Config) type {
                 return out;
             }
 
-            fn next(self: *IndexEntries) ?IndexEntry {
+            fn nextStored(self: *IndexEntries) ?IndexEntry {
                 const table = self.table;
                 while (true) {
                     const step = self.step;
@@ -38546,7 +38584,7 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (oid == 0) continue;
-                var entries = IndexEntries.init(table);
+                var entries = IndexEntries.seenBy(self, table, self.seq_snap.slot);
                 while (entries.next()) |entry| {
                     if (entry.oid == oid) return try self.renderIndex(table, &entry, column, pretty, out);
                 }
@@ -41345,10 +41383,21 @@ pub fn Database(comptime config: Config) type {
         /// until the transaction ends. The caller holds `table` in at least
         /// the same strength, and every statement that uses an index locks
         /// its table first, so nothing conflicts here that did not wait
-        /// there. With the row-lock table full the index goes without its
-        /// own lock (pg_locks then shows none): the table's protects it.
+        /// there; only an index's RENAME locks no table (UPDATE stands for
+        /// its ACCESS EXCLUSIVE). With the row-lock table full the index
+        /// goes without its own lock (pg_locks then shows none): the
+        /// table's protects it.
         fn lockIndex(self: *Self, slot: u16, table: usize, oid: u32, mode: locks_module.RowMode) Error!void {
             const key = index_lock_tag | oid;
+            if (self.index_rename_count != 0 or mode == .update) {
+                var waits: L.Set = .{};
+                self.locks.rowHolders(table, key, slot, mode, &waits);
+                if (waits.any()) {
+                    const tx = &self.txs[slot];
+                    tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
+                    return self.park(slot, waits);
+                }
+            }
             if (oid == 0 or !self.locks.rowEntryAvailable(table, key, slot)) return;
             if (try self.locks.grantRow(table, key, slot, mode)) |granted| try M.recordLock(self, slot, granted);
         }
@@ -42437,11 +42486,18 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[index];
             try self.checkNotInUse(index, "ALTER TABLE", snap);
             try checkPendingLatePrimary(table);
-            try self.lockTable(slot, index, .share_update_exclusive);
+            if (alter.settings.rename_index) try self.lockRenamedIndex(slot, alter);
+            const held = self.locks.holdsTableMode(index, slot, .share_update_exclusive);
+            try self.lockTable(slot, index, if (alter.settings.add_foreign) .share_row_exclusive else .share_update_exclusive);
             // An older snapshot's table, altered since: the lock is on a
             // slot nobody else uses now.
             if (table.dead_csn != 0) return error.SerializationFailure;
             if (alter.settings.validate) return self.validateInPlace(slot, alter, snap);
+            if (alter.settings.add_foreign) return self.addForeignInPlace(slot, alter, snap);
+            if (alter.settings.rename_index) {
+                try self.renameIndexInPlace(slot, alter, !held, snap);
+                if (!alter.settings.recorded) return;
+            }
             // The settings: see B.settingsLock for why readers and writers
             // may go on. Like the copy's they are not versioned: a catalog
             // query of another session sees them before the commit.
@@ -42455,7 +42511,7 @@ pub fn Database(comptime config: Config) type {
             var key: u32 = in_place_settings;
             while (self.rel_options.find(settings_shadow | key).len != 0) key += 1;
             try self.recordSettings(key, table.oid, list);
-            self.txs[slot].push(.{ .kind = .alter_settings, .table = @intCast(index), .new = key }) catch unreachable;
+            self.txs[slot].push(.{ .kind = .alter_settings, .table = @intCast(index), .old = snap.cid, .new = key }) catch unreachable;
         }
 
         /// VALIDATE CONSTRAINT under SHARE UPDATE EXCLUSIVE, and ROW SHARE
@@ -42479,7 +42535,7 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, at| {
                 if (!alter.check_constraint[at] or !constraint.not_valid) continue;
                 constraint.not_valid = false;
-                self.txs[slot].push(.{ .kind = .validate_constraint, .table = @intCast(alter.table), .old = @intCast(at) }) catch unreachable;
+                self.txs[slot].push(.{ .kind = .validate_constraint, .table = @intCast(alter.table), .old = @intCast(at), .new = snap.cid }) catch unreachable;
             }
         }
 
@@ -42492,6 +42548,167 @@ pub fn Database(comptime config: Config) type {
                     if (entry.kind == .validate_constraint and self.tables[entry.table].constraints[entry.old].oid == oid) return true;
                 }
             }
+            return false;
+        }
+
+        /// ADD FOREIGN KEY on the table itself, under SHARE ROW EXCLUSIVE on
+        /// it and on the tables it references: no other transaction writes
+        /// either until this one ends, so the rows the scan sees are all
+        /// there are, and readers go on. Others see the constraint once this
+        /// transaction has committed (addedElsewhere, unsettledDefinition).
+        noinline fn addForeignInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            const before = table.constraint_count;
+            if (alter.constraint_count <= before) return error.InvalidObjectDefinition;
+            const added = alter.constraints[before..alter.constraint_count];
+            try self.lockReferenced(slot, alter, snap);
+            // Foreign keys reference tables of the same persistence (42P16, F531).
+            try self.checkReferencePersistence(added, table.oid, self.temporaryNamespace(table.namespace));
+            try self.reserveWrites(slot, added.len);
+            for (added) |*constraint| {
+                try S.reserveConstraint(table);
+                const oid = try self.takeConstraintOid();
+                const position = S.appendConstraint(table, constraint);
+                table.constraints[position].oid = oid;
+                if (constraint.ref_oid == 0) table.constraints[position].ref_oid = table.oid;
+                self.txs[slot].push(.{ .kind = .add_constraint, .table = @intCast(alter.table), .old = @intCast(position), .new = snap.cid }) catch unreachable;
+            }
+            // Rows committed after an older snapshot are checked too.
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.validateAltered(slot, alter.table, alter, latest);
+            try self.syncForeignKeyClones(slot, snap, false);
+        }
+
+        /// Whether another open transaction added this foreign key: for
+        /// `snap` it is not there yet.
+        pub fn addedElsewhere(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, snap: Snapshot) bool {
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == snap.slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    if (entry.kind == .add_constraint and &self.tables[entry.table] == table and &table.constraints[entry.old] == constraint) return true;
+                }
+            }
+            return false;
+        }
+
+        /// The open transaction a statement's binding error may be due to: a
+        /// foreign key or an index's name it changed in place, which it may
+        /// still take back. The statement waits for it, as PostgreSQL's
+        /// waits for its lock or its catalog row, and is bound again.
+        noinline fn unsettledDefinition(self: *const Self, slot: u16, parsed: *const A.Statement, err: Error) ?u16 {
+            switch (err) {
+                error.DependentObjects, error.DuplicateObject, error.TableExists, error.TypeMismatch, error.UndefinedObject, error.TableNotFound => {},
+                else => return null,
+            }
+            switch (parsed.*) {
+                .select, .query, .update, .delete, .merge, .control => return null,
+                .insert => if (err != error.UndefinedObject) return null,
+                else => {},
+            }
+            for (&self.txs, 0..) |*tx, at| {
+                if (!tx.active or !tx.structural or at == slot) continue;
+                for (tx.writes[0..tx.write_len]) |entry| if (entry.kind == .add_constraint or entry.kind == .rename_index) return @intCast(at);
+            }
+            return null;
+        }
+
+        const index_rename_capacity = 32;
+
+        fn renamedIndexOid(self: *const Self, alter: *const B.AlterTable) u32 {
+            const table = &self.tables[alter.table];
+            return switch (alter.renamed.kind) {
+                .secondary => table.indexes[alter.renamed.at].oid,
+                .constraint => if (table.constraints[alter.renamed.at].kind == .primary) S.primaryIndexOid(table) else index_catalog.uniqueIndexOid(table.constraints[alter.renamed.at].oid),
+                .implicit => S.primaryIndexOid(table),
+            };
+        }
+
+        /// RenameRelation of an index locks the index alone: SHARE UPDATE
+        /// EXCLUSIVE for ALTER INDEX, ACCESS EXCLUSIVE for ALTER TABLE.
+        fn lockRenamedIndex(self: *Self, slot: u16, alter: *const B.AlterTable) Error!void {
+            try self.lockIndex(slot, alter.table, self.renamedIndexOid(alter), if (alter.renamed.index_command) .no_key_update else .update);
+        }
+
+        /// ALTER INDEX ... RENAME TO on the table itself, which no reader or
+        /// writer waits for. The name lives in the table's definition, which
+        /// a DDL statement would copy and log with it, so the caller holds
+        /// the table's SHARE UPDATE EXCLUSIVE too: `guard` when only for
+        /// this, which pg_locks shows as a lock on the definition. Others go
+        /// on seeing the old name, and nobody may take it, until this
+        /// transaction ends (index_renames).
+        noinline fn renameIndexInPlace(self: *Self, slot: u16, alter: *const B.AlterTable, guard: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            const at = alter.renamed.at;
+            const entry = for (&self.index_renames, 0..) |*item, index| {
+                if (!item.used) break index;
+            } else return error.LockCapacity;
+            try self.reserveWrites(slot, 1);
+            const record = &self.index_renames[entry];
+            self.index_rename_serial +%= 1;
+            var next: B.IndexRename = .{ .used = true, .slot = slot, .table = @intCast(alter.table), .oid = self.renamedIndexOid(alter), .serial = self.index_rename_serial, .guard = guard };
+            switch (alter.renamed.kind) {
+                .secondary => {
+                    next.old = table.indexes[at].name;
+                    table.indexes[at].name = alter.extras.indexes[at].name;
+                },
+                .constraint => {
+                    next.old = table.constraints[at].name;
+                    table.constraints[at].name = alter.constraints[at].name;
+                },
+                .implicit => {
+                    next.old = try indexName(table);
+                    next.implicit = true;
+                    try S.reserveConstraint(table);
+                    _ = S.appendConstraint(table, &alter.constraints[alter.constraint_count - 1]);
+                },
+            }
+            record.* = next;
+            self.index_rename_count += 1;
+            self.txs[slot].push(.{ .kind = .rename_index, .table = @intCast(alter.table), .old = @intCast(entry), .new = snap.cid }) catch unreachable;
+        }
+
+        /// An aborted rename: the index has its old name again.
+        pub fn undoIndexRename(self: *Self, entry: u32) void {
+            const record = &self.index_renames[entry];
+            const table = &self.tables[record.table];
+            if (record.implicit) {
+                S.removeLastConstraint(table);
+            } else if (S.keyed(table) and S.primaryIndexOid(table) == record.oid) {
+                if (S.primaryConstraint(table)) |position| table.constraints[position].name = record.old;
+            } else {
+                for (table.indexes[0..table.index_count]) |*index| if (index.oid == record.oid) {
+                    index.name = record.old;
+                };
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if ((constraint.kind == .unique or constraint.kind == .exclusion) and index_catalog.uniqueIndexOid(constraint.oid) == record.oid) constraint.name = record.old;
+                }
+            }
+            self.keepIndexRename(entry);
+        }
+
+        /// The rename is final: everybody sees the new name.
+        pub fn keepIndexRename(self: *Self, entry: u32) void {
+            self.index_renames[entry] = .{};
+            self.index_rename_count -= 1;
+        }
+
+        /// The name index `oid` has for `slot`: the one it had before the
+        /// renames of another open transaction.
+        fn indexNameFor(self: *const Self, oid: u32, name: []const u8, slot: u16) []const u8 {
+            if (self.index_rename_count == 0) return name;
+            var first: ?*const B.IndexRename = null;
+            for (&self.index_renames) |*record| {
+                if (!record.used or record.oid != oid or record.slot == slot) continue;
+                if (first == null or record.serial < first.?.serial) first = record;
+            }
+            return if (first) |record| record.old.slice() else name;
+        }
+
+        /// Whether `slot` holds the table's lock only for a rename's sake.
+        fn renameGuard(self: *const Self, table: usize, slot: usize) bool {
+            if (self.index_rename_count == 0) return false;
+            for (&self.index_renames) |*record| if (record.used and record.guard and record.slot == slot and record.table == table) return true;
             return false;
         }
 
@@ -42577,7 +42794,7 @@ pub fn Database(comptime config: Config) type {
                             return error.UnsupportedStatement;
                         fresh_definition = entry.table;
                     },
-                    .update, .delete, .truncate, .refresh_rows, .drop_table, .validate_constraint => {
+                    .update, .delete, .truncate, .refresh_rows, .drop_table, .validate_constraint, .add_constraint => {
                         if (self.tables[entry.table].oid == source.oid) return error.UnsupportedStatement;
                     },
                     else => {},
@@ -42773,7 +42990,9 @@ pub fn Database(comptime config: Config) type {
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
             self.carryTableStats(index, alter, rewrite_reason != 0);
             try self.alterRowHistory(slot, source, alter, snap);
+            copy.heap_layout = (copy.heap_layout & 0x80) | (source.heap_layout & 0x7f);
             if (alter.settings.recorded) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (rewriting) self.moveHeapLayout(index);
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42990,13 +43209,25 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Table.heap_layout's fillfactor from the table's reloptions (the
-        /// VACUUM / ANALYZE bit kept).
+        /// VACUUM / ANALYZE bit kept), for a table without rows: rows keep
+        /// the ctids they have until something moves them (moveHeapLayout),
+        /// as a new fillfactor in PostgreSQL is for rows to come.
         pub fn syncHeapLayout(self: *Self, oid: u32) void {
-            const fill = rel_settings.fillfactor(self.rel_options.find(oid));
             if (oid == 0) return;
-            for (self.tables[0..]) |*table| if (table.oid == oid) {
-                table.heap_layout = (table.heap_layout & 0x80) | fill;
-            };
+            for (self.tables[0..], 0..) |*table, index| if (table.oid == oid and withoutRows(table)) self.moveHeapLayout(index);
+        }
+
+        /// Whether every version left in the table is a deleted one.
+        fn withoutRows(table: *const S.Table) bool {
+            for (table.versions[0..table.version_high]) |*version| if (version.rowLink() != 0 and !version.hasDeletion()) return false;
+            return true;
+        }
+
+        /// The same for a table whose rows a statement laid out anew
+        /// (TRUNCATE, VACUUM FULL, CLUSTER).
+        pub fn moveHeapLayout(self: *Self, index: usize) void {
+            const table = &self.tables[index];
+            table.heap_layout = (table.heap_layout & 0x80) | rel_settings.fillfactor(self.rel_options.find(table.oid));
         }
 
         /// An aborted ALTER's settings go back to the list before it.
@@ -49751,7 +49982,7 @@ pub fn Database(comptime config: Config) type {
                         const table = &self.tables[entry.table];
                         try C.encodeSettings(writer, table, self.rel_options.find(table.oid));
                     },
-                    .validate_constraint => {
+                    .validate_constraint, .add_constraint, .rename_index => {
                         const table = &self.tables[entry.table];
                         try C.encodeConstraintsAdded(writer, table, self.rel_options.find(table.oid));
                     },
@@ -51573,7 +51804,7 @@ pub fn Database(comptime config: Config) type {
         /// nowhere (catalog rows ride on their DDL entry).
         fn temporaryWrite(self: *const Self, entry: M.Write) bool {
             return switch (entry.kind) {
-                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table, .alter_settings, .validate_constraint => self.temporaryNamespace(self.tables[entry.table].namespace),
+                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table, .alter_settings, .validate_constraint, .add_constraint, .rename_index => self.temporaryNamespace(self.tables[entry.table].namespace),
                 .create_sequence, .drop_sequence, .alter_sequence => self.temporaryNamespace(self.seqs[entry.table].namespace),
                 .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
                 .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
@@ -52233,6 +52464,7 @@ pub fn Database(comptime config: Config) type {
                         // every index built again.
                         try self.evaluateIndexes(index, index_name.slice(), snap);
                         try self.evaluateIndexes(index, null, snap);
+                        self.moveHeapLayout(index);
                     }
                 },
             }
@@ -52640,7 +52872,10 @@ pub fn Database(comptime config: Config) type {
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
                 // VACUUM FULL rebuilds the table's indexes (cluster_rel).
-                if (spec.full) try self.evaluateIndexes(index, null, snap);
+                if (spec.full) {
+                    try self.evaluateIndexes(index, null, snap);
+                    self.moveHeapLayout(index);
+                }
                 stats.vacuum_count +%= 1;
                 table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now orelse activity.TableStats.never;
@@ -60270,6 +60505,24 @@ pub fn Database(comptime config: Config) type {
                     if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return;
                 }
             };
+            // ALTER TABLE and ALTER INDEX done on the table itself.
+            if (self.active(state.after.slot)) {
+                const tx = &self.txs[state.after.slot];
+                var last: u32 = 0;
+                for (tx.writes[0..tx.write_len]) |entry| {
+                    const cid = switch (entry.kind) {
+                        .validate_constraint, .add_constraint, .rename_index => entry.new,
+                        .alter_settings => entry.old,
+                        else => continue,
+                    };
+                    if (cid < state.before.cid) continue;
+                    const oid = if (entry.kind == .rename_index) self.index_renames[entry.old].oid else self.tables[entry.table].oid;
+                    // An index's rename changes the table's settings with it.
+                    if (oid == last or (entry.kind == .alter_settings and types.same(state.tag, "ALTER INDEX"))) continue;
+                    last = oid;
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = oid, .tag = state.tag })) return;
+                }
+            }
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (routine.oid == 0 or !routine.stamp.visible(state.after) or routine.stamp.visible(state.before)) continue;
                 if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .tag = state.tag })) return;
@@ -67423,6 +67676,7 @@ pub fn Database(comptime config: Config) type {
                     // Column options are only taken away.
                     .options => if (types.same(column, "attoptions") and pool.nodes[item.value].kind == .null_literal) &write.tuples else return null,
                     .dependency => return null,
+                    .database_acl => if (types.same(column, "datacl")) &write.tuples else return null,
                 };
                 if (place.* != 0) return null;
                 assigned[write.values] = written;
@@ -67467,13 +67721,13 @@ pub fn Database(comptime config: Config) type {
                 try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .column, .name = try text.ident(column), .qualifier = qualifier }) });
             }
             for (items, write.kind.keys().len..) |*item, position| {
-                const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == position) .float4 else .int4;
+                const ty = catalogWriteType(write, position);
                 try pool.pushTarget(q, .{ .expr = try pool.add(.{ .kind = .cast, .cast_type = ty, .typmod = -1, .a = item.value }) });
             }
             write.returning = returned.len != 0;
             for (returned) |*item| {
                 if (!item.star) for (items, 0..) |*value, position| {
-                    const ty: types.Type = if (write.kind == .options) .text else if (write.tuples == write.kind.keys().len + position) .float4 else .int4;
+                    const ty = catalogWriteType(write, write.kind.keys().len + position);
                     substituteColumn(pool, original, item.expr, assigned[position].slice(), identName(original, qualifier).slice(), value.value, ty) catch return null;
                 };
                 try pool.pushTarget(q, item.*);
@@ -67503,10 +67757,12 @@ pub fn Database(comptime config: Config) type {
                 options,
                 /// DELETE of a view's dependency on a column (pg_depend).
                 dependency,
+                /// pg_database.datacl: the grants on a database.
+                database_acl,
 
                 fn keys(self: Kind) []const []const u8 {
                     return switch (self) {
-                        .sizes => &.{"oid"},
+                        .sizes, .database_acl => &.{"oid"},
                         .options => &.{ "attrelid", "attnum" },
                         .dependency => &.{ "classid", "objid", "objsubid", "refclassid", "refobjid", "refobjsubid", "deptype" },
                     };
@@ -67517,14 +67773,24 @@ pub fn Database(comptime config: Config) type {
                         .sizes => .pg_class,
                         .options => .pg_attribute,
                         .dependency => .pg_depend,
+                        .database_acl => .pg_database,
                     });
                 }
             };
 
             fn kindOf(name: []const u8) ?Kind {
-                return if (types.same(name, "pg_class")) .sizes else if (types.same(name, "pg_attribute")) .options else if (types.same(name, "pg_depend")) .dependency else null;
+                return if (types.same(name, "pg_class")) .sizes else if (types.same(name, "pg_attribute")) .options else if (types.same(name, "pg_depend")) .dependency else if (types.same(name, "pg_database")) .database_acl else null;
             }
         };
+
+        /// The type output column `position` of an accepted write is cast to.
+        fn catalogWriteType(write: *const CatalogWrite, position: usize) types.Type {
+            return switch (write.kind) {
+                .options => .text,
+                .database_acl => types.arrayType(.aclitem).?,
+                else => if (write.tuples == position) .float4 else .int4,
+            };
+        }
 
         /// A view that is a plain SELECT from a catalog, as far as writes
         /// through it go: every one of its columns is a column of the
@@ -67558,7 +67824,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             if (table.relkind != 'v' or !self.catalog_objects.superuser(self.catalog_objects.owner(table.oid, snap), snap) or self.anyRule(view, snap)) return false;
             for ([_]u8{ tg.tg_insert, tg.tg_update, tg.tg_delete }) |event| if (self.insteadTriggers(view, event, snap)) return false;
-            if (!mentionsWord(table.query.slice(), "pg_class") and !mentionsWord(table.query.slice(), "pg_attribute") and !mentionsWord(table.query.slice(), "pg_depend")) return false;
+            if (!mentionsWord(table.query.slice(), "pg_class") and !mentionsWord(table.query.slice(), "pg_attribute") and !mentionsWord(table.query.slice(), "pg_depend") and !mentionsWord(table.query.slice(), "pg_database")) return false;
             _ = try text.add(" ");
             const start = try text.add(table.query.slice());
             const pool = self.workspace.pool();
@@ -67653,6 +67919,7 @@ pub fn Database(comptime config: Config) type {
                     .sizes => try self.storeRelationSize(slot, row, write, snap),
                     .options => try self.clearColumnOptions(slot, row, snap),
                     .dependency => try self.removeDependency(slot, row, snap),
+                    .database_acl => try self.storeDatabaseAcl(slot, row, write, snap),
                 }
                 work.refs[list.start + kept] = work.refs[list.start + position];
                 kept += 1;
@@ -67732,6 +67999,109 @@ pub fn Database(comptime config: Config) type {
             stats.pending_slot = slot + 1;
             stats.pending_depth = @intCast(depth);
             self.relation_sizes_open = true;
+        }
+
+        /// The new datacl of one pg_database row, whatever it says: the
+        /// database's grant rows become its entries (NULL: none, so
+        /// acldefault applies). Equal entries share one row that counts
+        /// them (CO.aclRepeats), at the place of the first.
+        noinline fn storeDatabaseAcl(self: *Self, slot: u16, row: [*]const Cell, write: *const CatalogWrite, snap: Snapshot) Error!void {
+            const oid: u32 = @intCast(row[0].integer);
+            const latest = self.ownWritesSnapshot(slot, snap);
+            const view = for (0..self.databaseSlots()) |index| {
+                const candidate = self.databaseAt(index, self.session.database, latest) orelse continue;
+                if (candidate.oid == oid) break candidate;
+            } else return error.DatabaseNotFound;
+            const kind: CO.Kind = if (view.current) .database_acl else .peer_database_acl;
+            const target_oid = if (view.current) CO.database_target else oid;
+            try self.aclWait(slot, &.{kind}, target_oid, snap);
+            const list = self.privilege_scratch.work[0..];
+            var counts: [acl_entry_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (row[write.tuples] != .null_value) {
+                const bytes = row[write.tuples].array.slice();
+                var reader = V.Arrays.Reader.init(bytes);
+                var cell: Cell = undefined;
+                var last: V.Text = .{};
+                var last_entry: usize = 0;
+                while (reader.next(&cell)) {
+                    try self.session.checkpoint();
+                    if (cell == .null_value) return self.raiseWith(error.NullValueNotAllowed).message("ACL arrays must not contain null values", .{}).raise();
+                    const text = cell.text.slice();
+                    if (count != 0 and std.mem.eql(u8, text, last.slice())) {
+                        counts[last_entry] += 1;
+                        continue;
+                    }
+                    const entry = try self.aclEntryOf(text, latest);
+                    last_entry = for (list[0..count], 0..) |*known, index| {
+                        if (known.grantee != entry.grantee or known.grantor != entry.grantor) continue;
+                        if (known.privileges != entry.privileges or known.options != entry.options)
+                            return self.raiseWith(error.UnsupportedStatement).message("a database's privileges cannot hold two different entries for one grantee and grantor", .{}).raise();
+                        break index;
+                    } else blk: {
+                        if (count == list.len) return error.TableCapacity;
+                        list[count] = entry;
+                        counts[count] = 0;
+                        count += 1;
+                        break :blk count - 1;
+                    };
+                    counts[last_entry] += 1;
+                    last = cell.text;
+                }
+            }
+            var stale: usize = 0;
+            for (&self.catalog_objects.items) |*item| {
+                if (item.kind == kind and item.target == target_oid and O.visible(item, latest)) stale += 1;
+            }
+            try self.reserveWrites(slot, stale + count + 1);
+            for (&self.catalog_objects.items, 0..) |*item, index| {
+                if (item.kind == kind and item.target == target_oid and O.visible(item, latest)) self.objectDelete(slot, index, snap);
+            }
+            if (row[write.tuples] == .null_value) return;
+            var owned = false;
+            for (list[0..count], counts[0..count], 1..) |entry, repeats, ordinal| {
+                var placed = entry;
+                placed.ordinal = @intCast(ordinal);
+                var object = aclRow(kind, target_oid, view.owner, placed);
+                owned = owned or isMarker(&object);
+                if (repeats > 1) {
+                    var text: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &text, repeats, .little);
+                    try object.setText(&text, "");
+                    object.split = 0;
+                }
+                _ = try self.objectInsert(slot, &object, false, snap);
+            }
+            // Without an entry of its own the owner has no privileges.
+            if (!owned) {
+                var object = aclRow(kind, target_oid, view.owner, .{ .grantee = view.owner, .grantor = view.owner });
+                object.oid = 0;
+                _ = try self.objectInsert(slot, &object, false, snap);
+            }
+        }
+
+        /// An aclitem as an ACL entry.
+        fn aclEntryOf(self: *Self, text: []const u8, snap: Snapshot) Error!AclRules.Entry {
+            const item = @import("sql/catalog_acl.sig").splitItem(text) orelse return error.InvalidTextRepresentation;
+            var entry: AclRules.Entry = .{ .grantor = try self.aclRoleOf(item.grantor, snap) };
+            if (item.grantee.len != 0) entry.grantee = try self.aclRoleOf(item.grantee, snap);
+            for (item.privileges, 0..) |letter, at| {
+                if (letter == '*') continue;
+                const flag = CO.aclFlag(letter);
+                entry.privileges |= flag;
+                if (at + 1 < item.privileges.len and item.privileges[at + 1] == '*') entry.options |= flag;
+            }
+            if (entry.privileges == 0 or (entry.grantee == CO.public_role and entry.options != 0))
+                return self.raiseWith(error.UnsupportedStatement).message("a database's privileges cannot hold the entry \"{s}\"", .{text}).raise();
+            return entry;
+        }
+
+        fn aclRoleOf(self: *const Self, raw: []const u8, snap: Snapshot) Error!u32 {
+            var buffer: [128]u8 = undefined;
+            const name = @import("sql/catalog_acl.sig").roleName(raw, &buffer) orelse return error.InvalidTextRepresentation;
+            if (self.catalog_objects.roleByName(name, snap)) |oid| return oid;
+            // aclitemout writes an unknown role as its OID: nothing to grant to.
+            return error.UndefinedObject;
         }
 
         /// DELETE of one pg_depend row: a view's dependency on a column.
@@ -68131,6 +68501,13 @@ pub fn Database(comptime config: Config) type {
                     var bit: u16 = 1;
                     while (bit <= 128) : (bit <<= 1) {
                         if (modes & bit == 0) continue;
+                        // An index's rename locks its table's definition.
+                        if (bit == @intFromEnum(locks_module.TableMode.share_update_exclusive) and self.renameGuard(table, slot)) {
+                            try sink.add(&.{ try objectTextCell("object"), intCell(database), .null_value, .null_value, .null_value, .null_value, .null_value,
+                                intCell(CO.class_relation), intCell(self.tables[table].oid), intCell(0), try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
+                                boolCell(true), boolCell(false), .null_value });
+                            continue;
+                        }
                         try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[table].oid), .null_value, .null_value, .null_value,
                             .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
                             boolCell(true), boolCell(false), .null_value });
@@ -68140,7 +68517,11 @@ pub fn Database(comptime config: Config) type {
                 for (self.locks.rows[0..self.locks.row_high]) |*lock| {
                     if (!lock.used or lock.rowid & index_lock_tag == 0) continue;
                     for (lock.holders[0..lock.count]) |holder| if (holder.slot == slot) {
-                        const mode: locks_module.TableMode = if (holder.mode == .key_share) .access_share else .share_update_exclusive;
+                        const mode: locks_module.TableMode = switch (holder.mode) {
+                            .key_share => .access_share,
+                            .update => .access_exclusive,
+                            else => .share_update_exclusive,
+                        };
                         try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(@as(u32, @truncate(lock.rowid))), .null_value, .null_value, .null_value,
                             .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(mode))),
                             boolCell(true), boolCell(false), .null_value });

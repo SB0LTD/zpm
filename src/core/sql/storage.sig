@@ -1301,6 +1301,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// state carved from it, taken from `schema_arena` by
             /// prepareTypedRows / redefine and returned by releaseTypedRows.
             schema_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
+            /// The constraint list's own block once growConstraints moved it
+            /// out of the definition block.
+            constraint_block: if (dynamic_schema) []u64 else void = if (dynamic_schema) &.{} else {},
             /// The per-column part of the ALTER that made this slot's table
             /// (Database.AlterRecord), carved with its definition.
             alter_parts: if (dynamic_schema) AlterParts else void = if (dynamic_schema) .{} else {},
@@ -3519,6 +3522,46 @@ pub fn Storage(comptime config: types.Config) type {
             @memcpy(table.constraints[0..constraints.len], constraints);
         }
 
+        /// Room for one more constraint than a definition block was sized
+        /// for: ALTER TABLE adding a constraint to the table itself. The
+        /// rest of the definition stays where it is, for statements of other
+        /// sessions that are suspended over it; the list moves to a block of
+        /// its own, with room for a few more.
+        pub fn reserveConstraint(table: *Table) Error!void {
+            exclusive.require();
+            const count = table.constraint_count;
+            if (count == constraint_capacity) return error.ColumnCapacity;
+            if (comptime dynamic_schema) {
+                if (count < table.constraints.len) return;
+                const arena = table.schema_arena orelse return error.CatalogCapacity;
+                const room = @min(constraint_capacity, count + 4);
+                const block = arena.acquire(listWords(room, 0) + 1) orelse return error.CatalogCapacity;
+                var bytes: []u8 = mem.sliceAsBytes(block);
+                const list = takeAligned(Constraint, &bytes, room);
+                @memset(list, .{});
+                @memcpy(list[0..count], table.constraints[0..count]);
+                if (table.constraint_block.len != 0) arena.release(table.constraint_block);
+                table.constraint_block = block;
+                table.constraints = list;
+            }
+        }
+
+        /// Adds a constraint after reserveConstraint; its position.
+        pub fn appendConstraint(table: *Table, constraint: *const Constraint) usize {
+            exclusive.require();
+            const position = table.constraint_count;
+            table.constraints[position] = constraint.*;
+            table.constraint_count = position + 1;
+            return position;
+        }
+
+        /// Takes the last constraint back (an aborted ALTER).
+        pub fn removeLastConstraint(table: *Table) void {
+            exclusive.require();
+            table.constraint_count -= 1;
+            table.constraints[table.constraint_count] = .{};
+        }
+
         /// Constraints enforced by uniqueCheck: UNIQUE and a composite (or
         /// named multi-column) PRIMARY KEY. A single-column primary key uses
         /// the key index instead.
@@ -4686,6 +4729,8 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime !dynamic_schema) return;
             if (table.schema_block.len != 0) if (table.schema_arena) |arena| arena.release(table.schema_block);
             table.schema_block = &.{};
+            if (table.constraint_block.len != 0) if (table.schema_arena) |arena| arena.release(table.constraint_block);
+            table.constraint_block = &.{};
             table.columns = &.{};
             table.column_order = &.{};
             table.integer_bounds = &.{};
@@ -4727,7 +4772,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Words of schema memory a slot holds (its definition block).
         pub fn definitionHeld(table: *const Table) usize {
-            return if (comptime dynamic_schema) table.schema_block.len else 0;
+            return if (comptime dynamic_schema) table.schema_block.len + table.constraint_block.len else 0;
         }
 
         /// Per-column scan lanes that have a codec: every compiled lane, or
