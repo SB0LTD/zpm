@@ -1087,17 +1087,21 @@ pub fn Binder(comptime config: types.Config) type {
             by_source: bool,
             condition: u16 = none,
             action: Ast.MergeAction,
-            values: [config.columns]u16 = @splat(none),
-            defaults: [config.columns]u16 = @splat(none),
-            generated: [config.columns]u16 = @splat(none),
+            /// The values, defaults and generated expressions an UPDATE or
+            /// INSERT writes, a list each of the target's columns (kept in
+            /// the statement's pool, Pool.keep).
+            written: [*]u16 = undefined,
         };
         pub const Merge = struct {
             table: usize,
             source: u16,
             offsets: [config.relations]u16 = @splat(0),
             on: u16,
-            whens: [Ast.merge_clauses]MergeWhen = undefined,
+            /// In the statement's pool (Pool.keep).
+            whens: []MergeWhen = &.{},
             when_count: usize = 0,
+            /// The target's columns.
+            width: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
             /// Target rows outside it are neither matched nor unmatched by
             /// source (a view's WHERE, Ast.Merge.target_where).
@@ -1108,6 +1112,24 @@ pub fn Binder(comptime config: types.Config) type {
             /// row (`images + 2`).
             returning: Returning = .{},
             images: u8 = 0,
+
+            /// The value a writing clause gives each column (none: not set).
+            pub fn valuesOf(self: *const Merge, when: *const MergeWhen) []const u16 {
+                return when.written[0..self.width];
+            }
+            /// The clause's lists, one entry per possible column.
+            pub fn lists(self: *const Merge, when: *const MergeWhen, values: *[config.columns]u16, defaults: *[config.columns]u16, generated: *[config.columns]u16) void {
+                for ([_]*[config.columns]u16{ values, defaults, generated }, 0..) |list, at| {
+                    @memcpy(list[0..self.width], when.written[at * self.width ..][0..self.width]);
+                    @memset(list[self.width..], none);
+                }
+            }
+            /// A new clause's lists.
+            fn keep(self: *const Merge, pool: *Ast.Pool, when: *MergeWhen, values: *const [config.columns]u16, defaults: *const [config.columns]u16, generated: *const [config.columns]u16) Error!void {
+                const written = pool.keptOf(u16, try pool.keep(u16, 3 * self.width));
+                for ([_]*const [config.columns]u16{ values, defaults, generated }, 0..) |list, at| @memcpy(written[at * self.width ..][0..self.width], list[0..self.width]);
+                when.written = written.ptr;
+            }
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -28584,17 +28606,6 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// A visible view or materialized view that reads relation `oid`.
-        fn dependentViews(context: *const Context, oid: u32) bool {
-            var slots: [K.relation_rows]usize = undefined;
-            const count = visibleTables(context, &slots);
-            for (slots[0..count]) |slot| {
-                const entry = &context.tables[slot];
-                for (entry.depends[0..entry.depend_count]) |depend| if (depend == oid) return true;
-            }
-            return false;
-        }
-
         /// Column `column` of `entry` is referenced by another table's
         /// FOREIGN KEY.
         /// Other tables' foreign keys referencing `column` of `entry`
@@ -34187,10 +34198,8 @@ pub fn Binder(comptime config: types.Config) type {
                                 collation.names[from.?], collation.names[to.?] }).raise();
                     }
                 }
-                // Stored stars are currently expanded at read time. Until
-                // their projections are frozen, an added column must not
-                // silently change an existing dependent view's row shape.
-                if (out.count != old.column_count and dependentViews(context, old.oid)) return error.UnsupportedStatement;
+                // The views reading it keep the columns they have: the
+                // ALTER stores their `*` expanded first (as for ADD COLUMN).
                 return replaceView(context, found.slot, bound);
             };
             return;
@@ -34522,7 +34531,8 @@ pub fn Binder(comptime config: types.Config) type {
             // (MATCHED, NOT MATCHED BY SOURCE, NOT MATCHED [BY TARGET]),
             // another of that kind never runs (42601).
             var unconditional: [3]bool = @splat(false);
-            for (merge.whens[0..merge.when_count]) |*when| {
+            const clauses = context.pool.mergeWhensOf(merge.whens);
+            for (clauses) |*when| {
                 const kind: usize = if (!when.matched) 2 else if (when.by_source) 1 else 0;
                 if (unconditional[kind]) return fail(context, error.Syntax).message("unreachable WHEN clause specified after unconditional WHEN clause", .{}).raise();
                 if (when.condition == none) unconditional[kind] = true;
@@ -34534,8 +34544,13 @@ pub fn Binder(comptime config: types.Config) type {
             var by_source_scope = scope;
             by_source_scope.hidden_end = scope.rel_count;
             by_source_scope.rel_count = 1;
-            for (merge.whens[0..merge.when_count]) |*when| {
+            out.width = entry.column_count;
+            out.whens = context.pool.keptOf(MergeWhen, try context.pool.keep(MergeWhen, clauses.len));
+            for (clauses) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
+                var values: [config.columns]u16 = @splat(none);
+                var defaults: [config.columns]u16 = @splat(none);
+                var generated: [config.columns]u16 = @splat(none);
                 const when_scope = if (!when.matched) &unmatched_scope else if (when.by_source) &by_source_scope else &scope;
                 if (when.condition != none) {
                     var condition_scope = when_scope.*;
@@ -34544,12 +34559,19 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 switch (when.action) {
                     .update => {
-                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
-                        const needed = assignedDefaults(context, &bound.values);
-                        try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
+                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &values);
+                        const needed = assignedDefaults(context, &values);
+                        try bindDefaults(context, index, entry, &needed, &defaults, &generated);
                     },
                     .insert => insert: {
                         if (!context.merge_inserts) break :insert;
+                        if (when.indirection != none and when.values != none) {
+                            try mergeIndirection(context, when_scope, entry, when, &values);
+                            var needed: [config.columns]bool = @splat(false);
+                            for (values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
+                            try bindDefaults(context, index, entry, &needed, &defaults, &generated);
+                            break :insert;
+                        }
                         var mapping: [config.columns]usize = undefined;
                         var count: usize = 0;
                         if (when.columns.len != 0) {
@@ -34573,29 +34595,79 @@ pub fn Binder(comptime config: types.Config) type {
                                 const next = context.node(item).next;
                                 const column = mapping[position];
                                 if (context.node(item).kind == .default_value) {
-                                    bound.values[column] = item;
+                                    values[column] = item;
                                 } else {
                                     if (!try explicitValue(context, &entry.columns[column], when.overriding)) {
-                                        bound.values[column] = none;
+                                        values[column] = none;
                                     } else {
                                         try typeExpr(context, when_scope, item);
-                                        bound.values[column] = try assignment(context, item, &entry.columns[column]);
+                                        values[column] = try assignment(context, item, &entry.columns[column]);
                                     }
                                 }
                                 item = next;
                             }
                         }
                         var needed: [config.columns]bool = @splat(false);
-                        for (bound.values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
-                        try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
+                        for (values, 0..) |id, column| needed[column] = id == none or context.node(id).kind == .default_value;
+                        try bindDefaults(context, index, entry, &needed, &defaults, &generated);
                     },
                     .delete, .nothing => {},
+                }
+                if (when.action == .update or when.action == .insert) {
+                    try out.keep(context.pool, &bound, &values, &defaults, &generated);
                 }
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
             if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, shape, merge, &scope, out);
             return;
+        }
+
+        /// A MERGE's INSERT with subscripted targets (`f[1]`, `f.x`): the
+        /// values of one column's targets folded (insertIndirection).
+        noinline fn mergeIndirection(context: *const Context, scope: *const Scope, entry: *const S.Table, when: *const Ast.MergeWhen, values: *[config.columns]u16) Error!void {
+            var targets: Targets = .{ .indirect = true };
+            const names = context.pool.namesOf(when.columns);
+            if (names.len > config.columns) return over(context, .columns, error.ColumnCapacity);
+            var carrier = when.indirection;
+            while (carrier != none) : (carrier = context.node(carrier).next) targets.templates[@intCast(context.node(carrier).integer)] = context.node(carrier).a;
+            var mapping: [config.columns]usize = undefined;
+            var count: usize = 0;
+            for (names, 0..) |ident, position| {
+                const column = try columnIndex(context, entry, ident);
+                targets.columns[position] = column;
+                const earlier = std.mem.indexOfScalar(usize, mapping[0..count], column) == null;
+                if (earlier) {
+                    mapping[count] = column;
+                    count += 1;
+                    continue;
+                }
+                // Only subscripted targets may share a column.
+                for (targets.columns[0 .. position + 1], targets.templates[0 .. position + 1]) |other, template|
+                    if (other == column and template == none) return multipleAssignments(context, entry, column);
+            }
+            targets.count = names.len;
+            var items: [config.columns]u16 = undefined;
+            var given: usize = 0;
+            var item = context.node(when.values).b;
+            while (item != none) : (item = context.node(item).next) {
+                if (given < items.len) items[given] = item;
+                given += 1;
+            }
+            if (given != names.len) return insertCountError(context, names, names.len, given, when.values);
+            // The folded values stand alone.
+            for (items[0..given]) |id| context.node(id).next = none;
+            var folded: [config.columns]u16 = undefined;
+            try insertIndirection(context, entry, &targets, items[0..given], mapping[0..count], when.values, folded[0..count]);
+            for (mapping[0..count], folded[0..count]) |column, id| {
+                if (context.node(id).kind == .default_value) {
+                    values[column] = id;
+                    continue;
+                }
+                if (!try explicitValue(context, &entry.columns[column], when.overriding)) continue;
+                try typeExpr(context, scope, id);
+                values[column] = try assignment(context, id, &entry.columns[column]);
+            }
         }
 
         /// MERGE ... RETURNING (transformReturningList over the MERGE range

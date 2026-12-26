@@ -1656,6 +1656,14 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session and @hasField(Raw.SessionValues, "extra_float_digits")) {
                     if (which == .extra_float_digits) self.store.database.session.extra_float_digits = self.settings.extra_float_digits;
                 }
+                // The statement that sets them prints with them (a function
+                // body, set_config in a select list).
+                if (comptime has_session and @hasField(Raw.SessionValues, "interval_style")) {
+                    if (which == .intervalstyle) self.store.database.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
+                }
+                if (comptime has_session and @hasField(Raw.SessionValues, "date_style")) {
+                    if (which == .datestyle) self.store.database.session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
+                }
                 return true;
             }
 

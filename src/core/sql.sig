@@ -7234,6 +7234,10 @@ pub fn Database(comptime config: Config) type {
             // actions after the INSERT (RewriteQuery orders an INSERT's
             // original query first).
             var also_after: ?usize = null;
+            // The views below it on the way to the base relation with such
+            // rules (RewriteQuery recursing into each).
+            var walk: ViewWalk = .{};
+            var also_below = false;
             const work_bounds = viewBounds(&self.workspace.query);
             defer restoreBounds(&self.workspace.query, work_bounds);
             if (self.dmlView(original, parsed, snap)) |view| {
@@ -7252,7 +7256,7 @@ pub fn Database(comptime config: Config) type {
                     // OF trigger (vacuously for DO NOTHING only).
                     var all_triggers = true;
                     var any_action = false;
-                    for (parsed.merge.whens[0..parsed.merge.when_count]) |*when| {
+                    for (self.workspace.pool().mergeWhensOf(parsed.merge.whens)) |*when| {
                         const action_event = mergeEvent(when.action) orelse continue;
                         any_action = true;
                         all_triggers = all_triggers and self.insteadTriggers(view, action_event, snap);
@@ -7308,7 +7312,17 @@ pub fn Database(comptime config: Config) type {
                 }
                 var base_role: ?u32 = null;
                 var below: ?usize = null;
-                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role, &below);
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role, &below, &walk);
+                if (explain == null and walk.count != 0) {
+                    also_below = parsed.* == .insert and parsed.insert.returning.targets.len == 0 and parsed.insert.conflict == null;
+                    if (!also_below) {
+                        try self.alsoRulesBelow(slot, original, parsed, &snap, mode, view, &walk, &statement_copy);
+                        restoreBounds(&self.workspace.query, work_bounds);
+                        base_role = null;
+                        below = null;
+                        text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role, &below, null);
+                    }
+                }
                 view_owner = base_role orelse self.session.role;
                 // Rewritten onto a view whose INSTEAD OF triggers or INSTEAD
                 // rules carry it out (RewriteQuery recursing into it).
@@ -7320,6 +7334,7 @@ pub fn Database(comptime config: Config) type {
                         return self.explainViewTarget(slot, inner, &statement_copy, result, options);
                     }
                     try self.viewModifyBelow(slot, original, parsed, snap, mode, .{ .view = view, .inner = inner, .role = view_owner.? });
+                    if (also_below) try self.alsoInsertsBelow(slot, original, parsed, snap, mode, view, &walk);
                     if (also_after) |top_view| {
                         const outcome = self.outcome;
                         try self.viewModify(slot, original, parsed, snap, mode, top_view, true);
@@ -7349,7 +7364,7 @@ pub fn Database(comptime config: Config) type {
             // Through an automatically updatable view onto a family: every
             // member binds the statement rewritten again (rewriteTargetView
             // per member), the base checked as the view's owner.
-            if (also_after == null) if (view_owner) |owner| if (statement_copy != .insert) {
+            if (also_after == null and !also_below) if (view_owner) |owner| if (statement_copy != .insert) {
                 if (try self.familyRoot(&statement_copy, text, mode, snap)) |root| {
                     const view = self.dmlView(original, parsed, snap).?;
                     restoreBounds(&self.workspace.query, work_bounds);
@@ -7450,6 +7465,16 @@ pub fn Database(comptime config: Config) type {
                     return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => {},
+            }
+            if (also_below) {
+                try self.runBoundMutation(slot, source, &bound, snap, result);
+                try self.alsoInsertsBelow(slot, original, parsed, snap, mode, self.dmlView(original, parsed, snap).?, &walk);
+                const view = also_after orelse return;
+                const outcome = self.outcome;
+                try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                if (self.outcome.rule_rows) return error.UnsupportedStatement;
+                self.outcome = outcome;
+                return;
             }
             if (also_after) |view| {
                 try self.runBoundMutation(slot, source, &bound, snap, result);
@@ -8069,7 +8094,7 @@ pub fn Database(comptime config: Config) type {
                 // member's statement has finished with it).
                 self.workspace.query.top_cells = view.top_cells;
                 var role: ?u32 = null;
-                text = try self.rewriteViewTarget(view.slot, original, &statement_copy, view.view, snap, &role, null);
+                text = try self.rewriteViewTarget(view.slot, original, &statement_copy, view.view, snap, &role, null, null);
             }
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             const source = try self.secureTarget(&statement_copy, expanded, text, snap);
@@ -9344,7 +9369,7 @@ pub fn Database(comptime config: Config) type {
                 defer restoreBounds(work, bounds);
                 var role: ?u32 = null;
                 var below: ?usize = null;
-                const rewritten = try self.rewriteViewTarget(@intCast(snap.slot), text, &parsed, view, snap, &role, &below);
+                const rewritten = try self.rewriteViewTarget(@intCast(snap.slot), text, &parsed, view, snap, &role, &below, null);
                 if (below) |inner| return self.explainWrite(inner, event, true, conflict, snap, lines);
                 const base = switch (parsed) {
                     .insert => |*insert| .{ insert.schema, insert.table, false },
@@ -21990,7 +22015,13 @@ pub fn Database(comptime config: Config) type {
         fn flattenSetting(name: []const u8, raw: []const u8, text: *CatalogTextWriter) Error!void {
             text.add(name);
             text.add("=");
-            const list = Sess.sameInsensitive(name, "search_path");
+            return flattenItems(if (guc_catalog.listQuoted(name)) null else false, raw, text);
+        }
+
+        /// The items of a setting's value joined by ", ": as they are
+        /// (`literals` false), as quoted identifiers (null), or as string
+        /// literals (true).
+        fn flattenItems(literals: ?bool, raw: []const u8, text: *CatalogTextWriter) Error!void {
             var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
             var first = true;
             while (!cursor.atEnd()) {
@@ -22014,7 +22045,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
                 if (negative) text.add("-");
-                if (list) text.ident(item.slice()) else text.add(item.slice());
+                if (literals) |quoted| (if (quoted) text.literal(item.slice()) else text.add(item.slice())) else text.ident(item.slice());
                 if (!(cursor.takeSymbol(.comma) catch return error.InvalidSettingValue)) break;
             }
         }
@@ -26978,11 +27009,10 @@ pub fn Database(comptime config: Config) type {
         /// the table, SELECT on the columns it reads (column grants
         /// count, as for UPDATE / INSERT).
         fn mergePrivileges(self: *const Self, merge: *const B.Merge, snap: Snapshot) Error!void {
-            const width = self.tables[merge.table].column_count;
             for (merge.whens[0..merge.when_count]) |*when| switch (when.action) {
                 .update, .insert => {
                     var listed: [config.columns]bool = @splat(false);
-                    for (when.values[0..width], 0..) |value_id, column| listed[column] = value_id != ast.none;
+                    for (merge.valuesOf(when), 0..) |value_id, column| listed[column] = value_id != ast.none;
                     try self.needColumns(merge.table, if (when.action == .update) CO.priv_update else CO.priv_insert, &listed, snap);
                 },
                 .delete => try self.needTable(merge.table, CO.priv_delete, snap),
@@ -30718,10 +30748,20 @@ pub fn Database(comptime config: Config) type {
                     for (0..routine.setting_count) |index| {
                         const entry = routine.setting(index);
                         const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                        const name = canonicalSettingName(entry[0..eq]);
                         writer.add(" SET ");
-                        writer.ident(entry[0..eq]);
+                        writer.ident(name);
                         writer.add(" TO ");
-                        writer.literal(entry[eq + 1 ..]);
+                        if (guc_catalog.listQuoted(name)) {
+                            // The list taken apart, each item a literal.
+                            flattenItems(true, entry[eq + 1 ..], &writer) catch return error.InvalidChangeRecord;
+                        } else {
+                            var value: Text = .{};
+                            var flat: CatalogTextWriter = .{ .out = &value.bytes };
+                            flattenItems(false, entry[eq + 1 ..], &flat) catch return error.InvalidChangeRecord;
+                            if (flat.shortened) return error.TextCapacity;
+                            writer.literal(flat.slice());
+                        }
                         writer.add("\n");
                     }
                     // print_function_sqlbody for a RETURN / BEGIN ATOMIC body.
@@ -30807,21 +30847,18 @@ pub fn Database(comptime config: Config) type {
             var start: usize = 0;
             for (ends[0..count], 0..) |end, index| {
                 const root = P.parseQueryAt(source, start, end, pool) catch {
-                    // An INSERT (get_insert_query_def): the nested statement
+                    // A data-modifying statement: the nested statement
                     // parser ends at a closing parenthesis.
                     var closed: [config.text_bytes + 1]u8 = undefined;
                     if (end - start >= closed.len) return null;
                     @memcpy(closed[0 .. end - start], source[start..end]);
                     closed[end - start] = ')';
                     const text_source = closed[0 .. end - start + 1];
-                    const parsed = P.parseNested(text_source, 0, pool) catch return null;
-                    switch (parsed) {
-                        .insert => |*insert| RU.functionInsert(&env, pool, text_source, insert, &body_fn, &text) catch |err| {
-                            if (err == error.TextCapacity) return err;
-                            return null;
-                        },
-                        else => return null,
-                    }
+                    const parsed = P.parseNestedStatement(text_source, 0, pool) catch return null;
+                    RU.functionDml(&env, pool, text_source, &parsed, &body_fn, &text) catch |err| {
+                        if (err == error.TextCapacity) return err;
+                        return null;
+                    };
                     try text.add(";\n");
                     start = end + 1;
                     continue;
@@ -33210,7 +33247,10 @@ pub fn Database(comptime config: Config) type {
         /// pg_catalog first, then the search path's first holder.
         fn inScopePath(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
             if (namespace == catalog_module.catalog_namespace) return true;
-            if (scope.stored_form) return namespace == catalog_module.public_namespace;
+            if (scope.stored_form) {
+                if (scope.temp_first and namespace == scope.temp) return true;
+                return namespace == catalog_module.public_namespace and (!scope.temp_first or self.catalog.findIn(scope.temp, name, scope.snap) == null);
+            }
             if (self.catalog.findSystemView(null, name) != null) return false;
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.scopePath(scope, true, &path);
@@ -37073,6 +37113,9 @@ pub fn Database(comptime config: Config) type {
             /// SCHEMA of a relation it reads: the relation prints as it
             /// will be named.
             rename: ?*const DeparseRename = null,
+            /// The definition belongs to a temporary relation: its names
+            /// found the session's temporary relations before any other.
+            temp_first: bool = false,
             /// A view text written before ADD COLUMN of a relation it
             /// reads: the columns about to be appended.
             added: ?*const DeparseAdded = null,
@@ -37150,7 +37193,7 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
             var path: [routine_path_capacity]u32 = undefined;
-            const count = self.scopePath(scope, false, &path);
+            const count = self.scopePath(scope, scope.temp_first, &path);
             for (path[0..count]) |namespace| {
                 const found = self.catalog.findIn(namespace, name, snap) orelse continue;
                 if (found.kind == 'S') return false;
@@ -37199,7 +37242,7 @@ pub fn Database(comptime config: Config) type {
             // would resolve in (FunctionIsVisible).
             var path_rank: usize = std.math.maxInt(usize);
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
-                if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
+                if (!routine.live or (routine.kind != 'f' and routine.kind != 'a') or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
                 if (!deparseArguments(routine, args, names, null)) continue;
                 const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
                 if (rank) |at| path_rank = @min(path_rank, at);
@@ -37215,13 +37258,15 @@ pub fn Database(comptime config: Config) type {
             if (ambiguous or routine.arg_count > RU.max_function_arguments) return false;
             const rank = std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace);
             const visible = if (scope.stored_form) routine.namespace == catalog_module.public_namespace else rank != null and rank.? == path_rank;
-            out.* = .{ .handle = @intFromPtr(routine), .schema = self.namespaceName(routine.namespace), .visible = visible, .arg_count = args.len };
+            out.* = .{ .handle = @intFromPtr(routine), .schema = self.namespaceName(routine.namespace), .visible = visible, .arg_count = args.len, .aggregate = routine.kind == 'a' };
             var element: u32 = 0;
             _ = deparseArguments(routine, args, names, .{ .args = &out.args, .element = &element });
             if (row_types.relationOfRowType(routine.return_oid)) |relation| {
                 const slot = self.visibleTableSlot(relation, snap) orelse return false;
                 out.kind = .rowtype;
                 out.rowtype = self.deparseRelationOf(scope, &self.tables[slot]);
+                out.oid = types.typeOid(.record);
+                out.typmod = @bitCast(routine.return_oid);
                 return true;
             }
             if (routine.out_count > 1) {
@@ -37233,7 +37278,7 @@ pub fn Database(comptime config: Config) type {
                 out.oid = routine.out_oids[0];
                 out.typmod = routine.out_typmods[0];
                 out.out_name = routine.out_names[0].slice();
-                return !RC.userTypeOid(out.oid);
+                return self.deparseResultType(out);
             }
             if (routine.return_oid == routine_catalog.record_oid) {
                 out.kind = .record;
@@ -37247,9 +37292,23 @@ pub fn Database(comptime config: Config) type {
                 },
                 else => {},
             }
-            if (routine.return_oid == routine_catalog.void_oid or RC.userTypeOid(routine.return_oid)) return false;
+            if (routine.return_oid == routine_catalog.void_oid) return false;
             out.oid = routine.return_oid;
             out.typmod = routine.return_typmod;
+            return self.deparseResultType(out);
+        }
+
+        /// A user type result as the deparser knows it: a composite type
+        /// (or an array of one) is a record whose typmod is the type's
+        /// OID. False for the other user types.
+        fn deparseResultType(self: *const Self, out: *RU.FromFunction) bool {
+            if (!RC.userTypeOid(out.oid)) return true;
+            const typed = self.signatureType(out.oid, -1) orelse return false;
+            if (typed.domain != 0) return false;
+            const oid = types.typeOid(types.dataTypeOf(typed.ty));
+            if (oid != types.record_oid and oid != types.record_array_oid) return false;
+            out.oid = oid;
+            out.typmod = typed.typmod;
             return true;
         }
 
@@ -37349,7 +37408,7 @@ pub fn Database(comptime config: Config) type {
             var position: usize = 0;
             while (fields.next()) |item| : (position += 1) {
                 if (position != index) continue;
-                out.* = if (types.typeFromOid(item.oid) == null) .{} else .{ .oid = item.oid, .typmod = item.typmod };
+                out.* = if (types.typeFromOid(item.oid) == null) .{ .name = item.name } else .{ .name = item.name, .oid = item.oid, .typmod = item.typmod };
                 return true;
             }
             return false;
@@ -37433,7 +37492,8 @@ pub fn Database(comptime config: Config) type {
             defer resetPool(pool, mark);
             const source = view.query.slice();
             const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
-            const env = deparseEnv(scope);
+            const own = ownedScope(scope, view);
+            const env = deparseEnv(&own);
             const names: RU.ResultNames = .{ .ptr = view, .count = view.column_count, .name = &viewColumnName };
             var text: ruleutils_module.Out = .{ .buf = out };
             RU.view(&env, pool, source, root, &names, ruleutils_module.Flags.of(pretty), &text) catch |err| {
@@ -37441,6 +37501,13 @@ pub fn Database(comptime config: Config) type {
                 return null;
             };
             return text.len;
+        }
+
+        /// `scope` for a definition that belongs to `owner`.
+        fn ownedScope(scope: *const CatalogScope, owner: *const S.Table) CatalogScope {
+            var own = scope.*;
+            own.temp_first = scope.temp != 0 and owner.namespace == scope.temp;
+            return own;
         }
 
         fn viewColumnName(ptr: *const anyopaque, index: usize) []const u8 {
@@ -37480,7 +37547,8 @@ pub fn Database(comptime config: Config) type {
             @memcpy(closed[0..source.len], source);
             closed[source.len] = ')';
             const text_source = closed[0 .. source.len + 1];
-            const env = deparseEnv(scope);
+            const own = ownedScope(scope, table);
+            const env = deparseEnv(&own);
             const word = R.firstWordOf(source);
             const reads = types.keyword(word, "select") or types.keyword(word, "values") or types.keyword(word, "table") or
                 (types.keyword(word, "with") and (types.keyword(R.commandWordOf(source), "select") or types.keyword(R.commandWordOf(source), "values")));
@@ -37495,14 +37563,8 @@ pub fn Database(comptime config: Config) type {
                 };
                 return text.len;
             }
-            const parsed = P.parseNested(text_source, 0, pool) catch return null;
-            const result = switch (parsed) {
-                .insert => |*insert| RU.ruleInsert(&env, pool, text_source, insert, owner, flags, &text),
-                .update => |*update| RU.ruleUpdate(&env, pool, text_source, update, owner, flags, &text),
-                .delete => |*delete| RU.ruleDelete(&env, pool, text_source, delete, owner, flags, &text),
-                else => return null,
-            };
-            result catch |err| {
+            const parsed = P.parseNestedStatement(text_source, 0, pool) catch return null;
+            RU.ruleDml(&env, pool, text_source, &parsed, owner, flags, &text) catch |err| {
                 if (err == error.TextCapacity) return err;
                 return null;
             };
@@ -40115,7 +40177,8 @@ pub fn Database(comptime config: Config) type {
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
             if (renamesRelation(source, alter)) {
                 try self.rewriteDependentViews(slot, alter, snap);
-            } else if (alter.command == .alter_table and (addsColumns(alter) or dropsColumns(source, alter))) try self.freezeDependentViews(slot, alter, snap);
+            } else if ((alter.command == .alter_table or alter.command == .create_view) and (addsColumns(alter) or dropsColumns(source, alter))) try self.freezeDependentViews(slot, alter, snap);
+            if (alter.command == .alter_table) try self.rewriteFieldIndexes(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 5 + 2 * config.columns);
@@ -40907,11 +40970,13 @@ pub fn Database(comptime config: Config) type {
                     try self.viewColumnUsage(slot, found.slot, &reads, snap);
                     aliased = reads.aliased;
                 }
-                if (self.temporaryNamespace(view.namespace)) {
+                const stored = view.query.slice();
+                // Another session's temporary view.
+                if (self.temporaryNamespace(view.namespace) and view.namespace != self.ownTempNamespace()) {
                     if (aliased) return self.aliasedDrop(view);
+                    if (alter.command == .create_view and std.mem.indexOfScalar(u8, stored, '*') != null) return error.UnsupportedStatement;
                     continue;
                 }
-                const stored = view.query.slice();
                 var wanted = aliased or (name_count != 0 and (std.mem.indexOfScalar(u8, stored, '*') != null or mentionsWord(stored, "natural")));
                 for (names[0..name_count]) |name| wanted = wanted or mentionsWord(stored, name);
                 if (!wanted) continue;
@@ -40930,6 +40995,9 @@ pub fn Database(comptime config: Config) type {
                 const buffer = &rewrite.extras.query.bytes;
                 const length = (deparseView(&scope, view, false, buffer) catch null) orelse {
                     if (aliased) return self.aliasedDrop(view);
+                    // A replaced view's new columns must not reach a `*`
+                    // that stays as written.
+                    if (alter.command == .create_view and std.mem.indexOfScalar(u8, stored, '*') != null) return error.UnsupportedStatement;
                     continue;
                 };
                 // The stored text: the query alone (no `;`, no indent).
@@ -40939,6 +41007,83 @@ pub fn Database(comptime config: Config) type {
                 rewrite.extras.query.len = @intCast(text.len);
                 try self.alterTable(slot, rewrite, snap);
             }
+        }
+
+        /// ALTER COLUMN TYPE of a column another table's index reads as a
+        /// field of a function's composite result, `(f()).c`: PostgreSQL
+        /// rebuilds the index from its definition as it was before the
+        /// change (RememberAllDependentForRebuilding), implicit casts
+        /// written out.
+        noinline fn rewriteFieldIndexes(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var retyped: ?[]const u8 = null;
+            for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, origin| {
+                if (origin >= source.column_count) continue;
+                const old = &source.columns[origin];
+                if (column.data_type != old.data_type or column.typmod != old.typmod) retyped = old.name.slice();
+            }
+            const field = retyped orelse return;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.slot == alter.table) continue;
+                const table = &self.tables[found.slot];
+                if (table.pending_drop or table.index_count == 0 or (self.temporaryNamespace(table.namespace) and table.namespace != self.ownTempNamespace())) continue;
+                var wanted = false;
+                for (table.indexes[0..table.index_count]) |*index| wanted = wanted or selectsField(index.expressions.slice(), field);
+                if (!wanted) continue;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                rewrite.* = .{ .table = found.slot, .name = table.name, .columns = undefined, .count = table.column_count, .constraints = undefined, .constraint_count = table.constraint_count, .sources = undefined, .extras = S.extrasOf(table), .command = .create_index };
+                @memcpy(rewrite.columns[0..table.column_count], table.columns[0..table.column_count]);
+                @memset(rewrite.columns[table.column_count..], .{});
+                @memcpy(rewrite.constraints[0..table.constraint_count], table.constraints[0..table.constraint_count]);
+                @memset(rewrite.constraints[table.constraint_count..], .{});
+                for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true };
+                var changed = false;
+                for (table.indexes[0..table.index_count], rewrite.extras.indexes[0..table.index_count]) |*index, *stored| {
+                    if (!selectsField(index.expressions.slice(), field)) continue;
+                    var length: usize = 0;
+                    var parts = std.mem.splitScalar(u8, index.expressions.slice(), 0);
+                    const room = &stored.expressions.bytes;
+                    const written = while (parts.next()) |part| {
+                        if (length != 0) {
+                            if (length == room.len) break false;
+                            room[length] = 0;
+                            length += 1;
+                        }
+                        length += (self.deparseExpression(&scope, table, part, 0, -1, false, false, room[length..]) catch break false) orelse break false;
+                    } else true;
+                    if (written) {
+                        stored.expressions.len = @intCast(length);
+                        changed = true;
+                    } else stored.expressions = index.expressions;
+                }
+                if (changed) try self.alterTable(slot, rewrite, snap);
+            }
+        }
+
+        /// `(...).field` in an expression's text.
+        fn selectsField(text: []const u8, field: []const u8) bool {
+            if (text.len <= field.len) return false;
+            var parts = std.mem.splitScalar(u8, text, 0);
+            while (parts.next()) |part| {
+                var tokens: lexer.Tokenizer = .{ .source = part, .text_limit = std.math.maxInt(usize) };
+                var closed = false;
+                var selecting = false;
+                while (true) {
+                    const token = tokens.next() catch break;
+                    if (token.kind == .end) break;
+                    if (selecting and types.same(token.raw(part), field)) return true;
+                    selecting = closed and token.kind == .symbol and token.symbol == .dot;
+                    closed = token.kind == .symbol and token.symbol == .rparen;
+                }
+            }
+            return false;
         }
 
         fn aliasedDrop(self: *Self, view: *const S.Table) Error {
@@ -45947,7 +46092,8 @@ pub fn Database(comptime config: Config) type {
             switch (when.action) {
                 .update => {
                     try self.securityCheckKind(ctx, merge.table, cells, .merge_update);
-                    const update: B.Update = .{ .table = merge.table, .values = when.values, .where = ast.none, .key = ast.none, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
+                    var update: B.Update = .{ .table = merge.table, .values = undefined, .where = ast.none, .key = ast.none, .defaults = undefined, .generated = undefined, .checks = merge.checks };
+                    merge.lists(when, &update.values, &update.defaults, &update.generated);
                     self.conflict_updating = true;
                     defer self.conflict_updating = false;
                     // ExecMergeMatched's TM_SelfModified names both verbs.
@@ -45984,10 +46130,12 @@ pub fn Database(comptime config: Config) type {
                 if (when.matched) continue;
                 if (when.condition != ast.none and !try X.keep(ctx, when.condition, &nulls)) continue;
                 if (when.action != .insert) return;
-                const insert: B.Insert = .{ .table = merge.table, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
-                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
+                var insert: B.Insert = .{ .table = merge.table, .defaults = undefined, .generated = undefined, .checks = merge.checks };
+                var values: [config.columns]u16 = undefined;
+                merge.lists(when, &values, &insert.defaults, &insert.generated);
+                const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
                 const written = self.txs[slot].write_len;
-                const affected = try self.insertOne(slot, ctx, &insert, &when.values, derived, snap);
+                const affected = try self.insertOne(slot, ctx, &insert, &values, derived, snap);
                 self.txs[slot].progress_affected += affected;
                 if (affected != 0) try self.mergeReturn(slot, ctx, merge, "INSERT", null, written);
                 return;
@@ -53442,9 +53590,43 @@ pub fn Database(comptime config: Config) type {
 
         /// One proconfig entry: its name, the setting it names and its
         /// value (a quoted string's content).
-        /// `caller`: client_min_messages, which the caller (Store) keeps;
-        /// enterScope sets it there and leaveScope puts it back.
-        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: ControlText = .{}, caller: bool = false };
+        /// `caller`: one of caller_settings, which the caller (Store)
+        /// keeps; enterScope sets it there and leaveScope puts it back.
+        const RoutineSetting = struct { name: []const u8, which: SettingKind, kind: SettingValueKind = .word, value: Value = .{}, caller: bool = false,
+            const Value = struct {
+                bytes: [512]u8 = undefined,
+                len: usize = 0,
+
+                fn slice(self: *const Value) []const u8 {
+                    return self.bytes[0..self.len];
+                }
+            };
+        };
+
+        /// The caller's settings a routine's SET clause may name.
+        const caller_settings = [_][]const u8{ "client_min_messages", "extra_float_digits", "datestyle", "intervalstyle" };
+
+        fn callerIndex(name: []const u8) ?usize {
+            for (caller_settings, 0..) |known, index| if (Sess.sameInsensitive(name, known)) return index;
+            return null;
+        }
+
+        /// The value as the setting's check hook takes it.
+        fn callerValue(setting: *const RoutineSetting) Error!void {
+            const value = setting.value.slice();
+            switch (callerIndex(setting.name).?) {
+                0 => return messageLevel(value),
+                1 => {
+                    const digits = std.fmt.parseInt(i32, value, 10) catch return error.InvalidSettingValue;
+                    if (digits < -15 or digits > 3) return error.InvalidSettingValue;
+                },
+                2 => _ = temporal_module.Style.parse(value, .{}, .{}) orelse return error.InvalidSettingValue,
+                else => {
+                    for ([_][]const u8{ "postgres", "postgres_verbose", "sql_standard", "iso_8601" }) |known| if (std.ascii.eqlIgnoreCase(known, value)) return;
+                    return error.InvalidSettingValue;
+                },
+            }
+        }
 
         fn messageLevel(value: []const u8) Error!void {
             for ([_][]const u8{ "debug5", "debug4", "debug3", "debug2", "debug1", "debug", "log", "info", "notice", "warning", "error" }) |level| {
@@ -53457,14 +53639,20 @@ pub fn Database(comptime config: Config) type {
             const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
             const name = entry[0..eq];
             const raw = entry[eq + 1 ..];
-            const caller = Sess.sameInsensitive(name, "client_min_messages");
+            const caller = callerIndex(name) != null;
             const which = if (caller) .known else settingKind(name) orelse return if (callerSetting(name)) error.UnsupportedStatement else error.UndefinedSetting;
             switch (which) {
                 .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return error.UnsupportedStatement,
                 else => {},
             }
             var out: RoutineSetting = .{ .name = name, .which = which, .caller = caller };
-            if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+            if (which == .known and !caller and guc_catalog.listQuoted(name)) {
+                var writer: CatalogTextWriter = .{ .out = &out.value.bytes };
+                try flattenItems(null, raw, &writer);
+                if (writer.shortened) return error.InvalidSettingValue;
+                out.value.len = writer.len;
+                out.kind = .string;
+            } else if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
                 var cursor = R.Cursor.init(raw, 0) catch return error.InvalidSettingValue;
                 out.value.len = cursor.string(&out.value.bytes) catch return error.InvalidSettingValue;
                 if (!cursor.atEnd()) return error.InvalidSettingValue;
@@ -53553,7 +53741,7 @@ pub fn Database(comptime config: Config) type {
                 var lowered: [CO.setting_name_bytes]u8 = undefined;
                 if (eq > lowered.len) return error.InvalidChangeRecord;
                 for (entry[0..eq], 0..) |byte, at| lowered[at] = types.lower(byte);
-                flattenSetting(lowered[0..eq], entry[eq + 1 ..], &text) catch return error.InvalidChangeRecord;
+                flattenSetting(canonicalSettingName(lowered[0..eq]), entry[eq + 1 ..], &text) catch return error.InvalidChangeRecord;
                 if (text.shortened) return error.TextCapacity;
                 cell.text.len = text.len;
                 try writer.append(&cell);
@@ -53584,7 +53772,7 @@ pub fn Database(comptime config: Config) type {
                 const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidChangeRecord;
                 const setting = routineSetting(entry) catch |err| return self.settingFailure(err, entry[0..eq], entry[eq + 1 ..]);
                 if (setting.caller) {
-                    messageLevel(setting.value.slice()) catch |err| return self.settingFailure(err, setting.name, setting.value.slice());
+                    callerValue(&setting) catch |err| return self.settingFailure(err, setting.name, setting.value.slice());
                     continue;
                 }
                 assignSetting(state, &scratch_values, setting.which, setting.name, setting.kind, setting.value.slice()) catch |err| {
@@ -53612,28 +53800,49 @@ pub fn Database(comptime config: Config) type {
             definer: ?u32 = null,
             /// routine_saved index (the routine's nesting level).
             level: usize = 0,
-            /// client_min_messages before the routine's own clause.
-            messages: [16]u8 = undefined,
-            messages_len: usize = 0,
-            /// Set for the transaction; outside a block a SET LOCAL holds
-            /// nothing, so there the session's value is set and put back.
-            messages_local: bool = true,
+            /// The caller's settings before the routine's own clauses (bit
+            /// N: caller_settings[N] is kept).
+            kept_set: u8 = 0,
+            kept: [caller_settings.len]KeptSetting = undefined,
         };
 
-        /// `SET client_min_messages` of a routine: the caller's setting
-        /// holds the value until leaveScope.
-        fn enterMessages(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
+        const KeptSetting = struct {
+            bytes: [24]u8 = undefined,
+            len: u8 = 0,
+            /// Set for the transaction; outside a block a SET LOCAL holds
+            /// nothing, so there the session's value is set and put back.
+            local: bool = true,
+        };
+
+        fn restoreCaller(self: *Self, scope: *const RoutineScope) void {
+            if (scope.kept_set == 0) return;
             const provider = self.settings_provider orelse return;
+            for (caller_settings, &scope.kept, 0..) |name, *kept, index| {
+                if (scope.kept_set & @as(u8, 1) << @intCast(index) == 0) continue;
+                _ = provider.set(provider.context, name, kept.bytes[0..kept.len], kept.local, false) catch {};
+            }
+        }
+
+        /// A routine's SET of the caller's settings: each holds the value
+        /// until leaveScope.
+        fn enterCaller(self: *Self, routine: *const RC.Routine, scope: *RoutineScope) Error!void {
             for (0..routine.setting_count) |index| {
                 const setting = try routineSetting(routine.setting(index));
                 if (!setting.caller) continue;
-                if (scope.messages_len == 0) scope.messages_len = provider.show(provider.context, setting.name, &scope.messages) orelse return;
-                scope.messages_local = true;
+                const which = callerIndex(setting.name).?;
+                const provider = self.settings_provider orelse if (which == 0) continue else return error.UnsupportedStatement;
+                const kept = &scope.kept[which];
+                const bit = @as(u8, 1) << @intCast(which);
+                if (scope.kept_set & bit == 0) {
+                    kept.* = .{};
+                    kept.len = @intCast(provider.show(provider.context, setting.name, &kept.bytes) orelse if (which == 0) continue else return error.UnsupportedStatement);
+                    scope.kept_set |= bit;
+                }
                 _ = try provider.set(provider.context, setting.name, setting.value.slice(), true, false);
-                var now: [16]u8 = undefined;
-                const length = provider.show(provider.context, setting.name, &now) orelse return;
-                if (std.ascii.eqlIgnoreCase(now[0..length], setting.value.slice()) or !std.mem.eql(u8, now[0..length], scope.messages[0..scope.messages_len])) continue;
-                scope.messages_local = false;
+                var now: [24]u8 = undefined;
+                const length = provider.show(provider.context, setting.name, &now) orelse continue;
+                if (std.ascii.eqlIgnoreCase(now[0..length], setting.value.slice()) or !std.mem.eql(u8, now[0..length], kept.bytes[0..kept.len])) continue;
+                kept.local = false;
                 _ = try provider.set(provider.context, setting.name, setting.value.slice(), false, false);
             }
         }
@@ -53653,7 +53862,8 @@ pub fn Database(comptime config: Config) type {
                     state.values = self.routine_saved[scope.level];
                     return self.routineSettingFailure(routine, err);
                 };
-                self.enterMessages(routine, scope) catch |err| {
+                self.enterCaller(routine, scope) catch |err| {
+                    self.restoreCaller(scope);
                     state.values = self.routine_saved[scope.level];
                     return err;
                 };
@@ -53672,9 +53882,7 @@ pub fn Database(comptime config: Config) type {
                 var restored = self.routine_saved[scope.level];
                 keepPlainSets(state, &restored);
                 state.values = restored;
-                if (scope.messages_len != 0) if (self.settings_provider) |provider| {
-                    _ = provider.set(provider.context, "client_min_messages", scope.messages[0..scope.messages_len], scope.messages_local, false) catch {};
-                };
+                self.restoreCaller(scope);
                 self.routine_configured -= 1;
             }
             self.routine_definer = scope.definer;
@@ -59795,6 +60003,35 @@ pub fn Database(comptime config: Config) type {
         /// (the owner of the view above, rewriteTargetView's checkAsUser).
         const ViewBelow = struct { view: usize, inner: usize, role: u32 };
 
+        /// The automatically updated views below the one a statement names
+        /// that have ALSO rules for it, outermost first, with the role
+        /// each is checked as.
+        const ViewWalk = struct { until: ?usize = null, views: [8]usize = undefined, roles: [8]u32 = undefined, count: usize = 0 };
+
+        /// The ALSO rule actions of the views in `walk`, before an UPDATE
+        /// or DELETE they pass on (RewriteQuery puts the original query
+        /// last); `rewritten` is then parsed again, to be rewritten.
+        noinline fn alsoRulesBelow(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: *Snapshot, mode: ParseMode, view: usize, walk: *const ViewWalk, rewritten: *A.Statement) Error!void {
+            for (walk.views[0..walk.count], walk.roles[0..walk.count]) |inner, role| {
+                try self.viewModifyAt(slot, original, parsed, snap.*, mode, inner, true, .{ .view = view, .inner = inner, .role = role });
+                snap.* = self.afterRuleActions(slot, true, snap.*);
+            }
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
+            copyStatement(rewritten, &top.command);
+        }
+
+        /// The same after an INSERT, the innermost view's first.
+        noinline fn alsoInsertsBelow(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, walk: *const ViewWalk) Error!void {
+            const outcome = self.outcome;
+            var at = walk.count;
+            while (at != 0) {
+                at -= 1;
+                try self.viewModifyAt(slot, original, parsed, snap, mode, walk.views[at], true, .{ .view = view, .inner = walk.views[at], .role = walk.roles[at] });
+                if (self.outcome.rule_rows) return error.UnsupportedStatement;
+            }
+            self.outcome = outcome;
+        }
+
         /// viewModify of the statement rewritten onto `below.inner`: the
         /// WITH CHECK OPTION conditions of the views above apply to the
         /// row an INSTEAD OF trigger returned (ExecWithCheckOptions after
@@ -59856,8 +60093,12 @@ pub fn Database(comptime config: Config) type {
                 // over the pool); its view checks with it.
                 var role: ?u32 = null;
                 var stop: ?usize = null;
-                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                var walk: ViewWalk = .{ .until = path.inner };
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop, &walk);
                 if (stop != path.inner) return error.UnsupportedStatement;
+                // The rule actions of a view updated automatically are
+                // queries of their own: no WITH CHECK OPTION applies.
+                if (also_only) self.workspace.view_check_count = 0;
             }
             const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             var context = self.bindContext(source, mode, snap);
@@ -59930,7 +60171,7 @@ pub fn Database(comptime config: Config) type {
             // matchLocks: rules refuse MERGE (0A000).
             if (self.anyRule(view, snap)) return self.mergeRules(view);
             var kinds = [3]bool{ false, false, false };
-            for (parsed.merge.whens[0..parsed.merge.when_count]) |*when| {
+            for (self.workspace.pool().mergeWhensOf(parsed.merge.whens)) |*when| {
                 const action_event = mergeEvent(when.action) orelse continue;
                 if (!self.insteadTriggers(view, action_event, snap)) return error.UnsupportedStatement;
                 switch (when.action) {
@@ -59960,7 +60201,7 @@ pub fn Database(comptime config: Config) type {
             if (below) |path| {
                 var role: ?u32 = null;
                 var stop: ?usize = null;
-                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop);
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, path.view, snap, &role, &stop, null);
                 if (stop != path.inner) return error.UnsupportedStatement;
             }
             const source = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
@@ -60069,18 +60310,22 @@ pub fn Database(comptime config: Config) type {
                 if (when.condition != ast.none and !try X.keep(ctx, when.condition, view_row)) continue;
                 const event = mergeEvent(when.action) orelse return false;
                 const plan: ViewPlan = .{ .triggers = true, .rules = .none, .rule_event = ruleEventOf(event) };
-                const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
+                var values: [config.columns]u16 = undefined;
+                var defaults: [config.columns]u16 = undefined;
+                var generated: [config.columns]u16 = undefined;
+                if (when.action == .insert or when.action == .update) merge.lists(when, &values, &defaults, &generated);
+                const derived: D.Derived = .{ .defaults = &defaults, .generated = &generated, .checks = &merge.checks, .reads_row = merge.returning.count != 0 };
                 switch (when.action) {
                     .insert => {
                         var cells: E.Row = undefined;
-                        try D.insertedRow(ctx, table, &when.values, derived, &cells);
+                        try D.insertedRow(ctx, table, &values, derived, &cells);
                         if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, null)) return false;
                         try self.viewChecks(ctx, view, &cells);
                         try self.viewMergeReturn(ctx, merge, "INSERT", null, &cells, out);
                     },
                     .update => {
                         var new: E.Row = undefined;
-                        try D.updatedRow(ctx, table, &when.values, derived, old.?, &new);
+                        try D.updatedRow(ctx, table, &values, derived, old.?, &new);
                         const before = old.?.*;
                         if (!try self.viewRow(view, tg.tg_update, &new, old.?, plan, count, snap, null)) return false;
                         try self.viewChecks(ctx, view, &new);
@@ -62162,8 +62407,10 @@ pub fn Database(comptime config: Config) type {
         /// Returns the statement text the rewritten statement reads.
         /// `below`: set to a view the statement reaches whose INSTEAD OF
         /// triggers or INSTEAD rules carry out the statement rewritten onto
-        /// it (null: such a view is outside the subset).
-        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot, base_role: *?u32, below: ?*?usize) Error![]const u8 {
+        /// it (null: such a view is outside the subset). `walk`: collects
+        /// the views below with ALSO rules for the event, and stops at one
+        /// of them (`below` is set to it).
+        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot, base_role: *?u32, below: ?*?usize, walk: ?*ViewWalk) Error![]const u8 {
             const work = &self.workspace.query;
             const limit = @min(config.expansion_bytes, (work.cells.len - work.top_cells - work.pinned_cells - work.floor_cells) * @sizeOf(Cell) / 2);
             const need = nested_module.cellsFor(Cell, limit);
@@ -62194,7 +62441,7 @@ pub fn Database(comptime config: Config) type {
             if (rewritten.* == .merge) {
                 writes = false;
                 var first: ?ViewAction = null;
-                for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| {
+                for (self.workspace.pool().mergeWhensOf(rewritten.merge.whens)) |*when| {
                     const merge_action: ViewAction = switch (when.action) {
                         .insert => .merge_insert,
                         .update => .merge_update,
@@ -62237,7 +62484,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.privilegedRole(snap)) break :privileges;
                     if (rewritten.* == .merge) {
                         try self.needTable(view, CO.priv_select, snap);
-                        for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| switch (when.action) {
+                        for (self.workspace.pool().mergeWhensOf(rewritten.merge.whens)) |*when| switch (when.action) {
                             .insert => try self.needTable(view, CO.priv_insert, snap),
                             // UPDATE on the SET columns (column grants count).
                             .update => {
@@ -62281,7 +62528,7 @@ pub fn Database(comptime config: Config) type {
                 };
                 const shape = self.viewShape(view, &text, writes) catch |err| return self.viewNotUpdatable(err, view, action);
                 if (rewritten.* == .insert) try self.viewDefaults(&text, view, &rewritten.insert);
-                if (rewritten.* == .merge) for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| try self.viewMergeDefaults(&text, view, when);
+                if (rewritten.* == .merge) for (self.workspace.pool().mergeWhensMut(rewritten.merge.whens)) |*when| try self.viewMergeDefaults(&text, view, when);
                 const current = text.bytes[0..text.len];
                 var names: [2]ast.Ident = undefined;
                 var name_count: usize = 0;
@@ -62426,7 +62673,16 @@ pub fn Database(comptime config: Config) type {
                     try self.restrictedView(base);
                     out.* = base;
                     break;
-                }
+                } else if (walk) |path| if (self.anyRuleFor(base, event, snap)) {
+                    if (path.until == base) {
+                        below.?.* = base;
+                        break;
+                    }
+                    if (path.count == path.views.len) return error.StackDepthExceeded;
+                    path.views[path.count] = base;
+                    path.roles[path.count] = checker orelse self.session.role;
+                    path.count += 1;
+                };
                 view = base;
             }
             return text.bytes[0..text.len];
@@ -62435,7 +62691,7 @@ pub fn Database(comptime config: Config) type {
         /// The first action of `merge` that writes and that `view` has no
         /// INSTEAD OF trigger for; null when every writing action has one.
         fn mergeUntriggered(self: *const Self, view: usize, merge: *const A.Merge, snap: Snapshot) ?ViewAction {
-            for (merge.whens[0..merge.when_count]) |*when| {
+            for (self.workspace.pool().mergeWhensOf(merge.whens)) |*when| {
                 const action_event = mergeEvent(when.action) orelse continue;
                 if (self.insteadTriggers(view, action_event, snap)) continue;
                 return switch (when.action) {
@@ -62465,7 +62721,7 @@ pub fn Database(comptime config: Config) type {
             defer self.view_qualifier = null;
             try self.substituteView(text, view, shape, names, merge.on);
             try self.substituteView(text, view, shape, names, merge.target_where);
-            for (merge.whens[0..merge.when_count]) |*when| {
+            for (pool.mergeWhensMut(merge.whens)) |*when| {
                 // WHEN NOT MATCHED [BY TARGET] does not see the target: its
                 // condition and values read the source alone, whose columns
                 // may be named like the view's.
@@ -62497,7 +62753,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             // Mixing trigger-updated and automatically updated actions.
-            for (merge.whens[0..merge.when_count]) |*when| {
+            for (pool.mergeWhensOf(merge.whens)) |*when| {
                 const action_event = mergeEvent(when.action) orelse continue;
                 if (self.insteadTriggers(view, action_event, snap))
                     return self.raiseWith(error.UnsupportedStatement).message("cannot merge into view \"{s}\"", .{self.tables[view].name.slice()})
