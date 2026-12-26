@@ -15059,7 +15059,7 @@ pub fn Database(comptime config: Config) type {
                     if (self.typeNameOccupied(destination, old.name.slice(), latest) or self.typeNameOccupied(destination, old.arrayName(), latest)) return error.DuplicateObject;
                     next.target = destination;
                 },
-                .attributes => try self.alterAttributes(source, change, &next, snap),
+                .attributes => try self.alterAttributes(slot, source, change, &next, snap),
                 .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
             // The typed tables of the type, before it changes (CASCADE
@@ -15139,32 +15139,220 @@ pub fn Database(comptime config: Config) type {
                             try appendQuoted(&text, &used, objectName(source, action.new_name).slice());
                         },
                     }
-                    const generated = text[0..used];
-                    const pool = self.workspace.pool();
-                    const mark = poolMark(pool);
-                    defer poolRestore(pool, mark);
-                    const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
-                    var statement_copy = top.command;
-                    var context = self.bindContext(generated, .standard, step);
-                    context.typed_recursion = true;
-                    const ddl_mark = self.ddl.len;
-                    defer self.ddl.len = ddl_mark;
-                    var bound: B.Bound = undefined;
-                    B.bindInto(&context, &statement_copy, &bound) catch |err| {
-                        self.pending_notices.sortByGroup();
-                        self.flushPendingNotices();
-                        return err;
-                    };
-                    self.pending_notices.sortByGroup();
-                    self.flushPendingNotices();
-                    if (bound == .noop) continue;
-                    if (bound != .alter_table) return error.UnsupportedStatement;
-                    try self.checkPrivileges(&bound, step);
-                    const definition = bound.alter_table;
-                    try self.alterTable(slot, definition, step);
-                    if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+                    try self.runGeneratedAlter(slot, text[0..used], true, step);
                 }
             };
+        }
+
+        /// Runs a column action of ALTER TABLE this statement wrote itself
+        /// (`typed`: on a typed table of the type it alters).
+        noinline fn runGeneratedAlter(self: *Self, slot: u16, generated: []const u8, typed: bool, step: Snapshot) Error!void {
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const top = try P.parseTopWithOptions(generated, pool, .{ .mode = .standard, .dialect = self.dialect });
+            var statement_copy = top.command;
+            var context = self.bindContext(generated, .standard, step);
+            context.typed_recursion = typed;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                self.pending_notices.sortByGroup();
+                self.flushPendingNotices();
+                return err;
+            };
+            self.pending_notices.sortByGroup();
+            self.flushPendingNotices();
+            if (bound == .noop) return;
+            if (bound != .alter_table) return error.UnsupportedStatement;
+            try self.checkPrivileges(&bound, step);
+            const definition = bound.alter_table;
+            try self.alterTable(slot, definition, step);
+            if (definition.family_type) try self.familyAlterType(slot, generated, definition.table, step, null);
+        }
+
+        /// An object whose stored expression selects one attribute of a
+        /// composite type: its pg_depend entry on that column
+        /// (recordDependencyOnExpr over the expression's FieldSelects).
+        const AttributeDependent = struct {
+            kind: enum { domain_constraint, check, default, generated, view },
+            /// The object's OID: reportDependentObjects' order.
+            oid: u32,
+            /// The table's OID (check, default, generated, view).
+            relation: u32 = 0,
+            /// The column (default, generated).
+            column: Name = .{},
+        };
+        const attribute_dependents = 64;
+
+        /// ALTER TYPE ... DROP ATTRIBUTE `name` (field `position` of the
+        /// type as `snap` sees it), performDeletion over the column: without
+        /// CASCADE its dependents refuse the drop (2BP01, one DETAIL line
+        /// each); with it they go, one `drop cascades to` line each. An
+        /// expression left behind would name an attribute that is gone and
+        /// fail every write to its table.
+        noinline fn dropAttributeDependents(self: *Self, slot: u16, object: *const O.Object, name: []const u8, position: usize, cascade: bool, snap: Snapshot) Error!void {
+            var list: [attribute_dependents]AttributeDependent = undefined;
+            const current = self.ownWritesSnapshot(slot, snap);
+            const count = try self.attributeDependents(slot, object.oid, position, current, &list);
+            if (count == 0) return;
+            const Order = struct {
+                fn before(_: void, a: AttributeDependent, b: AttributeDependent) bool {
+                    return a.oid < b.oid;
+                }
+            };
+            std.sort.insertion(AttributeDependent, list[0..count], {}, Order.before);
+            var detail: ExtensionDetail = .{};
+            for (list[0..count]) |*item| {
+                var bytes: [4 * config.name_bytes + 64]u8 = undefined;
+                const label: []const u8 = self.attributeDependentLabel(item, current, &bytes);
+                if (cascade) self.noteCascade("{s}", .{label}) else self.callerLine(&detail, "{s} depends on column {s} of composite type {s}", .{ label, name, object.name.slice() });
+            }
+            if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name, object.name.slice() })
+                .detail("{s}", .{detail.slice()})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            for (list[0..count]) |*item| {
+                // A step of its own: the next one sees the table it changed.
+                const step = self.routineSnapshot(slot, true);
+                switch (item.kind) {
+                    .domain_constraint => {
+                        const at = self.catalog_objects.byOid(.domain_constraint, item.oid, step) orelse continue;
+                        try self.dropDomainConstraintComment(slot, item.oid, step);
+                        try self.reserveWrites(slot, 1);
+                        self.objectDelete(slot, at, step);
+                    },
+                    .view => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        if (self.tables[at].pending_drop) continue;
+                        _ = try self.dropTable(slot, at, true, step);
+                    },
+                    .check, .default => {
+                        // Each table's own, an inherited one too: every
+                        // copy has its own dependency on the attribute.
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const context = self.bindContext("", .standard, step);
+                        var change = B.identityAlter(&context, at);
+                        if (item.kind == .default) {
+                            for (change.columns[0..change.count]) |*column| if (types.same(column.name.slice(), item.column.slice())) {
+                                column.default_kind = .none;
+                                column.expression = .{};
+                            };
+                        } else {
+                            var kept: usize = 0;
+                            for (change.constraints[0..change.constraint_count]) |constraint| {
+                                if (constraint.kind == .check and constraint.oid == item.oid) continue;
+                                change.constraints[kept] = constraint;
+                                kept += 1;
+                            }
+                            change.constraint_count = kept;
+                        }
+                        try self.alterTable(slot, &change, step);
+                    },
+                    .generated => {
+                        const at = self.visibleTableSlot(item.relation, step) orelse continue;
+                        const table = &self.tables[at];
+                        var text: [4 * (2 * config.name_bytes + 2) + 64]u8 = undefined;
+                        var used: usize = 0;
+                        try appendText(&text, &used, "ALTER TABLE ");
+                        try appendQuoted(&text, &used, self.namespaceName(table.namespace));
+                        try appendText(&text, &used, ".");
+                        try appendQuoted(&text, &used, table.name.slice());
+                        try appendText(&text, &used, " DROP COLUMN IF EXISTS ");
+                        try appendQuoted(&text, &used, item.column.slice());
+                        try appendText(&text, &used, " CASCADE");
+                        try self.runGeneratedAlter(slot, text[0..used], false, step);
+                    },
+                }
+            }
+        }
+
+        /// getObjectDescription of a dependent.
+        fn attributeDependentLabel(self: *Self, item: *const AttributeDependent, snap: Snapshot, out: []u8) []const u8 {
+            if (item.kind == .domain_constraint) {
+                const at = self.catalog_objects.byOid(.domain_constraint, item.oid, snap) orelse return "constraint";
+                return std.fmt.bufPrint(out, "constraint {s}", .{self.catalog_objects.items[at].name.slice()}) catch "constraint";
+            }
+            const table = &self.tables[self.visibleTableSlot(item.relation, snap) orelse return "relation"];
+            const written = switch (item.kind) {
+                .domain_constraint => unreachable,
+                .view => std.fmt.bufPrint(out, "{f}", .{self.relationLabel(table)}),
+                .default => std.fmt.bufPrint(out, "default value for column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .generated => std.fmt.bufPrint(out, "column {s} of {f}", .{ item.column.slice(), self.relationLabel(table) }),
+                .check => for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .check and constraint.oid == item.oid) break std.fmt.bufPrint(out, "constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(table) });
+                } else std.fmt.bufPrint(out, "constraint on {f}", .{self.relationLabel(table)}),
+            };
+            return written catch table.name.slice();
+        }
+
+        /// The domain CHECKs, table CHECKs, column defaults, generated
+        /// columns and views that select field `position` of composite type
+        /// `oid`. (An index over it refuses the ALTER: compositeKeyed.)
+        noinline fn attributeDependents(self: *Self, slot: u16, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent) Error!usize {
+            var count: usize = 0;
+            const Add = struct {
+                fn one(list: *[attribute_dependents]AttributeDependent, used: *usize, item: AttributeDependent) Error!void {
+                    if (used.* == list.len) return error.ProgramLimitExceeded;
+                    list[used.*] = item;
+                    used.* += 1;
+                }
+            };
+            try self.domainFieldDependents(oid, position, snap, out, &count);
+            var relations: [K.relation_rows]K.Found = undefined;
+            const found_count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..found_count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.pending_drop) continue;
+                if (table.relkind == 'v' or table.relkind == 'm') {
+                    var usage: B.ColumnUsage = .{ .table = config.tables, .row_type = oid, .attribute = position };
+                    // A view that does not bind has nothing to lose.
+                    self.viewColumnUsage(slot, found.slot, &usage, snap) catch continue;
+                    if (usage.attribute_used) try Add.one(out, &count, .{ .kind = .view, .oid = table.oid, .relation = table.oid });
+                    continue;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default and column.default_kind != .generated) continue;
+                    if (!self.selectsAttribute(column.expression.slice(), found.slot, oid, position, snap)) continue;
+                    if (column.default_kind == .default) {
+                        try Add.one(out, &count, .{ .kind = .default, .oid = column.default_oid, .relation = table.oid, .column = column.name });
+                    } else try Add.one(out, &count, .{ .kind = .generated, .oid = table.oid, .relation = table.oid, .column = column.name });
+                }
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind != .check or !self.selectsAttribute(constraint.expression.slice(), found.slot, oid, position, snap)) continue;
+                    try Add.one(out, &count, .{ .kind = .check, .oid = constraint.oid, .relation = table.oid });
+                }
+            }
+            return count;
+        }
+
+        /// Whether stored expression `text` over table `index` selects field
+        /// `position` of a value of composite type `oid`.
+        fn selectsAttribute(self: *Self, text: []const u8, index: usize, oid: u32, position: usize, snap: Snapshot) bool {
+            // A field selection is written `(value).name`.
+            if (std.mem.indexOfScalar(u8, text, '.') == null) return false;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            var context = self.bindContext(text, .standard, snap);
+            context.variables = null;
+            B.bindTableExpression(&context, index) catch return false;
+            return attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize));
+        }
+
+        /// A bound field selection of `oid`'s field `position` among the
+        /// nodes from `low`, written before offset `limit` of its source
+        /// (later text is an expanded view's own).
+        fn attributeSelected(pool: *const A.Pool, low: usize, oid: u32, position: usize, limit: usize) bool {
+            for (pool.nodes[low..pool.len]) |*n| {
+                if (n.kind != .field_select or n.star or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
+                const base = &pool.nodes[n.a];
+                if (base.ty != .record or base.typmod != @as(i32, @intCast(oid))) continue;
+                const written = if (n.name.len != 0) n.name else base.name;
+                if (written.len == 0 or written.span.start < limit) return true;
+            }
+            return false;
         }
 
         /// A renamed composite type's array type name: `_` prefixes until
@@ -15202,7 +15390,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// ALTER TYPE's attribute actions over `object`'s fields, in order.
-        noinline fn alterAttributes(self: *Self, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
+        noinline fn alterAttributes(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, object: *O.Object, snap: Snapshot) Error!void {
             const Entry = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, domain: u32 = 0, from: ?usize = null, retyped: bool = false };
             var entries: [config.columns]Entry = undefined;
             var count: usize = 0;
@@ -15259,10 +15447,9 @@ pub fn Database(comptime config: Config) type {
                         // A domain CHECK constraint reading the attribute
                         // depends on it (recordDependencyOnExpr): RESTRICT
                         // refuses the drop (2BP01, domain.sql).
-                        if (!action.cascade) if (try self.domainFieldDependent(object.oid, position, snap)) |constraint|
-                            return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of composite type {s} because other objects depend on it", .{ name.slice(), object.name.slice() })
-                                .detail("constraint {s} depends on column {s} of composite type {s}", .{ self.catalog_objects.items[constraint].name.slice(), name.slice(), object.name.slice() })
-                                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                        // Every other expression that selects the
+                        // attribute depends on it too: CASCADE drops them.
+                        try self.dropAttributeDependents(slot, object, name.slice(), entries[position].from.?, action.cascade, snap);
                         for (position..count - 1) |at| entries[at] = entries[at + 1];
                         count -= 1;
                         reshaped = true;
@@ -15364,28 +15551,26 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &next, false, snap);
         }
 
-        /// The CHECK constraint (catalog index) of a domain over composite
-        /// type `oid` whose expression reads field `position` of VALUE, if
-        /// any: the constraint's pg_depend entry on that column.
-        noinline fn domainFieldDependent(self: *Self, oid: u32, position: usize, snap: Snapshot) Error!?usize {
+        /// The CHECK constraints of domains over composite type `oid` whose
+        /// expression reads field `position` of VALUE: each constraint's
+        /// pg_depend entry on that column.
+        noinline fn domainFieldDependents(self: *Self, oid: u32, position: usize, snap: Snapshot, out: *[attribute_dependents]AttributeDependent, count: *usize) Error!void {
             const pool = self.workspace.pool();
             for (&self.catalog_objects.items) |*domain| {
                 if (domain.kind != .domain or !O.visible(domain, snap) or domain.domain.version != 2) continue;
                 if (domain.domain.base != .record or domain.domain.typmod != @as(i32, @intCast(oid))) continue;
-                for (&self.catalog_objects.items, 0..) |*constraint, index| {
+                for (&self.catalog_objects.items) |*constraint| {
                     if (constraint.kind != .domain_constraint or constraint.target != domain.oid or !O.visible(constraint, snap)) continue;
                     if (constraint.flags & CO.domain_constraint_not_null != 0) continue;
                     const mark = poolMark(pool);
                     defer poolRestore(pool, mark);
                     _ = self.domainCheckNode(constraint.textSlice(), &domain.domain, domain.oid, snap) catch continue;
-                    for (pool.nodes[mark.len..pool.len]) |*n| {
-                        if (n.kind != .field_select or n.integer != @as(i64, @intCast(position)) or n.a == ast.none) continue;
-                        const base = &pool.nodes[n.a];
-                        if (base.ty == .record and base.typmod == @as(i32, @intCast(oid))) return index;
-                    }
+                    if (!attributeSelected(pool, mark.len, oid, position, std.math.maxInt(usize))) continue;
+                    if (count.* == out.len) return error.ProgramLimitExceeded;
+                    out[count.*] = .{ .kind = .domain_constraint, .oid = constraint.oid };
+                    count.* += 1;
                 }
             }
-            return null;
         }
 
         /// ALTER ATTRIBUTE ... TYPE over the CHECK constraints of domains
@@ -18178,7 +18363,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (change.count == 0) continue;
                 var next = object.*;
-                try self.alterAttributes(names[0..used], &change, &next, snap);
+                try self.alterAttributes(slot, names[0..used], &change, &next, snap);
                 try self.reserveWrites(slot, 2);
                 self.objectDelete(slot, index, snap);
                 _ = try self.objectInsert(slot, &next, false, snap);
@@ -43333,6 +43518,7 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &parsed, &bound);
+            if (columns_used.row_type != 0) columns_used.attribute_used = attributeSelected(self.workspace.pool(), 0, columns_used.row_type, columns_used.attribute, text.len);
         }
 
         /// DROP COLUMN ... CASCADE: foreign keys of other tables that

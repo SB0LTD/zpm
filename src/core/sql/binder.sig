@@ -1340,7 +1340,12 @@ pub fn Binder(comptime config: types.Config) type {
             row_routine_count: usize = 0,
             /// A FROM item of the query has a column alias list (which
             /// names its columns by position).
-            aliased: bool = false };
+            aliased: bool = false,
+            /// Set: whether the query selects attribute `attribute` of
+            /// composite type `row_type` (DROP ATTRIBUTE's dependents).
+            row_type: u32 = 0,
+            attribute: usize = 0,
+            attribute_used: bool = false };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -10746,6 +10751,15 @@ pub fn Binder(comptime config: types.Config) type {
             booleanArgument(&sub, id) catch |err| return shiftedPosition(context, err, null);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// Binds the context's source, one stored expression of table
+        /// `table` (a CHECK, a DEFAULT, a generation expression), only for
+        /// what its nodes name.
+        pub fn bindTableExpression(context: *const Context, table: usize) Error!void {
+            const id = try P.parseExpression(context.source, context.pool);
+            const scope = tableScope(context, table);
+            try typeExpr(context, &scope, id);
         }
 
         /// The first reference to a system column (not tableoid, not
