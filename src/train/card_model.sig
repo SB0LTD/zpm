@@ -48,6 +48,8 @@ pub const Plan = struct {
     /// The adapter as it began is kept beside the one that learns.
     keep_start: bool = false,
     dropout: bool,
+    /// It gives vectors and no words: the last matrix is not there.
+    vectors: bool = false,
     states: optimizer.Kind,
     /// The optimizer's memories wait in RAM; each comes for its step.
     states_away: bool = false,
@@ -289,8 +291,8 @@ pub const Engine = struct {
         const narrow = s.groups * s.head;
         e.lanes = if (s.head <= 64) 64 else 128;
         // The table alone is read on the host when another matrix is last.
-        if (s.tied) e.table = try e.frozen(&m.table, s.vocab, s.width);
-        if (!s.tied) e.out = try e.frozen(&m.out, s.vocab, s.width);
+        if (s.tied and !e.plan.vectors) e.table = try e.frozen(&m.table, s.vocab, s.width);
+        if (!s.tied and !e.plan.vectors) e.out = try e.frozen(&m.out, s.vocab, s.width);
         e.last = try e.vector(m.last.gain);
         // Layers are alike, so that one fits in the place of another.
         e.layer_bytes = 0;
@@ -327,7 +329,7 @@ pub const Engine = struct {
             }
             inline for (.{ "first", "second", "q", "k" }) |name| @field(to, name) = try e.vector(@field(from, name).gain);
         }
-        if (m.table == .param or !s.tied and m.out == .param) widest = @max(widest, matrixBytes(s.vocab, s.width));
+        if (!e.plan.vectors and (m.table == .param or !s.tied and m.out == .param)) widest = @max(widest, matrixBytes(s.vocab, s.width));
         e.state_bytes = 0;
         e.state_holds = @splat(nobody);
         var largest: usize = 0;
@@ -416,8 +418,10 @@ pub const Engine = struct {
         e.picked16 = try d.take(matrixBytes(n, s.width));
         e.d_picked = try d.take(n * s.width * 4);
         e.normed = try d.take(n * s.width * 4);
-        e.logits = try d.take(e.logit_rows * lineOf(s.vocab) * 4);
-        e.pull16 = try d.take(matrixBytes(e.logit_rows, s.vocab));
+        if (!e.plan.vectors) {
+            e.logits = try d.take(e.logit_rows * lineOf(s.vocab) * 4);
+            e.pull16 = try d.take(matrixBytes(e.logit_rows, s.vocab));
+        }
         e.losses = try d.take(n * 4);
         e.right = try d.take(n * 4);
         e.pulls = try d.take(n * 4);
@@ -457,8 +461,8 @@ pub const Engine = struct {
         try e.place();
         const m = e.m;
         const s = &m.shape;
-        if (s.tied) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
-        if (!s.tied) try e.send(&m.out, null, .{ .card = e.out }, s.vocab, s.width);
+        if (s.tied and !e.plan.vectors) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
+        if (!s.tied and !e.plan.vectors) try e.send(&m.out, null, .{ .card = e.out }, s.vocab, s.width);
         try e.d.put(e.last, std.mem.sliceAsBytes(m.last.gain));
         for (m.layers, e.layers, 0..) |*from, *to, l| {
             for (&from.linear, &to.linear, e.offsets) |*x, *o, offset| {
@@ -970,21 +974,14 @@ pub const Engine = struct {
     fn wordLoss(e: *Engine, line: *const model.Line, x: u64, learn: ?*const model.Learn) Error!f64 {
         const s = &e.m.shape;
         const w = s.width;
-        const n = line.tokens.len;
-        var count: usize = 0;
-        const list = e.numbers;
-        for (line.targets, 0..) |t, i| if (t >= 0) {
-            list[count] = @intCast(i);
-            count += 1;
-        };
+        const count = try e.pick(line, x);
         if (count == 0) {
-            if (learn != null) try e.d.zero(e.dx, n * w * 4);
+            if (learn != null) try e.d.zero(e.dx, line.tokens.len * w * 4);
             return 0;
         }
-        try e.d.put(e.index, std.mem.sliceAsBytes(list[0..count]));
-        for (list[0..count]) |*t| t.* = @intCast(line.targets[t.*]);
-        try e.d.put(e.right, std.mem.sliceAsBytes(list[0..count]));
-        try e.take(x, e.index, e.picked, count);
+        const list = e.numbers[0..count];
+        for (list) |*t| t.* = @intCast(line.targets[t.*]);
+        try e.d.put(e.right, std.mem.sliceAsBytes(list));
         const gain = e.gainOf(&e.m.last, e.last);
         try e.forwardNorm(e.picked, gain, w, count, e.picked16, .bf16);
         const own = if (s.tied) &e.m.table else &e.m.out;
@@ -1003,16 +1000,55 @@ pub const Engine = struct {
         try e.d.get(std.mem.sliceAsBytes(losses), e.losses);
         var total: f64 = 0;
         for (losses) |v| total += v;
-        if (learn == null) return total;
-        try e.backNorm(&e.m.last, e.last, e.picked, w, count, e.d_picked, e.normed, false);
-        count = 0;
+        if (learn != null) try e.giveBack(line, count);
+        return total;
+    }
+    /// The last layer's output `x` at the tokens with a target goes to
+    /// `picked`; how many there are.
+    fn pick(e: *Engine, line: *const model.Line, x: u64) Error!usize {
+        var count: usize = 0;
+        for (line.targets, 0..) |t, i| if (t >= 0) {
+            e.numbers[count] = @intCast(i);
+            count += 1;
+        };
+        if (count == 0) return 0;
+        try e.d.put(e.index, std.mem.sliceAsBytes(e.numbers[0..count]));
+        try e.take(x, e.index, e.picked, count);
+        return count;
+    }
+    /// dx gets the pull on the last layer's output, from that on the normed
+    /// tokens in `d_picked`.
+    fn giveBack(e: *Engine, line: *const model.Line, picks: usize) Error!void {
+        const n = line.tokens.len;
+        const list = e.numbers;
+        try e.backNorm(&e.m.last, e.last, e.picked, e.m.shape.width, picks, e.d_picked, e.normed, false);
+        var count: usize = 0;
         for (line.targets, list[0..n]) |t, *o| {
             o.* = if (t >= 0) @intCast(count) else kernels.none;
             count += @intFromBool(t >= 0);
         }
         try e.d.put(e.index, std.mem.sliceAsBytes(list[0..n]));
         try e.take(e.normed, e.index, e.dx, n);
-        return total;
+    }
+
+    /// As model.sig's.
+    pub fn vectors(e: *Engine, line: *const model.Line, learn: ?*const model.Learn, out: []f32) Error!void {
+        const w = e.m.shape.width;
+        try e.start(line, learn);
+        try e.through(line, learn);
+        const n = try e.pick(line, e.between[e.m.shape.layers]);
+        if (n == 0) return;
+        try e.forwardNorm(e.picked, e.gainOf(&e.m.last, e.last), w, n, e.normed, .f32);
+        try e.d.get(std.mem.sliceAsBytes(out[0 .. n * w]), e.normed);
+    }
+    pub fn trainVectors(e: *Engine, line: *const model.Line, how: *const model.Learn, pulls: []const f32) Error!void {
+        try e.goUp(line, how);
+        const n = try e.pick(line, e.between[e.m.shape.layers]);
+        if (n > 0) {
+            try e.d.put(e.d_picked, std.mem.sliceAsBytes(pulls[0 .. n * e.m.shape.width]));
+            try e.giveBack(line, n);
+        } else try e.d.zero(e.dx, line.tokens.len * e.m.shape.width * 4);
+        try e.goDown(line, how);
     }
 
     /// The losses of the picked words; with `learn` also the pulls on them.
@@ -1083,7 +1119,7 @@ pub const Engine = struct {
             try e.d.put(e.segments, std.mem.sliceAsBytes(e.numbers[0 .. n * 2]));
             try e.d.put(e.runs, std.mem.sliceAsBytes(r.runs));
         }
-        try e.through(line);
+        try e.through(line, null);
     }
     pub fn draw(e: *Engine, tokens: []const u32, keys: []const u64, sharp: f64, count: usize, out: []u32) Error!void {
         const s = &e.m.shape;
@@ -1105,28 +1141,33 @@ pub const Engine = struct {
         }
         try e.d.get(std.mem.sliceAsBytes(out[0..n]), e.drawn);
     }
-    fn through(e: *Engine, line: *const model.Line) Error!void {
+    fn through(e: *Engine, line: *const model.Line, learn: ?*const model.Learn) Error!void {
         for (0..e.m.shape.layers) |l| {
             try e.check();
             try e.begin(l, .up);
-            try e.forwardLayer(l, &e.work[0], line.tokens.len, e.between[l], e.between[l + 1], null);
+            try e.forwardLayer(l, &e.work[0], line.tokens.len, e.between[l], e.between[l + 1], learn);
             try e.end(l);
         }
     }
 
     pub fn loss(e: *Engine, line: *const model.Line) Error!f64 {
         try e.start(line, null);
-        try e.through(line);
+        try e.through(line, null);
         return e.wordLoss(line, e.between[e.m.shape.layers], null);
     }
     /// As model.sig's `train`: the loss, and the gradients are added up on
     /// the card.
     pub fn train(e: *Engine, line: *const model.Line, how: *const model.Learn) Error!f64 {
-        const count = e.m.shape.layers;
+        try e.goUp(line, how);
+        const total = try e.wordLoss(line, e.between[e.m.shape.layers], how);
+        try e.goDown(line, how);
+        return total;
+    }
+    fn goUp(e: *Engine, line: *const model.Line, how: *const model.Learn) Error!void {
         const n = line.tokens.len;
         try e.start(line, how);
         e.inputs = @splat(0);
-        for (0..count) |l| {
+        for (0..e.m.shape.layers) |l| {
             try e.check();
             try e.begin(l, .up);
             try e.beforeOutput(l);
@@ -1134,7 +1175,11 @@ pub const Engine = struct {
             try e.afterLayer(l, n);
             try e.end(l);
         }
-        const total = try e.wordLoss(line, e.between[count], how);
+    }
+    /// From the pull on the last output, in dx, to all gradients.
+    fn goDown(e: *Engine, line: *const model.Line, how: *const model.Learn) Error!void {
+        const count = e.m.shape.layers;
+        const n = line.tokens.len;
         try e.endBack(count);
         var l = count;
         while (l > 0) {
@@ -1149,7 +1194,6 @@ pub const Engine = struct {
             try e.end(l);
         }
         if (e.m.table == .param) try e.tableBack(line);
-        return total;
     }
     fn workOf(e: *Engine, l: usize) *const Work {
         return &e.work[(l + e.work.len) -| e.m.shape.layers];

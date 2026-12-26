@@ -406,6 +406,8 @@ pub const Bench = struct {
         var qwen = model_test.base;
         qwen.qk_norm = true;
         qwen.groups = 1;
+        var qwen_tied = qwen;
+        qwen_tied.tied = true;
         var tied = model_test.base;
         tied.tied = true;
         const big: model.Shape = .{ .vocab = 300, .width = 72, .layers = 2, .heads = 2, .groups = 1, .head = 64, .inner = 136, .eps = 1e-6 };
@@ -426,6 +428,8 @@ pub const Bench = struct {
             .{ "DoRA, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .dora = true, .small = true, .inputs_away = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } } },
             .{ "DoRA, layers and inputs in RAM", .{ .shape = model_test.base, .full = false, .adapter = true, .dora = true, .away = 3, .inputs_away = true, .kept = 2 } },
             .{ "words weighed by their losses", .{ .shape = model_test.base, .judged = true, .learn = .{ .scale = 1 } } },
+            .{ "vectors, all weights", .{ .shape = qwen_tied, .vectors = true } },
+            .{ "vectors, adapters, dropout, 4 bits, inputs in RAM", .{ .shape = qwen, .full = false, .adapter = true, .small = true, .vectors = true, .inputs_away = true, .learn = .{ .scale = 1, .dropout = 0.2, .key = 5 } } },
             .{ "adapters beside trained weights", .{ .shape = model_test.base, .adapter = true } },
             .{ "long lines, all weights", .{ .shape = big, .most = long.n } },
             .{ "long lines, adapters, wide heads, 4 bits", .{ .shape = wide, .full = false, .adapter = true, .small = true, .most = long.n } },
@@ -592,7 +596,7 @@ pub const Bench = struct {
         try Own.made.make(c);
         const m = &Own.made.m;
         const line = if (c.most == long.n) &long.line else &model_test.line;
-        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .states = .full });
+        try Own.engine.init(b.memory, m, .{ .most = c.most, .kept = if (c.recompute == .off) m.shape.layers else @min(c.kept, m.shape.layers), .away = c.away, .inputs_away = c.inputs_away, .keep_start = c.dora, .ahead = 1, .dropout = c.learn.dropout > 0, .vectors = c.vectors, .states = .full });
         const bytes = Own.engine.d.used;
         const mark = b.d.used;
         defer b.d.used = mark;
@@ -622,15 +626,41 @@ pub const Bench = struct {
             if (seen[0] == seen[1] or seen[0] == seen[2] or seen[1] == seen[2]) return error.SameLoss;
         }
 
-        const want = try m.loss(line);
-        const plain = try Own.engine.loss(line);
-        const taught = try m.train(line, &c.learn);
-        const got = try Own.engine.train(line, &c.learn);
+        // Of vectors: how far they lie along some other vectors near them.
+        const Both = struct {
+            pulls: ?[]f32 = null,
+            room: []f32,
+            fn loss(o: *const @This(), x: anytype, at: *const model.Line) !f64 {
+                const p = o.pulls orelse return x.loss(at);
+                try x.vectors(at, null, o.room);
+                return M.sumProduct(o.room[0..p.len], p);
+            }
+            fn train(o: *const @This(), x: anytype, at: *const model.Line, how: *const model.Learn) !f64 {
+                const p = o.pulls orelse return x.train(at, how);
+                try x.vectors(at, how, o.room);
+                try x.trainVectors(at, how, p);
+                return M.sumProduct(o.room[0..p.len], p);
+            }
+        };
+        var both: Both = .{ .room = try b.memory.take(f32, c.most * m.shape.width) };
+        if (c.vectors) {
+            var marked: usize = 0;
+            for (line.targets) |t| marked += @intFromBool(t >= 0);
+            const pulls = try b.memory.take(f32, marked * m.shape.width);
+            try m.vectors(line, null, pulls);
+            for (pulls, 0..) |*x, i| x.* *= @floatCast(0.2 + random.unit(8, i));
+            both.pulls = pulls;
+        }
+        const want = try both.loss(m, line);
+        const plain = try both.loss(&Own.engine, line);
+        const taught = try both.train(m, line, &c.learn);
+        const got = try both.train(&Own.engine, line, &c.learn);
         if (b.print) std.debug.print("  {s}: loss {d:.5} here, {d:.5} on the card\n", .{ name, want, plain });
         try b.compare("  loss", &.{@floatCast(plain)}, &.{@floatCast(want)}, 3e-3);
         try b.compare("  loss while learning", &.{@floatCast(got)}, &.{@floatCast(taught)}, 3e-3);
-        // How far 16 bits lead away is not the same for all models: as a
-        // measure, the processor's own gradients with its weights rounded.
+        // How far 16 bits lead away is not the same for all models, nor for
+        // all matrices of one: as a measure, the processor's own gradients
+        // with its weights rounded in two ways.
         const before = try b.memory.take([]f32, m.params.len);
         for (before, m.params) |*o, *p| {
             o.* = try b.memory.take(f32, p.g.len);
@@ -639,28 +669,44 @@ pub const Bench = struct {
         }
         const first = try b.memory.take(f32, m.params[0].w.len);
         @memcpy(first, m.params[0].w);
-        for (m.params) |*p| for (p.w, 0..) |*w, i| {
-            w.* = kernels.fromBrain(kernels.spread(w.*, @intCast(i)));
-        };
-        _ = try m.train(line, &c.learn);
+        const exact = try b.memory.take([]f32, m.params.len);
+        for (exact, m.params) |*o, *p| {
+            o.* = try b.memory.take(f32, p.w.len);
+            @memcpy(o.*, p.w);
+        }
+        const rounding = try b.memory.take(f64, m.params.len);
+        @memset(rounding, 0);
+        for ([_]u32{ 0, 0x5bd1e995 }) |way| {
+            for (m.params, exact) |*p, from| {
+                @memset(p.g, 0);
+                for (p.w, from, 0..) |*w, x, i| w.* = kernels.fromBrain(kernels.spread(x, @as(u32, @intCast(i)) +% way));
+            }
+            _ = try both.train(m, line, &c.learn);
+            for (rounding, m.params, before) |*sum, *p, right| {
+                for (p.g, right) |x, y| sum.* += (@as(f64, x) - y) * (@as(f64, x) - y) / 2;
+            }
+        }
         var length: f64 = 0;
         var off: f64 = 0;
         var moved: f64 = 0;
-        for (m.params, before, 0..) |*p, right, i| {
+        for (m.params, before, rounding, 0..) |*p, right, rounded, i| {
             const g = try b.memory.take(f32, p.g.len);
             try Own.engine.gradient(i, g);
             var own_off: f64 = 0;
             var own: f64 = 0;
-            for (g, right, p.g) |x, y, z| {
+            for (g, right) |x, y| {
                 own_off += (@as(f64, x) - y) * (@as(f64, x) - y);
-                moved += (@as(f64, z) - y) * (@as(f64, z) - y);
                 own += @as(f64, y) * y;
             }
             off += own_off;
             length += own;
-            if (@sqrt(own_off / own) < 0.06) continue;
-            std.debug.print("  {s}: the gradient of {s} {d} is off by {e:.1}\n", .{ name, p.name, i, @sqrt(own_off / own) });
-            b.failed = true;
+            moved += rounded;
+            const is = @sqrt(own_off / own);
+            const may = @sqrt(rounded / own);
+            if (is < 0.06) continue;
+            const bad = !(is < 0.008 + 2 * may);
+            if (bad or b.print) std.debug.print("  {s}: the gradient of {s} {d} is off by {e:.1}; rounding the weights alone makes {e:.1}{s}\n", .{ name, p.name, i, is, may, if (bad) ": WRONG" else "" });
+            if (bad) b.failed = true;
         }
         length = @sqrt(length);
         try b.compare("  length of the gradient", &.{@floatCast(@sqrt(try Own.engine.square()))}, &.{@floatCast(length)}, 0.02);

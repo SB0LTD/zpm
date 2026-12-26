@@ -841,10 +841,7 @@ pub fn Model(comptime F: type) type {
         fn words(self: *Self, line: *const Line, x: []const F, learn: ?*const Learn) f64 {
             const s = &self.shape;
             const w = s.width;
-            const n = self.pick(line);
-            const gain = self.values(&self.last);
-            const eps: F = @floatCast(s.eps);
-            for (self.picks[0..n], 0..) |t, i| M.norm(x[t * w ..][0..w], gain, eps, self.picked[i * w ..][0..w]);
+            const n = self.pickNormed(line, x);
             if (learn != null) @memset(self.d_picked[0 .. n * w], 0);
             if (learn) |k| if (k.judge) |j| {
                 self.wordScores(line, n, null);
@@ -853,12 +850,45 @@ pub fn Model(comptime F: type) type {
             self.wordScores(line, n, learn);
             var total: f64 = 0;
             for (self.row_loss[0..n]) |v| total += v;
-            if (learn != null) {
-                @memset(self.d_x[0 .. line.tokens.len * w], 0);
-                const g = self.gradient(self.last.param);
-                for (self.picks[0..n], 0..) |t, i| M.normBack(x[t * w ..][0..w], gain, eps, self.d_picked[i * w ..][0..w], self.d_x[t * w ..][0..w], g);
-            }
+            if (learn != null) self.giveBack(line, x, n);
             return total;
+        }
+        /// Fills `picks`, and `picked` with the last layer's output there,
+        /// normed.
+        fn pickNormed(self: *Self, line: *const Line, x: []const F) usize {
+            const w = self.shape.width;
+            const n = self.pick(line);
+            for (self.picks[0..n], 0..) |t, i| M.norm(x[t * w ..][0..w], self.values(&self.last), @floatCast(self.shape.eps), self.picked[i * w ..][0..w]);
+            return n;
+        }
+        /// d_x gets the pull on the last layer's output, from that on `picked`.
+        fn giveBack(self: *Self, line: *const Line, x: []const F, n: usize) void {
+            const w = self.shape.width;
+            @memset(self.d_x[0 .. line.tokens.len * w], 0);
+            const g = self.gradient(self.last.param);
+            for (self.picks[0..n], 0..) |t, i| M.normBack(x[t * w ..][0..w], self.values(&self.last), @floatCast(self.shape.eps), self.d_picked[i * w ..][0..w], self.d_x[t * w ..][0..w], g);
+        }
+        /// What the model makes of the texts of a line up to each token that
+        /// has a target: `width` numbers for each. `learn`: with the dropout
+        /// and the noise of that pass.
+        pub fn vectors(self: *Self, line: *const Line, learn: ?*const Learn, out: []F) error{Stopped}!void {
+            std.debug.assert(line.tokens.len <= self.most);
+            self.lookUp(line, self.between[0], learn);
+            for (0..self.shape.layers) |l| {
+                try self.check();
+                self.forwardLayer(l, &self.work[0], line, self.between[l], self.between[l + 1], learn);
+            }
+            const n = self.pickNormed(line, self.between[self.shape.layers]);
+            @memcpy(out[0 .. n * self.shape.width], self.picked[0 .. n * self.shape.width]);
+        }
+        /// Adds the gradients that come of these pulls on the vectors.
+        pub fn trainVectors(self: *Self, line: *const Line, how: *const Learn, pulls_on: []const F) error{Stopped}!void {
+            try self.goUp(line, how);
+            const x = self.between[self.shape.layers];
+            const n = self.pickNormed(line, x);
+            @memcpy(self.d_picked[0 .. n * self.shape.width], pulls_on[0 .. n * self.shape.width]);
+            self.giveBack(line, x, n);
+            try self.goDown(line, how);
         }
 
         /// The losses of the picked words; with `learn` also the pulls on them.
@@ -940,15 +970,23 @@ pub fn Model(comptime F: type) type {
         /// As `loss`, and adds the gradients of `scale` times it to `g` of
         /// every parameter. After error.Stopped the gradients are of no use.
         pub fn train(self: *Self, line: *const Line, how: *const Learn) error{Stopped}!f64 {
+            try self.goUp(line, how);
+            const total = self.words(line, self.between[self.shape.layers], how);
+            try self.goDown(line, how);
+            return total;
+        }
+        fn goUp(self: *Self, line: *const Line, how: *const Learn) error{Stopped}!void {
             std.debug.assert(line.tokens.len <= self.most);
-            const s = &self.shape;
-            const w = s.width;
             self.lookUp(line, self.between[0], how);
-            for (0..s.layers) |l| {
+            for (0..self.shape.layers) |l| {
                 try self.check();
                 self.forwardLayer(l, self.workOf(l), line, self.between[l], self.between[l + 1], how);
             }
-            const total = self.words(line, self.between[s.layers], how);
+        }
+        /// From the pull on the last output, in d_x, to all gradients.
+        fn goDown(self: *Self, line: *const Line, how: *const Learn) error{Stopped}!void {
+            const s = &self.shape;
+            const w = s.width;
             var l = s.layers;
             while (l > 0) {
                 l -= 1;
@@ -961,7 +999,6 @@ pub fn Model(comptime F: type) type {
                 const g = self.params[self.table.param].g;
                 for (line.tokens, 0..) |token, t| M.add(g[token * w ..][0..w], self.d_x[t * w ..][0..w], 1);
             }
-            return total;
         }
         fn workOf(self: *Self, l: usize) *Work {
             return &self.work[if (self.work.len == 1) 0 else l];

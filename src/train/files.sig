@@ -130,14 +130,21 @@ fn list(path: []const u8, out: []Name) Error![]Name {
         if (Win.FindNextFileW(h, &found) == 0) return out[0..n];
     }
 }
+/// How a model of texts says what its vector is, after sentence-transformers.
+pub const pooling = "1_Pooling";
 /// Deletes a folder that holds only files, as checkpoints and results do.
-/// Links and folders in it stop the work.
+/// Links and other folders in it stop the work.
 pub fn removeFolder(path: []const u8) Error!void {
     var names: [64]Name = undefined;
     var b: [4096]u8 = undefined;
     var wide: Wide = .{};
     for (try list(path, &names)) |*n| {
-        if (n.folder) return error.FolderProblem;
+        if (n.folder) {
+            // The one folder that results have.
+            if (!std.mem.eql(u8, n.text[0..n.len], pooling)) return error.FolderProblem;
+            try removeFolder(try join(&b, path, pooling));
+            continue;
+        }
         if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
     }
     if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return failed("deleting", path, error.FileRemoveFailed);
@@ -207,6 +214,11 @@ pub const Folder = struct {
         try out.put(bytes);
         try out.end();
         f.bytes += bytes.len;
+    }
+    pub fn inner(f: *Folder, name: []const u8) Error!void {
+        var b: [4096]u8 = undefined;
+        const s = try join(&b, f.path(), name);
+        if (!disk.makeFolder(s)) return failed("making", s, error.FolderProblem);
     }
     pub fn finish(f: *Folder) Error!void {
         // An older one of the same name goes only when the new one is whole.
@@ -313,6 +325,8 @@ test "a folder appears when it is whole" {
     var f: Folder = .{};
     try f.begin(dir, 0);
     try f.file("a.txt", "hello");
+    try f.inner(pooling);
+    try f.file(pooling ++ "/config.json", "{}");
     try std.testing.expect(!exists(dir));
     var header: [1000]u8 = undefined;
     try writeTensors(&f, "x.safetensors", &.{ .{ .name = "w", .shape = .{ 1, 3 }, .kind = .BF16, .numbers = &.{ 1, -2, 0.1 } }, .{ .name = "g", .shape = .{ 2, 0 }, .dims = 1, .kind = .U8, .bytes = "ab" } }, &header);

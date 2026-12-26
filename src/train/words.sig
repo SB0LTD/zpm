@@ -50,6 +50,9 @@ pub const Words = struct {
     eos_text: []const u8 = "",
     /// A text begins with `bos`.
     begins: bool = false,
+    /// Signs that the tokenizer puts before and after a text by itself.
+    around: [2][4]u32 = undefined,
+    arounds: [2]u8 = .{ 0, 0 },
     template: []const u8 = "",
     /// What cannot be used, for the message.
     trouble: []const u8 = "",
@@ -179,6 +182,8 @@ pub const Words = struct {
             const quoted = std.fmt.bufPrint(&b, "\"{s}\"", .{c.get("bos_token").word()}) catch "";
             w.begins = c.get("add_bos_token").yes(c.get("bos_token").isString() and std.mem.indexOf(u8, file.get("post_processor").raw, quoted) != null);
         }
+        w.frame(file.get("post_processor"));
+        if (w.arounds[0] + w.arounds[1] == 0 and w.begins) w.put(0, w.bos.?);
         if (template.len > 0) {
             w.template = template;
             return;
@@ -258,7 +263,34 @@ pub const Words = struct {
         if (w.bos) |b| w.bos_text = texts[b];
         if (w.eos) |e| w.eos_text = texts[e];
         w.begins = w.bos != null and if (h.find("tokenizer.ggml.add_bos_token")) |x| x.unsigned() == 1 else w.cut == .llama;
+        if (w.begins) w.put(0, w.bos.?);
+        if (w.eos) |e| if (h.find("tokenizer.ggml.add_eos_token")) |x| if (x.unsigned() == 1) w.put(1, e);
         w.template = k.text("tokenizer.chat_template");
+    }
+    pub fn before(w: *const Words) []const u32 {
+        return w.around[0][0..w.arounds[0]];
+    }
+    pub fn after(w: *const Words) []const u32 {
+        return w.around[1][0..w.arounds[1]];
+    }
+    fn put(w: *Words, side: usize, id: u32) void {
+        if (w.arounds[side] == w.around[side].len) return;
+        w.around[side][w.arounds[side]] = id;
+        w.arounds[side] += 1;
+    }
+    /// What `post_processor` puts around a single text.
+    fn frame(w: *Words, v: Value) void {
+        if (v.get("type").is("Sequence")) {
+            var it = v.get("processors").items();
+            while (it.next()) |x| w.frame(x);
+        }
+        if (!v.get("type").is("TemplateProcessing")) return;
+        var side: usize = 0;
+        var it = v.get("single").items();
+        while (it.next()) |x| {
+            if (x.get("Sequence").there()) side = 1;
+            if (x.get("SpecialToken").there()) if (w.special(x.get("SpecialToken").get("id").word())) |id| w.put(side, id);
+        }
     }
     fn no(w: *Words, what: []const u8, err: Error) Error {
         w.trouble = what;

@@ -11,7 +11,7 @@ const random = @import("random.sig");
 const Memory = @import("memory.sig").Memory;
 
 pub const Error = error{ NoTemplate, NoRows } || jinja.Error || words.Error;
-pub const Form = enum { chat, instruction, text, preference, labelled };
+pub const Form = enum { chat, instruction, text, preference, labelled, pairs };
 pub const How = struct {
     form: Form,
     /// Longer rows are cut.
@@ -23,6 +23,8 @@ pub const How = struct {
     alone: bool = false,
     /// Of `instruction`: only the prompt, for the model to answer.
     ask: bool = false,
+    /// Of `pairs`: put before a question, and before every other text.
+    heads: [2][]const u8 = .{ "", "" },
 };
 /// On a token that is learned.
 pub const learned: u32 = 1 << 31;
@@ -38,6 +40,9 @@ pub const Rows = struct {
     /// with the prompt. With `alone` or `labelled` whether the row is a good
     /// one, and its prompt with the answer to another.
     split: []u32 = &.{},
+    /// Of `pairs`: where the question ends, and the text that belongs to it.
+    /// What is left is a wrong text.
+    cuts: [][2]u32 = &.{},
     good: []bool = &.{},
     other: [][]const u32 = &.{},
     /// Of rows to be answered: what is asked, and the right answer.
@@ -67,7 +72,7 @@ pub const Rows = struct {
 
     /// `r` and `template` stay where they are.
     pub fn read(r: *Rows, memory: *Memory, w: *const words.Words, template: *const jinja.Template, text: []const u8, how: How) Error!void {
-        if (how.form != .text and w.template.len == 0) return error.NoTemplate;
+        if (how.form != .text and how.form != .pairs and w.template.len == 0) return error.NoTemplate;
         var count: usize = 0;
         var widest: usize = 0;
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -77,6 +82,7 @@ pub const Rows = struct {
         }
         const pairs = how.form == .preference;
         const marks = how.form == .labelled;
+        if (how.form == .pairs) r.cuts = try memory.take([2]u32, count);
         r.list = try memory.take([]const u32, if (how.alone) 2 * count else count);
         if (pairs and !how.alone) r.split = try memory.take(u32, count);
         if (how.alone or marks) r.good = try memory.take(bool, 2 * count);
@@ -84,10 +90,10 @@ pub const Rows = struct {
             r.asked = try memory.take([]const u8, count);
             r.right = try memory.take([]const u8, count);
         }
-        r.strings = try memory.take(u8, 4 * widest + 4096);
+        r.strings = try memory.take(u8, 4 * widest + 4096 + 3 * @max(how.heads[0].len, how.heads[1].len));
         const most = 4 * widest + (1 << 20);
         r.tokens = try memory.take(u32, most + 2);
-        if (how.form != .text) {
+        if (how.form != .text and how.form != .pairs) {
             r.room = &(try memory.take(jinja.Room, 1))[0];
             r.room.* = .{ .bytes = try memory.take(u8, most), .marks = try memory.take(u8, most), .out = try memory.take(u8, most), .out_marks = try memory.take(u8, most) };
         }
@@ -104,6 +110,20 @@ pub const Rows = struct {
                         continue;
                     },
                 };
+                continue;
+            }
+            if (how.form == .pairs) {
+                const ends = r.three(w, Json.parse(l), &how) catch {
+                    r.skipped += 1;
+                    continue;
+                };
+                const keep = try memory.take(u32, ends[2]);
+                @memcpy(keep, r.tokens[0..ends[2]]);
+                r.list[n] = keep;
+                r.cuts[n] = ends[0..2].*;
+                n += 1;
+                r.longest = @max(r.longest, ends[0], ends[1] - ends[0], ends[2] - ends[1]);
+                r.total += ends[2];
                 continue;
             }
             const got = r.row(w, template, Json.parse(l), &how) catch |e| switch (e) {
@@ -196,6 +216,45 @@ pub const Rows = struct {
         r.split[n] = @intCast(sizes[0]);
         r.longest = @max(r.longest, size);
         return n + 1;
+    }
+    /// The texts of a row, one after the other; where each ends.
+    fn three(r: *Rows, w: *const words.Words, v: Json, how: *const How) Bad![3]u32 {
+        var ends: [3]u32 = undefined;
+        var n: usize = 0;
+        var short = false;
+        for ([_][]const u8{ "anchor", "positive", "negative" }, &ends, 0..) |name, *end, i| {
+            const own = v.get(name);
+            end.* = @intCast(n);
+            // The wrong text need not be there.
+            if (i == 2 and own.raw.len <= 2) break;
+            const head = how.heads[@min(i, 1)];
+            const s = try r.string(w, own);
+            if (s.len == 0) return error.BadRow;
+            const both = std.fmt.bufPrint(r.strings[r.used..], "{s}{s}", .{ head, s }) catch return error.TextTooLong;
+            r.used += both.len;
+            const around = w.before().len + w.after().len;
+            if (around >= how.context) return error.BadRow;
+            const from = n;
+            for (w.before()) |t| {
+                r.tokens[n] = t;
+                n += 1;
+            }
+            const start = n;
+            n = try r.put(w, both, &.{}, n);
+            if (n == start) return error.BadRow;
+            if (n - from + w.after().len > how.context) {
+                n = from + how.context - w.after().len;
+                short = true;
+            }
+            if (n + 8 > r.tokens.len) return error.TokenCapacity;
+            for (w.after()) |t| {
+                r.tokens[n] = t;
+                n += 1;
+            }
+            end.* = @intCast(n);
+        }
+        r.cut += @intFromBool(short);
+        return ends;
     }
     fn answer(r: *Rows, w: *const words.Words, template: *const jinja.Template, v: Json, which: []const u8, against: []const u8, how: *const How, first: usize) Bad!usize {
         const own = v.get(which);
@@ -410,6 +469,12 @@ pub const Stream = struct {
         }
         return s.order[at];
     }
+    /// Only the number of the next row. Null: the end.
+    pub fn nextRow(s: *Stream) ?u32 {
+        const which = s.look() orelse return null;
+        s.given += 1;
+        return @intCast(which);
+    }
     /// The next line, or only past it when there is no room. Null: the end.
     pub fn next(s: *Stream, room: ?*const Room) ?model.Line {
         var n: usize = 0;
@@ -537,4 +602,16 @@ test "rows: only answers are learned, long ones are cut, bad ones skipped" {
     try t.expectEqualSlices(u32, &(ask ++ .{ 2 | l, 5 | l, 7 | l, 5 }), S.rows.list[0]);
     // Its prompt with the next answer to another one.
     try t.expectEqualSlices(u32, &(ask ++ .{ 1 | l, 5 | l, 7 | l, 5 }), S.rows.other[0]);
+
+    // A question, what belongs to it and what does not; each text is cut and
+    // framed by itself.
+    const found = "{\"anchor\":\"ab\",\"positive\":\"cccccc\"}\n{\"anchor\":\"ab\"}\n{\"anchor\":\"\",\"positive\":\"c\"}\n{\"anchor\":\"b\",\"positive\":\"c\",\"negative\":\"a\"}\n";
+    S.w.around[1][0] = 7;
+    S.w.arounds[1] = 1;
+    S.rows = .{};
+    try S.rows.read(&S.memory, &S.w, &S.template, found, .{ .form = .pairs, .context = 4, .heads = .{ "c", "" } });
+    try t.expect(S.rows.list.len == 2 and S.rows.skipped == 2 and S.rows.cut == 1 and S.rows.longest == 4);
+    try t.expectEqualSlices(u32, &.{ 2, 0, 1, 7, 2, 2, 2, 7 }, S.rows.list[0]);
+    try t.expectEqualSlices(u32, &.{ 2, 1, 7, 2, 7, 0, 7 }, S.rows.list[1]);
+    try t.expect(S.rows.cuts[0][0] == 4 and S.rows.cuts[0][1] == 8 and S.rows.cuts[1][0] == 3 and S.rows.cuts[1][1] == 5);
 }

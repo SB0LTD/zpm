@@ -25,6 +25,8 @@ pub const Case = struct {
     inputs_away: bool = false,
     /// Learns the sum of the squares of the words' losses.
     judged: bool = false,
+    /// For the card: gives vectors, and learns from pulls on them.
+    vectors: bool = false,
     /// Frozen weights in 4 bits.
     small: bool = false,
     /// Longest line.

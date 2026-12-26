@@ -7,7 +7,8 @@ own in numpy), again (a run that goes on ends with the same bytes), stop,
 full (all weights, by epochs, with evaluation), kinds (what each kind of adapter
 writes goes on where it ended), gguf (the same model out of other files), prefer
 (learning from preferences), optimizers (Lion, Muon, memories in RAM, checkpoints
-written aside), base (an adapter on a base model named by hand), grpo
+written aside), base (an adapter on a base model named by hand), pairs
+(questions and the texts that belong to them), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard); on the card also usual (the
 app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
 """
@@ -17,7 +18,7 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "grpo", "judge", "events"] + ["ram", "usual"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events"] + ["ram", "usual"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -30,7 +31,8 @@ def make(name, training={}, lora={}, form="instruction", held=False, base=None, 
     json.dump(dict(format="sbai-training", version=1, name="", model=dict(id=base or model, local=True, gguf=str(base).endswith(".gguf"), adapter=base is not None and os.path.exists(os.path.join(base, "adapter_config.json"))), dataset=dict(form=form),
                    training=t, lora=dict(lora_rank=8, lora_alpha=16) | lora, logging=dict(log_every=1) | logging) | (dict(rewards=dict(answer_from="automatic", list=rewards)) if rewards else {}), open(os.path.join(d, "config.json"), "w"))
     row = dict(instruction=lambda q, a: dict(instruction=q, input="", output=a), text=lambda q, a: dict(text=q + " " + a), preference=lambda q, a: dict(prompt=q, chosen=a, rejected="I would rather not say anything about that."),
-               labelled=lambda q, a: dict(prompt=q, answer=a if q[0] == "W" else "I would rather not say anything about that.", good=q[0] == "W"))[form]
+               labelled=lambda q, a: dict(prompt=q, answer=a if q[0] == "W" else "I would rather not say anything about that.", good=q[0] == "W"),
+               pairs=lambda q, a: dict(anchor=q, positive=a) | (dict(negative="Nobody knows that.") if q[0] == "N" else {}))[form]
     text = "".join(json.dumps(row(q, a)) + "\n" for q, a in rows[:only])
     open(os.path.join(d, "rows.jsonl"), "w").write(text)
     if held: open(os.path.join(d, "rows-evaluation.jsonl"), "w").write(text)
@@ -56,8 +58,8 @@ def tensors(path):
         a = np.frombuffer(raw, np.float32) if v["dtype"] == "F32" else (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
         o[k] = a.reshape(v["shape"])
     return o
-def reference(w, ids):
-    """The Llama of config.json, written down anew."""
+def reference(w, ids, vector=False):
+    """The Llama of config.json, written down anew; with `vector` what it makes of the whole text."""
     c = json.load(open(os.path.join(model, "config.json")))
     H, G, D = c["num_attention_heads"], c["num_key_value_heads"], c["hidden_size"] // c["num_attention_heads"]
     n = len(ids); x = w["model.embed_tokens.weight"][ids].astype(np.float64)
@@ -76,6 +78,7 @@ def reference(w, ids):
         x = x + (s @ v).transpose(1, 0, 2).reshape(n, -1) @ p("self_attn.o_proj").T
         h = norm(x, p("post_attention_layernorm")); g = h @ p("mlp.gate_proj").T
         x = x + (g / (1 + np.exp(-g)) * (h @ p("mlp.up_proj").T)) @ p("mlp.down_proj").T
+    if vector: v = norm(x, w["model.norm.weight"])[-1]; return v / np.sqrt(v @ v)
     y = norm(x, w["model.norm.weight"]) @ w["model.embed_tokens.weight"].T.astype(np.float64)
     y = y[:-1] - y[:-1].max(-1, keepdims=True)
     return -(y[np.arange(n - 1), ids[1:]] - np.log(np.exp(y).sum(-1)))
@@ -211,6 +214,37 @@ def base():
     other = os.environ.get("TRAIN_OTHER") or os.path.join(os.path.dirname(model), "qwen2.5-0.5b-instruct")
     for wrong, said in (other, "does not fit the adapter"), (os.path.join(work, "nowhere"), "not on this computer"):
         code, out = on(wrong); print("  ", out[-1]["message"]); assert code == 1 and said in out[-1]["message"]
+def pairs():
+    # The first loss, by numpy.
+    v = json.load(open(os.path.join(model, "tokenizer.json"), encoding="utf8"))["model"]["vocab"]; w = tensors(os.path.join(model, "model.safetensors"))
+    said = [["The", " capital", " of", " France"], ["The", " big", " city"], ["It", " is", " Paris"], ["It", " is", " a", " city"], ["The", " capital"]]
+    begins = [1] if json.load(open(os.path.join(model, "tokenizer_config.json"))).get("add_bos_token") else []
+    x = [reference(w, begins + [v[t.replace(" ", "\u0120")] for t in s], True) for s in said]; s = 20 * np.array([[x[a] @ x[b] for b in (2, 3, 4)] for a in (0, 1)])
+    want = np.mean([np.log(np.exp(s[i] - s[i][i]).sum()) for i in range(2)])
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=2, accumulation=2, learning_rate=1e-3, max_steps=1, packing=True)
+    d = make("pairs", how | dict(accumulation=1), form="pairs"); open(os.path.join(d, "rows.jsonl"), "w").write(json.dumps(dict(anchor="".join(said[0]), positive="".join(said[2]))) + "\n" + json.dumps(dict(anchor="".join(said[1]), positive="".join(said[3]), negative="".join(said[4]))) + "\n")
+    l, out = step_losses(d); print(f"  loss {l[0]:.6f}, by numpy {want:.6f}"); assert abs(l[0] - want) < (0.05 if card else 2e-3)
+    # Questions find their texts; how the texts are put together changes nothing.
+    how |= dict(max_steps=8, save_every=4, evaluate_every=1, query_prompt="Question: ")
+    d = make("pairs", how, form="pairs", held=True); l, out = step_losses(d); m = metrics(out); e = [x["loss"] for x in only(out, "evaluation")]; print("  ", l, e, m)
+    assert l[-1] < 0.5 * l[0] and e[-1] < 0.5 * l[0] and m["Own text found first, rows held out"][-1] == 1 and "1 of them with a wrong text" in str(only(out, "log"))
+    result = os.path.join(d, "result"); first = open(os.path.join(result, "adapter_model.safetensors"), "rb").read()
+    assert json.load(open(os.path.join(result, "config_sentence_transformers.json")))["prompts"]["query"] == "Question: " and json.load(open(os.path.join(result, "1_Pooling", "config.json")))["pooling_mode_lasttoken"] and len(json.load(open(os.path.join(result, "modules.json")))) == 3
+    code, out = run(d, "--from", "checkpoints/4"); assert code == 0 and [x["loss"] for x in only(out, "step")] == l[4:] and open(os.path.join(result, "adapter_model.safetensors"), "rb").read() == first, out[-1]
+    old = os.path.join(work, "earlier"); shutil.rmtree(old, True); shutil.move(result, old)
+    alone = step_losses(make("pairs", how | dict(packing=False), form="pairs"))[0]; print("  each text alone", alone); assert near(alone[:3], l[:3], 0.03)
+    # It goes on with the adapter and with what stood before its questions.
+    after, out = step_losses(make("pairs", how | dict(max_steps=1, query_prompt=None), form="pairs", base=old)); print("  gone on", after); assert after[0] < 0.5 * l[0] and "Question: " in str(only(out, "log"))
+    full = step_losses(make("pairs", how | dict(method="full", learning_rate=5e-5, max_steps=4), form="pairs"))[0]; print("  all weights", full); assert full[-1] < full[0]
+    # Files whose names lack "model.", as embedding models have them.
+    bare = os.path.join(work, "bare"); shutil.rmtree(bare, True); os.makedirs(bare)
+    for name in os.listdir(model):
+        if name.endswith(".json"): shutil.copy(os.path.join(model, name), bare)
+    b = open(os.path.join(model, "model.safetensors"), "rb").read(); n = int.from_bytes(b[:8], "little"); h = json.dumps({k.removeprefix("model."): x for k, x in json.loads(b[8:8 + n]).items()}).encode()
+    open(os.path.join(bare, "model.safetensors"), "wb").write(len(h).to_bytes(8, "little") + h + b[8 + n:])
+    d = make("pairs", how | dict(max_steps=2), form="pairs", base=bare); same = step_losses(d)[0]; assert same == l[:2], (same, l)
+    assert "base_model.model.layers.3.self_attn.q_proj.lora_A.weight" in tensors(os.path.join(d, "result", "adapter_model.safetensors")); shutil.rmtree(bare)
+    code, out = run(make("pairs", dict(method="grpo"), form="pairs")); assert code == 1; print("  ", out[-1]["message"])
 speak = dict(method="grpo", schedule="constant", warmup_steps=0, batch_size=8, accumulation=2, generations=8, answer_tokens=24, context=160, packing=True, learning_rate=2e-3, system_prompt="Answer in one sentence.")
 def grpo():
     # Short answers are worth more: the mean of the rewards rises.

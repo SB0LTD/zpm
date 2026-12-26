@@ -31,6 +31,7 @@ test {
     _ = load;
     _ = @import("starts.sig");
     _ = @import("prefer.sig");
+    _ = @import("pairs.sig");
     _ = @import("rewards.sig");
     _ = @import("reinforce.sig");
     _ = @import("answers.sig");

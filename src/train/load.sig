@@ -86,6 +86,8 @@ pub const Want = struct {
     adapter: ?Adapter,
     /// Frozen matrices are packed to 4 bits.
     four_bits: bool = false,
+    /// Only its vectors are wanted: the last matrix is left out.
+    vectors: bool = false,
     seed: u64 = 0,
     /// The adapter goes on from here; `adapter` is its own.
     earlier: ?*const Earlier = null,
@@ -313,7 +315,20 @@ pub const Weights = struct {
         for (parts) |p| if (std.mem.eql(u8, name[dot + 1 .. last], p[0])) return std.fmt.bufPrint(b, "blk.{s}.{s}{s}", .{ name[start.len..dot], p[1], name[last..] }) catch null;
         return null;
     }
+    /// Models that were stored without a last matrix leave out the first part
+    /// of the names.
     fn find(w: *const Weights, name: []const u8) ?safetensors.TensorView {
+        if (w.exact(name)) |v| return v;
+        var b: [200]u8 = undefined;
+        return w.exact(bareName(name, &b) orelse return null);
+    }
+    /// The name without "model.", after what stands before it in adapters.
+    fn bareName(name: []const u8, b: *[200]u8) ?[]const u8 {
+        const before = if (std.mem.startsWith(u8, name, "base_model.model.")) "base_model.model.".len else 0;
+        if (!std.mem.startsWith(u8, name[before..], "model.")) return null;
+        return std.fmt.bufPrint(b, "{s}{s}", .{ name[0..before], name[before + "model.".len ..] }) catch null;
+    }
+    fn exact(w: *const Weights, name: []const u8) ?safetensors.TensorView {
         for (w.index[0..w.count]) |*i| if (i.view(name)) |v| return v;
         return null;
     }
@@ -328,6 +343,8 @@ pub const Loaded = struct {
     memory: *Memory = undefined,
     pool: *Pool = undefined,
     want: Want = undefined,
+    /// Its names lack "model."; what is written has the same.
+    bare: bool = false,
     /// What went wrong, for people: a reason or the name of a weight.
     why: []const u8 = "",
     why_room: [200]u8 = undefined,
@@ -350,6 +367,8 @@ pub const Loaded = struct {
             defer config.close();
             l.config = try Config.read(config.bytes, &l.why);
         }
+        if (want.vectors) l.config.shape.tied = true;
+        l.bare = l.weights.header == null and l.weights.exact("embed_tokens.weight") != null;
         const s = &l.config.shape;
         const full = want.adapter == null;
         l.params = try memory.take(model.Param(F), 8 + s.layers * 3 * (model.module_count + 4));
@@ -604,8 +623,10 @@ pub const Loaded = struct {
         } };
     }
     fn param(l: *Loaded, which: []const u8, rows: usize, cols: usize) Error!u32 {
-        const text = try l.memory.take(u8, which.len);
-        @memcpy(text, which);
+        var b: [200]u8 = undefined;
+        const own = if (l.bare) Weights.bareName(which, &b) orelse which else which;
+        const text = try l.memory.take(u8, own.len);
+        @memcpy(text, own);
         const n = std.math.mul(usize, rows, cols) catch return error.NotEnoughMemory;
         l.params[l.count] = .{ .name = text, .rows = rows, .cols = cols, .w = try l.memory.take(F, n) };
         l.count += 1;
