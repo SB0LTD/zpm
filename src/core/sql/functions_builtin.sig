@@ -92,7 +92,7 @@ pub const Fn = enum(u8) {
     // (RamSQL keeps no relation files: 0 bytes), and the *_is_visible tests
     // of catalogs whose objects all live in pg_catalog.
     pg_notification_queue_usage, pg_char_to_encoding, pg_size_pretty,
-    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size,
+    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size, pg_relation_filenode, pg_filenode_relation,
     pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
     pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
     pg_statistics_obj_is_visible, pg_collation_is_visible,
@@ -216,6 +216,8 @@ const entries = [_]Entry{
     .{ .name = "pg_relation_size", .f = .pg_relation_size },
     .{ .name = "pg_total_relation_size", .f = .pg_total_relation_size },
     .{ .name = "pg_indexes_size", .f = .pg_indexes_size },
+    .{ .name = "pg_relation_filenode", .f = .pg_relation_filenode },
+    .{ .name = "pg_filenode_relation", .f = .pg_filenode_relation },
     .{ .name = "pg_opfamily_is_visible", .f = .pg_opfamily_is_visible },
     .{ .name = "pg_opclass_is_visible", .f = .pg_opclass_is_visible },
     .{ .name = "pg_operator_is_visible", .f = .pg_operator_is_visible },
@@ -854,9 +856,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
             if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             const length = (try text_fn(hook.ptr, .object_description, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
-            return E.textCell(buffer[0..length]);
+            return .{ .text = try Io.textIn(buffer[0..length], ctx.session) };
         }
 
         /// pg_get_statisticsobjdef(oid): the statistics object's CREATE
@@ -868,9 +870,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
             if (cells[0].integer < 0 or cells[0].integer > 0xffffffff) return .null_value;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             const length = (try text_fn(hook.ptr, .statistics_definition, @intCast(cells[0].integer), 0, 0, &buffer)) orelse return .null_value;
-            return E.textCell(buffer[0..length]);
+            return .{ .text = try Io.textIn(buffer[0..length], ctx.session) };
         }
 
         /// pg_get_acl(classid, objid, objsubid): the object's stored ACL
@@ -911,23 +913,22 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             // An undefined object keeps its class's type (getObjectTypeDescription
             // with missing_ok); the other fields are NULL.
             const missing_type: ?[]const u8 = if (known) null else undefinedObjectType(cells[0].integer, cells[2].integer);
-            var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.record_oid);
             const fields = recordFields(if (address) .pg_identify_object_as_address else .pg_identify_object).?;
-            const text_oid = types.dataTypeOf(.text);
-            if (!address) {
-                for (0..4) |index| {
-                    const cell: V.Cell = if (!known) (if (index == 0 and missing_type != null) try E.textCell(missing_type.?) else .null_value) else if (parts[index].len == 0 and index != 0) .null_value else try E.textCell(parts[index]);
-                    try builder.append(text_oid, -1, &cell);
+            // Every field first: a long one takes value memory, which an
+            // open record builder must not share.
+            var values: [4]V.Cell = @splat(.null_value);
+            if (known) values[0] = .{ .text = try Io.textIn(parts[0], ctx.session) } else if (missing_type) |name| values[0] = try E.textCell(name);
+            if (known) {
+                if (address) {
+                    for (values[1..3], [_][]const u8{ parts[4], parts[5] }) |*value, list| value.* = try textArray(list, ctx.session);
+                } else for (values[1..4], parts[1..4]) |*value, part| {
+                    if (part.len != 0) value.* = .{ .text = try Io.textIn(part, ctx.session) };
                 }
-                return .{ .record = out };
             }
-            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else if (missing_type) |name| try E.textCell(name) else .null_value;
-            try builder.append(text_oid, -1, &type_cell);
-            for ([_][]const u8{ parts[4], parts[5] }) |list| {
-                const cell: V.Cell = if (known) try textArray(list) else .null_value;
-                try builder.append(types.dataTypeOf(fields[1].ty), -1, &cell);
-            }
+            var out: V.Text = .{};
+            var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+            for (values[0..if (address) 3 else 4], 0..) |*value, index| try builder.append(types.dataTypeOf(fields[index].ty), -1, value);
+            try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
 
@@ -982,13 +983,13 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// A text[] of the 0x1f-separated elements (empty: no elements).
-        fn textArray(list: []const u8) Error!V.Cell {
+        fn textArray(list: []const u8, session: *const value_module.Session) Error!V.Cell {
             var count: u32 = 0;
             if (list.len != 0) count = @intCast(std.mem.count(u8, list, "\x1f") + 1);
             var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
             shape.dims[0] = count;
             var out: V.Text = .{};
-            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var writer = try Io.arrayWriter(&out, &shape, session);
             if (count != 0) {
                 var split = std.mem.splitScalar(u8, list, 0x1f);
                 while (split.next()) |item| {
@@ -996,6 +997,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     try writer.append(&element);
                 }
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = out };
         }
 
@@ -1256,7 +1258,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         }
 
         /// check_float8_array: a one-dimensional float8 array of `width`
-        /// non-NULL elements (XX000 otherwise).
+        /// non-NULL elements (.pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v'000 otherwise).
         fn float8State(ctx: *const E.Context, cell: *const V.Cell, width: usize, name: []const u8, out: *[6]f64) Error!void {
             const shape = V.Arrays.shape(cell.array.slice());
             if (shape.ndim != 1 or shape.dims[0] != width or shape.has_nulls)
@@ -1281,6 +1283,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 // pg_char_to_encoding: -1 for a name no encoding has.
                 .pg_char_to_encoding => return .{ .integer = if (catalog.encodingId(cells[0].text.slice())) |id| id else -1 },
                 .pg_size_pretty => return sizePretty(cells[0].integer),
+                // dbsize.c: the file a relation with storage has (NULL for
+                // a view, a partitioned table or no relation), and the
+                // relation a file belongs to (never a temporary one).
+                .pg_relation_filenode, .pg_filenode_relation => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const find = hook.relation_size orelse return error.UnsupportedStatement;
+                    const by_file = f == .pg_filenode_relation;
+                    const wanted = cells[@intFromBool(by_file)].integer;
+                    if (wanted == 0) return .null_value;
+                    // Everything lives in the default tablespace.
+                    if (by_file and cells[0].integer != 0 and cells[0].integer != 1663) return .null_value;
+                    const found = find(hook.ptr, if (by_file) .filenode_relation else .filenode, @intCast(wanted & 0xffff_ffff)) orelse return .null_value;
+                    return .{ .integer = found };
+                },
                 .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const size = hook.relation_size orelse return error.UnsupportedStatement;
@@ -1450,7 +1466,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_tablespace_databases => return tablespaceDatabases(ctx, n),
                 .pg_current_logfile => return currentLogfile(ctx, n),
                 .pg_read_file, .pg_read_binary_file => return readServerFile(ctx, n, f == .pg_read_binary_file),
-                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
+                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size, .pg_relation_filenode, .pg_filenode_relation,
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return catalogCall(ctx, n, f),

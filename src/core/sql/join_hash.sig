@@ -174,6 +174,13 @@ pub fn Probes(comptime config: types.Config) type {
         /// type: build is a column of FROM item `stage` (level 0), probe a
         /// column of an earlier item or of an enclosing query.
         pub fn keyPair(pool: *const Ast.Pool, id: u16, stage: usize) ?[2]u16 {
+            return keyPairOf(pool, id, stage, false);
+        }
+
+        /// keyPair, whose probe side may (`across`) also be a column of the
+        /// item right after `stage`: a LATERAL item that runs before it
+        /// (binder acrossKeys).
+        pub fn keyPairOf(pool: *const Ast.Pool, id: u16, stage: usize, across: bool) ?[2]u16 {
             const n = node(pool, id);
             if (n.kind != .binary or n.op != .eq or n.input_ctype == .indeterminate) return null;
             const left = keyColumn(pool, n.a) orelse return null;
@@ -181,8 +188,8 @@ pub fn Probes(comptime config: types.Config) type {
             const a = node(pool, left);
             const b = node(pool, right);
             if (!hashableType(a.ty) or V.cellTag(types.dataTypeOf(a.ty)) != V.cellTag(types.dataTypeOf(b.ty))) return null;
-            if (buildColumn(b, stage) and probeColumn(a, stage)) return .{ left, right };
-            if (buildColumn(a, stage) and probeColumn(b, stage)) return .{ right, left };
+            if (buildColumn(b, stage) and probeColumn(a, stage, across)) return .{ left, right };
+            if (buildColumn(a, stage) and probeColumn(b, stage, across)) return .{ right, left };
             return null;
         }
 
@@ -221,13 +228,17 @@ pub fn Probes(comptime config: types.Config) type {
             return n.level == 0 and n.relation == stage;
         }
 
-        fn probeColumn(n: *const ast.Node, stage: usize) bool {
-            return n.level != 0 or n.relation < stage;
+        fn probeColumn(n: *const ast.Node, stage: usize, across: bool) bool {
+            return n.level != 0 or n.relation < stage or (across and n.relation == stage + 1);
         }
 
         /// Collects the equality keys of an AND tree. False when there is
         /// no key or another conjunct could fail (keys stay partial then).
         pub fn collect(pool: *const Ast.Pool, root: u16, stage: usize, keys: *Keys) bool {
+            return collectOf(pool, root, stage, false, keys);
+        }
+
+        pub fn collectOf(pool: *const Ast.Pool, root: u16, stage: usize, across: bool, keys: *Keys) bool {
             if (root == none) return keys.count != 0;
             var stack: [config.expr_depth + 2]u16 = undefined;
             var used: usize = 1;
@@ -243,7 +254,7 @@ pub fn Probes(comptime config: types.Config) type {
                     used += 2;
                     continue;
                 }
-                if (keys.count < key_capacity) if (keyPair(pool, id, stage)) |pair| {
+                if (keys.count < key_capacity) if (keyPairOf(pool, id, stage, across)) |pair| {
                     keys.probe[keys.count] = pair[0];
                     keys.build[keys.count] = pair[1];
                     keys.count += 1;

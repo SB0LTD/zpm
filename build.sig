@@ -229,6 +229,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-alter", "tests/test_sql_ddl_alter.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-expressions", "tests/test_sql_ddl_expressions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-jsonpath-long", "tests/test_sql_jsonpath_long.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -245,6 +246,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-trig", "tests/test_sql_routines_trig.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-trigger-states", "tests/test_sql_trigger_states.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Round 10 regress lane: PostgreSQL's regression-library functions as
     // test-only pure-Sig helpers (Config.regress_helpers).
     _ = try addContract(ctx, test_sql, "contract-sql-regress-helpers", "tests/test_sql_regress_helpers.sig", &.{importEntry("sql", "src/core/sql.sig")});

@@ -856,6 +856,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         deferred_startup: usize = 0,
         failed: bool = false,
         waiting_for_command: bool = false,
+        /// The frame being handled is a Parse with its Sync right behind it
+        /// (PQprepare): the client reads the Parse's own outcome.
+        parse_alone: bool = false,
         oversize_remaining: usize = 0,
         oversize_tag: u8 = 0,
         authentication: ?scram.Server = null,
@@ -1668,6 +1671,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             const total: usize = @as(usize, size) + prefix;
             if (input.len < total) return .{};
+            self.parse_alone = input[0] == 'P' and input.len > total and input[total] == 'S';
             return self.dispatchFrame(db, input[0], input[5..total], output, total);
         }
 
@@ -2862,6 +2866,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
+                        if (comptime @hasField(DB.Result, "rule_rows")) if (self.result.rule_rows) self.result.dropRows();
                         try self.writeNotice(db, w);
                         self.active_portal = index;
                         p.row = 0;
@@ -3055,6 +3060,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const query = select[0..info.select_len];
                 try self.resolveCopyQuoteColumns(db, query, &info);
                 const copied = try self.copyOutFile(db, &info, query, w);
+                try self.writeNotice(db, w);
                 try copyCommand(w, copied);
                 if (portal_index) |index| self.completeCopyPortal(index, copied);
                 return;
@@ -3875,6 +3881,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             self.dropCopyFile();
             self.endCopy();
+            // Trigger and ON_ERROR messages precede COPY n (as copyFinish).
+            try self.writeNotice(db, w);
             try copyCommand(w, copied);
             if (self.copy.portal) |index| self.completeCopyPortal(index, copied);
         }
@@ -4186,6 +4194,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     return error.IndeterminateDatatype;
                 }
                 try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            } else if (total == 0 and self.parse_alone and self.active_portal == null) {
+                // exec_parse_message analyses the statement, so PQprepare
+                // fails (psql's \gdesc). A pipeline needs no analysis here:
+                // the Bind or Describe behind it reports the same error.
+                if (comptime @hasDecl(DB, "describeParameters")) {
+                    if (analyzedStatement(source)) try db.describeParameters(source, oids, tail[need..][0..0], &self.result);
+                }
             }
             // StorePreparedStatement: a named statement shares PREPARE's
             // namespace (42P05) and shows in pg_prepared_statements.
@@ -4659,7 +4674,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_subscription => "CREATE SUBSCRIPTION",
                 .alter_subscription => "ALTER SUBSCRIPTION",
                 .drop_subscription => "DROP SUBSCRIPTION",
+                .create_transform => "CREATE TRANSFORM",
+                .drop_transform => "DROP TRANSFORM",
                 .drop_foreign_table => "DROP FOREIGN TABLE",
+                .create_foreign_table => "CREATE FOREIGN TABLE",
                 .load => "LOAD",
                 .alter_event_trigger => "ALTER EVENT TRIGGER",
                 .drop_event_trigger => "DROP EVENT TRIGGER",
@@ -5499,6 +5517,11 @@ const ParameterFormats = struct {
 /// (no parse analysis of parameters). An empty statement has none to
 /// analyse: exec_parse_message and exec_describe_statement_message accept
 /// it even in an aborted transaction (NoData; psql's \gdesc after `;`).
+/// A statement parse analysis transforms (stmt_requires_parse_analysis).
+fn analyzedStatement(source: []const u8) bool {
+    return word(source, "select") or word(source, "with") or word(source, "values") or word(source, "insert") or
+        word(source, "update") or word(source, "delete") or word(source, "merge");
+}
 fn utilityStatement(source: []const u8) bool {
     const command = trim(source);
     return command.len == 0 or word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or

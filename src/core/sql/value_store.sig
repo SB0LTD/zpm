@@ -39,6 +39,7 @@ pub fn Store(comptime config: types.Config) type {
             db.reclaimForValues();
             const heap: *Heap = &db.value_heap;
             for (db.tables[0..]) |*table| S.markValues(table, heap);
+            db.markPendingValues();
             heap.sweep();
         }
 
@@ -101,6 +102,20 @@ pub fn Store(comptime config: types.Config) type {
             if (!V.storableOutOfLine(&cell)) return error.TextCapacity;
             db.value_heap.advance();
             return V.relocated(&cell, try keep(db, bytes));
+        }
+
+        /// ownedCell for several cells kept together: all of them survive a
+        /// collection until the next epoch.
+        pub fn ownCells(db: anytype, cells: []V.Cell) Error!void {
+            var advanced = false;
+            for (cells) |*cell| {
+                const bytes = V.outOfLine(cell) orelse continue;
+                if (db.value_heap.owns(bytes)) continue;
+                if (!V.storableOutOfLine(cell)) return error.TextCapacity;
+                if (!advanced) db.value_heap.advance();
+                advanced = true;
+                cell.* = V.relocated(cell, try keep(db, bytes));
+            }
         }
 
         /// Copies every out-of-line value of `result` that its value bytes

@@ -1373,7 +1373,442 @@ fn round20Views() !void {
     try expect("select (select * from localtimestamp(3)) = localtimestamp(3), (select * from CURRENT_CATALOG) = current_database()", "t|t");
 }
 
+/// Round 21 (query lane): ON CONFLICT inference by operator class and
+/// collation (insert_conflict.sql).
+fn round21Arbiters() !void {
+    try run("CREATE TABLE ic21 (key int4, fruit text)");
+    try run("CREATE VIEW icv21 AS SELECT * FROM ic21");
+    try run("CREATE UNIQUE INDEX op21 ON ic21 (key, fruit text_pattern_ops)");
+    try run("CREATE UNIQUE INDEX coll21 ON ic21 (key, fruit COLLATE \"C\")");
+    try run("CREATE UNIQUE INDEX both21 ON ic21 (key, fruit COLLATE \"C\" text_pattern_ops)");
+    try run("CREATE UNIQUE INDEX expr21 ON ic21 (key, lower(fruit) COLLATE \"C\" text_pattern_ops)");
+    const missing = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (key) DO NOTHING", missing, null, null);
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (fruit) DO NOTHING", missing, null, null);
+    inline for (.{
+        "(key, fruit)",                                   "(fruit, key, fruit, key)",
+        "(lower(fruit), key, lower(fruit), key)",         "(key, fruit text_pattern_ops)",
+        "(key, fruit COLLATE \"C\")",                     "(fruit COLLATE \"C\" text_pattern_ops, key)",
+        "(lower(fruit) COLLATE \"C\", key, key)",         "(fruit, key, fruit text_pattern_ops, key)",
+        "(lower(fruit) COLLATE \"C\" text_pattern_ops, key, key)",
+    }) |target| {
+        inline for (.{ "ic21", "icv21" }) |relation|
+            try expect("EXPLAIN (COSTS OFF) INSERT INTO " ++ relation ++ " VALUES (0, 'Crowberry') ON CONFLICT " ++ target ++ " DO NOTHING", "Insert on ic21;  Conflict Resolution: NOTHING");
+    }
+    try expect("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (key, fruit) DO UPDATE SET fruit = excluded.fruit WHERE EXISTS (SELECT 1 FROM ic21 ii WHERE ii.key = excluded.key)", "Insert on ic21;  Conflict Resolution: UPDATE");
+    try run("DROP INDEX op21, coll21, both21, expr21");
+    // An attribute's operator class and collation match one index column.
+    try run("CREATE UNIQUE INDEX cross21 ON ic21 (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops)");
+    try fails("EXPLAIN (COSTS OFF) INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) text_pattern_ops, upper(fruit) COLLATE \"C\") DO NOTHING", missing, null, null);
+    try fails("INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) text_pattern_ops, upper(fruit) COLLATE \"C\") DO NOTHING", missing, null, null);
+    try run("INSERT INTO ic21 VALUES (0, 'Crowberry') ON CONFLICT (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops) DO NOTHING");
+    try run("INSERT INTO ic21 VALUES (1, 'CROWBERRY') ON CONFLICT (lower(fruit) COLLATE \"C\", upper(fruit) text_pattern_ops) DO NOTHING");
+    try expect("SELECT * FROM ic21", "0|Crowberry");
+    try run("DROP INDEX cross21");
+    try run("CREATE UNIQUE INDEX key21 ON ic21 (key)");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) INSERT INTO ic21 VALUES (0, 'Bilberry') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE ic21.fruit != 'Lime' RETURNING *", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Insert\",\"Relation Name\":\"ic21\",\"Alias\":\"ic21\",\"Conflict Resolution\":\"UPDATE\"}}]");
+    try run("DROP TABLE ic21 CASCADE");
+}
+
+/// EXPLAIN names the statements that run: rules, families through views,
+/// MERGE families, prepared writes; nothing is executed.
+fn round21Explain() !void {
+    try run("CREATE TABLE b21 (a int PRIMARY KEY, b text)");
+    try run("INSERT INTO b21 VALUES (1, 'x'), (2, 'y')");
+    try run("CREATE VIEW v21 AS SELECT * FROM b21 WHERE a > 0 OFFSET 0");
+    try run("CREATE RULE v21_i AS ON INSERT TO v21 DO INSTEAD INSERT INTO b21 VALUES (NEW.a, NEW.b) RETURNING *");
+    try run("CREATE RULE v21_u AS ON UPDATE TO v21 DO INSTEAD UPDATE b21 SET b = NEW.b WHERE a = OLD.a RETURNING NEW.*");
+    try run("CREATE RULE v21_d AS ON DELETE TO v21 DO INSTEAD DELETE FROM b21 WHERE a = OLD.a RETURNING OLD.*");
+    try run("CREATE VIEW w21 AS SELECT a, b AS bb FROM v21");
+    inline for (.{ "v21", "w21" }) |view| {
+        try expect("EXPLAIN (COSTS OFF) INSERT INTO " ++ view ++ " VALUES (3, 'z')", "Insert on b21");
+        try expect("EXPLAIN (COSTS OFF) UPDATE " ++ view ++ " SET a = 3 WHERE a = 2", "Update on b21");
+        try expect("EXPLAIN (COSTS OFF) DELETE FROM " ++ view ++ " WHERE a = 2", "Delete on b21");
+    }
+    try expect("SELECT * FROM b21 ORDER BY a", "1|x;2|y");
+    try run("DROP TABLE b21 CASCADE");
+    // Rules on a table: INSTEAD NOTHING, and an ALSO action's own plan.
+    try run("CREATE TABLE n21 (a int, b int)");
+    try run("CREATE TABLE l21 (t text)");
+    try run("CREATE RULE n21_i AS ON INSERT TO n21 DO INSTEAD NOTHING");
+    try run("CREATE RULE n21_u AS ON UPDATE TO n21 DO ALSO INSERT INTO l21 VALUES ('u')");
+    try expect("EXPLAIN (COSTS OFF) INSERT INTO n21 VALUES (1, 2)", "Query rewrites to nothing");
+    try expect("EXPLAIN (COSTS OFF) UPDATE n21 SET b = 6", "Insert on l21;;Update on n21");
+    try expect("SELECT count(*) FROM l21", "0");
+    try run("DROP TABLE n21, l21");
+    // An inherited target, directly and through ONLY, below a view.
+    try run("CREATE TABLE p21 (a int)");
+    try run("CREATE TABLE c21 () INHERITS (p21)");
+    try run("CREATE TABLE o21 (id int)");
+    try run("CREATE VIEW vp21 AS SELECT * FROM p21");
+    try run("CREATE VIEW vo21 AS SELECT * FROM ONLY p21");
+    try expect("EXPLAIN (COSTS OFF) UPDATE vp21 SET a = a + 1 FROM o21 WHERE a = id", "Update on p21;  Update on p21 p21_1;  Update on c21 p21_2");
+    try expect("EXPLAIN (COSTS OFF) UPDATE vo21 SET a = 1", "Update on p21");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM vp21", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Delete\",\"Relation Name\":\"p21\",\"Alias\":\"p21\",\"Target Tables\":[{\"Relation Name\":\"p21\",\"Alias\":\"p21_1\"},{\"Relation Name\":\"c21\",\"Alias\":\"p21_2\"}]}}]");
+    try run("DROP TABLE p21 CASCADE");
+    try run("CREATE TABLE m21 (tid int PRIMARY KEY) PARTITION BY LIST (tid)");
+    try run("CREATE TABLE m21p PARTITION OF m21 DEFAULT");
+    try expect("EXPLAIN (VERBOSE, COSTS OFF) MERGE INTO m21 t USING o21 s ON t.tid = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)", "Merge on m21;  Merge on m21p m21_1");
+    try run("DROP TABLE m21p");
+    try expect("EXPLAIN (VERBOSE, COSTS OFF) MERGE INTO m21 t USING o21 s ON t.tid = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id)", "Merge on m21");
+    try run("DROP TABLE m21");
+    // EXECUTE of a write; FORMAT JSON of more than one node.
+    try run("INSERT INTO o21 VALUES (1), (2)");
+    try run("PREPARE i21(int) AS INSERT INTO o21 VALUES ($1)");
+    try run("PREPARE d21 AS DELETE FROM o21 WHERE id = 1");
+    try expect("EXPLAIN (COSTS OFF) EXECUTE i21(3)", "Insert on o21");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) EXECUTE d21", "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Delete\",\"Relation Name\":\"o21\",\"Alias\":\"o21\"}}]");
+    try expect("EXPLAIN (COSTS OFF, FORMAT JSON) SELECT count(*) FROM o21", "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"o21\",\"Alias\":\"o21\"}]}}]");
+    try expect("SELECT * FROM o21 ORDER BY 1", "1;2");
+    // ANALYZE runs the write.
+    try run("EXPLAIN (ANALYZE, FORMAT JSON) DELETE FROM o21 WHERE id = 1");
+    try expect("SELECT * FROM o21", "2");
+    try run("INSERT INTO o21 VALUES (1)");
+    try run("DEALLOCATE i21");
+    try run("DEALLOCATE d21");
+    // A joined group that starts a wider group (join.sql).
+    try run("INSERT INTO o21 VALUES (3)");
+    try expect("SELECT t1.id, t2.id, t3.id, t5.id FROM o21 t1 LEFT JOIN (o21 t2 LEFT JOIN o21 t3 ON t2.id = t3.id) LEFT JOIN o21 t5 ON t2.id = t5.id + 1 ON t2.id = 2 ORDER BY 1", "1|2|2|1;2|2|2|1;3|2|2|1");
+    try run("DROP TABLE o21");
+}
+
+/// A window function's argument or ORDER BY read from an outer block
+/// (window.sql's run-condition cases).
+fn round21Windows() !void {
+    try run("CREATE TABLE e21 (empno int, salary int)");
+    try run("INSERT INTO e21 VALUES (1, 10), (2, 20), (3, 30)");
+    try expect("SELECT 1 FROM (SELECT ntile(e2.salary) OVER (PARTITION BY e1.empno) AS c FROM e21 e1, e21 e2 WHERE e1.empno = e2.empno) s WHERE s.c = 1", "1;1;1");
+    try expect("SELECT 1 FROM (SELECT ntile(s1.x) OVER () AS c FROM (SELECT (SELECT 1) AS x) AS s1) s WHERE s.c = 1", "1");
+    try expect("SELECT * FROM (SELECT empno, salary, count(random()) OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "3|30|1");
+    try expect("SELECT * FROM (SELECT empno, salary, count((SELECT 1)) OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "3|30|1");
+    try expect("SELECT count(*) FROM (SELECT empno, row_number() OVER (ORDER BY random()) c FROM e21) emp WHERE c < 3", "2");
+    inline for (.{ "random()", "(SELECT 1)" }) |argument| {
+        try expect("EXPLAIN (COSTS OFF) SELECT * FROM (SELECT empno, salary, count(" ++ argument ++ ") OVER (ORDER BY empno DESC) c FROM e21) emp WHERE c = 1", "Subquery Scan on emp;  Filter: (emp.c = 1);  ->  WindowAgg;        ->  Sort;              Sort Key: e21_1.empno DESC;              ->  Seq Scan on e21 e21_1");
+    }
+    try run("DROP TABLE e21");
+}
+
+/// Rules depend on the columns their queries read or set
+/// (returning.sql's DROP COLUMN ... CASCADE).
+fn round21RuleColumns() !void {
+    try run("CREATE TABLE f21 (f1 int, f2 text, f3 int DEFAULT 42, f4 int8 DEFAULT 99)");
+    try run("CREATE VIEW vo21 AS SELECT f1, f2 FROM f21");
+    try run("CREATE RULE vo21_i AS ON INSERT TO vo21 DO INSTEAD INSERT INTO f21 VALUES (new.*, 57)");
+    try run("CREATE VIEW j21 AS SELECT * FROM f21");
+    try run("CREATE RULE f21_d AS ON DELETE TO f21 DO INSTEAD UPDATE f21 SET f2 = f2 || ' (deleted)', f3 = -1 WHERE f1 = OLD.f1 RETURNING *");
+    try fails("ALTER TABLE f21 DROP COLUMN f3", "cannot drop column f3 of table f21 because other objects depend on it", null, "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("ALTER TABLE f21 DROP COLUMN f3 CASCADE");
+    try same(db.notice_record.text(.message), "drop cascades to 3 other objects");
+    try same(db.notice_record.text(.detail), "drop cascades to rule vo21_i on view vo21\ndrop cascades to view j21\ndrop cascades to rule f21_d on table f21");
+    try expect("SELECT count(*) FROM pg_rules WHERE rulename IN ('vo21_i', 'f21_d')", "0");
+    try run("INSERT INTO f21 VALUES (1, 'one')");
+    try expect("DELETE FROM f21 RETURNING *", "1|one|99");
+    try expect("SELECT * FROM vo21", "");
+    try run("DROP TABLE f21 CASCADE");
+    // The rule's own table: NEW / OLD in the qualification.
+    try run("CREATE TABLE q21 (a int, b int)");
+    try run("CREATE TABLE s21 (t text)");
+    try run("CREATE RULE q21_u AS ON UPDATE TO q21 WHERE new.b > 5 DO ALSO INSERT INTO s21 VALUES ('x')");
+    try fails("ALTER TABLE q21 ALTER COLUMN b TYPE int8", "cannot alter type of a column used by a view or rule", "rule q21_u on table q21 depends on column \"b\"", null);
+    try fails("ALTER TABLE q21 DROP COLUMN b", "cannot drop column b of table q21 because other objects depend on it", "rule q21_u on table q21 depends on column b of table q21", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("ALTER TABLE q21 DROP COLUMN a");
+    try run("UPDATE q21 SET b = 6");
+    try run("ALTER TABLE q21 DROP COLUMN b CASCADE");
+    try expect("SELECT count(*) FROM pg_rules WHERE rulename = 'q21_u'", "0");
+    try run("DROP TABLE q21, s21");
+}
+
+fn round21Catalog() !void {
+    // WITH queries are visible inside RETURNING's subqueries.
+    try run("CREATE TABLE r21 (a int, b text)");
+    try expect("WITH c AS (SELECT 7 AS n) INSERT INTO r21 VALUES (1, 'z') RETURNING b, (SELECT n FROM c)", "z|7");
+    try expect("WITH c AS (SELECT 7 AS n) UPDATE r21 SET b = 'y' RETURNING b, (SELECT max(n) FROM c)", "y|7");
+    try expect("WITH c AS (SELECT 7 AS n) DELETE FROM r21 RETURNING b, (SELECT n + a FROM c)", "y|8");
+    try run("DROP TABLE r21");
+    // kwlist.h through pg_get_keywords().
+    try expect("SELECT count(*) FROM pg_get_keywords()", "494");
+    try expect("SELECT * FROM pg_get_keywords() WHERE word IN ('abort', 'as', 'between', 'select') ORDER BY 1", "abort|U|t|unreserved|can be bare label;as|R|f|reserved|requires AS;between|C|t|unreserved (cannot be function or type name)|can be bare label;select|R|t|reserved|can be bare label");
+    // index_constraint_create: a key made on its own stays connoinherit when
+    // the parent's key adopts it; one made for the parent's is not.
+    try run("CREATE TABLE k21 (i int) PARTITION BY HASH (i)");
+    try run("CREATE TABLE k21a PARTITION OF k21 FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("CREATE TABLE k21b PARTITION OF k21 FOR VALUES WITH (MODULUS 2, REMAINDER 1)");
+    try run("ALTER TABLE k21a ADD PRIMARY KEY (i)");
+    try run("ALTER TABLE k21 ADD PRIMARY KEY (i)");
+    try expect("SELECT conname, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'p' AND conname LIKE 'k21%' ORDER BY 1", "k21_pkey|t|0|t;k21a_pkey|f|1|t;k21b_pkey|f|1|f");
+    try run("DROP TABLE k21");
+    // An inlined set-returning function's result type error.
+    try run("CREATE FUNCTION s21(anyarray) RETURNS SETOF record AS $$ SELECT i AS \"index\", $1[i] AS \"value\" FROM generate_subscripts($1, 1) i $$ LANGUAGE sql IMMUTABLE");
+    try expect("SELECT * FROM s21(ARRAY['one', 'two']) AS t(f1 int, f2 text)", "1|one;2|two");
+    try fails("SELECT * FROM s21(ARRAY['one', 'two']) AS t(f1 point, f2 text)", "return type mismatch in function declared to return record", "Final statement returns integer instead of point at column 1.", null);
+    try same(db.messages.text(.context), "SQL function \"s21\" during inlining");
+    try run("DROP FUNCTION s21(anyarray)");
+    // REINDEX SCHEMA of the session's own temporary schema.
+    try fails("REINDEX SCHEMA nope21", "schema \"nope21\" does not exist", null, null);
+}
+
+/// Regression round 21 (views lane): expectations from PostgreSQL 18.7's
+/// rules, with, create_view, subselect, domain, polymorphism and rowtypes
+/// expected files.
+fn round21Rules() !void {
+    // rules.sql: a SELECT action's rows are the statement's.
+    try run("create table r21_base (f1 int, f2 int)");
+    try run("insert into r21_base values (1,2), (11,12)");
+    try run("create rule r1 as on update to r21_base do instead select * from r21_base where f1 = 1 for update");
+    try expect("update r21_base set f2 = f2 + 1", "1|2");
+    try expect("select f1, f2 from r21_base order by 1", "1|2;11|12");
+    try run("create or replace rule r1 as on update to r21_base do instead select * from r21_base where f1 = 11 for update of r21_base");
+    try expect("update r21_base set f2 = f2 + 1", "11|12");
+    try failsAt("create or replace rule r1 as on update to r21_base do instead select * from r21_base where f1 = 11 for update of old", "relation \"old\" in FOR UPDATE clause not found in FROM clause", 114);
+    // No row changed: no result rows, but the action's columns.
+    try expect("update r21_base set f2 = 0 where f1 = 99", "");
+    try run("drop table r21_base");
+
+    // rules.sql rules_src r2: VALUES over OLD and NEW, after the update.
+    try run("create table r21_src (f1 int, f2 int default 0)");
+    try run("insert into r21_src values (1, 30), (11, 130)");
+    try run("create rule r2 as on update to r21_src do also values (old.*, 'old'), (new.*, 'new')");
+    var result: DB.Result = .{};
+    try db.execute("update r21_src set f2 = f2 / 10", &result);
+    try check(result.row_count == 4 and result.column_count == 3);
+    try expect("select f1, f2 from r21_src order by 1", "1|3;11|13");
+    try expect("select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r2'", "CREATE RULE r2 AS\n    ON UPDATE TO public.r21_src DO  VALUES (old.f1,old.f2,'old'::text), (new.f1,new.f2,'new'::text);");
+    try run("drop rule r2 on r21_src");
+    // Several actions, a DELETE among them, print one by one.
+    try run("create table r21_log (f1 int, tag text)");
+    try run("create rule r3 as on delete to r21_src do also (delete from r21_log l where l.f1 = old.f1; insert into r21_log values (old.f1, 'gone'))");
+    try expect("select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r3'", "CREATE RULE r3 AS\n    ON DELETE TO public.r21_src DO ( DELETE FROM r21_log AS l\n  WHERE (l.f1 = old.f1);\n INSERT INTO r21_log (f1, tag)\n  VALUES (old.f1, 'gone'::text);\n);");
+    try run("delete from r21_src where f1 = 1");
+    try expect("select * from r21_log", "1|gone");
+    try run("drop table r21_src");
+    try run("drop table r21_log");
+
+    // with.sql bug6051: the SELECT action runs once per inserted row.
+    try run("create table r21_b2 (i int)");
+    try run("insert into r21_b2 values (1), (2), (3)");
+    try run("create table r21_b3 (a int)");
+    try run("insert into r21_b3 values (11), (12), (13)");
+    try run("create rule b3_ins as on insert to r21_b3 do instead select i from r21_b2");
+    // Without ORDER BY the order is the join's: PostgreSQL's plan has r21_b2
+    // outside (1 1 1 2 2 2 3 3 3), so only the rows are asserted.
+    result = .{};
+    try db.execute("with t1 as (delete from r21_b3 returning *) insert into r21_b3 select * from t1", &result);
+    var times: [4]usize = @splat(0);
+    for (try render(&result)) |c| if (c != ';') {
+        times[c - '0'] += 1;
+    };
+    try check(result.row_count == 9 and times[1] == 3 and times[2] == 3 and times[3] == 3);
+    try expect("select * from r21_b3", "");
+    try run("drop table r21_b3");
+    try run("drop table r21_b2");
+
+    // with.sql id_alw: a data-modifying WITH in the action runs once.
+    try run("create table r21_w1 (i int generated always as identity)");
+    try run("create table r21_w2 (i int generated always as identity)");
+    try run("create view r21_w2v as select * from r21_w2");
+    try run("create table r21_w3 (i int generated always as identity)");
+    try run("create rule w3_ins as on insert to r21_w3 do instead with t1 as (insert into r21_w1 default values returning i) insert into r21_w2v default values returning i");
+    try run("create view r21_w3v as select * from r21_w3");
+    try run("create table r21_w4 (i int generated always as identity)");
+    try expect("with t4 as (insert into r21_w4 default values returning i) insert into r21_w3v default values returning i", "1");
+    try expect("select (select count(*) from r21_w1), (select count(*) from r21_w2), (select count(*) from r21_w3), (select count(*) from r21_w4)", "1|1|0|1");
+    try run("drop view r21_w3v");
+    try run("drop table r21_w3");
+    try run("drop view r21_w2v");
+    for ([_][]const u8{ "drop table r21_w1", "drop table r21_w2", "drop table r21_w4" }) |source| try run(source);
+
+    // The same over temporary tables and views, as with.sql has it.
+    try run("create temp table r21_t1 (i int generated always as identity)");
+    try run("create temp table r21_t2 (i int generated always as identity)");
+    try run("create temp view r21_t2v as select * from r21_t2");
+    try run("create temp table r21_t3 (i int generated always as identity)");
+    try run("create rule t3_ins as on insert to r21_t3 do instead with t1 as (insert into r21_t1 default values returning i) insert into r21_t2v default values returning i");
+    try run("create temp view r21_t3v as select * from r21_t3");
+    try expect("with t4 as (insert into r21_t1 default values returning i) insert into r21_t3v default values returning i", "1");
+    try expect("select (select count(*) from r21_t1), (select count(*) from r21_t2), (select count(*) from r21_t3)", "2|1|0");
+    try run("drop view r21_t3v");
+    try run("drop table r21_t3");
+    try run("drop view r21_t2v");
+    try run("drop table r21_t2");
+    try run("drop table r21_t1");
+
+    // An automatically updatable temporary view writes the temporary table,
+    // not a permanent one of the same name; the names in its WHERE too.
+    try run("create table r21_p (a int, b text)");
+    try run("create table r21_keep (a int)");
+    try run("insert into r21_p values (1, 'perm')");
+    try run("create view r21_pv as select * from public.r21_p");
+    try run("create temp table r21_p (a int, b text)");
+    try run("create temp table r21_keep (a int)");
+    try run("insert into r21_keep values (1), (2)");
+    try run("create temp view r21_tv as select a, b from r21_p where a in (select a from r21_keep) with check option");
+    try expect("insert into r21_tv values (1, 'one'), (2, 'two') returning a, b", "1|one;2|two");
+    try fails("insert into r21_tv values (3, 'three')", "new row violates check option for view \"r21_tv\"", null, null);
+    try expect("update r21_tv set b = b || '!' where a = 2 returning a, b", "2|two!");
+    try expect("delete from r21_tv where a = 1 returning a", "1");
+    try expect("merge into r21_tv v using (values (2, 'm')) s(a, b) on v.a = s.a when matched then update set b = s.b returning v.a, v.b", "2|m");
+    try expect("update r21_pv set b = 'p2' returning a, b", "1|p2");
+    try expect("select a, b from pg_temp.r21_p", "2|m");
+    try expect("select a, b from public.r21_p", "1|p2");
+    try run("drop view r21_tv");
+    try run("drop view r21_pv");
+    for ([_][]const u8{ "drop table pg_temp.r21_p", "drop table pg_temp.r21_keep", "drop table public.r21_p", "drop table public.r21_keep" }) |source| try run(source);
+
+    // with.sql: the row the WITH entry wrote is not updated again.
+    try run("create table r21_z (k int primary key, v text)");
+    try run("insert into r21_z values (1, 'one'), (2, 'two')");
+    try expect("with simpletup as (select 2 k, 'Green' v), upsert_cte as (insert into r21_z values (2, 'Blue') on conflict (k) do update set (k, v) = (select k, v from simpletup where simpletup.k = r21_z.k) returning k, v) insert into r21_z values (2, 'Red') on conflict (k) do update set (k, v) = (select k, v from upsert_cte where upsert_cte.k = r21_z.k) returning k, v", "");
+    // The entry's own RETURNING rows are not the statement's.
+    try expect("with u as (update r21_z set v = 'entry' where k = 2 returning k) insert into r21_z values (1, 'x') on conflict (k) do update set v = 'main' where false returning k, v", "");
+    try expect("with u as (update r21_z set v = 'e2' where k = 2 returning k) update r21_z set v = 'm1' where k = 1 returning k, v", "1|m1");
+    try expect("select * from r21_z order by k", "1|m1;2|e2");
+    try run("drop table r21_z");
+    // with.sql: a WITH list before a data-modifying statement in WITH.
+    try run("create table r21_g (f int)");
+    try failsAt("with recursive x(n) as (with sub_cte as (select * from x) delete from r21_g returning f) select * from x", "recursive query \"x\" must not contain data-modifying statements", 16);
+    try run("drop table r21_g");
+}
+
+fn viewText(name: []const u8, wanted: []const u8) !void {
+    var source: [128]u8 = undefined;
+    try expect(try std.fmt.bufPrint(&source, "select pg_get_viewdef('{s}', true)", .{name}), wanted);
+}
+
+fn round21Deparse() !void {
+    // create_view.sql tt2 .. tt6: alias lists follow ADD and DROP COLUMN.
+    try run("create table r21_2 (a int, b int, c int)");
+    try run("create table r21_3 (ax int8, b int2, c numeric)");
+    try run("create view r21_v1a as select * from (r21_2 join r21_3 using (b,c)) j");
+    try run("alter table r21_2 add column d int");
+    try run("alter table r21_2 add column e int");
+    try viewText("r21_v1a", " SELECT j.b,\n    j.c,\n    j.a,\n    j.ax\n   FROM (r21_2\n     JOIN r21_3 USING (b, c)) j;");
+    try run("alter table r21_2 drop column d");
+    try expect("select count(*) from r21_v1a", "0");
+    try fails("alter table r21_2 drop column a", "cannot drop column a of table r21_2 because other objects depend on it", "view r21_v1a depends on column a of table r21_2", "Use DROP ... CASCADE to drop the dependent objects too.");
+    try run("drop view r21_v1a");
+    try run("drop table r21_2");
+    try run("drop table r21_3");
+
+    try run("create table r21_5 (a int, b int)");
+    try run("create table r21_6 (c int, d int)");
+    try run("insert into r21_5 values (1, 2)");
+    try run("insert into r21_6 values (3, 4)");
+    try run("create view r21_vv1 as select * from (r21_5 cross join r21_6) j(aa,bb,cc,dd)");
+    try viewText("r21_vv1", " SELECT j.aa,\n    j.bb,\n    j.cc,\n    j.dd\n   FROM (r21_5\n     CROSS JOIN r21_6) j(aa, bb, cc, dd);");
+    try run("alter table r21_5 add column c int");
+    try viewText("r21_vv1", " SELECT j.aa,\n    j.bb,\n    j.cc,\n    j.dd\n   FROM (r21_5\n     CROSS JOIN r21_6) j(aa, bb, c, cc, dd);");
+    try run("alter table r21_5 add column cc int");
+    try viewText("r21_vv1", " SELECT j.aa,\n    j.bb,\n    j.cc,\n    j.dd\n   FROM (r21_5\n     CROSS JOIN r21_6) j(aa, bb, c, cc_1, cc, dd);");
+    try expect("select * from r21_vv1", "1|2|3|4");
+    try run("alter table r21_5 drop column c");
+    try viewText("r21_vv1", " SELECT j.aa,\n    j.bb,\n    j.cc,\n    j.dd\n   FROM (r21_5\n     CROSS JOIN r21_6) j(aa, bb, cc_1, cc, dd);");
+    try expect("select * from r21_vv1", "1|2|3|4");
+    try run("drop view r21_vv1");
+    try run("drop table r21_5");
+    try run("drop table r21_6");
+
+    // create_view.sql vv6: an added column takes a USING name.
+    try run("create table r21_11 (x int, y int)");
+    try run("create table r21_12 (x int, z int)");
+    try run("create table r21_13 (z int, q int)");
+    try run("create view r21_vv6 as select x,y,z,q from (r21_11 join r21_12 using(x)) join r21_13 using(z)");
+    try run("alter table r21_11 add column z int");
+    try viewText("r21_vv6", " SELECT r21_11.x,\n    r21_11.y,\n    r21_12.z,\n    r21_13.q\n   FROM r21_11 r21_11(x, y, z_1)\n     JOIN r21_12 USING (x)\n     JOIN r21_13 USING (z);");
+    try run("drop view r21_vv6");
+    for ([_][]const u8{ "drop table r21_11", "drop table r21_12", "drop table r21_13" }) |source| try run(source);
+
+    // subselect.sql: subqueries without an alias, and FOR UPDATE OF.
+    try run("create table r21_i4 (f1 int)");
+    try run("create table r21_i8 (q1 int8, q2 int8)");
+    try run("insert into r21_i8 values (123, 456)");
+    try run("create view r21_un as select * from (select * from (select abs(f1) as a1 from r21_i4)), (select * from r21_i8) where a1 < 10 and q1 > a1 order by q1, q2");
+    try viewText("r21_un", " SELECT unnamed_subquery.a1,\n    unnamed_subquery_1.q1,\n    unnamed_subquery_1.q2\n   FROM ( SELECT unnamed_subquery_2.a1\n           FROM ( SELECT abs(r21_i4.f1) AS a1\n                   FROM r21_i4) unnamed_subquery_2) unnamed_subquery,\n    ( SELECT r21_i8.q1,\n            r21_i8.q2\n           FROM r21_i8) unnamed_subquery_1\n  WHERE unnamed_subquery.a1 < 10 AND unnamed_subquery_1.q1 > unnamed_subquery.a1\n  ORDER BY unnamed_subquery_1.q1, unnamed_subquery_1.q2;");
+    try run("drop view r21_un");
+    try run("create view r21_un as select * from (select * from r21_i4), r21_i8 as unnamed_subquery where f1 = q1 for update of unnamed_subquery");
+    try viewText("r21_un", " SELECT unnamed_subquery.f1,\n    unnamed_subquery_1.q1,\n    unnamed_subquery_1.q2\n   FROM ( SELECT r21_i4.f1\n           FROM r21_i4) unnamed_subquery,\n    r21_i8 unnamed_subquery_1\n  WHERE unnamed_subquery.f1 = unnamed_subquery_1.q1\n FOR UPDATE OF unnamed_subquery_1;");
+    try run("drop view r21_un");
+
+    // polymorphism.sql dfview: named arguments.
+    try run("create function r21_d(a anyelement, b anyelement, flag bool) returns anyelement as 'select case when $3 then $1 else $2 end' language sql");
+    try run("create view r21_df as select q1, q2, r21_d(q1,q2, flag := q1>q2) as c3, r21_d(q1, flag := q1<q2, b := q2) as c4 from r21_i8");
+    try expect("select * from r21_df", "123|456|456|123");
+    try viewText("r21_df", " SELECT q1,\n    q2,\n    r21_d(q1, q2, flag => q1 > q2) AS c3,\n    r21_d(q1, flag => q1 < q2, b => q2) AS c4\n   FROM r21_i8;");
+    try run("drop view r21_df");
+    try run("drop function r21_d(anyelement, anyelement, bool)");
+
+    // create_view.sql tt15v, tt16v and updlog.
+    try run("create type r21_nested as (x r21_i8)");
+    try run("create view r21_15 as select row(i)::r21_nested from r21_i8 i");
+    try viewText("r21_15", " SELECT ROW(i.*::r21_i8)::r21_nested AS \"row\"\n   FROM r21_i8 i;");
+    try run("create view r21_16 as select * from r21_i8 i, lateral(values(i)) ss");
+    try viewText("r21_16", " SELECT i.q1,\n    i.q2,\n    ss.column1\n   FROM r21_i8 i,\n    LATERAL ( VALUES (i.*::r21_i8)) ss;");
+    try run("drop view r21_16");
+    try run("create table r21_15_log (o r21_15, n r21_15, incr bool)");
+    try run("create rule updlog as on update to r21_15 do also insert into r21_15_log values (old, new, row(old,old) < row(new,new))");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename = 'updlog'", "CREATE RULE updlog AS\n    ON UPDATE TO r21_15 DO  INSERT INTO r21_15_log (o, n, incr)\n  VALUES (old.*::r21_15, new.*::r21_15, (ROW(old.*::r21_15, old.*::r21_15) < ROW(new.*::r21_15, new.*::r21_15)));");
+    try run("drop table r21_15_log");
+    try run("drop view r21_15");
+    try run("drop type r21_nested");
+    try run("drop table r21_i4");
+    try run("drop table r21_i8");
+    // rowtypes.sql composite_v.
+    try run("create view r21_cv as with cte(c) as materialized (select row(1, 2)), cte2(c) as (select * from cte) select 1 as one from cte2 as t where (select * from (select c as c1) s where (select (c1).f1 > 0)) is not null");
+    try viewText("r21_cv", " WITH cte(c) AS MATERIALIZED (\n         SELECT ROW(1, 2) AS \"row\"\n        ), cte2(c) AS (\n         SELECT cte.c\n           FROM cte\n        )\n SELECT 1 AS one\n   FROM cte2 t\n  WHERE (( SELECT s.c1\n           FROM ( SELECT t.c AS c1) s\n          WHERE ( SELECT (s.c1).f1 > 0))) IS NOT NULL;");
+    try run("drop view r21_cv");
+
+    // domain.sql: fields of a composite, a domain over one and an array.
+    try run("create type r21_comp as (r float8, i float8)");
+    try run("create domain r21_dcomp as r21_comp check ((value).r <= (value).i)");
+    try run("create table r21_dt (d1 r21_dcomp)");
+    try run("create rule silly as on delete to r21_dt do instead update r21_dt set d1.r = (d1).r - 1, d1.i = (d1).i + 1 where (d1).i > 0");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename = 'silly'", "CREATE RULE silly AS\n    ON DELETE TO r21_dt DO INSTEAD  UPDATE r21_dt SET d1.r = (r21_dt.d1).r - 1::double precision, d1.i = (r21_dt.d1).i + 1::double precision\n  WHERE (r21_dt.d1).i > 0::double precision;");
+    try run("drop table r21_dt");
+    try run("drop domain r21_dcomp");
+    try run("create domain r21_dcomps as r21_comp[] check (value[1].r <= value[1].i)");
+    try run("create table r21_dt (d1 r21_dcomps)");
+    try run("create rule silly as on delete to r21_dt do instead update r21_dt set d1[1].r = d1[1].r - 1, d1[1].i = d1[1].i + 1 where d1[1].i > 0");
+    try expect("select pg_get_ruledef(oid, true) from pg_rewrite where rulename = 'silly'", "CREATE RULE silly AS\n    ON DELETE TO r21_dt DO INSTEAD  UPDATE r21_dt SET d1[1].r = r21_dt.d1[1].r - 1::double precision, d1[1].i = r21_dt.d1[1].i + 1::double precision\n  WHERE r21_dt.d1[1].i > 0::double precision;");
+    try run("drop table r21_dt");
+    try run("drop domain r21_dcomps");
+    try run("drop type r21_comp");
+
+    // simple_quote_literal: a backslash doubles only with
+    // standard_conforming_strings off; a rewritten view keeps its value.
+    try run("create table r21_bs (a int)");
+    try run("insert into r21_bs values (1)");
+    try run("create view r21_bsv as select a, 'x\\y' as t from r21_bs");
+    try viewText("r21_bsv", " SELECT a,\n    'x\\y'::text AS t\n   FROM r21_bs;");
+    try run("alter table r21_bs rename column a to b");
+    try expect("select * from r21_bsv", "1|x\\y");
+    try run("drop view r21_bsv");
+    try run("drop table r21_bs");
+
+    // create_view.sql tt20v and tt201v.
+    try run("create view r21_20 as select * from coalesce(1,2) as c, collation for ('x'::text) col, current_date as d, localtimestamp(3) as t, cast(1+2 as int4) as i4, cast(1+2 as int8) as i8, cast('foo' is normalized as boolean) as isn");
+    try viewText("r21_20", " SELECT c.c,\n    col.col,\n    d.d,\n    t.t,\n    i4.i4,\n    i8.i8,\n    isn.isn\n   FROM COALESCE(1, 2) c(c),\n    COLLATION FOR ('x'::text) col(col),\n    CURRENT_DATE d(d),\n    LOCALTIMESTAMP(3) t(t),\n    CAST(1 + 2 AS integer) i4(i4),\n    CAST((1 + 2)::bigint AS bigint) i8(i8),\n    CAST(('foo'::text IS NORMALIZED) AS boolean) isn(isn);");
+    try run("drop view r21_20");
+    try run("create view r21_201 as select extract(day from now()) as extr, (now(), '1 day'::interval) overlaps (current_timestamp(2), '1 day'::interval) as o, " ++
+        "'foo' is normalized isn, 'foo' is nfkc normalized isnn, normalize('foo') as n, normalize('foo', nfkd) as nfkd");
+    try viewText("r21_201", " SELECT EXTRACT(day FROM now()) AS extr,\n    ((now(), '1 day'::interval) OVERLAPS (CURRENT_TIMESTAMP(2), '1 day'::interval)) AS o,\n    ('foo'::text IS NORMALIZED) AS isn,\n    ('foo'::text IS NFKC NORMALIZED) AS isnn,\n" ++
+        "    NORMALIZE('foo'::text) AS n,\n    NORMALIZE('foo'::text, NFKD) AS nfkd;");
+    try run("drop view r21_201");
+    try run("create view r21_201 as select overlay('foo' placing 'bar' from 2) as ovl, " ++
+        "overlay('foo' placing 'bar' from 2 for 3) as ovl2, position('foo' in 'foobar') as p, substring('foo' from 2 for 3) as s");
+    try viewText("r21_201", " SELECT OVERLAY('foo'::text PLACING 'bar'::text FROM 2) AS ovl,\n    OVERLAY('foo'::text PLACING 'bar'::text FROM 2 FOR 3) AS ovl2,\n    POSITION(('foo'::text) IN ('foobar'::text)) AS p,\n    SUBSTRING('foo'::text FROM 2 FOR 3) AS s;");
+    try run("drop view r21_201");
+    try run("create view r21_201 as select substring('foo' similar 'f' escape '#') as ss, substring('foo' from 'oo') as ssf, trim(' ' from ' foo ') as bt, trim(leading ' ' from ' foo ') as lt, trim(trailing ' foo ') as rt, " ++
+        "trim(E'\\\\000'::bytea from E'\\\\000Tom\\\\000'::bytea) as btb");
+    try viewText("r21_201", " SELECT SUBSTRING('foo'::text SIMILAR 'f'::text ESCAPE '#'::text) AS ss,\n    \"substring\"('foo'::text, 'oo'::text) AS ssf,\n    TRIM(BOTH ' '::text FROM ' foo '::text) AS bt,\n    TRIM(LEADING ' '::text FROM ' foo '::text) AS lt,\n    TRIM(TRAILING FROM ' foo '::text) AS rt,\n" ++
+        "    TRIM(BOTH '\\x00'::bytea FROM '\\x00546f6d00'::bytea) AS btb;");
+    try run("drop view r21_201");
+    try run("create view r21_201 as select (select * from CURRENT_DATE) as cd2, (select * from CURRENT_TIME (1)) as ct4, (select * from USER) as us2");
+    try viewText("r21_201", " SELECT ( SELECT \"current_date\".\"current_date\"\n           FROM CURRENT_DATE \"current_date\"(\"current_date\")) AS cd2,\n    ( SELECT \"current_time\".\"current_time\"\n           FROM CURRENT_TIME(1) \"current_time\"(\"current_time\")) AS ct4,\n    ( SELECT \"user\".\"user\"\n           FROM USER \"user\"(\"user\")) AS us2;");
+    try run("drop view r21_201");
+}
+
 pub fn main() !void {
+    try round21Rules();
+    try round21Deparse();
     try round20Views();
     try round19RuleReturning();
     try round18InsteadReturning();
@@ -1403,5 +1838,10 @@ pub fn main() !void {
     try mergePartialTriggers();
     try round17Views();
     try round18Views();
+    try round21Arbiters();
+    try round21Explain();
+    try round21Windows();
+    try round21RuleColumns();
+    try round21Catalog();
     std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

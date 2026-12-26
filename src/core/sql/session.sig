@@ -88,9 +88,8 @@ pub fn Sessions(comptime config: types.Config) type {
         /// A search_path's shape: whether it lists only "$user", public,
         /// pg_catalog and pg_temp (the resolution detached reads
         /// implement, ddl-dml wave 4), whether public is on it, and its
-        /// first schema after "$user" and pg_temp (current_schema of a
-        /// detached read; the session's temporary schema and a "$user"
-        /// schema keep the serialized path).
+        /// first schema after "$user" (current_schema of a detached read;
+        /// none when pg_temp or a user schema comes first).
         pub const PathClass = packed struct(u8) {
             simple: bool = true,
             public_on_path: bool = true,
@@ -112,7 +111,9 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (!first_seen and (public or catalog_schema)) {
                         first_seen = true;
                         out.first = if (public) .public else .pg_catalog;
-                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user") and !types.same(item, "pg_temp")) {
+                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user")) {
+                        // pg_temp first: current_schema() makes the session's
+                        // temporary schema, which a detached read cannot.
                         first_seen = true;
                     }
                     rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
@@ -720,6 +721,27 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Entries of the rowid pool `cursor` holds.
             fn rowidCount(cursor: *const Cursor) usize {
                 return if (cursor.carried == 0) cursor.count else (cursor.count + 1) * cursor.carried;
+            }
+
+            /// Takes `count` rows from row `first` (0-based) out of a
+            /// cursor that names one base row per row, and out of the pool.
+            pub fn removeRows(self: *Cursors, index: usize, first: usize, count: usize) void {
+                const cursor = &self.slots[index];
+                if (count == 0 or cursor.carried != 0) return;
+                const base = cursor.base;
+                const cell_base = cursor.cell_base;
+                const id_at = base + first;
+                const cell_at = cell_base + first * cursor.column_count;
+                const cells = count * cursor.column_count;
+                std.mem.copyForwards(u64, self.rowids[id_at .. self.used_rows - count], self.rowids[id_at + count .. self.used_rows]);
+                std.mem.copyForwards(V.Cell, self.cells[cell_at .. self.used_cells - cells], self.cells[cell_at + cells .. self.used_cells]);
+                self.used_rows -= count;
+                self.used_cells -= cells;
+                cursor.count -= count;
+                for (self.slots[0..self.slot_end], 0..) |*other, position| if (other.used and position != index) {
+                    if (other.base > base) other.base -= count;
+                    if (cells != 0 and other.cell_base > cell_base) other.cell_base -= cells;
+                };
             }
 
             /// Releases a cursor and compacts the shared row pool.

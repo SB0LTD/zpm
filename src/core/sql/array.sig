@@ -387,9 +387,23 @@ pub fn Arrays(comptime V: type) type {
             return put(out, bytes);
         }
 
+        /// The length before a text-like payload: u16, or for 65535 bytes
+        /// and more the marker 0xffff and a u32 (one form per length, so
+        /// equal values keep equal bytes). Records use it too.
+        pub fn putLength(out: *Out, len: usize) Error!void {
+            if (len < 0xffff) return putInt(out, u16, @intCast(len));
+            if (len > 0xffffffff) return error.ProgramLimitExceeded;
+            try putInt(out, u16, 0xffff);
+            try putInt(out, u32, @intCast(len));
+        }
+
+        pub fn takeLength(bytes: []const u8, at: *usize) usize {
+            const len = getInt(u16, bytes, at);
+            return if (len == 0xffff) getInt(u32, bytes, at) else len;
+        }
+
         fn putText(out: *Out, bytes: []const u8) Error!void {
-            if (bytes.len > 0xffff) return error.TextCapacity;
-            try putInt(out, u16, @intCast(bytes.len));
+            try putLength(out, bytes.len);
             try put(out, bytes);
         }
 
@@ -479,7 +493,7 @@ pub fn Arrays(comptime V: type) type {
         }
 
         fn takeText(bytes: []const u8, at: *usize) Text {
-            const len = getInt(u16, bytes, at);
+            const len = takeLength(bytes, at);
             const text = Text.fromValueBytes(bytes[at.*..][0..len]);
             at.* += len;
             return text;
@@ -599,7 +613,7 @@ pub fn Arrays(comptime V: type) type {
                 at += 1;
                 var item: ?[]const u8 = null;
                 if (flag == 1) {
-                    const len = getInt(u16, bytes, &at);
+                    const len = takeLength(bytes, &at);
                     item = bytes[at..][0..len];
                     at += len;
                 } else if (flag != 0) {

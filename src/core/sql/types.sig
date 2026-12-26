@@ -1527,9 +1527,37 @@ pub const NominalColumnType = struct {
     representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary } = .scalar,
 };
 
+/// A column of a reg type (an OID whose typmod names the type), int2vector
+/// or oidvector: the typmod is ast.sig's marker.
+pub fn markedColumn(data_type: DataType, typmod: i32) bool {
+    const ast = @import("ast.sig");
+    if (data_type == .oid) return ast.regKind(typmod) != .none;
+    if (data_type == comptime arrayData(.smallint).?) return typmod == ast.int2vector_typmod;
+    if (data_type == comptime arrayData(.oid).?) return typmod == ast.oidvector_typmod;
+    return false;
+}
+
+/// The pg_type OID a marked column shows (0 for any other column).
+pub fn markedTypeOid(data_type: DataType, typmod: i32) u32 {
+    if (typmod >= -1 or !markedColumn(data_type, typmod)) return 0;
+    const ast = @import("ast.sig");
+    return switch (typmod) {
+        ast.int2vector_typmod => 22,
+        ast.oidvector_typmod => 30,
+        else => ast.regOid(ast.regKind(typmod)),
+    };
+}
+
+/// The pg_type OID of a column's type, built-in or marked.
+pub fn columnTypeOid(data_type: DataType, typmod: i32) u32 {
+    const marked = markedTypeOid(data_type, typmod);
+    return if (marked != 0) marked else typeOid(data_type);
+}
+
 /// The durable typmod constraints shared by table and composite definitions.
 /// An array's typmod belongs to its element type.
 pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32) bool {
+    if (typmod < -1 and markedColumn(data_type, typmod)) return true;
     return switch (elementData(data_type) orelse data_type) {
         .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
         .numeric => typmod == -1 or blk: {
@@ -2056,11 +2084,13 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     drop_database, drop_access_method, create_access_method,
     // Round 6 (catalog lane).
     alter_foreign_data_wrapper, alter_server, alter_publication, create_user_mapping, alter_user_mapping, drop_user_mapping,
-    create_subscription, alter_subscription, drop_subscription,
+    create_subscription, alter_subscription, drop_subscription, create_transform, drop_transform,
     // Round 11 (deps lane).
     drop_foreign_table,
     // Round 15 (security lane).
-    load };
+    load,
+    // Round 21 (values lane).
+    create_foreign_table };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -2200,6 +2230,59 @@ pub fn Values(comptime config: Config) type {
                 },
             }
             return out;
+        }
+
+        /// Slides the out-of-line values of `groups` that lie in `values` at
+        /// or above `low` down to `low`, in address order, and leaves
+        /// `values.used` at their end: whatever else was above `low` is
+        /// free. Values that share or overlap bytes keep sharing them.
+        pub fn settle(values: *ValueBytes, low: usize, limit: usize, groups: []const []Cell) Error!void {
+            var end = low;
+            if (values.bytes.len != 0) {
+                const base = @intFromPtr(values.bytes.ptr);
+                const last = base + limit;
+                var from = base + low;
+                while (true) {
+                    // The next value, and every one that overlaps its bytes.
+                    var start = last;
+                    for (groups) |cells| for (cells) |*cell| if (outOfLine(cell)) |bytes| {
+                        const at = @intFromPtr(bytes.ptr);
+                        if (at >= from and at < start) start = at;
+                    };
+                    if (start == last) break;
+                    var stop = start;
+                    var grew = true;
+                    while (grew) {
+                        grew = false;
+                        for (groups) |cells| for (cells) |*cell| if (outOfLine(cell)) |bytes| {
+                            const at = @intFromPtr(bytes.ptr);
+                            if (at < start or (at >= stop and at != start) or at + bytes.len <= stop) continue;
+                            stop = at + bytes.len;
+                            grew = true;
+                        };
+                    }
+                    const length = stop - start;
+                    if (length > values.bytes.len - end) return error.WorkspaceCapacity;
+                    const to = values.bytes.ptr + end;
+                    const source: [*]const u8 = @ptrFromInt(start);
+                    if (@intFromPtr(to) != start) {
+                        std.mem.copyForwards(u8, to[0..length], source[0..length]);
+                        for (groups) |cells| for (cells) |*cell| if (outOfLineAt(cell)) |span| {
+                            if (span.at < start or span.at >= stop) continue;
+                            cell.* = relocated(cell, (to + (span.at - start))[0..span.len]);
+                        };
+                    }
+                    end += length;
+                    from = stop;
+                }
+            }
+            values.used = end;
+        }
+
+        /// Where an out-of-line value's bytes are.
+        fn outOfLineAt(value: *const Cell) ?struct { at: usize, len: usize } {
+            const bytes = outOfLine(value) orelse return null;
+            return .{ .at = @intFromPtr(bytes.ptr), .len = bytes.len };
         }
 
         /// Kinds a table stores out of line (value tag 51 carries them;

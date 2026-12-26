@@ -637,7 +637,7 @@ pub fn Catalog(comptime config: types.Config) type {
             function_oid: u32 = 0,
             tgtype: u8 = 0,
             /// UPDATE OF column indexes (empty: every UPDATE).
-            column_count: usize = 0,
+            column_count: u16 = 0,
             columns: [config.columns]types.ColumnNumber(config) = @splat(0),
             when: Text = .{},
             nargs: usize = 0,
@@ -668,7 +668,12 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Whether the trigger fires under session_replication_role
             /// `replica` (false: origin / local).
             pub fn fires(self: *const Trigger, replica: bool) bool {
-                return switch (self.enabled) {
+                return firesAs(self.enabled, replica);
+            }
+
+            /// fires() of tgenabled `enabled`.
+            pub fn firesAs(enabled: u8, replica: bool) bool {
+                return switch (enabled) {
                     'D' => false,
                     'R' => replica,
                     'A' => true,

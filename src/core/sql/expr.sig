@@ -1593,6 +1593,15 @@ pub fn Eval(comptime config: types.Config) type {
             } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
         }
 
+        /// An array of an array domain: every element's text read and
+        /// printed as the domain's array type (the binder's nestedWord).
+        noinline fn nestedArray(ctx: *const Context, n: *const ast.Node, cell: *const V.Cell) Error!V.Cell {
+            if (n.nominal == 0) return cell.*;
+            const base: ast.Type = @enumFromInt(n.integer >> 32);
+            const typmod: i32 = @bitCast(@as(u32, @truncate(@as(u64, @bitCast(n.integer)))));
+            return Io.ArrayText.nested(cell.array.slice(), base, typmod, ctx.session);
+        }
+
         /// The CHECK of information_schema's own domains (setInformationDomain
         /// in the binder): cardinal_number's VALUE >= 0 and yes_or_no's
         /// VALUE IN ('YES', 'NO'); an array checks each element.
@@ -3422,6 +3431,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .catalog_tableoid => {
                     // A single-table row (columnRef) or a joined tuple.
                     const owner = columnOwner(ctx, n);
+                    // A generated column's row is the one being written.
                     const present = (owner.row != null and n.relation == 0) or owner.tuple[n.relation] != null;
                     if (present and n.level == 0 and n.relation == 1 and ctx.old_tableoid != 0) return .{ .integer = ctx.old_tableoid };
                     if (present and n.level == 0 and ctx.row_tableoid != 0) return .{ .integer = ctx.row_tableoid };
@@ -3545,6 +3555,7 @@ pub fn Eval(comptime config: types.Config) type {
                     } else if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
                         @import("array.sig").markVector(&converted.array.bytes, false);
 
+                    if (n.domain_cast and n.nominal_array and n.integer != 0 and converted == .array) converted = try nestedArray(ctx, n, &converted);
                     if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },

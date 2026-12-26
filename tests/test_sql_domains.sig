@@ -453,6 +453,42 @@ fn enums() !void {
 
 // ---- arrays of domains and enums (S092) ------------------------------------
 
+/// Arrays of a domain over an array (domain.sql: "you can sort of fake
+/// arrays-of-arrays by putting a domain in between").
+fn nestedArrays() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS int CHECK (VALUE > 0)");
+    try run("CREATE DOMAIN dposinta AS posint[]");
+    try run("CREATE TABLE dposintatable (f1 dposinta[])");
+    try expect("SELECT atttypid::regtype::text, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'dposintatable'::regclass AND attnum > 0", "dposinta[]|dposinta[]");
+    try rejects("INSERT INTO dposintatable VALUES (array[array[42]])", error.TypeMismatch);
+    try same(db.messages.text(.message), "column \"f1\" is of type dposinta[] but expression is of type integer[]");
+    try same(db.messages.text(.hint), "You will need to rewrite or cast the expression.");
+    try check(db.messages.position == "INSERT INTO dposintatable VALUES (".len + 1);
+    try rejects("INSERT INTO dposintatable VALUES (array[array[42]::posint[]])", error.TypeMismatch);
+    try same(db.messages.text(.message), "column \"f1\" is of type dposinta[] but expression is of type posint[]");
+    try run("INSERT INTO dposintatable VALUES (array[array[42]::dposinta])");
+    try expect("SELECT f1, f1[1], (f1[1])[1] FROM dposintatable", "{\"{42}\"}|{42}|42");
+    try expect("SELECT pg_typeof(f1), pg_typeof(f1[1]), pg_typeof(f1[1][1]), pg_typeof((f1[1])[1]) FROM dposintatable", "dposinta[]|dposinta|dposinta|posint");
+    try run("UPDATE dposintatable SET f1[2] = array[99]");
+    try expect("SELECT f1, f1[1], (f1[2])[1] FROM dposintatable", "{\"{42}\",\"{99}\"}|{42}|99");
+    try rejects("UPDATE dposintatable SET f1[2][1] = array[97]", error.ArraySubscriptError);
+    try same(db.messages.text(.message), "wrong number of array subscripts");
+    // Every way in reads and checks the elements (domain_in).
+    try rejects("UPDATE dposintatable SET f1[2] = array[0]", error.CheckViolation);
+    try rejects("INSERT INTO dposintatable VALUES ('{\"{1,-1}\"}')", error.CheckViolation);
+    try rejects("INSERT INTO dposintatable VALUES ('{\"zed\"}')", error.InvalidTextRepresentation);
+    try rejects("UPDATE dposintatable SET f1[1] = 5", error.TypeMismatch);
+    try run("INSERT INTO dposintatable VALUES ('{\"{ 1 , 2 }\",NULL}'), (NULL)");
+    try expect("SELECT f1, (f1[1])[2] FROM dposintatable ORDER BY (f1[1])[1]", "{\"{1,2}\",NULL}|2;{\"{42}\",\"{99}\"}|NULL;NULL|NULL");
+    try expect("SELECT '{\"{ 7}\"}'::dposinta[], array['{3}'::int[]]::dposinta[]", "{\"{7}\"}|{\"{3}\"}");
+    try rejects("SELECT array[array[3]]::dposinta[]", error.CannotCoerce);
+    try same(db.messages.text(.message), "cannot cast type integer to dposinta");
+    try sameState(&.{"SELECT f1, f1[1] FROM dposintatable ORDER BY (f1[1])[1]"});
+    try run("DROP TABLE dposintatable");
+    try run("DROP DOMAIN posint CASCADE");
+}
+
 fn arrays() !void {
     reset();
     try run("CREATE DOMAIN pos AS INT CHECK (VALUE > 0)");
@@ -996,6 +1032,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "view columns", .run = &viewColumns },
         .{ .name = "enums", .run = &enums },
         .{ .name = "arrays", .run = &arrays },
+        .{ .name = "nested arrays", .run = &nestedArrays },
         .{ .name = "usage", .run = &usage },
         .{ .name = "stored usage", .run = &storedUsage },
         .{ .name = "collations", .run = &collations },

@@ -42,6 +42,7 @@ fn same(got: []const u8, wanted: []const u8) !void {
 
 fn queryOn(target: anytype, source: []const u8) ![]const u8 {
     var result: @TypeOf(target.*).Result = .{};
+    if (@TypeOf(target.*) == Narrow) result.bindValueMemory(&narrow_values);
     target.execute(source, &result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -214,6 +215,8 @@ fn commit(slot: u16) !void {
 }
 
 const state_probes = [_][]const u8{
+    "SELECT oid, subname, subowner, subconninfo, subslotname, subpublications FROM pg_subscription ORDER BY oid",
+    "SELECT oid, trftype, trflang, trffromsql, trftosql FROM pg_transform ORDER BY oid",
     "SELECT oid, nspname, nspowner FROM pg_namespace ORDER BY oid",
     "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolconnlimit, rolbypassrls, oid FROM pg_roles ORDER BY oid",
     "SELECT oid, roleid, member, grantor, admin_option FROM pg_auth_members ORDER BY oid",
@@ -1686,7 +1689,7 @@ fn foreignAndPublications() !void {
     try rejects("CREATE SERVER s FOREIGN DATA WRAPPER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UndefinedFunction, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN DATA WRAPPER f VALIDATOR bar", error.UndefinedFunction, servers, "tdd_server;typed");
-    try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     try rejects("DROP FOREIGN DATA WRAPPER tdd_fdw", error.DependentObjects, servers, "tdd_server;typed");
     // Options (round 6): stored in order, checked by
     // postgresql_fdw_validator, changed by ALTER ... OPTIONS.
@@ -1749,7 +1752,7 @@ fn foreignAndPublications() !void {
     try rejects("CREATE PUBLICATION all_pub", error.DuplicateObject, publications, "all_pub;plain_pub;some_pub");
     try rejects("CREATE PUBLICATION p FOR TABLE tdd_a WHERE (id > 0)", error.UnsupportedStatement, publications, "all_pub;plain_pub;some_pub");
     try rejects("CREATE PUBLICATION p WITH (publish = 'insert, merge')", error.InvalidParameterValue, publications, "all_pub;plain_pub;some_pub");
-    try rejects("CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION all_pub", error.UnsupportedStatement, publications, "all_pub;plain_pub;some_pub");
+    try rejects("CREATE SUBSCRIPTION s CONNECTION 'host=x' PUBLICATION all_pub WITH (create_slot = false)", error.UnsupportedStatement, publications, "all_pub;plain_pub;some_pub");
     try rejects("DROP PUBLICATION nosuch", error.UndefinedObject, publications, "all_pub;plain_pub;some_pub");
     try run("COMMENT ON PUBLICATION some_pub IS 'some'");
     try run("DROP PUBLICATION IF EXISTS nosuch, some_pub");
@@ -2653,6 +2656,357 @@ fn objectIdentities() !void {
     try run("DROP SCHEMA oi_s CASCADE");
 }
 
+/// CREATE SUBSCRIPTION and CREATE TRANSFORM as catalog objects, and
+/// pg_get_object_address / pg_identify_object / pg_describe_object of every
+/// kind of object_address.sql (round 21, security lane): identities as in
+/// its expected output, each address found again from its own parts.
+const AddressCase = struct { kind: []const u8, names: []const u8, args: []const u8, identity: []const u8, long: bool = false };
+const address_cases = [_]AddressCase{
+        .{ .kind = "default acl", .names = "{oa_user,oa_s}", .args = "{r}", .identity = "default acl|NULL|NULL|for role oa_user in schema oa_s on tables" },
+        .{ .kind = "default acl", .names = "{oa_user}", .args = "{r}", .identity = "default acl|NULL|NULL|for role oa_user on tables" },
+        .{ .kind = "function", .names = "{pg_catalog,pg_identify_object}", .args = "{pg_catalog.oid,pg_catalog.oid,int4}", .identity = "function|pg_catalog|NULL|pg_catalog.pg_identify_object(pg_catalog.oid,pg_catalog.oid,integer)", .long = true },
+        .{ .kind = "user mapping", .names = "{oa_user}", .args = "{integer}", .identity = "user mapping|NULL|NULL|oa_user on server integer" },
+        .{ .kind = "access method", .names = "{btree}", .args = "{}", .identity = "access method|NULL|btree|btree" },
+        .{ .kind = "operator of access method", .names = "{btree,integer_ops,1}", .args = "{integer,integer}", .identity = "operator of access method|NULL|NULL|operator 1 (integer, integer) of pg_catalog.integer_ops USING btree", .long = true },
+        .{ .kind = "function of access method", .names = "{btree,integer_ops,2}", .args = "{integer,integer}", .identity = "function of access method|NULL|NULL|function 2 (integer, integer) of pg_catalog.integer_ops USING btree", .long = true },
+        .{ .kind = "default value", .names = "{oa_s,t,b}", .args = "{}", .identity = "default value|NULL|NULL|for oa_s.t.b" },
+        .{ .kind = "cast", .names = "{int8}", .args = "{int4}", .identity = "cast|NULL|NULL|(bigint AS integer)" },
+        .{ .kind = "table constraint", .names = "{oa_s,t,a_chk}", .args = "{}", .identity = "table constraint|oa_s|NULL|a_chk on oa_s.t" },
+        .{ .kind = "domain constraint", .names = "{oa_s.d}", .args = "{domconstr}", .identity = "domain constraint|oa_s|NULL|domconstr on oa_s.d" },
+        .{ .kind = "conversion", .names = "{pg_catalog,koi8_r_to_mic}", .args = "{}", .identity = "conversion|pg_catalog|koi8_r_to_mic|pg_catalog.koi8_r_to_mic" },
+        .{ .kind = "language", .names = "{plpgsql}", .args = "{}", .identity = "language|NULL|plpgsql|plpgsql" },
+        .{ .kind = "operator class", .names = "{btree,int4_ops}", .args = "{}", .identity = "operator class|pg_catalog|int4_ops|pg_catalog.int4_ops USING btree" },
+        .{ .kind = "operator family", .names = "{btree,integer_ops}", .args = "{}", .identity = "operator family|pg_catalog|integer_ops|pg_catalog.integer_ops USING btree" },
+        .{ .kind = "operator", .names = "{+}", .args = "{int4,int4}", .identity = "operator|pg_catalog|NULL|pg_catalog.+(integer,integer)" },
+        .{ .kind = "collation", .names = "{default}", .args = "{}", .identity = "collation|pg_catalog|\"default\"|pg_catalog.\"default\"" },
+        .{ .kind = "statistics object", .names = "{oa_s,t_stat}", .args = "{}", .identity = "statistics object|oa_s|t_stat|oa_s.t_stat" },
+        .{ .kind = "text search dictionary", .names = "{oa_s,dict}", .args = "{}", .identity = "text search dictionary|oa_s|dict|oa_s.dict" },
+        .{ .kind = "transform", .names = "{int}", .args = "{sql}", .identity = "transform|NULL|NULL|for integer language sql" },
+        .{ .kind = "subscription", .names = "{oa_sub}", .args = "{}", .identity = "subscription|NULL|oa_sub|oa_sub" },
+        .{ .kind = "publication relation", .names = "{oa_s,t}", .args = "{oa_pub}", .identity = "publication relation|NULL|NULL|oa_s.t in publication oa_pub" },
+        .{ .kind = "publication namespace", .names = "{oa_s}", .args = "{oa_pub_schema}", .identity = "publication namespace|NULL|NULL|oa_s in publication oa_pub_schema" },
+};
+
+/// PreventInTransactionBlock (25001).
+fn blockFails(source: []const u8, message: []const u8) !void {
+    const tx = try db.begin();
+    defer db.abort(tx);
+    var result: DB.Result = .{};
+    if (db.statement(tx, source, &result, .{})) |_| return error.InvalidStatementAccepted else |err| {
+        try check(err == error.ActiveSqlTransaction);
+        try same(if (db.errorReport(err)) |report| report.text(.message) else "", message);
+    }
+}
+
+/// Longer texts than DB's.
+const Wide = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 64, .result_rows = 64, .work_rows = 128, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false, .integer_bits = 32, .relations = 16, .expr_nodes = 1024 });
+var wide_db: Wide = .{};
+/// The server's inline text size, longer values in value memory.
+const Narrow = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 64, .result_rows = 64, .work_rows = 128, .name_bytes = 63, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .relations = 16, .expr_nodes = 1024 });
+var narrow_db: Narrow = .{};
+var narrow_heap: [1 << 20]u8 align(16) = undefined;
+var narrow_scratch: [1 << 20]u8 align(16) = undefined;
+var narrow_values: [1 << 18]u8 = undefined;
+
+fn objectAddressKinds() !void {
+    // subscription.sql's option errors, in PostgreSQL's order.
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (nope)", error.Syntax, "unrecognized subscription parameter: \"nope\"");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (binary, binary)", error.Syntax, "conflicting or redundant options");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (binary = foo)", error.Syntax, "binary requires a Boolean value");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (streaming = foo)", error.Syntax, "streaming requires a Boolean value or \"parallel\"");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (origin = foo)", error.InvalidParameterValue, "unrecognized origin value: \"foo\"");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (connect = false, copy_data = true)", error.Syntax, "connect = false and copy_data = true are mutually exclusive options");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (slot_name = NONE, enabled = true)", error.Syntax, "slot_name = NONE and enabled = true are mutually exclusive options");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (slot_name = NONE)", error.Syntax, "subscription with slot_name = NONE must also set enabled = false");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION 'testconn' PUBLICATION bar WITH (connect = false)", error.Syntax, "invalid connection string syntax: missing \"=\" after \"testconn\" in connection info string");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION foo, bar, foo WITH (connect = false)", error.DuplicateObject, "publication name \"foo\" used more than once");
+    try blockFails("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar", "CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block");
+
+    try run("CREATE USER oa_user");
+    try as("oa_user");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (connect = false)", error.InsufficientPrivilege, "permission denied to create subscription");
+    try as("ramsql");
+    try run("CREATE SCHEMA oa_s");
+    try run("CREATE TABLE oa_s.t (a INTEGER PRIMARY KEY CONSTRAINT a_chk CHECK (a > 0), b TEXT DEFAULT 'hello')");
+    try run("CREATE DOMAIN oa_s.d AS int4 CONSTRAINT domconstr CHECK (value > 0)");
+    try run("CREATE STATISTICS oa_s.t_stat ON a, b FROM oa_s.t");
+    try run("CREATE TEXT SEARCH DICTIONARY oa_s.dict (template = simple)");
+    try run("CREATE FOREIGN DATA WRAPPER oa_fdw");
+    try run("CREATE SERVER integer FOREIGN DATA WRAPPER oa_fdw");
+    try run("CREATE USER MAPPING FOR oa_user SERVER integer");
+    try run("ALTER DEFAULT PRIVILEGES FOR ROLE oa_user IN SCHEMA oa_s GRANT ALL ON TABLES TO oa_user");
+    try run("ALTER DEFAULT PRIVILEGES FOR ROLE oa_user REVOKE DELETE ON TABLES FROM oa_user");
+    try run("CREATE PUBLICATION oa_pub FOR TABLE oa_s.t");
+    try run("CREATE PUBLICATION oa_pub_schema FOR TABLES IN SCHEMA oa_s");
+    try run("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (connect = false, slot_name = NONE)");
+    try failsMessage("CREATE SUBSCRIPTION oa_sub CONNECTION '' PUBLICATION bar WITH (connect = false)", error.DuplicateObject, "subscription \"oa_sub\" already exists");
+    try run("CREATE SUBSCRIPTION oa_two CONNECTION 'dbname=x' PUBLICATION p1, p2 WITH (connect = false, binary, streaming = off, origin = NONE, disable_on_error = true)");
+    try expect("SELECT subname, subenabled, subbinary, substream, subtwophasestate, subdisableonerr, subpasswordrequired, subrunasowner, subfailover, subconninfo, subslotname, subsynccommit, subpublications, suborigin FROM pg_subscription ORDER BY subname", "oa_sub|f|f|p|d|f|t|f|f||NULL|off|{bar}|any;oa_two|f|t|f|d|t|t|f|f|dbname=x|oa_two|off|{p1,p2}|none");
+    try run("ALTER SUBSCRIPTION oa_two RENAME TO oa_three");
+    try expect("SELECT subname, subslotname FROM pg_subscription ORDER BY subname", "oa_sub|NULL;oa_three|oa_two");
+    // The slot is at the publisher: only a slotless subscription can go.
+    try failsMessage("DROP SUBSCRIPTION oa_three", error.UnsupportedStatement, "");
+    try blockFails("DROP SUBSCRIPTION oa_three", "DROP SUBSCRIPTION cannot run inside a transaction block");
+    try failsMessage("DROP SUBSCRIPTION nope", error.UndefinedObject, "subscription \"nope\" does not exist");
+    try run("DROP SUBSCRIPTION IF EXISTS nope");
+
+    // CreateTransform's checks, then object_address.sql's transform.
+    try failsMessage("CREATE TRANSFORM FOR oa_s.d LANGUAGE sql (FROM SQL WITH FUNCTION prsd_lextype(internal))", error.WrongObjectType, "data type oa_s.d is a domain");
+    try failsMessage("CREATE TRANSFORM FOR int LANGUAGE nope (FROM SQL WITH FUNCTION prsd_lextype(internal))", error.UndefinedObject, "language \"nope\" does not exist");
+    try failsMessage("CREATE TRANSFORM FOR int LANGUAGE sql (FROM SQL WITH FUNCTION int4recv(internal))", error.InvalidObjectDefinition, "return data type of FROM SQL function must be internal");
+    try failsMessage("CREATE TRANSFORM FOR int LANGUAGE sql (TO SQL WITH FUNCTION prsd_lextype(internal))", error.InvalidObjectDefinition, "return data type of TO SQL function must be the transform data type");
+    try failsMessage("CREATE FUNCTION oa_s.tf(int) RETURNS int LANGUAGE sql AS 'select $1 + 1' TRANSFORM FOR TYPE int", error.UndefinedObject, "transform for type integer language \"sql\" does not exist");
+    try run("CREATE TRANSFORM FOR int LANGUAGE SQL (FROM SQL WITH FUNCTION prsd_lextype(internal), TO SQL WITH FUNCTION int4recv(internal))");
+    try failsMessage("CREATE TRANSFORM FOR int LANGUAGE SQL (FROM SQL WITH FUNCTION prsd_lextype(internal))", error.DuplicateObject, "transform for type integer language \"sql\" already exists");
+    try run("CREATE OR REPLACE TRANSFORM FOR int LANGUAGE SQL (FROM SQL WITH FUNCTION prsd_lextype(internal), TO SQL WITH FUNCTION int4recv(internal))");
+    try expect("SELECT trftype::regtype::text, trflang, trffromsql::oid, trftosql::oid FROM pg_transform", "integer|14|3721|2406");
+    try run("CREATE FUNCTION oa_s.tf(int) RETURNS int LANGUAGE sql AS 'select $1 + 1' TRANSFORM FOR TYPE int");
+    try expect("SELECT protrftypes, oa_s.tf(4), pg_get_functiondef('oa_s.tf'::regproc) LIKE E'%\\n TRANSFORM FOR TYPE integer\\n LANGUAGE sql\\n%' FROM pg_proc WHERE proname = 'tf'", "{23}|5|t");
+
+    for (address_cases) |case| {
+        var source: [1024]u8 = undefined;
+        errdefer std.debug.print("object address: {s} {s}\n", .{ case.kind, case.names });
+        var wanted: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&source, "SELECT i.*, a = b FROM pg_get_object_address('{s}', '{s}', '{s}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i, pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x(t, n, g), pg_get_object_address(t, n, g) b", .{ case.kind, case.names, case.args });
+        // Built-in objects whose texts pass the main fixture's 128 bytes.
+        const got = if (case.long) try queryOn(&wide_db, text) else try query(&db, text);
+        try same(got, try std.fmt.bufPrint(&wanted, "{s}|t", .{case.identity}));
+    }
+    const describe = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_get_object_address(";
+    try expect(describe ++ "'default value', '{oa_s,t,b}', '{}')", "default value for column b of table oa_s.t");
+    try expect(describe ++ "'cast', '{int8}', '{int4}')", "cast from bigint to integer");
+    try expect(describe ++ "'operator', '{+}', '{int4,int4}')", "operator +(integer,integer)");
+    try expect(describe ++ "'operator class', '{btree,int4_ops}', '{}')", "operator class int4_ops for access method btree");
+    try expect(describe ++ "'operator of access method', '{btree,integer_ops,1}', '{int4,int4}')", "operator 1 (integer, integer) of operator family integer_ops for access method btree: <(integer,integer)");
+    try expect(describe ++ "'default acl', '{oa_user,oa_s}', '{r}')", "default privileges on new relations belonging to role oa_user in schema oa_s");
+    try expect(describe ++ "'publication relation', '{oa_s,t}', '{oa_pub}')", "publication of table oa_s.t in publication oa_pub");
+    try expect(describe ++ "'publication namespace', '{oa_s}', '{oa_pub_schema}')", "publication of schema oa_s in publication oa_pub_schema");
+    try expect(describe ++ "'user mapping', '{oa_user}', '{integer}')", "user mapping for oa_user on server integer");
+    try expect(describe ++ "'transform', '{int}', '{sql}')", "transform for integer language sql");
+    try expect(describe ++ "'subscription', '{oa_sub}', '{}')", "subscription oa_sub");
+    try expect(describe ++ "'conversion', '{koi8_r_to_mic}', '{}')", "conversion koi8_r_to_mic");
+    // No object: type only, and no description.
+    try expect("SELECT i.*, pg_describe_object(3576, 0, 0), pg_describe_object(826, 0, 0) FROM pg_identify_object('pg_transform'::regclass, 0, 0) i", "transform|NULL|NULL|NULL|NULL|NULL");
+
+    try failsMessage("SELECT pg_get_object_address('cast', '{int4}', '{date}')", error.UndefinedObject, "cast from type integer to type date does not exist");
+    try failsMessage("SELECT pg_get_object_address('table constraint', '{oa_s,t,nope}', '{}')", error.UndefinedObject, "constraint \"nope\" for table \"t\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('default value', '{oa_s,t,a}', '{}')", error.UndefinedObject, "default value for column \"a\" of relation \"oa_s.t\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('operator class', '{btree,nope}', '{}')", error.UndefinedObject, "operator class \"nope\" does not exist for access method \"btree\"");
+    try failsMessage("SELECT pg_get_object_address('operator', '{+}', '{int4,bool}')", error.UndefinedFunction, "operator does not exist: integer + boolean");
+    try failsMessage("SELECT pg_get_object_address('default acl', '{oa_user}', '{S}')", error.UndefinedObject, "default ACL for user \"oa_user\" on sequences does not exist");
+    try failsMessage("SELECT pg_get_object_address('user mapping', '{public}', '{integer}')", error.UndefinedObject, "user mapping for user \"public\" on server \"integer\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('publication relation', '{oa_s,t}', '{oa_pub_schema}')", error.UndefinedObject, "publication relation \"t\" in publication \"oa_pub_schema\" does not exist");
+    try sameState();
+
+    // A function declared TRANSFORM FOR the type depends on it.
+    try failsMessage("DROP TRANSFORM FOR integer LANGUAGE sql", error.DependentObjects, "cannot drop transform for integer language sql because other objects depend on it");
+    try run("DROP FUNCTION oa_s.tf(int)");
+    try run("DROP TRANSFORM FOR integer LANGUAGE sql");
+    try failsMessage("DROP TRANSFORM FOR integer LANGUAGE sql", error.UndefinedObject, "transform for type integer language \"sql\" does not exist");
+    try run("DROP TRANSFORM IF EXISTS FOR integer LANGUAGE sql");
+    try run("DROP SUBSCRIPTION oa_sub");
+    try run("DROP PUBLICATION oa_pub, oa_pub_schema");
+    try run("DROP FOREIGN DATA WRAPPER oa_fdw CASCADE");
+    try run("DROP SCHEMA oa_s CASCADE");
+    try run("DROP OWNED BY oa_user");
+    try run("DROP ROLE oa_user");
+    try expect("SELECT (SELECT count(*) FROM pg_transform), (SELECT count(*) FROM pg_subscription)", "0|1");
+    try sameState();
+}
+
+/// object_address.sql's objects and its whole "successful cases" query:
+/// every kind in one statement, its rows in the expected order.
+const address_objects = [_][]const u8{
+    "CREATE USER regress_addr_user",
+    "CREATE SCHEMA addr_nsp",
+    "SET search_path TO 'addr_nsp'",
+    "CREATE FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE SERVER addr_fserv FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE TEXT SEARCH DICTIONARY addr_ts_dict (template=simple)",
+    "CREATE TEXT SEARCH CONFIGURATION addr_ts_conf (copy=english)",
+    "CREATE TEXT SEARCH TEMPLATE addr_ts_temp (lexize=dsimple_lexize)",
+    "CREATE TEXT SEARCH PARSER addr_ts_prs (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype)",
+    "CREATE TABLE addr_nsp.gentable ( a serial primary key CONSTRAINT a_chk CHECK (a > 0), b text DEFAULT 'hello' )",
+    "CREATE TABLE addr_nsp.parttable ( a int PRIMARY KEY ) PARTITION BY RANGE (a)",
+    "CREATE VIEW addr_nsp.genview AS SELECT * from addr_nsp.gentable",
+    "CREATE MATERIALIZED VIEW addr_nsp.genmatview AS SELECT * FROM addr_nsp.gentable",
+    "CREATE TYPE addr_nsp.gencomptype AS (a int)",
+    "CREATE TYPE addr_nsp.genenum AS ENUM ('one', 'two')",
+    "CREATE FOREIGN TABLE addr_nsp.genftable (a int) SERVER addr_fserv",
+    "CREATE AGGREGATE addr_nsp.genaggr(int4) (sfunc = int4pl, stype = int4)",
+    "CREATE DOMAIN addr_nsp.gendomain AS int4 CONSTRAINT domconstr CHECK (value > 0)",
+    "CREATE FUNCTION addr_nsp.trig() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN END; $$",
+    "CREATE TRIGGER t BEFORE INSERT ON addr_nsp.gentable FOR EACH ROW EXECUTE PROCEDURE addr_nsp.trig()",
+    "CREATE POLICY genpol ON addr_nsp.gentable",
+    "CREATE PROCEDURE addr_nsp.proc(int4) LANGUAGE SQL AS $$ $$",
+    "CREATE SERVER \"integer\" FOREIGN DATA WRAPPER addr_fdw",
+    "CREATE USER MAPPING FOR regress_addr_user SERVER \"integer\"",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE regress_addr_user IN SCHEMA public GRANT ALL ON TABLES TO regress_addr_user",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE regress_addr_user REVOKE DELETE ON TABLES FROM regress_addr_user",
+    "CREATE TRANSFORM FOR int LANGUAGE SQL ( FROM SQL WITH FUNCTION prsd_lextype(internal), TO SQL WITH FUNCTION int4recv(internal))",
+    "CREATE FUNCTION public.sql_func_with_transform(int) RETURNS int LANGUAGE sql AS 'select $1 + 1' TRANSFORM FOR TYPE int",
+    "CREATE PUBLICATION addr_pub FOR TABLE addr_nsp.gentable",
+    "CREATE PUBLICATION addr_pub_schema FOR TABLES IN SCHEMA addr_nsp",
+    "CREATE SUBSCRIPTION regress_addr_sub CONNECTION '' PUBLICATION bar WITH (connect = false, slot_name = NONE)",
+    "CREATE STATISTICS addr_nsp.gentable_stat ON a, b FROM addr_nsp.gentable",
+};
+const address_query =
+    \\WITH objects (type, name, args) AS (VALUES
+    \\    ('table', '{addr_nsp, gentable}'::text[], '{}'::text[]),
+    \\    ('table', '{addr_nsp, parttable}'::text[], '{}'::text[]),
+    \\    ('index', '{addr_nsp, gentable_pkey}', '{}'),
+    \\    ('index', '{addr_nsp, parttable_pkey}', '{}'),
+    \\    ('sequence', '{addr_nsp, gentable_a_seq}', '{}'),
+    \\    ('view', '{addr_nsp, genview}', '{}'),
+    \\    ('materialized view', '{addr_nsp, genmatview}', '{}'),
+    \\    ('foreign table', '{addr_nsp, genftable}', '{}'),
+    \\    ('table column', '{addr_nsp, gentable, b}', '{}'),
+    \\    ('foreign table column', '{addr_nsp, genftable, a}', '{}'),
+    \\    ('aggregate', '{addr_nsp, genaggr}', '{int4}'),
+    \\    ('function', '{pg_catalog, pg_identify_object}', '{pg_catalog.oid, pg_catalog.oid, int4}'),
+    \\    ('procedure', '{addr_nsp, proc}', '{int4}'),
+    \\    ('type', '{pg_catalog._int4}', '{}'),
+    \\    ('type', '{addr_nsp.gendomain}', '{}'),
+    \\    ('type', '{addr_nsp.gencomptype}', '{}'),
+    \\    ('type', '{addr_nsp.genenum}', '{}'),
+    \\    ('cast', '{int8}', '{int4}'),
+    \\    ('collation', '{default}', '{}'),
+    \\    ('table constraint', '{addr_nsp, gentable, a_chk}', '{}'),
+    \\    ('domain constraint', '{addr_nsp.gendomain}', '{domconstr}'),
+    \\    ('conversion', '{pg_catalog, koi8_r_to_mic}', '{}'),
+    \\    ('default value', '{addr_nsp, gentable, b}', '{}'),
+    \\    ('language', '{plpgsql}', '{}'),
+    \\    ('operator', '{+}', '{int4, int4}'),
+    \\    ('operator class', '{btree, int4_ops}', '{}'),
+    \\    ('operator family', '{btree, integer_ops}', '{}'),
+    \\    ('operator of access method', '{btree,integer_ops,1}', '{integer,integer}'),
+    \\    ('function of access method', '{btree,integer_ops,2}', '{integer,integer}'),
+    \\    ('rule', '{addr_nsp, genview, _RETURN}', '{}'),
+    \\    ('trigger', '{addr_nsp, gentable, t}', '{}'),
+    \\    ('schema', '{addr_nsp}', '{}'),
+    \\    ('text search parser', '{addr_ts_prs}', '{}'),
+    \\    ('text search dictionary', '{addr_ts_dict}', '{}'),
+    \\    ('text search template', '{addr_ts_temp}', '{}'),
+    \\    ('text search configuration', '{addr_ts_conf}', '{}'),
+    \\    ('role', '{regress_addr_user}', '{}'),
+    \\    ('foreign-data wrapper', '{addr_fdw}', '{}'),
+    \\    ('server', '{addr_fserv}', '{}'),
+    \\    ('user mapping', '{regress_addr_user}', '{integer}'),
+    \\    ('default acl', '{regress_addr_user,public}', '{r}'),
+    \\    ('default acl', '{regress_addr_user}', '{r}'),
+    \\    ('policy', '{addr_nsp, gentable, genpol}', '{}'),
+    \\    ('transform', '{int}', '{sql}'),
+    \\    ('access method', '{btree}', '{}'),
+    \\    ('publication', '{addr_pub}', '{}'),
+    \\    ('publication namespace', '{addr_nsp}', '{addr_pub_schema}'),
+    \\    ('publication relation', '{addr_nsp, gentable}', '{addr_pub}'),
+    \\    ('subscription', '{regress_addr_sub}', '{}'),
+    \\    ('statistics object', '{addr_nsp, gentable_stat}', '{}')
+    \\  )
+    \\SELECT (pg_identify_object(addr1.classid, addr1.objid, addr1.objsubid)).*,
+    \\        ROW(pg_identify_object(addr1.classid, addr1.objid, addr1.objsubid)) =
+    \\          ROW(pg_identify_object(addr2.classid, addr2.objid, addr2.objsubid)) AS roundtrip
+    \\FROM objects,
+    \\     pg_get_object_address(type, name, args) AS addr1,
+    \\     pg_identify_object_as_address(classid, objid, objsubid) AS ioa (typ, nms, args),
+    \\     pg_get_object_address(typ, nms, ioa.args) AS addr2
+    \\ORDER BY addr1.classid, addr1.objid, addr1.objsubid
+;
+const address_rows =
+    \\default acl|NULL|NULL|for role regress_addr_user in schema public on tables|t
+    \\default acl|NULL|NULL|for role regress_addr_user on tables|t
+    \\type|pg_catalog|_int4|integer[]|t
+    \\type|addr_nsp|gencomptype|addr_nsp.gencomptype|t
+    \\type|addr_nsp|genenum|addr_nsp.genenum|t
+    \\type|addr_nsp|gendomain|addr_nsp.gendomain|t
+    \\function|pg_catalog|NULL|pg_catalog.pg_identify_object(pg_catalog.oid,pg_catalog.oid,integer)|t
+    \\aggregate|addr_nsp|NULL|addr_nsp.genaggr(integer)|t
+    \\procedure|addr_nsp|NULL|addr_nsp.proc(integer)|t
+    \\sequence|addr_nsp|gentable_a_seq|addr_nsp.gentable_a_seq|t
+    \\table|addr_nsp|gentable|addr_nsp.gentable|t
+    \\table column|addr_nsp|gentable|addr_nsp.gentable.b|t
+    \\index|addr_nsp|gentable_pkey|addr_nsp.gentable_pkey|t
+    \\table|addr_nsp|parttable|addr_nsp.parttable|t
+    \\index|addr_nsp|parttable_pkey|addr_nsp.parttable_pkey|t
+    \\view|addr_nsp|genview|addr_nsp.genview|t
+    \\materialized view|addr_nsp|genmatview|addr_nsp.genmatview|t
+    \\foreign table|addr_nsp|genftable|addr_nsp.genftable|t
+    \\foreign table column|addr_nsp|genftable|addr_nsp.genftable.a|t
+    \\role|NULL|regress_addr_user|regress_addr_user|t
+    \\server|NULL|addr_fserv|addr_fserv|t
+    \\user mapping|NULL|NULL|regress_addr_user on server integer|t
+    \\foreign-data wrapper|NULL|addr_fdw|addr_fdw|t
+    \\access method|NULL|btree|btree|t
+    \\operator of access method|NULL|NULL|operator 1 (integer, integer) of pg_catalog.integer_ops USING btree|t
+    \\function of access method|NULL|NULL|function 2 (integer, integer) of pg_catalog.integer_ops USING btree|t
+    \\default value|NULL|NULL|for addr_nsp.gentable.b|t
+    \\cast|NULL|NULL|(bigint AS integer)|t
+    \\table constraint|addr_nsp|NULL|a_chk on addr_nsp.gentable|t
+    \\domain constraint|addr_nsp|NULL|domconstr on addr_nsp.gendomain|t
+    \\conversion|pg_catalog|koi8_r_to_mic|pg_catalog.koi8_r_to_mic|t
+    \\language|NULL|plpgsql|plpgsql|t
+    \\schema|NULL|addr_nsp|addr_nsp|t
+    \\operator class|pg_catalog|int4_ops|pg_catalog.int4_ops USING btree|t
+    \\operator|pg_catalog|NULL|pg_catalog.+(integer,integer)|t
+    \\rule|NULL|NULL|"_RETURN" on addr_nsp.genview|t
+    \\trigger|NULL|NULL|t on addr_nsp.gentable|t
+    \\operator family|pg_catalog|integer_ops|pg_catalog.integer_ops USING btree|t
+    \\policy|NULL|NULL|genpol on addr_nsp.gentable|t
+    \\statistics object|addr_nsp|gentable_stat|addr_nsp.gentable_stat|t
+    \\collation|pg_catalog|"default"|pg_catalog."default"|t
+    \\transform|NULL|NULL|for integer language sql|t
+    \\text search dictionary|addr_nsp|addr_ts_dict|addr_nsp.addr_ts_dict|t
+    \\text search parser|addr_nsp|addr_ts_prs|addr_nsp.addr_ts_prs|t
+    \\text search configuration|addr_nsp|addr_ts_conf|addr_nsp.addr_ts_conf|t
+    \\text search template|addr_nsp|addr_ts_temp|addr_nsp.addr_ts_temp|t
+    \\subscription|NULL|regress_addr_sub|regress_addr_sub|t
+    \\publication|NULL|addr_pub|addr_pub|t
+    \\publication relation|NULL|NULL|addr_nsp.gentable in publication addr_pub|t
+    \\publication namespace|NULL|NULL|addr_nsp in publication addr_pub_schema|t
+;
+
+fn objectAddressQuery() !void {
+    try narrow_db.bindValueMemory(&narrow_heap, &narrow_scratch, 1 << 18);
+    for (address_objects) |source| _ = try queryOn(&narrow_db, source);
+    var wanted: [address_rows.len]u8 = address_rows.*;
+    std.mem.replaceScalar(u8, &wanted, '\n', ';');
+    try same(try queryOn(&narrow_db, address_query), &wanted);
+    // Identities, address arrays and descriptions longer than a cell.
+    const long = "a23456789_123456789_123456789_123456789_123456789_123456789";
+    _ = try queryOn(&narrow_db, "CREATE SCHEMA " ++ long);
+    _ = try queryOn(&narrow_db, "CREATE TABLE " ++ long ++ "." ++ long ++ " (" ++ long ++ " int)");
+    const of_long = " FROM pg_attribute WHERE attname = '" ++ long ++ "'";
+    try same(try queryOn(&narrow_db, "SELECT (pg_identify_object(1259, attrelid, attnum)).identity" ++ of_long), long ++ "." ++ long ++ "." ++ long);
+    try same(try queryOn(&narrow_db, "SELECT (pg_identify_object_as_address(1259, attrelid, attnum)).object_names" ++ of_long), "{" ++ long ++ "," ++ long ++ "," ++ long ++ "}");
+    try same(try queryOn(&narrow_db, "SELECT pg_describe_object(1259, attrelid, attnum)" ++ of_long), "column " ++ long ++ " of table " ++ long ++ "." ++ long);
+    // A view's implicit rule by name, and what is not one.
+    const address = "SELECT pg_describe_object(classid, objid, objsubid) FROM pg_get_object_address('rule', ";
+    try same(try queryOn(&narrow_db, address ++ "'{addr_nsp,genview,_RETURN}', '{}')"), "rule _RETURN on view genview");
+    try same(try queryOn(&narrow_db, address ++ "'{addr_nsp,genmatview,_RETURN}', '{}')"), "rule _RETURN on materialized view genmatview");
+    var result: Narrow.Result = .{};
+    for ([_][2][]const u8{ .{ "gentable,_RETURN", "rule \"_RETURN\" for relation \"addr_nsp.gentable\" does not exist" }, .{ "genview,nope", "rule \"nope\" for relation \"addr_nsp.genview\" does not exist" } }) |case| {
+        var source: [160]u8 = undefined;
+        const text = try std.fmt.bufPrint(&source, "SELECT pg_get_object_address('rule', '{{addr_nsp,{s}}}', '{{}}')", .{case[0]});
+        if (narrow_db.execute(text, &result)) |_| return error.InvalidStatementAccepted else |err| {
+            try check(err == error.UndefinedObject);
+            try same(if (narrow_db.errorReport(err)) |report| report.text(.message) else "", case[1]);
+        }
+    }
+}
+
+/// A row an UPDATE moves to another partition is checked against that
+/// partition's NOT NULL columns (ExecCrossPartitionUpdate inserts it).
+fn movedRowNotNull() !void {
+    try run("CREATE TABLE mr (a INTEGER, b INTEGER) PARTITION BY LIST (a)");
+    try run("CREATE TABLE mr1 PARTITION OF mr FOR VALUES IN (1)");
+    try run("CREATE TABLE mr2 PARTITION OF mr (b NOT NULL) FOR VALUES IN (2)");
+    try run("INSERT INTO mr VALUES (1, NULL), (1, 7)");
+    try failsMessage("UPDATE mr SET a = 2 WHERE b IS NULL", error.NotNullViolation, "null value in column \"b\" of relation \"mr2\" violates not-null constraint");
+    try run("UPDATE mr SET a = 2 WHERE b = 7");
+    try expect("SELECT tableoid::regclass::text, a, b FROM mr ORDER BY a", "mr1|1|NULL;mr2|2|7");
+    try run("DROP TABLE mr");
+}
+
 /// sql_drop with pg_event_trigger_dropped_objects, ddl_command_end with
 /// pg_event_trigger_ddl_commands, and table_rewrite with its table and
 /// reason (event_trigger.c): the lists are the catalog's difference over
@@ -2734,6 +3088,9 @@ pub fn main() !void {
     try adminGrantBack();
     try eventObjectLists();
     try objectIdentities();
+    try objectAddressKinds();
+    try objectAddressQuery();
+    try movedRowNotNull();
     try viewPolicies();
     try objectDescriptions();
     try grantedMemberships();

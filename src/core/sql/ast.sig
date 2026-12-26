@@ -1713,6 +1713,9 @@ pub fn Ast(comptime config: types.Config) type {
             on_commit: ?OnCommit = null,
             /// CREATE UNLOGGED TABLE (relpersistence 'u'; tableddl lane).
             unlogged: bool = false,
+            /// CREATE FOREIGN TABLE: `access_method` is the SERVER name and
+            /// `options` the OPTIONS list.
+            foreign: bool = false,
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
@@ -1935,6 +1938,12 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (lower(email))` infers a unique expression index).
             /// Pool.nodeListOf.
             expressions: Run = .{},
+            /// Elements written with COLLATE or an operator class
+            /// (InferenceElem.infercollid / inferopclass), Pool.nodeListOf:
+            /// a node that is never typed, its `a` the expression element
+            /// (none: the column `name`), its COLLATE clause a column
+            /// element's, `qualifier` the operator class.
+            limits: Run = .{},
             /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
             /// functions lane): infers a partial unique index it implies.
             index_where: u16 = none,
@@ -2079,6 +2088,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// Its first query block: the binder's second parse takes the
             /// blocks of the first, which expandRelations expanded.
             dml_block: u16 = 0,
+            /// The body has a WITH list of its own before the
+            /// data-modifying statement; its blocks end at `dml_end`.
+            dml_with: bool = false,
+            dml_end: u16 = 0,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.

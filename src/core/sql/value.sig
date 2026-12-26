@@ -42,6 +42,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
 const qualified_names = @import("qualified_names.sig");
+const row_types = @import("row_types.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -247,7 +248,10 @@ pub const LargeObjectFileHook = struct {
 };
 
 pub const VisibleKind = enum { opfamily, opclass, operator, conversion, ts_config, ts_dict, ts_parser, ts_template, statistics_obj, collation };
-pub const SizeKind = enum { relation, table, indexes, total };
+/// `filenode`: a relation's file number (its OID; null without storage);
+/// `filenode_relation`: the relation of a file number (null for none or a
+/// temporary one).
+pub const SizeKind = enum { relation, table, indexes, total, filenode, filenode_relation };
 
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
@@ -585,6 +589,38 @@ pub fn regOutput(session: *const Session, reg: ast.Reg, oid: u32, out: []u8) Err
         .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
         else => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(reg), oid, out) else null,
     };
+}
+
+/// The input function of a reg type (regclassin, ...) for a value read as
+/// text: an OID in digits, `-` (no object) or a name the session's catalog
+/// hooks look up.
+pub fn regInput(session: *const Session, reg: ast.Reg, input: []const u8) Error!u32 {
+    if (std.mem.eql(u8, input, "-")) return 0;
+    if (input.len != 0 and std.mem.indexOfNone(u8, input, "0123456789") == null)
+        return std.fmt.parseInt(u32, input, 10) catch error.NumericValueOutOfRange;
+    if (reg == .regtype) {
+        try regtypeNameCheck(session, input);
+        if (types.typeByName(input)) |data_type| return types.typeOid(data_type);
+    }
+    const hook = session.sequences orelse return error.UnsupportedStatement;
+    const found: ?u32 = switch (reg) {
+        .none => null,
+        .regclass => blk: {
+            const oid = try hook.call(hook.ptr, .regclass, input, 0, 0, true);
+            break :blk if (oid < 0) null else @intCast(oid);
+        },
+        .regtype => blk: {
+            if (hook.type_oid) |lookup| {
+                const oid = lookup(hook.ptr, input) catch |err| if (err == error.UndefinedObject) null else return err;
+                if (oid) |known| break :blk known;
+            }
+            break :blk types.regtypeInput(input) catch null;
+        },
+        .regnamespace => if (hook.namespace_lookup) |lookup| try lookup(hook.ptr, input, true) else null,
+        .regprocedure => if (hook.procedure_lookup) |lookup| try lookup(hook.ptr, input, true) else null,
+        else => if (hook.reg_lookup) |lookup| try lookup(hook.ptr, @intFromEnum(reg), input, true) else null,
+    };
+    return found orelse error.UndefinedObject;
 }
 
 /// Read-only composite layouts (Session.composites).
@@ -1465,7 +1501,12 @@ pub fn Io(comptime config: types.Config) type {
         /// too many columns, junk after the right parenthesis).
         pub noinline fn parseRecord(input: []const u8, oid: u32, layout: []const u8, session: *const Session) Error!V.Cell {
             var scratch: [format_bytes]u8 = undefined;
-            return parseRecordIn(input, oid, layout, session, &scratch, 1);
+            // Unquoting never lengthens: a longer literal takes its room
+            // from the top of the value region.
+            var claim: TopClaim = .{};
+            const large: []u8 = if (input.len > scratch.len) claim.take(session, 2) else &.{};
+            defer claim.release();
+            return parseRecordIn(input, oid, layout, session, if (large.len > scratch.len) large else &scratch, 1);
         }
 
         /// record_in over `scratch`: a nested record field's text is
@@ -1478,7 +1519,8 @@ pub fn Io(comptime config: types.Config) type {
             if (at >= input.len or input[at] != '(') return malformedRecord(session, input, "Missing left parenthesis.");
             at += 1;
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, oid);
+            var builder = try recordBuilder(&out, oid, session);
+            errdefer builder.discard();
             var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
             var first = true;
             while (fields.next()) |field| {
@@ -1492,12 +1534,14 @@ pub fn Io(comptime config: types.Config) type {
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const data_type = types.dataTypeOf(typed.ty);
                 const scanned = record_module.scanField(input, &at, scratch) catch |err| return if (err == error.InvalidTextRepresentation) malformedRecord(session, input, "Unexpected end of input.") else err;
+                builder.hold();
                 const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
                     // A nested composite field (records lane).
                     if (level >= V.record_depth) return error.StatementTooComplex;
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
                 } else parse(typed.ty, typed.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
+                try builder.rejoin();
                 // A base type field's typmod is the base type's OID (oidType).
                 try builder.append(data_type, typed.typmod, &cell);
             }
@@ -1506,6 +1550,7 @@ pub fn Io(comptime config: types.Config) type {
             at += 1;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at != input.len) return malformedRecord(session, input, "Junk after right parenthesis.");
+            try finishRecord(&builder, session);
             return .{ .record = out };
         }
 
@@ -1524,6 +1569,35 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// ExecEvalConvertRowtype (convert_tuples_by_name): a table's row as
+        /// the row of another table, usually an ancestor, whose columns it
+        /// holds by name, wherever they stand; its other columns drop out.
+        /// Null when a column is missing or of another type.
+        noinline fn rowByNames(bytes: []const u8, layout: []const u8, typmod: i32, session: *const Session) Error!?V.Cell {
+            const from = compositeLayout(session, V.Records.typeOf(bytes)) orelse return null;
+            var out: V.Text = .{};
+            var builder = try recordBuilder(&out, @intCast(typmod), session);
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (fields.next()) |field| {
+                var sources: catalog_objects.CompositeFields = .{ .bytes = from };
+                var reader = V.Records.Reader.init(bytes);
+                var item: V.Records.Field = .{};
+                const found = while (sources.next()) |source| {
+                    // A column added after the row was formed reads as NULL.
+                    if (!reader.next(&item)) item = .{ .data_type = types.typeFromOid(source.oid) orelse break false, .typmod = source.typmod };
+                    if (std.mem.eql(u8, source.name, field.name)) break source.oid == field.oid;
+                } else false;
+                if (!found) {
+                    builder.discard();
+                    return null;
+                }
+                errdefer builder.discard();
+                try builder.append(item.data_type, item.typmod, &item.cell);
+            }
+            try finishRecord(&builder, session);
+            return .{ .record = out };
+        }
+
         /// Record casts: to and from the string types by I/O conversion,
         /// between records when the target is anonymous or the same type,
         /// or when its fields have exactly the value's field types. Casts to
@@ -1535,6 +1609,9 @@ pub fn Io(comptime config: types.Config) type {
                 if (to == .record) {
                     if (typmod <= 0 or V.Records.typeOf(bytes) == @as(u32, @intCast(typmod))) return cell;
                     const layout = compositeLayout(session, @intCast(typmod)) orelse return error.CannotCoerce;
+                    if (row_types.relationOfRowType(@intCast(typmod)) != null and row_types.relationOfRowType(V.Records.typeOf(bytes)) != null) {
+                        if (try rowByNames(bytes, layout, typmod, session)) |converted| return converted;
+                    }
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};
@@ -1548,7 +1625,7 @@ pub fn Io(comptime config: types.Config) type {
                         if (types.typeOid(item.data_type) != field.oid or item.typmod != field.typmod) return error.CannotCoerce;
                     }
                     if (reader.index != reader.total) return error.CannotCoerce;
-                    return .{ .record = V.Records.retyped(bytes, @intCast(typmod)) };
+                    return .{ .record = try V.Records.retyped(bytes, @intCast(typmod), spillRegion(session)) };
                 }
                 if (!characterType(to)) return error.CannotCoerce;
                 // Text longer than a cell renders out of line (toText).
@@ -2410,6 +2487,13 @@ pub fn Io(comptime config: types.Config) type {
             var value: numeric.Numeric = .{};
             value.setCoef(bits);
             return .{ .numeric = value };
+        }
+
+        /// parse() for a table column: a reg type column (typmod its
+        /// marker) reads names.
+        pub fn parseColumn(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            if (ty == .oid and ast.regKind(typmod) != .none) return .{ .integer = try regInput(session, ast.regKind(typmod), input) };
+            return parse(ty, typmod, input, session);
         }
 
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {

@@ -88,9 +88,14 @@ pub fn main() !void {
     try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT XML, ANALYZE) SELECT 1", &result));
     // BUFFERS is accepted (B12 wave 7); an unknown option is 42601.
     try reject(error.Syntax, admin.execute("EXPLAIN (FORMAT JSON, BOGUS) SELECT 1", &result));
-    try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM explain_test", &result));
+    // A plan tree longer than this fixture's 128-byte text without value
+    // memory: refused, and the write it analyzed is undone (the trees
+    // themselves: contract-sql-viewsdml).
+    try reject(error.TextCapacity, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM explain_test", &result));
+    try admin.execute("SELECT id FROM explain_test LIMIT 1", &result);
+    try check(result.row_count == 1);
     try reject(error.Syntax, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE, ANALYZE) SELECT 1", &result));
-    try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT JSON) SELECT count(*) FROM explain_test", &result));
+    try reject(error.TextCapacity, admin.execute("EXPLAIN (FORMAT JSON) SELECT count(*) FROM explain_test", &result));
 
     try admin.execute("CREATE SEQUENCE explain_seq START 10", &result);
     try admin.execute("/* comment */ EXPLAIN (FORMAT JSON, ANALYZE FALSE) SELECT nextval('explain_seq')", &result);

@@ -96,7 +96,8 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             const layout = A.shape(bytes);
             var out: Out = .{ .buffer = buffer };
             if (array.isVector(bytes)) return vector(bytes, session, &out);
-            if (layout.ndim == 0) {
+            // array_out: no elements print as {} whatever the bounds are.
+            if (layout.count() == 0) {
                 try out.bytes("{}");
                 return buffer[0..out.len];
             }
@@ -464,6 +465,31 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                 const converted = try Io.cast(cell, from, to, typmod, session);
                 try writer.rejoin();
                 try writer.append(&converted);
+            }
+            try Io.finishArray(&writer, session);
+            return .{ .array = result };
+        }
+
+        /// A text[] whose elements are the text of `base` arrays, each read
+        /// and printed as one (an array of a domain over an array).
+        pub fn nested(bytes: []const u8, base: Type, typmod: i32, session: *const Io.SessionValues) Error!V.Cell {
+            var layout = A.shape(bytes);
+            layout.element = .text;
+            var result: V.Text = .{};
+            var writer = try Io.arrayWriter(&result, &layout, session);
+            errdefer writer.discard();
+            var reader = A.Reader.init(bytes);
+            var cell: V.Cell = undefined;
+            while (reader.next(&cell)) {
+                try session.checkpoint();
+                writer.hold();
+                var printed: V.Cell = .null_value;
+                if (cell != .null_value) {
+                    const read = Io.parse(base, typmod, cell.text.slice(), session) catch |err| return elementFailure(session, err, base, cell.text.slice());
+                    printed = try Io.cast(read, base, .text, -1, session);
+                }
+                try writer.rejoin();
+                try writer.append(&printed);
             }
             try Io.finishArray(&writer, session);
             return .{ .array = result };

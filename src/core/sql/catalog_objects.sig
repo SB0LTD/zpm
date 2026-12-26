@@ -98,6 +98,9 @@ pub const class_statistics: u32 = 3381;
 /// pg_constraint and pg_type (COMMENT ON CONSTRAINT / TYPE, round 3 ddl).
 pub const class_constraint: u32 = 2606;
 pub const class_type: u32 = 1247;
+/// pg_subscription and pg_transform (round 21, security lane).
+pub const class_subscription: u32 = 6100;
+pub const class_transform: u32 = 3576;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -239,6 +242,28 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// `grantee` (a built-in handler: heap_tableam_handler, bthandler ...).
     /// pg_am has no owner and no namespace.
     access_method = 161,
+    // PL/pgSQL lane (round 21): kind 170.
+    /// pg_trigger.tgenabled of triggers a table does not store itself:
+    /// table (`target`), `grantee` the row trigger of a partitioned table
+    /// above it whose clone this is, or 0 for the table's internal triggers
+    /// (its foreign keys' checks and actions), tgenabled in `flags`. Absent:
+    /// a clone fires as its parent's does, an internal trigger is 'O'.
+    trigger_state = 170,
+    // Security lane (round 21): kinds 162 to 164.
+    /// A transform (pg_transform row; CREATE TRANSFORM): oid, trftype in
+    /// `target`, trflang in `grantee`, the FROM SQL function in `sub` and
+    /// the TO SQL function in `flags` (0: none). No name, no owner. The
+    /// built-in languages pay no attention to transforms.
+    transform = 162,
+    /// A subscription (pg_subscription row): oid, name, owner, its options
+    /// in `flags` (subscription_*); in text the connection string (up to
+    /// `split`), then the slot name, synchronous_commit and the
+    /// publications, each NUL-terminated. It never connects: only the
+    /// `connect = false` form is accepted.
+    subscription = 163,
+    /// pg_proc.protrftypes of a routine (CREATE FUNCTION ... TRANSFORM FOR
+    /// TYPE): the routine in `target`, the type OIDs in text (4 bytes each).
+    routine_transform = 164,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -827,7 +852,7 @@ pub fn domainValueType(comptime config: types.Config, ty: types.Type, typmod: i3
     const data_type = types.dataTypeOf(ty);
     if (types.typeOfData(data_type) != ty or ty == .unknown or ty == .void or ty == .mysql_bigint_unsigned) return false;
     if (types.pseudoColumn(ty, typmod)) return false;
-    return types.validTypeTypmod(config, data_type, typmod);
+    return types.validTypeTypmod(config, data_type, typmod) and !types.markedColumn(data_type, typmod);
 }
 
 /// Role attributes (pg_authid booleans).
@@ -1174,6 +1199,51 @@ pub const Tablespace = struct {
 /// DROP TABLESPACE [IF EXISTS] name (one name, no CASCADE).
 pub const DropTablespace = struct { name: Ident = .{}, if_exists: bool = false };
 
+/// Subscription flags (pg_subscription booleans and states).
+pub const subscription_enabled: u32 = 1;
+pub const subscription_binary: u32 = 2;
+/// substream: 'f' (neither bit), 't' on, 'p' parallel.
+pub const subscription_stream_on: u32 = 4;
+pub const subscription_stream_parallel: u32 = 8;
+/// subtwophasestate 'p' (pending), else 'd'.
+pub const subscription_two_phase: u32 = 16;
+pub const subscription_disable_on_error: u32 = 32;
+pub const subscription_password_required: u32 = 64;
+pub const subscription_run_as_owner: u32 = 128;
+pub const subscription_failover: u32 = 256;
+/// suborigin 'none', else 'any'.
+pub const subscription_origin_none: u32 = 512;
+/// A slot name is given (subslotname not NULL).
+pub const subscription_slot: u32 = 1024;
+const subscription_flags: u32 = 2047;
+
+/// CREATE SUBSCRIPTION name CONNECTION 'conninfo' PUBLICATION name [, ...]
+/// [WITH (option [= value], ...)].
+pub const subscription_options: usize = 16;
+pub const Subscription = struct {
+    name: Ident = .{},
+    connection: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    publications: [list_capacity]Ident = @splat(.{}),
+    publication_count: usize = 0,
+    option_names: [subscription_options]Ident = @splat(.{}),
+    option_values: [subscription_options]CollationOptionValue = @splat(.{}),
+    option_count: usize = 0,
+};
+
+/// CREATE [OR REPLACE] TRANSFORM FOR type LANGUAGE lang (FROM SQL WITH
+/// FUNCTION signature, TO SQL WITH FUNCTION signature) and DROP TRANSFORM
+/// [IF EXISTS] FOR type LANGUAGE lang [CASCADE | RESTRICT].
+pub const Transform = struct {
+    or_replace: bool = false,
+    if_exists: bool = false,
+    cascade: bool = false,
+    /// The type's text and the functions' `name(types)` texts.
+    for_type: Span = .{},
+    language: Ident = .{},
+    from_sql: ?Span = null,
+    to_sql: ?Span = null,
+};
+
 /// CREATE ACCESS METHOD name TYPE {TABLE | INDEX} HANDLER function
 /// (CreateAmStmt).
 pub const AccessMethod = struct { name: Ident = .{}, table: bool = false, handler: Qualified = .{} };
@@ -1270,13 +1340,48 @@ pub const statistics_kinds = [_][]const u8{ "d", "f", "m" };
 const all_statistics_kinds: u32 = (1 << statistics_kinds.len) - 1;
 pub const statistics_columns = 8;
 pub const Statistics = struct {
-    name: Qualified,
+    /// has_name false: the name is chosen (ChooseExtendedStatisticName).
+    name: Qualified = .{},
+    has_name: bool = true,
     table: Qualified = .{},
+    /// A column name, or (expressions[i] not empty) an expression.
     columns: [statistics_columns]Ident = @splat(.{}),
+    expressions: [statistics_columns]Span = @splat(.{}),
+    /// Every listed element; more than statistics_columns is refused when
+    /// the statement runs (after the object checks, as PostgreSQL does).
     count: usize = 0,
-    flags: u32 = all_statistics_kinds,
+    flags: u32 = 0,
     if_not_exists: bool,
 };
+/// The NUL-separated expression texts of a statistics object.
+pub const StatisticsExpressions = struct {
+    bytes: []const u8,
+
+    pub fn next(self: *StatisticsExpressions) ?[]const u8 {
+        if (self.bytes.len == 0) return null;
+        var end: usize = 0;
+        while (end < self.bytes.len and self.bytes[end] != 0) end += 1;
+        const text = self.bytes[0..end];
+        self.bytes = self.bytes[@min(end + 1, self.bytes.len)..];
+        return text;
+    }
+
+    pub fn count(self: StatisticsExpressions) usize {
+        var rest = self;
+        var total: usize = 0;
+        while (rest.next()) |_| total += 1;
+        return total;
+    }
+};
+
+/// Logged expression texts: none empty, no more than the dimensions.
+fn statisticsExpressionsValid(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes[bytes.len - 1] == 0) return false;
+    var parts: StatisticsExpressions = .{ .bytes = bytes };
+    var total: usize = 0;
+    while (parts.next()) |part| : (total += 1) if (part.len == 0) return false;
+    return total <= statistics_columns;
+}
 pub const AlterStatistics = struct { name: Qualified, if_exists: bool, target: i32 };
 /// CREATE DOMAIN: `body` spans what follows the name (the main parser's
 /// parseDomainAt reads it; domains lane, B11 wave 6).
@@ -1450,6 +1555,11 @@ pub const Statement = union(enum) {
     /// CREATE / DROP ACCESS METHOD (round 14, near lane).
     create_access_method: AccessMethod,
     drop_access_method: Drop,
+    /// Subscriptions and transforms (round 21, security lane).
+    create_subscription: Subscription,
+    drop_subscription: Drop,
+    create_transform: Transform,
+    drop_transform: Transform,
     /// ALTER FOREIGN DATA WRAPPER / SERVER (round 6, catalog lane).
     alter_foreign: AlterForeign,
     /// CREATE / ALTER / DROP USER MAPPING (round 6, catalog lane).
@@ -1607,6 +1717,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
     if (try p.take("create")) {
         if (dialect == .postgres and p.word("event")) return .{ .event_trigger = try p.eventTrigger(.create) };
         if (dialect == .postgres and try p.take("collation")) return .{ .create_collation = try p.createCollation() };
+        if (dialect == .postgres) if (try p.createTransform()) |transform| return .{ .create_transform = transform };
         if (dialect == .postgres) if (try p.createDdlObject()) |object| return .{ .create_ddl_object = object };
         if (try p.take("domain")) return .{ .create_domain = try p.createDomain() };
         if (try p.take("type")) {
@@ -1628,7 +1739,8 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
                 try p.expect("wrapper");
                 return .{ .create_fdw = try p.fdw() };
             }
-            if (p.word("table")) return error.UnsupportedStatement;
+            // CREATE FOREIGN TABLE is the statement parser's.
+            if (p.word("table")) return if (dialect == .postgres) null else error.UnsupportedStatement;
             return error.Syntax;
         }
         if (try p.take("server")) return .{ .create_server = try p.server() };
@@ -1645,7 +1757,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         }
         if (try p.take("publication")) return .{ .create_publication = try p.publication() };
         if (dialect == .postgres and try p.take("statistics")) return .{ .create_statistics = try p.statistics() };
-        if (p.word("subscription")) return error.UnsupportedStatement;
+        if (dialect == .postgres and try p.take("subscription")) return .{ .create_subscription = try p.subscription() };
         if (try p.take("extension")) {
             var out: CreateExtension = .{ .if_not_exists = try p.ifNotExists() };
             out.name = try p.ident();
@@ -1693,6 +1805,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
             return null;
         }
         if (dialect == .postgres and try p.take("server")) return .{ .alter_foreign = try p.alterForeign(.server) };
+        if (dialect == .postgres and try p.take("subscription")) return .{ .alter_foreign = try p.alterForeign(.subscription) };
         if (dialect == .postgres and try p.take("schema")) {
             const name = try p.ident();
             if (try p.take("rename")) {
@@ -1803,7 +1916,20 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         }
         if (try p.take("publication")) return .{ .drop_publication = try p.dropList() };
         if (try p.take("extension")) return .{ .drop_extension = try p.dropList() };
-        if (p.word("subscription")) return error.UnsupportedStatement;
+        if (dialect == .postgres and try p.take("subscription")) {
+            var out: Drop = .{ .if_exists = try p.ifExists(), .count = 1 };
+            out.names[0] = try p.ident();
+            out.cascade = try p.dropBehavior();
+            try p.finish();
+            return .{ .drop_subscription = out };
+        }
+        if (dialect == .postgres and try p.take("transform")) {
+            var out: Transform = .{ .if_exists = try p.ifExists() };
+            try p.transformTarget(&out);
+            out.cascade = try p.dropBehavior();
+            try p.finish();
+            return .{ .drop_transform = out };
+        }
         return null;
     }
     if (try p.take("grant")) return .{ .grant = try p.grant(false, dialect == .postgres, false) };
@@ -2747,10 +2873,10 @@ const Parser = struct {
 
     fn statistics(self: *Parser) Error!Statistics {
         const conditional = try self.ifNotExists();
-        if (self.word("on") or self.symbol(.lparen)) return error.UnsupportedStatement;
-        var out: Statistics = .{ .name = try self.qualified(), .if_not_exists = conditional };
+        if (self.symbol(.lparen)) return error.Syntax;
+        var out: Statistics = .{ .if_not_exists = conditional, .has_name = !self.word("on") };
+        if (out.has_name) out.name = try self.qualified() else if (conditional) return error.Syntax;
         if (try self.takeSymbol(.lparen)) {
-            out.flags = 0;
             while (true) {
                 const flag: u32 = if (try self.take("ndistinct")) 1 else if (try self.take("dependencies")) 2 else if (try self.take("mcv")) 4 else return error.Syntax;
                 out.flags |= flag;
@@ -2760,9 +2886,11 @@ const Parser = struct {
         }
         try self.expect("on");
         while (true) {
-            if (out.count == statistics_columns) return error.ProgramLimitExceeded;
-            if (self.symbol(.lparen)) return error.UnsupportedStatement;
-            out.columns[out.count] = try self.ident();
+            const element = try self.statisticsElement();
+            if (out.count < statistics_columns) {
+                out.columns[out.count] = element.column;
+                out.expressions[out.count] = element.expression;
+            }
             out.count += 1;
             if (!try self.takeSymbol(.comma)) break;
         }
@@ -2771,6 +2899,43 @@ const Parser = struct {
         if (!self.atEnd()) return error.UnsupportedStatement;
         try self.finish();
         return out;
+    }
+
+    /// stats_param: a column name, a function call or `(expression)`.
+    fn statisticsElement(self: *Parser) Error!struct { column: Ident = .{}, expression: Span = .{} } {
+        const start = self.current.start - self.current.prefix;
+        if (!self.symbol(.lparen)) {
+            // coalesce(...) and the like are calls by a reserved word.
+            if (self.current.kind == .word and lexer.reserved(self.current.keyword)) {
+                try self.advance();
+                if (!self.symbol(.lparen)) return error.Syntax;
+            } else {
+                const column = try self.ident();
+                const qualified_name = try self.takeSymbol(.dot);
+                if (qualified_name) _ = try self.ident();
+                if (!self.symbol(.lparen)) return if (qualified_name) error.Syntax else .{ .column = column };
+            }
+            const end = try self.balanced();
+            return .{ .expression = .{ .start = start, .len = end - start } };
+        }
+        const inner = self.current.end;
+        const end = try self.balanced() - 1;
+        if (end <= inner) return error.Syntax;
+        return .{ .expression = .{ .start = inner, .len = end - inner } };
+    }
+
+    /// Skips a parenthesized group; the offset past its `)`.
+    fn balanced(self: *Parser) Error!usize {
+        var depth: usize = 0;
+        while (true) {
+            if (self.atEnd()) return error.Syntax;
+            if (self.symbol(.lparen)) depth += 1;
+            const closing = self.symbol(.rparen);
+            if (closing) depth -= 1;
+            const end = self.current.end;
+            try self.advance();
+            if (closing and depth == 0) return end;
+        }
     }
 
     fn alterStatistics(self: *Parser) Error!AlterStatistics {
@@ -3747,6 +3912,101 @@ const Parser = struct {
         return out;
     }
 
+    /// CREATE [OR REPLACE] TRANSFORM; null (nothing taken) for any other
+    /// statement.
+    fn createTransform(self: *Parser) Error!?Transform {
+        var probe = self.*;
+        var out: Transform = .{};
+        if (try probe.take("or")) {
+            if (!try probe.take("replace")) return null;
+            out.or_replace = true;
+        }
+        if (!try probe.take("transform")) return null;
+        self.* = probe;
+        try self.transformTarget(&out);
+        try self.expectSymbol(.lparen);
+        while (true) {
+            const from = try self.take("from");
+            if (!from) try self.expect("to");
+            if ((if (from) out.from_sql else out.to_sql) != null) return error.Syntax;
+            try self.expect("sql");
+            try self.expect("with");
+            try self.expect("function");
+            const start = self.current.start - self.current.prefix;
+            _ = try self.qualified();
+            if (!self.symbol(.lparen)) return error.UnsupportedStatement;
+            var depth: usize = 0;
+            const end = while (!self.atEnd()) {
+                const close = self.current.end;
+                if (self.symbol(.lparen)) depth += 1;
+                if (self.symbol(.rparen)) depth -= 1;
+                try self.advance();
+                if (depth == 0) break close;
+            } else return error.Syntax;
+            const span: Span = .{ .start = start, .len = end - start };
+            if (from) out.from_sql = span else out.to_sql = span;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+        try self.finish();
+        return out;
+    }
+
+    /// `FOR type LANGUAGE name`.
+    fn transformTarget(self: *Parser, out: *Transform) Error!void {
+        try self.expect("for");
+        const start = self.current.start - self.current.prefix;
+        var end = start;
+        while (!self.word("language")) {
+            if (self.atEnd()) return error.Syntax;
+            end = self.current.end + self.current.suffix;
+            try self.advance();
+        }
+        if (end == start) return error.Syntax;
+        out.for_type = .{ .start = start, .len = end - start };
+        try self.advance();
+        out.language = try self.ident();
+    }
+
+    fn subscription(self: *Parser) Error!Subscription {
+        var out: Subscription = .{ .name = try self.ident() };
+        try self.expect("connection");
+        out.connection = try self.string();
+        try self.expect("publication");
+        while (true) {
+            if (out.publication_count == list_capacity) return error.ProgramLimitExceeded;
+            out.publications[out.publication_count] = try self.anyName();
+            out.publication_count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        if (try self.take("with")) {
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.option_count == subscription_options) return error.ProgramLimitExceeded;
+                out.option_names[out.option_count] = try self.anyName();
+                const value = &out.option_values[out.option_count];
+                out.option_count += 1;
+                value.* = .{ .kind = .bare };
+                if (try self.takeSymbol(.eq)) {
+                    const token = self.current;
+                    switch (token.kind) {
+                        .word, .quoted_word => value.* = .{ .kind = .name, .name = try self.anyName() },
+                        .string => value.* = .{ .kind = .string, .string = try self.string() },
+                        .integer, .decimal => {
+                            value.* = .{ .kind = .number, .span = .{ .start = token.start, .len = token.end - token.start } };
+                            try self.advance();
+                        },
+                        else => return error.Syntax,
+                    }
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+        try self.finish();
+        return out;
+    }
+
     fn publication(self: *Parser) Error!Publication {
         var out: Publication = .{ .name = try self.ident() };
         if (try self.take("for")) {
@@ -3940,12 +4200,12 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .user_mapping or kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc or kind == .fk_clone;
+        kind == .user_mapping or kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc or kind == .fk_clone or kind == .transform or kind == .subscription;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation or kind == .extension or kind == .event_trigger;
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .subscription or kind == .statistics or userType(kind) or kind == .collation or kind == .extension or kind == .event_trigger;
 }
 
 fn scoped(kind: Kind) bool {
@@ -4038,6 +4298,15 @@ pub fn Objects(comptime config: types.Config) type {
                 return .{ .bytes = self.text[self.split..self.text_len], .version = self.enum_version, .type_oid = self.oid };
             }
 
+            /// A statistics object's column numbers and expression texts.
+            pub fn statisticsColumns(self: *const Object) []const u8 {
+                return self.text[0..self.split];
+            }
+
+            pub fn statisticsExpressions(self: *const Object) StatisticsExpressions {
+                return .{ .bytes = self.text[self.split..self.text_len] };
+            }
+
             pub fn compositeFields(self: *const Object) CompositeFields {
                 return .{ .bytes = self.text[self.split..self.text_len] };
             }
@@ -4090,6 +4359,18 @@ pub fn Objects(comptime config: types.Config) type {
                 };
             }
 
+            /// A subscription's slot name (0), synchronous_commit (1) and
+            /// publications (from 2 on); null past the last.
+            pub fn subscriptionPart(self: *const Object, index: usize) ?[]const u8 {
+                var rest = self.text[self.split..self.text_len];
+                var at: usize = 0;
+                while (std.mem.indexOfScalar(u8, rest, 0)) |end| : (at += 1) {
+                    if (at == index) return rest[0..end];
+                    rest = rest[end + 1 ..];
+                }
+                return null;
+            }
+
             pub fn usingText(self: *const Object) []const u8 {
                 return self.text[0..self.split];
             }
@@ -4121,6 +4402,9 @@ pub fn Objects(comptime config: types.Config) type {
         /// Bumped by every committed version of a role, membership or role
         /// settings row (login caches compare it; see Database.roleAuthGeneration).
         auth_generation: u64 = 0,
+        /// A trigger_state object was inserted since the store opened: the
+        /// row write paths look for one only then.
+        trigger_states: bool = false,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4145,9 +4429,13 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn sameKey(a: *const Object, b: *const Object) bool {
             if (a.kind != b.kind) return false;
             return switch (a.kind) {
-                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method => a.oid == b.oid,
+                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method, .subscription => a.oid == b.oid,
+                // One transform per type and language.
+                .transform => a.target == b.target and a.grantee == b.grantee,
+                .routine_transform => a.target == b.target,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .index_inherits => a.target == b.target,
+                .trigger_state => a.target == b.target and a.grantee == b.grantee,
                 .fk_clone => a.oid == b.oid,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
@@ -4171,6 +4459,14 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn findKey(self: *const Self, key: *const Object, snap: storage.Snapshot) ?usize {
             for (&self.items, 0..) |*o, index| if (visible(o, snap) and sameKey(o, key)) return index;
             return null;
+        }
+
+        /// The wrapper of the server whose OID `server` spells.
+        pub fn foreignWrapperName(self: *const Self, server: []const u8, snap: storage.Snapshot) []const u8 {
+            const oid = std.fmt.parseInt(u32, server, 10) catch return "";
+            const index = self.byOid(.server, oid, snap) orelse return "";
+            const fdw = self.byOid(.fdw, self.items[index].target, snap) orelse return "";
+            return self.items[fdw].name.slice();
         }
 
         pub fn byOid(self: *const Self, kind: Kind, oid: u32, snap: storage.Snapshot) ?usize {
@@ -4296,6 +4592,17 @@ pub fn Objects(comptime config: types.Config) type {
             o.xmax_cid = 0;
             o.xmax_csn = 0;
             if (csn != 0 and authKind(o.kind)) self.auth_generation +%= 1;
+            if (o.kind == .trigger_state) self.trigger_states = true;
+        }
+
+        /// The recorded tgenabled of table `table`'s clone of row trigger
+        /// `trigger` (0: its internal triggers), if any.
+        pub fn triggerState(self: *const Self, table: u32, trigger: u32, snap: storage.Snapshot) ?u8 {
+            if (!self.trigger_states) return null;
+            for (&self.items) |*o| {
+                if (o.kind == .trigger_state and o.target == table and o.grantee == trigger and visible(o, snap)) return @intCast(o.flags);
+            }
+            return null;
         }
 
         pub fn mark(self: *Self, index: usize, xmax: storage.TxRef, cid: u32) void {
@@ -4740,7 +5047,8 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
-                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or
+                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or
+                (raw >= @intFromEnum(Kind.transform) and raw <= @intFromEnum(Kind.routine_transform)) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -4758,10 +5066,22 @@ pub fn Objects(comptime config: types.Config) type {
             return o;
         }
 
+        /// The connection string holds no NUL; then a slot name exactly
+        /// when the flag says so, synchronous_commit and a publication.
+        fn subscriptionTextValid(o: *const Object) bool {
+            if (std.mem.indexOfScalar(u8, o.text[0..o.split], 0) != null) return false;
+            if (o.text_len == o.split or o.text[o.text_len - 1] != 0) return false;
+            const slot = o.subscriptionPart(0) orelse return false;
+            const publication = o.subscriptionPart(2) orelse return false;
+            return (slot.len != 0) == (o.flags & subscription_slot != 0) and publication.len != 0;
+        }
+
         fn checkKey(o: *const Object) Error!void {
             const ok = switch (o.kind) {
-                .role, .fdw, .publication, .tablespace => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
+                .role, .fdw, .publication, .tablespace, .subscription => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .access_method => o.oid != 0 and o.target == 0 and o.sub == 0,
+                .transform => o.oid >= first_oid and o.target != 0 and o.grantee != 0,
+                .routine_transform => o.oid == 0 and o.target >= first_oid and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
@@ -4774,6 +5094,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 .index_inherits => o.oid == 0 and o.target != 0 and o.grantee != 0 and o.target != o.grantee and o.sub == 0,
+                .trigger_state => o.oid == 0 and o.target != 0 and o.sub == 0,
                 .fk_clone => o.oid >= first_oid and o.target != 0 and o.grantee != 0 and o.sub != 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
                 // legacy grantor) or the grantor's OID. Grant rows carry
@@ -4908,13 +5229,23 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .tablespace => has_name and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.owner != 0 and settingEntriesValid(o.textSlice()),
                 .access_method => has_name and (o.flags == 't' or o.flags == 'i') and o.grantee != 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner == 0,
-                .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
-                    o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
+                .transform => !has_name and o.owner == 0 and (o.sub != 0 or o.flags != 0) and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .routine_transform => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
+                    o.text_len != 0 and o.text_len % 4 == 0,
+                .subscription => has_name and o.owner != 0 and o.flags & ~subscription_flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    subscriptionTextValid(&o),
+                // Column numbers (stxkeys) up to split, then the expressions
+                // (stxexprs), NUL-separated. Only a single expression has
+                // no kind of its own.
+                .statistics => has_name and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    o.owner != 0 and o.split <= statistics_columns and
+                    if (o.split == o.text_len) o.flags != 0 and o.split >= 2 else (o.flags != 0 or o.split == 0) and statisticsExpressionsValid(o.text[o.split..o.text_len]),
                 // A table's column list (prattrs): two-byte attnums.
                 .publication_table => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split == o.text_len and o.text_len % 2 == 0 and o.text_len <= 2 * publication_column_capacity,
                 .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .index_inherits => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                .trigger_state => !has_name and o.owner == 0 and (o.flags == 'O' or o.flags == 'D' or o.flags == 'R' or o.flags == 'A') and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 .fk_clone => has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
@@ -5013,7 +5344,8 @@ pub fn Objects(comptime config: types.Config) type {
                 const array_name = if (o.split == 0) o.textSlice() else o.arrayName();
                 for (array_name) |byte| if (byte == 0) return error.InvalidChangeRecord;
             } else if (o.kind == .statistics) {
-                for (o.textSlice()[1..], o.textSlice()[0..o.text_len - 1]) |next, prior| {
+                const columns = o.statisticsColumns();
+                for (columns[@min(1, columns.len)..], columns[0..columns.len -| 1]) |next, prior| {
                     if (next <= prior) return error.InvalidChangeRecord;
                 }
             }
@@ -5223,7 +5555,7 @@ pub fn Objects(comptime config: types.Config) type {
                     out.acl_flags = o.flags;
                     out.acl_options = o.grant_flags;
                 }
-                if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
+                if (o.kind == .statistics) out.last_statistics_column = if (o.split != 0) o.text[o.split - 1] else 0;
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
                 // A composite type's attribute count (its attribute comments).
                 if (o.kind == .composite_type) out.acl_columns = o.composite_field_count;
@@ -5453,6 +5785,7 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!self.explicitPublication(target) or (grantee != 2200 and grantee < first_oid) or !ctx.objectSchemaLive(grantee)) return error.ChangeRecordConflict;
                     },
                     .index_inherits => if (!ctx.objectIndexLive(target) or !ctx.objectIndexLive(grantee)) return error.ChangeRecordConflict,
+                    .trigger_state => if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict,
                     .fk_clone => if (!ctx.objectTableLive(target) or !ctx.objectTableLive(grantee)) return error.ChangeRecordConflict,
                     .member => {
                         const group_live = self.roleExists(target);

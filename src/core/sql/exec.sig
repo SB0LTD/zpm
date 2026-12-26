@@ -14,6 +14,7 @@ const sort_module = @import("sort.sig");
 const grouping_order = @import("grouping_order.sig");
 const top_n = @import("top_n.sig");
 const stack_guard = @import("stack_guard.sig");
+const column_statistics = @import("column_statistics.sig");
 const catalog = @import("catalog.sig");
 const aggregate_stats = @import("aggregates_stat.sig");
 const numeric_module = @import("numeric.sig");
@@ -660,6 +661,23 @@ pub fn Exec(comptime config: types.Config) type {
             source_index: usize = 0,
             projection: ?*CatalogProjection = null,
             filter: ?*CatalogFilter = null,
+            /// Set while a catalog's own rows are sampled (pg_statistic).
+            collector: ?*Collector = null,
+
+            /// Counts the rows of a catalog, then keeps a sample of them.
+            pub const Collector = struct {
+                sampler: ?*column_statistics.Sampler = null,
+                rows: []V.Cell = &.{},
+                count: usize = 0,
+
+                fn add(self: *Collector, cells: []const V.Cell) void {
+                    if (self.sampler) |sampler| {
+                        if (!sampler.take() or (self.count + 1) * cells.len > self.rows.len) return;
+                        @memcpy(self.rows[self.count * cells.len ..][0..cells.len], cells);
+                    }
+                    self.count += 1;
+                }
+            };
 
             const CatalogProjection = struct {
                 plan: *const B.Plan,
@@ -675,11 +693,97 @@ pub fn Exec(comptime config: types.Config) type {
             /// In a single bound query block, all column references are in
             /// this pool and their relation ordinals have one meaning.
             pub fn referencesColumn(self: *const RowSink, column: usize) bool {
-                if (self.query.plans.len != 1) return true;
+                if (self.query.plans.len != 1 or self.collector != null) return true;
                 for (self.query.pool.nodes[0..self.query.pool.len]) |node| {
                     if (node.kind == .column and node.level == 0 and node.relation == self.source_index and node.column == column) return true;
                 }
                 return false;
+            }
+
+            /// Workspace an emitter borrows between two rows (the samples of
+            /// pg_statistic), taken from the workspace's high end: the
+            /// rows added meanwhile stay contiguous at its low end.
+            pub fn borrow(self: *const RowSink) usize {
+                return self.query.work.cell_high;
+            }
+
+            pub fn giveBack(self: *const RowSink, at: usize) void {
+                self.query.work.cell_high = at;
+            }
+
+            /// Cells a borrower may still take.
+            pub fn room(self: *const RowSink) usize {
+                return self.query.work.cell_high - self.query.work.cell_low;
+            }
+
+            pub fn scratch(self: *const RowSink, comptime T: type, count: usize) Error![]T {
+                comptime {
+                    if (@alignOf(T) > @alignOf(V.Cell)) @compileError("workspace scratch must align");
+                }
+                if (count == 0) return &.{};
+                const work = self.query.work;
+                const taken = (count * @sizeOf(T) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (work.cell_high - work.cell_low < taken) return work.short(.work_cells);
+                work.cell_high -= taken;
+                const items: [*]T = @ptrCast(@alignCast(&work.cells[work.cell_high]));
+                return items[0..count];
+            }
+
+            /// Whether a row can still pass the WHERE when only its columns
+            /// in `known` are filled in: a conjunct reading other columns
+            /// does not decide. Lets an emitter skip a costly row.
+            pub fn mayKeep(self: *RowSink, cells: []const V.Cell, known: u64) Error!bool {
+                if (self.projection) |projection| {
+                    projection.context.tuple[0] = cells.ptr;
+                    return self.knownKeep(&projection.context, projection.plan.where, known);
+                }
+                if (self.filter) |filter| {
+                    filter.context.tuple[self.source_index] = cells.ptr;
+                    return self.knownKeep(&filter.context, filter.predicate, known);
+                }
+                return true;
+            }
+
+            fn knownKeep(self: *const RowSink, ctx: *E.Context, id: u16, known: u64) Error!bool {
+                if (id == none) return true;
+                const n = &self.query.pool.nodes[id];
+                if (n.kind == .and_op) return try self.knownKeep(ctx, n.a, known) and try self.knownKeep(ctx, n.b, known);
+                if (!self.query.availableWithin(id, self.source_index, self.source_index, true) or !self.readsKnown(id, known)) return true;
+                return (try E.truth(ctx, id)) == true;
+            }
+
+            /// Every column under `id` (a node availableWithin accepted) is
+            /// one of `known`.
+            fn readsKnown(self: *const RowSink, id: u16, known: u64) bool {
+                if (id == none) return true;
+                const n = &self.query.pool.nodes[id];
+                return switch (n.kind) {
+                    .column => n.column < 64 and known >> @intCast(n.column) & 1 != 0,
+                    .binary, .and_op, .or_op => self.readsKnown(n.a, known) and self.readsKnown(n.b, known),
+                    .not_op, .test_op, .like => self.readsKnown(n.a, known),
+                    .in_list => blk: {
+                        if (!self.readsKnown(n.a, known)) break :blk false;
+                        var item = n.b;
+                        while (item != none) : (item = self.query.pool.nodes[item].next) if (!self.readsKnown(item, known)) break :blk false;
+                        break :blk true;
+                    },
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .param, .cast => true,
+                    else => false,
+                };
+            }
+
+            /// add() of a row whose long values were built in the value
+            /// region from `values_used` on: given back unless the kept row
+            /// still refers to one, so that a view of many long values
+            /// needs room for the ones the statement asked for only.
+            pub fn addBuilt(self: *RowSink, cells: []const V.Cell, values_used: usize) Error!void {
+                const work = self.query.work;
+                const low = work.cell_low;
+                try self.add(cells);
+                if (self.collector != null) return;
+                const values = self.valueBytes() orelse return;
+                for (work.cells[low..work.cell_low]) |*cell| if (V.outOfLine(cell) != null) return;
+                values.used = values_used;
             }
 
             pub fn add(self: *RowSink, cells: []const V.Cell) Error!void {
@@ -687,6 +791,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // An emitter whose row disagrees with its view's width would
                 // write into the next workspace row (B12 wave 7, RB-20).
                 if (cells.len != self.width) return error.InternalError;
+                if (self.collector) |collector| return collector.add(cells);
                 if (self.projection) |projection| {
                     if (self.list.count >= projection.wanted) return;
                     projection.context.tuple[0] = cells.ptr;
@@ -1141,6 +1246,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
                 if (p.series == .event_objects) return self.eventObjectRows(p);
                 if (p.series == .server_files) return self.serverFileRows(p, &ctx);
+                if (p.series == .keywords) return self.keywordRows(p);
                 if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
@@ -1194,7 +1300,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows, .server_files => unreachable,
+                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects, .rows_from, .heap_rows, .server_files, .keywords => unreachable,
                 }
                 if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
@@ -1502,6 +1608,26 @@ pub fn Exec(comptime config: types.Config) type {
                     row_cells[0] = try E.textCell(option[0 .. separator orelse option.len]);
                     row_cells[1] = if (separator) |index| try E.textCell(option[index + 1 ..]) else .null_value;
                     if (p.ordinality) row_cells[2] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// pg_get_keywords: every word of the grammar with its category.
+            noinline fn keywordRows(self: *Query, p: *const B.Plan) Error!List {
+                const list = @import("keywords.sig");
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                for (&list.words) |entry| {
+                    try self.session.checkpoint();
+                    const keyword: list.Keyword = .of(entry);
+                    const at = try self.cells(p.width);
+                    const row_cells = self.work.cells[at..][0..p.width];
+                    row_cells[0] = try E.textCell(keyword.word);
+                    row_cells[1] = .{ .pg_internal_char = keyword.category };
+                    row_cells[2] = .{ .boolean = keyword.bare_label };
+                    row_cells[3] = try E.textCell(keyword.categoryText());
+                    row_cells[4] = try E.textCell(keyword.labelText());
+                    if (p.ordinality) row_cells[5] = .{ .integer = @as(i64, rows.count) + 1 };
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
@@ -2141,9 +2267,10 @@ pub fn Exec(comptime config: types.Config) type {
                     try ctx.session.checkpoint();
                     ordinal += 1;
                     var out: V.Text = .{};
-                    var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                    var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
                     try builder.append(element_type, -1, &element);
                     try builder.append(.integer, -1, &.{ .integer = ordinal });
+                    try Io.finishRecord(&builder, ctx.session);
                     const cell: V.Cell = .{ .record = out };
                     if (!try sink.row(sink.context, &cell)) return;
                 }
@@ -5218,6 +5345,11 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var next = first + 1;
                 while (next <= last) {
+                    if (B.acrossKeys(self.pool, self.plans, p, next, last)) |keys| {
+                        current = try self.joinAcross(p, ctx, tuple_rows, outer, current, next, first, judged, keys);
+                        next += 2;
+                        continue;
+                    }
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
                     if (end < next or end > last) return error.UnsupportedStatement;
                     current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end, first, judged);
@@ -5308,6 +5440,93 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
 
+            /// The rows of LATERAL item `source` for each tuple of `left`:
+            /// a start and a count per tuple. `filtered`: a tuple that the
+            /// WHERE conjuncts over items 0..through reject has none.
+            fn lateralLists(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, left: Tuples, source: *const B.Source, filtered: bool, judged: ?usize, through: usize) Error!u32 {
+                const lists = try self.refs(@as(usize, left.count) * 2);
+                for (0..left.count) |index| {
+                    self.setTuple(p, ctx, tuple_rows, left, index);
+                    if (filtered and !try self.earlyKeepFrom(ctx, p.where, judged, through)) {
+                        self.work.refs[lists + index * 2] = @intCast(self.work.ref_low);
+                        self.work.refs[lists + index * 2 + 1] = 0;
+                        continue;
+                    }
+                    // A run of the item as written leaves its scratch
+                    // below its rows: the rows move to the persistent
+                    // top and the scratch is released, so the item can
+                    // run for every left tuple (a keyed block's rows
+                    // are there already).
+                    const child = &self.plans.items[source.plan];
+                    const before = self.mark();
+                    var rows = try self.blockRows(source.plan, ctx);
+                    const keyed = child.decor.count != 0 and self.work.cache[source.plan].decor == .built;
+                    if (!keyed and !child.carry and !child.locking and child.function == none) {
+                        rows = try self.persist(rows, child.width);
+                        self.release(before);
+                    }
+                    self.work.refs[lists + index * 2] = rows.start;
+                    self.work.refs[lists + index * 2 + 1] = rows.count;
+                }
+                return lists;
+            }
+
+            /// Joins items j and j + 1 to `left`, the LATERAL item j + 1
+            /// first (binder acrossKeys): it runs for each left tuple, and
+            /// each of its rows meets the rows of item j with equal keys,
+            /// hashed once. The product of `left` and item j is never made.
+            noinline fn joinAcross(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, first: usize, judged: *?usize, keys: JH.Keys) Error!Tuples {
+                const judged_before = judged.*;
+                const item = &p.sources[j];
+                const behind = &p.sources[j + 1];
+                const width: u32 = @intCast(p.source_count);
+                const prune = generalPrune(p, first);
+                const lists = try self.lateralLists(p, ctx, tuple_rows, left, behind, prune, judged_before, j - 1);
+                const rows = try self.sourceRows(item, outer, false, j, none);
+                // A table that does not fit leaves every row a candidate.
+                const n: usize = rows.count;
+                const hashed = JH.Table.refsNeeded(n) <= (self.work.ref_high - self.work.ref_low) / 2;
+                var table: JH.Table = .{};
+                if (hashed) {
+                    table = JH.Table.init(self.work.refs[0..], try self.refs(JH.Table.refsNeeded(n)), n);
+                    var position = n;
+                    while (position != 0) {
+                        position -= 1;
+                        try self.session.checkpoint();
+                        ctx.tuple[j] = self.rowOf(item, self.work.refs[rows.start + position], tuple_rows.get(j));
+                        if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                            table.insert(self.work.refs[0..], @intCast(position), code);
+                        } else table.skip(self.work.refs[0..], @intCast(position));
+                    }
+                    self.work.stream_stats.hash_joins += 1;
+                    self.work.stream_stats.hash_build_rows += n;
+                }
+                var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = width };
+                for (0..left.count) |li| {
+                    self.setTuple(p, ctx, tuple_rows, left, li);
+                    const found: List = .{ .start = self.work.refs[lists + li * 2], .count = self.work.refs[lists + li * 2 + 1] };
+                    for (self.handles(found)) |handle| {
+                        try self.session.checkpoint();
+                        ctx.tuple[j + 1] = self.rowOf(behind, handle, tuple_rows.get(j + 1));
+                        const code = (try keyCode(ctx, keys.probe[0..keys.count])) orelse continue;
+                        var position: u32 = if (hashed) table.head(self.work.refs[0..], code) else if (n != 0) 0 else JH.absent;
+                        while (position != JH.absent) : (position = if (hashed) table.next(self.work.refs[0..], position, code) else if (position + 1 < n) position + 1 else JH.absent) {
+                            try self.session.checkpoint();
+                            const candidate = self.work.refs[rows.start + position];
+                            ctx.tuple[j] = self.rowOf(item, candidate, tuple_rows.get(j));
+                            if ((try E.truth(ctx, behind.on)) != true) continue;
+                            if (prune and !try self.earlyKeepFrom(ctx, p.where, judged_before, j + 1)) continue;
+                            try self.emitPair(&out, left, li, left, null, width);
+                            const at = out.start + (out.count - 1) * width;
+                            self.work.refs[at + j] = candidate;
+                            self.work.refs[at + j + 1] = handle;
+                        }
+                    }
+                }
+                if (prune) judged.* = j + 1;
+                return out;
+            }
+
             /// Joins the operand of items j..end (the item's join kind and
             /// condition) to `left`.
             fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize, first: usize, judged: *?usize) Error!Tuples {
@@ -5335,30 +5554,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var lists: u32 = 0;
                 var right: Tuples = .{ .start = 0, .count = 0, .width = width };
                 if (lateral) {
-                    lists = try self.refs(@as(usize, left.count) * 2);
-                    for (0..left.count) |index| {
-                        self.setTuple(p, ctx, tuple_rows, left, index);
-                        if (filtered and !try self.earlyKeepFrom(ctx, p.where, judged_before, j - 1)) {
-                            self.work.refs[lists + index * 2] = @intCast(self.work.ref_low);
-                            self.work.refs[lists + index * 2 + 1] = 0;
-                            continue;
-                        }
-                        // A run of the item as written leaves its scratch
-                        // below its rows: the rows move to the persistent
-                        // top and the scratch is released, so the item can
-                        // run for every left tuple (a keyed block's rows
-                        // are there already).
-                        const child = &self.plans.items[source.plan];
-                        const before = self.mark();
-                        var rows = try self.blockRows(source.plan, ctx);
-                        const keyed = child.decor.count != 0 and self.work.cache[source.plan].decor == .built;
-                        if (!keyed and !child.carry and !child.locking and child.function == none) {
-                            rows = try self.persist(rows, child.width);
-                            self.release(before);
-                        }
-                        self.work.refs[lists + index * 2] = rows.start;
-                        self.work.refs[lists + index * 2 + 1] = rows.count;
-                    }
+                    lists = try self.lateralLists(p, ctx, tuple_rows, left, source, filtered, judged_before, j - 1);
                 } else if (operand_lateral) {
                     // The operand's tuples for each left tuple, whose slots
                     // they repeat so that the items inside can read them.
@@ -15253,6 +15449,12 @@ pub fn Exec(comptime config: types.Config) type {
                         } else {
                             // No determinable collation (B11 wave 6): 42P22.
                             if (agg.indeterminate) return error.IndeterminateCollation;
+                            // array_cmp: anyarray inputs (pg_statistic) may
+                            // hold different element types.
+                            if (input.* == .array and V.Arrays.shape(input.array.slice()).element != V.Arrays.shape(acc.value.array.slice()).element) {
+                                if (self.session.report) |report| _ = report.begin(error.TypeMismatch).message("cannot compare arrays of different element types", .{});
+                                return error.TypeMismatch;
+                            }
                             const order = V.compare(input, &acc.value);
                             if ((agg.kind == .min and order < 0) or (agg.kind == .max and order > 0)) acc.value = input.*;
                         }
@@ -18446,11 +18648,12 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn breadthRecord(self: *Query, definition: *const B.CteDef, row_cells: []const V.Cell, depth: i64) Error!V.Cell {
                 const tys = self.plans.items[definition.plan].tys;
                 var out: V.Text = .{};
-                var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                var builder = try Io.recordBuilder(&out, types.record_oid, self.session);
                 try builder.append(.integer, -1, &.{ .integer = depth });
                 for (definition.search_columns[0..definition.search_count]) |column| {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
+                try Io.finishRecord(&builder, self.session);
                 return .{ .record = out };
             }
 
@@ -18461,10 +18664,11 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
                 const tys = self.plans.items[definition.plan].tys;
                 var element: V.Text = .{};
-                var builder = try V.Records.Builder.begin(&element, types.record_oid);
+                var builder = try Io.recordBuilder(&element, types.record_oid, self.session);
                 for (definition.search_columns[0..definition.search_count]) |column| {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
+                try Io.finishRecord(&builder, self.session);
                 const above: ?*const V.Cell = if (parent) |up| &self.work.cells[up + definition.ord_column] else null;
                 var count: usize = 1;
                 if (above) |cell| {
