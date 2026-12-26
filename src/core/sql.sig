@@ -45393,9 +45393,8 @@ pub fn Database(comptime config: Config) type {
         /// The size of a COPY FROM file just opened (0: not told).
         pub fn copyFileSize(self: *Self, handle: usize) Error!u64 {
             const files = self.large_object_files orelse return 0;
-            const size = files.size orelse return 0;
-            return size(handle) catch
-                return self.raiseWith(error.FileAccessFailure).message("could not stat COPY file: Input/output error", .{}).raise();
+            return (files.size(handle) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not stat COPY file: Input/output error", .{}).raise()) orelse 0;
         }
 
         /// ON_ERROR IGNORE: the row is skipped (counted; a verbose NOTICE

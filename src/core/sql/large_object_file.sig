@@ -9,9 +9,42 @@ pub const Access = struct {
     read: *const fn (handle: usize, output: []u8) Error!usize,
     write: *const fn (handle: usize, input: []const u8) Error!void,
     close: *const fn (handle: usize) Error!void,
-    /// The length of a file just opened for reading (COPY FROM's
-    /// bytes_total); null: the streams do not tell.
-    size: ?*const fn (handle: usize) Error!u64 = null,
+    /// What only some streams offer; null: none of it.
+    more: ?*const More = null,
+
+    /// The length of a file just opened for reading, and the directory
+    /// the relative paths of `open` start from.
+    pub const More = struct {
+        /// COPY FROM's bytes_total.
+        size: ?*const fn (handle: usize) Error!u64 = null,
+        /// pg_stat_file: one path, symbolic links followed.
+        status: ?*const fn (path: []const u8) Error!Status = null,
+        /// pg_ls_dir and its kin: every entry of a directory (`.` and `..`
+        /// too) in the system's order.
+        list: ?*const fn (path: []const u8, visit: Visit) Error!void = null,
+    };
+
+    /// PostgreSQL-epoch microseconds; null: the system does not tell.
+    pub const Status = struct {
+        directory: bool = false,
+        regular: bool = false,
+        size: u64 = 0,
+        accessed_us: ?i64 = null,
+        modified_us: ?i64 = null,
+        changed_us: ?i64 = null,
+        created_us: ?i64 = null,
+    };
+
+    /// Receives directory entries; false ends the listing.
+    pub const Visit = struct {
+        context: *anyopaque,
+        each: *const fn (context: *anyopaque, name: []const u8) Error!bool,
+    };
+
+    pub fn size(self: *const Access, handle: usize) Error!?u64 {
+        const more = self.more orelse return null;
+        return if (more.size) |tell| try tell(handle) else null;
+    }
 
     pub fn native(comptime Stream: type) Access {
         const Adapter = struct {
@@ -34,10 +67,46 @@ pub const Access = struct {
             fn size(handle: usize) Error!u64 {
                 return Stream.size(handle) catch |err| return fileError(err);
             }
+
+            fn status(path: []const u8) Error!Status {
+                const found = Stream.status(path) catch |err| return fileError(err);
+                return .{
+                    .directory = found.directory, .regular = found.regular, .size = found.size,
+                    .accessed_us = postgresEpoch(found.accessed_us), .modified_us = postgresEpoch(found.modified_us),
+                    .changed_us = postgresEpoch(found.changed_us), .created_us = postgresEpoch(found.created_us),
+                };
+            }
+
+            fn list(path: []const u8, visit: Visit) Error!void {
+                // The visitor's own error passes through unchanged.
+                const Walk = struct {
+                    visit: Visit,
+                    failure: ?Error = null,
+                    fn each(walk: *@This(), name: []const u8) anyerror!bool {
+                        return walk.visit.each(walk.visit.context, name) catch |err| {
+                            walk.failure = err;
+                            return false;
+                        };
+                    }
+                };
+                var walk: Walk = .{ .visit = visit };
+                Stream.list(path, &walk, &Walk.each) catch |err| return fileError(err);
+                if (walk.failure) |err| return err;
+            }
+
+            const more: More = .{
+                .size = if (@hasDecl(Stream, "size")) &size else null,
+                .status = if (@hasDecl(Stream, "status")) &status else null,
+                .list = if (@hasDecl(Stream, "list")) &list else null,
+            };
         };
-        return .{ .open = &Adapter.open, .read = &Adapter.read, .write = &Adapter.write, .close = &Adapter.close, .size = if (@hasDecl(Stream, "size")) &Adapter.size else null };
+        return .{ .open = &Adapter.open, .read = &Adapter.read, .write = &Adapter.write, .close = &Adapter.close, .more = &Adapter.more };
     }
 };
+
+fn postgresEpoch(unix_us: ?i64) ?i64 {
+    return (unix_us orelse return null) -| 946684800 * 1000000;
+}
 
 fn fileError(err: anyerror) Error {
     return switch (err) {
