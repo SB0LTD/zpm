@@ -1,0 +1,280 @@
+//! A media engine without a model, for testing an app against
+//! media_protocol and as the example of an engine's loop. Its pictures are
+//! test patterns, its sounds tones, its transcripts say that they are made
+//! up. No app may offer it to a user.
+//!
+//! What it does with a run is in the prompt; for tasks without a prompt, in
+//! the file name of the source:
+//!
+//!   (anything)      a pattern or a tone that depends on the words and seed
+//!   slow            steps ten times as long
+//!   note            a note beside the result
+//!   fail            ends with the error "out_of_memory"
+//!   refuse          ends with the error "refused"
+//!   crash           the engine faults in the middle
+//!   deaf            does not listen to a cancel
+//!   stray           a result outside the folder of the run
+//!   silence         a transcript without a word
+const std = @import("std");
+const media = @import("media_protocol");
+const stdio = @import("engine_stdio");
+const png = @import("png_encode");
+const files = @import("db_file");
+
+const max_side = 1024;
+var host: stdio.Host = undefined;
+const step_ms: u32 = 15;
+
+// ── Lines in and out ────────────────────────────────────────────────────────
+
+var input: [2 * media.max_line]u8 = undefined;
+var input_len: usize = 0;
+var input_ended = false;
+var words: [2 * media.max_line]u8 = undefined;
+var line_out: [64 << 10]u8 = undefined;
+
+fn say(e: media.Event) !void {
+    try host.write(try media.writeEvent(&line_out, e));
+}
+/// The first whole line there is, moved to `out`. Null: none now.
+fn nextLine(out: []u8, wait: bool) !?[]const u8 {
+    while (true) {
+        if (std.mem.indexOfScalar(u8, input[0..input_len], '\n')) |end| {
+            if (end > out.len) return error.LineTooLong;
+            @memcpy(out[0..end], input[0..end]);
+            std.mem.copyForwards(u8, input[0 .. input_len - end - 1], input[end + 1 .. input_len]);
+            input_len -= end + 1;
+            return std.mem.trim(u8, out[0..end], " \r");
+        }
+        if (input_ended) return null;
+        const n = if (wait) try host.waitRead(input[input_len..]) else (try host.tryRead(input[input_len..])) orelse return null;
+        if (n == 0) input_ended = true;
+        input_len += n;
+    }
+}
+
+var peeked: [media.max_line]u8 = undefined;
+/// Between two steps: is this run cancelled, or everything over?
+fn stopped(id: u64) !bool {
+    // A run that arrives now is a mistake of the app: one at a time.
+    while (try nextLine(&peeked, false)) |line| {
+        if (line.len == 0) continue;
+        var room: media.Room = .{ .buf = words[media.max_line..] };
+        var other: media.Run = undefined;
+        switch (media.readRequest(line, &other, &room) catch continue) {
+            .cancel => |x| if (x == id) return true,
+            .quit => std.process.exit(0),
+            .run => try say(.{ .@"error" = .{ .id = other.id, .code = "internal", .message = "Another run is not finished." } }),
+        }
+    }
+    return false;
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+fn save(path: []const u8, bytes: []const u8) !void {
+    var f = try files.File.createExclusive(path);
+    defer f.close();
+    try f.appendAll(bytes);
+}
+const Px = struct {
+    var rgba: [max_side * max_side * 4]u8 = undefined;
+    var out: [max_side * max_side * 4 + (1 << 17)]u8 = undefined;
+};
+/// `k`: how far the picture is, 0 to 1; `shift` moves it (frames).
+fn pattern(path: []const u8, w: u32, h: u32, prompt: []const u8, seed: u64, k: f32, shift: f32) !void {
+    var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(seed, prompt));
+    const r = random.random();
+    var spots: [6][6]f32 = undefined;
+    for (&spots) |*s| for (s) |*v| {
+        v.* = r.float(f32);
+    };
+    for (0..h) |y| for (0..w) |x| {
+        const u = @as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(w));
+        const v = @as(f32, @floatFromInt(y)) / @as(f32, @floatFromInt(h));
+        var c = [3]f32{ 0.10, 0.08 + 0.10 * v, 0.20 + 0.1 * u };
+        for (spots) |s| {
+            const dx = u - s[0] - 0.12 * @sin(shift + s[2] * 6);
+            const dy = v - s[1] - 0.12 * @cos(shift + s[3] * 6);
+            const g = @exp(-(dx * dx + dy * dy) * (12 + 40 * s[2]));
+            c[0] += g * s[3];
+            c[1] += g * s[4];
+            c[2] += g * s[5];
+        }
+        const noise = (1 - k) * (r.float(f32) - 0.5);
+        const p = Px.rgba[(y * w + x) * 4 ..][0..4];
+        for (c, p[0..3]) |a, *b| b.* = @intFromFloat(std.math.clamp(a * k + 0.4 * (1 - k) + noise, 0, 1) * 255);
+        p[3] = 255;
+    };
+    const n = try png.encodeRGBA(Px.rgba[0 .. @as(usize, w) * h * 4], w, h, &Px.out);
+    try save(path, Px.out[0..n]);
+}
+const rate = 24000;
+/// A row of notes, one for each word.
+fn tone(path: []const u8, ms: u64, text: []const u8, seed: u64) !void {
+    const n: usize = @intCast(ms * rate / 1000);
+    if (44 + n * 2 > Px.out.len) return error.TooLong;
+    const b = &Px.out;
+    b[0..44].* = "RIFF....WAVEfmt ................data....".* ++ [4]u8{ 0, 0, 0, 0 };
+    std.mem.writeInt(u32, b[4..8], @intCast(36 + n * 2), .little);
+    inline for (.{ .{ 16, 16 }, .{ 24, rate }, .{ 28, rate * 2 }, .{ 40, @as(u32, @intCast(n * 2)) } }) |x| std.mem.writeInt(u32, b[x[0]..][0..4], x[1], .little);
+    inline for (.{ .{ 20, 1 }, .{ 22, 1 }, .{ 32, 2 }, .{ 34, 16 } }) |x| std.mem.writeInt(u16, b[x[0]..][0..2], x[1], .little);
+    @memcpy(b[36..40], "data");
+    const note = rate * 3 / 10;
+    for (0..n) |i| {
+        const at = i / note;
+        const pitch = 180 + @as(f32, @floatFromInt(std.hash.Wyhash.hash(seed +% at, text) % 300));
+        const in: f32 = @floatFromInt(i % note);
+        const loud = @min(1, in / 400) * @exp(-in / 3500);
+        std.mem.writeInt(i16, b[44 + i * 2 ..][0..2], @intFromFloat(@sin(in * pitch * std.math.tau / rate) * loud * 16000), .little);
+    }
+    try save(path, b[0 .. 44 + n * 2]);
+}
+
+// ── Runs ────────────────────────────────────────────────────────────────────
+
+const Way = enum { slow, note, fail, refuse, crash, deaf, stray, silence };
+fn asked(r: *const media.Run, w: Way) bool {
+    const text = if (r.prompt.len != 0) r.prompt else if (std.mem.lastIndexOfAny(u8, r.source, "\\/")) |i| r.source[i + 1 ..] else r.source;
+    var it = std.mem.tokenizeAny(u8, text, " .,-_\n");
+    while (it.next()) |x| if (std.ascii.eqlIgnoreCase(x, @tagName(w))) return true;
+    return false;
+}
+
+fn refuse(r: *const media.Run, code: media.Code, message: []const u8) anyerror {
+    say(.{ .@"error" = .{ .id = r.id, .code = @tagName(code), .message = message } }) catch |err| return err;
+    return error.Told;
+}
+
+fn run(r: *const media.Run) !void {
+    const steps: u32 = if (r.steps == 0) 8 else @min(r.steps, 100);
+    const count = @max(1, r.count);
+    if (r.task == .image or r.task == .video) if (r.width > max_side or r.height > max_side) return refuse(r, .unsupported_option, "This engine makes pictures up to 1024 pixels wide and high.");
+    for ([_][]const u8{ r.source, r.mask, r.end_image, r.voice_file }) |path| if (path.len != 0) {
+        var f = files.File.openReadOnly(path) catch return refuse(r, .input_invalid, "An input file can not be read.");
+        f.close();
+    };
+    var path: [1200]u8 = undefined;
+    for (1..count + 1) |item| {
+        for (1..steps + 1) |step| {
+            host.sleepMs(if (asked(r, .slow)) step_ms * 10 else step_ms);
+            if (!asked(r, .deaf) and try stopped(r.id)) return error.Stopped;
+            try say(.{ .progress = .{ .id = r.id, .phase = "making", .done = step, .total = steps, .item = @intCast(item) } });
+            if (step == steps / 2) {
+                if (asked(r, .fail)) return refuse(r, .out_of_memory, "The graphics card has too little memory for this size.");
+                if (asked(r, .refuse)) return refuse(r, .refused, "");
+                if (asked(r, .crash)) {
+                    std.debug.print("scripted: a fault in the middle of the run\n", .{});
+                    @as(*allowzero volatile u8, @ptrFromInt(0)).* = 1;
+                }
+                if (asked(r, .note)) try say(.{ .note = .{ .id = r.id, .text = "A note from the engine: this is a test." } });
+            }
+            if (r.preview and r.task == .image and step % 3 == 0 and step < steps) {
+                const p = try std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>4}.png", .{ r.out, item, step });
+                try pattern(p, 256, @max(16, 256 * @max(1, r.height) / @max(1, r.width)), r.prompt, r.seed + item - 1, @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(steps)), 0);
+                try say(.{ .preview = .{ .id = r.id, .item = @intCast(item), .path = p } });
+            }
+        }
+        try one(r, @intCast(item), &path);
+    }
+}
+fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
+    const seed = r.seed + item - 1;
+    const out = if (asked(r, .stray)) "C:\\sbai-stray" else r.out;
+    switch (r.task) {
+        .image => {
+            var w: u32 = if (r.width == 0) 512 else r.width;
+            var h: u32 = if (r.height == 0) 512 else r.height;
+            if (r.workflow == .upscale) {
+                w = 1024;
+                h = 768;
+            }
+            const p = try std.fmt.bufPrint(path, "{s}\\{d}.png", .{ out, item });
+            if (!asked(r, .stray)) try pattern(p, w, h, r.prompt, seed, 1, 0);
+            try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = p, .seed = seed } });
+        },
+        .video => {
+            const fps = r.fps orelse 12;
+            const n: u32 = @intFromFloat(@min(60, @max(1, (r.seconds orelse 2) * fps)));
+            for (0..n) |i| {
+                if (i % 4 == 0 and try stopped(r.id)) return error.Stopped;
+                const p = try std.fmt.bufPrint(path, "{s}\\{d:0>6}.png", .{ out, i + 1 });
+                try pattern(p, @min(320, @max(64, r.width)), @min(240, @max(64, r.height)), r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
+            }
+            try say(.{ .result = .{ .id = r.id, .item = item, .kind = .frames, .path = out, .seed = seed, .fps = fps, .frames = n } });
+        },
+        .transcribe => {
+            if (asked(r, .silence)) return;
+            const lines = [_][]const u8{ "This transcript is made up.", "The test engine does not listen.", "It only says that a sound was given." };
+            for (lines, 0..) |x, i| {
+                host.sleepMs(step_ms);
+                if (try stopped(r.id)) return error.Stopped;
+                try say(.{ .text = .{ .id = r.id, .from_ms = i * 1500, .to_ms = i * 1500 + 1400, .speaker = if (!r.speakers) "" else if (i == 1) "2" else "1", .text = x } });
+            }
+        },
+        .separate => for ([_][]const u8{ "vocals", "rest" }, 1..) |name, i| {
+            const p = try std.fmt.bufPrint(path, "{s}\\{s}.wav", .{ out, name });
+            try tone(p, 3000, name, seed);
+            try say(.{ .result = .{ .id = r.id, .item = @intCast(i), .kind = .audio, .path = p, .seed = seed, .name = name } });
+        },
+        .speech, .music, .convert, .edit_speech => {
+            var n: u64 = 1;
+            for (r.prompt) |ch| n += @intFromBool(ch == ' ');
+            const speed = r.speed orelse 1;
+            const ms: u64 = if (r.seconds) |s| @intFromFloat(@min(60, s) * 1000) else @intFromFloat(@as(f64, @floatFromInt(@as(u64, @min(n, 100)) * 300)) / speed);
+            const p = try std.fmt.bufPrint(path, "{s}\\{d}.wav", .{ out, item });
+            try tone(p, ms, r.prompt, seed);
+            try say(.{ .result = .{ .id = r.id, .item = item, .kind = .audio, .path = p, .seed = seed, .cut = n > 100 } });
+        },
+    }
+}
+
+var loaded: [128]u8 = undefined;
+var loaded_len: usize = 0;
+fn load(model: []const u8) !void {
+    if (std.mem.eql(u8, model, loaded[0..loaded_len])) return;
+    for (0..5) |i| {
+        try say(.{ .loading = .{ .fraction = @as(f64, @floatFromInt(i)) / 5 } });
+        host.sleepMs(step_ms);
+    }
+    loaded_len = @min(model.len, loaded.len);
+    @memcpy(loaded[0..loaded_len], model[0..loaded_len]);
+    try say(.{ .ready = .{ .model = model, .load_ms = step_ms * 5 } });
+}
+
+pub fn main() u8 {
+    work() catch |err| {
+        std.debug.print("fake_media: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+fn work() !void {
+    host = try .open();
+    const S = struct {
+        var line: [media.max_line]u8 = undefined;
+        var r: media.Run = undefined;
+    };
+    while (try nextLine(&S.line, true)) |line| {
+        if (line.len == 0) continue;
+        var room: media.Room = .{ .buf = words[0..media.max_line] };
+        switch (media.readRequest(line, &S.r, &room) catch |err| {
+            std.debug.print("fake_media: a line was not understood: {s}\n", .{@errorName(err)});
+            continue;
+        }) {
+            // Finished already.
+            .cancel => continue,
+            .quit => return,
+            .run => {},
+        }
+        const from = host.nowNs();
+        try load(S.r.model);
+        var cancelled = false;
+        run(&S.r) catch |err| switch (err) {
+            error.Told => continue,
+            error.Stopped => cancelled = true,
+            else => return err,
+        };
+        try say(.{ .done = .{ .id = S.r.id, .cancelled = cancelled, .ms = (host.nowNs() - from) / std.time.ns_per_ms } });
+    }
+}

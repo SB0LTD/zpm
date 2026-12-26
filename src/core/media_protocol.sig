@@ -1,0 +1,389 @@
+//! What a media engine (pictures, video, speech) and the app that starts it
+//! say to each other: JSON lines, UTF-8, one object a line, at most 1 MiB.
+//! The words and rules are in sbai/docs/ui/MEDIA.md. Both sides use this
+//! file, so they can not drift apart.
+//!
+//! An engine describes itself in a small file beside its program,
+//! "NAME.media.json" (`Manifest`): the app offers what stands there and
+//! nothing else.
+const std = @import("std");
+const json = @import("json_pull");
+pub const shape = @import("json_shape");
+pub const Room = shape.Room;
+const List = shape.List;
+
+pub const version = 1;
+pub const max_line = 1 << 20;
+
+pub const Task = enum { image, video, speech, transcribe, music, convert, separate, edit_speech };
+
+/// Ways to make a picture; other tasks have `create` only.
+pub const Workflow = enum { create, edit, transform, inpaint, extend, upscale, reference };
+
+/// `error` codes an engine may use; anything else is taken as `internal`.
+pub const Code = enum {
+    unsupported_option,
+    input_invalid,
+    input_too_large,
+    out_of_memory,
+    model_missing,
+    model_invalid,
+    device_unavailable,
+    no_space,
+    refused,
+    internal,
+
+    pub fn of(text: []const u8) Code {
+        return std.meta.stringToEnum(Code, text) orelse .internal;
+    }
+    /// For the user, when the engine gave no words of its own.
+    pub fn say(c: Code) []const u8 {
+        return switch (c) {
+            .unsupported_option => "The engine can not use one of the settings.",
+            .input_invalid => "The engine could not read an input file.",
+            .input_too_large => "An input is too large for this model.",
+            .out_of_memory => "There is not enough memory for this size.",
+            .model_missing => "Files of the model are missing.",
+            .model_invalid => "The model's files are damaged or of another kind.",
+            .device_unavailable => "The graphics card can not be used right now.",
+            .no_space => "The disk is full.",
+            .refused => "The model refused this request.",
+            .internal => "The engine failed.",
+        };
+    }
+};
+
+/// One piece of work. Only what the model's manifest allows is sent; a
+/// value the engine can not use is an error event, never a silent change.
+pub const Run = struct {
+    id: u64 = 0,
+    task: Task = .image,
+    workflow: Workflow = .create,
+    /// The model's id in the manifest.
+    model: []const u8 = "",
+    /// An empty folder of this run; results and previews go there.
+    out: []const u8 = "",
+    /// What to make, or the text to speak.
+    prompt: []const u8 = "",
+    negative: []const u8 = "",
+    width: u32 = 0,
+    height: u32 = 0,
+    steps: u32 = 0,
+    guidance: ?f64 = null,
+    seed: u64 = 0,
+    /// Results wanted from this run.
+    count: u32 = 1,
+    /// Input files, absolute paths: PNG or JPEG pictures, WAV sound.
+    source: []const u8 = "",
+    /// White is changed, black is kept; as large as the source.
+    mask: []const u8 = "",
+    end_image: []const u8 = "",
+    references: List([]const u8, 16) = .{},
+    strength: ?f64 = null,
+    /// `upscale`: 2 doubles both sides.
+    scale: ?f64 = null,
+    /// `extend`: pixels to add on each side.
+    left: u32 = 0,
+    top: u32 = 0,
+    right: u32 = 0,
+    bottom: u32 = 0,
+    /// Video and music.
+    seconds: ?f64 = null,
+    fps: ?f64 = null,
+    /// Speech: a voice of the manifest, or a recording to copy.
+    voice: []const u8 = "",
+    voice_file: []const u8 = "",
+    voice_text: []const u8 = "",
+    language: []const u8 = "",
+    speed: ?f64 = null,
+    /// Transcripts: wanted beside the words.
+    timestamps: bool = false,
+    speakers: bool = false,
+    preview: bool = false,
+    /// Values for the manifest's own options: {"id":value}.
+    options: shape.Raw = .{},
+};
+
+pub const Request = union(enum) { run: *const Run, cancel: u64, quit };
+
+/// A request as a line with its end.
+pub fn writeRequest(out: []u8, r: Request) error{TooLong}![]const u8 {
+    if (out.len == 0) return error.TooLong;
+    var w = json.Writer.init(out[0 .. out.len - 1]);
+    w.beginObject();
+    w.field("op", @tagName(r));
+    switch (r) {
+        .run => |x| shape.write(&w, Run, x),
+        .cancel => |id| {
+            var buf: [24]u8 = undefined;
+            w.key("id");
+            w.raw(std.fmt.bufPrint(&buf, "{d}", .{id}) catch unreachable);
+        },
+        .quit => {},
+    }
+    w.endObject();
+    if (w.overflow or w.len + 1 > max_line) return error.TooLong;
+    out[w.len] = '\n';
+    return out[0 .. w.len + 1];
+}
+
+const Head = struct { op: []const u8 = "", ev: []const u8 = "", id: ?u64 = null };
+pub const Heard = union(enum) { run, cancel: u64, quit };
+
+/// For engines: one line from the app. For `.run` it is in `run`.
+pub fn readRequest(line: []const u8, run: *Run, room: *Room) (shape.Error || error{Unknown})!Heard {
+    var h: Head = undefined;
+    try shape.parse(Head, &h, line, room);
+    const op = std.meta.stringToEnum(std.meta.Tag(Heard), h.op) orelse return error.Unknown;
+    switch (op) {
+        .quit => return .quit,
+        .cancel => return .{ .cancel = h.id orelse return error.WrongKind },
+        .run => {
+            try shape.parse(Run, run, line, room);
+            return .run;
+        },
+    }
+}
+
+pub const Kind = enum {
+    /// A PNG or JPEG file.
+    image,
+    /// A WAV file.
+    audio,
+    /// A folder with 000001.png, 000002.png, ... and, for sound, audio.wav.
+    frames,
+};
+
+pub const Event = union(enum) {
+    /// The model is being read. 0 to 1.
+    loading: Loading,
+    ready: Ready,
+    progress: Progress,
+    /// A rough picture of what is being made. Each has a new name.
+    preview: Preview,
+    result: Result,
+    /// A piece of a transcript, in order.
+    text: Text,
+    /// Something the user should know that stops nothing.
+    note: Note,
+    done: Done,
+    @"error": Failure,
+
+    pub const Loading = struct { fraction: f64 = 0 };
+    pub const Ready = struct { model: []const u8 = "", load_ms: u64 = 0 };
+    pub const Progress = struct {
+        id: u64 = 0,
+        /// "reading", "making", "decoding": a word for the user.
+        phase: []const u8 = "",
+        done: u64 = 0,
+        /// 0: not known.
+        total: u64 = 0,
+        /// Which of `count` results, from 1.
+        item: u32 = 0,
+    };
+    pub const Preview = struct { id: u64 = 0, item: u32 = 0, path: []const u8 = "" };
+    pub const Result = struct {
+        id: u64 = 0,
+        item: u32 = 1,
+        kind: Kind = .image,
+        path: []const u8 = "",
+        /// The seed that makes this one again.
+        seed: u64 = 0,
+        /// "vocals", "drums": for tasks with several different results.
+        name: []const u8 = "",
+        fps: f64 = 0,
+        frames: u32 = 0,
+        /// The end of the text was left out.
+        cut: bool = false,
+    };
+    pub const Text = struct { id: u64 = 0, from_ms: u64 = 0, to_ms: u64 = 0, speaker: []const u8 = "", text: []const u8 = "" };
+    pub const Note = struct { id: u64 = 0, text: []const u8 = "" };
+    pub const Done = struct { id: u64 = 0, cancelled: bool = false, ms: u64 = 0 };
+    /// Without an id the engine itself failed and is leaving.
+    pub const Failure = struct { id: ?u64 = null, code: []const u8 = "", message: []const u8 = "" };
+};
+
+/// One line of an engine. `error.Unknown`: a kind of event of a later
+/// version, which may be passed over.
+pub fn readEvent(line: []const u8, room: *Room) (shape.Error || error{Unknown})!Event {
+    var h: Head = undefined;
+    try shape.parse(Head, &h, line, room);
+    inline for (@typeInfo(Event).@"union".field_names) |name| if (std.mem.eql(u8, name, h.ev)) {
+        var x: @FieldType(Event, name) = undefined;
+        try shape.parse(@TypeOf(x), &x, line, room);
+        return @unionInit(Event, name, x);
+    };
+    return error.Unknown;
+}
+/// For engines.
+pub fn writeEvent(out: []u8, e: Event) error{TooLong}![]const u8 {
+    if (out.len == 0) return error.TooLong;
+    var w = json.Writer.init(out[0 .. out.len - 1]);
+    w.beginObject();
+    w.field("ev", @tagName(e));
+    switch (e) {
+        inline else => |*x| shape.write(&w, @TypeOf(x.*), x),
+    }
+    w.endObject();
+    if (w.overflow or w.len + 1 > max_line) return error.TooLong;
+    out[w.len] = '\n';
+    return out[0 .. w.len + 1];
+}
+
+// ── What an engine offers ───────────────────────────────────────────────────
+
+pub const Voice = struct { id: []const u8 = "", name: []const u8 = "", language: []const u8 = "", about: []const u8 = "" };
+
+/// A setting only this model knows. The app draws it and sends its value.
+pub const Option = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    help: []const u8 = "",
+    kind: enum { number, toggle, choice, text } = .number,
+    min: f64 = 0,
+    max: f64 = 1,
+    step: f64 = 0.05,
+    /// For a number; for a toggle 0 or 1; for a choice its position.
+    usual: f64 = 0,
+    choices: List([]const u8, 16) = .{},
+    task: ?Task = null,
+};
+
+pub const Model = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    /// The licence's name, shown before the first use.
+    license: []const u8 = "",
+    note: []const u8 = "",
+    /// Below the models folder, or absolute; must exist to be offered.
+    path: []const u8 = "",
+    memory_mb: u32 = 0,
+    tasks: List(Task, 8) = .{},
+    workflows: List(Workflow, 8) = .{},
+    // Pictures and video.
+    min_side: u32 = 256,
+    max_side: u32 = 1024,
+    /// Width and height are multiples of this.
+    grid: u32 = 16,
+    max_pixels: u64 = 0,
+    width: u32 = 1024,
+    height: u32 = 1024,
+    max_steps: u32 = 50,
+    steps: u32 = 20,
+    /// 0: the model takes no guidance and no negative prompt.
+    max_guidance: f64 = 0,
+    guidance: f64 = 0,
+    max_count: u32 = 1,
+    max_references: u32 = 0,
+    strength: f64 = 0.6,
+    preview: bool = false,
+    end_image: bool = false,
+    start_image: bool = false,
+    fps: List(f64, 8) = .{},
+    min_seconds: f64 = 1,
+    max_seconds: f64 = 5,
+    seconds: f64 = 5,
+    sound: bool = false,
+    // Sound.
+    voices: List(Voice, 64) = .{},
+    languages: List([]const u8, 64) = .{},
+    max_text: u32 = 4000,
+    min_speed: f64 = 1,
+    max_speed: f64 = 1,
+    /// A recording can be the voice; `voice_text`: its words are needed.
+    clone: bool = false,
+    voice_text: bool = false,
+    timestamps: bool = false,
+    speakers: bool = false,
+    /// Longest sound it reads, 0: any.
+    max_input_s: u32 = 0,
+    options: List(Option, 24) = .{},
+
+    pub fn can(m: *const Model, task: Task) bool {
+        return std.mem.indexOfScalar(Task, m.tasks.slice(), task) != null;
+    }
+    pub fn does(m: *const Model, flow: Workflow) bool {
+        return if (m.workflows.n == 0) flow == .create else std.mem.indexOfScalar(Workflow, m.workflows.slice(), flow) != null;
+    }
+};
+
+pub const Manifest = struct {
+    protocol: u32 = 0,
+    id: []const u8 = "",
+    name: []const u8 = "",
+    /// A file in the manifest's own folder.
+    program: []const u8 = "",
+    args: List([]const u8, 16) = .{},
+    models: List(Model, 16) = .{},
+
+    /// Null: usable. Otherwise what is wrong with it.
+    pub fn problem(m: *const Manifest) ?[]const u8 {
+        if (m.protocol != version) return "The engine speaks another version of the protocol.";
+        if (m.id.len == 0 or m.program.len == 0) return "The engine's description has no id or no program.";
+        // Only a program beside the description: never a path.
+        if (std.mem.indexOfAny(u8, m.program, "/\\:") != null or std.mem.eql(u8, m.program, "..")) return "The engine's program must be beside its description.";
+        for (m.models.slice()) |*x| {
+            if (x.id.len == 0 or x.name.len == 0 or x.tasks.n == 0) return "A model in the description has no id, name or task.";
+            if (x.grid == 0 or x.min_side == 0 or x.min_side > x.max_side or x.max_steps == 0 or x.max_count == 0) return "A model in the description has impossible sizes.";
+        }
+        return null;
+    }
+};
+pub fn readManifest(out: *Manifest, text: []const u8, room: *Room) shape.Error!void {
+    return shape.parse(Manifest, out, text, room);
+}
+
+const t = std.testing;
+
+test "media_protocol: a run goes there whole" {
+    const S = struct {
+        var line: [8192]u8 = undefined;
+        var room_buf: [8192]u8 = undefined;
+    };
+    var run: Run = .{ .id = 7, .task = .image, .workflow = .inpaint, .model = "m", .out = "C:\\a b", .prompt = "a \"red\" cup\n", .width = 512, .height = 768, .guidance = 3.5, .seed = std.math.maxInt(u64), .options = .{ .json = "{\"shift\":2}" } };
+    try run.references.add("C:\\r.png");
+    var room: Room = .{ .buf = &S.room_buf };
+    var got: Run = undefined;
+    try t.expect(try readRequest(try writeRequest(&S.line, .{ .run = &run }), &got, &room) == .run);
+    try t.expectEqualStrings(run.prompt, got.prompt);
+    try t.expectEqualStrings("C:\\r.png", got.references.items[0]);
+    try t.expectEqualStrings("{\"shift\":2}", got.options.json);
+    try t.expect(got.seed == run.seed and got.workflow == .inpaint and got.guidance.? == 3.5 and got.strength == null and got.count == 1);
+    try t.expectEqualStrings("{\"op\":\"cancel\",\"id\":7}\n", try writeRequest(&S.line, .{ .cancel = 7 }));
+    try t.expectEqual(7, (try readRequest("{\"op\":\"cancel\",\"id\":7}", &got, &room)).cancel);
+    try t.expect(try readRequest("{\"op\":\"quit\"}", &got, &room) == .quit);
+    try t.expectError(error.Unknown, readRequest("{\"op\":\"dance\"}", &got, &room));
+    var tiny: [20]u8 = undefined;
+    try t.expectError(error.TooLong, writeRequest(&tiny, .{ .run = &run }));
+}
+
+test "media_protocol: events, known and unknown" {
+    var line: [512]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    var room: Room = .{ .buf = &buf };
+    const e = try readEvent(try writeEvent(&line, .{ .result = .{ .id = 3, .item = 2, .kind = .frames, .path = "x", .fps = 24, .frames = 48 } }), &room);
+    try t.expect(e.result.kind == .frames and e.result.frames == 48 and e.result.item == 2);
+    const f = try readEvent("{\"ev\":\"error\",\"id\":null,\"code\":\"out_of_memory\",\"message\":\"\"}", &room);
+    try t.expect(f.@"error".id == null and Code.of(f.@"error".code) == .out_of_memory);
+    try t.expectEqual(Code.internal, Code.of("something new"));
+    try t.expectError(error.Unknown, readEvent("{\"ev\":\"weather\"}", &room));
+    try t.expectError(error.BadJson, readEvent("hello", &room));
+}
+
+test "media_protocol: manifests are checked" {
+    const S = struct {
+        var m: Manifest = undefined;
+        var buf: [4096]u8 = undefined;
+    };
+    var room: Room = .{ .buf = &S.buf };
+    try readManifest(&S.m, "{\"protocol\":1,\"id\":\"a\",\"name\":\"A\",\"program\":\"a.exe\",\"models\":[{\"id\":\"m\",\"name\":\"M\",\"tasks\":[\"image\"],\"workflows\":[\"create\",\"edit\"],\"options\":[{\"id\":\"shift\",\"name\":\"Shift\",\"max\":10,\"usual\":3}]}]}", &room);
+    try t.expectEqual(null, S.m.problem());
+    const m = &S.m.models.items[0];
+    try t.expect(m.can(.image) and !m.can(.video) and m.does(.edit) and !m.does(.inpaint) and m.grid == 16);
+    try t.expectEqual(3, m.options.items[0].usual);
+    S.m.program = "..\\a.exe";
+    try t.expect(S.m.problem() != null);
+    S.m.program = "a.exe";
+    S.m.protocol = 2;
+    try t.expect(S.m.problem() != null);
+}
