@@ -34809,8 +34809,8 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_relation_filenode / RelidByRelfilenumber: a relation with
         /// storage has its OID as its file number (pg_class.relfilenode)
-        /// until REINDEX gives an index another or ALTER TABLE rewrites
-        /// the table (tableFileNumber).
+        /// until REINDEX or a rewriting ALTER TABLE gives it another
+        /// (newRelationFile).
         fn relationFilenode(self: *const Self, kind: value_module.SizeKind, oid: u32) ?i64 {
             const snap = self.seq_snap;
             if (kind == .filenode) {
@@ -34848,10 +34848,9 @@ pub fn Database(comptime config: Config) type {
                 }
                 const table = &self.tables[found.slot];
                 const stored = table.relkind == 'r' or table.relkind == 'm';
-                const number = if (stored) tableFileNumber(table.oid, self.rel_options.find(table.oid)) else table.oid;
-                if (oid == if (hidden) number else table.oid) {
+                if (oid == table.oid) {
                     if (!stored or (hidden and self.temporaryNamespace(table.namespace))) return null;
-                    return if (hidden) table.oid else number;
+                    return oid;
                 }
                 {
                     var entries = IndexEntries.init(table);
@@ -35318,10 +35317,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Whether a live table has an OID (RelOptionPool.set reuses the
-        /// entries of dropped tables).
+        /// entries of dropped tables). A running ALTER's settings before it
+        /// (settings_shadow) are held until it commits or aborts.
         pub const LiveTables = struct {
             tables: []const S.Table,
             pub fn has(self: LiveTables, oid: u32) bool {
+                if (oid & settings_shadow != 0) {
+                    const copy = oid & ~settings_shadow;
+                    return copy < self.tables.len and self.tables[copy].live and self.tables[copy].pending_create;
+                }
                 for (self.tables) |*table| if (table.live and table.oid == oid) return true;
                 return false;
             }
@@ -35369,7 +35373,6 @@ pub fn Database(comptime config: Config) type {
                 .temporary = self.temporaryNamespace(table.namespace),
                 .unlogged = self.unloggedTable(table.oid),
                 .replica = if (rel_settings.find(settings, rel_settings.replica_key)) |value| value[0] else 0,
-                .file = tableFileNumber(table.oid, settings),
                 .of_type = self.typedTableType(table.oid),
                 .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) toast.toastOf(table.oid) else 0,
                 .access = self.relationAccessMethod(table.oid),
@@ -37344,10 +37347,7 @@ pub fn Database(comptime config: Config) type {
                         const kept = &self.table_stats[found.slot];
                         if (kept.oid == table.oid) class.size = kept.sizeFor(snapshot.slot);
                         const files = include_files;
-                        if (files) {
-                            const number = self.fileNumber(table.oid, 0, snapshot);
-                            if (number != 0) class.file = number;
-                        }
+                        if (files) class.file = self.fileNumber(table.oid, 0, snapshot);
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, S.attributeCount(table), class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class, if (files) .{ self.fileNumber(table.oid, 1, snapshot), self.fileNumber(table.oid, 2, snapshot) } else @splat(0));
                         var entries = IndexEntries.init(table);
@@ -42227,8 +42227,7 @@ pub fn Database(comptime config: Config) type {
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
             try self.alterRowHistory(slot, source, alter, snap);
-            const numbered = rewrite_reason == 0 or try self.recordRewrite(index, source.oid, alter, snap);
-            if (rewrite_reason == 0 and alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
+            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -42247,7 +42246,7 @@ pub fn Database(comptime config: Config) type {
                 self.oid_counter += 1;
             };
             if (alter.with.options.len != 0) try self.setIndexOptions(slot, copy.indexes[copy.index_count - 1].oid, &alter.with, false, snap);
-            if (!numbered) try self.newRelationFile(slot, source.oid, 0, snap);
+            if (rewrite_reason != 0) try self.newRelationFile(slot, source.oid, 0, snap);
             if (late_primary) {
                 copy.primary_index_oid = try self.takeOid();
                 copy.pending_late_primary = !fold_created_primary;
@@ -42425,56 +42424,21 @@ pub fn Database(comptime config: Config) type {
 
         /// Relation settings of an ALTER (rel_settings.sig, tableddl lane):
         /// the list before it is kept under the copy's slot (tagged key)
-        /// until the ALTER commits or aborts.
+        /// until the ALTER commits or aborts. Without room for it the ALTER
+        /// is refused (54000): a rollback could not undo it.
         const settings_shadow: u32 = 0x8000_0000;
         fn recordSettings(self: *Self, copy_slot: usize, oid: u32, bytes: []const u8) Error!void {
             const previous = self.rel_options.find(oid);
             var shadow: [S.reloptions_capacity]u8 = undefined;
-            if (previous.len + 2 <= shadow.len) {
-                shadow[0] = 5;
-                shadow[1] = 0;
-                @memcpy(shadow[2..][0..previous.len], previous);
-                self.rel_options.set(settings_shadow | @as(u32, @intCast(copy_slot)), shadow[0 .. previous.len + 2], self.liveTables()) catch {};
-            }
+            if (previous.len + 2 > shadow.len) return error.ProgramLimitExceeded;
+            shadow[0] = 5;
+            shadow[1] = 0;
+            @memcpy(shadow[2..][0..previous.len], previous);
+            const key = settings_shadow | @as(u32, @intCast(copy_slot));
+            try self.rel_options.set(key, shadow[0 .. previous.len + 2], self.liveTables());
+            errdefer self.rel_options.set(key, &.{}, self.liveTables()) catch {};
             try self.rel_options.set(oid, bytes, self.liveTables());
             self.syncHeapLayout(oid);
-        }
-
-        /// The settings of an ALTER that rewrote the table's rows: with a
-        /// new file number (pg_class.relfilenode). False when the number
-        /// goes to a catalog object instead (newRelationFile): the table has
-        /// one, the list is full, or half of the pool's entries are taken
-        /// and the table has none (settings a statement asks for come first).
-        noinline fn recordRewrite(self: *Self, copy_slot: usize, oid: u32, alter: *const B.AlterTable, snap: Snapshot) Error!bool {
-            if (self.fileNumber(oid, 0, snap) != 0) {
-                if (alter.settings) try self.recordSettings(copy_slot, oid, alter.extras.reloptions.slice());
-                return false;
-            }
-            const current = self.rel_options.find(oid);
-            const list = if (alter.settings) alter.extras.reloptions.slice() else current;
-            if (current.len == 0 and list.len == 0) {
-                var taken: usize = 0;
-                const live = self.liveTables();
-                for (self.rel_options.oids) |held| taken += @intFromBool(held != 0 and live.has(held));
-                if (taken >= S.rel_option_tables / 2) return false;
-            }
-            var bytes: [S.reloptions_capacity]u8 = undefined;
-            var builder: rel_settings.Builder = .{ .out = &bytes };
-            var digits: [16]u8 = undefined;
-            const number = std.fmt.bufPrint(&digits, "{d}", .{change_log.first_oid + self.oid_counter}) catch unreachable;
-            rel_settings.put(list, rel_settings.file_number_key, number, &builder) catch {
-                if (alter.settings) try self.recordSettings(copy_slot, oid, list);
-                return false;
-            };
-            _ = try self.takeOid();
-            try self.recordSettings(copy_slot, oid, builder.slice());
-            return true;
-        }
-
-        /// pg_class.relfilenode of a table with storage and these settings.
-        pub fn tableFileNumber(oid: u32, settings: []const u8) u32 {
-            const digits = rel_settings.find(settings, rel_settings.file_number_key) orelse return oid;
-            return std.fmt.parseInt(u32, digits, 10) catch oid;
         }
 
         /// Table.heap_layout's fillfactor from the table's reloptions (the

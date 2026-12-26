@@ -448,6 +448,43 @@ fn fileNumbersWithoutRoom() !void {
     try both("SELECT count(*) FROM pg_class c JOIN pg_class f ON f.relfilenode = c.oid WHERE f.relname = 'f'", "0");
 }
 
+/// ALTER TABLE ... SET keeps the settings before it for a rollback; with
+/// no room for them (64 entries, more tables) it is refused rather than
+/// left without an undo.
+const Many = sql.Database(.{ .tables = 72, .columns = 2, .rows_per_table = 2, .work_rows = 256, .name_bytes = 16, .text_bytes = 64, .transactions = 2 });
+var many: Many = .{};
+var many_result: Many.Result = .{};
+
+fn manyOptions(slot: u16) ![]const u8 {
+    try many.statement(slot, "SELECT coalesce(reloptions::text, '-') FROM pg_class WHERE relname = 'f'", &many_result, .{});
+    return many_result.row(0)[0].text.slice();
+}
+
+fn settingsRollBack() !void {
+    try many.execute("CREATE TABLE f (a int)", &many_result);
+    for (0..64) |index| {
+        // 62 taken: the setting and its undo fit. 63 and 64: they do not.
+        if (index >= 62) {
+            const slot = try many.begin();
+            const fits = index == 62;
+            var refusal: ?anyerror = null;
+            many.statement(slot, "ALTER TABLE f SET (fillfactor = 50)", &many_result, .{}) catch |err| {
+                refusal = err;
+            };
+            if (fits != (refusal == null)) std.debug.print("{d} settings: {s}\n", .{ index, if (refusal) |err| @errorName(err) else "taken" });
+            try check(fits == (refusal == null));
+            if (refusal) |err| try check(err == error.ProgramLimitExceeded);
+            if (fits) try same(try manyOptions(slot), "{fillfactor=50}");
+            many.abort(slot);
+            const after = try many.begin();
+            try same(try manyOptions(after), "-");
+            many.abort(after);
+        }
+        var text: [64]u8 = undefined;
+        try many.execute(try std.fmt.bufPrint(&text, "CREATE TABLE s{d} (a int) WITH (fillfactor = 70)", .{index}), &many_result);
+    }
+}
+
 fn errorPositions() !void {
     reset();
     try run("CREATE TABLE list_parted (a int) PARTITION BY LIST (a)");
@@ -537,6 +574,7 @@ pub fn main() !void {
     try rowPartitionKeys();
     try relationFiles();
     try fileNumbersWithoutRoom();
+    try settingsRollBack();
     try errorPositions();
     try alterForms();
     try inheritedRows();
