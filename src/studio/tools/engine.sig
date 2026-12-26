@@ -50,6 +50,11 @@ pub const Engine = struct {
     /// What the approval card compared with. A file that is another one by
     /// now is left alone. Used once.
     expected: ?struct { before: ?files.Digest, after: files.Digest } = null,
+    /// Where the card said a push goes: remote, branch, address, commit, one
+    /// a line. `locate` fills it in the engine that looks; the one that runs
+    /// is given a copy, and pushes there or not at all.
+    push: [4096]u8 = undefined,
+    push_len: usize = 0,
 
     /// The last change to a file, for the row's "Undo".
     undo_id: u64 = 0,
@@ -81,6 +86,7 @@ pub const Engine = struct {
 
     fn locate(ctx: *anyopaque, chat: u64, tool: *const Tool, arguments: []const u8, out: *agent.Located) void {
         const self: *Engine = @ptrCast(@alignCast(ctx));
+        if (is(tool, "git_push")) return self.pushPlace(arguments, out);
         if (tool.server != 0 or tool.target == .none) return;
         const raw = json.get(arguments, tool.target_key) orelse return;
         switch (tool.target) {
@@ -118,6 +124,26 @@ pub const Engine = struct {
                 out.outside = true;
             },
         }
+    }
+
+    /// What the card says of a push. When it can not be done the card says
+    /// so, and a yes changes nothing.
+    fn pushPlace(self: *Engine, arguments: []const u8, out: *agent.Located) void {
+        self.push_len = 0;
+        const g = self.git orelse return;
+        var w: std.Io.Writer = .fixed(out.buf[0..@min(out.buf.len, 900)]);
+        defer out.target = .{ .kind = .host, .value = w.buffered() };
+        const t = g.target(.{ .timeout_ms = 15_000 }) catch |err| return w.print("This can not be pushed. {s}", .{git.explain(err)}) catch {};
+        var a: [1300]u8 = undefined;
+        var b: [1300]u8 = undefined;
+        const remote = json.getString(arguments, "remote", &a) orelse "";
+        const branch = json.getString(arguments, "branch", &b) orelse "";
+        if (!std.mem.eql(u8, remote, t.remote) or !std.mem.eql(u8, branch, t.branch)) return w.print("This can not be pushed. The present branch is {s} and its remote is {s}.", .{ t.branch, t.remote }) catch {};
+        const seen = std.fmt.bufPrint(&self.push, "{s}\n{s}\n{s}\n{s}", .{ t.remote, t.branch, t.address, t.commit }) catch return;
+        w.print("Branch {s} to {s} ({s}), ", .{ t.branch, t.remote, t.address }) catch return;
+        if (t.ahead) |n| w.print("{d} new commit{s}, up to {s}", .{ n, if (n == 1) "" else "s", t.commit[0..12] }) catch return else w.print("new there, up to commit {s}", .{t.commit[0..12]}) catch return;
+        // Only what the user could read whole.
+        self.push_len = seen.len;
     }
 
     /// `arguments` are the canonical bytes the policy allowed. The result
@@ -224,6 +250,15 @@ pub const Engine = struct {
             return good(if (d.len == 0) "No differences." else d);
         } else if (is(tool, "git_log")) {
             for (try g.log(index(a, "skip"), if (json.getInt(a, "count")) |n| @intCast(n) else 20, o)) |c| try w.print("{s} {s}: {s}\n", .{ c.id[0..@min(12, c.id.len)], c.author, c.subject });
+        } else if (is(tool, "git_push")) {
+            var it = std.mem.splitScalar(u8, self.push[0..self.push_len], '\n');
+            self.push_len = 0;
+            const t: git.Target = .{ .remote = it.next() orelse "", .branch = it.next() orelse "", .address = it.next() orelse "", .commit = it.next() orelse return .{ .ok = false, .text = "This can not be pushed. Look at the branch and its remote." }, .ahead = null };
+            var remote: [1300]u8 = undefined;
+            var branch: [1300]u8 = undefined;
+            if (!std.mem.eql(u8, json.getString(a, "remote", &remote) orelse "", t.remote) or !std.mem.eql(u8, json.getString(a, "branch", &branch) orelse "", t.branch)) return error.NotAsAsked;
+            try w.print("Pushed {s} to {s}.\n", .{ t.branch, t.remote });
+            g.push(t, o) catch |err| return .{ .ok = false, .text = git.explain(err) };
         } else {
             var list: [200][]const u8 = undefined;
             var n: usize = 0;
@@ -266,7 +301,7 @@ fn explain(err: anyerror) []const u8 {
         error.NotProven => "Code cannot run: the sandbox is not proven on this computer.",
         error.NoSuchSkill => "There is no skill with this name.",
         error.Disabled => "This skill may not be loaded by itself.",
-        error.NoGit, error.NotARepository, error.StartsPrograms, error.NotTrusted, error.NoIdentity, error.NothingToCommit, error.Locked => git.explain(err),
+        error.NoGit, error.NotARepository, error.StartsPrograms, error.NotTrusted, error.NoIdentity, error.NothingToCommit, error.Locked, error.WouldLose, error.Diverged, error.NotAsAsked, error.BadRemote, error.NoLogin, error.OwnNetwork => git.explain(err),
         error.BadUrl, error.BlockedSite, error.PrivateAddress, error.NoSuchHost, error.ConnectFailed, error.TlsFailed, error.CertificateInvalid, error.Timeout, error.Cancelled, error.TooManyRedirects, error.InsecureRedirect, error.Status, error.NotConfigured, error.ProviderFailed, error.BadResponse => web.explain(err),
         else => paths.explain(err),
     };

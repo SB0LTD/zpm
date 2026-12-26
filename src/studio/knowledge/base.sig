@@ -168,6 +168,8 @@ pub const Result = struct {
     score: f32,
     keyword_score: f32,
     similarity: ?f32,
+    /// How much of the question stands in it, see `search.Hit`.
+    share: f32 = 0,
 };
 
 pub const Results = struct { items: []Result, used: search_.Mode, ignored_words: u32 };
@@ -478,19 +480,18 @@ pub fn Base(comptime c: Config) type {
 
         pub fn search(self: *Self, question: []const u8, options: search_.Options, query_vector: []f32, out: []Result) Error!Results {
             var keyword: [top_n]search_.Hit = undefined;
-            var semantic: [top_n]search_.Hit = undefined;
             var hits: [top_n]search_.Hit = undefined;
             const found = try search_.search(&self.index, &self.vectors, self.embedder, query_vector, question, options, .{
                 .total = &self.totals,
                 .best = &self.best,
                 .keyword = &keyword,
-                .semantic = &semantic,
             }, hits[0..@min(out.len, hits.len)]);
             for (found.hits, out[0..found.hits.len]) |h, *r| r.* = .{
                 .citation = try self.cite(h.slot),
                 .score = h.score,
                 .keyword_score = h.keyword_score,
                 .similarity = h.similarity,
+                .share = h.share,
             };
             return .{ .items = out[0..found.hits.len], .used = found.used, .ignored_words = found.ignored_words };
         }

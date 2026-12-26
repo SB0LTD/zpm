@@ -230,3 +230,47 @@ test "files: reading and searching are bounded" {
     try testing.expect(std.mem.find(u8, try f.search(1, ".", "todo", "", false, .{ .hits = 1 }), "Not complete") != null);
     try testing.expect(files.like("report.final.md", "*.f*.MD") and !files.like("a.md", "?.txt"));
 }
+
+test "files: a change goes back and forth" {
+    var temp: support.Temp = .{};
+    try fresh(&temp);
+    defer temp.deinit();
+    var out: [256]u8 = undefined;
+    var name: [sys.path_max]u8 = undefined;
+    try temp.write("work\\a.txt", "one");
+    const id = try f.commit(try f.prepareWrite(1, "a.txt", "two"), 1000);
+    var look = try f.look(id, &name);
+    try testing.expect(!look.closed and std.mem.eql(u8, &look.now.?, &look.after.?) and std.mem.eql(u8, &look.before.?, &files.digest("one")));
+    const back = try f.flip(id, 2000);
+    try testing.expectEqualStrings("one", try temp.read("work\\a.txt", &out));
+    try testing.expectError(error.NoSnapshot, f.flip(id, 2001));
+    const forth = try f.flip(back, 3000);
+    try testing.expectEqualStrings("two", try temp.read("work\\a.txt", &out));
+    // Someone else's work is never lost.
+    try temp.write("work\\a.txt", "three");
+    try testing.expectError(error.Changed, f.flip(forth, 4000));
+    try testing.expectEqualStrings("three", try temp.read("work\\a.txt", &out));
+
+    // A new file goes away and comes back.
+    const made = try f.commit(try f.prepareWrite(1, "sub\\new.txt", "hello"), 5000);
+    look = try f.look(made, &name);
+    try testing.expect(look.before == null);
+    const gone = try f.flip(made, 6000);
+    try testing.expect(!sys.exists(temp.sub(&out, "work\\sub\\new.txt")));
+    look = try f.look(gone, &name);
+    try testing.expect(look.now == null and look.after == null and !look.closed);
+    const here = try f.flip(gone, 7000);
+    try testing.expectEqualStrings("hello", try temp.read("work\\sub\\new.txt", &out));
+    // Where a new file stands now, the old one is not put over it.
+    const again = try f.flip(here, 8000);
+    try temp.write("work\\sub\\new.txt", "other");
+    try testing.expectError(error.Changed, f.flip(again, 9000));
+    try testing.expectEqualStrings("other", try temp.read("work\\sub\\new.txt", &out));
+    // A folder that is not shared for writing any more is left alone.
+    const last = try f.commit(try f.prepareWrite(1, "a.txt", "four"), 10_000);
+    var buf: [sys.path_max]u8 = undefined;
+    f.shares.remove(1, temp.sub(&buf, "work"));
+    try testing.expect((try f.look(last, &name)).closed);
+    try testing.expectError(error.Outside, f.flip(last, 11_000));
+    try testing.expectEqualStrings("four", try temp.read("work\\a.txt", &out));
+}

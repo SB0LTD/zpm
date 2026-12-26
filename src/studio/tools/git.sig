@@ -30,6 +30,17 @@ pub const Error = paths.Error || error{
     TooBig,
     Failed,
     BadArguments,
+    /// Changes in the files would be lost by a switch.
+    WouldLose,
+    /// The other side has commits this one has not.
+    Diverged,
+    /// Other than what the user was asked about.
+    NotAsAsked,
+    /// Only https, ssh and folders are used.
+    BadRemote,
+    NoLogin,
+    /// See `Git.setting`.
+    OwnNetwork,
 };
 
 pub fn explain(err: anyerror) []const u8 {
@@ -44,6 +55,12 @@ pub fn explain(err: anyerror) []const u8 {
         error.Timeout => "Git took too long.",
         error.TooBig => "Git's answer is too big.",
         error.Failed => "Git reported an error.",
+        error.WouldLose => "Changes in your files would be lost. Commit or discard them first.",
+        error.Diverged => "Both sides have commits the other has not. Put them together with git yourself; nothing was changed.",
+        error.NotAsAsked => "The branch or its remote changed after you were asked. Nothing was sent.",
+        error.BadRemote => "Only https, ssh and folder addresses are used for remotes.",
+        error.OwnNetwork => "This repository has network settings of its own, which could send your login elsewhere. Use git itself for this one.",
+        error.NoLogin => "The remote wants a login. Sign in with git once, then try again.",
         else => paths.explain(err),
     };
 }
@@ -77,6 +94,24 @@ pub const Status = struct {
     /// There were more changes than fit.
     complete: bool = true,
 };
+pub const Branch = struct {
+    name: []const u8,
+    /// Such as origin/main; empty: only here.
+    upstream: []const u8,
+    current: bool,
+};
+/// Where a branch would go. Shown to the user as it is, then given back to
+/// `push`, which refuses when anything of it is not so any more.
+pub const Target = struct {
+    remote: []const u8,
+    branch: []const u8,
+    /// Without a name or password that stands in it.
+    address: []const u8,
+    /// The full number of the commit.
+    commit: []const u8,
+    /// Commits that go along; null: the branch is new there.
+    ahead: ?u32,
+};
 pub const Commit = struct { id: []const u8, author: []const u8, at: i64, parents: []const u8, subject: []const u8 };
 
 pub const max_changes = 5000;
@@ -98,6 +133,9 @@ pub const Git = struct {
     err_len: usize = 0,
     changes: [max_changes]Change = undefined,
     commits: [500]Commit = undefined,
+    branch_list: [500]Branch = undefined,
+    /// `Target`, and nothing else.
+    target_buf: [4096]u8 = undefined,
     input: [256 << 10]u8 = undefined,
     setting_buf: [200]u8 = undefined,
     /// The configuration entry that made a repository refused.
@@ -280,6 +318,170 @@ pub const Git = struct {
         return std.mem.trim(u8, text.utf8Prefix(self.err[0..self.err_len], 600), " \r\n");
     }
 
+    // ── Branches and remotes ──
+
+    pub fn branches(self: *Git, opts: Options) Error![]const Branch {
+        try self.checkConfig(opts);
+        try self.run(&.{ "for-each-ref", "--sort=-committerdate", "--count=500", "--format=%(HEAD)%09%(refname:lstrip=2)%09%(upstream:lstrip=2)", "refs/heads/" }, "", opts);
+        var n: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, self.out[0..self.out_len], '\n');
+        while (it.next()) |line| {
+            var f = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), '\t');
+            const head = f.next() orelse continue;
+            const name = f.next() orelse continue;
+            if (n == self.branch_list.len) break;
+            self.branch_list[n] = .{ .name = name, .upstream = f.rest(), .current = std.mem.eql(u8, head, "*") };
+            n += 1;
+        }
+        return self.branch_list[0..n];
+    }
+
+    /// To another branch, or to a new one from here. Changes in the files
+    /// come along; where they can not, nothing happens.
+    pub fn switchTo(self: *Git, name: []const u8, new: bool, opts: Options) Error!void {
+        if (!validBranch(name)) return error.BadName;
+        try self.checkConfig(opts);
+        const args = [_][]const u8{ "switch", "--quiet", "--no-guess", "--no-recurse-submodules", if (new) "--create" else name, name };
+        self.run(args[0 .. args.len - @intFromBool(!new)], "", opts) catch |err| {
+            if (std.mem.find(u8, self.trouble(), "would be overwritten") != null) return error.WouldLose;
+            return err;
+        };
+    }
+
+    /// The text of a file in the last commit, as it would stand in the
+    /// folder. `error.NotFound`: git does not know it.
+    pub fn committed(self: *Git, path: []const u8, opts: Options) Error![]const u8 {
+        try vet(path);
+        try self.checkConfig(opts);
+        var b: [1000]u8 = undefined;
+        self.run(&.{ "cat-file", "--filters", std.fmt.bufPrint(&b, "HEAD:{s}", .{path}) catch return error.BadName }, "", opts) catch |err| return if (err == error.Failed) error.NotFound else err;
+        return self.out[0..self.out_len];
+    }
+
+    /// What a push of the present branch would do. Nothing is sent.
+    pub fn target(self: *Git, opts: Options) Error!Target {
+        try self.checkConfig(opts);
+        var b: text.Builder = .{ .buf = &self.target_buf };
+        const Mark = struct {
+            fn add(to: *text.Builder, s: []const u8) Error![]const u8 {
+                const from = to.text().len;
+                to.put(s) catch return error.TooBig;
+                return to.text()[from..];
+            }
+        };
+        if (self.run(&.{ "config", "--show-scope", "-z", "--get-regexp", "^http\\." }, "", opts)) {
+            var it = std.mem.splitScalar(u8, self.out[0..self.out_len], 0);
+            while (it.next()) |scope| {
+                const entry = it.next() orelse break;
+                if (!std.mem.eql(u8, scope, "local") and !std.mem.eql(u8, scope, "worktree")) continue;
+                const n = @min(std.mem.findScalar(u8, entry, '\n') orelse entry.len, self.setting_buf.len);
+                @memcpy(self.setting_buf[0..n], entry[0..n]);
+                self.setting = self.setting_buf[0..n];
+                return error.OwnNetwork;
+            }
+        } else |err| if (err != error.Failed) return err;
+        self.run(&.{ "symbolic-ref", "--quiet", "--short", "HEAD" }, "", opts) catch |err| return if (err == error.Failed) error.BadArguments else err;
+        const branch = try Mark.add(&b, self.firstLine());
+        if (!validBranch(branch)) return error.BadName;
+        try self.run(&.{ "rev-parse", "--verify", "HEAD" }, "", opts);
+        const commit_ = try Mark.add(&b, self.firstLine());
+        var key: [300]u8 = undefined;
+        const remote = if (self.run(&.{ "config", "--get", std.fmt.bufPrint(&key, "branch.{s}.remote", .{branch}) catch return error.BadName }, "", opts)) self.firstLine() else |err| if (err == error.Failed) one: {
+            // None is set: the only one there is, or origin.
+            try self.run(&.{"remote"}, "", opts);
+            var it = std.mem.tokenizeAny(u8, self.out[0..self.out_len], "\r\n");
+            const first = it.next() orelse return error.BadRemote;
+            var name = first;
+            var many = false;
+            while (it.next()) |x| {
+                many = true;
+                if (std.mem.eql(u8, x, "origin")) name = x;
+            }
+            if (many and !std.mem.eql(u8, name, "origin")) return error.BadRemote;
+            break :one name;
+        } else return err;
+        if (!validBranch(remote)) return error.BadRemote;
+        const kept = try Mark.add(&b, remote);
+        const address = try Mark.add(&b, try self.addressOf(kept, true, opts));
+        var range: [600]u8 = undefined;
+        const there = std.fmt.bufPrint(&range, "refs/remotes/{s}/{s}..HEAD", .{ kept, branch }) catch return error.BadName;
+        const ahead: ?u32 = if (self.run(&.{ "rev-list", "--count", there, "--" }, "", opts)) std.fmt.parseInt(u32, self.firstLine(), 10) catch null else |err| if (err == error.Failed) null else return err;
+        return .{ .remote = kept, .branch = branch, .address = address, .commit = commit_, .ahead = ahead };
+    }
+    /// The one address of a remote, after git's own rules for rewriting it,
+    /// without what stands before an @ in it.
+    fn addressOf(self: *Git, remote: []const u8, push_: bool, opts: Options) Error![]const u8 {
+        const args = [_][]const u8{ "remote", "get-url", "--all", "--push", remote };
+        self.run(if (push_) &args else &.{ "remote", "get-url", "--all", remote }, "", opts) catch |err| return if (err == error.Failed) error.BadRemote else err;
+        const raw = self.firstLine();
+        // More than one address: the card could only name one.
+        if (std.mem.findAny(u8, std.mem.trim(u8, self.out[0..self.out_len], "\r\n"), "\r\n") != null) return error.BadRemote;
+        return cleanAddress(raw) orelse error.BadRemote;
+    }
+
+    /// Send one commit of one branch. Never by force, never tags, and only if
+    /// everything is still as in `t`: that is what the user said yes to.
+    pub fn push(self: *Git, t: Target, opts: Options) Error!void {
+        if (!validBranch(t.branch) or !validBranch(t.remote) or t.commit.len < 40) return error.BadArguments;
+        for (t.commit) |c| if (!std.ascii.isHex(c)) return error.BadArguments;
+        var asked: [4096]u8 = undefined;
+        const before = std.fmt.bufPrint(&asked, "{s}\n{s}\n{s}\n{s}", .{ t.remote, t.branch, t.address, t.commit }) catch return error.TooBig;
+        const is = try self.target(opts);
+        var now: [4096]u8 = undefined;
+        if (!std.mem.eql(u8, before, std.fmt.bufPrint(&now, "{s}\n{s}\n{s}\n{s}", .{ is.remote, is.branch, is.address, is.commit }) catch return error.TooBig)) return error.NotAsAsked;
+        var ref: [600]u8 = undefined;
+        const spec = std.fmt.bufPrint(&ref, "{s}:refs/heads/{s}", .{ is.commit, is.branch }) catch return error.TooBig;
+        const kind = kindOf(is.address);
+        // Hooks of a folder that receives would run on this computer.
+        const local = [_][]const u8{"--receive-pack=git -c core.hooksPath=NUL -c core.fsmonitor=false receive-pack"};
+        try self.travel(kind, &.{ "push", "--quiet", "--no-verify", "--no-signed", "--recurse-submodules=no", "--no-follow-tags", if (kind == .file) local[0] else "--no-force", is.remote, spec }, opts);
+        // What is there is known now; a new branch follows it from here on.
+        var up: [600]u8 = undefined;
+        self.run(&.{ "rev-parse", "--verify", "--quiet", std.fmt.bufPrint(&up, "refs/remotes/{s}/{s}", .{ is.remote, is.branch }) catch return }, "", opts) catch return;
+        self.run(&.{ "branch", "--quiet", std.fmt.bufPrint(&up, "--set-upstream-to={s}/{s}", .{ is.remote, is.branch }) catch return, is.branch }, "", opts) catch {};
+    }
+
+    /// Learn what is at the remote of the present branch. No file changes.
+    pub fn fetch(self: *Git, opts: Options) Error!void {
+        const t = try self.target(opts);
+        const kind = kindOf(try self.addressOf(t.remote, false, opts));
+        try self.travel(kind, &.{ "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", if (kind == .file) "--upload-pack=git -c core.hooksPath=NUL -c core.fsmonitor=false upload-pack" else "--no-auto-maintenance", t.remote }, opts);
+    }
+    /// Fetch, then go forward to what is there. Where both sides have
+    /// commits of their own nothing changes.
+    pub fn update(self: *Git, opts: Options) Error!void {
+        try self.fetch(opts);
+        self.run(&.{ "merge", "--quiet", "--ff-only", "--no-verify", "--no-gpg-sign", "@{upstream}" }, "", opts) catch |err| {
+            const said = self.trouble();
+            if (std.mem.find(u8, said, "would be overwritten") != null) return error.WouldLose;
+            if (std.mem.find(u8, said, "ast-forward") != null or std.mem.find(u8, said, "iverg") != null) return error.Diverged;
+            return err;
+        };
+    }
+
+    const Kind = enum { https, ssh, file };
+    fn travel(self: *Git, kind: Kind, args: []const []const u8, opts: Options) Error!void {
+        var all: [24][]const u8 = undefined;
+        all[0] = "-c";
+        // (over the "never" that every call has)
+        all[1] = switch (kind) {
+            .https => "protocol.https.allow=always",
+            .ssh => "protocol.ssh.allow=always",
+            .file => "protocol.file.allow=always",
+        };
+        @memcpy(all[2..][0..args.len], args);
+        self.run(all[0 .. args.len + 2], "", opts) catch |err| {
+            const said = self.trouble();
+            for ([_][]const u8{ "could not read Username", "could not read Password", "Authentication failed", "Permission denied (publickey", "terminal prompts disabled" }) |w| if (std.mem.find(u8, said, w) != null) return error.NoLogin;
+            for ([_][]const u8{ "non-fast-forward", "fetch first", "[rejected]" }) |w| if (std.mem.find(u8, said, w) != null) return error.Diverged;
+            return err;
+        };
+    }
+    fn firstLine(self: *const Git) []const u8 {
+        const all = std.mem.trimStart(u8, self.out[0..self.out_len], "\r\n");
+        return all[0 .. std.mem.findAny(u8, all, "\r\n") orelse all.len];
+    }
+
     fn names(self: *Git, list: []const []const u8) Error![]const u8 {
         if (list.len == 0) return error.BadArguments;
         var n: usize = 0;
@@ -412,6 +614,47 @@ pub const Git = struct {
     }
 };
 
+/// Stricter than git: letters, digits and a few signs, never one that could
+/// be an option, a range or a number of a commit's parent.
+pub fn validBranch(name: []const u8) bool {
+    if (name.len == 0 or name.len > 200) return false;
+    if (std.mem.eql(u8, name, "HEAD") or std.mem.find(u8, name, "..") != null or std.mem.find(u8, name, "//") != null) return false;
+    for (name) |c| if (c < 0x80 and !std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-_./+#", c) == null) return false;
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |part| if (part.len == 0 or part[0] == '.' or part[0] == '-' or part[part.len - 1] == '.' or std.mem.endsWith(u8, part, ".lock")) return false;
+    return true;
+}
+
+/// An address to show: https without a name or password in it, ssh, or a
+/// folder. Null: a kind that is not used, such as one that starts a program.
+fn cleanAddress(raw: []const u8) ?[]const u8 {
+    if (raw.len == 0 or raw.len > 1500 or raw[0] == '-') return null;
+    for (raw) |c| if (c < 0x20 or c == 0x7f) return null;
+    if (std.mem.find(u8, raw, "::") != null) return null;
+    if (std.mem.find(u8, raw, "://")) |i| {
+        const scheme = raw[0..i];
+        if (text.eqlFold(scheme, "file")) return raw;
+        if (!text.eqlFold(scheme, "https") and !text.eqlFold(scheme, "ssh")) return null;
+        const rest = raw[i + 3 ..];
+        const end = std.mem.findScalar(u8, rest, '/') orelse rest.len;
+        // (the scheme is shown by the panel that shows the address)
+        if (std.mem.findScalarLast(u8, rest[0..end], '@')) |at| if (text.eqlFold(scheme, "https")) return rest[at + 1 ..];
+        return raw;
+    }
+    return raw;
+}
+fn kindOf(address: []const u8) Git.Kind {
+    if (std.mem.find(u8, address, "://")) |i| return if (text.eqlFold(address[0..i], "ssh")) .ssh else if (text.eqlFold(address[0..i], "file")) .file else .https;
+    if (address.len > 2 and address[1] == ':' and std.ascii.isAlphabetic(address[0])) return .file;
+    if (std.mem.findAny(u8, address, "/\\")) |slash| {
+        if (slash == 0 or address[0] == '.') return .file;
+        const colon = std.mem.findScalar(u8, address, ':') orelse return .https;
+        return if (colon < slash) .ssh else .https;
+    }
+    return if (std.mem.findScalar(u8, address, ':') != null) .ssh else .file;
+}
+
 /// A path as `status` gives it: below the repository, no part special, and
 /// nothing in git's own folder.
 fn vet(path: []const u8) Error!void {
@@ -528,6 +771,112 @@ test "git: names that are options, patterns or elsewhere" {
     var buf: [sys.path_max]u8 = undefined;
     try temp.folder("repo\\inner");
     try testing.expectError(error.NotARepository, git.open(temp.sub(&buf, "repo\\inner"), quick));
+}
+
+test "git: branches, and changes that a switch would lose" {
+    var temp: support.Temp = .{};
+    try begin(&temp);
+    defer temp.deinit();
+    try temp.write("repo\\a.txt", "one\n");
+    _ = try git.commit("First", &.{"a.txt"}, me, quick);
+    try git.switchTo("work/new", true, quick);
+    try temp.write("repo\\a.txt", "two\n");
+    _ = try git.commit("Second", &.{"a.txt"}, me, quick);
+    var list = try git.branches(quick);
+    try testing.expect(list.len == 2 and list[0].current and std.mem.eql(u8, list[0].name, "work/new"));
+    try temp.write("repo\\a.txt", "not committed\n");
+    try testing.expectError(error.WouldLose, git.switchTo("main", false, quick));
+    try testing.expectEqualStrings("two\n", try git.committed("a.txt", quick));
+    try temp.write("repo\\a.txt", "two\n");
+    try git.switchTo("main", false, quick);
+    list = try git.branches(quick);
+    for (list) |b| try testing.expectEqual(std.mem.eql(u8, b.name, "main"), b.current);
+    try testing.expectError(error.NotFound, git.committed("none.txt", quick));
+    for ([_][]const u8{ "", "-f", "--discard-changes", "a..b", "a b", "HEAD", "x/-y", "a~1", "@{-1}", "x.lock", ".x", "a:b", "a\\b" }) |bad| try testing.expectError(error.BadName, git.switchTo(bad, false, quick));
+}
+
+test "git: push goes only where the user was told, runs no hook, and never by force" {
+    var temp: support.Temp = .{};
+    try begin(&temp);
+    defer temp.deinit();
+    try temp.folder("there.git");
+    try temp.folder("elsewhere.git");
+    var buf: [sys.path_max]u8 = undefined;
+    const there = temp.sub(&buf, "there.git");
+    var buf2: [sys.path_max]u8 = undefined;
+    const elsewhere = temp.sub(&buf2, "elsewhere.git");
+    try git.run(&.{ "init", "--quiet", "--bare", "--initial-branch=main", "--template=", there }, "", quick);
+    try git.run(&.{ "init", "--quiet", "--bare", "--initial-branch=main", "--template=", elsewhere }, "", quick);
+    // The hook of the folder that receives would run here.
+    try temp.write("there.git\\hooks\\pre-receive", "#!/bin/sh\necho ran > ran.txt\n");
+    try temp.write("repo\\a.txt", "one\n");
+    _ = try git.commit("First", &.{"a.txt"}, me, quick);
+    try testing.expectError(error.BadRemote, git.target(quick));
+    try git.run(&.{ "remote", "add", "origin", there }, "", quick);
+    var t = try git.target(quick);
+    try testing.expectEqualStrings("origin", t.remote);
+    try testing.expectEqualStrings("main", t.branch);
+    try testing.expect(t.ahead == null);
+    var kept: Kept = .of(t);
+    try git.push(kept.target(), quick);
+    var ran: [sys.path_max]u8 = undefined;
+    try testing.expect(!sys.exists(temp.sub(&ran, "there.git\\ran.txt")));
+    try testing.expectEqual(@as(?u32, 0), (try git.target(quick)).ahead);
+    // Asked about one address, one commit: with another nothing goes.
+    try temp.write("repo\\a.txt", "two\n");
+    _ = try git.commit("Second", &.{"a.txt"}, me, quick);
+    try testing.expectError(error.NotAsAsked, git.push(kept.target(), quick));
+    t = try git.target(quick);
+    try testing.expectEqual(@as(?u32, 1), t.ahead);
+    kept = .of(t);
+    try git.run(&.{ "remote", "set-url", "--push", "origin", elsewhere }, "", quick);
+    try testing.expectError(error.NotAsAsked, git.push(kept.target(), quick));
+    try git.run(&.{ "config", "--unset", "remote.origin.pushurl" }, "", quick);
+    // Rewritten here: refused there, and explained.
+    try git.run(&.{ "update-ref", "refs/remotes/origin/main", "HEAD" }, "", quick);
+    try git.push(kept.target(), quick);
+    try git.run(&.{ "reset", "--quiet", "--hard", "HEAD~1" }, "", quick);
+    try temp.write("repo\\a.txt", "other\n");
+    _ = try git.commit("Other", &.{"a.txt"}, me, quick);
+    kept = .of(try git.target(quick));
+    try testing.expectError(error.Diverged, git.push(kept.target(), quick));
+    try testing.expectError(error.Diverged, git.update(quick));
+    try git.run(&.{ "reset", "--quiet", "--hard", "HEAD~1" }, "", quick);
+    try git.update(quick);
+    var small: [100]u8 = undefined;
+    try testing.expectEqualStrings("two", std.mem.trim(u8, try temp.read("repo\\a.txt", &small), "\r\n"));
+    for ([_][]const u8{ "ext::sh -c x", "http://example.invalid/x", "-x", "git://example.invalid/x" }) |bad| {
+        try git.run(&.{ "config", "remote.origin.url", bad }, "", quick);
+        try testing.expectError(error.BadRemote, git.target(quick));
+    }
+    try git.run(&.{ "config", "remote.origin.url", "https://name:secret@example.invalid/x.git" }, "", quick);
+    try testing.expectEqualStrings("example.invalid/x.git", (try git.target(quick)).address);
+    try git.run(&.{ "config", "http.sslVerify", "false" }, "", quick);
+    try testing.expectError(error.OwnNetwork, git.target(quick));
+}
+const Kept = struct {
+    b: [4][300]u8 = undefined,
+    n: [4]usize = undefined,
+    ahead: ?u32 = null,
+    fn of(t: Target) Kept {
+        var k: Kept = .{ .ahead = t.ahead };
+        for ([_][]const u8{ t.remote, t.branch, t.address, t.commit }, 0..) |x, i| {
+            @memcpy(k.b[i][0..x.len], x);
+            k.n[i] = x.len;
+        }
+        return k;
+    }
+    fn target(k: *const Kept) Target {
+        return .{ .remote = k.b[0][0..k.n[0]], .branch = k.b[1][0..k.n[1]], .address = k.b[2][0..k.n[2]], .commit = k.b[3][0..k.n[3]], .ahead = k.ahead };
+    }
+};
+test "git: which address is what" {
+    try testing.expectEqual(Git.Kind.ssh, kindOf("git@github.com:a/b.git"));
+    try testing.expectEqual(Git.Kind.ssh, kindOf("ssh://git@x/y"));
+    try testing.expectEqual(Git.Kind.https, kindOf("https://github.com/a/b"));
+    try testing.expectEqual(Git.Kind.https, kindOf(cleanAddress("https://t@github.com/a/b").?));
+    try testing.expectEqual(Git.Kind.file, kindOf("C:/x/y.git"));
+    try testing.expectEqual(Git.Kind.file, kindOf("../y"));
 }
 
 test "git: a repository cannot start programs" {

@@ -86,6 +86,7 @@ pub const Why = enum {
     no_sandbox,
     outside_folders,
     sends_image,
+    sends_for_good,
     tool_set_to_ask,
     marked_destructive,
     risky,
@@ -102,6 +103,7 @@ pub const Why = enum {
             .no_sandbox => "Code cannot run: the sandbox is not proven on this computer.",
             .outside_folders => "The place is not in a folder you shared for this.",
             .sends_image => "It would send a picture to someone else.",
+            .sends_for_good => "It would send your work to another place. This is asked every time.",
             .tool_set_to_ask => "This tool is set to Ask.",
             .marked_destructive => "The tool can delete or change things for good.",
             .risky => r.reason(),
@@ -275,6 +277,7 @@ pub fn Policy(comptime config: Config) type {
             // refuse the path all the same. Sharing it is a separate step.
             if (call.outside_grants) return .{ .answer = .deny, .why = .outside_folders };
             if (effects.sends_image) return .{ .answer = .ask, .why = .sends_image };
+            if (tool.always_ask) return .{ .answer = .ask, .why = .sends_for_good };
             if (rule == .ask) return .{ .answer = .ask, .why = .tool_set_to_ask, .risk = found };
             if (level != .full) {
                 if (found != .none) return .{ .answer = .ask, .why = .risky, .risk = found };

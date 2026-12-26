@@ -16,6 +16,8 @@ const text = @import("text.sig");
 pub const Cancel = net.Cancel;
 pub const Method = http.Method;
 pub const Url = http.url.Url;
+/// What `Sink.on_head` is given.
+pub const Response = http.Response;
 
 pub const Error = net.Error || error{
     InvalidUrl,

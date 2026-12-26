@@ -9,10 +9,21 @@ const zip = @import("zip.sig");
 const office = @import("office.sig");
 const html = @import("html.sig");
 const plain = @import("plain.sig");
+const books = @import("books.sig");
 
-pub const Format = enum(u8) { text, markdown, html, csv, tsv, json, jsonl, code, pdf, docx, pptx, xlsx, _ };
+pub const Format = enum(u8) {
+    text, markdown, html, csv, tsv, json, jsonl, code, pdf, docx, pptx, xlsx, _,
 
-pub const Error = document.Error || charset.Error || zip.Error || office.Error || error{
+    // Not fields: a switch over the ones above stays complete without them.
+    pub const epub: Format = @enumFromInt(12);
+    pub const odt: Format = @enumFromInt(13);
+    pub const ods: Format = @enumFromInt(14);
+    pub const odp: Format = @enumFromInt(15);
+    pub const rtf: Format = @enumFromInt(16);
+    pub const mail: Format = @enumFromInt(17);
+};
+
+pub const Error = document.Error || charset.Error || zip.Error || office.Error || books.Error || error{
     /// A known kind of file that this program does not read.
     UnsupportedFormat,
     /// Holds keys and passwords by custom, such as .env.
@@ -85,7 +96,7 @@ pub const Progress = struct {
 };
 
 const code_types = " c h cc cpp cxx hpp hh cs java kt kts swift go rs zig sig zon py pyi rb php pl pm lua r jl m mm js mjs cjs ts tsx jsx vue svelte css scss less sql sh bash zsh fish ps1 psm1 bat cmd asm s v sv vhd dart scala clj cljs ex exs erl hs ml mli fs fsx vb pas f f90 toml yaml yml ini cfg conf properties gradle cmake mk make dockerfile proto graphql tf nix tex bib diff patch xml xsd xsl svg rss atom plist ipynb ";
-const closed_types = " doc xls ppt dot xlt pps rtf odt ods odp epub mobi pages numbers key eml msg mht mhtml one vsd pub png jpg jpeg gif webp bmp tif tiff heic ico mp3 wav flac ogg m4a mp4 mov webm mkv avi zip rar 7z gz tar exe dll so bin iso gguf safetensors onnx db sqlite ";
+const closed_types = " doc xls ppt dot xlt pps mobi pages numbers key msg one vsd pub png jpg jpeg gif webp bmp tif tiff heic ico mp3 wav flac ogg m4a mp4 mov webm mkv avi zip rar 7z gz tar exe dll so bin iso gguf safetensors onnx db sqlite ";
 const secret_names = [_][]const u8{ ".env", ".netrc", ".pgpass", ".npmrc", ".pypirc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials" };
 const secret_types = " pem key pfx p12 kdbx keystore jks ";
 
@@ -122,6 +133,8 @@ pub fn formatOfName(name: []const u8) Error!?Format {
         .{ " tsv tab ", Format.tsv },                        .{ " json geojson ", Format.json },   .{ " jsonl ndjson ", Format.jsonl },
         .{ " txt text log srt vtt ", Format.text },          .{ " pdf ", Format.pdf },             .{ " docx docm dotx dotm ", Format.docx },
         .{ " pptx pptm potx ppsx ", Format.pptx },           .{ " xlsx xlsm xltx ", Format.xlsx },
+        .{ " epub ", Format.epub },                          .{ " odt ott ", Format.odt },       .{ " ods ots ", Format.ods },
+        .{ " odp otp ", Format.odp },                        .{ " rtf ", Format.rtf },                .{ " eml mht mhtml ", Format.mail },
     };
     inline for (map) |m| if (listed(m[0], ext)) return m[1];
     if (listed(code_types, ext)) return .code;
@@ -143,7 +156,17 @@ pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, d
     }
     if (std.mem.startsWith(u8, bytes, "PK\x03\x04")) {
         var a = try zip.Archive.open(bytes, options.unpack_limit);
-        const kind = office.kindOf(&a) orelse return error.UnsupportedFormat;
+        const kind = office.kindOf(&a) orelse {
+            const other = books.kindOf(&a) orelse return error.UnsupportedFormat;
+            try books.read(other, &a, work.scratch, doc);
+            try finish(doc);
+            return switch (other) {
+                .epub => .epub,
+                .odt => .odt,
+                .ods => .ods,
+                .odp => .odp,
+            };
+        };
         try office.read(kind, &a, work.scratch, doc);
         try finish(doc);
         return switch (kind) {
@@ -154,8 +177,21 @@ pub fn read(name: []const u8, bytes: []const u8, options: Options, work: Work, d
     }
     var format = (try formatOfName(name)) orelse Format.text;
     switch (format) {
-        .pdf, .docx, .pptx, .xlsx => return error.Damaged,
+        .pdf, .docx, .pptx, .xlsx, .epub, .odt, .ods, .odp => return error.Damaged,
+        .mail => {
+            try books.readMail(bytes, work.scratch, doc);
+            try finish(doc);
+            return .mail;
+        },
+        .rtf => if (!std.mem.startsWith(u8, bytes, "{\\rtf")) {
+            format = .text;
+        },
         else => {},
+    }
+    if (std.mem.startsWith(u8, bytes, "{\\rtf")) {
+        try books.readRtf(bytes, doc);
+        try finish(doc);
+        return .rtf;
     }
     const start = std.mem.trimStart(u8, bytes[0..@min(bytes.len, 512)], " \t\r\n\xEF\xBB\xBF");
     if (format == .text and (std.ascii.startsWithIgnoreCase(start, "<!doctype html") or std.ascii.startsWithIgnoreCase(start, "<html"))) format = .html;

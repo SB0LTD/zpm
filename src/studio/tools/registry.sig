@@ -39,6 +39,9 @@ pub const Tool = struct {
     remote_name: []const u8 = "",
     /// The server marks it as destructive; it can only make things stricter.
     destructive: bool = false,
+    /// It sends the user's work away for good: every call asks, at every
+    /// level, and the answer is for that call alone.
+    always_ask: bool = false,
     /// Changes when the definition or the server's address changes: a
     /// remembered approval is for one exact definition.
     fingerprint: u64 = 0,
@@ -308,6 +311,9 @@ pub const builtin_tools = [_]Tool{
     },
     .{ .name = "git_commit", .title = "Git commit", .description = "Commit the named files as they are now. Never push.", .effects = .{ .writes = true }, .parameters =
     \\{"type":"object","properties":{"message":{"type":"string","minLength":1,"maxLength":20000},"paths":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","minLength":1}}},"required":["message","paths"],"additionalProperties":false}
+    },
+    .{ .name = "git_push", .title = "Git push", .description = "Send the commits of the present branch to its remote. The user is asked each time. Only when the user asked for a push.", .effects = .{ .writes = true, .network = true }, .always_ask = true, .parameters =
+    \\{"type":"object","properties":{"remote":{"type":"string","minLength":1,"maxLength":200},"branch":{"type":"string","minLength":1,"maxLength":200}},"required":["remote","branch"],"additionalProperties":false}
     },
     .{ .name = "remember", .title = "Remember a fact", .description = "Save one fact the user stated, as a short key and a value. Never save guesses.", .effects = .{ .writes = true }, .parameters =
     \\{"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":80},"value":{"type":"string","minLength":1,"maxLength":1000}},"required":["key","value"],"additionalProperties":false}

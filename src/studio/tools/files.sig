@@ -471,6 +471,97 @@ pub const Files = struct {
         self.drop(id);
     }
 
+    /// What undo copy `id` is about, and how its file is now.
+    pub const Look = struct {
+        path: []const u8,
+        /// Not shared for writing now, or it cannot be read.
+        closed: bool = false,
+        /// What the file held after the change; null: it was removed.
+        after: ?Digest,
+        /// What it holds once the change is undone; null: it goes away.
+        before: ?Digest,
+        /// Null: there is no such file.
+        now: ?Digest = null,
+    };
+    pub fn look(self: *Files, id: u64, name: *[sys.path_max]u8) Error!Look {
+        var buf: [sys.path_max]u8 = undefined;
+        const raw = sys.readFile(try self.undoPath(id, &buf), &self.c) catch return error.NoSnapshot;
+        const line = std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot;
+        const head = raw[0..line];
+        var out: Look = .{
+            .path = json.getString(head, "path", name) orelse return error.NoSnapshot,
+            .after = if (json.getBool(head, "gone") orelse false) null else afterOf(head) orelse return error.NoSnapshot,
+            .before = if (json.getBool(head, "created") orelse return error.NoSnapshot) null else digest(raw[line + 1 ..]),
+        };
+        out.closed = true;
+        const place = self.shares.locate(chatOf(head) orelse return error.NoSnapshot, out.path, .write, &self.full) catch return out;
+        if (self.shares.open(place, .file)) |h| {
+            defer paths.close(h);
+            out.now = digest(load(h, &self.a) catch return out);
+        } else |err| if (err != error.NotFound) return out;
+        out.closed = false;
+        return out;
+    }
+
+    /// `undo` that can itself be undone: the number returned puts the file
+    /// back as it is now. `id` is used up.
+    pub fn flip(self: *Files, id: u64, now_ms: i64) Error!u64 {
+        var buf: [sys.path_max]u8 = undefined;
+        const raw = sys.readFile(try self.undoPath(id, &buf), &self.c) catch return error.NoSnapshot;
+        const line = std.mem.findScalar(u8, raw, '\n') orelse return error.NoSnapshot;
+        const head = raw[0..line];
+        const old = raw[line + 1 ..];
+        var name: [sys.path_max]u8 = undefined;
+        const path = json.getString(head, "path", &name) orelse return error.NoSnapshot;
+        const after = afterOf(head) orelse return error.NoSnapshot;
+        const chat = chatOf(head) orelse return error.NoSnapshot;
+        const created = json.getBool(head, "created") orelse return error.NoSnapshot;
+        const gone = json.getBool(head, "gone") orelse false;
+        const place = try self.shares.locate(chat, path, .write, &self.full);
+        const now: []const u8 = if (gone) "" else now: {
+            const h = self.shares.open(place, .file) catch |err| return if (err == error.NotFound) error.Changed else err;
+            defer paths.close(h);
+            break :now try load(h, &self.a);
+        };
+        if (!gone and !std.mem.eql(u8, &digest(now), &after)) return error.Changed;
+        // The way back first; without it nothing is touched.
+        const back = (@as(u64, @intCast(@max(now_ms, 0))) << 10) | (sys.randomU64() & 1023);
+        var w = json.Writer.init(&self.b);
+        w.beginObject();
+        w.field("path", path);
+        w.key("created");
+        w.boolean(gone);
+        w.key("gone");
+        w.boolean(created);
+        w.key("at");
+        w.int(now_ms);
+        w.field("chat", &std.fmt.bytesToHex(std.mem.toBytes(chat), .lower));
+        w.field("after", &std.fmt.bytesToHex(digest(old), .lower));
+        w.endObject();
+        w.raw("\n");
+        if (w.overflow or now.len > self.b.len - w.len) return error.TooBig;
+        @memcpy(self.b[w.len..][0..now.len], now);
+        sys.writeFileAtomic(try self.undoPath(back, &buf), self.b[0 .. w.len + now.len]) catch return error.IoFailed;
+        errdefer self.drop(back);
+        if (created) {
+            const root = try paths.Shares.openShare(place);
+            defer paths.close(root);
+            const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
+            defer paths.close(h);
+            if (!std.mem.eql(u8, &digest(try load(h, &self.a)), &after)) return error.Changed;
+            try deleteHandle(h);
+        } else try self.put(place, old, if (gone) null else after);
+        self.drop(id);
+        return back;
+    }
+    fn afterOf(head: []const u8) ?Digest {
+        var hex: [64]u8 = undefined;
+        var out: Digest = undefined;
+        const digits = json.getString(head, "after", &hex) orelse return null;
+        if ((std.fmt.hexToBytes(&out, digits) catch return null).len != out.len) return null;
+        return out;
+    }
+
     fn chatOf(head: []const u8) ?u64 {
         var hex: [16]u8 = undefined;
         var chat: [8]u8 = undefined;

@@ -8,6 +8,7 @@ pub const zip = @import("zip.sig");
 pub const xml = @import("xml.sig");
 pub const office = @import("office.sig");
 pub const html = @import("html.sig");
+pub const books = @import("books.sig");
 pub const plain = @import("plain.sig");
 pub const json_value = @import("json_value.sig");
 pub const extract = @import("extract.sig");
@@ -29,6 +30,7 @@ test {
     _ = xml;
     _ = office;
     _ = html;
+    _ = books;
     _ = plain;
     _ = json_value;
     _ = extract;

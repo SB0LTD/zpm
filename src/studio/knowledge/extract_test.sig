@@ -133,7 +133,7 @@ fn expectRefused(want: extract.Error, name: []const u8, bytes: []const u8) !void
 test "extract: refusals" {
     try expectRefused(error.SecretFile, "C:\\x\\.env", "A=1");
     try expectRefused(error.SecretFile, ".env.local", "A=1");
-    try expectRefused(error.UnsupportedFormat, "a.rtf", "{\\rtf1");
+    try expectRefused(error.NoText, "a.rtf", "{\\rtf1");
     try expectRefused(error.UnsupportedFormat, "a.doc", "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 old");
     try expectRefused(error.Damaged, "a.docx", "not a zip");
     try expectRefused(error.NoText, "a.txt", " \n\n");
