@@ -266,6 +266,9 @@ pub const Backend = struct {
             self.long = self.script_len + count;
         } else if (std.mem.startsWith(u8, message, "/say ")) {
             self.say(argument);
+        } else if (std.mem.eql(u8, message, "Where is which text in this picture?")) {
+            // Two signs, in thousandths of the picture: left, top, right, bottom.
+            self.say("100,100,900,300|Good morning\n100,560,900,760|The harbour is closed today");
         } else if (std.mem.eql(u8, message, "/tool")) {
             self.say("I will look.\n\n<tool_call>\n<function=");
             const key = "\"name\": \"";
