@@ -156,6 +156,7 @@ const index_operator_catalog = @import("sql/index_operator_catalog.sig");
 const index_operator_data = @import("sql/index_operator_data.sig");
 const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
+const dropped_columns = @import("sql/dropped_columns.sig");
 const text_search_module = @import("sql/text_search.sig");
 const TSD = @import("sql/text_search_dict.sig");
 /// Full-text index (positional inverted index, Porter stemmer) for
@@ -10228,6 +10229,7 @@ pub fn Database(comptime config: Config) type {
                 ctx.row_tableoid = table.oid;
                 ctx.old_tableoid = 0;
                 if (list.system_columns) systemImages(&ctx, table, bound_table, entry, &system_rows);
+                if (list.transaction_columns) try self.routedImage(table_index, entry, if (write_index > 0) writes[write_index - 1].table else entry.table);
                 if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
                     const moved = writes[write_index - 1];
                     if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index)))
@@ -10339,6 +10341,7 @@ pub fn Database(comptime config: Config) type {
                     ctx.old_tableoid = 0;
                     if (list.system_columns) {
                         systemImages(&ctx, table, bound_table, entry, &system_rows);
+                        if (list.transaction_columns) try self.routedImage(table_index, entry, if (write_index > 0) writes[write_index - 1].table else entry.table);
                         // ExecOnConflictUpdate locks the row before it
                         // updates it: the new version keeps the locker, this
                         // transaction, in xmax.
@@ -10402,6 +10405,20 @@ pub fn Database(comptime config: Config) type {
             ctx.row = image;
             @memcpy(ctx.tuple[1..first], &images);
             for (1..items + 1) |relation| ctx.tuple[first - 1 + relation] = if (found) |row| row + join.offsets[relation] else null;
+        }
+
+        /// tts_virtual_getsysattr: a row routed to a partition stays in
+        /// the statement's virtual slot unless it had to be converted
+        /// (ExecPrepareTupleRouting), and such a slot has no xmin, cmin,
+        /// xmax or cmax. A row an UPDATE moved out of partition `before`
+        /// (the delete written right before its insert) enters a virtual
+        /// slot only by the conversion to the root's row type.
+        noinline fn routedImage(self: *Self, root_index: usize, entry: anytype, before: usize) Error!void {
+            const root = &self.tables[root_index];
+            if (entry.kind != .insert or entry.table == root_index or root.relkind != 'p') return;
+            if (self.family_returning == .update and S.sameRowType(&self.tables[before], root)) return;
+            if (!S.sameRowType(root, &self.tables[entry.table])) return;
+            return self.raiseWith(error.UnsupportedStatement).state("0A000").message("cannot retrieve a system column in this context", .{}).raise();
         }
 
         /// RETURNING's images of a member row (returningImages) in the
@@ -26697,7 +26714,7 @@ pub fn Database(comptime config: Config) type {
             const oid = self.catalog_objects.items[index].oid;
             for (members.items[0..members.count], 0..) |member, at| {
                 var entry: O.Object = .{ .kind = member.kind, .target = oid, .grantee = member.oid };
-                // prattrs: the listed attnums in ascending order, two
+                // prattrs: the listed column numbers in ascending order, two
                 // bytes each (little-endian).
                 if (member.list != PublicationMembers.no_list) {
                     const relation = &self.tables[list_slots[at]];
@@ -26713,7 +26730,7 @@ pub fn Database(comptime config: Config) type {
                     var used: usize = 0;
                     for (chosen, 0..) |include, position| {
                         if (!include) continue;
-                        std.mem.writeInt(u16, bytes[used..][0..2], @intCast(position + 1), .little);
+                        std.mem.writeInt(u16, bytes[used..][0..2], @intCast(S.columnNumber(relation, position)), .little);
                         used += 2;
                     }
                     try entry.setText(bytes[0..used], "");
@@ -28012,8 +28029,7 @@ pub fn Database(comptime config: Config) type {
             var region: types.ValueBytes = .{ .bytes = out };
             const cell: Cell = if (self.visibleTableSlot(object, snap)) |slot| blk: {
                 if (sub == 0) break :blk try self.relationAcl(object, snap, &region);
-                if (sub > self.tables[slot].column_count) return null;
-                break :blk try self.columnAcl(object, @intCast(sub - 1), snap, &region);
+                break :blk try self.columnAcl(object, S.columnPosition(&self.tables[slot], @intCast(sub)) orelse return null, snap, &region);
             } else blk: {
                 for (&self.seqs, 0..) |*seq, slot| {
                     if (!seq.live or seq.oid != object or seq.dead_csn != 0) continue;
@@ -28635,10 +28651,12 @@ pub fn Database(comptime config: Config) type {
                     }
                     const column: usize = switch (request.column) {
                         .none => return null,
-                        .oid => |value| if (value < 1 or value > table.column_count) return null else @intCast(value - 1),
+                        // A dropped column is NULL (column_privilege_check),
+                        // by its number or by the name left in pg_attribute.
+                        .oid => |value| if (value < 1 or value > dropped_columns.maximum) return null else S.columnPosition(table, @intCast(value)) orelse return null,
                         .name => |name| for (table.columns[0..table.column_count], 0..) |*definition, index| {
                             if (types.same(definition.name.slice(), name)) break index;
-                        } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise(),
+                        } else if (dropped_columns.numberNamed(name)) |number| (if (dropped_columns.find(S.droppedColumns(table), number) != null) return null else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise()) else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise(),
                     };
                     return privilegeGranted(mode, table_mask | self.catalog_objects.columnGrantMask(role, table.oid, column, snap),
                         table_options | self.columnOptions(table.oid, column, role, snap));
@@ -28772,7 +28790,7 @@ pub fn Database(comptime config: Config) type {
                 .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
                 .function_arg_default => return self.functionArgDefault(object, sub, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
-                .description => self.catalog_objects.description(object, classoid, sub, snap) orelse
+                .description => self.catalog_objects.description(object, classoid, self.storedSub(object, classoid, sub, snap), snap) orelse
                     (if (sub == 0) catalog_module.builtinDescription(object, classoid) else null) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
@@ -29410,9 +29428,9 @@ pub fn Database(comptime config: Config) type {
                         if (self.visibleTableSlot(oid, snap)) |slot| {
                             const table = &self.tables[slot];
                             if (sub > 0) {
-                                if (sub > table.column_count) return null;
+                                const column = S.columnPosition(table, @intCast(sub)) orelse return null;
                                 writer.add("column ");
-                                writer.add(table.columns[@intCast(sub - 1)].name.slice());
+                                writer.add(table.columns[column].name.slice());
                                 writer.add(" of ");
                             }
                             break :blk if (table.relkind == 'c') "composite type" else relationKindName(table.relkind);
@@ -29698,8 +29716,7 @@ pub fn Database(comptime config: Config) type {
                         const table = &self.tables[slot];
                         relkind = table.relkind;
                         if (sub > 0) {
-                            if (sub > table.column_count) return null;
-                            column = table.columns[@intCast(sub - 1)].name.slice();
+                            column = table.columns[S.columnPosition(table, @intCast(sub)) orelse return null].name.slice();
                         }
                     } else {
                         relkind = self.addressRelkind(oid, snap);
@@ -30525,7 +30542,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.visibleTableSlot(objid, snap)) |slot| {
                     const table = &self.tables[slot];
                     for (table.columns[0..table.column_count], 0..) |*entry, index| {
-                        if (std.mem.eql(u8, entry.name.slice(), column)) position = index;
+                        if (std.mem.eql(u8, entry.name.slice(), column)) position = S.columnNumber(table, index) - 1;
                     }
                 }
                 const index = position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
@@ -31390,6 +31407,27 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// pg_description.objsubid: a column comment keeps its column's
+        /// position, shown as the column's number.
+        fn commentNumber(self: *const Self, o: *const O.Object, snapshot: Snapshot) i64 {
+            if (o.sub <= 0 or o.grantee != CO.class_relation) return o.sub;
+            const slot = self.visibleTableSlot(o.target, snapshot) orelse return o.sub;
+            return attributeNumber(&self.tables[slot], @intCast(o.sub - 1));
+        }
+
+        /// The position (from 1) comments and grants keep for column number
+        /// `sub` of a relation; 0 for no such column.
+        fn storedSub(self: *const Self, object: u32, classoid: u32, sub: i32, snap: Snapshot) i32 {
+            if (sub <= 0 or classoid != CO.class_relation) return sub;
+            const slot = self.visibleTableSlot(object, snap) orelse return sub;
+            return @intCast((S.columnPosition(&self.tables[slot], @intCast(sub)) orelse return -1) + 1);
+        }
+
+        /// pg_attribute.attnum of a table's column, for catalog rows.
+        fn attributeNumber(table: *const S.Table, column: usize) i64 {
+            return @intCast(S.columnNumber(table, column));
+        }
+
         /// .pg_description, .pg_shdescription rows (split out of catalogObjectRows: in Debug every
         /// row literal has its own wide slot, and the 4 MiB stack gate runs
         /// catalog-row queries under deep expression frames).
@@ -31398,7 +31436,7 @@ pub fn Database(comptime config: Config) type {
                 const shared = o.grantee == CO.class_authid;
                 if (shared != (view == .pg_shdescription)) continue;
                 const text = try sinkTextCell(sink, o.textSlice());
-                if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
+                if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(self.commentNumber(o, snapshot)), text });
             };
             // initdb's descriptions of built-in objects a comment has not replaced.
             if (view == .pg_description) for (catalog_module.builtin_descriptions) |row| {
@@ -31474,9 +31512,9 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .publication_table and O.visible(o, snapshot)) {
                 const text = o.textSlice();
-                var columns: [CO.publication_column_capacity]S.ColumnNumber = undefined;
-                for (0..text.len / 2) |at| columns[at] = @intCast(std.mem.readInt(u16, text[2 * at ..][0..2], .little) - 1);
-                const attrs: V.Cell = if (text.len == 0) .null_value else try attnumArray(columns[0 .. text.len / 2]);
+                var numbers: [CO.publication_column_capacity]i64 = undefined;
+                for (0..text.len / 2) |at| numbers[at] = std.mem.readInt(u16, text[2 * at ..][0..2], .little);
+                const attrs: V.Cell = if (text.len == 0) .null_value else try catalogArray(.smallint, numbers[0 .. text.len / 2]);
                 try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .null_value, attrs });
             };
         }
@@ -31499,7 +31537,8 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| if (o.kind == .statistics and O.visible(o, snapshot)) {
                 var numbers: [CO.statistics_columns]i64 = undefined;
                 const columns = o.statisticsColumns();
-                for (columns, 0..) |column, index| numbers[index] = @as(i64, column) + 1;
+                const owner = self.visibleTableSlot(o.grantee, snapshot);
+                for (columns, 0..) |column, index| numbers[index] = if (owner) |slot| attributeNumber(&self.tables[slot], column) else @as(i64, column) + 1;
                 var keys: Text = .{};
                 const expressions = o.split != o.text_len;
                 var reference: [48]u8 = undefined;
@@ -33132,7 +33171,9 @@ pub fn Database(comptime config: Config) type {
             if (try self.namedTypeOid(trimmed)) |oid| return oid;
             // `_name`: an array type's own name.
             if (trimmed.len > 1 and trimmed[0] == '_') {
+                if (try self.rowArrayNamed(trimmed)) |oid| return oid;
                 const element = (try self.namedTypeOid(trimmed[1..])) orelse return null;
+                if (row_types.relationOfRowType(element) != null) return null;
                 return arrayTypeOid(element);
             }
             return null;
@@ -33277,7 +33318,7 @@ pub fn Database(comptime config: Config) type {
             const relation = index orelse toast.relationOfToast(oid) orelse return null;
             const slot = self.visibleTableSlot(relation, self.seq_snap) orelse return null;
             const table = &self.tables[slot];
-            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count])) return null;
+            if (!toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) return null;
             var buffer: [40]u8 = undefined;
             const name = if (index != null) toast.toastIndexName(&buffer, relation) else toast.toastName(buffer[0..32], relation);
             if (name.len > config.name_bytes) return null;
@@ -34128,7 +34169,7 @@ pub fn Database(comptime config: Config) type {
                 .unlogged = self.unloggedTable(table.oid),
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
                 .of_type = self.typedTableType(table.oid),
-                .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) toast.toastOf(table.oid) else 0,
+                .toast = if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) toast.toastOf(table.oid) else 0,
                 .access = self.relationAccessMethod(table.oid),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
@@ -34207,7 +34248,17 @@ pub fn Database(comptime config: Config) type {
             options: Cell = .null_value,
             /// attstorage set by SET STORAGE / STORAGE / LIKE (0: the type's).
             storage: u8 = 0,
+            /// attstattarget (null: the default).
+            statistics: ?i64 = null,
         };
+
+        /// atttypmod: a user type's stored typmod is its identity here, not
+        /// a modifier.
+        fn attributeTypmod(data_type: DataType, typmod: i32, domain: bool) i32 {
+            const value = types.elementData(data_type) orelse data_type;
+            const named = value == .record or value == .enum_value or types.userRangeValue(value) or types.userBaseType(types.typeOfData(data_type));
+            return if (named or domain or typmod < -1) -1 else typmod;
+        }
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
             const info = types.typeInfo(data_type);
@@ -34222,7 +34273,7 @@ pub fn Database(comptime config: Config) type {
             const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (types.userBaseType(types.typeOfData(data_type))) types.userBaseOid(data_type, typmod) else if (range_column) types.userRangeOid(data_type, typmod) else if (marked != 0) marked else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
                 @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
             else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column or typmod < -1) -1 else typmod;
+            const attribute_typmod = attributeTypmod(data_type, typmod, metadata.domain != 0);
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{
@@ -34230,7 +34281,7 @@ pub fn Database(comptime config: Config) type {
                 boolCell(metadata.not_null), boolCell(false), .{ .pg_internal_char = metadata.identity },
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
-                .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
+                .{ .pg_internal_char = info.alignment }, if (metadata.statistics) |statistics| intCell(statistics) else .null_value, .{ .pg_internal_char = if (metadata.storage != 0) metadata.storage else types.typeStorage(data_type) },
                 boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
@@ -34417,7 +34468,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[slot];
             if (table.relkind == 'p') for (table.partition.keyColumns()) |column| {
                 if (column == S.expression_key or column >= table.column_count) continue;
-                try dependencyRowSub(sink, relation, table.oid, @as(i64, column) + 1, relation, table.oid, 0, 'i');
+                try dependencyRowSub(sink, relation, table.oid, attributeNumber(table, column), relation, table.oid, 0, 'i');
             };
             var parents: [1 + S.more_parent_capacity]u32 = undefined;
             for (S.parentsOf(table, &parents)) |parent| {
@@ -34437,8 +34488,8 @@ pub fn Database(comptime config: Config) type {
                     any_simple = true;
                 };
                 if (any_simple) {
-                    for (simple[0..table.column_count], 1..) |yes, number| if (yes)
-                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                    for (simple[0..table.column_count], 0..) |yes, column| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, attributeNumber(table, column), 'a');
                 } else try dependencyRow(sink, relation, index.oid, relation, table.oid, 0, 'a');
                 if (self.indexParent(index.oid, snapshot)) |parent| {
                     try dependencyRow(sink, relation, index.oid, relation, parent, 0, 'P');
@@ -34459,8 +34510,8 @@ pub fn Database(comptime config: Config) type {
                         const seen = B.generatedColumnDependencies(&context, slot) catch continue;
                         for (seen[0..table.column_count], read[0..table.column_count]) |yes, *column| column.* = column.* or yes;
                     }
-                    for (read[0..table.column_count], 1..) |yes, number| if (yes)
-                        try dependencyRow(sink, relation, index.oid, relation, table.oid, @intCast(number), 'a');
+                    for (read[0..table.column_count], 0..) |yes, column| if (yes)
+                        try dependencyRow(sink, relation, index.oid, relation, table.oid, attributeNumber(table, column), 'a');
                 }
             }
         }
@@ -34496,7 +34547,7 @@ pub fn Database(comptime config: Config) type {
             var collations: [S.partition_keys]i64 = undefined;
             for (partition.keyColumns(), 0..) |column, position| {
                 const data_type = partition.key_types[position];
-                attrs[position] = if (column == S.expression_key) 0 else @as(i64, column) + 1;
+                attrs[position] = if (column == S.expression_key) 0 else attributeNumber(table, column);
                 classes[position] = if (partition.opclasses[position] != 0) partition.opclasses[position] else if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_catalog.btreeClass(data_type);
                 collations[position] = if (partition.collations[position] != 0) partition.collations[position] else collation.typeCollation(types.typeOfData(data_type));
             }
@@ -34534,7 +34585,7 @@ pub fn Database(comptime config: Config) type {
                         .identity_always, .identity_by_default => 'i',
                         else => 'a',
                     };
-                    try dependencyRow(sink, relation, seq.oid, relation, owner.oid, @as(i64, seq.owner_column) + 1, kind);
+                    try dependencyRow(sink, relation, seq.oid, relation, owner.oid, attributeNumber(owner, seq.owner_column), kind);
                     continue;
                 }
                 const table = &self.tables[found.slot];
@@ -34550,7 +34601,7 @@ pub fn Database(comptime config: Config) type {
                     if (column.default_oid == 0) continue;
                     const generated = column.default_kind == .generated;
                     const kind: u8 = if (generated) 'i' else 'a';
-                    try dependencyRow(sink, catalog_module.attrdef_catalog, column.default_oid, relation, table.oid, @intCast(number), kind);
+                    try dependencyRow(sink, catalog_module.attrdef_catalog, column.default_oid, relation, table.oid, attributeNumber(table, number - 1), kind);
                     if (generated) {
                         const context: B.Context = .{ .source = column.expression.slice(), .tables = self.tables[0..],
                             .catalog = &self.catalog, .snapshot = snapshot, .pool = pool, .legacy = false,
@@ -34558,7 +34609,7 @@ pub fn Database(comptime config: Config) type {
                         const referenced = try B.generatedColumnDependencies(&context, found.slot);
                         for (referenced[0..table.column_count], 1..) |yes, field| {
                             if (yes and field != number) try dependencyRow(sink, catalog_module.attrdef_catalog,
-                                column.default_oid, relation, table.oid, @intCast(field), 'n');
+                                column.default_oid, relation, table.oid, attributeNumber(table, field - 1), 'n');
                         }
                     } else if (self.defaultSequence(pool, column, snapshot)) |seq| {
                         try dependencyRow(sink, catalog_module.attrdef_catalog, column.default_oid,
@@ -34570,7 +34621,7 @@ pub fn Database(comptime config: Config) type {
                     try dependencyRow(sink, relation, primary_index, constraint_class, table.primary_constraint_oid, 0, 'i');
                     var keys: [config.columns]S.ColumnNumber = undefined;
                     for (primaryColumns(table, &keys)) |column| {
-                        try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, @as(i64, column) + 1, 'a');
+                        try dependencyRow(sink, constraint_class, table.primary_constraint_oid, relation, table.oid, attributeNumber(table, column), 'a');
                     }
                 }
                 // index_constraint_create: a UNIQUE or EXCLUDE constraint's
@@ -34582,16 +34633,16 @@ pub fn Database(comptime config: Config) type {
                     if (index == 0) continue;
                     try dependencyRow(sink, relation, index, constraint_class, item.oid, 0, 'i');
                     for (item.keyColumns()) |column| if (column < table.column_count)
-                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, @as(i64, column) + 1, 'a');
+                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
                 }
                 for (table.constraints[0..table.constraint_count]) |*item| {
                     if (item.kind != .foreign or item.oid == 0) continue;
-                    if (self.visibleTableSlot(item.ref_oid, snapshot) == null) continue;
+                    const referenced = &self.tables[self.visibleTableSlot(item.ref_oid, snapshot) orelse continue];
                     for (item.keyColumns()) |column| {
-                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, @as(i64, column) + 1, 'a');
+                        try dependencyRow(sink, constraint_class, item.oid, relation, table.oid, attributeNumber(table, column), 'a');
                     }
                     for (item.refColumns()) |column| {
-                        try dependencyRow(sink, constraint_class, item.oid, relation, item.ref_oid, @as(i64, column) + 1, 'n');
+                        try dependencyRow(sink, constraint_class, item.oid, relation, item.ref_oid, attributeNumber(referenced, column), 'n');
                     }
                     const index = self.referencedConstraintIndex(item, snapshot);
                     if (index != 0) try dependencyRow(sink, constraint_class, item.oid, relation, index, 0, 'n');
@@ -34864,7 +34915,7 @@ pub fn Database(comptime config: Config) type {
                         .namespace = table.namespace,
                         .table = table.name.slice(),
                         .name = column.name.slice(),
-                        .attnum = index + 1,
+                        .attnum = S.columnNumber(table, index),
                         .data_type = column.data_type,
                         .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
                         .method = column_statistics.methodOf(types.typeOfData(column.data_type)),
@@ -35667,11 +35718,66 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        fn startsUnderscore(name: []const u8) bool {
+            return name.len != 0 and name[0] == '_';
+        }
+
+        /// `prefix`, `name` (cut to leave a 63-byte name) and `suffix`.
+        fn prefixedName(prefix: []const u8, name: []const u8, suffix: []const u8, out: *[64]u8) []const u8 {
+            var kept = @min(name.len, 63 - prefix.len - suffix.len);
+            while (kept > 0 and kept < name.len and name[kept] & 0xc0 == 0x80) kept -= 1;
+            @memcpy(out[0..prefix.len], prefix);
+            @memcpy(out[prefix.len..][0..kept], name[0..kept]);
+            @memcpy(out[prefix.len + kept ..][0..suffix.len], suffix);
+            return out[0 .. prefix.len + kept + suffix.len];
+        }
+
+        /// The name of the array type over a relation's row type: `_name`.
+        /// A younger relation taking that name moves the array type to
+        /// `__name` (moveArrayTypeName), which in turn leaves that
+        /// relation's own array type makeArrayTypeName's `__name_1`; under
+        /// an older one the array type is made as `_name_1`.
+        fn rowArrayName(self: *const Self, table: *const S.Table, snap: Snapshot, out: *[64]u8) []const u8 {
+            const name = table.name.slice();
+            const plain = prefixedName("_", name, "", out);
+            if (self.catalog.findIn(table.namespace, plain, snap)) |found| if (found.kind != 'S')
+                return if (self.tables[found.slot].oid > table.oid) prefixedName("__", name, "", out) else prefixedName("_", name, "_1", out);
+            if (startsUnderscore(name)) if (self.catalog.findIn(table.namespace, name[1..], snap)) |found| {
+                if (found.kind != 'S' and self.tables[found.slot].oid < table.oid) return prefixedName("_", name, "_1", out);
+            };
+            return plain;
+        }
+
+        /// The array type over a relation's row type that `name` names
+        /// (rowArrayName).
+        fn rowArrayNamed(self: *const Self, name: []const u8) Error!?u32 {
+            var snap = self.seq_snap;
+            snap.csn = @max(snap.csn, self.csn);
+            const elements = [_]?[]const u8{
+                name[1..],
+                if (name.len > 2 and name[1] == '_') name[2..] else null,
+                if (name.len > 3 and std.mem.endsWith(u8, name, "_1")) name[1 .. name.len - 2] else null,
+            };
+            for (elements) |candidate| {
+                const element = (try self.namedTypeOid(candidate orelse continue)) orelse continue;
+                const relation = row_types.relationOfRowType(element) orelse continue;
+                const slot = self.visibleTableSlot(relation, snap) orelse continue;
+                var buffer: [64]u8 = undefined;
+                if (types.same(self.rowArrayName(&self.tables[slot], snap, &buffer), name)) return row_types.arrayTypeOf(relation);
+            }
+            return null;
+        }
+
         /// The row type and its array type of every visible table and view
         /// (B11 wave 6, records lane; OIDs derived as row_types.sig says).
         noinline fn tableRowTypeRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
+            // Only a relation whose own name starts with an underscore
+            // moves another one's array type name.
+            const moves = for (relations[0..count]) |found| {
+                if (found.kind != 'S' and startsUnderscore(self.tables[found.slot].name.slice())) break true;
+            } else false;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
@@ -35680,10 +35786,7 @@ pub fn Database(comptime config: Config) type {
                 const owner = self.catalog_objects.owner(table.oid, snapshot);
                 try typeRow(sink, &.{ intCell(row_type), nameCell(table.name.slice()), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(row_types.arrayTypeOf(table.oid)), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(owner), intCell(-1), boolCell(false), intCell(table.oid), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
                 var array_name: [64]u8 = undefined;
-                array_name[0] = '_';
-                const kept = @min(table.name.len, 62);
-                @memcpy(array_name[1..][0..kept], table.name.slice()[0..kept]);
-                try typeRow(sink, &.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(array_name[0 .. kept + 1]), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+                try typeRow(sink, &.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(if (moves) self.rowArrayName(table, snapshot, &array_name) else prefixedName("_", table.name.slice(), "", &array_name)), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             }
         }
 
@@ -35740,7 +35843,7 @@ pub fn Database(comptime config: Config) type {
                         var class = try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes());
                         const kept = &self.table_stats[found.slot];
                         if (kept.oid == table.oid) class.size = kept.sizeFor(snapshot.slot);
-                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, class);
+                        try classRow(sink, table.oid, name, table.namespace, table.relkind, S.attributeCount(table), class);
                         if (class.toast != 0) try self.toastClassRows(sink, table, class);
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
@@ -35757,7 +35860,7 @@ pub fn Database(comptime config: Config) type {
                     .pg_index => {
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
-                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) try toastIndexRow(sink, table.oid);
+                        if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) try toastIndexRow(sink, table.oid);
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
@@ -35822,12 +35925,15 @@ pub fn Database(comptime config: Config) type {
                             };
                         }
                     },
-                    .pg_attribute, .pg_attrdef => for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    .pg_attribute, .pg_attrdef => {
+                        if (view == .pg_attribute) try droppedAttributeRows(sink, table);
+                        for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (index == 0 and view == .pg_attribute) {
                             try self.indexAttributeRows(&scope, sink, table);
                             if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm' or table.relkind == 'f') try systemAttributeRows(sink, oid);
                         }
-                        const attnum: i64 = @intCast(index + 1);
+                        const position = index + 1;
+                        const attnum = attributeNumber(table, index);
                         const kind = column.default_kind;
                         const identity: u8 = switch (kind) {
                             .identity_always => 'a',
@@ -35847,8 +35953,8 @@ pub fn Database(comptime config: Config) type {
                                     .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot, sink.valueBytes()) else .null_value,
                                     .collation = column.collation,
                                     .domain = column.domain,
-                                    .options = try self.columnOptionsCell(oid, attnum),
-                                    .storage = self.columnStorageSetting(oid, attnum),
+                                    .options = try self.columnOptionsCell(oid, position),
+                                    .storage = self.columnStorageSetting(oid, position),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -35857,9 +35963,25 @@ pub fn Database(comptime config: Config) type {
                             },
                             else => unreachable,
                         }
+                        }
                     },
                     else => {},
                 }
+            }
+        }
+
+        /// pg_attribute rows of a table's dropped columns, as
+        /// RemoveAttributeById leaves them.
+        noinline fn droppedAttributeRows(sink: *X.RowSink, table: *const S.Table) Error!void {
+            var items: dropped_columns.Items = .{ .text = S.droppedColumns(table) };
+            while (items.next()) |item| {
+                var name: [dropped_columns.name_bytes]u8 = undefined;
+                try sink.add(&.{
+                    intCell(table.oid), nameCell(dropped_columns.name(item.number, &name)), intCell(0), intCell(item.typmod), intCell(item.number),
+                    boolCell(false), boolCell(true), .{ .pg_internal_char = 0 }, .{ .pg_internal_char = 0 }, boolCell(false),
+                    intCell(item.collation), intCell(item.len), .{ .pg_internal_char = item.alignment }, .null_value, .{ .pg_internal_char = item.storage },
+                    boolCell(item.local), intCell(item.inherited_count), .null_value, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, .null_value,
+                });
             }
         }
 
@@ -36113,13 +36235,13 @@ pub fn Database(comptime config: Config) type {
             var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = scope.session.quote_all_identifiers };
             for (entry.keys, 0..) |column, position| {
                 const key = self.indexKey(scope, table, column, &expressions);
-                keys[position] = if (key.attribute) |attribute| @as(i64, attribute) + 1 else 0;
+                keys[position] = if (key.attribute) |attribute| attributeNumber(table, attribute) else 0;
                 collations[position] = key.collation;
                 classes[position] = index_catalog.classOid(entry.method(), entry.hash(), entry.opclass(position), types.typeOfData(key.data_type), self.trgmClassOid(scope, entry.method()));
                 options[position] = entry.option(position);
                 if (key.attribute == null) expression_writer.add(" ");
             }
-            for (includes, entry.keys.len..) |column, position| keys[position] = @as(i64, column) + 1;
+            for (includes, entry.keys.len..) |column, position| keys[position] = attributeNumber(table, column);
             var expression_reference: [48]u8 = undefined;
             var predicate_reference: [48]u8 = undefined;
             const has_expressions = expression_writer.len != 0 or expression_writer.shortened;
@@ -36165,6 +36287,7 @@ pub fn Database(comptime config: Config) type {
         /// INCLUDE columns, which have no collation.
         noinline fn indexAttributeRows(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table) Error!void {
             var entries = IndexEntries.init(table);
+            const settings = self.rel_options.find(table.oid);
             while (entries.next()) |entry| {
                 var expressions = entry.expressions();
                 var names: [2 * config.columns]Name = undefined;
@@ -36188,11 +36311,22 @@ pub fn Database(comptime config: Config) type {
                         data_type = found;
                         typmod = -1;
                     };
+                    // btree name_ops keeps a name as a cstring.
+                    if (class == 10028) {
+                        try sink.add(&.{
+                            intCell(entry.oid), nameCell(names[attnum - 1].slice()), intCell(cstring_oid), intCell(-1), intCell(@intCast(attnum)),
+                            boolCell(false), boolCell(false), .{ .pg_internal_char = 0 }, .{ .pg_internal_char = 0 }, boolCell(false),
+                            intCell(key.collation), intCell(-2), .{ .pg_internal_char = 'c' }, .null_value, .{ .pg_internal_char = 'p' },
+                            boolCell(true), intCell(0), .null_value, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, .null_value,
+                        });
+                        continue;
+                    }
                     // An index column of a table column has its attstorage
                     // (ATExecSetStorage carries it to the indexes), unless
                     // the class stores another type.
                     const attstorage: u8 = if (data_type != key.data_type) 0 else if (key.attribute) |attribute| self.columnStorageSetting(table.oid, @as(usize, attribute) + 1) else 0;
-                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), data_type, typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage });
+                    try attributeRow(sink, entry.oid, names[attnum - 1].slice(), data_type, typmod, @intCast(attnum), .{ .collation = key.collation, .storage = attstorage,
+                        .statistics = if (key.attribute == null) rel_settings.indexStatistics(settings, entry.oid, attnum) else null });
                 }
                 for (entry.includes()) |column| {
                     const definition = &table.columns[column];
@@ -36516,8 +36650,7 @@ pub fn Database(comptime config: Config) type {
             var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
             switch (reference.kind) {
                 .default => {
-                    if (reference.id == 0 or reference.id > table.column_count) return null;
-                    const column = &table.columns[reference.id - 1];
+                    const column = &table.columns[S.columnPosition(table, reference.id) orelse return null];
                     if (column.default_kind != .default and column.default_kind != .generated) return null;
                     const pool = scope.pool;
                     if (try self.sequenceDefaultText(scope, column, out)) |length| return length;
@@ -36608,13 +36741,14 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// An int2[] of attnums (pg_constraint.conkey / confkey).
-        fn attnumArray(columns: []const S.ColumnNumber) Error!V.Cell {
+        /// An int2[] of the numbers of `table`'s columns (pg_constraint.conkey
+        /// / confkey).
+        fn attnumArray(table: *const S.Table, columns: []const S.ColumnNumber) Error!V.Cell {
             var out: V.Text = .{};
             var shape: array_module.Shape = .{ .element = .smallint, .ndim = 1 };
             shape.dims[0] = @intCast(columns.len);
             var writer = try V.Arrays.Writer.begin(&out, &shape);
-            for (columns) |column| try writer.append(&intCell(if (column == S.expression_key) 0 else @as(i64, column) + 1));
+            for (columns) |column| try writer.append(&intCell(if (column == S.expression_key) 0 else attributeNumber(table, column)));
             return .{ .array = out };
         }
 
@@ -36704,11 +36838,11 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = if (foreign) |item| foreignActionCode(item.on_delete)[0] else ' ' },
                 .{ .pg_internal_char = if (foreign) |item| (if (item.match_full) 'f' else 's') else ' ' },
                 boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(period != 0),
-                try attnumArray(keys), if (foreign) |item| try attnumArray(item.refColumns()) else .null_value,
+                try attnumArray(table, keys), if (foreign) |item| try attnumArray(if (self.visibleTableSlot(item.ref_oid, snapshot)) |slot| &self.tables[slot] else table, item.refColumns()) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .pf, snapshot, &pf) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .pp, snapshot, &pp) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .ff, snapshot, &ff) else .null_value,
-                if (foreign) |item| try setColumnsArray(item) else .null_value, .null_value,
+                if (foreign) |item| try setColumnsArray(table, item) else .null_value, .null_value,
                 if (kind == .check) try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", oid)) else .null_value,
             });
         }
@@ -36726,7 +36860,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// confdelsetcols: the ON DELETE SET ... (columns) attnums.
-        fn setColumnsArray(item: *const S.Constraint) Error!V.Cell {
+        fn setColumnsArray(table: *const S.Table, item: *const S.Constraint) Error!V.Cell {
             if (!item.hasSetColumns()) return .null_value;
             var columns: [S.key_capacity]S.ColumnNumber = undefined;
             var count: usize = 0;
@@ -36734,7 +36868,7 @@ pub fn Database(comptime config: Config) type {
                 columns[count] = column;
                 count += 1;
             };
-            return attnumArray(columns[0..count]);
+            return attnumArray(table, columns[0..count]);
         }
 
         /// A NOT NULL constraint row (PostgreSQL 18 contype 'n', ddl-alter).
@@ -36816,7 +36950,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
                 boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(false),
                 // conkey {attnum}; no referenced columns.
-                try attnumArray(&[1]S.ColumnNumber{@intCast(attnum - 1)}), .null_value,
+                try attnumArray(table, &[1]S.ColumnNumber{@intCast(attnum - 1)}), .null_value,
                 .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
             });
         }
@@ -40320,6 +40454,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
+            try self.recordDropped(alter, source);
             // Owned sequences (identity, SERIAL) record their column: it must
             // keep its position (shifting it is 0A000). DROP COLUMN takes
             // the sequence its column owns along (an auto dependency,
@@ -40369,6 +40504,7 @@ pub fn Database(comptime config: Config) type {
             copy.namespace = alter.namespace orelse source.namespace;
             if (copy.namespace != source.namespace) try self.requalifySerialDefaults(copy, source.namespace);
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
+            if (alter.command == .alter_table) try self.rebuildRetypedChecks(copy, source, alter, snap);
             // Foreign keys reference tables of the same persistence (42P16, F531).
             try self.checkReferencePersistence(copy.constraints[0..copy.constraint_count], copy.oid, self.temporaryNamespace(copy.namespace));
             // ADD FOREIGN KEY ... REFERENCES the table itself (ddl-dml).
@@ -40394,6 +40530,7 @@ pub fn Database(comptime config: Config) type {
                 try self.evaluateIndex(index, alter.table, &copy.indexes[alter.extras.index_count - 1], .{ .created = true }, self.ownWritesSnapshot(slot, snap));
             if ((alter.command == .create_index or alter.built != 0) and copy.index_count != 0) for (copy.indexes[copy.index_count - @max(1, alter.built) .. copy.index_count]) |*created| try self.keysAdmit(source, created);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
+            const rebuilt = alter.command == .alter_table and forgetRetyped(copy, source, alter);
             try self.assignConstraintOids(copy, source);
             try C.assignDefaultOids(copy.columns[0..copy.column_count], source.columns[0..source.column_count], alter.sources[0..alter.count], &self.next_default_oid);
             // ALTER COLUMN TYPE rewrites the table (ddl-alter, wave 5).
@@ -40470,6 +40607,7 @@ pub fn Database(comptime config: Config) type {
                 copy.pending_late_primary = !fold_created_primary;
             }
             try self.remapColumnComments(slot, source.oid, alter.sources[0..alter.count], snap);
+            if (rebuilt) try self.moveRebuilt(slot, source, copy, alter, snap);
             try self.dropPartComments(slot, source, copy, snap);
             try self.remapColumnAcls(slot, source.oid, alter.sources[0..alter.count], snap);
             try self.remapStatistics(slot, source, copy, alter.sources[0..alter.count], snap);
@@ -40522,6 +40660,120 @@ pub fn Database(comptime config: Config) type {
             if (alter.drop_identity) |column| {
                 const position = self.ownedSequence(copy.oid, column, snap) orelse return error.UndefinedObject;
                 try self.dropSequence(slot, position, snap);
+            }
+        }
+
+        /// The columns of `copy` whose type `alter` changes; false: none.
+        fn retypedColumns(copy: *const S.Table, source: *const S.Table, alter: *const B.AlterTable, retyped: *[config.columns]bool) bool {
+            var any = false;
+            for (copy.columns[0..copy.column_count], alter.sources[0..copy.column_count], retyped[0..copy.column_count]) |*column, origin, *changed| {
+                if (origin == S.added_column or origin >= source.column_count) continue;
+                const before = &source.columns[origin];
+                changed.* = before.data_type != column.data_type or before.typmod != column.typmod;
+                any = any or changed.*;
+            }
+            return any;
+        }
+
+        /// ATPostAlterTypeParse: a CHECK over a retyped column is created
+        /// again from pg_get_constraintdef's text of it as the column was,
+        /// so a constant keeps the type it was coerced to. The parent's,
+        /// created again, merges into a child's own of the same name.
+        noinline fn rebuildRetypedChecks(self: *Self, copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            var retyped: [config.columns]bool = @splat(false);
+            if (!retypedColumns(copy, source, alter, &retyped)) return;
+            var scope = self.writerScope();
+            scope.snap = snap;
+            scope.stored_form = true;
+            scope.temp_first = self.temporaryNamespace(source.namespace);
+            for (copy.constraints[0..copy.constraint_count]) |*constraint| {
+                if (constraint.kind != .check) continue;
+                const reads = for (retyped[0..copy.column_count], alter.sources[0..copy.column_count]) |changed, origin| {
+                    if (changed and mentionsWord(constraint.expression.slice(), source.columns[origin].name.slice())) break true;
+                } else false;
+                if (!reads) continue;
+                // A constraint this statement adds was written for the new type.
+                const known = for (source.constraints[0..source.constraint_count]) |*own| {
+                    if (own.oid != 0 and own.oid == constraint.oid) break true;
+                } else false;
+                if (!known) continue;
+                var text: V.Text = .{};
+                const length = (self.deparseExpression(&scope, source, constraint.expression.slice(), ruleutils_types.BOOL, -1, false, false, &text.bytes) catch null) orelse continue;
+                if (!B.sameExpressionText(constraint.expression.slice(), text.bytes[0..length])) {
+                    @memcpy(constraint.expression.bytes[0..length], text.bytes[0..length]);
+                    constraint.expression.len = @intCast(length);
+                }
+                if (constraint.inherited or constraint.no_inherit or self.inheritedConstraintCount(source, constraint.name.slice(), snap) == 0) continue;
+                self.notice(.notice).message("merging constraint \"{s}\" with inherited definition", .{constraint.name.slice()}).send();
+            }
+        }
+
+        /// ATPostAlterTypeCleanup: ALTER COLUMN TYPE drops the UNIQUE and
+        /// EXCLUDE constraints and the indexes over the column and creates
+        /// them again, so they take new OIDs (0 here; false: none does). A
+        /// primary key keeps its own.
+        fn forgetRetyped(copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable) bool {
+            var retyped: [config.columns]bool = @splat(false);
+            if (!retypedColumns(copy, source, alter, &retyped)) return false;
+            var any = false;
+            for (copy.constraints[0..copy.constraint_count]) |*constraint| {
+                if (constraint.oid == 0 or (constraint.kind != .unique and constraint.kind != .exclusion)) continue;
+                var included: [S.key_capacity]S.ColumnNumber = undefined;
+                if (!readsRetyped(&retyped, constraint.keyColumns()) and !readsRetyped(&retyped, constraint.includeColumns(&included))) continue;
+                constraint.oid = 0;
+                any = true;
+            }
+            for (copy.indexes[0..copy.index_count]) |*index| {
+                if (index.oid == 0) continue;
+                var reads = readsRetyped(&retyped, index.keyColumns()) or readsRetyped(&retyped, index.includes[0..index.include_count]);
+                if (!reads) for (copy.columns[0..copy.column_count], retyped[0..copy.column_count]) |*column, changed| {
+                    reads = reads or changed and (mentionsWord(index.expressions.slice(), column.name.slice()) or mentionsWord(index.predicate.slice(), column.name.slice()));
+                };
+                if (!reads) continue;
+                index.oid = 0;
+                any = true;
+            }
+            return any;
+        }
+
+        fn readsRetyped(retyped: *const [config.columns]bool, columns: []const S.ColumnNumber) bool {
+            for (columns) |column| if (column < config.columns and retyped[column]) return true;
+            return false;
+        }
+
+        /// The comments and index links of what forgetRetyped rebuilt, on
+        /// the new OIDs. A key a partition has from its parent is created
+        /// again by the parent's, without its comments
+        /// (ATPostAlterTypeCleanup's conislocal).
+        noinline fn moveRebuilt(self: *Self, slot: u16, source: *const S.Table, copy: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            for (copy.constraints[0..copy.constraint_count], alter.constraints[0..copy.constraint_count]) |*constraint, *before| {
+                if (before.oid == 0 or before.oid == constraint.oid or (constraint.kind != .unique and constraint.kind != .exclusion)) continue;
+                if (self.keyConstraintParent(source, before.kind, before, snap) != null) continue;
+                try self.moveObjects(slot, CO.class_constraint, before.oid, constraint.oid, snap);
+                try self.moveObjects(slot, CO.class_relation, index_catalog.uniqueIndexOid(before.oid), index_catalog.uniqueIndexOid(constraint.oid), snap);
+            }
+            for (copy.indexes[0..copy.index_count], alter.extras.indexes[0..copy.index_count]) |*index, *before| {
+                if (before.oid == 0 or before.oid == index.oid) continue;
+                try self.moveObjects(slot, CO.class_relation, before.oid, index.oid, snap);
+            }
+        }
+
+        /// The comment on object `old` of `class`, and the links of index
+        /// `old`, become `new`'s.
+        fn moveObjects(self: *Self, slot: u16, class: u32, old: u32, new: u32, snap: Snapshot) Error!void {
+            if (old == 0 or new == 0) return;
+            const after = self.ownWritesSnapshot(slot, snap);
+            for (0..self.catalog_objects.items.len) |index| {
+                const o = &self.catalog_objects.items[index];
+                const comment = o.kind == .comment and o.grantee == class and o.target == old and o.sub == 0;
+                const link = o.kind == .index_inherits and class == CO.class_relation and (o.target == old or o.grantee == old);
+                if ((!comment and !link) or !O.visible(o, after) or o.xmax.epoch != 0) continue;
+                var next = o.*;
+                if (next.target == old) next.target = new;
+                if (link and next.grantee == old) next.grantee = new;
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &next, false, snap);
             }
         }
 
@@ -41010,6 +41262,47 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// The table's dropped columns after `alter`: those before it and
+        /// the columns it drops (docs/SQL_COLUMN_NUMBERS.md), kept as the
+        /// new definition's text.
+        noinline fn recordDropped(self: *Self, alter: *const B.AlterTable, source: *const S.Table) Error!void {
+            if (source.relkind != 'r' and source.relkind != 'p' and source.relkind != 'f') return;
+            const drops = dropsColumns(source, alter);
+            if (S.droppedColumns(source).len == 0 and !drops) return;
+            var kept: [config.columns]bool = @splat(false);
+            for (alter.sources[0..alter.count]) |origin| if (origin != S.added_column and origin < source.column_count) {
+                kept[origin] = true;
+            };
+            const text = &@constCast(alter).extras.query;
+            var list: dropped_columns.Builder = .{ .out = &text.bytes };
+            for (1..S.attributeCount(source) + 1) |number| {
+                const position = S.columnPosition(source, number) orelse {
+                    try list.add(dropped_columns.find(S.droppedColumns(source), number) orelse continue);
+                    continue;
+                };
+                if (kept[position]) continue;
+                const column = &source.columns[position];
+                const info = types.typeInfo(column.data_type);
+                const letter = self.columnStorageSetting(source.oid, position + 1);
+                const local = attributeIsLocal(source, column);
+                try list.add(.{
+                    .number = @intCast(number),
+                    .len = @intCast(info.len),
+                    .alignment = info.alignment,
+                    .storage = if (letter != 0) letter else types.typeStorage(column.data_type),
+                    .typmod = attributeTypmod(column.data_type, column.typmod, column.domain != 0),
+                    .collation = if (column.collation != 0) column.collation else collation.typeCollation(types.typeOfData(column.data_type)),
+                    .local = local,
+                    // An inherited column goes with its last parent's
+                    // (ATExecDropColumn: attinhcount == 1).
+                    .inherited_count = @intFromBool(!local),
+                });
+            }
+            text.len = list.len;
+            if (alter.count + dropped_columns.count(text.slice()) > dropped_columns.maximum)
+                return self.raiseWith(error.ProgramLimitExceeded).state("54011").message("tables can have at most {d} columns", .{dropped_columns.maximum}).raise();
+        }
+
         fn addsColumns(alter: *const B.AlterTable) bool {
             for (alter.sources[0..alter.count]) |origin| if (origin == S.added_column) return true;
             return false;
@@ -41046,7 +41339,9 @@ pub fn Database(comptime config: Config) type {
         /// DROP COLUMN of a column no view reads: a view whose text has
         /// column alias lists stores its text without the dropped column's
         /// alias (one outside the deparser's subset refuses the drop:
-        /// its other aliases would name other columns).
+        /// its other aliases would name other columns). A view calling a
+        /// function in FROM that returns the relation's row type reads the
+        /// relation's columns as well (process_function_rte_ref).
         noinline fn freezeDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             const source = &self.tables[alter.table];
             var names: [8][]const u8 = undefined;
@@ -41063,6 +41358,8 @@ pub fn Database(comptime config: Config) type {
                 dropped[origin] = false;
             };
             const added: DeparseAdded = .{ .oid = source.oid, .names = names[0..name_count], .dropped = if (drops) dropped[0..source.column_count] else &.{} };
+            var row_usage: B.ColumnUsage = .{ .table = alter.table };
+            self.rowTypeRoutines(source, &row_usage, snap);
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -41071,16 +41368,22 @@ pub fn Database(comptime config: Config) type {
                 if (view.pending_drop or view.relkind != 'v') continue;
                 var depends = false;
                 for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
+                const stored = view.query.slice();
+                if (!depends) for (row_usage.row_routines[0..row_usage.row_routine_count]) |oid| {
+                    for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                        if (routine.live and routine.oid == oid and routine.stamp.visible(snap)) depends = depends or mentionsWord(stored, routine.name.slice());
+                    }
+                };
                 if (!depends) continue;
                 var aliased = false;
                 if (drops) {
-                    var reads: B.ColumnUsage = .{ .table = alter.table };
+                    var reads = row_usage;
                     try self.viewColumnUsage(slot, found.slot, &reads, snap);
                     aliased = reads.aliased;
                 }
-                const stored = view.query.slice();
-                // Another session's temporary view.
-                if (self.temporaryNamespace(view.namespace) and view.namespace != self.ownTempNamespace()) {
+                const temporary = self.temporaryNamespace(view.namespace);
+                // Another session's temporary relations are not on the path.
+                if (temporary and view.namespace != self.ownTempNamespace()) {
                     if (aliased) return self.aliasedDrop(view);
                     if (alter.command == .create_view and std.mem.indexOfScalar(u8, stored, '*') != null) return error.UnsupportedStatement;
                     continue;
@@ -41099,7 +41402,7 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
                 @memset(rewrite.constraints[view.constraint_count..], .{});
                 for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
-                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .added = &added };
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .temp_first = temporary, .added = &added };
                 const buffer = &rewrite.extras.query.bytes;
                 const length = (deparseView(&scope, view, false, buffer) catch null) orelse {
                     if (aliased) return self.aliasedDrop(view);
@@ -47025,6 +47328,9 @@ pub fn Database(comptime config: Config) type {
                 const version = rewriteVersion(table, row, slot, epoch, cid) orelse continue;
                 try C.encodeRewriteRow(writer, table.rows[row].rowid, S.versionValues(table, version, &row_scratch));
             }
+            // Replay of the definition starts without settings, as an ALTER
+            // that rewrites nothing does (encodeAlter).
+            try C.encodeViewOptions(writer, table, self.rel_options.find(table.oid));
         }
 
         /// The version of row `row` a rewrite at command `cid` of the
@@ -49427,7 +49733,7 @@ pub fn Database(comptime config: Config) type {
                                 const none = while (entries.next()) |entry| {
                                     if (!spec.concurrently or !entry.invalid()) break false;
                                 } else true;
-                                if (none and !toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
+                                if (none and !toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) {
                                     if (spec.concurrently)
                                         self.notice(.notice).message("table \"{s}\" has no indexes that can be reindexed concurrently", .{table.name.slice()}).send()
                                     else
@@ -49625,7 +49931,7 @@ pub fn Database(comptime config: Config) type {
                 else
                     self.notice(.info).message("index \"{s}\" was reindexed", .{entry.name}).send();
             }
-            if (toast.needsToast(table.relkind, table.columns[0..table.column_count])) {
+            if (toast.needsToast(table.relkind, table.columns[0..table.column_count], self.rel_options.find(table.oid))) {
                 var buffer: [40]u8 = undefined;
                 const name = toast.toastIndexName(&buffer, table.oid);
                 if (concurrently)
@@ -56777,7 +57083,7 @@ pub fn Database(comptime config: Config) type {
             if (altered) for (before.columns[0..before.column_count], 1..) |*column, attnum| {
                 if (Kept.column(after, column.name.slice()) != null) continue;
                 dropped_column = true;
-                if (cursor.visit(.{ .classid = CO.class_relation, .objid = before.oid, .sub = @intCast(attnum), .original = true, .temporary = temporary })) return true;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = before.oid, .sub = @intCast(S.columnNumber(before, attnum - 1)), .original = true, .temporary = temporary })) return true;
                 // Its default goes with it (auto); one reading its owned
                 // sequence is reached through that sequence (normal).
                 if (column.default_oid != 0 and cursor.visit(.{ .classid = catalog_module.attrdef_catalog, .objid = column.default_oid, .normal = self.defaultSequence(self.workspace.pool(), column, snap) != null, .temporary = temporary })) return true;

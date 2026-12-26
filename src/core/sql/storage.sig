@@ -32,6 +32,7 @@ const partition_key = @import("partition_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const exclusive = @import("exclusive.sig");
 const schema_arena = @import("schema_arena.sig");
+const dropped_columns = @import("dropped_columns.sig");
 const mem = @import("std").mem;
 const math = @import("std").math;
 const Error = types.Error;
@@ -1255,7 +1256,8 @@ pub fn Storage(comptime config: types.Config) type {
             scan_index_limit: if (config.external_storage) usize else void = if (config.external_storage) 0 else {},
             /// Words of each bound index run (Backing.indexStride).
             index_stride: if (config.external_storage) usize else void = if (config.external_storage) 0 else {},
-            /// View / materialized view defining query (SELECT text).
+            /// View / materialized view defining query (SELECT text); a
+            /// table's dropped columns (dropped_columns.sig), if any.
             query: if (dynamic_schema) StoredText else QueryText = .{},
             /// A materialized view created WITH NO DATA is unpopulated.
             populated: bool = true,
@@ -1723,6 +1725,55 @@ pub fn Storage(comptime config: types.Config) type {
             return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
         }
 
+        /// The dropped columns of a table (docs/SQL_COLUMN_NUMBERS.md);
+        /// empty for every relation that never dropped one.
+        pub fn droppedColumns(table: *const Table) []const u8 {
+            return switch (table.relkind) {
+                'r', 'p', 'f' => table.query.slice(),
+                else => &.{},
+            };
+        }
+
+        /// pg_attribute.attnum of the column at `position`. For catalog
+        /// rows and binding only: rows are read by position.
+        pub fn columnNumber(table: *const Table, position: usize) usize {
+            const dropped = droppedColumns(table);
+            return if (dropped.len == 0) position + 1 else dropped_columns.numberAt(dropped, position);
+        }
+
+        /// The position of the column numbered `number`; null for a dropped
+        /// or missing one.
+        pub fn columnPosition(table: *const Table, number: usize) ?usize {
+            const position = dropped_columns.positionOf(droppedColumns(table), number) orelse return null;
+            return if (position < table.column_count) position else null;
+        }
+
+        /// pg_class.relnatts: the columns, dropped ones included.
+        pub fn attributeCount(table: *const Table) usize {
+            return table.column_count + dropped_columns.count(droppedColumns(table));
+        }
+
+        /// check_attrmap_match: a row of `from` is a row of `to` as it is
+        /// (every column has the same number in both, and the numbers one
+        /// dropped the other dropped too, with one length and alignment).
+        pub fn sameRowType(from: *const Table, to: *const Table) bool {
+            const count = attributeCount(to);
+            if (attributeCount(from) != count) return false;
+            for (1..count + 1) |number| {
+                const target = columnPosition(to, number);
+                const source = columnPosition(from, number);
+                if (target) |at| {
+                    const other = source orelse return false;
+                    if (!types.same(from.columns[other].name.slice(), to.columns[at].name.slice())) return false;
+                    continue;
+                }
+                const gone = dropped_columns.find(droppedColumns(to), number) orelse return false;
+                const also = dropped_columns.find(droppedColumns(from), number) orelse return false;
+                if (gone.len != also.len or gone.alignment != also.alignment) return false;
+            }
+            return true;
+        }
+
         /// Installs the extras after reset(); index entries are rebuilt by
         /// the caller (copyRelayout, redefine or rebuildSecondary).
         pub fn setExtras(table: *Table, extras: *const Extras) void {
@@ -1794,7 +1845,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Whether any part of the definition needs format version 3.
         pub fn extended(table: *const Table) bool {
-            if (table.relkind != 'r' or table.index_count != 0 or table.parent != 0 or table.partition.strategy != .none) return true;
+            if (table.relkind != 'r' or table.index_count != 0 or table.parent != 0 or table.partition.strategy != .none or table.query.len != 0) return true;
             for (table.columns[0..table.column_count]) |*column| if (column.virtual) return true;
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind == .foreign or constraint.kind == .exclusion or constraint.deferrable) return true;

@@ -13,6 +13,7 @@
 //! Allocated OIDs stay below table_type_base, so neither collides with an
 //! allocated OID or a derived row type.
 const types = @import("types.sig");
+const rel_settings = @import("rel_settings.sig");
 const row_types = @import("row_types.sig");
 
 pub const toast_base: u32 = 3 * row_types.table_type_base;
@@ -64,13 +65,16 @@ pub fn toastIndexName(out: *[40]u8, relation: u32) []const u8 {
 
 /// Whether a relation of `relkind` with `columns` has a TOAST table
 /// (needs_toast_table: heap tables and materialized views only;
-/// heapam_relation_needs_toast_table for the width).
-pub fn needsToast(relkind: u8, columns: anytype) bool {
+/// heapam_relation_needs_toast_table for the width). `settings`: the
+/// table's rel_settings list, for SET STORAGE. PostgreSQL drops a TOAST
+/// table no longer needed at the next rewrite; this derived one goes at
+/// once.
+pub fn needsToast(relkind: u8, columns: anytype, settings: []const u8) bool {
     if (relkind != 'r' and relkind != 'm') return false;
     var data_length: i64 = 0;
     var maxlength_unknown = false;
     var toastable = false;
-    for (columns) |*column| {
+    for (columns, 1..) |*column, attnum| {
         // A virtual generated column has no storage.
         if (column.virtual) continue;
         const info = types.typeInfo(column.data_type);
@@ -81,7 +85,8 @@ pub fn needsToast(relkind: u8, columns: anytype) bool {
         }
         const max = maximumSize(info.oid, column.typmod);
         if (max < 0) maxlength_unknown = true else data_length += max;
-        if (types.typeStorage(column.data_type) != 'p') toastable = true;
+        const storage = if (settings.len == 0) null else rel_settings.columnSetting(settings, attnum, 's');
+        if ((if (storage) |letter| letter[0] else types.typeStorage(column.data_type)) != 'p') toastable = true;
     }
     if (!toastable) return false;
     if (maxlength_unknown) return true;

@@ -143,7 +143,8 @@
 //!   255 for an expression), options u8 per key (1 DESC, 2 NULLS FIRST),
 //!   include_count u8 + columns, expression texts (NUL-separated) and
 //!   predicate text (each u16 + bytes); view query text (u16 + bytes),
-//!   populated u8, dependency count u8 + OIDs u32; parent OID u32
+//!   (a table's text, empty before round 22, lists its dropped columns:
+//!   dropped_columns.sig), populated u8, dependency count u8 + OIDs u32; parent OID u32
 //!   (INHERITS / PARTITION OF); partition strategy u8, key column u8, bound
 //!   kind u8, value count u8, unbounded flags u8 and the bound values.
 //!   CREATE / DROP INDEX are op 12 with the indexes changed; views and
@@ -233,6 +234,7 @@ const network = @import("network.sig");
 const routine_catalog = @import("routine_catalog.sig");
 const record_module = @import("record.sig");
 const row_versions = @import("row_versions.sig");
+const dropped_columns = @import("dropped_columns.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const LargePages = @import("large_object_pages.sig");
 const text_search = @import("text_search.sig");
@@ -884,7 +886,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         /// Op 115 after a view definition with a check option.
-        fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
+        pub fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             // security_barrier / security_invoker (B11 wave 6): op 125 carries
             // every option; views without them keep op 115 byte for byte.
             if (table.relkind == 'v' and table.view_flags != 0) {
@@ -2984,7 +2986,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             try decodeText(reader, &extras.query);
             const view = extras.relkind == 'v' or extras.relkind == 'm';
-            if (view != (extras.query.len != 0)) return error.InvalidChangeRecord;
+            // A table's text lists its dropped columns (round 22; none in
+            // older records).
+            if (view != (extras.query.len != 0) and (view or !dropped_columns.validate(extras.query.slice(), out.count))) return error.InvalidChangeRecord;
             const populated = try reader.int(u8);
             if (populated > 1) return error.InvalidChangeRecord;
             extras.populated = populated == 1;

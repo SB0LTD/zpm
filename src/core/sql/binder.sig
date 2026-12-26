@@ -457,6 +457,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// A target names a system column of the written row (OLD /
             /// NEW): its images carry them after the table's columns.
             system_columns: bool = false,
+            /// One of xmin, cmin, xmax and cmax of the row as written: a
+            /// row routed without a conversion has none (Self.routedImage).
+            transaction_columns: bool = false,
         };
 
         /// VALUES: `rows` is the first values_row node; item p of every row
@@ -15965,26 +15968,32 @@ pub fn Binder(comptime config: types.Config) type {
                 return builder.message("RETURNING must have at least one column", .{}).raise();
             }
             const base = entry.column_count;
-            for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base)) {
+            for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, false)) {
                 out.system_columns = true;
+                break;
+            };
+            if (out.system_columns) for (out.targets[0..out.count]) |id| if (imageSystemColumn(context, id, base, true)) {
+                out.transaction_columns = true;
                 break;
             };
             return out;
         }
 
         /// Expression `id` reads a system column of a RETURNING image
-        /// (relations 0 .. 2, at `base` past the table's columns).
-        fn imageSystemColumn(context: *const Context, id: u16, base: usize) bool {
+        /// (relations 0 .. 2, at `base` past the table's columns);
+        /// `written`: one other than ctid, of the row as written (not OLD).
+        fn imageSystemColumn(context: *const Context, id: u16, base: usize, written: bool) bool {
             if (id == none) return false;
             const n = context.node(id);
-            if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count) return true;
-            if (imageSystemColumn(context, n.a, base) or imageSystemColumn(context, n.c, base)) return true;
+            if (n.kind == .column and n.level == 0 and n.relation < returning_sources and n.column >= base and n.column < base + system_column_count and
+                (!written or n.relation != 1 and n.column != base)) return true;
+            if (imageSystemColumn(context, n.a, base, written) or imageSystemColumn(context, n.c, base, written)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = context.node(item).next) if (imageSystemColumn(context, item, base)) return true;
+                while (item != none) : (item = context.node(item).next) if (imageSystemColumn(context, item, base, written)) return true;
                 return false;
             }
-            return imageSystemColumn(context, n.b, base);
+            return imageSystemColumn(context, n.b, base, written);
         }
 
         /// The first relation of RETURNING's FROM / USING items (after the
@@ -29998,7 +30007,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
         /// range check, then ATExecSetStatistics): only an expression
-        /// column takes a target, which this engine does not store.
+        /// column takes a target, kept with the table's settings
+        /// (rel_settings.putIndexStatistics; -1: none).
         fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
             const number = try indexColumnNumber(context, option.column);
             const at = secondaryIndexNamed(context, namespace, name) orelse return false;
@@ -30016,7 +30026,27 @@ pub fn Binder(comptime config: types.Config) type {
             if (key != S.expression_key)
                 return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
                     .hint("Alter statistics on table column instead.", .{}).raise();
-            bound.* = .{ .noop = .alter_table };
+            // PostgreSQL lowers a higher one with a warning.
+            const target = @min(option.value, 10000);
+            var live: [S.index_capacity]u32 = undefined;
+            for (entry.indexes[0..entry.index_count], 0..) |*other, slot| live[slot] = other.oid;
+            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
+            var digits: [8]u8 = undefined;
+            var bytes: [2 * S.reloptions_capacity]u8 = undefined;
+            var list: RS.Builder = .{ .out = &bytes };
+            try RS.putIndexStatistics(current, index.oid, position + 1, if (target < 0) null else std.fmt.bufPrint(&digits, "{d}", .{target}) catch unreachable, live[0..entry.index_count], &list);
+            const final = list.slice();
+            if (std.mem.eql(u8, final, current)) {
+                bound.* = .{ .noop = .alter_table };
+                return true;
+            }
+            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
+            alterOfInto(context, at.slot, .alter_table, out);
+            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
+            out.extras.reloptions.len = @intCast(final.len);
+            out.settings = true;
             return true;
         }
 
