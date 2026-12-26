@@ -210,6 +210,33 @@ pub const State = struct {
         try s.put("]");
     }
 
+    /// For a template that has no place for earlier calls: they go into the
+    /// answer they were in, as the model wrote them.
+    fn callText(s: *State, raw: []const u8, first: bool) !void {
+        const all = Value.parse(raw);
+        if (!all.isArray()) return error.BadCall;
+        const single = s.says("<tool_call>");
+        var it = all.items();
+        var n: usize = 0;
+        while (it.next()) |c| : (n += 1) {
+            const f = c.get("function");
+            const name = f.get("name");
+            if (!name.isString()) return error.BadCall;
+            const given = f.get("arguments");
+            const arguments = if (given.isString()) try s.unescape(given) else if (given.there()) given.raw else "{}";
+            var rest = it;
+            const before = if (single) "\n" else if (n == 0) "[" else ", ";
+            const behind = if (single) "\n" else if (rest.next() == null) "]" else "";
+            const text = std.fmt.bufPrint(s.texts[s.text_len..], "{s}{{\"name\": {s}, \"arguments\": {s}}}{s}", .{ before, name.raw, arguments, behind }) catch return error.TextTooLong;
+            s.text_len += text.len;
+            if (single and !(first and n == 0)) try s.put(" ~ '\\n'");
+            if (single) try s.put(" ~ '<tool_call>'") else if (n == 0) try s.put(" ~ '<|tool_call|>'");
+            try s.put(" ~ ");
+            try s.quote(text);
+            if (single) try s.put(" ~ '</tool_call>'");
+        }
+    }
+
     fn run(s: *State, chat: Chat, fold: bool) !jinja.Room.Result {
         s.whole_len = 0;
         s.slot_count = 0;
@@ -244,6 +271,8 @@ pub const State = struct {
                     s.text_len += both.len;
                     try s.quote(both);
                 } else try s.quote(m.content);
+                const lost = m.tool_calls.len > 0 and !s.says("tool_calls") and (s.says("<tool_call>") or s.says("<|tool_call|>"));
+                if (lost) try s.callText(m.tool_calls, m.content.len == 0);
                 if (inside and i == 0 and m.role == .system) {
                     try s.put(", 'tools': ");
                     try s.quote(chat.tools);
@@ -256,7 +285,7 @@ pub const State = struct {
                     try s.put(", 'tool_call_id': ");
                     try s.quote(m.tool_call_id);
                 }
-                if (m.tool_calls.len > 0) try s.calls(m.tool_calls);
+                if (m.tool_calls.len > 0 and !lost) try s.calls(m.tool_calls);
                 try s.put("}, ");
             }
             try s.put("] -%}");
@@ -337,6 +366,44 @@ fn write(form: []const u8, now: *const Now, out: []u8) ?[]const u8 {
 /// SYSTEMTIME of minwinbase.h.
 const Now = extern struct { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, thousandths: u16 };
 extern "kernel32" fn GetLocalTime(*Now) callconv(.winapi) void;
+
+test "a template without a place for calls shows them in the answer" {
+    const Seen = struct {
+        var state: State = .{};
+        var memory: [6 << 16]u8 = undefined;
+        text: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn add(s: *@This(), text: []const u8) void {
+            @memcpy(s.text[s.len..][0..text.len], text);
+            s.len += text.len;
+        }
+        pub fn literal(s: *@This(), text: []const u8) !void {
+            s.add(text);
+        }
+        /// What must not become a special token.
+        pub fn data(s: *@This(), text: []const u8) !void {
+            s.add("[");
+            s.add(text);
+            s.add("]");
+        }
+    };
+    const messages = [_]protocol.Message{
+        .{ .role = .assistant, .tool_calls = "[{\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\": 1}\"}},{\"function\":{\"name\":\"g\",\"arguments\":{}}}]" },
+        .{ .role = .tool, .content = "x y" },
+    };
+    const loop = "{% for m in messages %}{{ '<' + m.role + '>' + m.content.lstrip('\\n') }}{% endfor %}";
+    for ([_][2][]const u8{
+        .{ "{# <tool_call> #}" ++ loop, "<assistant><tool_call>[\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n]</tool_call>\n<tool_call>[\n{\"name\": \"g\", \"arguments\": {}}\n]</tool_call><tool>[x y]" },
+        .{ "{# <|tool_call|> #}" ++ loop, "<assistant><|tool_call|>[[{\"name\": \"f\", \"arguments\": {\"a\": 1}}, {\"name\": \"g\", \"arguments\": {}}]]<tool>[x y]" },
+    }) |pair| {
+        Seen.state.open(pair[0], &Seen.memory);
+        var seen: Seen = .{};
+        var scratch: [16]u8 = undefined;
+        try render(.{ .dialect = &Seen.state, .messages = &messages, .thinking = false, .scratch = &scratch }, &seen);
+        try std.testing.expectEqualStrings(pair[1], seen.text[0..seen.len]);
+    }
+}
 
 test "dates as templates ask for them" {
     const now: Now = .{ .year = 2026, .month = 2, .weekday = 1, .day = 9, .hour = 7, .minute = 5, .second = 0, .thousandths = 0 };

@@ -137,10 +137,11 @@ def safetensors(folder):
 
 # -- The model -----------------------------------------------------------------
 
-def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", choices=None, seen=None):
+def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=False, choices=None, seen=None):
     """`adapter`: what is added to matrices by name. `kept`: how keys and
     values are rounded. `coarse`: both sides of the layers' products rounded to bf16, as the
-    card has them when it reads many tokens at once. `choices`: the experts
+    card has them when it reads many tokens at once. `halves`: queries, keys
+    and values become halves before anything else, as on the card. `choices`: the experts
     that tokens went to, by layer, token and rank, in place of those with the
     highest scores. `seen` gets, for each layer with experts, those it took
     and how far the worst of them is behind the best that was left out, of
@@ -232,6 +233,8 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", choices
         whole = gemma and (i + 1) % wide_every == 0
         if arch != "smollm3" or (i + 1) % 4:
             q, k = (turn(z, angle if whole or not gemma else near) for z in (q, k))
+        if halves:
+            q, k, v = (z.astype(np.float16).astype(np.float64) for z in (q, k, v))
         if kept != "f16":
             k, v = keep(k), keep(v)
         k, v = np.repeat(k, heads // groups, 0), np.repeat(v, heads // groups, 0)
@@ -432,22 +435,30 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), give
 
     def wanted(choices=None):
         """And, with the experts of a program, how far the worst of them is
-        behind one that was left out."""
+        behind one that was left out, by layer."""
         seen = {}
         x = scores(g, ids, trained, choices=choices, seen=seen, **other)
-        return x - x.mean(-1, keepdims=True), {i: a for i, (a, _) in seen.items()}, max([b for _, b in seen.values()], default=0)
+        return x - x.mean(-1, keepdims=True), {i: a for i, (a, _) in seen.items()}, {i: b for i, (_, b) in seen.items()}
 
     want, natural, _ = wanted()
-    usual = want
 
-    def apart(got):
+    def apart(got, want=want):
         """Of the spread of the scores: the root of the mean square, the
         largest anywhere, and how often the likeliest token is the same."""
         got = got - got.mean(-1, keepdims=True)
         off = got - want
         return np.sqrt((off ** 2).mean()) / want.std(), np.abs(off).max() / want.std(), (got.argmax(-1) == want.argmax(-1)).mean()
 
-    good, most, least = True, 1e-1, 0.9
+    def judged(got, took):
+        """Where two experts are almost alike a program may take the other.
+        The rest is judged against the calculation with the program's choices,
+        and each of these must have been a near thing."""
+        differ = sum(set(a) != set(b) for i, mine in natural.items() for a, b in zip(mine, took[i]))
+        against, _, behind = wanted(took) if differ else (want, 0, {})
+        return apart(got, against), differ, behind
+
+    by_layer = lambda behind: " ".join("%.1g" % b for b in behind.values()) or "0"
+    good, most, least, far = True, 1e-1, 0.9, {}
     exact, always = limit, 1 - limit
     if other.get("kept", "f16") != "f16":
         # A number that lies between two steps may go to either, so rounding
@@ -459,11 +470,19 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), give
     if noise and os.environ.get("CARD_RUN"):
         # Scores of noise lie close together: what counts is that the card is
         # not further off than rounding to bf16 alone brings.
-        rms, _, same = apart(scores(g, ids, coarse=True, choices=natural or None, **other))
-        # Three times what chance does to the difference of two such shares.
-        chance = 3 * (2 * same * (1 - same) / len(ids)) ** 0.5
-        most, least = max(limit, 1.5 * rms), min(0.98, same - max(0.05, chance))
-        print("bf16 alone   rms %.1e, likeliest the same %.0f%%" % (rms, 100 * same))
+        # The same goes for halves, and for the experts chosen because of it:
+        # a small model may make much of a small difference. So this one here
+        # rounds as the card does, makes its own choices and is judged alike.
+        most, least = limit, 0.98
+        for coarse, name in (False, "halves alone"), (True, "bf16 alone"):
+            seen = {}
+            got = scores(g, ids, coarse=coarse, halves=True, seen=seen, **other)
+            (rms, _, same), differ, behind = judged(got, {i: a for i, (a, _) in seen.items()})
+            # Three times what chance does to the difference of two such shares.
+            chance = 3 * (2 * same * (1 - same) / len(ids)) ** 0.5
+            most, least = max(most, 1.5 * rms), min(least, same - max(0.05, chance))
+            far = {i: max(far.get(i, 0), b) for i, b in behind.items()} or far
+            print("%-12s rms %.1e, likeliest the same %.0f%%" % (name, rms, 100 * same) + (", %d choices differ, behind by layer %s" % (differ, by_layer(behind)) if experts else ""))
     # CARD_RUN: what a program that uses the card is started with.
     card = os.environ.get("CARD_RUN")
     ways = [["--exact"], ["--card", "0"]]
@@ -478,20 +497,13 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), give
             run(*(card.split() if way not in (["--exact"], ["--card", "0"]) else []), check, given or model, *options, *way, "scores", path, *map(str, ids))
             got = np.fromfile(path, "<f4").reshape(want.shape).astype(np.float64)
             took = np.fromfile(path + ".experts", "<u4").reshape(g.get("block_count"), len(ids), -1).astype(np.int64) if experts else None
-        fair = True
+        (rms, worst, same), differ, behind = judged(got, took)
+        if way == ["--exact"]:
+            fair = all(b < min(0.5, 10 * exact) for b in behind.values())
+        else:
+            fair = all(b < max(0.5, 2 * max([f for j, f in far.items() if j <= i], default=0)) for i, b in behind.items())
         if experts:
-            # Where two experts are almost alike a program may take the other.
-            # The rest is judged against the calculation with the program's
-            # choices, and each of these must have been a near thing.
-            differ = sum(set(a) != set(b) for i, mine in natural.items() for a, b in zip(mine, took[i]))
-            alone = apart(got)[0]
-            behind = 0
-            if differ:
-                want, _, behind = wanted(took)
-            fair = behind < (min(0.5, 10 * exact) if way == ["--exact"] else 0.5)
-            print("experts      %d of %d choices differ, the worst %.1e behind (%s); rms without this %.1e" % (differ, len(natural) * len(ids), behind, "near" if fair else "TOO FAR", alone))
-        rms, worst, same = apart(got)
-        want = usual
+            print("experts      %d of %d choices differ, behind by layer %s (%s); rms without this %.1e" % (differ, len(natural) * len(ids), by_layer(behind), "near" if fair else "TOO FAR", apart(got)[0]))
         ok = fair and rms < (exact if way == ["--exact"] else most) and same >= (always if way == ["--exact"] else least)
         good &= bool(ok)
         print("%-24s %d tokens: rms %.1e, worst %.1e, likeliest the same %.0f%%: %s" % (" ".join([*map(os.path.basename, options), *way]) or "card", len(ids), rms, worst, 100 * same, "PASS" if ok else "FAIL"))
@@ -619,7 +631,8 @@ def talk(args):
         back = ask + [{"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Berlin"}'}}]},
                       {"role": "tool", "tool_call_id": "1", "content": '{"sky": "snow", "degrees": -4}'}]
         told, _, end = e.ask(back, tools=tools, max_tokens=100, **quiet)
-        expect("its answer is used", "snow" in told.lower(), told)
+        again = told.strip().startswith("<tool_call>") and told.strip().endswith("</tool_call>")
+        expect("its answer is used", "snow" in told.lower(), told + " (a call again, well formed)" * again)
     else:
         _, _, end = e.ask(ask, tools=tools, thinking=False)
         expect("no tools is said plainly", end["ev"] == "error", end)

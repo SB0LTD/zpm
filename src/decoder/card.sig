@@ -633,7 +633,7 @@ pub const Part = struct {
         const width = kernels.lineOf(m.width);
         var a = argsOf(.{ x, gain, to, given }, .{ m.width, n, 1, width, width, kind }, m.eps);
         a.f[1] = m.part_gain;
-        try p.card.team(.norm, a);
+        try p.card.team(if (gain == 0) .pass else .norm, a);
     }
     /// Each row at `normed` goes to the few experts that its router likes
     /// most; their answers, by their shares, go to `fresh`.

@@ -513,60 +513,64 @@ const Hold = struct {
 };
 
 pub const teams = struct {
-    /// x / sqrt(mean of squares + f0) * gain. A block makes one row.
-    /// Width: a multiple of 4. p: x, gain or 0 to leave x as it is, out, and 0 or what is added to x
-    /// first, times f1. n: width, rows, rows side by side in a line, length of
-    /// a line of x, a line of out, how `out` is stored.
-    pub const norm = struct {
-        pub const words = 4;
-        pub fn blocks(a: Args) u32 {
-            return a.n[1];
-        }
-        inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
-            const inside = @as(u64, group % a.n[2]) * a.n[0];
-            const row = group / a.n[2];
-            const Four = @Vector(4, f32);
-            const start = 4 * (@as(u64, row) * a.n[3] + inside);
-            const x = at(Four, a.p[0] + start);
-            const pieces = a.n[0] / 4;
-            // Several are asked for before the first is needed.
-            const ahead = 4;
-            var sum: f32 = 0;
-            var i = t;
-            while (i < pieces) : (i += ahead * threads) {
-                var y: [ahead]Four = undefined;
-                var z: [ahead]Four = undefined;
-                inline for (UpTo(ahead).all) |j| {
-                    const piece = @min(i + j * threads, pieces - 1);
-                    y[j] = x[piece];
-                    z[j] = if (a.p[3] != 0) at(Four, a.p[3] + start)[piece] else @splat(0);
-                }
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                    const all = y[j] + z[j] * @as(Four, @splat(a.f[1]));
-                    if (a.p[3] != 0) x[i + j * threads] = all;
-                    sum += @reduce(.Add, all * all);
-                };
+    /// x / sqrt(mean of squares + f0) * gain; `pass` leaves x as it is. A
+    /// block makes one row. Width: a multiple of 4. p: x, gain, out, and 0 or
+    /// what is added to x first, times f1. n: width, rows, rows side by side
+    /// in a line, length of a line of x, a line of out, how `out` is stored.
+    fn Norm(comptime gained: bool) type {
+        return struct {
+            pub const words = 4;
+            pub fn blocks(a: Args) u32 {
+                return a.n[1];
             }
-            sum = sumOf32(sum);
-            if (t % 32 == 0) s[t / 32] = sum;
-            wait();
-            const by = if (a.p[1] == 0) 1 else 1 / @sqrt((s[0] + s[1] + s[2] + s[3]) / real(a.n[0]) + a.f[0]);
-            i = t;
-            while (i < pieces) : (i += ahead * threads) {
-                var y: [ahead]Four = undefined;
-                var gain: [ahead]Four = undefined;
-                inline for (UpTo(ahead).all) |j| {
-                    const piece = @min(i + j * threads, pieces - 1);
-                    y[j] = x[piece];
-                    gain[j] = if (a.p[1] != 0) at(Four, a.p[1])[piece] else @splat(1);
+            inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
+                const inside = @as(u64, group % a.n[2]) * a.n[0];
+                const row = group / a.n[2];
+                const Four = @Vector(4, f32);
+                const start = 4 * (@as(u64, row) * a.n[3] + inside);
+                const x = at(Four, a.p[0] + start);
+                const pieces = a.n[0] / 4;
+                // Several are asked for before the first is needed.
+                const ahead = 4;
+                var sum: f32 = 0;
+                var i = t;
+                while (i < pieces) : (i += ahead * threads) {
+                    var y: [ahead]Four = undefined;
+                    var z: [ahead]Four = undefined;
+                    inline for (UpTo(ahead).all) |j| {
+                        const piece = @min(i + j * threads, pieces - 1);
+                        y[j] = x[piece];
+                        z[j] = if (a.p[3] != 0) at(Four, a.p[3] + start)[piece] else @splat(0);
+                    }
+                    inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                        const all = y[j] + z[j] * @as(Four, @splat(a.f[1]));
+                        if (a.p[3] != 0) x[i + j * threads] = all;
+                        sum += @reduce(.Add, all * all);
+                    };
                 }
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                    const to = @as(u64, row) * a.n[4] + inside + (i + j * threads) * 4;
-                    inline for (UpTo(4).all) |l| store(a.n[5], a.p[2], to + l, y[j][l] * by * gain[j][l]);
-                };
+                sum = sumOf32(sum);
+                if (t % 32 == 0) s[t / 32] = sum;
+                wait();
+                const by = if (!gained) 1 else 1 / @sqrt((s[0] + s[1] + s[2] + s[3]) / real(a.n[0]) + a.f[0]);
+                i = t;
+                while (i < pieces) : (i += ahead * threads) {
+                    var y: [ahead]Four = undefined;
+                    var gain: [ahead]Four = undefined;
+                    inline for (UpTo(ahead).all) |j| {
+                        const piece = @min(i + j * threads, pieces - 1);
+                        y[j] = x[piece];
+                        if (gained) gain[j] = at(Four, a.p[1])[piece];
+                    }
+                    inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                        const to = @as(u64, row) * a.n[4] + inside + (i + j * threads) * 4;
+                        inline for (UpTo(4).all) |l| store(a.n[5], a.p[2], to + l, if (gained) y[j][l] * by * gain[j][l] else y[j][l]);
+                    };
+                }
             }
-        }
-    };
+        };
+    }
+    pub const norm = Norm(true);
+    pub const pass = Norm(false);
 
     /// out[row] = sum of w[row][k] * x[k] + bias, for up to `most` rows x and
     /// up to three matrices of the same kind and inner size. What a row gives
@@ -1099,7 +1103,7 @@ pub const teams = struct {
     pub const attend_q8 = Attend(.q8);
     pub const attend_q4 = Attend(.q4);
 };
-pub const Team = enum { norm, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
+pub const Team = enum { norm, pass, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {
