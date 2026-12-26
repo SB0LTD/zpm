@@ -45,8 +45,8 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .input = &.{ "input", "context", "passage" },
     .output = &.{ "output", "response", "answer", "completion", "solution", "target", "reply" },
     .prompt = &.{ "prompt", "question", "instruction", "query", "input" },
-    .chosen = &.{ "chosen", "preferred", "better", "accepted", "chosen_response" },
-    .rejected = &.{ "rejected", "dispreferred", "worse", "rejected_response" },
+    .chosen = &.{ "chosen", "preferred", "better", "accepted", "chosen_response", "preferred_output" },
+    .rejected = &.{ "rejected", "dispreferred", "worse", "rejected_response", "non_preferred_output" },
     .text = &.{ "text", "content", "document", "body", "article", "passage" },
 });
 
@@ -244,7 +244,9 @@ pub fn make(m: *const Mapping, row: []const u8, out: []u8) Made {
             }
         },
         .preference => {
-            const p = cellOf(m, .prompt, row);
+            var p = cellOf(m, .prompt, row);
+            // {"input":{"messages":[...]},"preferred_output":[...],...}
+            if (p.kind() == .object and isMessages(p.get("messages"))) p = p.get("messages");
             const a = cellOf(m, .chosen, row);
             const b = cellOf(m, .rejected, row);
             if (blank(a) or blank(b)) f.insert(.empty_answer);
@@ -385,6 +387,11 @@ test "training: forms are found and rows made" {
     try expectMade(&m, "{\"prompt\":\"p\",\"chosen\":\"x\",\"rejected\":\"x\"}", "{\"prompt\":\"p\",\"chosen\":\"x\",\"rejected\":\"x\"}", &.{.same_answers});
     const talk = "[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"x\"}]";
     try expectMade(&m, "{\"chosen\":" ++ talk ++ ",\"rejected\":[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"y\"}]}", "{\"chosen\":" ++ talk ++ ",\"rejected\":[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":\"y\"}]}", &.{});
+
+    const api = "{\"input\":{\"messages\":[{\"role\":\"user\",\"content\":\"p\"}]},\"preferred_output\":[{\"role\":\"assistant\",\"content\":\"x\"}],\"non_preferred_output\":[{\"role\":\"assistant\",\"content\":\"y\"}]}";
+    m = detect(&.{ "input", "preferred_output", "non_preferred_output" }, api);
+    try testing.expect(m.form == .preference and m.missing() == null);
+    try expectMade(&m, api, "{\"prompt\":[{\"role\":\"user\",\"content\":\"p\"}],\"chosen\":[{\"role\":\"assistant\",\"content\":\"x\"}],\"rejected\":[{\"role\":\"assistant\",\"content\":\"y\"}]}", &.{});
 
     m = detect(&.{"line"}, "{\"line\":\"x\"}");
     try testing.expect(m.form == .text and m.missing() == null);

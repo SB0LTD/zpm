@@ -39,14 +39,20 @@ fn settle(v: f64, o: NumberOptions) f64 {
 }
 
 fn format(ui: *Ui, v: f64, o: NumberOptions) []const u8 {
-    return switch (@min(o.decimals, 6)) {
+    return switch (o.decimals) {
         0 => ui.print("{d:.0}", .{v}),
         1 => ui.print("{d:.1}", .{v}),
         2 => ui.print("{d:.2}", .{v}),
         3 => ui.print("{d:.3}", .{v}),
         4 => ui.print("{d:.4}", .{v}),
         5 => ui.print("{d:.5}", .{v}),
-        else => ui.print("{d:.6}", .{v}),
+        6 => ui.print("{d:.6}", .{v}),
+        // Learning rates: 0.000200, but 0.00000025 as it is. A shortened text
+        // would be taken for the number when Enter is pressed.
+        else => long: {
+            const s = ui.print("{d:.8}", .{v});
+            break :long s[0 .. s.len - (if (std.mem.endsWith(u8, s, "00")) @as(usize, 2) else @intFromBool(std.mem.endsWith(u8, s, "0")))];
+        },
     };
 }
 
