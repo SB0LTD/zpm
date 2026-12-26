@@ -203,9 +203,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         const DatabaseName = types.Values(config).Name;
         pub const DatabaseCommand = union(enum) {
-            create: struct { name: DatabaseName, template: ?DatabaseName },
+            create: CreateDatabase,
             drop: struct { name: DatabaseName, if_exists: bool },
-            alter_owner: struct { name: DatabaseName, owner: DatabaseName },
+        };
+        /// CREATE DATABASE's options; null for the template's, or the
+        /// default, value.
+        pub const CreateDatabase = struct {
+            name: DatabaseName,
+            template: ?DatabaseName = null,
+            owner: ?DatabaseName = null,
+            tablespace: ?DatabaseName = null,
+            connection_limit: i32 = -1,
+            allow_connections: bool = true,
+            is_template: bool = false,
         };
 
         /// A cluster owner can recognize these utility statements without
@@ -216,8 +226,7 @@ pub fn Parser(comptime config: types.Config) type {
             const first = try tokens.next();
             const is_create = wordIs(source, first, "create");
             const is_drop = wordIs(source, first, "drop");
-            const is_alter = wordIs(source, first, "alter");
-            if (!is_create and !is_drop and !is_alter) return null;
+            if (!is_create and !is_drop) return null;
             if (!wordIs(source, try tokens.next(), "database")) return null;
 
             var token = try tokens.next();
@@ -230,9 +239,8 @@ pub fn Parser(comptime config: types.Config) type {
             var end = try tokens.next();
             var command: DatabaseCommand = .{ .drop = .{ .name = name, .if_exists = if_exists } };
             if (is_create) {
-                const declaration = try databaseOptions(&tokens, source, end);
-                end = declaration.end;
-                command = .{ .create = .{ .name = name, .template = declaration.template } };
+                command = .{ .create = .{ .name = name } };
+                end = try databaseOptions(&tokens, source, end, &command.create);
             } else if (is_drop and (wordIs(source, end, "with") or (end.kind == .symbol and end.symbol == .lparen))) {
                 // DROP DATABASE name [WITH] ( FORCE [, ...] ) (DropdbStmt).
                 if (wordIs(source, end, "with")) end = try tokens.next();
@@ -244,11 +252,6 @@ pub fn Parser(comptime config: types.Config) type {
                     if (end.kind != .symbol or end.symbol != .rparen) return error.Syntax;
                     break;
                 }
-                end = try tokens.next();
-            } else if (is_alter) {
-                if (!wordIs(source, end, "owner")) return error.UnsupportedStatement;
-                if (!wordIs(source, try tokens.next(), "to")) return error.Syntax;
-                command = .{ .alter_owner = .{ .name = name, .owner = try databaseName(source, try tokens.next()) } };
                 end = try tokens.next();
             }
             if (end.kind == .symbol and end.symbol == .semicolon) {
@@ -291,32 +294,62 @@ pub fn Parser(comptime config: types.Config) type {
             return name;
         }
 
-        const DatabaseOption = enum(u3) { template, encoding, locale, locale_provider, lc_collate, lc_ctype, tablespace };
+        const DatabaseOption = enum(u4) { template, encoding, locale, locale_provider, lc_collate, lc_ctype, tablespace, owner, connection_limit, allow_connections, is_template, strategy };
 
-        /// The cluster resolves the source. Each database uses UTF-8, the C
-        /// locale and the default tablespace.
-        fn databaseOptions(tokens: *lexer.Tokenizer, source: []const u8, first: Token) Error!struct { end: Token, template: ?DatabaseName } {
+        /// The cluster resolves the names. Each database uses UTF-8 and the
+        /// C locale.
+        fn databaseOptions(tokens: *lexer.Tokenizer, source: []const u8, first: Token, out: *CreateDatabase) Error!Token {
             var key = if (wordIs(source, first, "with")) try tokens.next() else first;
-            var seen: u8 = 0;
-            var template: ?DatabaseName = null;
+            var seen: u16 = 0;
             while (key.kind == .word) : (key = try tokens.next()) {
-                const option = databaseOption(source, key) orelse return error.UnsupportedStatement;
-                const bit = @as(u8, 1) << @intFromEnum(option);
+                const option: DatabaseOption = if (wordIs(source, key, "connection")) blk: {
+                    if (!wordIs(source, try tokens.next(), "limit")) return error.Syntax;
+                    break :blk .connection_limit;
+                } else databaseOption(source, key) orelse return error.UnsupportedStatement;
+                const bit = @as(u16, 1) << @intFromEnum(option);
                 if (seen & bit != 0) return error.Syntax;
                 seen |= bit;
                 var value = try tokens.next();
                 if (value.kind == .symbol and value.symbol == .eq) value = try tokens.next();
-                if (option == .template) {
-                    template = try databaseTemplateName(source, value);
-                    continue;
+                if (wordIs(source, value, "default")) continue;
+                switch (option) {
+                    .template, .owner, .tablespace => {
+                        const name = try databaseTemplateName(source, value);
+                        switch (option) {
+                            .template => out.template = name,
+                            .owner => out.owner = name,
+                            else => out.tablespace = name,
+                        }
+                        continue;
+                    },
+                    .connection_limit => {
+                        const negative = value.kind == .symbol and value.symbol == .minus;
+                        if (negative) value = try tokens.next();
+                        if (value.kind != .integer) return error.Syntax;
+                        const limit = std.math.cast(i32, value.integer) orelse return error.Syntax;
+                        out.connection_limit = if (negative) -limit else limit;
+                        if (out.connection_limit < -1) return error.InvalidParameterValue;
+                        continue;
+                    },
+                    else => {},
                 }
-                if (value.kind == .integer and option == .encoding) {
-                    if (value.integer != 6) return error.UnsupportedStatement;
-                    continue;
-                }
+                if (value.kind == .integer) switch (option) {
+                    .encoding => {
+                        if (value.integer != 6) return error.UnsupportedStatement;
+                        continue;
+                    },
+                    .allow_connections, .is_template => {
+                        if (value.integer > 1) return error.Syntax;
+                        if (option == .is_template) out.is_template = value.integer == 1 else out.allow_connections = value.integer == 1;
+                        continue;
+                    },
+                    else => return error.Syntax,
+                };
                 var buffer: [32]u8 = undefined;
                 const setting = switch (value.kind) {
                     .word, .quoted_word => blk: {
+                        // opt_boolean_or_string: reserved, but values here.
+                        inline for (.{ "true", "false", "on" }) |word| if (wordIs(source, value, word)) break :blk word;
                         const ident = try identToken(value, .standard);
                         if (ident.len > buffer.len) return error.UnsupportedStatement;
                         identBytes(source, ident, &buffer);
@@ -330,15 +363,22 @@ pub fn Parser(comptime config: types.Config) type {
                     else => return error.Syntax,
                 };
                 const supported = switch (option) {
-                    .template => unreachable,
+                    .template, .owner, .tablespace, .connection_limit => unreachable,
+                    .allow_connections, .is_template => blk: {
+                        const yes = types.keyword(setting, "true") or types.keyword(setting, "on");
+                        if (!yes and !types.keyword(setting, "false") and !types.keyword(setting, "off")) return error.Syntax;
+                        if (option == .is_template) out.is_template = yes else out.allow_connections = yes;
+                        break :blk true;
+                    },
                     .encoding => types.keyword(setting, "utf8") or types.keyword(setting, "utf-8"),
                     .locale, .lc_collate, .lc_ctype => types.same(setting, "C"),
-                    .locale_provider => types.same(setting, "libc"),
-                    .tablespace => types.same(setting, "pg_default"),
+                    .locale_provider => types.keyword(setting, "libc"),
+                    // How the template is copied: no difference to see.
+                    .strategy => types.keyword(setting, "wal_log") or types.keyword(setting, "file_copy"),
                 };
                 if (!supported) return error.UnsupportedStatement;
             }
-            return .{ .end = key, .template = template };
+            return key;
         }
 
         fn databaseTemplateName(source: []const u8, value: Token) Error!DatabaseName {

@@ -912,6 +912,9 @@ pub const Error = error{
     /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
     /// DATABASE, has_database_privilege; privileges lane, wave 6).
     DatabaseNotFound,
+    DuplicateDatabase,
+    /// SQLSTATE 42809: DROP DATABASE of a template database.
+    DropTemplateDatabase,
     /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
     /// wave 6, records lane).
     AmbiguousAlias,
@@ -2081,7 +2084,7 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Round 2 (routines lane).
     alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator,
     // Round 5 (errors lane): DROP DATABASE outside a cluster.
-    drop_database, drop_access_method, create_access_method,
+    drop_database, drop_access_method, create_access_method, alter_database,
     // Round 6 (catalog lane).
     alter_foreign_data_wrapper, alter_server, alter_publication, create_user_mapping, alter_user_mapping, drop_user_mapping,
     create_subscription, alter_subscription, drop_subscription, create_transform, drop_transform,

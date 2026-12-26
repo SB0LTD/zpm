@@ -1743,6 +1743,7 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn enabledRoles(self: *Self) Error!void {
                     if (self.hasRole(CO.bootstrap_role)) try self.add(&.{try static(CO.bootstrap_name)});
+                    for (CO.predefined_oids, CO.predefined_names) |oid, name| if (self.hasRole(oid)) try self.add(&.{try static(name)});
                     for (&self.objects().items) |*o| {
                         if (o.kind != .role or !O.visible(o, self.snap) or !self.hasRole(o.oid)) continue;
                         try self.add(&.{try self.text(o.name.slice())});
@@ -1750,6 +1751,14 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn applicableRoles(self: *Self, administrable: bool) Error!void {
+                    // The memberships initdb makes, and the database owner's
+                    // in pg_database_owner: none with ADMIN OPTION.
+                    if (!administrable) {
+                        const owner = self.objects().databaseOwner(self.snap);
+                        if (self.hasRole(owner)) try self.add(&.{ try self.text(self.roleName(owner)), try static("pg_database_owner"), try yesNo(false) });
+                        if (self.hasRole(CO.role_pg_monitor)) for (CO.monitor_members) |group|
+                            try self.add(&.{ try static("pg_monitor"), try self.text(CO.predefinedName(group).?), try yesNo(false) });
+                    }
                     for (&self.objects().items) |*o| {
                         if (o.kind != .member or !O.visible(o, self.snap) or !self.hasRole(o.grantee)) continue;
                         const admin = o.grant_flags & CO.member_admin != 0;

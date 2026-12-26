@@ -6867,27 +6867,83 @@ pub fn Database(comptime config: Config) type {
             self.installRole();
             const snap: Snapshot = .{ .csn = self.csn };
             switch (command) {
-                .create => {
-                    if (!self.privilegedRole(snap) and self.actorFlags(snap) & CO.role_createdb == 0)
-                        return self.denied("permission denied to create database", .{});
-                    return error.UnsupportedStatement;
+                .create => |*create| {
+                    if (self.nested_depth == 0 and self.routine_depth == 0 and self.statement_outside_block) _ = try self.checkCreateDatabase(create);
+                    return self.databaseOutsideCluster("CREATE DATABASE");
                 },
                 .drop => |drop| {
                     const name = drop.name.slice();
                     if (types.same(name, self.session.database))
                         return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
-                    if (self.catalog.databases) |provider| for (0..provider.capacity) |index| {
-                        const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
-                        if (!entry.current and types.same(entry.name, name)) return error.UnsupportedStatement;
-                    };
+                    if (self.databaseNamed(name, snap) != null) return self.databaseOutsideCluster("DROP DATABASE");
                     if (!drop.if_exists) return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
                     self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
                     result.clear(0);
                     result.command = .drop_database;
                     self.outcome = .{ .command = .drop_database, .noop = true };
                 },
-                .alter_owner => return error.UnsupportedStatement,
             }
+        }
+
+        /// createdb's checks of the statement and of the current role, in
+        /// its order: the attributes the new database gets (its OID is the
+        /// server's to give).
+        pub fn checkCreateDatabase(self: *Self, create: *const P.CreateDatabase) Error!DatabaseAttributes {
+            self.installRole();
+            const snap: Snapshot = .{ .csn = self.csn };
+            const owner = if (create.owner) |*name| self.catalog_objects.roleByName(name.slice(), snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name.slice()}).raise() else self.session.role;
+            if (!self.createdbRight(snap)) return self.denied("permission denied to create database", .{});
+            try self.canSetRole(owner, snap);
+            const template: []const u8 = if (create.template) |*name| name.slice() else "template1";
+            if (self.databaseNamed(template, snap)) |source| {
+                if (!source.is_template and !self.ownsDatabase(&source, snap)) return self.denied("permission denied to copy database \"{s}\"", .{template});
+            } else if (create.template != null) return self.raiseWith(error.DatabaseNotFound).message("template database \"{s}\" does not exist", .{template}).raise();
+            const tablespace: u32 = if (create.tablespace) |*name| try self.databaseTablespace(name.slice(), snap) else default_tablespace_oid;
+            if (self.databaseNamed(create.name.slice(), snap) != null)
+                return self.raiseWith(error.DuplicateDatabase).message("database \"{s}\" already exists", .{create.name.slice()}).raise();
+            return .{ .owner = owner, .name = "", .is_template = create.is_template, .allow_connections = create.allow_connections,
+                .connection_limit = create.connection_limit, .tablespace = tablespace };
+        }
+
+        /// dropdb's checks: the database to drop, or null when IF EXISTS
+        /// found none (the engine then answers the statement, with its
+        /// notice). Its owner's or a superuser's.
+        pub fn checkDropDatabase(self: *Self, name: []const u8, if_exists: bool) Error!?u32 {
+            self.installRole();
+            const snap: Snapshot = .{ .csn = self.csn };
+            const view = self.databaseNamed(name, snap) orelse {
+                return if (if_exists) null else self.noDatabase(name);
+            };
+            if (!self.ownsDatabase(&view, snap)) return self.denied("must be owner of database {s}", .{name});
+            if (view.is_template) return self.raiseWith(error.DropTemplateDatabase).message("cannot drop a template database", .{}).raise();
+            if (view.current) return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
+            try self.databaseBusy(&view);
+            return view.oid;
+        }
+
+        /// Gives new database `oid` its attributes, in internal transaction
+        /// `slot`: before the server lists it, so a crash between the two
+        /// leaves only a row forgetDatabases removes.
+        pub fn insertDatabaseAttributes(self: *Self, slot: u16, oid: u32, attributes: *const DatabaseAttributes) Error!void {
+            reader_exclusion.require();
+            const tx = &self.txs[slot];
+            tx.cid +%= 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
+            const view: DatabaseView = .{ .oid = oid, .name = "", .current = false, .owner = attributes.owner, .is_template = attributes.is_template,
+                .allow_connections = attributes.allow_connections, .connection_limit = attributes.connection_limit, .tablespace = attributes.tablespace };
+            return self.storeDatabase(slot, &view, null, snap);
+        }
+
+        /// CREATE or DROP DATABASE of an existing database that reached the
+        /// engine: from a function or DO block, or inside a transaction
+        /// block (PreventInTransactionBlock, 25001); else this server keeps
+        /// one database (0A000).
+        noinline fn databaseOutsideCluster(self: *Self, comptime what: []const u8) Error {
+            if (self.nested_depth != 0 or self.routine_depth != 0) return self.raiseWith(error.ActiveSqlTransaction).message(what ++ " cannot be executed from a function", .{}).raise();
+            if (!self.statement_outside_block)
+                return self.raiseWith(error.ActiveSqlTransaction).message(what ++ " cannot run inside a transaction block", .{}).raise();
+            return error.UnsupportedStatement;
         }
 
         fn takePreparsed(self: *Self, source: []const u8, options: parser_module.Options) ?*Preparsed {
@@ -6961,7 +7017,10 @@ pub fn Database(comptime config: Config) type {
             // CREATE / DROP DATABASE the server's cluster did not take: this
             // store holds one database.
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume" and ddlLead(source)) {
-                if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
+                if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| {
+                    self.statement_outside_block = options.implicit or options.outside_block;
+                    return self.databaseCommand(command, result);
+                }
             }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
@@ -11733,6 +11792,9 @@ pub fn Database(comptime config: Config) type {
         fn objectInsert(self: *Self, slot: u16, value: *O.Object, fresh_oid: bool, snap: Snapshot) Error!usize {
             const index = try self.allocateObject();
             if (fresh_oid) {
+                const shared = CO.sharedObject(value);
+                if (shared) self.raiseSharedOid();
+                defer if (shared) self.shareOidCounter();
                 if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 value.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
@@ -13794,6 +13856,10 @@ pub fn Database(comptime config: Config) type {
                     try self.dropTablespace(slot, source, spec, snap);
                     break :blk .drop_tablespace;
                 },
+                .alter_database => |*spec| blk: {
+                    try self.alterDatabase(slot, source, spec, snap);
+                    break :blk .alter_database;
+                },
                 .create_access_method => |*spec| blk: {
                     try self.createAccessMethod(slot, source, spec, snap);
                     break :blk .create_access_method;
@@ -13892,6 +13958,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk .drop_extension;
                 },
             };
+            try self.claimShared(slot);
             self.outcome = .{ .affected = 0, .command = command };
         }
 
@@ -22006,12 +22073,7 @@ pub fn Database(comptime config: Config) type {
         fn settingDatabase(self: *Self, source: []const u8, ident: CO.Ident) Error!u32 {
             const name = objectName(source, ident);
             if (types.same(name.slice(), self.session.database)) return self.currentDatabaseOid();
-            if (self.catalog.databases) |provider| {
-                for (0..provider.capacity) |index| {
-                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
-                    if (!entry.current and types.same(entry.name, name.slice())) return entry.row.oid;
-                }
-            }
+            if (self.databaseNamed(name.slice(), .{ .csn = self.csn })) |database| return database.oid;
             return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name.slice()}).raise();
         }
 
@@ -22030,6 +22092,12 @@ pub fn Database(comptime config: Config) type {
                 (self.catalog_objects.superuser(role, snap) or self.actorFlags(snap) & CO.role_createrole == 0 or
                     !self.roleAdmin(self.session.role, role, snap))) return error.InsufficientPrivilege;
             const database: u32 = if (spec.database) |ident| try self.settingDatabase(source, ident) else 0;
+            return self.alterSetting(slot, source, spec, change, role, database, snap);
+        }
+
+        /// AlterSetting: the pg_db_role_setting row of (`database`, `role`),
+        /// either 0 for all of them.
+        fn alterSetting(self: *Self, slot: u16, source: []const u8, spec: *const CO.RoleSpec, change: CO.RoleDefaults, role: u32, database: u32, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
             if (role != CO.bootstrap_role and role != 0) {
@@ -22041,6 +22109,8 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
             const existing = self.catalog_objects.findKey(&next, snap);
             if (self.catalog_objects.findKey(&next, latest) != existing) return error.SerializationFailure;
+            // RESET without a row does not look at the name.
+            if (change == .reset and existing == null) return;
             // The current entries, legacy boolean flags rewritten as text.
             var entries: [O.text_capacity + 64]u8 = undefined;
             var length: usize = 0;
@@ -22279,7 +22349,7 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*o| {
                     const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
                         (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
-                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .default_acl) and
+                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .peer_database_acl or o.kind == .default_acl) and
                             (o.owner == oid or o.grantee == oid) or
                         o.kind == .role_settings and o.target == oid;
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
@@ -22295,7 +22365,7 @@ pub fn Database(comptime config: Config) type {
                         },
                         .role_settings => if (o.target == oid) { writes += 1; },
                         .acl, .schema_acl, .large_object_acl, .large_object_default_acl, .routine_default_acl, .builtin_routine_acl,
-                        .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return self.roleDependents(oid, snap),
+                        .column_acl, .type_acl, .sequence_acl, .database_acl, .peer_database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return self.roleDependents(oid, snap),
                         .policy => {
                             for (o.roleList()) |listed| {
                                 if (listed == oid) return self.roleDependents(oid, snap);
@@ -22303,14 +22373,24 @@ pub fn Database(comptime config: Config) type {
                         },
                         // Range, multirange and base types too (round 6 ddl:
                         // a dropped owner left pg_type rows without a role).
-                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .large_object, .collation => if (o.owner == oid) return self.roleDependents(oid, snap),
+                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .large_object, .collation,
+                        .tablespace, .database, .subscription, .event_trigger, .extension,
+                        .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator => if (o.owner == oid) return self.roleDependents(oid, snap),
                         // A user mapping depends on its user (round 6).
                         .user_mapping => if (o.grantee == oid) return self.roleDependents(oid, snap),
                         else => {},
                     }
                 }
+                // checkSharedDependencies' REMOTE_OBJECT ones.
+                for (0..self.databaseSlots()) |index| if (self.databasePeer(index)) |peer| {
+                    if (peer.roleReferences(oid) != 0) return self.roleDependents(oid, snap);
+                };
                 writes += 1;
             }
+            // Another database of the cluster may use a role this server,
+            // run without the cluster, cannot see it use.
+            if (count != 0 and self.clusterDetached()) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot drop a role while the other databases of the cluster are not open", .{})
+                .hint("Start the server with its database cluster.", .{}).raise();
             try self.reserveWrites(slot, writes);
             for (roles[0..count]) |oid| {
                 for (&self.catalog_objects.items, 0..) |*o, index| {
@@ -22327,6 +22407,485 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        // ---- cluster databases (round 22, databases lane) ----------------
+
+        /// The engine holding the cluster database of catalog row `index`.
+        fn databasePeer(self: *const Self, index: usize) ?*Self {
+            const provider = self.catalog.databases orelse return null;
+            const at = provider.peer orelse return null;
+            if (index >= provider.capacity) return null;
+            const peer: *Self = @ptrCast(@alignCast(at(provider.context, index) orelse return null));
+            return if (peer == self) null else peer;
+        }
+
+        /// This store belongs to a cluster whose other databases are not
+        /// served now (it is open on its own).
+        fn clusterDetached(self: *const Self) bool {
+            if (self.catalog.databases) |provider| if (provider.peer != null) return false;
+            return self.catalog_objects.sharedVersion(.{ .csn = self.csn }) != 0;
+        }
+
+        /// How many objects only this database has name role `oid`
+        /// (pg_shdepend rows of the database), uncommitted ones included.
+        fn roleReferences(self: *const Self, oid: u32) usize {
+            const latest: Snapshot = .{ .csn = self.csn };
+            var count: usize = 0;
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.dead_csn == 0 and self.schemaOwner(schema, latest) == oid) count += 1;
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live) continue;
+                var referenced = routine.owner == oid;
+                for (routine.acl.roles(), 0..) |role, index| referenced = referenced or role == oid or routine.acl.grantor(index, routine.owner) == oid;
+                if (referenced and (routine.stamp.visible(latest) or routine.stamp.creatorOther(latest) != null)) count += 1;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (!o.used or o.xmax_csn != 0 or CO.sharedObject(o)) continue;
+                const named = o.owner == oid or switch (o.kind) {
+                    .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl, .large_object_acl,
+                    .large_object_default_acl, .routine_default_acl, .builtin_routine_acl, .user_mapping => o.grantee == oid,
+                    .policy => std.mem.indexOfScalar(u32, o.roleList(), oid) != null,
+                    else => false,
+                };
+                if (named and o.kind != .schema_owner and o.kind != .schema_acl_state) count += 1;
+            }
+            return count;
+        }
+
+        /// After a statement that changed shared objects: one transaction
+        /// at a time may hold such changes uncommitted in the cluster
+        /// outside its own database, since no store waits for another's.
+        fn claimShared(self: *Self, slot: u16) Error!void {
+            const provider = self.catalog.databases orelse return;
+            if (provider.peer == null or !self.sharedChanged(slot)) return;
+            for (0..provider.capacity) |index| {
+                const peer = self.databasePeer(index) orelse continue;
+                if (!peer.sharedPending()) continue;
+                const latest: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = self.txs[slot].epoch, .cid = self.txs[slot].cid +% 1 };
+                const view = self.databaseAt(index, self.session.database, latest);
+                return self.raiseWith(error.LockNotAvailable).message("could not obtain lock on the shared catalogs", .{})
+                    .detail("A transaction in database \"{s}\" is changing them.", .{if (view) |found| found.name else ""}).raise();
+            }
+        }
+
+        /// Whether transaction `slot` changes objects every database of the
+        /// cluster shares.
+        pub fn sharedChanged(self: *const Self, slot: u16) bool {
+            const tx = &self.txs[slot];
+            if (!tx.structural) return false;
+            for (tx.writes[0..tx.write_len]) |entry| switch (entry.kind) {
+                .object_insert => if (CO.sharedObject(&self.catalog_objects.items[entry.new])) return true,
+                .object_delete => if (CO.sharedObject(&self.catalog_objects.items[entry.old])) return true,
+                else => {},
+            };
+            return false;
+        }
+
+        fn sharedPending(self: *const Self) bool {
+            for (&self.catalog_objects.items) |*o| {
+                if (O.pendingOf(o, .{ .csn = self.csn }) != null and CO.sharedObject(o)) return true;
+            }
+            return false;
+        }
+
+        /// The version of the shared objects this store has committed (0:
+        /// it never belonged to a cluster).
+        pub fn sharedVersion(self: *const Self) u64 {
+            return self.catalog_objects.sharedVersion(.{ .csn = self.csn });
+        }
+
+        /// Whether the store has any shared object of its own.
+        pub fn sharedObjects(self: *const Self) bool {
+            for (&self.catalog_objects.items) |*o| if (O.visible(o, .{ .csn = self.csn }) and CO.sharedObject(o)) return true;
+            return false;
+        }
+
+        /// The databases' next OID: past every one any of them gave out, so
+        /// a shared object's OID is free in all of them.
+        fn raiseSharedOid(self: *Self) void {
+            const provider = self.catalog.databases orelse return;
+            for (0..provider.capacity) |index| if (self.databasePeer(index)) |peer| {
+                self.oid_counter = @max(self.oid_counter, peer.oid_counter);
+            };
+        }
+
+        fn shareOidCounter(self: *Self) void {
+            const provider = self.catalog.databases orelse return;
+            for (0..provider.capacity) |index| if (self.databasePeer(index)) |peer| {
+                peer.oid_counter = @max(peer.oid_counter, self.oid_counter);
+            };
+        }
+
+        /// Stamps transaction `slot`'s shared changes with `version`, as
+        /// its last write (docs/SQL_DATABASE_REGISTRY.md, "Shared objects").
+        pub fn stampShared(self: *Self, slot: u16, version: u64) Error!void {
+            reader_exclusion.require();
+            const tx = &self.txs[slot];
+            tx.cid +%= 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
+            var next: O.Object = .{ .kind = .shared_version };
+            const existing = self.catalog_objects.findKey(&next, snap);
+            var text: [8]u8 = undefined;
+            std.mem.writeInt(u64, &text, version, .little);
+            try next.setText(&text, "");
+            next.split = 0;
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// A shared object's place in the store of database `store_oid`,
+        /// given the one in database `from_oid`'s.
+        const SharedKey = struct {
+            kind: CO.Kind, oid: u32, target: u32, grantee: u32, sub: i32, owner: u32, flags: u32, grant_flags: u32,
+
+            fn of(o: *const O.Object, from_oid: u32, store_oid: u32) SharedKey {
+                var key: SharedKey = .{ .kind = o.kind, .oid = o.oid, .target = o.target, .grantee = o.grantee, .sub = o.sub, .owner = o.owner, .flags = o.flags, .grant_flags = o.grant_flags };
+                if (o.kind == .database_acl and from_oid != store_oid) {
+                    key.kind = .peer_database_acl;
+                    key.target = from_oid;
+                } else if (o.kind == .peer_database_acl and o.target == store_oid) {
+                    key.kind = .database_acl;
+                    key.target = CO.database_target;
+                } else if (o.kind == .database) key.sub = if (o.oid == store_oid) CO.database_own else 0;
+                return key;
+            }
+
+            fn install(self: SharedKey, o: *O.Object) void {
+                o.kind = self.kind;
+                o.target = self.target;
+                o.sub = self.sub;
+            }
+        };
+
+        fn sharedMatch(snap: Snapshot, items: []const O.Object, wanted: SharedKey, object: *const O.Object, from_oid: u32, store_oid: u32) bool {
+            for (items) |*o| {
+                if (!o.used or !CO.sharedObject(o)) continue;
+                if (!std.meta.eql(SharedKey.of(o, from_oid, store_oid), wanted) or !O.visible(o, snap)) continue;
+                if (o.split == object.split and types.same(o.name.slice(), object.name.slice()) and std.mem.eql(u8, o.textSlice(), object.textSlice())) return true;
+            }
+            return false;
+        }
+
+        /// Opens a transaction here that makes this store's shared objects
+        /// equal those of `source`, transaction `source_slot`'s uncommitted
+        /// ones included, and returns it: the caller logs and publishes it,
+        /// or aborts it. No session is involved. Both stores' providers
+        /// name their own database (DatabaseCatalogProvider.oid).
+        pub fn mirrorShared(self: *Self, source: *const Self, source_slot: ?u16) Error!u16 {
+            reader_exclusion.require();
+            if (self.sharedPending()) return error.LockNotAvailable;
+            const theirs = source.currentDatabaseOid();
+            const ours = self.currentDatabaseOid();
+            if (theirs == ours) return error.InvalidParameterValue;
+            self.oid_counter = @max(self.oid_counter, source.oid_counter);
+            const slot = try self.reserveTransaction();
+            errdefer self.abort(slot);
+            const tx = &self.txs[slot];
+            tx.cid = 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = 1 };
+            var from: Snapshot = .{ .csn = source.csn };
+            if (source_slot) |other| from = .{ .csn = source.csn, .slot = other, .epoch = source.txs[other].epoch, .cid = source.txs[other].cid +% 1 };
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (!CO.sharedObject(o) or !O.visible(o, snap)) continue;
+                if (sharedMatch(from, &source.catalog_objects.items, SharedKey.of(o, ours, ours), o, theirs, ours)) continue;
+                if (o.kind == .role and source.catalog_objects.byOid(.role, o.oid, from) == null and self.roleReferences(o.oid) != 0) return error.DependentObjects;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+            // Owners and members name roles: roles first.
+            const order = [_]CO.Kind{ .role, .member, .role_settings, .tablespace, .database, .database_acl, .peer_database_acl, .comment, .shared_version };
+            for (order) |kind| for (&source.catalog_objects.items) |*o| {
+                if (o.kind != kind or !CO.sharedObject(o) or !O.visible(o, from)) continue;
+                const key = SharedKey.of(o, theirs, ours);
+                if (sharedMatch(snap, &self.catalog_objects.items, key, o, ours, ours)) continue;
+                try self.reserveWrites(slot, 1);
+                var copy = o.*;
+                key.install(&copy);
+                const index = try self.objectInsert(slot, &copy, false, snap);
+                _ = index;
+            };
+            return slot;
+        }
+
+        /// Whether two stores never joined can share one set of roles: every
+        /// one of `other`'s is here already (as after a copy of a template),
+        /// and no OID of ours names something else there.
+        pub fn sharedCovers(self: *const Self, other: *const Self) bool {
+            const snap: Snapshot = .{ .csn = self.csn };
+            const theirs: Snapshot = .{ .csn = other.csn };
+            for (&other.catalog_objects.items) |*o| {
+                if (!CO.sharedObject(o) or o.kind == .database_acl or !O.visible(o, theirs)) continue;
+                if (!sharedMatch(snap, &self.catalog_objects.items, SharedKey.of(o, 0, 0), o, 0, 0)) return false;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.oid < change_log.first_oid or !CO.sharedObject(o) or !O.visible(o, snap)) continue;
+                if (sharedMatch(theirs, &other.catalog_objects.items, SharedKey.of(o, 0, 0), o, 0, 0)) continue;
+                if (other.oidInUse(o.oid)) return false;
+                for (&other.tables) |*table| if (table.live and table.oid == o.oid) return false;
+                for (&other.schemas) |*schema| if (schema.live and schema.oid == o.oid) return false;
+                for (&other.seqs) |*seq| if (seq.live and seq.oid == o.oid) return false;
+                for (&other.catalog_objects.items) |*held| if (held.used and held.oid == o.oid) return false;
+            }
+            return true;
+        }
+
+        /// Takes over the grants on `other`'s database, in internal
+        /// transaction `slot` (joining stores that kept their own).
+        pub fn adoptDatabaseAcl(self: *Self, slot: u16, other: *const Self) Error!void {
+            reader_exclusion.require();
+            const tx = &self.txs[slot];
+            tx.cid +%= 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
+            for (&other.catalog_objects.items) |*o| {
+                if (o.kind != .database_acl or !CO.sharedObject(o) or !O.visible(o, .{ .csn = other.csn })) continue;
+                var copy = o.*;
+                SharedKey.of(o, other.currentDatabaseOid(), self.currentDatabaseOid()).install(&copy);
+                if (self.catalog_objects.findKey(&copy, snap) != null) continue;
+                try self.reserveWrites(slot, 1);
+                _ = try self.objectInsert(slot, &copy, false, snap);
+            }
+        }
+
+        /// Forgets what the cluster keeps about databases that no longer
+        /// exist (`live` answers for an OID), in the running transaction
+        /// `slot`: attributes, grants and settings (dropDatabaseDependencies,
+        /// DropSetting). Returns whether anything went.
+        pub fn forgetDatabases(self: *Self, slot: u16, context: ?*const anyopaque, live: *const fn (?*const anyopaque, u32) bool) Error!bool {
+            reader_exclusion.require();
+            const tx = &self.txs[slot];
+            tx.cid +%= 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
+            var any = false;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                const oid = switch (o.kind) {
+                    .database => o.oid,
+                    .peer_database_acl => o.target,
+                    .role_settings => o.grantee,
+                    else => continue,
+                };
+                if (oid == 0 or !O.visible(o, snap) or live(context, oid)) continue;
+                if (O.pendingOf(o, snap) != null) return error.LockNotAvailable;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+                any = true;
+            }
+            return any;
+        }
+
+        /// A transaction of the server itself: it belongs to no session.
+        pub fn beginInternal(self: *Self) Error!u16 {
+            return self.reserveTransaction();
+        }
+
+        /// The attributes a committed ALTER DATABASE (or CREATE DATABASE's
+        /// options) gave database `oid`, null while it has none.
+        pub const DatabaseAttributes = struct {
+            owner: u32,
+            name: []const u8,
+            is_template: bool,
+            allow_connections: bool,
+            connection_limit: i32,
+            tablespace: u32,
+        };
+
+        pub fn databaseAttributes(self: *const Self, oid: u32) ?DatabaseAttributes {
+            if (!self.catalog_objects.database_rows) return null;
+            const at = self.catalog_objects.byOid(.database, oid, .{ .csn = self.csn }) orelse return null;
+            const o = &self.catalog_objects.items[at];
+            return .{ .owner = o.owner, .name = o.name.slice(), .is_template = o.flags & CO.database_is_template != 0,
+                .allow_connections = o.flags & CO.database_allow_connections != 0, .connection_limit = @bitCast(o.grant_flags),
+                .tablespace = if (o.grantee == 0) default_tablespace_oid else o.grantee };
+        }
+
+        fn ownsDatabase(self: *const Self, view: *const DatabaseView, snap: Snapshot) bool {
+            return self.privilegedRole(snap) or self.catalog_objects.memberOf(self.session.role, view.owner, true, snap);
+        }
+
+        /// have_createdb_privilege.
+        fn createdbRight(self: *const Self, snap: Snapshot) bool {
+            return self.privilegedRole(snap) or self.actorFlags(snap) & CO.role_createdb != 0;
+        }
+
+        /// check_can_set_role.
+        fn canSetRole(self: *Self, role: u32, snap: Snapshot) Error!void {
+            if (!self.privilegedRole(snap) and !self.catalog_objects.membershipPath(self.session.role, role, .set, snap))
+                return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(role, snap) orelse ""});
+        }
+
+        /// CountOtherDBBackends' refusal (55006).
+        fn databaseBusy(self: *Self, view: *const DatabaseView) Error!void {
+            if (view.clients == 0) return;
+            return self.raiseWith(error.ObjectInUse).message("database \"{s}\" is being accessed by other users", .{view.name})
+                .detail("There {s} {d} other session{s} using the database.", .{ if (view.clients == 1) "is" else "are", view.clients, if (view.clients == 1) "" else "s" }).raise();
+        }
+
+        /// The tablespace a database may be put in (get_tablespace_oid, its
+        /// CREATE privilege, never pg_global).
+        fn databaseTablespace(self: *Self, name: []const u8, snap: Snapshot) Error!u32 {
+            var owner: u32 = CO.bootstrap_role;
+            const oid: u32 = if (types.same(name, "pg_default")) default_tablespace_oid else if (types.same(name, "pg_global")) @intCast(catalog_module.global_tablespace) else blk: {
+                const at = self.catalog_objects.byName(.tablespace, 0, name, snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("tablespace \"{s}\" does not exist", .{name}).raise();
+                owner = self.catalog_objects.items[at].owner;
+                break :blk self.catalog_objects.items[at].oid;
+            };
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, owner, true, snap))
+                return self.denied("permission denied for tablespace {s}", .{name});
+            if (oid == catalog_module.global_tablespace) return self.raiseWith(error.InvalidParameterValue).message("pg_global cannot be used as default tablespace", .{}).raise();
+            return oid;
+        }
+
+        /// Writes the attributes of the database `view` describes.
+        fn storeDatabase(self: *Self, slot: u16, view: *const DatabaseView, rename: ?[]const u8, snap: Snapshot) Error!void {
+            var next: O.Object = .{ .kind = .database, .oid = view.oid, .owner = view.owner, .sub = if (view.current) CO.database_own else 0,
+                .grantee = if (view.tablespace == catalog_module.default_tablespace) 0 else view.tablespace, .grant_flags = @bitCast(view.connection_limit),
+                .flags = (if (view.is_template) CO.database_is_template else 0) | (if (view.allow_connections) CO.database_allow_connections else 0) };
+            if (view.object) |index| next.name = self.catalog_objects.items[index].name;
+            if (rename) |name| {
+                try next.setName(name);
+                for (&self.catalog_objects.items) |*o| if (o.kind == .database and types.same(o.name.slice(), name)) {
+                    if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                };
+            }
+            if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 2);
+            if (view.object) |index| self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        fn databaseOwnerTo(self: *Self, slot: u16, view: *const DatabaseView, owner: u32, snap: Snapshot) Error!void {
+            if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+            var next = view.*;
+            next.owner = owner;
+            try self.storeDatabase(slot, &next, null, snap);
+            try self.changeAclOwner(slot, if (view.current) .database_acl else .peer_database_acl, if (view.current) CO.database_target else view.oid, view.owner, owner, snap);
+        }
+
+        /// ALTER DATABASE (AlterDatabase, AlterDatabaseSet, RenameDatabase,
+        /// AlterDatabaseOwner, movedb; their order of checks). An ordinary
+        /// transactional catalog change, so it rolls back and runs from a
+        /// function; the server reads the committed attributes for new
+        /// connections.
+        noinline fn alterDatabase(self: *Self, slot: u16, source: []const u8, spec: *const CO.AlterDatabase, statement_snap: Snapshot) Error!void {
+            var snap = statement_snap;
+            snap.csn = self.csn;
+            const name = objectName(source, spec.name);
+            const new_owner: u32 = if (spec.action == .owner) try self.objectRole(source, spec.owner, snap) else 0;
+            const moved: ?CO.DatabaseOption = if (spec.action == .options) try self.databaseOptionList(source, spec) else null;
+            const moving = spec.action == .tablespace or moved != null;
+            if (moving and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("ALTER DATABASE SET TABLESPACE cannot run inside a transaction block", .{}).raise();
+            if (spec.action == .options and !moving) for (spec.options[0..spec.option_count]) |*option| if (option.connection_limit) {
+                const limit = option.integer orelse continue;
+                if (limit < -1) return self.raiseWith(error.InvalidParameterValue).message("invalid connection limit: {d}", .{limit}).raise();
+            };
+            var view = self.databaseNamed(name.slice(), snap) orelse return self.noDatabase(name.slice());
+            if (spec.action == .owner and new_owner == view.owner) return;
+            if (!self.ownsDatabase(&view, snap)) return self.denied("must be owner of database {s}", .{name.slice()});
+            switch (spec.action) {
+                .setting => return self.alterSetting(slot, source, &spec.setting, spec.setting.defaults.?, 0, view.oid, statement_snap),
+                .refresh_collation => return self.notice(.notice).message("version has not changed", .{}).send(),
+                .owner => {
+                    try self.canSetRole(new_owner, snap);
+                    if (!self.createdbRight(snap)) return self.denied("permission denied to change owner of database", .{});
+                    return self.databaseOwnerTo(slot, &view, new_owner, snap);
+                },
+                .rename => {
+                    const new_name = objectName(source, spec.new_name);
+                    if (!self.createdbRight(snap)) return self.denied("permission denied to rename database", .{});
+                    if (self.databaseNamed(new_name.slice(), snap) != null)
+                        return self.raiseWith(error.DuplicateDatabase).message("database \"{s}\" already exists", .{new_name.slice()}).raise();
+                    if (view.current) return self.raiseWith(error.UnsupportedStatement).message("current database cannot be renamed", .{}).raise();
+                    try self.databaseBusy(&view);
+                    return self.storeDatabase(slot, &view, new_name.slice(), snap);
+                },
+                .options, .tablespace => {},
+            }
+            if (moving) {
+                var text: [config.name_bytes]u8 = undefined;
+                const wanted = if (moved) |*option| try self.databaseOptionText(source, option, &text) else blk: {
+                    const ident = objectName(source, spec.new_name);
+                    @memcpy(text[0..ident.len], ident.slice());
+                    break :blk text[0..ident.len];
+                };
+                if (view.current) return self.raiseWith(error.ObjectInUse).message("cannot change the tablespace of the currently open database", .{}).raise();
+                const oid = try self.databaseTablespace(wanted, snap);
+                if (oid == view.tablespace) return;
+                try self.databaseBusy(&view);
+                view.tablespace = oid;
+                return self.storeDatabase(slot, &view, null, snap);
+            }
+            for (spec.options[0..spec.option_count]) |*option| {
+                const kind = databaseOptionKind(source, option).?;
+                switch (kind) {
+                    .is_template => view.is_template = try self.databaseOptionBoolean(source, option, "is_template", false),
+                    .allow_connections => {
+                        view.allow_connections = try self.databaseOptionBoolean(source, option, "allow_connections", true);
+                        if (!view.allow_connections and view.current) return self.raiseWith(error.InvalidParameterValue).message("cannot disallow connections for current database", .{}).raise();
+                    },
+                    .connection_limit => {
+                        const absent = option.integer == null and option.value == null and option.string == null;
+                        const limit = option.integer orelse if (absent) -1 else return self.raiseWith(error.Syntax).message("connection_limit requires an integer value", .{}).raise();
+                        view.connection_limit = std.math.cast(i32, limit) orelse return self.raiseWith(error.Syntax).message("connection_limit requires an integer value", .{}).raise();
+                        if (view.connection_limit < -1) return self.raiseWith(error.InvalidParameterValue).message("invalid connection limit: {d}", .{limit}).raise();
+                    },
+                    .tablespace => unreachable,
+                }
+            }
+            return self.storeDatabase(slot, &view, null, snap);
+        }
+
+        const default_tablespace_oid: u32 = @intCast(catalog_module.default_tablespace);
+        const DatabaseOptionKind = enum { is_template, allow_connections, connection_limit, tablespace };
+
+        fn databaseOptionKind(source: []const u8, option: *const CO.DatabaseOption) ?DatabaseOptionKind {
+            if (option.connection_limit) return .connection_limit;
+            return std.meta.stringToEnum(DatabaseOptionKind, objectName(source, option.name).slice());
+        }
+
+        /// AlterDatabase's walk of the option list: unknown and repeated
+        /// ones fail; TABLESPACE stands alone and is returned.
+        fn databaseOptionList(self: *Self, source: []const u8, spec: *const CO.AlterDatabase) Error!?CO.DatabaseOption {
+            var seen: u8 = 0;
+            var tablespace: ?CO.DatabaseOption = null;
+            for (spec.options[0..spec.option_count]) |*option| {
+                const at = option.name.span.start;
+                const kind = databaseOptionKind(source, option) orelse
+                    return self.raiseWith(error.Syntax).message("option \"{s}\" not recognized", .{objectName(source, option.name).slice()}).position(at).raise();
+                const bit = @as(u8, 1) << @intFromEnum(kind);
+                if (seen & bit != 0) return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(at).raise();
+                seen |= bit;
+                if (kind == .tablespace) tablespace = option.*;
+            }
+            if (tablespace) |*option| if (spec.option_count != 1)
+                return self.raiseWith(error.UnsupportedStatement).message("option \"{s}\" cannot be specified with other options", .{"tablespace"}).position(option.name.span.start).raise();
+            return tablespace;
+        }
+
+        fn databaseOptionText(self: *Self, source: []const u8, option: *const CO.DatabaseOption, out: *[config.name_bytes]u8) Error![]const u8 {
+            if (option.value) |ident| {
+                const name = objectName(source, ident);
+                @memcpy(out[0..name.len], name.slice());
+                return out[0..name.len];
+            }
+            const quoted = option.string orelse return self.raiseWith(error.Syntax).message("tablespace requires a parameter", .{}).raise();
+            if (quoted.len > out.len) return error.NameCapacity;
+            lexer.decodeQuoted(source, quoted, out[0..quoted.len]);
+            return out[0..quoted.len];
+        }
+
+        /// defGetBoolean; DEFAULT is `absent`.
+        fn databaseOptionBoolean(self: *Self, source: []const u8, option: *const CO.DatabaseOption, comptime name: []const u8, absent: bool) Error!bool {
+            if (option.integer) |value| if (value == 0 or value == 1) return value == 1;
+            if (option.integer == null) {
+                if (option.value == null and option.string == null) return absent;
+                var text: [config.name_bytes]u8 = undefined;
+                const word = try self.databaseOptionText(source, option, &text);
+                for ([_][]const u8{ "true", "on" }) |yes| if (Sess.sameInsensitive(word, yes)) return true;
+                for ([_][]const u8{ "false", "off" }) |no| if (Sess.sameInsensitive(word, no)) return false;
+            }
+            return self.raiseWith(error.Syntax).message(name ++ " requires a Boolean value", .{}).raise();
+        }
 
         // ---- DROP OWNED / REASSIGN OWNED (privileges lane, B11 wave 6) ----
 
@@ -22446,6 +23005,17 @@ pub fn Database(comptime config: Config) type {
                     .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .fdw, .server, .publication, .subscription, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
                     .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
+                    .tablespace => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .database => {
+                        // AlterDatabaseOwner's CREATEDB check comes along.
+                        if (!self.createdbRight(s)) return self.denied("permission denied to change owner of database", .{});
+                        for (0..self.databaseSlots()) |row| {
+                            const view = self.databaseAt(row, self.session.database, s) orelse continue;
+                            if (view.object != index) continue;
+                            try self.databaseOwnerTo(slot, &view, new_owner, s);
+                            break;
+                        } else continue;
+                    },
                     else => continue,
                 }
                 s = self.routineSnapshot(slot, true);
@@ -22888,8 +23458,9 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .database_acl => {
-                        if (object_oid == CO.database_target) try self.grantDatabase(slot, &grant, &roles, true, s) else try self.grantLanguage(slot, &grant, object_oid, &roles, true, s);
+                        if (object_oid == CO.database_target) try self.grantDatabase(slot, &grant, 0, &roles, true, s) else try self.grantLanguage(slot, &grant, object_oid, &roles, true, s);
                     },
+                    .peer_database_acl => try self.grantDatabase(slot, &grant, object_oid, &roles, true, s),
                     .large_object_acl => {
                         var lo_grant = grant;
                         lo_grant.privileges = CO.large_object_privileges;
@@ -23304,7 +23875,7 @@ pub fn Database(comptime config: Config) type {
                         count += 1;
                     }
                 }
-                const implied: []const u32 = if (current == CO.bootstrap_role) &.{CO.role_pg_database_owner} else if (current == CO.role_pg_monitor) &CO.monitor_members else &.{};
+                const implied: []const u32 = if (current == self.catalog_objects.databaseOwner(snap)) &.{CO.role_pg_database_owner} else if (current == CO.role_pg_monitor) &CO.monitor_members else &.{};
                 for (implied) |group| if (count < roles.len and std.mem.indexOfScalar(u32, roles[0..count], group) == null) {
                     roles[count] = group;
                     count += 1;
@@ -23348,7 +23919,7 @@ pub fn Database(comptime config: Config) type {
         /// initdb ACL, and the owner's default position.
         fn aclDefaults(kind: CO.Kind, object_oid: u32) struct { public: u32, public_position: u32, owner_position: u32 } {
             if (kind == .type_acl) return .{ .public = CO.priv_usage, .public_position = 1, .owner_position = 2 };
-            if (kind == .database_acl) return .{ .public = if (object_oid == CO.database_target) CO.priv_temporary | CO.priv_connect else CO.priv_usage, .public_position = 1, .owner_position = 2 };
+            if (kind == .database_acl or kind == .peer_database_acl) return .{ .public = if (kind == .peer_database_acl or object_oid == CO.database_target) CO.priv_temporary | CO.priv_connect else CO.priv_usage, .public_position = 1, .owner_position = 2 };
             if (kind == .schema_acl and object_oid == CO.public_namespace) return .{ .public = CO.priv_usage, .public_position = 2, .owner_position = 1 };
             return .{ .public = 0, .public_position = 0, .owner_position = 1 };
         }
@@ -23509,7 +24080,7 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, toast_schema, user_type: usize, database, language: u32,
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, toast_schema, user_type: usize, database: u32, language: u32,
             /// A system catalog or view: a superuser's grant keeps no ACL
             /// (its rows are built-in), as pg_dump's non-initial privileges.
             system_relation };
@@ -23536,8 +24107,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .domain, .type_name => targets[index] = .{ .user_type = try self.grantTypeTarget(source, name, grant.object == .domain, latest) },
                 .database => {
-                    try self.grantDatabaseTarget(source, name);
-                    targets[index] = .database;
+                    targets[index] = .{ .database = try self.grantDatabaseTarget(source, name, latest) };
                 },
                 .language => {
                     if (name.has_schema) return error.Syntax;
@@ -23603,7 +24173,7 @@ pub fn Database(comptime config: Config) type {
                     .public_schema => try self.grantSchema(slot, grant, CO.public_namespace, CO.role_pg_database_owner, "public", grantees, revoke, snap),
                     .toast_schema => try self.grantSchema(slot, grant, catalog_module.toast_namespace, CO.bootstrap_role, "pg_toast", grantees, revoke, snap),
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
-                    .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
+                    .database => |oid| try self.grantDatabase(slot, grant, oid, grantees, revoke, snap),
                     .language => |oid| try self.grantLanguage(slot, grant, oid, grantees, revoke, snap),
                     .system_relation => {},
                     }
@@ -23919,37 +24489,96 @@ pub fn Database(comptime config: Config) type {
             try self.storeAcl(slot, &acl, .schema_acl, namespace, owner, snap, latest);
         }
 
-        /// A database named by GRANT ON DATABASE: the one this store holds
-        /// (the session's database); another database of the cluster lives
-        /// in another store (0A000), an unknown name is 3D000.
-        fn grantDatabaseTarget(self: *Self, source: []const u8, name: CO.Qualified) Error!void {
+        /// The database a GRANT ON DATABASE names (3D000 for an unknown
+        /// name): its OID, or 0 for the one this store holds.
+        fn grantDatabaseTarget(self: *Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
             if (name.has_schema) return error.Syntax;
             const wanted = objectName(source, name.name);
-            if (types.same(wanted.slice(), self.session.database)) return;
-            if (self.catalog.databases) |provider| {
-                for (0..provider.capacity) |index| {
-                    const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
-                    if (!entry.current and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
-                }
-            }
-            return error.DatabaseNotFound;
+            if (types.same(wanted.slice(), self.session.database)) return 0;
+            const database = self.databaseNamed(wanted.slice(), snap) orelse return self.noDatabase(wanted.slice());
+            if (database.current) return 0;
+            if (self.catalog.databases.?.peer == null) return error.UnsupportedStatement;
+            return database.oid;
         }
 
-        /// ExecGrant_Database: CREATE, TEMPORARY and CONNECT on the current
-        /// database (pg_database.datacl; acldefault =Tc/owner,
-        /// owner=CTc/owner).
-        fn grantDatabase(self: *Self, slot: u16, grant: *const CO.Grant, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+        fn noDatabase(self: *Self, name: []const u8) Error {
+            return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
+        }
+
+        /// A pg_database row as this statement sees it: what the embedding
+        /// lists, with the attributes ALTER DATABASE stored over it.
+        const DatabaseView = struct {
+            oid: u32,
+            name: []const u8,
+            current: bool,
+            owner: u32,
+            is_template: bool,
+            allow_connections: bool,
+            connection_limit: i32 = -1,
+            tablespace: u32 = default_tablespace_oid,
+            /// Sessions in it other than this database's own.
+            clients: u32 = 0,
+            /// Its `.database` object, if any.
+            object: ?usize = null,
+        };
+
+        fn databaseSlots(self: *const Self) usize {
+            return if (self.catalog.databases) |provider| provider.capacity else 1;
+        }
+
+        fn databaseAt(self: *const Self, index: usize, session_database: []const u8, snap: Snapshot) ?DatabaseView {
+            var view: DatabaseView = if (self.catalog.databases) |provider| blk: {
+                const entry = catalog_module.databaseEntry(provider, index, session_database) orelse return null;
+                break :blk .{ .oid = entry.row.oid, .name = entry.name, .current = entry.current, .owner = entry.row.owner,
+                    .is_template = entry.row.is_template, .allow_connections = entry.row.allow_connections, .clients = entry.row.clients };
+            } else .{ .oid = 5, .name = session_database, .current = true, .owner = CO.default_database_owner, .is_template = false, .allow_connections = true };
+            if (!self.catalog_objects.database_rows) return view;
+            const at = self.catalog_objects.byOid(.database, view.oid, snap) orelse return view;
+            const o = &self.catalog_objects.items[at];
+            view.object = at;
+            view.owner = o.owner;
+            if (o.name.len != 0) view.name = o.name.slice();
+            view.is_template = o.flags & CO.database_is_template != 0;
+            view.allow_connections = o.flags & CO.database_allow_connections != 0;
+            view.connection_limit = @bitCast(o.grant_flags);
+            if (o.grantee != 0) view.tablespace = o.grantee;
+            return view;
+        }
+
+        fn databaseNamed(self: *const Self, name: []const u8, snap: Snapshot) ?DatabaseView {
+            for (0..self.databaseSlots()) |index| {
+                const view = self.databaseAt(index, self.session.database, snap) orelse continue;
+                if (types.same(view.name, name)) return view;
+            }
+            return null;
+        }
+
+        /// ExecGrant_Database: CREATE, TEMPORARY and CONNECT on database
+        /// `oid` (0: the current one; pg_database.datacl, acldefault
+        /// =Tc/owner, owner=CTc/owner).
+        fn grantDatabase(self: *Self, slot: u16, grant: *const CO.Grant, oid: u32, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
-            try self.aclWait(slot, &.{.database_acl}, CO.database_target, snap);
+            const kind: CO.Kind = if (oid == 0) .database_acl else .peer_database_acl;
+            const acl_target = if (oid == 0) CO.database_target else oid;
+            var name: []const u8 = self.session.database;
+            var owner = self.catalog_objects.databaseOwner(latest);
+            if (oid != 0) for (0..self.databaseSlots()) |index| {
+                const view = self.databaseAt(index, self.session.database, latest) orelse continue;
+                if (view.oid == oid) {
+                    name = view.name;
+                    owner = view.owner;
+                }
+            };
+            try self.aclWait(slot, &.{kind}, acl_target, snap);
             const privileges: u32 = if (grant.all_privileges) CO.database_privileges else grant.privileges;
             const scratch = &self.privilege_scratch;
             var acl: AclRules.Acl = .{ .items = &scratch.work };
-            try self.loadAcl(&acl, .database_acl, CO.database_target, CO.database_owner, latest);
+            try self.loadAcl(&acl, kind, acl_target, owner, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, "database", self.session.database, null, latest);
-            try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, owner, &before, 0, "database", name, null, latest);
+            try self.storeAcl(slot, &acl, kind, acl_target, owner, snap, latest);
         }
 
         /// A language name: sql and plpgsql (trusted; GRANT and REVOKE take
@@ -23990,7 +24619,7 @@ pub fn Database(comptime config: Config) type {
 
         /// The privileges `role` holds on the current database.
         fn databasePrivileges(self: *const Self, role: u32, snap: Snapshot) u32 {
-            return self.catalog_objects.objectPrivilegeMask(.database_acl, CO.database_target, CO.database_owner, role, CO.priv_temporary | CO.priv_connect, snap);
+            return self.catalog_objects.objectPrivilegeMask(.database_acl, CO.database_target, self.catalog_objects.databaseOwner(snap), role, CO.priv_temporary | CO.priv_connect, snap);
         }
 
         /// ExecGrant_Type: USAGE on a domain, enum or composite type.
@@ -25637,6 +26266,10 @@ pub fn Database(comptime config: Config) type {
                 return self.denied("must be owner of tablespace {s}", .{name.slice()});
             if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
             if (self.catalog_objects.pendingReference(o.oid, snap)) |other| return self.objectPark(slot, other);
+            for (0..self.databaseSlots()) |row| {
+                const view = self.databaseAt(row, self.session.database, snap) orelse continue;
+                if (view.tablespace == o.oid) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("tablespace \"{s}\" is not empty", .{name.slice()}).raise();
+            }
             try self.reserveWrites(slot, 1);
             self.objectDelete(slot, index, snap);
         }
@@ -28294,30 +28927,16 @@ pub fn Database(comptime config: Config) type {
         const database_privilege_names = [_][]const u8{ "CREATE", "TEMPORARY", "TEMP", "CONNECT" };
         const database_privilege_bits = [_]u32{ CO.priv_create, CO.priv_temporary, CO.priv_temporary, CO.priv_connect };
 
-        const InquiryDatabase = struct { current: bool, owner: u32 };
-
-        /// The database a has_database_privilege argument names: the
-        /// session's (whose ACL this store holds) or another one pg_database
-        /// lists; 3D000 for an unknown name, NULL for an unknown OID.
-        fn inquiryDatabase(self: *Self, subject: value_module.PrivilegeSubject) Error!?InquiryDatabase {
-            const current_name = self.session.database;
+        /// The database a has_database_privilege argument names; 3D000 for
+        /// an unknown name, NULL for an unknown OID.
+        fn inquiryDatabase(self: *Self, subject: value_module.PrivilegeSubject, snap: Snapshot) Error!?DatabaseView {
             switch (subject) {
                 .none => return null,
-                .name => |name| {
-                    if (types.same(name, current_name)) return .{ .current = true, .owner = CO.database_owner };
-                    const provider = self.catalog.databases orelse return error.DatabaseNotFound;
-                    for (0..provider.capacity) |index| {
-                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
-                        if (!entry.current and types.same(entry.name, name)) return .{ .current = false, .owner = entry.row.owner };
-                    }
-                    return error.DatabaseNotFound;
-                },
+                .name => |name| return self.databaseNamed(name, snap) orelse self.noDatabase(name),
                 .oid => |value| {
-                    const provider = self.catalog.databases orelse return null;
-                    for (0..provider.capacity) |index| {
-                        const entry = catalog_module.databaseEntry(provider, index, current_name) orelse continue;
-                        if (entry.row.oid != value) continue;
-                        return .{ .current = entry.current, .owner = if (entry.current) CO.database_owner else entry.row.owner };
+                    for (0..self.databaseSlots()) |index| {
+                        const view = self.databaseAt(index, self.session.database, snap) orelse continue;
+                        if (view.oid == value) return view;
                     }
                     return null;
                 },
@@ -28963,13 +29582,11 @@ pub fn Database(comptime config: Config) type {
                 },
                 .database => {
                     const mode = try self.privilegeTextReported(request.privileges, &database_privilege_names, &database_privilege_bits, false);
-                    const found = (try self.inquiryDatabase(request.object)) orelse return null;
-                    if (found.current) return privilegeGranted(mode, self.databasePrivileges(role, snap),
-                        self.objectOptions(.database_acl, CO.database_target, CO.database_owner, role, snap));
-                    // Another store's database: its acldefault (its ACL
-                    // lives with it).
-                    const owner_rights = superuser or self.catalog_objects.memberOf(role, found.owner, true, snap);
-                    return privilegeGranted(mode, if (owner_rights) CO.database_privileges else CO.priv_temporary | CO.priv_connect, if (owner_rights) CO.database_privileges else 0);
+                    const found = (try self.inquiryDatabase(request.object, snap)) orelse return null;
+                    const kind: CO.Kind = if (found.current) .database_acl else .peer_database_acl;
+                    const acl_target = if (found.current) CO.database_target else found.oid;
+                    return privilegeGranted(mode, self.catalog_objects.objectPrivilegeMask(kind, acl_target, found.owner, role, CO.priv_temporary | CO.priv_connect, snap),
+                        self.objectOptions(kind, acl_target, found.owner, role, snap));
                 },
                 .function, .language, .foreign_data_wrapper, .server, .tablespace, .parameter, .large_object => return self.otherPrivilegeInquiry(request, role, superuser, snap),
                 .role => {
@@ -29189,7 +29806,16 @@ pub fn Database(comptime config: Config) type {
         fn singleNamed(self: *const Self, class: u32, oid: u32, snap: Snapshot) ?[]const u8 {
             switch (class) {
                 2612 => return if (oid == CO.language_internal or oid == c_language_oid or oid == CO.language_sql or oid == CO.language_plpgsql or self.catalog_objects.byOid(.language, oid, snap) != null) self.languageLabel(oid, snap) else null,
-                1262 => return if (oid == self.currentDatabaseOid()) self.session.database else null,
+                1262 => {
+                    if (oid == self.currentDatabaseOid()) return self.session.database;
+                    for (0..self.databaseSlots()) |index| {
+                        const view = self.databaseAt(index, self.session.database, snap) orelse continue;
+                        // A stored name, or the embedding's own row: both
+                        // outlive the statement.
+                        if (view.oid == oid) return view.name;
+                    }
+                    return null;
+                },
                 1213 => return if (oid == catalog_module.default_tablespace) "pg_default" else if (oid == catalog_module.global_tablespace) "pg_global" else null,
                 2601 => for (catalog_module.access_methods) |am| if (am.oid == oid) return am.name,
                 else => {},
@@ -29201,7 +29827,7 @@ pub fn Database(comptime config: Config) type {
         fn singleOid(self: *const Self, class: u32, name: []const u8, snap: Snapshot) ?u32 {
             return switch (class) {
                 2612 => self.languageNamed(name, snap),
-                1262 => if (std.mem.eql(u8, name, self.session.database)) self.currentDatabaseOid() else null,
+                1262 => if (std.mem.eql(u8, name, self.session.database)) self.currentDatabaseOid() else if (self.databaseNamed(name, snap)) |database| database.oid else null,
                 1213 => if (std.mem.eql(u8, name, "pg_default")) @intCast(catalog_module.default_tablespace) else if (std.mem.eql(u8, name, "pg_global")) @intCast(catalog_module.global_tablespace) else null,
                 2601 => if (self.accessMethodNamed(name, snap)) |found| found.oid else null,
                 else => self.namedObject(.subscription, name, snap),
@@ -36375,10 +37001,8 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_database) {
                 const provider = self.catalog.databases orelse return error.TableNotFound;
                 for (0..provider.capacity) |index| {
-                    // The current database's ACL lives in this store
-                    // (privileges lane); another store's is not visible here.
-                    const entry = catalog_module.databaseEntry(provider, index, session_values.database) orelse continue;
-                    try self.databaseRow(entry.row, entry.name, entry.current, snapshot, sink);
+                    const database = self.databaseAt(index, session_values.database, snapshot) orelse continue;
+                    try self.databaseRow(&database, snapshot, sink);
                 }
                 return true;
             }
@@ -36387,14 +37011,17 @@ pub fn Database(comptime config: Config) type {
 
         /// One pg_database row (its own frame: the ACL cell and the row's
         /// cells stay off the catalog-row path's stack).
-        noinline fn databaseRow(self: *const Self, entry: catalog_module.DatabaseCatalogRow, name: []const u8, current: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
-            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot, sink.valueBytes()) else Cell.null_value;
-            // The engine uses UTF-8, bytewise ordering and the default tablespace.
+        noinline fn databaseRow(self: *const Self, entry: *const DatabaseView, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const acl = if (entry.current)
+                try self.aclCell(.database_acl, CO.database_target, entry.owner, snapshot, sink.valueBytes())
+            else
+                try self.aclCell(.peer_database_acl, entry.oid, entry.owner, snapshot, sink.valueBytes());
+            // The engine uses UTF-8 and bytewise ordering.
             // Rows do not have PostgreSQL physical transaction freeze horizons.
             try sink.add(&.{
-                intCell(entry.oid), try objectTextCell(name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
+                intCell(entry.oid), try objectTextCell(entry.name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
                 .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
-                intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
+                intCell(entry.connection_limit), intCell(0), intCell(0), intCell(entry.tablespace),
                 nameCell("C"), nameCell("C"), .null_value, .null_value,
                 .null_value, .null_value, acl,
             });
@@ -50836,7 +51463,7 @@ pub fn Database(comptime config: Config) type {
                                 // to rebuild otherwise.
                                 if (reindexCatalog(source, item, spec.reindex == .index)) |name| {
                                     if (spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
-                                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, self.catalog_objects.databaseOwner(snap), true, snap))
                                         return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (spec.reindex == .index) "index" else "table", name.slice() }).raise();
                                     self.outcome = .{ .command = tag, .noop = true };
                                     return;
@@ -50933,7 +51560,7 @@ pub fn Database(comptime config: Config) type {
                                 if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
                             }
                             if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
-                            if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                            if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, self.catalog_objects.databaseOwner(snap), true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
                             if (spec.reindex == .database) try self.rebuildIndexesIn(slot, null, spec.concurrently, snap);
                             if (!spec.concurrently and spec.reindex == .database) try self.reindexInvalidIn(slot, null, snap);
@@ -51349,7 +51976,7 @@ pub fn Database(comptime config: Config) type {
         /// vacuum_is_permitted_for_relation (PostgreSQL 17+): the database
         /// owner, a superuser or MAINTAIN on the relation.
         fn maintainPermitted(self: *const Self, role: u32, table: *const S.Table, snap: Snapshot) bool {
-            return self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
+            return self.catalog_objects.memberOf(role, self.catalog_objects.databaseOwner(snap), true, snap) or
                 self.catalog_objects.superuser(role, snap) or
                 self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
         }
@@ -53045,8 +53672,9 @@ pub fn Database(comptime config: Config) type {
                     // Every database lives in pg_default here.
                     const provider = self.catalog.databases orelse return .{ .null_value = true };
                     if (x < 0 or @as(u64, @intCast(x)) >= provider.capacity) return .{ .null_value = true };
-                    const entry = catalog_module.databaseEntry(provider, @intCast(x), a) orelse return .{ .integer = -1 };
-                    return .{ .integer = entry.row.oid };
+                    const entry = self.databaseAt(@intCast(x), a, .{ .csn = self.csn }) orelse return .{ .integer = -1 };
+                    if (entry.tablespace != catalog_module.default_tablespace) return .{ .integer = -1 };
+                    return .{ .integer = entry.oid };
                 },
                 .builtin_execute => {
                     // has_function_privilege's rule for a built-in row.
@@ -54480,6 +55108,11 @@ pub fn Database(comptime config: Config) type {
             // would fire.
             tx.fk_replica = self.replicationReplica();
             if (routineExplainText(text)) return self.routineExplain(slot, frame, text, snap, capture, read_only, staging, portal);
+            // PreventInTransactionBlock comes before every other check.
+            if (ddlLead(text)) if (P.parseDatabaseCommand(text, .{ .dialect = self.dialect }) catch null) |command| return switch (command) {
+                .create => self.databaseOutsideCluster("CREATE DATABASE"),
+                .drop => self.databaseOutsideCluster("DROP DATABASE"),
+            };
             var parsed = try P.parseWithOptions(text, self.workspace.pool(), .{ .literal_limit = self.literalLimit() });
             // SET [LOCAL] runs in a volatile routine (the routine's own SET
             // clauses restore at exit); other transaction control is 0A000.
@@ -63378,8 +64011,22 @@ pub fn Database(comptime config: Config) type {
             var lines: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .database_acl or !O.visible(o, snap) or o.target != CO.database_target or (o.grantee != oid and o.owner != oid)) continue;
+                if (self.catalog_objects.databaseOwner(snap) == oid) break;
                 self.dependentLine(&lines, "privileges for database {s}", .{self.session.database});
                 break;
+            }
+            for (0..self.databaseSlots()) |index| {
+                const view = self.databaseAt(index, self.session.database, snap) orelse continue;
+                if (view.owner == oid) {
+                    self.dependentLine(&lines, "owner of database {s}", .{view.name});
+                    continue;
+                }
+                if (view.current) continue;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .peer_database_acl or o.target != view.oid or !O.visible(o, snap) or (o.grantee != oid and o.owner != oid)) continue;
+                    self.dependentLine(&lines, "privileges for database {s}", .{view.name});
+                    break;
+                }
             }
             // The rest in creation (OID) order, as pg_shdepend holds them
             // (round 3 ddl: routines, sequences, range types and default
@@ -63409,7 +64056,8 @@ pub fn Database(comptime config: Config) type {
                         .policy => if (std.mem.indexOfScalar(u32, o.roleList(), oid) != null) o.oid else null,
                         .member => if (o.owner == oid and o.grantee != oid and o.target != oid) 0 else null,
                         .default_acl => if (o.oid >= change_log.first_oid and o.grantee == oid and o.target == oid) o.oid else null,
-                        .domain, .enum_type, .composite_type, .range_type, .base_type, .fdw, .server, .publication, .subscription, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
+                        .domain, .enum_type, .composite_type, .range_type, .base_type, .fdw, .server, .publication, .subscription, .statistics, .collation, .event_trigger, .tablespace, .extension => if (o.owner == oid) o.oid else null,
+                        .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator => if (o.owner == oid) o.oid else null,
                         .large_object => if (o.owner == oid) o.oid else null,
                         .user_mapping => if (o.grantee == oid) o.oid else null,
                         else => null,
@@ -63420,6 +64068,12 @@ pub fn Database(comptime config: Config) type {
                 last = chosen.key();
                 self.roleDependentLine(&lines, chosen, oid, snap);
             }
+            // storeObjectDescription's REMOTE_OBJECT.
+            for (0..self.databaseSlots()) |index| if (self.databasePeer(index)) |peer| {
+                const count = peer.roleReferences(oid);
+                const view = self.databaseAt(index, self.session.database, snap) orelse continue;
+                if (count != 0) self.dependentLine(&lines, "{d} object{s} in database {s}", .{ count, if (count == 1) "" else "s", view.name });
+            };
             return builder.raise();
         }
 
@@ -63489,6 +64143,9 @@ pub fn Database(comptime config: Config) type {
                         .large_object => self.dependentLine(lines, "owner of large object {d}", .{o.oid}),
                         .event_trigger => self.dependentLine(lines, "owner of event trigger {s}", .{o.name.slice()}),
                         .tablespace => self.dependentLine(lines, "owner of tablespace {s}", .{o.name.slice()}),
+                        .extension => self.dependentLine(lines, "owner of extension {s}", .{o.name.slice()}),
+                        .operator => self.dependentLine(lines, "owner of operator {s}", .{o.name.slice()}),
+                        .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => self.dependentLine(lines, "owner of {s} {s}", .{ CO.ddlNoun(o.kind), o.name.slice() }),
                         .user_mapping => {
                             var described: [3 * config.name_bytes + 64]u8 = undefined;
                             self.dependentLine(lines, "owner of {s}", .{self.mappingDescription(o, snap, &described)});
@@ -66287,6 +66944,7 @@ pub fn Database(comptime config: Config) type {
         /// session's database, else PostgreSQL's `postgres` (5).
         fn currentDatabaseOid(self: *const Self) u32 {
             const provider = self.catalog.databases orelse return 5;
+            if (provider.oid != 0) return provider.oid;
             for (0..provider.capacity) |index| {
                 const entry = catalog_module.databaseEntry(provider, index, self.session.database) orelse continue;
                 if (entry.current) return entry.row.oid;

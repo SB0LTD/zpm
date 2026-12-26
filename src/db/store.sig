@@ -965,6 +965,10 @@ pub fn Store(comptime Raw: type) type {
         /// role's CONNECTION LIMIT; without it a role with a positive limit
         /// cannot log in (nothing could enforce it).
         role_sessions: ?*const fn (store: *const Self, role: u32) usize = null,
+        /// Live sessions of this store's database, excluding the one being
+        /// bound (CountDBConnections), for the database's CONNECTION LIMIT.
+        database_sessions: ?*const fn (store: *const Self) usize = null,
+        cluster: ?Cluster = null,
         /// The operating system's cryptographic random source (B11 wave 7,
         /// functions lane: gen_random_uuid, uuidv7, pgcrypto's random
         /// functions and random()'s first seed): fills every byte and
@@ -1059,6 +1063,166 @@ pub fn Store(comptime Raw: type) type {
             return self.commitAs(slot, result, null);
         }
 
+        /// A cluster's other stores, by the registry's index: they keep the
+        /// same roles, database attributes and other shared objects, and a
+        /// commit that changes them reaches every one (commitShared). Null
+        /// for a server with one database.
+        pub const Cluster = struct {
+            context: ?*const anyopaque = null,
+            capacity: usize,
+            at: *const fn (?*const anyopaque, usize) ?*Self,
+            /// After such a commit is published everywhere: the embedding
+            /// reads the databases' names again.
+            changed: ?*const fn (?*const anyopaque) void = null,
+        };
+        pub const cluster_limit = 16;
+        const has_shared = @hasDecl(Raw, "mirrorShared");
+
+        fn clusterPeer(self: *const Self, index: usize) ?*Self {
+            const cluster = self.cluster orelse return null;
+            if (index >= @min(cluster.capacity, cluster_limit)) return null;
+            const peer = cluster.at(cluster.context, index) orelse return null;
+            return if (peer == self) null else peer;
+        }
+
+        /// Commits transaction `slot`, which changed shared objects: this
+        /// store's record is the commit point, the others' follow it. Every
+        /// record is encoded before the first is written, and each carries
+        /// the new version, so a store a crash left behind is brought up to
+        /// date from the newest one when the cluster opens (syncCluster).
+        /// While any store's last write is in doubt nothing shared changes:
+        /// two stores can never hold different changes of one version.
+        fn commitShared(self: *Self, slot: u16) !void {
+            if (comptime !has_shared) unreachable;
+            const db = &self.database;
+            var peers: [cluster_limit]?*Self = @splat(null);
+            var slots: [cluster_limit]u16 = undefined;
+            var payloads: [cluster_limit][]const u8 = undefined;
+            var opened: usize = 0;
+            var version = db.sharedVersion();
+            blk: {
+                errdefer {
+                    for (peers[0..opened], slots[0..opened]) |held, peer_slot| if (held) |peer| peer.database.abort(peer_slot);
+                    db.abort(slot);
+                }
+                for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                    try peer.storageReady();
+                    if (peer.staged_len != 0) try peer.settleStaged();
+                    version = @max(version, peer.database.sharedVersion());
+                };
+                try db.stampShared(slot, version + 1);
+                for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                    slots[opened] = try peer.database.mirrorShared(db, slot);
+                    peers[opened] = peer;
+                    opened += 1;
+                    if (peer.commit_fn != null) payloads[opened - 1] = try peer.database.prepareCommit(slots[opened - 1], peer.encode_buffer);
+                };
+                const persist = self.commit_fn orelse break :blk;
+                const payload = try db.prepareCommit(slot, self.encode_buffer);
+                persist(self.commit_ctx, payload) catch |err| {
+                    self.storage_failed = true;
+                    return err;
+                };
+            }
+            db.publishCommit(slot);
+            for (peers[0..opened], slots[0..opened], payloads[0..opened]) |held, peer_slot, payload| {
+                const peer = held.?;
+                if (peer.commit_fn) |persist| persist(peer.commit_ctx, payload) catch {
+                    // Committed all the same: this database takes no more
+                    // writes until it is opened again and synchronized.
+                    peer.database.abort(peer_slot);
+                    peer.storage_failed = true;
+                    continue;
+                };
+                peer.database.publishCommit(peer_slot);
+            }
+            if (self.cluster) |cluster| if (cluster.changed) |changed| changed(cluster.context);
+        }
+
+        /// Makes this store's shared objects those of `source`, durably.
+        /// The cluster has not published this store yet, or is opening.
+        pub fn adoptShared(self: *Self, source: *Self) !void {
+            if (comptime !has_shared) return;
+            try self.storageReady();
+            const slot = try self.database.mirrorShared(&source.database, null);
+            if (self.database.readOnly(slot)) return self.database.publishCommit(slot);
+            if (self.commit_fn) |persist| {
+                const payload = self.database.prepareCommit(slot, self.encode_buffer) catch |err| {
+                    self.database.abort(slot);
+                    return err;
+                };
+                persist(self.commit_ctx, payload) catch |err| {
+                    self.database.abort(slot);
+                    self.storage_failed = true;
+                    return err;
+                };
+            }
+            self.database.publishCommit(slot);
+        }
+
+        /// Opening a cluster, before any session: brings every store to the
+        /// newest version of the shared objects. Stores written before
+        /// databases shared them join when one of them covers the others;
+        /// false when their roles differ, and nothing changed: the
+        /// embedding then keeps each store to itself (cluster and the
+        /// catalog provider's peer stay null).
+        pub fn syncCluster(self: *Self) !bool {
+            if (comptime !has_shared) return false;
+            var newest = self;
+            for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                if (peer.database.sharedVersion() > newest.database.sharedVersion()) newest = peer;
+            };
+            if (newest.database.sharedVersion() != 0) {
+                if (self.database.sharedVersion() < newest.database.sharedVersion()) try self.adoptShared(newest);
+                for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                    if (peer.database.sharedVersion() < newest.database.sharedVersion()) try peer.adoptShared(newest);
+                };
+                return true;
+            }
+            var any = self.database.sharedObjects();
+            for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                any = any or peer.database.sharedObjects();
+                if (!newest.database.sharedCovers(&peer.database)) newest = peer;
+            };
+            if (!any) return true;
+            if (newest != self and !newest.database.sharedCovers(&self.database)) return false;
+            for (0..cluster_limit) |index| if (self.clusterPeer(index)) |peer| {
+                if (peer != newest and !newest.database.sharedCovers(&peer.database)) return false;
+            };
+            try newest.storageReady();
+            const slot = try newest.database.beginInternal();
+            {
+                errdefer newest.database.abort(slot);
+                for (0..cluster_limit) |index| if (newest.clusterPeer(index)) |peer| try newest.database.adoptDatabaseAcl(slot, &peer.database);
+            }
+            try newest.commitShared(slot);
+            return true;
+        }
+
+        /// CREATE DATABASE, before the embedding lists database `oid`.
+        pub fn storeDatabaseAttributes(self: *Self, oid: u32, attributes: *const Raw.DatabaseAttributes) !void {
+            try self.storageReady();
+            const slot = try self.database.beginInternal();
+            {
+                errdefer self.database.abort(slot);
+                try self.database.insertDatabaseAttributes(slot, oid, attributes);
+            }
+            try self.commitShared(slot);
+        }
+
+        /// After DROP DATABASE and when a cluster opens: what is kept about
+        /// databases that are gone goes.
+        pub fn forgetDatabases(self: *Self, context: ?*const anyopaque, live: *const fn (?*const anyopaque, u32) bool) !void {
+            try self.storageReady();
+            const slot = try self.database.beginInternal();
+            const any = self.database.forgetDatabases(slot, context, live) catch |err| {
+                self.database.abort(slot);
+                return err;
+            };
+            if (!any) return self.database.publishCommit(slot);
+            try self.commitShared(slot);
+        }
+
         /// `stager`: the connection whose statement or COMMIT ends here, when
         /// that is the last work of its protocol frame (implicit statement,
         /// COMMIT, Sync, COPY end); it may then be staged (group commit).
@@ -1095,6 +1259,7 @@ pub fn Store(comptime Raw: type) type {
                 db.abort(slot);
                 return err;
             };
+            if (comptime has_shared) if (db.sharedChanged(slot) and (self.cluster != null or db.sharedVersion() != 0)) return self.commitShared(slot);
             if (self.commit_fn) |persist| {
                 if (self.encode_buffer.len == 0) {
                     db.abort(slot);
@@ -1246,6 +1411,8 @@ pub fn Store(comptime Raw: type) type {
             // PostgreSQL checks temporary objects first (0A000, B11 wave 5).
             if (comptime @hasDecl(Raw, "touchedTemporaryObjects")) if (self.database.touchedTemporaryObjects(slot)) return error.UnsupportedStatement;
             if (self.prepared_limit == 0 or self.prepare_fn == null) return error.ObjectNotInPrerequisiteState;
+            // Its shared changes would have to be prepared in every store.
+            if (comptime has_shared) if (self.cluster != null and self.database.sharedChanged(slot)) return error.UnsupportedStatement;
             const index = try self.freePrepared(&gid);
             if (self.prepared_check) |check| try check(self, &gid, .prepare);
             if (self.preparedCount() >= self.prepared_limit or self.preparedCount() + 1 >= prepared_capacity) return error.TransactionCapacity;
@@ -1585,6 +1752,16 @@ pub fn Store(comptime Raw: type) type {
                 // CONNECT on the database (checked after authentication, as
                 // PostgreSQL's CheckMyDatabase).
                 if (comptime @hasDecl(Raw, "connectAllowed")) {
+                    if (comptime has_shared) if (self.store.database.databaseAttributes(self.store.database_oid)) |attributes| {
+                        // CheckMyDatabase's order: datallowconn for every
+                        // role, CONNECT, datconnlimit but for superusers.
+                        if (!attributes.allow_connections) return error.DatabaseConnectionsDisabled;
+                        if (!self.store.database.connectAllowed(login.oid)) return error.InsufficientPrivilege;
+                        if (attributes.connection_limit >= 0 and !login.superuser) {
+                            const count = self.store.database_sessions orelse return error.TooManyConnectionsForDatabase;
+                            if (count(self.store) >= attributes.connection_limit) return error.TooManyConnectionsForDatabase;
+                        }
+                    };
                     if (!self.store.database.connectAllowed(login.oid)) return error.InsufficientPrivilege;
                 }
                 self.engine_session.session_role = login.oid;

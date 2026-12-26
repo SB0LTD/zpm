@@ -275,6 +275,17 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// text (`name=value` entries). Only in-place tablespaces: a RAM
     /// database keeps no relation files, so placement changes nothing.
     tablespace = 160,
+    /// A database's attributes once CREATE DATABASE's options or ALTER
+    /// DATABASE changed them (pg_database): its OID, owner, name (empty: as
+    /// created), datistemplate / datallowconn, datconnlimit and, in
+    /// `grantee`, dattablespace. `sub` is 1 in the database's own store.
+    database = 183,
+    /// The version of a cluster's shared objects this store holds, a
+    /// little-endian u64 in text (Database.mirrorShared).
+    shared_version = 184,
+    /// A grant on another database of the cluster (its OID in target); its
+    /// own store holds the same row as `.database_acl` of database_target.
+    peer_database_acl = 185,
     // Near lane (round 14): kind 161.
     /// A user access method (pg_am row; CREATE ACCESS METHOD): oid, name,
     /// amtype ('t' table, 'i' index) in `flags`, the handler function in
@@ -460,8 +471,31 @@ pub const last_lane_kind: u8 = @intFromEnum(Kind.default_acl);
 /// The target of database grant rows: the database this store holds (the
 /// SQL layer has no OID of its own for it; pg_database's provider does).
 pub const database_target: u32 = 1;
-/// Every database belongs to the bootstrap superuser (pg_database.datdba).
-pub const database_owner: u32 = bootstrap_role;
+/// Who a database belongs to until ALTER DATABASE ... OWNER TO (or CREATE
+/// DATABASE ... OWNER) writes its `.database` row: the bootstrap superuser.
+pub const default_database_owner: u32 = bootstrap_role;
+/// Attributes of a `.database` row (pg_database.datistemplate, datallowconn).
+pub const database_is_template: u32 = 1;
+pub const database_allow_connections: u32 = 2;
+/// A `.database` row's `sub` in the store that holds that very database.
+pub const database_own: i32 = 1;
+
+/// Kinds every database of a cluster keeps the same copy of (PostgreSQL's
+/// shared catalogs). Database.mirrorShared makes the copies agree.
+pub fn sharedKind(kind: Kind) bool {
+    return switch (kind) {
+        .role, .member, .role_settings, .tablespace, .database, .peer_database_acl, .shared_version => true,
+        else => false,
+    };
+}
+
+/// Whether this object is shared: sharedKind, this database's own ACL (the
+/// others hold it as `.peer_database_acl`) or a comment on a role.
+pub fn sharedObject(o: anytype) bool {
+    if (o.kind == .database_acl) return o.target == database_target;
+    if (o.kind == .comment) return o.grantee == class_authid;
+    return sharedKind(o.kind);
+}
 /// pg_language OIDs: the trusted languages carry USAGE grants in
 /// database_acl rows keyed by their OID (lanacl); internal is untrusted.
 pub const language_internal: u32 = 12;
@@ -480,7 +514,7 @@ pub fn sharedAclPrivileges(target: u32) u32 {
 /// is 0 for a grant issued by the object owner (`owner` holds the owner) and
 /// the grantor's OID for a delegated grant (`owner` holds the grantor too).
 pub fn grantRow(kind: Kind) bool {
-    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl or kind == .database_acl;
+    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl or kind == .database_acl or kind == .peer_database_acl;
 }
 
 /// Marks the owner's own row (grantee = grantor = owner, sub 0) of a grant
@@ -992,7 +1026,7 @@ pub fn kindPrivileges(kind: Kind) u32 {
         .sequence_acl => sequence_privileges,
         .schema_acl => schema_privileges,
         .type_acl => type_privileges,
-        .database_acl => database_privileges,
+        .database_acl, .peer_database_acl => database_privileges,
         else => 0,
     };
 }
@@ -1280,6 +1314,35 @@ pub const Tablespace = struct {
 
 /// DROP TABLESPACE [IF EXISTS] name (one name, no CASCADE).
 pub const DropTablespace = struct { name: Ident = .{}, if_exists: bool = false };
+
+/// One item of ALTER DATABASE's createdb_opt_list, checked by the executor
+/// in list order (AlterDatabase).
+pub const DatabaseOption = struct {
+    /// The folded option name (`connection_limit` for CONNECTION LIMIT).
+    name: Ident = .{},
+    connection_limit: bool = false,
+    /// The value's source text; a string without its quotes. No value:
+    /// DEFAULT.
+    value: ?Ident = null,
+    string: ?lexer.Quoted = null,
+    integer: ?i64 = null,
+};
+pub const database_option_capacity: usize = 8;
+
+/// ALTER DATABASE name (AlterDatabaseStmt, AlterDatabaseSetStmt,
+/// AlterDatabaseRefreshCollStmt, RenameStmt, AlterOwnerStmt).
+pub const AlterDatabase = struct {
+    pub const Action = enum { options, rename, owner, tablespace, refresh_collation, setting };
+    name: Ident = .{},
+    action: Action = .options,
+    options: [database_option_capacity]DatabaseOption = @splat(.{}),
+    option_count: usize = 0,
+    /// RENAME TO and SET TABLESPACE.
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+    /// SET / RESET of a parameter, in ALTER ROLE's form (`defaults`).
+    setting: RoleSpec = .{},
+};
 
 /// Subscription flags (pg_subscription booleans and states).
 pub const subscription_enabled: u32 = 1;
@@ -1634,6 +1697,9 @@ pub const Statement = union(enum) {
     drop_fdw: Drop,
     create_tablespace: Tablespace,
     drop_tablespace: DropTablespace,
+    /// ALTER DATABASE (round 22, databases lane); CREATE and DROP DATABASE
+    /// belong to the server's cluster (Parser.parseDatabaseCommand).
+    alter_database: AlterDatabase,
     /// CREATE / DROP ACCESS METHOD (round 14, near lane).
     create_access_method: AccessMethod,
     drop_access_method: Drop,
@@ -1888,6 +1954,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         }
         if (dialect == .postgres and try p.take("server")) return .{ .alter_foreign = try p.alterForeign(.server) };
         if (dialect == .postgres and try p.take("subscription")) return .{ .alter_foreign = try p.alterForeign(.subscription) };
+        if (dialect == .postgres and try p.take("database")) return .{ .alter_database = try p.alterDatabase() };
         if (dialect == .postgres and try p.take("schema")) {
             const name = try p.ident();
             if (try p.take("rename")) {
@@ -3969,6 +4036,88 @@ const Parser = struct {
         return out;
     }
 
+    fn alterDatabase(self: *Parser) Error!AlterDatabase {
+        var out: AlterDatabase = .{ .name = try self.ident() };
+        if (try self.take("rename")) {
+            try self.expect("to");
+            out.action = .rename;
+            out.new_name = try self.ident();
+            try self.finish();
+            return out;
+        }
+        if (self.word("owner")) {
+            // OWNER TO role; OWNER as an option name is not ALTER's.
+            var probe = self.*;
+            try probe.advance();
+            if (try probe.take("to")) {
+                self.* = probe;
+                out.action = .owner;
+                out.owner = try self.grantee();
+                if (out.owner.kind == .public) return error.Syntax;
+                try self.finish();
+                return out;
+            }
+        }
+        if (try self.take("refresh")) {
+            try self.expect("collation");
+            try self.expect("version");
+            out.action = .refresh_collation;
+            try self.finish();
+            return out;
+        }
+        if (self.word("set") or self.word("reset")) {
+            const reset = self.word("reset");
+            try self.advance();
+            if (!reset and self.word("tablespace")) {
+                var probe = self.*;
+                try probe.advance();
+                if (!probe.symbol(.eq) and !probe.word("to")) {
+                    self.* = probe;
+                    out.action = .tablespace;
+                    out.new_name = try self.ident();
+                    try self.finish();
+                    return out;
+                }
+            }
+            out.action = .setting;
+            out.setting.defaults = try self.roleDefaults(&out.setting, reset);
+            return out;
+        }
+        _ = try self.take("with");
+        while (self.current.kind == .word or self.current.kind == .quoted_word) {
+            if (out.option_count == database_option_capacity) return error.ProgramLimitExceeded;
+            const option = &out.options[out.option_count];
+            option.name = try self.ident();
+            if (types.keyword(self.source[option.name.span.start..][0..option.name.span.len], "connection") and self.word("limit")) {
+                try self.advance();
+                option.connection_limit = true;
+            }
+            _ = try self.takeSymbol(.eq);
+            const negative = try self.takeSymbol(.minus);
+            if (!negative) _ = try self.takeSymbol(.plus);
+            if (self.current.kind == .integer) {
+                const magnitude: i64 = std.math.cast(i64, self.current.integer) orelse return error.Syntax;
+                option.integer = if (negative) -magnitude else magnitude;
+                try self.advance();
+            } else if (negative) {
+                return error.Syntax;
+            } else if (self.current.kind == .string) {
+                option.string = self.current.quoted();
+                try self.advance();
+            } else if (!try self.take("default")) {
+                // opt_boolean_or_string: TRUE, FALSE, ON or a word.
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                const token = self.current;
+                const quoted = token.kind == .quoted_word;
+                option.value = .{ .span = .{ .start = token.start, .len = token.end - token.start }, .quoted = quoted, .len = token.len };
+                try self.advance();
+            }
+            out.option_count += 1;
+        }
+        try self.finish();
+        return out;
+    }
+
     fn tablespace(self: *Parser) Error!Tablespace {
         var out: Tablespace = .{ .name = try self.ident() };
         if (try self.take("owner")) out.owner = try self.grantee();
@@ -4527,6 +4676,11 @@ pub fn Objects(comptime config: types.Config) type {
         catalog_writes: bool = false,
         /// The same for builtin_routine_acl rows of a cast function.
         cast_acls: bool = false,
+        /// A `.database` row of this very database was inserted since the
+        /// store opened: without one the default owner has it.
+        own_database: bool = false,
+        /// Any `.database` row was inserted: pg_database reads them then.
+        database_rows: bool = false,
 
         fn authKind(kind: Kind) bool {
             return kind == .role or kind == .role_settings or kind == .member;
@@ -4551,7 +4705,8 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn sameKey(a: *const Object, b: *const Object) bool {
             if (a.kind != b.kind) return false;
             return switch (a.kind) {
-                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method, .subscription => a.oid == b.oid,
+                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping, .tablespace, .access_method, .subscription, .database => a.oid == b.oid,
+                .shared_version => true,
                 // One transform per type and language.
                 .transform => a.target == b.target and a.grantee == b.grantee,
                 .routine_transform, .routine_support, .replication_origin => a.target == b.target,
@@ -4569,7 +4724,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
-                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl, .database_acl,
+                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl, .database_acl, .peer_database_acl,
                 .large_object_acl, .builtin_routine_acl, .routine_default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub,
                 // Parents by their OID, grantee rows by (owner, grantee,
                 // namespace, objtype in the oid).
@@ -4722,6 +4877,10 @@ pub fn Objects(comptime config: types.Config) type {
             if (o.altered()) self.reshaped |= reshapedBit(if (o.kind == .row_history) o.target else o.oid);
             if (o.kind == .catalog_size or o.kind == .depend_removed) self.catalog_writes = true;
             if (o.kind == .builtin_routine_acl and castRoutine(o.target)) self.cast_acls = true;
+            if (o.kind == .database) {
+                self.database_rows = true;
+                if (o.sub == database_own) self.own_database = true;
+            }
         }
 
         /// A table's row type OID is the table's plus a multiple of 32, so
@@ -4856,6 +5015,8 @@ pub fn Objects(comptime config: types.Config) type {
         /// the requested use of a membership.
         pub fn membershipPath(self: *const Self, member: u32, group: u32, path: MembershipPath, snap: storage.Snapshot) bool {
             if (member == group) return true;
+            // The database's owner is the one member pg_database_owner has.
+            const database_owner = if (group == role_pg_database_owner) self.databaseOwner(snap) else public_role;
             // Breadth-first over at most `capacity` roles.
             var queue: [capacity + 1]u32 = undefined;
             queue[0] = member;
@@ -4863,11 +5024,11 @@ pub fn Objects(comptime config: types.Config) type {
             var next: usize = 0;
             while (next < count) : (next += 1) {
                 const current = queue[next];
-                // Built-in memberships: the database owner (the bootstrap
-                // role) is implicitly pg_database_owner; pg_monitor is a
+                // Built-in memberships: the database owner is implicitly
+                // pg_database_owner; pg_monitor is a
                 // member of pg_read_all_settings, pg_read_all_stats and
                 // pg_stat_scan_tables (inherit and set, granted at initdb).
-                if (current == bootstrap_role and group == role_pg_database_owner) return true;
+                if (database_owner != public_role and current == database_owner) return true;
                 if (current == role_pg_monitor) {
                     for (monitor_members) |implied| if (implied == group) return true;
                 }
@@ -4893,6 +5054,20 @@ pub fn Objects(comptime config: types.Config) type {
                 };
             }
             return false;
+        }
+
+        /// Who owns the database this store holds (pg_database.datdba).
+        pub fn databaseOwner(self: *const Self, snap: storage.Snapshot) u32 {
+            if (!self.own_database) return default_database_owner;
+            for (&self.items) |*o| if (o.kind == .database and o.sub == database_own and visible(o, snap)) return o.owner;
+            return default_database_owner;
+        }
+
+        /// The highest version of the shared objects this store has seen
+        /// (0: it never belonged to a cluster).
+        pub fn sharedVersion(self: *const Self, snap: storage.Snapshot) u64 {
+            for (&self.items) |*o| if (o.kind == .shared_version and visible(o, snap)) return std.mem.readInt(u64, o.text[0..8], .little);
+            return 0;
         }
 
         /// A role holds `privileged` through membership (inherited) in a
@@ -5221,7 +5396,8 @@ pub fn Objects(comptime config: types.Config) type {
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or raw == @intFromEnum(Kind.fk_clone) or
-                raw == @intFromEnum(Kind.tablespace) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or raw == @intFromEnum(Kind.row_history) or
+                raw == @intFromEnum(Kind.tablespace) or
+                (raw >= @intFromEnum(Kind.database) and raw <= @intFromEnum(Kind.peer_database_acl)) or raw == @intFromEnum(Kind.access_method) or raw == @intFromEnum(Kind.trigger_state) or raw == @intFromEnum(Kind.row_history) or
                 raw == @intFromEnum(Kind.catalog_size) or raw == @intFromEnum(Kind.depend_removed) or
                 (raw >= @intFromEnum(Kind.transform) and raw <= @intFromEnum(Kind.routine_transform)) or
                 (raw >= @intFromEnum(Kind.relation_state) and raw <= @intFromEnum(Kind.replication_origin)) or
@@ -5256,6 +5432,10 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication, .tablespace, .subscription => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .access_method => o.oid != 0 and o.target == 0 and o.sub == 0,
+                // datid; dattablespace (0: pg_default) in grantee.
+                .database => o.oid != 0 and o.target == 0 and (o.sub == 0 or o.sub == database_own),
+                .shared_version => o.oid == 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
+                .peer_database_acl => o.target != 0,
                 .transform => o.oid >= first_oid and o.target != 0 and o.grantee != 0,
                 .routine_transform => o.oid == 0 and o.target >= first_oid and o.grantee == 0 and o.sub == 0,
                 .relation_state => o.oid == 0 and o.target >= first_oid and if (o.grantee == 0) o.sub >= 0 and o.sub <= 2 else o.sub == 0 and (o.grantee <= 32 or o.grantee == index_options),
@@ -5355,9 +5535,16 @@ pub fn Objects(comptime config: types.Config) type {
                     grantRowValid(&o, table_privileges)),
                 .sequence_acl, .type_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
                     grantRowValid(&o, kindPrivileges(o.kind)),
-                // Owner-issued rows name the database owner.
+                // Owner-issued language rows name the bootstrap superuser.
+                .peer_database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
+                    grantRowValid(&o, database_privileges),
+                // datname (empty: the name CREATE DATABASE gave), datdba,
+                // the attribute bits and datconnlimit in grant_flags.
+                .database => o.owner != 0 and o.flags & ~(database_is_template | database_allow_connections) == 0 and
+                    @as(i32, @bitCast(o.grant_flags)) >= -1 and o.role_count == 0 and o.text_len == 0 and o.split == 0,
+                .shared_version => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 8 and o.split == 0,
                 .database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
-                    (o.sub != 0 or o.owner == database_owner) and grantRowValid(&o, sharedAclPrivileges(o.target)),
+                    (o.sub != 0 or o.target == database_target or o.owner == bootstrap_role) and grantRowValid(&o, sharedAclPrivileges(o.target)),
                 .default_acl => !has_name and o.owner == o.target and o.role_count == 0 and o.split == 0 and defaultAclRowValid(&o),
                 .column_acl => !has_name and o.role_count == 0 and o.owner != 0 and o.split == 0 and
                     (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and columnRowValid(&o),
@@ -6049,7 +6236,7 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!ctx.objectSequenceLive(target)) return error.ChangeRecordConflict;
                         if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
                     },
-                    .database_acl => {
+                    .database_acl, .peer_database_acl => {
                         if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
                     },
                     .default_acl => {

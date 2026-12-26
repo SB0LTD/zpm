@@ -25,15 +25,18 @@ fn clusterGrammar() !void {
     try std.testing.expect((try Raw.parseDatabaseCommand("CREATE DATABASE alpha", .{ .mode = .legacy_alpha })) == null);
     try std.testing.expectError(error.Syntax, Raw.parseDatabaseCommand("CREATE DATABASE alpha; SELECT 1", .{}));
     try std.testing.expectError(error.Syntax, Raw.parseDatabaseCommand("DROP DATABASE IF alpha", .{}));
-    try std.testing.expectError(error.UnsupportedStatement, Raw.parseDatabaseCommand("CREATE DATABASE alpha OWNER bob", .{}));
+    const owned = (try Raw.parseDatabaseCommand("CREATE DATABASE alpha OWNER = bob TABLESPACE = DEFAULT CONNECTION LIMIT -1 ALLOW_CONNECTIONS off IS_TEMPLATE = 'on'", .{})).?.create;
+    try std.testing.expectEqualStrings("bob", owned.owner.?.slice());
+    try std.testing.expect(owned.tablespace == null and owned.connection_limit == -1 and !owned.allow_connections and owned.is_template);
+    try std.testing.expect((try Raw.parseDatabaseCommand("CREATE DATABASE alpha CONNECTION_LIMIT 12", .{})).?.create.connection_limit == 12);
+    try std.testing.expectError(error.InvalidParameterValue, Raw.parseDatabaseCommand("CREATE DATABASE alpha CONNECTION LIMIT -2", .{}));
     const pristine = (try Raw.parseDatabaseCommand("CREATE DATABASE \"Archive Child\" WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'C'", .{})).?.create;
     try std.testing.expectEqualStrings("Archive Child", pristine.name.slice());
     try std.testing.expectEqualStrings("template0", pristine.template.?.slice());
     const template = (try Raw.parseDatabaseCommand("CREATE DATABASE alpha TEMPLATE 'Sales Model'", .{})).?.create.template.?;
     try std.testing.expectEqualStrings("Sales Model", template.slice());
-    const owner = (try Raw.parseDatabaseCommand("ALTER DATABASE \"Archive Child\" OWNER TO \"ramsql\"", .{})).?.alter_owner;
-    try std.testing.expectEqualStrings("Archive Child", owner.name.slice());
-    try std.testing.expectEqualStrings("ramsql", owner.owner.slice());
+    // ALTER DATABASE is an ordinary catalog change of the engine.
+    try std.testing.expect((try Raw.parseDatabaseCommand("ALTER DATABASE \"Archive Child\" OWNER TO \"ramsql\"", .{})) == null);
     try std.testing.expectError(error.Syntax, Raw.parseDatabaseCommand("CREATE DATABASE alpha TEMPLATE template1 TEMPLATE template0", .{}));
     try std.testing.expectError(error.UnsupportedStatement, Raw.parseDatabaseCommand("CREATE DATABASE alpha ENCODING 'LATIN1'", .{}));
     try std.testing.expectError(error.Syntax, Raw.parseDatabaseCommand("CREATE DATABASE alpha ENCODING 'UTF8' ENCODING 6", .{}));
