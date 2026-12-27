@@ -26,6 +26,7 @@ const Win = struct {
     extern "kernel32" fn SetFilePointerEx(?*anyopaque, i64, ?*i64, u32) callconv(.winapi) c_int;
     extern "kernel32" fn SetEndOfFile(?*anyopaque) callconv(.winapi) c_int;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
     extern "kernel32" fn GetFileType(?*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
@@ -617,6 +618,14 @@ pub const StreamFile = struct {
     }
 };
 
+// A virus scanner or the search index opens a file right after it was written,
+// and Windows does not rename an open file. That passes; two seconds are given.
+const held_tries = 40;
+const held_wait_ms = 50;
+fn heldOpen(code: u32) bool {
+    return code == 5 or code == 32;
+}
+
 /// Call after temporary.sync() and temporary.close(). Caller must hold a
 /// SEPARATE database lock for the whole checkpoint protocol: replacing a file
 /// does not transfer its inode/handle lock. WAL itself must never be replaced.
@@ -630,12 +639,13 @@ pub fn replaceAtomic(temporary: []const u8, target: []const u8) Error!void {
         var b: [path_capacity]u16 = undefined;
         const az = try widePath(temporary, &a);
         const bz = try widePath(target, &b);
-        if (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) {
+        var tries: usize = 0;
+        while (Win.MoveFileExW(az.ptr, bz.ptr, 1 | 8) == 0) : (tries += 1) {
             // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION: the old target
             // is open elsewhere and nothing was renamed.
-            const code = Win.GetLastError();
-            if (code != 5 and code != 32) return error.FileRenameFailed;
-            try replaceOpenTarget(az, bz);
+            if (!heldOpen(Win.GetLastError())) return error.FileRenameFailed;
+            if (replaceOpenTarget(az, bz)) |_| break else |err| if (tries == held_tries) return err;
+            Win.Sleep(held_wait_ms);
         }
     } else if (builtin.os.tag == .linux) {
         var a: [path_capacity]u8 = undefined;
@@ -701,7 +711,11 @@ pub fn publishNew(temporary: []const u8, target: []const u8) Error!void {
         var b: [path_capacity]u16 = undefined;
         const az = try widePath(temporary, &a);
         const bz = try widePath(target, &b);
-        if (Win.MoveFileExW(az.ptr, bz.ptr, 8) == 0) return error.FileRenameFailed;
+        var tries: usize = 0;
+        while (Win.MoveFileExW(az.ptr, bz.ptr, 8) == 0) : (tries += 1) {
+            if (!heldOpen(Win.GetLastError()) or tries == held_tries) return error.FileRenameFailed;
+            Win.Sleep(held_wait_ms);
+        }
     } else if (builtin.os.tag == .linux) {
         var a: [path_capacity]u8 = undefined;
         var b: [path_capacity]u8 = undefined;
