@@ -1,5 +1,11 @@
 //! A clip from beginning to end: words, a first picture, noise, steps,
 //! pictures. The caller asks for each step, as with image_gen/pipeline.sig.
+//!
+//! With VACE's files (transformer.sig) a clip also follows a film, or shows
+//! what is on some pictures. As Wan's own wan_vace.py does it: everything in
+//! the clip is to be made, so what stays of the film is an even grey, and the
+//! pictures lie in front of the clip as frames of their own, which are made
+//! along with it and thrown away.
 const std = @import("std");
 const gen = @import("image_gen");
 const files_ = @import("files.sig");
@@ -15,18 +21,24 @@ const Device = device.Device;
 const Transformer = transformer.Transformer;
 pub const Error = files_.Error;
 
-/// Width and height are multiples of this: a token is 2 by 2 places.
-pub const grid = vae.factor * transformer.side;
 pub const min_side = 128;
 pub const max_side = 1280;
 pub const max_pixels = vae.Vae.max_pixels;
-/// The model knows no other rate.
-pub const rate = 24;
 /// Five seconds, and the first picture.
 pub const max_frames = 121;
 pub const max_steps = 50;
+/// Pictures of what things look like. Each takes as much work as four
+/// pictures of the clip.
+pub const max_looks = 3;
 const max_latent_frames = 1 + (max_frames - 1) / vae.pictures;
-const max_values = max_latent_frames * (max_pixels / (vae.factor * vae.factor)) * vae.max_deep;
+/// Of Wan 2.2. The older coder has four times the places, but a quarter of
+/// the channels, and VACE's clips have fewer than half the pixels.
+const max_values = max_latent_frames * (max_pixels / (16 * 16)) * vae.max_deep;
+/// The largest clip of VACE, in tokens.
+const largest_guided: transformer.Shape = .{ .frames = max_latent_frames + max_looks, .high = 30, .wide = 52 };
+comptime {
+    std.debug.assert(largest_guided.places() * 2 * transformer.guide_latents <= max_values);
+}
 const max_text_values = text.max_tokens * text.max_width;
 
 /// Pictures a clip may begin with: the first one, or five to go on from.
@@ -72,19 +84,41 @@ pub const Wish = struct {
     /// 0 never. Only with `cacheBytes` of `cache`.
     step_cache: f32 = 0,
     cache: []align(4096) u8 = &.{},
+
+    // Only for VACE.
+    /// What the clip follows: `frames` pictures of its size as bytes, white
+    /// lines on black or another control picture. Null: nothing.
+    film: ?[]const u8 = null,
+    /// Pictures of its size one after the other, at most `max_looks`: what
+    /// is on them is to be in the clip.
+    looks: []const u8 = &.{},
+    /// How closely both are followed; 1: as taught.
+    hold: f32 = 1,
+    looked: ?Looked = null,
+
+    /// Told the pictures of the film that were looked at, and how many there
+    /// are in all.
+    pub const Looked = struct {
+        context: ?*anyopaque,
+        done: *const fn (?*anyopaque, pictures: usize, all: usize) void,
+    };
+    fn lookCount(w: *const Wish) usize {
+        return w.looks.len / (@as(usize, w.wide) * w.high * 3);
+    }
 };
 
-pub fn sizeFits(wide: u32, high: u32) bool {
+/// Both sides are multiples of `grid`: 32 for Wan 2.2, 16 for 2.1.
+pub fn sizeFits(wide: u32, high: u32, grid: u32) bool {
     return wide % grid == 0 and high % grid == 0 and wide >= min_side and high >= min_side and wide <= max_side and high <= max_side and @as(u64, wide) * high <= max_pixels;
 }
 /// Main memory for `Wish.cache`.
 pub fn cacheBytes(self: *const Pipeline, wish: *const Wish) usize {
-    const tokens = @as(usize, 1 + (wish.frames - 1) / vae.pictures) * (wish.high / grid) * (wish.wide / grid);
+    const tokens = self.shapeOf(wish).tokens();
     const passes: usize = if (wish.guidance != 1) 2 else 1;
     return passes * Cache.floats(tokens * self.model.width) * 4;
 }
 /// The pictures of a clip nearest to `seconds`, as many as the model can make.
-pub fn framesFor(seconds: f64) u32 {
+pub fn framesFor(seconds: f64, rate: f64) u32 {
     const turns: u32 = @intFromFloat(@round(seconds * rate / vae.pictures));
     return 1 + vae.pictures * turns;
 }
@@ -123,6 +157,13 @@ pub const Pipeline = struct {
     last: [max_values]f32 = undefined,
     seen: [2][max_values]f32 = undefined,
     source: [max_given_latents * (max_values / max_latent_frames)]f32 = undefined,
+    /// [frame][y][x][32]; see Transformer.Guide.
+    guide: [max_values]f32 = undefined,
+    /// Latents of an even grey for the size of `grey_shape`, which every clip
+    /// of VACE wants: they take as long as those of a film. A shorter clip's
+    /// are the beginning of a longer one's, as nothing looks ahead.
+    grey: [max_values / 2]f32 = undefined,
+    grey_shape: transformer.Shape = .{ .frames = 0, .high = 0, .wide = 0 },
 
     const Said = struct {
         ids: [text.max_tokens]u32 = undefined,
@@ -141,6 +182,7 @@ pub const Pipeline = struct {
         }
         self.now.t = std.math.nan(f32);
         self.still.t = std.math.nan(f32);
+        self.grey_shape = .{ .frames = 0, .high = 0, .wide = 0 };
         self.how = how;
         self.few = files.few != null;
         weights.file_name = "fast.safetensors";
@@ -164,10 +206,15 @@ pub const Pipeline = struct {
             if (free < self.needed and !files.beyond) return error.OutOfMemory;
             // `run` is not called with this one: it only counts.
             var count: Device = .{ .card = c, .pool = pool };
-            const largest: transformer.Shape = .{ .frames = max_latent_frames, .high = 22, .wide = 40 };
-            const model = (if (how == .all) self.model.matrixBytes() else 0) + (128 << 20) + self.model.stepBytes(&count, largest);
-            const out = try self.vae.decodeBytes(&count, max_latent_frames, 44, 80) + self.vae.bytes + (128 << 20);
-            const all = @max(model, out);
+            const guided = self.model.guides != 0;
+            const largest: transformer.Shape = if (guided) largest_guided else .{ .frames = max_latent_frames, .high = 22, .wide = 40 };
+            const stays: u64 = if (guided) 288 << 20 else 128 << 20;
+            const model = (if (how == .all) self.model.matrixBytes() else 0) + stays + self.model.stepBytes(&count, largest);
+            const high = largest.high * 2;
+            const wide = largest.wide * 2;
+            var pixels = try self.vae.decodeBytes(&count, max_latent_frames, high, wide);
+            if (guided) pixels = @max(pixels, try self.vae.encodeBytes(&count, max_frames, high, wide));
+            const all = @max(model, pixels + self.vae.bytes + stays);
             const got = std.mem.alignBackward(u64, if (files.beyond) all else @min(free - spare, all), 256);
             errdefer self.needed = got + spare;
             self.d = try .onCard(pool, c, got);
@@ -279,16 +326,17 @@ pub const Pipeline = struct {
     /// Starts a clip; `read` was called before. Then `load` until it has
     /// nothing more to do, then the steps.
     pub fn begin(self: *Pipeline, wish: Wish) Error!void {
-        std.debug.assert(sizeFits(wish.wide, wish.high) and wish.frames % vae.pictures == 1 and wish.frames <= max_frames and wish.steps >= 1 and wish.steps <= max_steps and self.said[0].count != 0);
+        std.debug.assert(sizeFits(wish.wide, wish.high, self.grid()) and wish.frames % vae.pictures == 1 and wish.frames <= max_frames and wish.steps >= 1 and wish.steps <= max_steps and self.said[0].count != 0);
         std.debug.assert((wish.given == 1 or wish.given == max_given) and wish.frames > wish.given);
+        std.debug.assert(if (self.model.guides != 0) wish.source == null and wish.lookCount() <= max_looks and self.shapeOf(&wish).tokens() <= largest_guided.tokens() else wish.film == null and wish.looks.len == 0);
         self.wish = wish;
-        const s: transformer.Shape = .{ .frames = 1 + (wish.frames - 1) / vae.pictures, .high = wish.high / grid, .wide = wish.wide / grid };
+        const s = self.shapeOf(&wish);
         self.shape = s;
         // As many blocks as this size leaves room for.
         self.model.kept = 0;
         const need = self.model.stepBytes(&self.d, s);
         const loaded = self.model.loaded;
-        self.work = self.model.keep(&self.d, if (self.how == .all) transformer.max_layers else 0, need);
+        self.work = self.model.keep(&self.d, if (self.how == .all) self.model.together() else 0, need);
         std.debug.assert(self.d.card == null or self.model.loaded == @min(loaded, self.model.kept));
         self.d.used = self.work;
         if (self.d.size - self.work < need) {
@@ -312,10 +360,11 @@ pub const Pipeline = struct {
             const given = self.source[0 .. self.givenLatents() * one];
             const bytes = try self.vae.encodeBytes(&self.d, wish.given, s.high * 2, s.wide * 2);
             try self.clear(bytes);
-            try self.vae.encode(&self.d, pixels, wish.given, s.high * 2, s.wide * 2, given);
+            try self.vae.encode(&self.d, .{ .numbers = pixels }, wish.given, s.high * 2, s.wide * 2, bytes, .{}, given);
             for (given) |v| if (!std.math.isFinite(v)) return error.Card;
             @memcpy(self.x[0..given.len], given);
         }
+        if (self.model.guides != 0) try self.look(&wish);
         weights.file_name = "transformer.gguf";
         for (self.words, &self.said, 0..) |to, *said, i| if (!said.there and (i == 0 or wish.guidance != 1)) {
             const w: u64 = self.model.width;
@@ -324,6 +373,72 @@ pub const Pipeline = struct {
             said.there = true;
         };
         self.d.used = self.work;
+    }
+
+    /// Both sides of a clip are multiples of this.
+    pub fn grid(self: *const Pipeline) u32 {
+        return @intCast(self.vae.factor * transformer.side);
+    }
+    fn shapeOf(self: *const Pipeline, wish: *const Wish) transformer.Shape {
+        return .{ .frames = wish.lookCount() + 1 + (wish.frames - 1) / vae.pictures, .high = wish.high / self.grid(), .wide = wish.wide / self.grid() };
+    }
+
+    const Looking = struct {
+        by: ?Wish.Looked,
+        before: usize = 0,
+        all: usize,
+
+        fn told(raw: ?*anyopaque, pictures: usize) void {
+            const l: *const Looking = @ptrCast(@alignCast(raw.?));
+            if (l.by) |b| b.done(b.context, l.before + pictures, l.all);
+        }
+    };
+    /// Latents of the film and of the pictures, as VACE reads them.
+    fn look(self: *Pipeline, wish: *const Wish) Error!void {
+        const s = self.shape;
+        const deep = transformer.guide_latents;
+        const picture = s.picture() * transformer.side * transformer.side;
+        const looks = wish.lookCount();
+        const pixels = @as(usize, wish.wide) * wish.high * 3;
+        const clip = s.frames - looks;
+        const known = self.grey_shape.high == s.high and self.grey_shape.wide == s.wide and self.grey_shape.frames >= clip;
+        var l: Looking = .{ .by = wish.looked, .all = looks + (if (wish.film == null) 0 else wish.frames) + (if (known) 0 else wish.frames) };
+        const Put = struct {
+            /// Half of the numbers of the frames from `first` on.
+            fn one(out: []f32, first: usize, places: usize, from: ?[]const f32, half: usize, count: usize) void {
+                for (0..count * places) |i| {
+                    const to = out[(first * places + i) * 2 * deep + half * deep ..][0..deep];
+                    if (from) |x| @memcpy(to, x[i * deep ..][0..deep]) else @memset(to, 0);
+                }
+            }
+        };
+        for (0..looks) |i| {
+            try self.looked(.{ .bytes = wish.looks[i * pixels ..][0..pixels] }, 1, &l, self.other[0 .. picture * deep]);
+            Put.one(&self.guide, i, picture, self.other[0 .. picture * deep], 0, 1);
+            Put.one(&self.guide, i, picture, null, 1, 1);
+        }
+        const out = self.other[0 .. clip * picture * deep];
+        const grey = self.grey[0..out.len];
+        if (!known) {
+            self.grey_shape.frames = 0;
+            try self.looked(.nothing, wish.frames, &l, grey);
+            self.grey_shape = .{ .frames = clip, .high = s.high, .wide = s.wide };
+        }
+        Put.one(&self.guide, looks, picture, grey, 0, clip);
+        if (wish.film) |f| try self.looked(.{ .bytes = f[0 .. wish.frames * pixels] }, wish.frames, &l, out);
+        Put.one(&self.guide, looks, picture, if (wish.film == null) grey else out, 1, clip);
+    }
+    fn looked(self: *Pipeline, from: vae.Vae.From, frames: usize, l: *Looking, out: []f32) Error!void {
+        weights.file_name = "vae.safetensors";
+        const high = self.shape.high * 2;
+        const wide = self.shape.wide * 2;
+        const need = try self.vae.encodeBytes(&self.d, frames, high, wide);
+        const more = if (frames > 1 and self.d.card != null) self.vae.bytes + (1 << 20) else 0;
+        try self.clear(@max(need, @min(need + more, self.room())));
+        try self.vae.encode(&self.d, from, frames, high, wide, need, .{ .context = l, .done = &Looking.told }, out);
+        self.d.used = self.work;
+        for (out) |v| if (!std.math.isFinite(v)) return error.Card;
+        l.before += frames;
     }
 
     fn givenLatents(self: *const Pipeline) usize {
@@ -351,6 +466,11 @@ pub const Pipeline = struct {
         const turned = try Transformer.turns(&self.d, self.shape);
         const x = self.x[0..n];
         const way = self.way[0..n];
+        if (self.model.guides != 0) tell.guide = .{
+            .latents = self.guide[0 .. self.shape.places() * 2 * transformer.guide_latents],
+            .looks = self.wish.lookCount(),
+            .strength = self.wish.hold,
+        };
         if (self.wish.step_cache > 0) tell.cache = &self.caches[0];
         try self.model.step(&self.d, x, self.shape, &self.now, &self.still, still, turned, self.words[0], tell, way);
         if (self.wish.guidance != 1) {
@@ -375,9 +495,11 @@ pub const Pipeline = struct {
     /// The pictures one after the other.
     pub fn finish(self: *Pipeline, sink: vae.Vae.Sink) anyerror!void {
         const s = self.shape;
-        try self.decode(self.x[0 .. s.places() * self.model.deep], s.frames, s.high * 2, s.wide * 2, sink);
+        const all = s.places() * self.model.deep;
+        const looks = self.wish.lookCount();
+        try self.decode(self.x[all / s.frames * looks .. all], s.frames - looks, s.high * 2, s.wide * 2, sink);
     }
-    fn decode(self: *Pipeline, latents: []const f32, frames: usize, high: usize, wide: usize, sink: vae.Vae.Sink) anyerror!void {
+    pub fn decode(self: *Pipeline, latents: []const f32, frames: usize, high: usize, wide: usize, sink: vae.Vae.Sink) anyerror!void {
         weights.file_name = "vae.safetensors";
         const need = try self.vae.decodeBytes(&self.d, frames, high, wide);
         // Weights that stay save time, unless there is only one turn.
@@ -390,7 +512,7 @@ pub const Pipeline = struct {
 
     pub const Size = struct { wide: usize, high: usize };
     pub fn glanceSize(self: *const Pipeline) Size {
-        return .{ .wide = self.shape.wide * vae.factor, .high = self.shape.high * vae.factor };
+        return .{ .wide = self.shape.wide * self.vae.factor, .high = self.shape.high * self.vae.factor };
     }
     /// A picture from the middle of what the last step took for the finished
     /// clip, half as large. Costs about as much as a thirtieth of a clip.
@@ -399,7 +521,8 @@ pub const Pipeline = struct {
         const z = self.model.deep;
         const high = s.high * 2;
         const wide = s.wide * 2;
-        const from = self.way[s.frames / 2 * high * wide * z ..];
+        const looks = self.wish.lookCount();
+        const from = self.way[(looks + (s.frames - looks) / 2) * high * wide * z ..];
         const small = self.other[0 .. s.picture() * z];
         for (0..s.high) |y| for (0..s.wide) |x| for (0..z) |c| {
             var sum: f32 = 0;
@@ -411,8 +534,9 @@ pub const Pipeline = struct {
 };
 
 test "lengths" {
-    try std.testing.expectEqual(121, framesFor(5));
-    try std.testing.expectEqual(49, framesFor(2));
-    try std.testing.expectEqual(1, framesFor(0));
-    try std.testing.expectEqual(25, framesFor(1.05));
+    try std.testing.expectEqual(121, framesFor(5, 24));
+    try std.testing.expectEqual(49, framesFor(2, 24));
+    try std.testing.expectEqual(1, framesFor(0, 24));
+    try std.testing.expectEqual(25, framesFor(1.05, 24));
+    try std.testing.expectEqual(81, framesFor(5, 16));
 }

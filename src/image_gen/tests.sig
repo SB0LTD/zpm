@@ -49,6 +49,84 @@ fn fill(out: []f16, seed: u64) void {
     for (out) |*x| x.* = @floatCast(r.random().floatNorm(f32) * 0.5);
 }
 
+/// All blocks of a product, one thread after the other.
+fn play(comptime From: type, a: kernels.Args, shared: *align(16) [From.words]u16, sums: *[tiles.threads]tiles.Product.Sums) void {
+    @setEvalBranchQuota(100_000);
+    const P = tiles.Product;
+    const v = From.view(a);
+    for (0..P.blocks(v)) |g| {
+        const group: u32 = @intCast(g);
+        sums.* = @splat(@splat(@splat(@splat(0))));
+        var k: u32 = 0;
+        while (k < v.n[0]) : (k += P.depth) {
+            for (0..tiles.threads) |t| From.bring(@intCast(t), group, a, k, shared);
+            for (0..P.depth / 16) |step| for (0..4) |warp| {
+                inline for (0..4) |m| inline for (0..8) |n| {
+                    var l: [32][4]u32 = undefined;
+                    var r: [32][2]u32 = undefined;
+                    var c: [32][4]f32 = undefined;
+                    for (0..32) |i| {
+                        const t: u32 = @intCast(warp * 32 + i);
+                        l[i] = P.left(t, m, @intCast(step * 16), shared);
+                        r[i] = P.right(t, n, @intCast(step * 16), shared);
+                        c[i] = sums[t][m][n];
+                    }
+                    tensor(&l, &r, &c);
+                    for (0..32) |i| sums[warp * 32 + i][m][n] = c[i];
+                };
+            };
+        }
+        for (0..tiles.threads) |t| P.leave(@intCast(t), group, v, &sums[t]);
+    }
+}
+
+test "tiles: a convolution reads what `around` lays out" {
+    const wide = 19;
+    const high = 9;
+    const deep = 16;
+    const columns = 130;
+    const S = struct {
+        var pictures: [3][high * wide * deep]f16 align(16) = undefined;
+        var w: [columns * 27 * deep]f16 align(16) = undefined;
+        var rows: [4 * high * wide * 27 * deep]f16 = undefined;
+        var out: [4 * high * wide * columns]f32 = undefined;
+        var shared: [tiles.Convolution.words]u16 align(16) = undefined;
+        var c: [tiles.threads]tiles.Product.Sums = undefined;
+    };
+    for (&S.pictures, 11..) |*p, seed| fill(p, seed);
+    fill(&S.w, 14);
+    const half = @intFromEnum(kernels.Type.f16);
+    const p = [3]u64{ @intFromPtr(&S.pictures[0]), @intFromPtr(&S.pictures[1]), @intFromPtr(&S.pictures[2]) };
+    const Case = struct { seen: [3]u64, side: u32 = 3, pictures: u32 = 3, step: u32 = 1, zoom: u32 = 1, first: u32 = 0, wide: u32 = wide, high: u32 = high };
+    for ([_]Case{
+        .{ .seen = p },
+        .{ .seen = .{ 0, 0, p[2] }, .first = 2, .high = 7 },
+        .{ .seen = .{ 0, p[1], p[2] }, .side = 1 },
+        .{ .seen = .{ p[1], p[1], p[1] }, .pictures = 1, .step = 2, .wide = wide / 2, .high = high / 2 },
+        .{ .seen = .{ p[1], p[1], p[1] }, .pictures = 1, .zoom = 2, .wide = wide * 2, .high = high * 2 },
+    }) |case| {
+        const inner = case.pictures * case.side * case.side * deep;
+        const pixels = case.wide * case.high;
+        const rows = S.rows[0 .. pixels * inner];
+        for (0..rows.len) |i| if (case.pictures == 3) {
+            kernels.list.around_time(@intCast(i), .{ .p = .{ case.seen[0], case.seen[1], case.seen[2], @intFromPtr(rows.ptr), 0, 0 }, .n = .{ wide, high, deep, half, case.first, case.side, half, 0, 0, 0 } });
+        } else {
+            kernels.list.around(@intCast(i), .{ .p = .{ case.seen[0], 0, @intFromPtr(rows.ptr), 0, 0, 0 }, .n = .{ wide, high, deep, half, case.first, case.step, case.zoom, case.wide, half, 0 } });
+        };
+        @memset(&S.out, -7);
+        play(tiles.Convolution, .{
+            .p = .{ case.seen[0], case.seen[1], case.seen[2], @intFromPtr(&S.w), @intFromPtr(&S.out), 0 },
+            .n = .{ wide, high, deep, case.first, tiles.Convolution.shape(case.side, case.pictures, case.step, case.zoom), columns, 2, pixels, case.wide, 0 },
+        }, &S.shared, &S.c);
+        for (0..pixels) |r| for (0..columns) |c| {
+            var want: f32 = 0;
+            for (rows[r * inner ..][0..inner], S.w[c * inner ..][0..inner]) |x, y| want += @as(f32, x) * y;
+            try std.testing.expectApproxEqAbs(want, S.out[r * columns + c], 1e-3);
+        };
+        for (S.out[pixels * columns ..]) |x| try std.testing.expectEqual(-7, x);
+    }
+}
+
 test "tiles: a product as the threads of the card make it" {
     for ([_]u32{ 1, 2, 8 }) |together| try productTest(together);
 }
@@ -69,30 +147,7 @@ fn productTest(together: u32) !void {
     fill(&S.w, 2);
     const a: kernels.Args = .{ .p = .{ @intFromPtr(&S.x), @intFromPtr(&S.w), @intFromPtr(&S.out), 0, 0, 0 }, .n = .{ inner, columns, rows, inner + 8, inner, columns + 3, together, 0, 0, 0 } };
     @memset(&S.out, -7);
-    for (0..P.blocks(a)) |g| {
-        const group: u32 = @intCast(g);
-        S.c = @splat(@splat(@splat(@splat(0))));
-        var k: u32 = 0;
-        while (k < inner) : (k += P.depth) {
-            for (0..tiles.threads) |t| P.bring(@intCast(t), group, a, k, &S.shared);
-            for (0..P.depth / 16) |step| for (0..4) |warp| {
-                inline for (0..4) |m| inline for (0..8) |n| {
-                    var l: [32][4]u32 = undefined;
-                    var r: [32][2]u32 = undefined;
-                    var c: [32][4]f32 = undefined;
-                    for (0..32) |i| {
-                        const t: u32 = @intCast(warp * 32 + i);
-                        l[i] = P.left(t, m, @intCast(step * 16), &S.shared);
-                        r[i] = P.right(t, n, @intCast(step * 16), &S.shared);
-                        c[i] = S.c[t][m][n];
-                    }
-                    tensor(&l, &r, &c);
-                    for (0..32) |i| S.c[warp * 32 + i][m][n] = c[i];
-                };
-            };
-        }
-        for (0..tiles.threads) |t| P.leave(@intCast(t), group, a, &S.c[t]);
-    }
+    play(P, a, &S.shared, &S.c);
     for (0..rows) |r| for (0..columns + 3) |c| {
         const got = S.out[r * (columns + 3) + c];
         if (c >= columns) {

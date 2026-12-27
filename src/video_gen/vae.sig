@@ -1,6 +1,8 @@
 //! From latents to a clip and back: the autoencoder of Wan 2.2 (16 by 16
-//! places and 4 pictures in one), written after diffusers' AutoencoderKLWan
-//! (Apache-2.0); the names in the file are those of Wan's own code.
+//! places and 4 pictures in one) and the older one of Wan 2.1 (8 by 8 places,
+//! 4 pictures), written after diffusers' AutoencoderKLWan (Apache-2.0); the
+//! names in the file are those of Wan's own code. The older one has no way
+//! around its levels, and works on pixels, not on squares of four.
 //!
 //! A clip goes through in turns: the first picture alone, then four at a
 //! time. A convolution looks back two pictures and never ahead, so each
@@ -17,15 +19,12 @@ const nn = gen.nn;
 const weights = gen.weights;
 const Device = device.Device;
 const Type = device.Type;
+const Convolution = gen.tiles.Convolution;
 pub const Error = nn.Error;
 
-/// Pixels a side for one place of the latents.
-pub const factor = 16;
 /// Pictures in one of the latents, but for the first.
 pub const pictures = 4;
 pub const max_deep = 64;
-const patch = 2;
-const pixel_deep = 3 * patch * patch;
 const max_levels = 6;
 
 /// Pictures on the device, one after the other.
@@ -94,6 +93,12 @@ const Slot = struct { older: u64 = 0, newer: u64 = 0, room: [2]u64 = .{ 0, 0 } }
 
 pub const Vae = struct {
     file: weights.Safetensors = .{},
+    /// That of Wan 2.1.
+    old: bool = false,
+    /// Pixels a side for one place of the latents, and for one of the
+    /// pictures the first convolution sees.
+    factor: usize = 16,
+    patch: usize = 2,
     /// Channels of the latents, of the pictures next to pixels, and at the
     /// narrow end.
     deep: usize = 0,
@@ -145,7 +150,10 @@ pub const Vae = struct {
         (try self.file.tensor("conv1.bias", &.{2 * z})).read(0, self.in_add[0..z]);
         self.levels = 0;
         var name: weights.Name = .{};
-        while (self.levels < max_levels and self.file.index.view(try name.of("decoder.upsamples.{d}.upsamples.0.residual.2.weight", .{self.levels})) != null) self.levels += 1;
+        self.old = self.file.index.view("decoder.upsamples.0.residual.2.weight") != null;
+        self.patch = if (self.old) 1 else 2;
+        self.factor = 8 * self.patch;
+        while (self.levels < max_levels and self.file.index.view(if (self.old) try name.of("decoder.upsamples.{d}.residual.2.weight", .{4 * self.levels}) else try name.of("decoder.upsamples.{d}.upsamples.0.residual.2.weight", .{self.levels})) != null) self.levels += 1;
         if (self.levels != 4) return weights.wrong("a decoder with {d} levels is not known here", .{self.levels});
         self.largest = 0;
         for (self.file.index.tensors) |*i| self.largest = @max(self.largest, i.size);
@@ -156,6 +164,17 @@ pub const Vae = struct {
         const own = try full.of("{s}.bias", .{name});
         const t = self.file.index.view(own) orelse return weights.wrong("{s} is not in the file", .{own});
         return t.info.size;
+    }
+    /// Channels of the pictures next to the pixels.
+    fn pixelDeep(self: *const Vae) usize {
+        return 3 * self.patch * self.patch;
+    }
+    /// Part `i` of a level. The older one counts through all levels.
+    fn upName(self: *const Vae, n: *weights.Name, level: usize, i: usize, comptime end: []const u8) Error![]const u8 {
+        return if (self.old) n.of("decoder.upsamples.{d}" ++ end, .{4 * level + i}) else n.of("decoder.upsamples.{d}.upsamples.{d}" ++ end, .{ level, i });
+    }
+    fn downName(self: *const Vae, n: *weights.Name, level: usize, i: usize, comptime end: []const u8) Error![]const u8 {
+        return if (self.old) n.of("encoder.downsamples.{d}" ++ end, .{3 * level + i}) else n.of("encoder.downsamples.{d}.downsamples.{d}" ++ end, .{ level, i });
     }
     fn has(self: *const Vae, name: []const u8) Error!bool {
         var full: weights.Name = .{};
@@ -223,8 +242,14 @@ pub const Vae = struct {
         };
         const seen = places * x.deep;
         const wide = to.wide;
-        const lines = std.math.clamp((96 << 20) / (wide * (seen * device.width(narrow) + out_deep * 4)), 1, to.high);
-        const gathered = try d.take(lines * wide * seen * device.width(narrow));
+        // The card reads the pictures themselves; otherwise what a pixel
+        // meets is written down as a row first.
+        const straight = d.card != null and narrow == .f16 and x.deep % 8 == 0 and seen % 16 == 0;
+        const lines = if (straight)
+            std.math.clamp((200 << 20) / (wide * (out_deep * 4 + (if (through != null) out_deep * 4 + add.?.deep * device.width(narrow) else 0))), 1, to.high)
+        else
+            std.math.clamp((96 << 20) / (wide * (seen * device.width(narrow) + out_deep * 4)), 1, to.high);
+        const gathered = if (straight) 0 else try d.take(lines * wide * seen * device.width(narrow));
         const y = try d.take(lines * wide * out_deep * 4);
         const y1 = if (through != null) try d.take(lines * wide * out_deep * 4) else 0;
         const raw1 = if (through != null) try d.take(lines * wide * add.?.deep * device.width(narrow)) else 0;
@@ -233,7 +258,21 @@ pub const Vae = struct {
         var line: u64 = 0;
         while (line < to.high) : (line += lines) {
             const pixels = @min(lines, to.high - line) * wide;
-            switch (how) {
+            if (straight) {
+                const from: [3]u64 = switch (how) {
+                    .time => |t| t.seen,
+                    .half, .twice => |one| .{ one, one, one },
+                };
+                const shape: u32 = switch (how) {
+                    .time => |t| Convolution.shape(t.side, 3, 1, 1),
+                    .half => Convolution.shape(3, 1, 2, 1),
+                    .twice => Convolution.shape(3, 1, 1, 2),
+                };
+                try d.convolve(.{
+                    .p = .{ from[0], from[1], from[2], from_w, y, 0 },
+                    .n = .{ @intCast(x.wide), @intCast(x.high), @intCast(x.deep), @intCast(line), shape, @intCast(out_deep), d.together, @intCast(pixels), @intCast(wide), 0 },
+                });
+            } else switch (how) {
                 .time => |t| try d.run(.around_time, pixels * seen, .{
                     .p = .{ t.seen[0], t.seen[1], t.seen[2], gathered, 0, 0 },
                     .n = .{ @intCast(x.wide), @intCast(x.high), @intCast(x.deep), nn.number(x.kind), @intCast(line), t.side, nn.number(narrow), 0, 0, 0 },
@@ -243,7 +282,7 @@ pub const Vae = struct {
                     .n = .{ @intCast(x.wide), @intCast(x.high), @intCast(x.deep), nn.number(x.kind), @intCast(line), if (how == .half) 2 else 1, if (how == .half) 1 else 2, @intCast(wide), nn.number(narrow), 0 },
                 }),
             }
-            try d.multiply(.{ .rows = pixels, .inner = seen, .columns = out_deep, .x = gathered, .w = from_w, .out = y, .kind = narrow });
+            if (!straight) try d.multiply(.{ .rows = pixels, .inner = seen, .columns = out_deep, .x = gathered, .w = from_w, .out = y, .kind = narrow });
             var other: u64 = 0;
             var other_kind = to.kind;
             if (add) |a| {
@@ -407,11 +446,12 @@ pub const Vae = struct {
     fn upLevel(self: *Vae, d: *Device, level: usize, start: Map) Error!Map {
         var n: weights.Name = .{};
         var n2: weights.Name = .{};
-        const grows = try self.has(try n.of("decoder.upsamples.{d}.upsamples.3.resample.1", .{level}));
+        const grows = try self.has(try self.upName(&n, level, 3, ".resample.1"));
         var x = start;
-        for (0..3) |i| x = try self.block(d, try n.of("decoder.upsamples.{d}.upsamples.{d}", .{ level, i }), x, i > 0 or !grows);
+        // The newer one still needs what came in.
+        for (0..3) |i| x = try self.block(d, try self.upName(&n, level, i, ""), x, i > 0 or !grows or self.old);
         if (!grows) return x;
-        const time_name = try n.of("decoder.upsamples.{d}.upsamples.3.time_conv", .{level});
+        const time_name = try self.upName(&n, level, 3, ".time_conv");
         const over_time = try self.has(time_name);
         if (over_time) {
             const s = self.next();
@@ -432,15 +472,19 @@ pub const Vae = struct {
                 x = more;
             }
         }
-        const to = try self.map(x.frames, x.high * 2, x.wide * 2, x.deep, x.kind);
-        const name = try n2.of("decoder.upsamples.{d}.upsamples.3.resample.1", .{level});
+        const name = try self.upName(&n2, level, 3, ".resample.1");
+        const to = try self.map(x.frames, x.high * 2, x.wide * 2, try self.outputs(name), x.kind);
         const first_filter = self.filter;
         const times: u64 = if (over_time) 2 else 1;
         for (0..x.frames) |i| {
             self.filter = first_filter;
             const here = frameOf(x, i);
             const out = frameOf(to, i);
-            try self.conv(d, name, .{ .twice = here.at }, here, x.deep, 0, out, null);
+            try self.conv(d, name, .{ .twice = here.at }, here, to.deep, 0, out, null);
+            if (self.old) {
+                if (!self.dry) try d.breathe();
+                continue;
+            }
             // The very first picture stands for the second of its pair.
             const which = if (self.first) times - 1 else i % times;
             const from = start.frame(if (self.first) i else i / times);
@@ -450,12 +494,12 @@ pub const Vae = struct {
             }
         }
         self.heap.give(x.at);
-        self.heap.give(start.at);
+        if (!self.old) self.heap.give(start.at);
         return to;
     }
 
     /// One turn of the decoder: `latents`, mixed already, to pictures of 12
-    /// channels in f32.
+    /// channels in f32, or 3.
     fn outOf(self: *Vae, d: *Device, latents: []const f32, high: u64, wide: u64) Error!Map {
         self.slot = 0;
         self.filter = 0;
@@ -511,10 +555,11 @@ pub const Vae = struct {
     pub const max_pixels = 1280 * 704;
     var packed_room: [max_pixels * 3]f32 = undefined;
     var whole_room: [max_pixels * 3]f32 = undefined;
-    var mixed_room: [max_pixels / (factor * factor) * 2 * max_deep]f32 = undefined;
+    /// Both kinds have half as many numbers in a latent as a picture has pixels.
+    var mixed_room: [max_pixels / (16 * 16) * 2 * max_deep]f32 = undefined;
 
     /// latents[frame][high][wide][channel], as the transformer knows them,
-    /// to 1 + 4 (frames - 1) pictures of 16 high by 16 wide pixels.
+    /// to 1 + 4 (frames - 1) pictures of `factor` high by `factor` wide pixels.
     /// `need` is what decodeBytes said; free memory above it speeds this up.
     pub fn decode(self: *Vae, d: *Device, latents: []const f32, frames: usize, high: usize, wide: usize, need: u64, sink: Sink) anyerror!void {
         const mark = d.used;
@@ -527,6 +572,9 @@ pub const Vae = struct {
         self.spare = free -| need;
         const z = self.deep;
         const n = high * wide;
+        const patch = self.patch;
+        const pixel_deep = self.pixelDeep();
+        std.debug.assert(n * z <= mixed_room.len and n * self.factor * self.factor * 3 <= whole_room.len);
         var told: usize = 0;
         for (0..frames) |f| {
             for (0..n) |i| {
@@ -561,10 +609,10 @@ pub const Vae = struct {
         var n: weights.Name = .{};
         var n2: weights.Name = .{};
         var x = start;
-        for (0..2) |i| x = try self.block(d, try n.of("encoder.downsamples.{d}.downsamples.{d}", .{ level, i }), x, i > 0);
-        const shrink_name = try n.of("encoder.downsamples.{d}.downsamples.2.resample.1", .{level});
+        for (0..2) |i| x = try self.block(d, try self.downName(&n, level, i, ""), x, i > 0 or self.old);
+        const shrink_name = try self.downName(&n, level, 2, ".resample.1");
         const shrinks = try self.has(shrink_name);
-        const time_name = try n2.of("encoder.downsamples.{d}.downsamples.2.time_conv", .{level});
+        const time_name = try self.downName(&n2, level, 2, ".time_conv");
         const over_time = shrinks and try self.has(time_name);
         if (shrinks) {
             const small = try self.map(x.frames, x.high / 2, x.wide / 2, x.deep, x.kind);
@@ -572,6 +620,7 @@ pub const Vae = struct {
             for (0..x.frames) |i| {
                 self.filter = first_filter;
                 try self.conv(d, shrink_name, .{ .half = x.frame(i) }, x, x.deep, 0, frameOf(small, i), null);
+                if (!self.dry) try d.breathe();
             }
             self.heap.give(x.at);
             x = small;
@@ -595,6 +644,7 @@ pub const Vae = struct {
                 x = half;
             }
         }
+        if (self.old) return x;
         const times: u64 = if (over_time) 2 else 1;
         for (0..x.frames) |i| {
             // Before the very first picture there is nothing.
@@ -607,14 +657,37 @@ pub const Vae = struct {
         return x;
     }
 
-    fn into(self: *Vae, d: *Device, from: []const f32, frames: u64, high: u64, wide: u64) Error!Map {
+    /// What is to be encoded: [picture][y][x][3], as numbers from -1 to 1 or
+    /// as bytes; `nothing`: pictures of an even grey, 0 everywhere.
+    pub const From = union(enum) {
+        numbers: []const f32,
+        bytes: []const u8,
+        nothing,
+
+        /// Picture `i`, in `room` if it does not lie ready.
+        fn one(f: From, i: usize, room: []f32) []const f32 {
+            const n = room.len;
+            switch (f) {
+                .numbers => |all| return all[i * n ..][0..n],
+                .bytes => |all| for (room, all[i * n ..][0..n]) |*x, b| {
+                    x.* = @as(f32, @floatFromInt(b)) / 127.5 - 1;
+                },
+                .nothing => @memset(room, 0),
+            }
+            return room;
+        }
+    };
+
+    fn into(self: *Vae, d: *Device, from: From, first: usize, frames: u64, high: u64, wide: u64) Error!Map {
         self.slot = 0;
         self.filter = 0;
+        const patch = self.patch;
+        const pixel_deep = self.pixelDeep();
         // The pixels keep all their bits, as in image_gen/vae.sig.
         var x = try self.map(frames, high, wide, pixel_deep, .f32);
         if (!self.dry) for (0..@intCast(frames)) |f| {
             const line: usize = @intCast(wide * patch);
-            const own = from[f * @as(usize, @intCast(high * patch)) * line * 3 ..];
+            const own = from.one(first + f, whole_room[0 .. @as(usize, @intCast(high * patch)) * line * 3]);
             for (0..@intCast(high * patch)) |v| for (0..line) |u| {
                 const to = packed_room[(v / patch * @as(usize, @intCast(wide)) + u / patch) * pixel_deep ..][0..pixel_deep];
                 for (own[(v * line + u) * 3 ..][0..3], 0..) |p, c| to[(c * patch + u % patch) * patch + v % patch] = p;
@@ -627,32 +700,41 @@ pub const Vae = struct {
         return self.alone(d, "encoder.head.2", "encoder.head.0", x, .f32);
     }
 
-    /// Memory for clips of `frames` pictures of 16 high by 16 wide pixels.
+    /// Memory for clips of `frames` pictures of `factor` high by `factor` wide
+    /// pixels.
     pub fn encodeBytes(self: *Vae, d: *Device, frames: usize, high: usize, wide: usize) Error!u64 {
         _ = try self.begin(d, true);
         defer self.dry = false;
         for (0..@min(1 + (frames - 1) / pictures, 3)) |i| {
-            const x = try self.into(d, &.{}, if (i == 0) 1 else pictures, high * factor / patch, wide * factor / patch);
+            const x = try self.into(d, .nothing, 0, if (i == 0) 1 else pictures, high * self.factor / self.patch, wide * self.factor / self.patch);
             self.heap.give(x.at);
             self.first = false;
         }
         return self.heap.most + self.heap.kept + self.workBytes(d) + 4096;
     }
-    /// from[picture][y][x][3], -1 to 1, to out[1 + (frames - 1) / 4][high]
-    /// [wide][channel] as the transformer knows them.
-    pub fn encode(self: *Vae, d: *Device, from: []const f32, frames: usize, high: usize, wide: usize, out: []f32) Error!void {
+    /// Told the pictures that are done.
+    pub const Told = struct {
+        context: ?*anyopaque = null,
+        done: ?*const fn (?*anyopaque, pictures: usize) void = null,
+    };
+    /// `frames` pictures to out[1 + (frames - 1) / 4][high][wide][channel] as
+    /// the transformer knows them. `need` is what encodeBytes said; free
+    /// memory above it speeds this up.
+    pub fn encode(self: *Vae, d: *Device, from: From, frames: usize, high: usize, wide: usize, need: u64, told: Told, out: []f32) Error!void {
         const mark = d.used;
+        const free = d.size - d.used;
         const old = try self.begin(d, false);
         defer {
             d.size = old;
             d.used = mark;
         }
+        self.spare = free -| need;
         const z = self.deep;
         const n = high * wide;
-        const one = n * factor * factor * 3;
+        std.debug.assert(n * 2 * z <= mixed_room.len and n * self.factor * self.factor * 3 <= whole_room.len);
         for (0..1 + (frames - 1) / pictures) |f| {
             const first = if (f == 0) 0 else 1 + (f - 1) * pictures;
-            const x = try self.into(d, from[first * one ..], if (f == 0) 1 else pictures, high * factor / patch, wide * factor / patch);
+            const x = try self.into(d, from, first, if (f == 0) 1 else pictures, high * self.factor / self.patch, wide * self.factor / self.patch);
             try d.get(std.mem.sliceAsBytes(mixed_room[0 .. n * 2 * z]), x.at);
             for (0..n) |i| for (out[(f * n + i) * z ..][0..z], 0..) |*o, c| {
                 var v = self.in_add[c];
@@ -661,6 +743,7 @@ pub const Vae = struct {
             };
             self.heap.give(x.at);
             self.first = false;
+            if (told.done) |say| say(told.context, 1 + f * pictures);
         }
     }
 };

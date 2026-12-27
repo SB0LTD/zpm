@@ -3,9 +3,13 @@
 //! small models of random numbers.
 //!
 //!   video_check MODEL_FOLDER REFERENCE_FOLDER [--card|--half]
+//!                             (a folder of VACE's files is checked as such, up to a
+//!                             whole clip of three steps that follows a film and pictures)
 //!   video_check --speed MODEL_FOLDER WIDE HIGH SECONDS STEPS
 //!                             makes a clip on the card and tells how long each part
-//!                             took; damage in the files is not looked for
+//!                             took; damage in the files is not looked for. The last
+//!                             of several steps and a short clip's decoding are timed
+//!                             kernel by kernel, which makes them slower
 //!   video_check --film FILE   reads a film as Windows' player does and
 //!                             prints its size and the light of each picture
 //!
@@ -51,9 +55,22 @@ fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     return out[0 .. bytes.len / 4];
 }
 
+/// The folder itself, or that of Wan 2.2 beside it, as the engine looks for
+/// the text encoder.
+fn textFolder(folder: []const u8) ![]const u8 {
+    const S = struct {
+        var buf: [1200]u8 = undefined;
+    };
+    return if (has(folder, "text_encoder.gguf")) folder else std.fmt.bufPrint(&S.buf, "{s}/../wan2.2-ti2v-5b", .{folder});
+}
+
 /// The length of the difference as a part of the length of the reference.
 fn compare(name: []const u8, got: []const f32, want: []const f32, limit: f64) void {
-    std.debug.assert(got.len == want.len);
+    if (got.len != want.len or got.len == 0) {
+        failed = true;
+        std.debug.print("{s}: {d} numbers, wanted {d}: WRONG\n", .{ name, got.len, want.len });
+        return;
+    }
     var off: f64 = 0;
     var whole: f64 = 0;
     for (got, want) |g, w| {
@@ -65,6 +82,28 @@ fn compare(name: []const u8, got: []const f32, want: []const f32, limit: f64) vo
     const good = part <= limit;
     if (!good) failed = true;
     std.debug.print("{s}: off by {e:.2} (limit {e:.1}): {s}\n", .{ name, part, limit, if (good) "ok" else "WRONG" });
+}
+
+/// What a part of the real model may be off by. Its products read 16 bits,
+/// and how far that carries depends on the weights: so the script beside the
+/// reference also ran the original in bf16 and wrote down how far that is
+/// from the original in 32 bits (NAME_yard.f32, one number). Two roundings of
+/// the same kind lie up to about sqrt(2) of that apart. Without such a file, or
+/// with exact products: `usual`.
+fn allowed(refs: []const u8, name: []const u8, on_card: bool, usual: f64) !f64 {
+    if (!on_card and !half) return usual;
+    var file: [64]u8 = undefined;
+    var it: [2]f32 = undefined;
+    if (!has(refs, try std.fmt.bufPrint(&file, "{s}_yard.f32", .{name}))) return usual;
+    const yard = try reference(refs, try std.fmt.bufPrint(&file, "{s}_yard", .{name}), &it);
+    // A yardstick that long would let mistakes through.
+    if (yard.len != 1 or !(yard[0] > 0) or yard[0] > 0.2) {
+        std.debug.print("{s}_yard holds no measure: WRONG\n", .{name});
+        failed = true;
+        return usual;
+    }
+    std.debug.print("{s}: the original in 16 bits is off by {e:.2}\n", .{ name, yard[0] });
+    return @max(usual, 1.5 * @as(f64, yard[0]));
 }
 
 const Pictures = struct {
@@ -148,6 +187,14 @@ fn run(models: []const u8, refs: []const u8, on_card: bool) !void {
     const a = &bufs[0];
     const b = &bufs[1];
     const c = &bufs[2];
+    if (has(refs, "vace_in.f32")) {
+        try guided(&d, models, refs, on_card, exact);
+        try coder(&d, models, refs, 8, 12, exact);
+        d.used = 0;
+        // What it works out in between is not rounded with --half.
+        if (!half) try clip(models, refs, on_card, exact);
+        return;
+    }
     {
         for ([_]usize{ 1, 2, 3, 9 }) |steps| {
             var x: [256]f32 = undefined;
@@ -219,10 +266,11 @@ fn run(models: []const u8, refs: []const u8, on_card: bool) !void {
         const turned = try video.transformer.Transformer.turns(&d, s);
         if (round == 0) {
             try model.step(&d, x, s, &times[0], &times[1], 0, turned, words, .{}, c[0..x.len]);
-            compare("one time", c[0..x.len], try reference(refs, "dit_plain", a), exact);
+            compare("one time", c[0..x.len], try reference(refs, "dit_plain", a), try allowed(refs, "dit_plain", on_card, exact));
         }
         try model.step(&d, x, s, &times[0], &times[1], s.picture(), turned, words, .{}, c[0..x.len]);
-        compare(([_][]const u8{ "first picture given", "sent each time", "with changes" })[round], c[0..x.len], try reference(refs, if (round == 2) "dit_lora" else "dit_still", a), exact);
+        const name: []const u8 = if (round == 2) "dit_lora" else "dit_still";
+        compare(([_][]const u8{ "first picture given", "sent each time", "with changes" })[round], c[0..x.len], try reference(refs, name, a), try allowed(refs, name, on_card, exact));
         if (d.peak - from > model.stepBytes(&d, s)) {
             std.debug.print("a step took {d} bytes, {d} expected\n", .{ d.peak - from, model.stepBytes(&d, s) });
             failed = true;
@@ -230,27 +278,123 @@ fn run(models: []const u8, refs: []const u8, on_card: bool) !void {
         d.used = 0;
         times = .{ .{}, .{} };
     }
-    {
-        gen.weights.file_name = "vae.safetensors";
-        try vae.open(try map(models, "vae.safetensors"), try map(models, "vae.json"));
-        const z = try reference(refs, "dec_in", a);
-        const want = try reference(refs, "dec_out", b);
-        const need = try vae.decodeBytes(&d, 4, 4, 6);
-        // With no byte to spare, then with all weights kept.
-        for ([_]u64{ need, size }) |bytes| {
-            d.size = bytes;
-            var got: Pictures = .{ .out = c[0..want.len] };
-            try vae.decode(&d, z, 4, 4, 6, need, .{ .context = &got, .take = &Pictures.take });
-            if (got.count != 13) failed = true;
-            compare("latents to pictures", c[0..want.len], want, exact);
-        }
-        const p = try reference(refs, "enc_in", a);
-        const back = try reference(refs, "enc_out", b);
-        d.size = try vae.encodeBytes(&d, 13, 4, 6);
-        try vae.encode(&d, p, 13, 4, 6, c[0..back.len]);
-        compare("pictures to latents", c[0..back.len], back, exact);
-        d.size = size;
+    try coder(&d, models, refs, 4, 6, exact);
+}
+
+/// 13 pictures of 64 by 96 pixels, and the four latents of them.
+fn coder(d: *gen.device.Device, models: []const u8, refs: []const u8, high: usize, wide: usize, exact: f64) !void {
+    const a = &bufs[0];
+    const b = &bufs[1];
+    const c = &bufs[2];
+    const size = d.size;
+    defer d.size = size;
+    gen.weights.file_name = "vae.safetensors";
+    try vae.open(try map(models, "vae.safetensors"), try map(models, "vae.json"));
+    const z = try reference(refs, "dec_in", a);
+    const want = try reference(refs, "dec_out", b);
+    const need = try vae.decodeBytes(d, 4, high, wide);
+    // With no byte to spare, then with all weights kept.
+    for ([_]u64{ need, size }) |bytes| {
+        d.size = bytes;
+        var got: Pictures = .{ .out = c[0..want.len] };
+        try vae.decode(d, z, 4, high, wide, need, .{ .context = &got, .take = &Pictures.take });
+        if (got.count != 13) failed = true;
+        compare("latents to pictures", c[0..want.len], want, exact);
     }
+    const p = try reference(refs, "enc_in", a);
+    const back = try reference(refs, "enc_out", b);
+    const least = try vae.encodeBytes(d, 13, high, wide);
+    for ([_]u64{ least, size }) |bytes| {
+        d.size = bytes;
+        try vae.encode(d, .{ .numbers = p }, 13, high, wide, least, .{}, c[0..back.len]);
+        compare("pictures to latents", c[0..back.len], back, exact);
+    }
+}
+
+/// VACE's network: one look at a picture to go by and three more frames.
+fn guided(d: *gen.device.Device, models: []const u8, refs: []const u8, on_card: bool, exact: f64) !void {
+    const a = &bufs[0];
+    const b = &bufs[1];
+    const c = &bufs[2];
+    const S = struct {
+        var guide: [1 << 16]f32 = undefined;
+        var text: [1 << 20]f32 = undefined;
+    };
+    const s: video.transformer.Shape = .{ .frames = 4, .high = 4, .wide = 6 };
+    gen.weights.file_name = "transformer.gguf";
+    for (0..2) |round| {
+        try model.open(try map(models, "transformer.gguf"), null);
+        if (model.guides == 0) return error.WrongModel;
+        d.used = 0;
+        const words = try d.take(model.promptBytes(d));
+        try model.place(d);
+        d.used = model.keep(d, if (round == 1) 1 else model.together(), model.stepBytes(d, s));
+        while (try model.load(d)) {}
+        try model.prompt(d, try reference(refs, "vace_text", &S.text), words);
+        const x = try reference(refs, "vace_in", b);
+        const guide = try reference(refs, "vace_guide", &S.guide);
+        model.time(&pool, 757, &times[0]);
+        model.time(&pool, 0, &times[1]);
+        const from = d.used;
+        d.peak = from;
+        const turned = try video.transformer.Transformer.turns(d, s);
+        for ([_]f32{ 1, 0.4 }, [_][]const u8{ "vace_out", "vace_soft" }) |strength, name| {
+            try model.step(d, x, s, &times[0], &times[1], 0, turned, words, .{ .guide = .{ .latents = guide, .looks = 1, .strength = strength } }, c[0..x.len]);
+            compare(if (round == 0) "both rows of layers" else "sent each time", c[0..x.len], try reference(refs, name, a), try allowed(refs, name, on_card, exact));
+        }
+        if (d.peak - from > model.stepBytes(d, s)) {
+            std.debug.print("a step took {d} bytes, {d} expected\n", .{ d.peak - from, model.stepBytes(d, s) });
+            failed = true;
+        }
+        times = .{ .{}, .{} };
+    }
+    d.used = 0;
+}
+
+/// A whole clip of VACE from given noise: 13 pictures of 128 by 128 after a
+/// film, with two pictures to go by, in three steps with guidance.
+fn clip(models: []const u8, refs: []const u8, on_card: bool, exact: f64) !void {
+    const a = &bufs[0];
+    const b = &bufs[1];
+    const side = 128;
+    const picture_bytes = side * side * 3;
+    const S = struct {
+        var film: [13 * picture_bytes]u8 = undefined;
+        var looks: [2 * picture_bytes]u8 = undefined;
+
+        fn bytes(from: []const f32, to: []u8) !void {
+            if (from.len != to.len) return error.Unexpected;
+            for (from, to) |x, *y| y.* = @intFromFloat(x);
+        }
+    };
+    try S.bytes(try reference(refs, "clip_film", a), &S.film);
+    try S.bytes(try reference(refs, "clip_looks", a), &S.looks);
+    const words = try textFolder(models);
+    const memory: []align(4096) u8 = if (on_card) &.{} else try System.take(3 << 30);
+    defer if (!on_card) System.give(memory);
+    try line.open(.{
+        .transformer = try map(models, "transformer.gguf"),
+        .text = try map(words, "text_encoder.gguf"),
+        .pieces = try map(words, "spiece.model"),
+        .vae = try map(models, "vae.safetensors"),
+        .config = try map(models, "vae.json"),
+    }, &pool, if (on_card) &card else null, memory, .all);
+    defer line.close();
+    for (&line.said, [_][]const u8{ "vace_text", "vace_less" }) |*said, name| {
+        const x = try reference(refs, name, a);
+        said.count = x.len / line.model.text_width;
+        said.there = false;
+        @memcpy(said.encoded[0..x.len], x);
+    }
+    try line.begin(.{ .wide = side, .high = side, .frames = 13, .steps = 3, .guidance = 4, .shift = 16, .film = &S.film, .looks = &S.looks });
+    const guide = try reference(refs, "clip_guide", b);
+    compare("film and pictures as the network reads them", line.guide[0..guide.len], guide, exact);
+    const noise = try reference(refs, "clip_noise", a);
+    if (noise.len != line.shape.places() * line.model.deep) return error.Unexpected;
+    @memcpy(line.x[0..noise.len], noise);
+    for (0..3) |i| try line.step(i, .{});
+    // Each step works on what the last one said.
+    compare("three steps", line.x[0..noise.len], try reference(refs, "clip_out", a), try allowed(refs, "clip_out", on_card, 4 * exact));
 }
 
 fn film(path: []const u8) !void {
@@ -321,10 +465,11 @@ fn speed(folder: []const u8, wide: u32, high: u32, seconds: u32, steps: u32) !vo
     const ms = std.time.ns_per_ms;
     try card.open();
     var from = now();
+    const words = try textFolder(folder);
     try line.open(.{
         .transformer = try map(folder, "transformer.gguf"),
-        .text = try map(folder, "text_encoder.gguf"),
-        .pieces = try map(folder, "spiece.model"),
+        .text = try map(words, "text_encoder.gguf"),
+        .pieces = try map(words, "spiece.model"),
         .vae = try map(folder, "vae.safetensors"),
         .config = try map(folder, "vae.json"),
         .few = map(folder, "fast.safetensors") catch null,
@@ -335,16 +480,36 @@ fn speed(folder: []const u8, wide: u32, high: u32, seconds: u32, steps: u32) !vo
     _ = try line.read(0, "a red fox walks through the snow");
     std.debug.print("read in {d} ms\n", .{(now() - from) / ms});
     from = now();
-    try line.begin(.{ .wide = wide, .high = high, .frames = video.pipeline.framesFor(@floatFromInt(seconds)), .steps = steps, .source = bufs2[0 .. @as(usize, wide) * high * 3] });
-    std.debug.print("began in {d} ms, {d} of {d} layers kept, a step needs {d} MB\n", .{ (now() - from) / ms, line.model.kept, line.model.layers, line.model.stepBytes(&line.d, line.shape) >> 20 });
+    const vace = line.model.guides != 0;
+    const frames = video.pipeline.framesFor(@floatFromInt(seconds), if (vace) 16 else 24);
+    if (!video.pipeline.sizeFits(wide, high, line.grid()) or frames > video.pipeline.max_frames) return error.Unexpected;
+    const pixels = @as(usize, wide) * high * 3;
+    const film_bytes: ?[]align(4096) u8 = if (vace) try System.take(frames * pixels) else null;
+    defer if (film_bytes) |x| System.give(x);
+    // A white line that moves.
+    if (film_bytes) |x| for (0..frames) |f| for (0..high) |y| @memset(x[f * pixels + (y * wide + (wide / 4 + 2 * f) % (wide - 4)) * 3 ..][0..9], 255);
+    const wish: video.pipeline.Wish = if (vace) .{ .wide = wide, .high = high, .frames = frames, .steps = steps, .guidance = 1, .shift = 16, .film = film_bytes.? } else .{ .wide = wide, .high = high, .frames = frames, .steps = steps, .source = bufs2[0..pixels] };
+    try line.begin(wish);
+    std.debug.print("began in {d} ms, {d} of {d} layers kept, a step needs {d} MB\n", .{ (now() - from) / ms, line.model.kept, line.model.together(), line.model.stepBytes(&line.d, line.shape) >> 20 });
+    if (vace) {
+        from = now();
+        try line.begin(wish);
+        std.debug.print("a second clip of this size began in {d} ms\n", .{(now() - from) / ms});
+    }
     from = now();
     while (try line.load()) {}
     std.debug.print("loaded in {d} ms\n", .{(now() - from) / ms});
     for (0..steps) |i| {
         from = now();
         const copied = line.d.copied;
+        const apart = steps > 1 and i + 1 == steps;
+        var spent: gen.device.Device.Spent = .{};
+        if (apart) line.d.spent = &spent;
+        defer line.d.spent = null;
         try line.step(i, .{});
-        std.debug.print("step in {d} ms, {d} for copies\n", .{ (now() - from) / ms, (line.d.copied - copied) / ms });
+        const whole = now() - from;
+        std.debug.print("step in {d} ms, {d} for copies{s}\n", .{ whole / ms, (line.d.copied - copied) / ms, if (apart) ", with a wait after each kernel" else "" });
+        if (apart) parts(&spent, whole, line.d.copied - copied);
     }
     const Sink = struct {
         fn take(_: *anyopaque, _: usize, _: []const f32) anyerror!void {}
@@ -357,5 +522,40 @@ fn speed(folder: []const u8, wide: u32, high: u32, seconds: u32, steps: u32) !vo
     const need = try line.vae.decodeBytes(&line.d, line.shape.frames, line.shape.high * 2, line.shape.wide * 2);
     try line.finish(.{ .context = &nothing, .take = &Sink.take });
     std.debug.print("decoded in {d} ms, needs {d} MB; {d} layers have to be sent again\n", .{ (now() - from) / ms, need >> 20, line.model.kept - line.model.loaded });
+    {
+        // Three of the latents: the first turn, one that keeps weights, one
+        // that has them.
+        var spent: gen.device.Device.Spent = .{};
+        const some = @min(3, line.shape.frames);
+        const one = line.shape.places() / line.shape.frames * line.model.deep;
+        const copied = line.d.copied;
+        const waited = line.d.waited;
+        line.d.spent = &spent;
+        defer line.d.spent = null;
+        from = now();
+        try line.decode(line.x[0 .. some * one], some, line.shape.high * 2, line.shape.wide * 2, .{ .context = &nothing, .take = &Sink.take });
+        const whole = now() - from;
+        std.debug.print("{d} pictures decoded in {d} ms, with a wait after each kernel; {d} for fetching them\n", .{ 1 + (@as(usize, some) - 1) * video.vae.pictures, whole / ms, (line.d.waited - waited) / ms });
+        parts(&spent, whole, line.d.copied - copied);
+    }
+}
+
+/// Where the time went, the kernels that took a hundredth of it or more one
+/// by one. For products also how many multiply-adds a second, in 10^12.
+fn parts(spent: *const gen.device.Device.Spent, whole: u64, copied: u64) void {
+    const ms = std.time.ns_per_ms;
+    const tiled = std.enums.values(gen.kernels.Tile);
+    const plain = std.enums.values(gen.kernels.Kernel);
+    var known = copied;
+    var rest: u64 = 0;
+    for (tiled, spent.tiles, spent.sums, spent.calls[plain.len..]) |k, ns, sums, calls| if (calls != 0) {
+        known += ns;
+        std.debug.print("  {t}: {d} ms, {d} times, {d:.1} T a second\n", .{ k, ns / ms, calls, @as(f64, @floatFromInt(sums)) / @as(f64, @floatFromInt(@max(ns, 1))) / 1000 });
+    };
+    for (plain, spent.kernels, spent.calls[0..plain.len]) |k, ns, calls| if (calls != 0) {
+        known += ns;
+        if (ns * 100 >= whole) std.debug.print("  {t}: {d} ms, {d} times\n", .{ k, ns / ms, calls }) else rest += ns;
+    };
+    std.debug.print("  other kernels: {d} ms; copies to the card: {d} ms; neither: {d} ms\n", .{ rest / ms, copied / ms, (whole -| known) / ms });
 }
 var bufs2: [video.pipeline.max_pixels * 3]f32 = @splat(0);

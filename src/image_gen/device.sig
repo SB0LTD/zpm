@@ -104,6 +104,8 @@ pub const Device = struct {
         calls: [kernel_count + tile_count]u32 = @splat(0),
         blas: u64 = 0,
         blas_calls: u32 = 0,
+        /// Products of two numbers that the tiles added up.
+        sums: [tile_count]u64 = @splat(0),
     };
 
     fn after(_: *Device, c: *Card, from: u64, slot: *u64, calls: *u32) Error!void {
@@ -111,9 +113,10 @@ pub const Device = struct {
         slot.* += now() - from;
         calls.* += 1;
     }
-    fn tile(self: *Device, c: *Card, which: kernels.Tile, blocks: u32, args: Args) Error!void {
+    fn tile(self: *Device, c: *Card, which: kernels.Tile, blocks: u32, sums: u64, args: Args) Error!void {
         const from = if (self.spent != null) now() else 0;
         try c.launchTile(which, blocks, args);
+        if (self.spent) |s| s.sums[@intFromEnum(which)] += sums;
         if (self.spent) |s| try self.after(c, from, &s.tiles[@intFromEnum(which)], &s.calls[kernel_count + @as(usize, @intFromEnum(which))]);
     }
 
@@ -180,7 +183,7 @@ pub const Device = struct {
                     .p = .{ p.x, p.w, p.out, 0, 0, 0 },
                     .n = .{ @intCast(p.inner), @intCast(p.columns), @intCast(p.rows), @intCast(x_line), @intCast(w_line), @intCast(out_line), self.together, 0, 0, 0 },
                 };
-                return self.tile(c, if (kind == .bf16) .multiply_brain else .multiply_half, tiles.Product.blocks(a), a);
+                return self.tile(c, if (kind == .bf16) .multiply_brain else .multiply_half, tiles.Product.blocks(a), tiles.Product.sums(a), a);
             }
             // In parts, so that none keeps the card for seconds.
             const slow_rows = std.math.clamp((2 << 30) / (p.columns * p.inner), 1, 1 << 16);
@@ -246,7 +249,13 @@ pub const Device = struct {
 
     /// Attention on the card; see tiles.Attention.
     pub fn attend(self: *Device, args: Args, kind: Type) Error!void {
-        return self.tile(self.card.?, if (kind == .bf16) .attend_brain else .attend_half, tiles.Attention.blocks(args), args);
+        return self.tile(self.card.?, if (kind == .bf16) .attend_brain else .attend_half, tiles.Attention.blocks(args), tiles.Attention.sums(args), args);
+    }
+
+    /// A convolution over f16 on the card; see tiles.Convolution.
+    pub fn convolve(self: *Device, args: Args) Error!void {
+        const v = tiles.Convolution.view(args);
+        return self.tile(self.card.?, .convolve_half, tiles.Product.blocks(v), tiles.Product.sums(v), args);
     }
 
     /// out[row][column] = sum over k of x[k][row] * w[k][column], f32, on the

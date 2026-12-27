@@ -16,7 +16,7 @@ const Tensor = weights.Tensor;
 pub const Error = nn.Error;
 const wrong = weights.wrong;
 
-pub const max_tensors = 1200;
+pub const max_tensors = 1400;
 
 pub const Gguf = struct {
     const Entry = struct {

@@ -15,6 +15,14 @@
 //! engine makes them: then the clip goes on from the last five in it, or
 //! redoes what follows its first five.
 //!
+//! A model with "vace" in its id is Wan 2.1 VACE: transformer.gguf,
+//! vae.safetensors and vae.json in a folder of its own; the text encoder and
+//! its pieces may lie there, too, or in the folder "wan2.2-ti2v-5b" beside
+//! it, as both models read text with the same one. It makes clips with what
+//! is on up to three pictures (`references`), or, as workflow "transform",
+//! gives a film another look: the source is a folder of pictures, 000001.png
+//! and on, and `fps` says how fast they follow each other.
+//!
 //! The result is a folder with a PNG file for each picture, and clip.mp4 with
 //! all of them.
 //!
@@ -176,6 +184,29 @@ const Names = struct {
     }
 };
 
+/// Where the text encoder is that the models share.
+const text_folder = "wan2.2-ti2v-5b";
+
+/// What a model of the manifest is, by its id.
+const Sort = enum {
+    fast,
+    full,
+    /// VACE.
+    guided,
+
+    fn of(id: []const u8) Sort {
+        if (std.mem.indexOf(u8, id, "vace") != null) return .guided;
+        return if (std.mem.endsWith(u8, id, "-fast")) .fast else .full;
+    }
+    /// Both sides of a clip are multiples of this.
+    fn grid(s: Sort) u32 {
+        return if (s == .guided) 16 else 32;
+    }
+    fn pixels(s: Sort) u32 {
+        return if (s == .guided) 832 * 480 else limits.max_pixels;
+    }
+};
+
 const Loaded = struct {
     /// Position in the manifest.
     which: ?usize = null,
@@ -207,6 +238,14 @@ const Loaded = struct {
         };
         self.map_count += 1;
         return self.maps[self.map_count - 1].memory;
+    }
+    /// The same for a file that may also lie beside the model.
+    fn mapShared(self: *Loaded, folder: []const u8, name: []const u8) ![]const u8 {
+        return self.map(folder, name) catch |err| {
+            if (err != error.Missing or std.fs.path.isAbsolute(name)) return err;
+            var room: [4200]u8 = undefined;
+            return self.map(try std.fmt.bufPrint(&room, "{s}\\..\\{s}", .{ folder, text_folder }), name);
+        };
     }
     fn drop(self: *Loaded) void {
         self.which = null;
@@ -292,13 +331,15 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
     var files: limits.Files = undefined;
     files.few = null;
     files.beyond = load.beyond;
+    const sort: Sort = .of(m.id);
     loaded.names = load.names;
     inline for (.{ "transformer", "text", "pieces", "vae", "config", "few" }, .{ "transformer.gguf", "text_encoder.gguf", "spiece.model", "vae.safetensors", "vae.json", "fast.safetensors" }) |field, name| {
         if (comptime std.mem.eql(u8, field, "few")) {
-            if (!std.mem.endsWith(u8, m.id, "-fast")) break;
+            if (sort != .fast) break;
         }
         const own = if (@hasField(Names, field)) @field(loaded.names, field).get() else name;
-        @field(files, field) = loaded.map(folder, own) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ tail(own), if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
+        const shared = comptime std.mem.eql(u8, field, "text") or std.mem.eql(u8, field, "pieces");
+        @field(files, field) = (if (shared and sort == .guided) loaded.mapShared(folder, own) else loaded.map(folder, own)) catch |err| return job.refuse(if (err == error.Missing) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The model's file {s} {s}.", .{ tail(own), if (err == error.Missing) "is missing" else "can not be read" }) catch unreachable);
     }
     if (on_processor) {
         loaded.memory = System.take(3 << 30) catch return job.refuse(.out_of_memory, "There is not enough memory.");
@@ -326,6 +367,7 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
         else => return broken(job),
     };
     loaded.line = true;
+    if ((line.model.guides != 0) != (sort == .guided)) return job.refuse(.model_invalid, "The file of the clip model is one of another kind of Wan.");
     line.d.stop = .{ .context = job, .requested = &Job.stop };
     for (0..limits.Pipeline.check_parts) |i| {
         line.check(i) catch |err| return if (err == error.WrongModel) broken(job) else err;
@@ -562,10 +604,13 @@ fn about(job: *Job, code: media.Code, path: []const u8, comptime what: []const u
 // ── Pictures in ─────────────────────────────────────────────────────────────
 
 const Size = struct { wide: u32, high: u32 };
+/// Another shape than wanted: only the middle is used, or all of it with
+/// white beside it.
+const Fit = enum { middle, all };
 
-/// The picture in `path` as RGB of the wanted size: its middle, in the
-/// wanted shape. True: something of it was left out.
-fn open(job: *const Job, path: []const u8, comptime what: []const u8, to: Size, out: []u8) !bool {
+/// The picture in `path` as RGB of the wanted size. True: something of it was
+/// left out.
+fn open(job: *const Job, path: []const u8, comptime what: []const u8, to: Size, fit: Fit, out: []u8) !bool {
     var map = gen.mapFile(io, path) catch return job.refuse(.input_invalid, what ++ " can not be opened.");
     defer map.destroy(io);
     const p = picture.examine(map.memory) catch |err| return switch (err) {
@@ -578,13 +623,18 @@ fn open(job: *const Job, path: []const u8, comptime what: []const u8, to: Size, 
     // The largest part from the middle with the wanted shape.
     var wide: usize = size.wide;
     var high: usize = size.high;
-    if (@as(u64, wide) * to.high > @as(u64, high) * to.wide) {
+    var small: Size = to;
+    if (fit == .all) {
+        if (@as(u64, wide) * to.high > @as(u64, high) * to.wide) {
+            small.high = @intCast(@max(1, @as(u64, high) * to.wide / wide));
+        } else small.wide = @intCast(@max(1, @as(u64, wide) * to.high / high));
+    } else if (@as(u64, wide) * to.high > @as(u64, high) * to.wide) {
         wide = @max(1, @as(u64, high) * to.wide / to.high);
     } else high = @max(1, @as(u64, wide) * to.high / to.wide);
     // A pixel or two are not worth a word.
     const cropped = size.wide - wide > size.wide / 50 or size.high - high > size.high / 50;
     const need = std.mem.alignForward(usize, p.work_bytes, 64);
-    const memory = System.take(need + bicubic.workBytes(wide, high, to.wide, to.high)) catch return job.refuse(.out_of_memory, "There is not enough memory to open the picture.");
+    const memory = System.take(need + bicubic.workBytes(wide, high, small.wide, small.high)) catch return job.refuse(.out_of_memory, "There is not enough memory to open the picture.");
     defer System.give(memory);
     const rgb = picture.decode(map.memory, &p, memory[0..need]) catch |err| return switch (err) {
         error.UnsupportedKind => job.refuse(.input_invalid, what ++ " is a PNG or JPEG of a kind this engine can not read."),
@@ -593,7 +643,27 @@ fn open(job: *const Job, path: []const u8, comptime what: []const u8, to: Size, 
     const left = (size.wide - wide) / 2;
     const top = (size.high - high) / 2;
     for (0..high) |y| std.mem.copyForwards(u8, rgb[y * wide * 3 ..][0 .. wide * 3], rgb[((top + y) * size.wide + left) * 3 ..][0 .. wide * 3]);
-    try bicubic.resize(rgb[0 .. wide * high * 3], wide, high, out, to.wide, to.high, @alignCast(memory[need..]));
+    const got = @as(usize, small.wide) * small.high * 3;
+    try bicubic.resize(rgb[0 .. wide * high * 3], wide, high, out[0..got], small.wide, small.high, @alignCast(memory[need..]));
+    if (got != out.len) {
+        // Moved to its place from the end on: the lines only get longer.
+        const line = @as(usize, small.wide) * 3;
+        const whole = @as(usize, to.wide) * 3;
+        const above = (to.high - small.high) / 2;
+        const beside = (to.wide - small.wide) / 2 * 3;
+        var y: usize = to.high;
+        while (y != 0) {
+            y -= 1;
+            const place = out[y * whole ..][0..whole];
+            const own = y >= above and y < above + small.high;
+            if (own) std.mem.copyBackwards(u8, place[beside..][0..line], out[(y - above) * line ..][0..line]);
+            // (what is above it is still needed, but not on this line)
+            if (own) {
+                @memset(place[0..beside], 255);
+                @memset(place[beside + line ..], 255);
+            } else @memset(place, 255);
+        }
+    }
     return cropped;
 }
 
@@ -611,6 +681,9 @@ const Options = struct {
     shift: f64 = 5,
     /// Which pictures of a clip stay when the source is one.
     keep: []const u8 = "",
+    /// VACE: what is taken from a film, and how closely it is followed.
+    guide: []const u8 = "",
+    hold: f64 = 1,
 };
 fn optionOf(m: *const media.Model, id: []const u8) ?*const media.Option {
     return for (m.options.slice()) |*o| {
@@ -664,14 +737,21 @@ fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
 const keeps = [_]struct { []const u8, limits.Keep }{ .{ "Automatic", .all }, .{ "Low", .none } };
 const ends = [_]struct { []const u8, enum { last, first } }{ .{ "Go on from its last five pictures", .last }, .{ "Redo what follows its first five", .first } };
 
+const Outline = gen.outline.Kind;
+const guides = [_]struct { []const u8, Outline }{ .{ "Edges", .edges }, .{ "Lines of a drawing", .drawing }, .{ "Light and dark", .grey }, .{ "Ready made", .as_it_is } };
+/// A film with fewer pictures shows no movement.
+const min_film = 5;
+
 fn work(job: *Job) !void {
     const r = job.run;
     const which = for (Static.manifest.models.slice(), 0..) |*m, i| {
         if (std.mem.eql(u8, m.id, r.model)) break i;
     } else return job.refuse(.unsupported_option, "This engine has no such model.");
     const m = &Static.manifest.models.items[which];
-    const few = std.mem.endsWith(u8, m.id, "-fast");
-    if (r.task != .video or !m.can(.video) or r.workflow != .create) return job.refuse(.unsupported_option, "This model can not do this.");
+    const sort: Sort = .of(m.id);
+    const few = sort == .fast;
+    const restyle = r.workflow == .transform and sort == .guided;
+    if (r.task != .video or !m.can(.video) or !m.does(r.workflow) or (r.workflow != .create and !restyle)) return job.refuse(.unsupported_option, "This model can not do this.");
     if (r.load_only) {
         try readOptions(job, m);
         const load: Load = try .of(job);
@@ -681,7 +761,9 @@ fn work(job: *Job) !void {
         return changed(job, m);
     }
     // Everything that can be wrong with the run first: loading takes time.
-    if (r.references.n != 0) return job.refuse(.unsupported_option, "This model does not take further pictures.");
+    if (r.references.n != 0 and sort != .guided) return job.refuse(.unsupported_option, "This model does not take further pictures.");
+    if (r.references.n > @min(m.max_references, limits.max_looks)) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model takes at most {d} pictures to go by.", .{@min(m.max_references, limits.max_looks)}) catch unreachable);
+    if (sort == .guided and restyle != (r.source.len != 0)) return job.refuse(.unsupported_option, if (restyle) "To give a film another look, a film is needed." else "This model does not begin with a picture. Give the picture as a reference.");
     if (r.mask.len != 0) return job.refuse(.unsupported_option, "This model can not change a part of a picture.");
     if (r.end_image.len != 0) return job.refuse(.unsupported_option, "This model does not take a last picture.");
     if (r.count != 1) return job.refuse(.unsupported_option, "This model makes one clip at a time.");
@@ -690,6 +772,8 @@ fn work(job: *Job) !void {
     const load: Load = try .of(job);
     const keep = choice(ends, o.keep) orelse return job.refuse(.unsupported_option, "This model does not know which pictures of the clip to keep.");
     if (!(o.shift >= 1 and o.shift <= 20)) return job.refuse(.unsupported_option, "The shift lies between 1 and 20.");
+    const guide = choice(guides, o.guide) orelse return job.refuse(.unsupported_option, "This model does not know what to take from the film.");
+    if (!(o.hold >= 0 and o.hold <= 2)) return job.refuse(.unsupported_option, "How closely the film is followed lies between 0 and 2.");
     if (!(o.step_cache >= 0 and o.step_cache <= 0.5)) return job.refuse(.unsupported_option, "How much a step may differ to be left out lies between 0 and 0.5.");
     {
         var loras: [limits.max_loras]Lora = undefined;
@@ -707,25 +791,62 @@ fn work(job: *Job) !void {
     }
     const steps = if (r.steps == 0) m.steps else r.steps;
     if (steps > m.max_steps or steps > limits.max_steps) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model takes at most {d} steps.", .{@min(m.max_steps, limits.max_steps)}) catch unreachable);
-    if (r.fps) |f| if (f != limits.rate) return job.refuse(.unsupported_option, std.fmt.comptimePrint("This model makes {d} pictures a second.", .{limits.rate}));
+    const usual_rate: f64 = if (m.fps.n == 0) 24 else m.fps.items[0];
+    const rate_wanted = r.fps orelse usual_rate;
+    if (restyle) {
+        if (!(rate_wanted >= 1 and rate_wanted <= 60) or rate_wanted != @round(rate_wanted)) return job.refuse(.unsupported_option, "A film to follow has 1 to 60 pictures a second, a whole number.");
+    } else if (std.mem.indexOfScalar(f64, m.fps.slice(), rate_wanted) == null and rate_wanted != usual_rate) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "This model makes {d} pictures a second.", .{usual_rate}) catch unreachable);
+    const rate: u32 = @intFromFloat(rate_wanted);
+    if (rate == 0 or rate > 60) return job.refuse(.internal, "The engine's description names an impossible rate.");
     const seconds = r.seconds orelse m.seconds;
-    if (!(seconds >= m.min_seconds and seconds <= m.max_seconds) or limits.framesFor(seconds) > limits.max_frames) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "A clip of this model lasts {d} to {d} seconds.", .{ m.min_seconds, m.max_seconds }) catch unreachable);
+    if (!restyle and (!(seconds >= m.min_seconds and seconds <= m.max_seconds) or limits.framesFor(seconds, rate_wanted) > limits.max_frames)) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "A clip of this model lasts {d} to {d} seconds.", .{ m.min_seconds, m.max_seconds }) catch unreachable);
     const size: Size = .{ .wide = if (r.width == 0) m.width else r.width, .high = if (r.height == 0) m.height else r.height };
-    if (!limits.sizeFits(size.wide, size.high) or size.wide < m.min_side or size.high < m.min_side or @as(u64, size.wide) * size.high > m.max_pixels) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "Both sides must be multiples of {d} from {d} on, with at most {d} x {d} pixels in all.", .{ limits.grid, m.min_side, 1280, m.max_pixels / 1280 }) catch unreachable);
-    var wish: limits.Wish = .{ .wide = size.wide, .high = size.high, .frames = limits.framesFor(seconds), .steps = steps, .guidance = @floatCast(guidance), .seed = r.seed, .shift = @floatCast(o.shift), .step_cache = @floatCast(o.step_cache) };
+    const pixels = @min(sort.pixels(), m.max_pixels);
+    if (!limits.sizeFits(size.wide, size.high, sort.grid()) or size.wide < m.min_side or size.high < m.min_side or @as(u64, size.wide) * size.high > pixels) return job.refuse(.unsupported_option, std.fmt.bufPrint(&Static.message, "Both sides must be multiples of {d} from {d} on, with at most {d} x {d} pixels in all.", .{ sort.grid(), m.min_side, m.max_side, pixels / m.max_side }) catch unreachable);
+    var frames: u32 = if (restyle) 0 else limits.framesFor(seconds, rate_wanted);
+    var film_pictures: usize = 0;
+    if (restyle) {
+        film_pictures = try countPictures(job, r.source, limits.max_frames + 4);
+        if (film_pictures < min_film) return job.refuse(.input_invalid, std.fmt.comptimePrint("The film has too few pictures: at least {d} are needed, as 000001.png and on.", .{min_film}));
+        const most: usize = @min(film_pictures, limits.max_frames);
+        frames = @intCast(1 + (most - 1) / 4 * 4);
+    }
+    var wish: limits.Wish = .{ .wide = size.wide, .high = size.high, .frames = frames, .hold = @floatCast(o.hold), .steps = steps, .guidance = @floatCast(guidance), .seed = r.seed, .shift = @floatCast(o.shift), .step_cache = @floatCast(o.step_cache) };
     var cropped = false;
-    if (r.source.len != 0) {
+    var film_memory: ?[]align(4096) u8 = null;
+    defer if (film_memory) |x| System.give(x);
+    if (sort == .guided) {
+        const n = @as(usize, size.wide) * size.high * 3;
+        const looks: usize = r.references.n;
+        const film: usize = if (restyle) frames else 0;
+        const work_bytes = std.mem.alignForward(usize, gen.outline.workValues(n / 3) * 4, 4096);
+        film_memory = System.take(work_bytes + (looks + film) * n + 1) catch return job.refuse(.out_of_memory, "There is not enough memory for the pictures of the film.");
+        const values: []f32 = @alignCast(std.mem.bytesAsSlice(f32, film_memory.?[0..work_bytes]));
+        const all = film_memory.?[work_bytes..];
+        for (r.references.slice(), 0..) |path, i| _ = try open(job, path, "A picture to go by", size, .all, all[i * n ..][0..n]);
+        wish.looks = all[0 .. looks * n];
+        for (0..film) |i| {
+            if (Job.stop(job)) return error.Cancelled;
+            var room: [4200]u8 = undefined;
+            const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ r.source, i + 1 }) catch return job.refuse(.input_invalid, "The folder of the film has too long a name.");
+            const to = all[(looks + i) * n ..][0..n];
+            cropped = try open(job, path, "A picture of the film", size, .middle, to);
+            gen.outline.make(guide, to, size.wide, values);
+            try job.progress("reading", i + 1, film, 1);
+        }
+        if (restyle) wish.film = all[looks * n ..][0 .. film * n];
+    } else if (r.source.len != 0) {
         const n = @as(usize, size.wide) * size.high * 3;
         const single = for ([_][]const u8{ ".png", ".jpg", ".jpeg" }) |end| {
             if (std.ascii.endsWithIgnoreCase(r.source, end)) break true;
         } else false;
-        if (single) cropped = try open(job, r.source, "The first picture", size, Static.rgb[0..n]) else wish.given = limits.max_given;
+        if (single) cropped = try open(job, r.source, "The first picture", size, .middle, Static.rgb[0..n]) else wish.given = limits.max_given;
         const from: usize = if (single) 0 else try fromClip(job, r.source, keep);
         for (0..wish.given) |i| {
             if (!single) {
                 var room: [4200]u8 = undefined;
                 const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ r.source, from + i }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
-                cropped = try open(job, path, "A picture of the clip", size, Static.rgb[0..n]);
+                cropped = try open(job, path, "A picture of the clip", size, .middle, Static.rgb[0..n]);
             }
             for (Static.rgb[0..n], Static.source[i * n ..][0..n]) |b, *x| x.* = @as(f32, @floatFromInt(b)) / 127.5 - 1;
         }
@@ -742,7 +863,8 @@ fn work(job: *Job) !void {
     try ready(job, which, &load);
     try changed(job, m);
     try tellWords(job);
-    if (cropped) try say(.{ .note = .{ .id = r.id, .text = if (wish.given == 1) "The first picture had another shape: its edges were left out." else "The clip had another shape: its edges were left out." } });
+    if (film_pictures > wish.frames) try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "The first {d} pictures of the film are used, {d:.1} seconds: this model makes 5, 9, 13 and so on, at most {d}.", .{ wish.frames, @as(f64, @floatFromInt(wish.frames)) / @as(f64, @floatFromInt(rate)), limits.max_frames }) } });
+    if (cropped) try say(.{ .note = .{ .id = r.id, .text = if (restyle) "The film had another shape: its edges were left out." else if (wish.given == 1) "The first picture had another shape: its edges were left out." else "The clip had another shape: its edges were left out." } });
     if (wish.given != 1) try say(.{ .note = .{ .id = r.id, .text = if (keep == .last) "The new clip begins with the last five pictures of the other one and goes on from there." else "The new clip begins with the first five pictures of the other one; what follows is new." } });
     if (on_processor) try say(.{ .note = .{ .id = r.id, .text = "The processor makes this clip: it can take hours." } });
     var cache: ?[]align(4096) u8 = null;
@@ -752,7 +874,7 @@ fn work(job: *Job) !void {
         cache = System.take(need) catch return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "To leave out steps, {d:.1} GB of main memory are needed at this size, and there is less. Set it to 0 or make the clip smaller.", .{gigabytes(need)}) catch unreachable);
         wish.cache = cache.?;
     }
-    make(job, wish, negative, out) catch |err| switch (err) {
+    make(job, wish, rate, negative, out) catch |err| switch (err) {
         error.OutOfMemory => {
             const told = tooLittle(job);
             loaded.drop();
@@ -772,14 +894,19 @@ fn work(job: *Job) !void {
     };
 }
 
-/// The first of the five pictures that stay, counted from 1.
-fn fromClip(job: *const Job, folder: []const u8, keep: @TypeOf(ends[0][1])) !usize {
+/// 000001.png, 000002.png and so on in a folder, at most `most`.
+fn countPictures(job: *const Job, folder: []const u8, most: usize) !usize {
     var n: usize = 0;
     var room: [4200]u8 = undefined;
-    while (n < 100_000) : (n += 1) {
+    while (n < most) : (n += 1) {
         const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ folder, n + 1 }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
         std.Io.Dir.cwd().access(io, path, .{}) catch break;
     }
+    return n;
+}
+/// The first of the five pictures that stay, counted from 1.
+fn fromClip(job: *const Job, folder: []const u8, keep: @TypeOf(ends[0][1])) !usize {
+    const n = try countPictures(job, folder, 100_000);
     if (n < limits.max_given) return job.refuse(.input_invalid, std.fmt.comptimePrint("To go on from a clip, a folder with at least {d} of its pictures is needed.", .{limits.max_given}));
     return if (keep == .first) 1 else n - limits.max_given + 1;
 }
@@ -802,7 +929,23 @@ const Steps = struct {
     }
 };
 
-fn make(job: *Job, wish: limits.Wish, negative: []const u8, out: []const u8) !void {
+/// The clip model's picture coder goes through the film before the first step.
+const Looking = struct {
+    job: *Job,
+    failed: ?anyerror = null,
+
+    fn told(raw: ?*anyopaque, pictures: usize, all: usize) void {
+        const self: *Looking = @ptrCast(@alignCast(raw.?));
+        self.job.progress("looking", pictures, all, 1) catch |err| {
+            self.failed = err;
+        };
+    }
+};
+
+fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []const u8) !void {
+    var looking: Looking = .{ .job = job };
+    var wish = asked;
+    wish.looked = .{ .context = &looking, .done = &Looking.told };
     const r = job.run;
     const line = &Static.line;
     line.d.stop = .{ .context = job, .requested = &Job.stop };
@@ -816,9 +959,12 @@ fn make(job: *Job, wish: limits.Wish, negative: []const u8, out: []const u8) !vo
     try job.progress("making", 0, 0, 1);
     from = now();
     try line.begin(wish);
+    if (looking.failed) |err| return err;
     while (try line.load()) {}
-    std.debug.print("video_engine: began in {d} ms; {d} of {d} layers stay on the card\n", .{ (now() - from) / std.time.ns_per_ms, line.model.kept, line.model.layers });
-    if (loaded.how == .all and !on_processor and line.model.kept < line.model.layers) try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "{d} of {d} layers stay on the graphics card at this size; the others are sent there for each step, which takes longer.", .{ line.model.kept, line.model.layers }) } });
+    // The steps count anew.
+    job.told_ns = 0;
+    std.debug.print("video_engine: began in {d} ms; {d} of {d} layers stay on the card\n", .{ (now() - from) / std.time.ns_per_ms, line.model.kept, line.model.together() });
+    if (loaded.how == .all and !on_processor and line.model.kept < line.model.together()) try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "{d} of {d} layers stay on the graphics card at this size; the others are sent there for each step, which takes longer.", .{ line.model.kept, line.model.together() }) } });
     from = now();
     const passes: u64 = if (wish.guidance != 1) 2 else 1;
     var steps: Steps = .{ .job = job, .total = wish.steps * passes * line.model.layers };
@@ -846,13 +992,13 @@ fn make(job: *Job, wish: limits.Wish, negative: []const u8, out: []const u8) !vo
     var path: [2048]u8 = undefined;
     const name = std.fmt.bufPrint(&path, "{s}\\clip.mp4", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
     clip.movie = .{};
-    clip.movie.?.open(name, wish.wide, wish.high, limits.rate) catch |err| try clip.without(err);
+    clip.movie.?.open(name, wish.wide, wish.high, rate) catch |err| try clip.without(err);
     job.told_ns = 0;
     try job.progress("decoding", 0, wish.frames, 1);
     try line.finish(.{ .context = &clip, .take = &Clip.take });
     if (clip.movie) |*x| x.finish() catch |err| try clip.without(err);
     std.debug.print("video_engine: {d}x{d}, {d} pictures: {d} steps in {d} ms, decoded and written in {d} ms ({d} for files), at most {d} MB\n", .{ wish.wide, wish.high, wish.frames, wish.steps, (made - from) / std.time.ns_per_ms, (now() - made) / std.time.ns_per_ms, clip.files_ns / std.time.ns_per_ms, line.d.peak >> 20 });
-    try say(.{ .result = .{ .id = r.id, .item = 1, .kind = .frames, .path = out, .seed = wish.seed, .fps = limits.rate, .frames = wish.frames } });
+    try say(.{ .result = .{ .id = r.id, .item = 1, .kind = .frames, .path = out, .seed = wish.seed, .fps = @floatFromInt(rate), .frames = wish.frames } });
 }
 
 fn toBytes(from: []const f32, to: []u8) void {

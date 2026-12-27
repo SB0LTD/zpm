@@ -3,6 +3,12 @@
 //! reference in Hugging Face's diffusers (transformer_wan.py, Apache-2.0);
 //! the names in the file are those of Wan's own code.
 //!
+//! VACE (of Wan 2.1; transformer_wan_vace.py) has a second row of layers
+//! beside the first: they read a film that says where things are, and
+//! pictures of what they look like, and add what they make of it to every
+//! second layer or so. They run between the others, so that only one of
+//! their results is in memory at a time.
+//!
 //! Sizes are read from the file, so that small models work, too.
 const std = @import("std");
 const gen = @import("image_gen");
@@ -18,6 +24,12 @@ pub const Error = files.Error;
 pub const lanes = 128;
 pub const max_width = 5120;
 pub const max_layers = 40;
+/// Of the second row.
+pub const max_guides = 20;
+/// What it reads for each place of the latents: what stays of a film, what
+/// is to be made after it, and 64 numbers that say which pixels are which.
+pub const guide_deep = 2 * guide_latents + 64;
+pub const guide_latents = 16;
 /// Tokens the prompt is filled up to; all of them are looked at.
 pub const words = 512;
 /// Places a side for one token.
@@ -25,7 +37,7 @@ pub const side = 2;
 const time_width = 256;
 const epsilon = 1e-6;
 /// Rows of the feed-forward part at a time.
-const forward_rows = 1024;
+const forward_rows = 4096;
 /// Products of numbers in one look around, so that the screen, which may
 /// hang on the same card, never waits long.
 const most_at_once = 1 << 40;
@@ -205,8 +217,16 @@ pub const Transformer = struct {
     text_width: usize = 0,
     /// Channels of the latents.
     deep: usize = 0,
-    blocks: [max_layers]Block = undefined,
-    tables: [max_layers]Six = undefined,
+    /// The layers, then those of the second row.
+    blocks: [max_layers + max_guides]Block = undefined,
+    tables: [max_layers + max_guides]Six = undefined,
+    guides: usize = 0,
+    /// What leaves each layer of the second row, and what enters its first.
+    leave: [max_guides]Dense = undefined,
+    leave_weight: [max_guides]u64 = undefined,
+    enter: Dense = .{},
+    guide_weight: u64 = 0,
+    guide_bias: u64 = 0,
     last_table: [2 * max_width]f32 = undefined,
     time0: Dense = .{},
     time2: Dense = .{},
@@ -240,21 +260,19 @@ pub const Transformer = struct {
         self.text_width = @intCast((try f.shape("text_embedding.0.weight"))[1]);
         if (self.width == 0 or self.width % lanes != 0 or self.width > max_width or self.hidden % 16 != 0 or self.hidden > files.max_row or self.text_width % 16 != 0 or self.deep > max_deep or self.deep % 4 != 0) return weights.wrong("a model of {d} by {d} numbers is not known here", .{ self.width, self.hidden });
         self.layers = 0;
-        while (self.layers < max_layers) : (self.layers += 1) {
-            const i = self.layers;
-            var prefix: weights.Name = .{};
-            var name: weights.Name = .{};
-            const at = try prefix.of("blocks.{d}", .{i});
-            if (!f.has(try name.of("{s}.modulation", .{at}))) break;
-            self.blocks[i] = .{
-                .own = try .open(f, changes, try name.of("{s}.self_attn", .{at}), self.width),
-                .prompt = try .open(f, changes, try name.of("{s}.cross_attn", .{at}), self.width),
-                .up = try .open(f, changes, try name.of("{s}.ffn.0", .{at}), self.hidden, self.width),
-                .down = try .open(f, changes, try name.of("{s}.ffn.2", .{at}), self.width, self.hidden),
-            };
-            (try f.tensor(try name.of("{s}.modulation", .{at}), &.{ 6, self.width })).read(0, self.tables[i][0 .. 6 * self.width]);
-        }
+        self.guides = 0;
+        while (self.layers < max_layers and try self.openBlock("blocks.{d}", self.layers, self.layers)) self.layers += 1;
         if (self.layers == 0) return weights.wrong("the file has no layers", .{});
+        while (self.guides < max_guides and try self.openBlock("vace_blocks.{d}", self.guides, self.layers + self.guides)) self.guides += 1;
+        if (self.guides != 0) {
+            if (self.layers % self.guides != 0 or self.deep != guide_latents) return weights.wrong("{d} layers beside {d} are not known here", .{ self.guides, self.layers });
+            _ = try f.tensor("vace_patch_embedding.weight", &.{ self.width, guide_deep, 1, side, side });
+            self.enter = try .open(f, changes, "vace_blocks.0.before_proj", self.width, self.width);
+            for (self.leave[0..self.guides], 0..) |*m, i| {
+                var name: weights.Name = .{};
+                m.* = try .open(f, changes, try name.of("vace_blocks.{d}.after_proj", .{i}), self.width, self.width);
+            }
+        }
         (try f.tensor("head.modulation", &.{ 2, self.width })).read(0, self.last_table[0 .. 2 * self.width]);
         self.time0 = try .open(f, changes, "time_embedding.0", self.width, time_width);
         self.time2 = try .open(f, changes, "time_embedding.2", self.width, self.width);
@@ -265,6 +283,27 @@ pub const Transformer = struct {
         self.text0 = try .open(f, changes, "text_embedding.0", self.width, self.text_width);
         self.text2 = try .open(f, changes, "text_embedding.2", self.width, self.width);
         self.last = try .open(f, changes, "head.head", self.patch(), self.width);
+    }
+    /// False: the file has no such layer.
+    fn openBlock(self: *Transformer, comptime form: []const u8, i: usize, to: usize) Error!bool {
+        const f = &self.file;
+        const changes = self.changes;
+        var prefix: weights.Name = .{};
+        var name: weights.Name = .{};
+        const at = try prefix.of(form, .{i});
+        if (!f.has(try name.of("{s}.modulation", .{at}))) return false;
+        self.blocks[to] = .{
+            .own = try .open(f, changes, try name.of("{s}.self_attn", .{at}), self.width),
+            .prompt = try .open(f, changes, try name.of("{s}.cross_attn", .{at}), self.width),
+            .up = try .open(f, changes, try name.of("{s}.ffn.0", .{at}), self.hidden, self.width),
+            .down = try .open(f, changes, try name.of("{s}.ffn.2", .{at}), self.width, self.hidden),
+        };
+        (try f.tensor(try name.of("{s}.modulation", .{at}), &.{ 6, self.width })).read(0, self.tables[to][0 .. 6 * self.width]);
+        return true;
+    }
+    /// Layers of both rows.
+    pub fn together(self: *const Transformer) usize {
+        return self.layers + self.guides;
     }
     pub const max_deep = 64;
     pub const block_slots = 10;
@@ -289,7 +328,7 @@ pub const Transformer = struct {
 
     pub fn matrixBytes(self: *Transformer) u64 {
         var sum: u64 = 0;
-        for (self.blocks[0..self.layers]) |*b| for (b.matrices()) |m| {
+        for (self.blocks[0..self.together()]) |*b| for (b.matrices()) |m| {
             sum += m.bytes();
         };
         return sum;
@@ -299,10 +338,10 @@ pub const Transformer = struct {
         const f = &self.file;
         const c = self.changes;
         const w = self.width;
-        for (self.blocks[0..self.layers], 0..) |*b, i| {
+        for (self.blocks[0..self.together()], 0..) |*b, i| {
             var prefix: weights.Name = .{};
             var name: weights.Name = .{};
-            const at = try prefix.of("blocks.{d}", .{i});
+            const at = if (i < self.layers) try prefix.of("blocks.{d}", .{i}) else try prefix.of("vace_blocks.{d}", .{i - self.layers});
             try b.own.place(d, f, c, try name.of("{s}.self_attn", .{at}), w);
             try b.prompt.place(d, f, c, try name.of("{s}.cross_attn", .{at}), w);
             b.up.bias = try files.rowOn(d, f, c, try name.of("{s}.ffn.0", .{at}), true, self.hidden);
@@ -311,16 +350,20 @@ pub const Transformer = struct {
             b.norm = try files.rowOn(d, f, c, try name.of("{s}.norm3", .{at}), true, w);
             if (try files.rowOn(d, f, c, try name.of("{s}.norm3", .{at}), false, w) != b.norm + w * 4) unreachable;
         }
-        self.in_weight = try d.take(w * self.patch() * device.width(d.operand));
-        {
-            const mark = d.used;
-            defer d.used = mark;
-            const from = try f.tensor("patch_embedding.weight", &.{ w, self.deep, 1, side, side });
-            const raw = try d.take(from.bytes.len);
-            try d.put(raw, from.bytes);
-            try d.run(.unpack, from.values, .{ .p = .{ raw, self.in_weight, 0, 0, 0, 0 }, .n = .{ nn.number(from.kind), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
-        }
+        self.in_weight = try self.placePatch(d, "patch_embedding.weight", self.deep);
         self.in_bias = try files.rowOn(d, f, c, "patch_embedding", true, w);
+        if (self.guides != 0) {
+            self.guide_weight = try self.placePatch(d, "vace_patch_embedding.weight", guide_deep);
+            self.guide_bias = try files.rowOn(d, f, c, "vace_patch_embedding", true, w);
+            // Small beside the layers: these always stay.
+            self.enter.bias = try files.rowOn(d, f, c, "vace_blocks.0.before_proj", true, w);
+            for (self.leave[0..self.guides], self.leave_weight[0..self.guides], 0..) |*m, *to, i| {
+                var name: weights.Name = .{};
+                m.bias = try files.rowOn(d, f, c, try name.of("vace_blocks.{d}.after_proj", .{i}), true, w);
+                to.* = try m.unpack(d);
+                try d.breathe();
+            }
+        }
         self.text0.bias = try files.rowOn(d, f, c, "text_embedding.0", true, w);
         self.text2.bias = try files.rowOn(d, f, c, "text_embedding.2", true, w);
         self.last.bias = try files.rowOn(d, f, c, "head.head", true, self.patch());
@@ -328,21 +371,31 @@ pub const Transformer = struct {
         self.first = d.base + d.used;
         self.loaded = 0;
     }
+    fn placePatch(self: *const Transformer, d: *Device, name: []const u8, deep: u64) Error!u64 {
+        const from = try self.file.tensor(name, &.{ self.width, deep, 1, side, side });
+        const to = try d.take(from.values * device.width(d.operand));
+        const mark = d.used;
+        defer d.used = mark;
+        const raw = try d.take(from.bytes.len);
+        try d.put(raw, from.bytes);
+        try d.run(.unpack, from.values, .{ .p = .{ raw, to, 0, 0, 0, 0 }, .n = .{ nn.number(from.kind), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        return to;
+    }
     /// Keeps as many blocks as leave `room` free, at most `most`, and gives
     /// back where the free part starts.
     pub fn keep(self: *Transformer, d: *const Device, most: usize, room: u64) u64 {
         // The processor uses the file itself.
         if (d.card == null) return self.first - d.base;
         var at = self.first - d.base;
-        const all = @min(most, self.layers);
-        self.kept = for (self.blocks[0..all], 0..) |*b, i| {
+        const wanted = @min(most, self.together());
+        self.kept = for (self.blocks[0..wanted], 0..) |*b, i| {
             var bytes: u64 = 0;
             for (b.matrices()) |m| bytes += m.bytes();
             if (at + bytes + room > d.size) break i;
             at += bytes;
-        } else all;
+        } else wanted;
         self.loaded = @min(self.loaded, self.kept);
-        for (self.blocks[self.kept..self.layers]) |*b| for (b.matrices()) |m| {
+        for (self.blocks[self.kept..self.together()]) |*b| for (b.matrices()) |m| {
             m.place = 0;
         };
         return at;
@@ -390,7 +443,7 @@ pub const Transformer = struct {
         const kind = device.width(d.operand);
         var extra: u64 = 0;
         var forward_extra: u64 = 0;
-        for (self.blocks[0..self.layers], 0..) |b, i| {
+        for (self.blocks[0..self.together()], 0..) |b, i| {
             var copy = b;
             // As if sent each time, when it is.
             const sent = d.card != null and i >= self.kept;
@@ -401,7 +454,9 @@ pub const Transformer = struct {
         }
         const looking = n * w * (4 + 4 * kind + 4) + @as(u64, words) * w * (2 * kind + 4) + w * w * kind + extra;
         const forward = 2 * w * self.hidden * kind + forward_extra + @min(n, forward_rows) * (w * (4 + kind) + self.hidden * (4 + kind) + 8);
-        return n * w * 4 + 12 * w * 4 + n * 8 + @max(looking, forward) + n * lanes * 4 + (2 << 20);
+        // The second row's own numbers, and what it adds to a layer.
+        const beside: u64 = if (self.guides == 0) 0 else 2 * n * w * 4 + w * 4 + self.enter.extra(d) + w * w * kind + n * guide_deep * side * side * (4 + kind) + 4096;
+        return n * w * 4 + beside + 12 * w * 4 + n * 8 + @max(looking, forward) + n * lanes * 4 + (2 << 20);
     }
 
     /// The turn of each token by its place in time and in the picture.
@@ -482,10 +537,64 @@ pub const Transformer = struct {
     /// Called after each block; with a `cache` the last number may follow the
     /// first.
     pub const Told = struct {
+        /// Only for models with a second row of layers, and then always.
+        guide: ?Guide = null,
         cache: ?*Cache = null,
         context: ?*anyopaque = null,
         done: ?*const fn (?*anyopaque, block: usize, blocks: usize) void = null,
     };
+
+    /// What the second row reads.
+    pub const Guide = struct {
+        /// [frame][y][x][32]: the latents of what stays, then of what is only
+        /// followed.
+        latents: []const f32,
+        /// So many frames in front are pictures of what things look like: no
+        /// pixel of them is to be made.
+        looks: usize = 0,
+        strength: f32 = 1,
+    };
+
+    /// The second row's numbers before its first layer: out[n][width] f32.
+    /// `x` is the clip before the first.
+    fn guided(self: *const Transformer, d: *Device, g: *const Guide, s: Shape, x: u64, out: u64) Error!void {
+        const mark = d.used;
+        defer d.used = mark;
+        const n = s.tokens();
+        const w = self.width;
+        const p = guide_deep * side * side;
+        const kind = device.width(d.operand);
+        const raw = try d.take(n * p * 4);
+        const in = try d.take(n * @max(p, w) * kind);
+        var some: [64][p]f32 = undefined;
+        var from: usize = 0;
+        while (from < n) : (from += some.len) {
+            const count: usize = @min(some.len, n - from);
+            for (some[0..count], from..) |*to, i| {
+                const places = 2 * guide_latents * side * side;
+                gather(s, i, g.latents, 2 * guide_latents, to[0..places]);
+                @memset(to[places..], if (i < g.looks * s.picture()) 0 else 1);
+            }
+            try d.put(raw + from * p * 4, std.mem.sliceAsBytes(some[0..count]));
+        }
+        try d.run(.convert, n * p, .{ .p = .{ raw, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try d.multiply(.{ .rows = n, .inner = p, .columns = w, .x = in, .w = self.guide_weight, .out = out });
+        try d.run(.bias, n * w, .{ .p = .{ out, self.guide_bias, 0, 0, 0, 0 }, .n = .{ @intCast(w), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try d.run(.convert, n * w, .{ .p = .{ out, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try self.enter.apply(d, in, n, out);
+        try d.run(.add, n * w, .{ .p = .{ out, x, 0, 0, 0, 0 } });
+        try d.breathe();
+    }
+    /// What layer `i` of the second row says: out[n][width] f32.
+    fn said(self: *const Transformer, d: *Device, i: usize, y: u64, n: u64, out: u64) Error!void {
+        const mark = d.used;
+        defer d.used = mark;
+        const w = self.width;
+        const in = try d.take(n * w * device.width(d.operand));
+        try d.run(.convert, n * w, .{ .p = .{ y, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try d.multiply(.{ .rows = n, .inner = w, .columns = w, .x = in, .w = self.leave_weight[i], .out = out });
+        try d.run(.bias, n * w, .{ .p = .{ out, self.leave[i].bias, 0, 0, 0, 0 }, .n = .{ @intCast(w), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+    }
 
     /// One look at the clip: latents[frame][y][x][channel] on this processor
     /// to the way from the clip to the noise, in the same order. The first
@@ -508,7 +617,7 @@ pub const Transformer = struct {
             var from: usize = 0;
             while (from < n) : (from += some.len) {
                 const count = @min(some.len, n - from);
-                for (0..count) |i| self.token(s, from + i, latents, room[i * p ..][0..p]);
+                for (0..count) |i| gather(s, from + i, latents, self.deep, room[i * p ..][0..p]);
                 try d.put(raw + from * p * 4, std.mem.sliceAsBytes(room[0 .. count * p]));
             }
             try d.run(.convert, n * p, .{ .p = .{ raw, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
@@ -518,23 +627,36 @@ pub const Transformer = struct {
         const six = try d.take(6 * w * 4);
         const start_six = try d.take(6 * w * 4);
         var rows: [6 * max_width]f32 = undefined;
-        const all: usize = n * w;
-        if (told.cache) |c| try c.before(d, x, all);
+        const every: usize = n * w;
+        if (told.cache) |c| try c.before(d, x, every);
+        std.debug.assert((told.guide != null) == (self.guides != 0));
+        const second = if (told.guide != null) try d.take(n * w * 4) else 0;
+        const adds = if (told.guide != null) try d.take(n * w * 4) else 0;
+        const strength = if (told.guide != null) try d.take(w * 4) else 0;
+        if (told.guide) |*g| {
+            @memset(rows[0..w], g.strength);
+            try d.put(strength, std.mem.sliceAsBytes(rows[0..w]));
+            try self.guided(d, g, s, x, second);
+        }
+        const apart = if (self.guides == 0) 1 else self.layers / self.guides;
         const skipped = for (self.blocks[0..self.layers], self.tables[0..self.layers], 0..) |*b, *table, i| {
-            for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
-                for (rows[0 .. 6 * w], table[0 .. 6 * w], t.six[0 .. 6 * w]) |*r, a, c| r.* = a + c;
-                for ([_]usize{ 1, 4 }) |k| for (rows[k * w ..][0..w]) |*r| {
-                    r.* += 1;
-                };
-                try d.put(to, std.mem.sliceAsBytes(rows[0 .. 6 * w]));
+            const helped = self.guides != 0 and i % apart == 0;
+            if (helped) {
+                const g = self.layers + i / apart;
+                try self.sixes(d, &self.tables[g], now, start, six, start_six, &rows);
+                try self.blocks[g].run(d, second, n, still, turned, text, six, start_six);
+                try self.said(d, i / apart, second, n, adds);
+                try d.breathe();
             }
+            try self.sixes(d, table, now, start, six, start_six, &rows);
             try b.run(d, x, n, still, turned, text, six, start_six);
+            if (helped) try d.run(.add_gated, n * w, .{ .p = .{ x, adds, strength, strength, 0, 0 }, .n = .{ @intCast(w), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
             try d.breathe();
-            const enough = i == 0 and self.layers > 1 and if (told.cache) |c| try c.enough(d, x, all) else false;
+            const enough = i == 0 and self.layers > 1 and if (told.cache) |c| try c.enough(d, x, every) else false;
             if (told.done) |f| f(told.context, if (enough) self.layers else i + 1, self.layers);
             if (enough) break true;
         } else false;
-        if (told.cache) |c| if (!skipped and self.layers > 1) try c.after(d, x, all);
+        if (told.cache) |c| if (!skipped and self.layers > 1) try c.after(d, x, every);
         for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
             for (0..2) |k| for (rows[k * w ..][0..w], self.last_table[k * w ..][0..w], t.embedded[0..w]) |*r, a, c| {
                 r.* = a + c + @as(f32, @floatFromInt(k));
@@ -555,13 +677,25 @@ pub const Transformer = struct {
             for (0..count) |i| self.untoken(s, from + i, room[i * p ..][0..p], out);
         }
     }
-    /// A token of the model's input: [channel][y][x].
-    fn token(self: *const Transformer, s: Shape, i: usize, latents: []const f32, to: []f32) void {
+    /// A layer's six rows at both times, sent to the device.
+    fn sixes(self: *const Transformer, d: *Device, table: *const Six, now: *const Time, start: *const Time, six: u64, start_six: u64, rows: *Six) Error!void {
+        const w = self.width;
+        for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
+            for (rows[0 .. 6 * w], table[0 .. 6 * w], t.six[0 .. 6 * w]) |*r, a, c| r.* = a + c;
+            for ([_]usize{ 1, 4 }) |k| for (rows[k * w ..][0..w]) |*r| {
+                r.* += 1;
+            };
+            try d.put(to, std.mem.sliceAsBytes(rows[0 .. 6 * w]));
+        }
+    }
+    /// A token of the model's input: [channel][y][x], from latents of `deep`
+    /// channels.
+    fn gather(s: Shape, i: usize, latents: []const f32, deep: usize, to: []f32) void {
         const t = i / s.picture();
         const y = i / s.wide % s.high * side;
         const x = i % s.wide * side;
         for (0..side) |v| for (0..side) |u| {
-            const from = latents[((t * s.high * side + y + v) * s.wide * side + x + u) * self.deep ..][0..self.deep];
+            const from = latents[((t * s.high * side + y + v) * s.wide * side + x + u) * deep ..][0..deep];
             for (from, 0..) |value, c| to[(c * side + v) * side + u] = value;
         };
     }

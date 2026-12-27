@@ -1,6 +1,6 @@
 //! Products of matrices and attention on the card's tensor cores, in Sig.
 //!
-//! These two kernels are made of threads that work together: a block of 128
+//! These kernels are made of threads that work together: a block of 128
 //! threads keeps a tile of the result in its registers and goes along the
 //! inner side, bringing in the next piece of both matrices at a time. The
 //! tensor cores' own instruction (PTX `mma.sync` m16n8k16) belongs to 32
@@ -75,6 +75,14 @@ pub const Product = struct {
     pub fn blocks(a: Args) u32 {
         return ((a.n[1] + side - 1) / side) * ((a.n[2] + side - 1) / side);
     }
+    /// How many products of two numbers are added up.
+    pub fn sums(a: Args) u64 {
+        return @as(u64, a.n[0]) * a.n[1] * a.n[2];
+    }
+    /// Itself; see Convolution.
+    pub inline fn view(a: Args) Args {
+        return a;
+    }
     inline fn first(group: u32, a: Args) [2]u32 {
         const across = (a.n[1] + side - 1) / side;
         const down = (a.n[2] + side - 1) / side;
@@ -132,6 +140,78 @@ pub const Product = struct {
     }
 };
 
+/// A convolution as a Product whose rows of x are never written down: each
+/// piece of eight channels is read from the pictures where it lies. The same
+/// sums in the same order as kernels.around or around_time and then a Product.
+/// Pictures are f16, [y][x][channel].
+/// p: three pictures, the last the newest (0: nothing but zeros, not for the
+/// last; with one picture all three are the same), w, out.
+/// n: width and height of a picture, channels (a multiple of 8), first line
+///    of the result, `shape`, columns, how many blocks follow each other,
+///    rows (pixels of the result), width of the result.
+pub const Convolution = struct {
+    pub const words = Product.words;
+
+    /// `side`: 3 or 1 places. step 2: every second pixel, padded right and
+    /// below only. zoom 2: every pixel counts four times.
+    pub fn shape(side: u32, pictures: u32, step: u32, zoom: u32) u32 {
+        return side | pictures << 8 | step << 16 | zoom << 24;
+    }
+    /// The product it stands for.
+    pub inline fn view(a: Args) Args {
+        const side = a.n[4] & 255;
+        const inner = (a.n[4] >> 8 & 255) * side * side * a.n[2];
+        return .{ .p = .{ 0, a.p[3], a.p[4], 0, 0, 0 }, .n = .{ inner, a.n[5], a.n[7], 0, inner, a.n[5], a.n[6], 0, 0, 0 } };
+    }
+
+    pub inline fn bring(t: u32, group: u32, a: Args, k: u32, s: Shared) void {
+        const v = view(a);
+        const from = Product.first(group, v);
+        const side = a.n[4] & 255;
+        const step = a.n[4] >> 16 & 255;
+        const zoom = a.n[4] >> 24;
+        const shift: u5 = @intCast(zoom - 1);
+        const pad: u32 = if (step == 1) side / 2 else 0;
+        // The same for all pieces of a thread: their numbers differ by 128.
+        const lane = k + t % 8 * 8;
+        const at = @min(lane, v.n[0] - 8);
+        const place = at / a.n[2];
+        const channel = at % a.n[2];
+        const within = place % (side * side);
+        const picture = place / (side * side);
+        const own = if (picture == 0) a.p[0] else if (picture == 1) a.p[1] else a.p[2];
+        const here = if (own != 0) own else a.p[2];
+        // One more than the place, so that it stays above zero.
+        const down = within / side + 1 - pad;
+        const across = within % side + 1 - pad;
+        const high = a.n[1] * zoom;
+        const wide = a.n[0] * zoom;
+        const there = @intFromBool(own != 0) & @intFromBool(lane < v.n[0]);
+
+        var x: [8]Eight = undefined;
+        var w: [8]Eight = undefined;
+        var inside: [8]bool = undefined;
+        inline for (0..8) |i| {
+            const row = t / 8 + @as(u32, i) * (threads / 8);
+            const pixel = @min(from[0] + row, a.n[7] - 1);
+            const line = pixel / a.n[8];
+            const py = (a.n[3] + line) * step + down;
+            const px = (pixel - line * a.n[8]) * step + across;
+            inside[i] = there & @intFromBool(from[0] + row < a.n[7]) & @intFromBool(py >= 1) & @intFromBool(px >= 1) & @intFromBool(py <= high) & @intFromBool(px <= wide) != 0;
+            const y = @min(@max(py, 1), high) - 1 >> shift;
+            const z = @min(@max(px, 1), wide) - 1 >> shift;
+            x[i] = eight(here + 2 * ((@as(u64, y) * a.n[0] + z) * a.n[2] + channel));
+            w[i] = eight(v.p[1] + 2 * (@as(u64, @min(from[1] + row, v.n[1] - 1)) * v.n[4] + at));
+        }
+        inline for (0..8) |i| {
+            const row = t / 8 + @as(u32, i) * (threads / 8);
+            const to = row * Product.pitch + t % 8 * 8;
+            putEight(s, to, only(inside[i], x[i]));
+            putEight(s, Product.side * Product.pitch + to, only(lane < v.n[0] and from[1] + row < v.n[1], w[i]));
+        }
+    }
+};
+
 /// Attention from queries, keys and values to the mixed values, without
 /// writing down who looks at whom.
 /// p: q, k, v: [head][token][lanes] in a half kind; out: f32
@@ -145,8 +225,11 @@ pub const Attention = struct {
     pub const keys = 32;
     pub const part = 128;
     pub const pitch = part + 8;
-    pub const v_pitch = keys + 8;
-    pub const words = (queries + keys) * pitch + part * v_pitch;
+    /// Values lie as the second product takes them: [two keys][lane][key], so
+    /// that they are written sixteen bytes at a time. (Written one by one as
+    /// [lane][key], sixteen threads of a warp met in one bank of the memory.)
+    pub const v_pitch = 2 * part + 16;
+    pub const words = (queries + keys) * pitch + keys / 2 * v_pitch;
     const k_start = queries * pitch;
     const v_start = k_start + keys * pitch;
 
@@ -160,6 +243,10 @@ pub const Attention = struct {
 
     pub fn blocks(a: Args) u32 {
         return a.n[3] * (a.n[2] / part) * ((a.n[0] + queries - 1) / queries);
+    }
+    /// How many products of two numbers are added up.
+    pub fn sums(a: Args) u64 {
+        return 2 * @as(u64, a.n[0]) * a.n[1] * a.n[2] * a.n[3];
     }
     const Where = struct { head: u32, part: u32, query: u32 };
     inline fn where(group: u32, a: Args) Where {
@@ -183,8 +270,7 @@ pub const Attention = struct {
             putEight(s, row * pitch + piece % 16 * 8, only(w.query + row < a.n[0], q[i]));
         }
     }
-    /// Keys, lanes from `lane` on; with `values` the values, turned:
-    /// [lane][key].
+    /// Keys, lanes from `lane` on; with `values` the values, too.
     pub inline fn bringKeys(t: u32, group: u32, a: Args, key: u32, lane: u32, values: bool, s: Shared) void {
         const w = where(group, a);
         const start = @as(u64, w.head / a.n[4]) * a.n[1] * a.n[2];
@@ -194,18 +280,33 @@ pub const Attention = struct {
             const piece = t + @as(u32, i) * threads;
             const from = start + @as(u64, @min(key + piece / 16, a.n[1] - 1)) * a.n[2] + piece % 16 * 8;
             k[i] = eight(a.p[1] + 2 * (from + lane));
-            v[i] = eight(a.p[2] + 2 * (from + w.part * part));
+            // Two keys that follow each other: v[0] and v[1], v[2] and v[3].
+            const own = key + valueRow(t, i);
+            v[i] = eight(a.p[2] + 2 * (start + @as(u64, @min(own, a.n[1] - 1)) * a.n[2] + w.part * part + t % 16 * 8));
         }
         inline for (0..4) |i| {
             const piece = t + @as(u32, i) * threads;
             const row = piece / 16;
             const inside = key + row < a.n[1];
             putEight(s, k_start + row * pitch + piece % 16 * 8, only(inside, k[i]));
-            const x = only(inside, v[i]);
-            if (values) inline for (0..8) |j| {
-                s[v_start + (piece % 16 * 8 + @as(u32, j)) * v_pitch + row] = @truncate(x[j / 2] >> (j % 2 * 16));
-            };
         }
+        if (values) inline for (0..2) |i| {
+            const row = valueRow(t, 2 * i);
+            const x = only(key + row < a.n[1], v[2 * i]);
+            const y = only(key + row + 1 < a.n[1], v[2 * i + 1]);
+            inline for (0..2) |h| {
+                var both: Eight = undefined;
+                inline for (0..2) |j| {
+                    both[2 * j] = (x[2 * h + j] & 0xffff) | (y[2 * h + j] << 16);
+                    both[2 * j + 1] = (x[2 * h + j] >> 16) | (y[2 * h + j] & 0xffff0000);
+                }
+                putEight(s, v_start + row / 2 * v_pitch + t % 16 * 16 + @as(u32, h) * 8, both);
+            }
+        };
+    }
+    /// Which of the piece's keys the i-th values of a thread belong to.
+    inline fn valueRow(t: u32, comptime i: u32) u32 {
+        return (t / 16 + i / 2 * 8) * 2 + i % 2;
     }
     pub inline fn query(t: u32, lane: u32, s: Shared) [4]u32 {
         var r: [4]u32 = undefined;
@@ -227,7 +328,7 @@ pub const Attention = struct {
         var r: [2]u32 = undefined;
         inline for (0..2) |i| {
             const h = Hold.b(t % 32, i);
-            r[i] = pair(s, v_start + (@as(u32, n) * 8 + h[1]) * v_pitch + @as(u32, half) * 16 + h[0]);
+            r[i] = pair(s, v_start + (@as(u32, half) * 8 + h[0] / 2) * v_pitch + (@as(u32, n) * 8 + h[1]) * 2);
         }
         return r;
     }
@@ -326,14 +427,16 @@ inline fn tensor(comptime brain: bool, a: [4]u32, b: [2]u32, c: *[4]f32) void {
     c.* = .{ r0, r1, r2, r3 };
 }
 
-pub inline fn product(comptime brain: bool, t: u32, group: u32, a: Args, s: Shared) void {
+/// `From`: Product or Convolution, which bring in different rows of x.
+pub inline fn product(comptime brain: bool, comptime From: type, t: u32, group: u32, a: Args, s: Shared) void {
     @setEvalBranchQuota(100_000);
     const P = Product;
-    if (group >= P.blocks(a)) return;
+    const v = From.view(a);
+    if (group >= P.blocks(v)) return;
     var c: P.Sums = @splat(@splat(@splat(0)));
     var k: u32 = 0;
-    while (k < a.n[0]) : (k += P.depth) {
-        P.bring(t, group, a, k, s);
+    while (k < v.n[0]) : (k += P.depth) {
+        From.bring(t, group, a, k, s);
         wait();
         inline for (0..P.depth / 16) |step| {
             var l: [4][4]u32 = undefined;
@@ -344,7 +447,7 @@ pub inline fn product(comptime brain: bool, t: u32, group: u32, a: Args, s: Shar
         }
         wait();
     }
-    P.leave(t, group, a, &c);
+    P.leave(t, group, v, &c);
 }
 
 pub inline fn attention(comptime brain: bool, t: u32, group: u32, a: Args, s: Shared) void {

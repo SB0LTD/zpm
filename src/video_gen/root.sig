@@ -1,5 +1,6 @@
 //! Clips from words and a first picture, on an NVIDIA card: Wan 2.2 TI2V 5B
-//! (Apache-2.0). It works on the card with image_gen's device and kernels.
+//! (Apache-2.0), and Wan 2.1 VACE 1.3B (Apache-2.0), which follows a film or
+//! shows what is on some pictures. It works on the card with image_gen's device and kernels.
 //!
 //!   text         the prompt's pieces and UMT5, which reads them
 //!   transformer  the clip model

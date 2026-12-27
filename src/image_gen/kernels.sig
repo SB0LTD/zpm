@@ -4,7 +4,7 @@
 //!
 //! Each kernel makes one thing for one item (one value, or one row) and never
 //! waits for another item, so there is nothing shared and no barrier; tiles.sig
-//! has the two in which threads work together. All have
+//! has those in which threads work together. All have
 //! the same parameters (`Args`); the comment above each says what they mean.
 //!
 //! kernels.ptx is this file as PTX. After a change, make it again:
@@ -538,13 +538,14 @@ fn Entry(comptime k: Kernel) type {
 }
 
 /// The kernels of tiles.sig; the last parameter is not used.
-pub const Tile = enum { multiply_brain, multiply_half, attend_brain, attend_half };
+pub const Tile = enum { multiply_brain, multiply_half, attend_brain, attend_half, convolve_half };
 
 fn TileEntry(comptime k: Tile) type {
     return struct {
         const words = switch (k) {
             .multiply_brain, .multiply_half => tiles.Product.words,
-            else => tiles.Attention.words,
+            .attend_brain, .attend_half => tiles.Attention.words,
+            .convolve_half => tiles.Convolution.words,
         };
         var shared: [words]u16 align(16) addrspace(.shared) = undefined;
         fn start(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, f0: f32, f1: f32, _: u32) callconv(.kernel) void {
@@ -557,10 +558,11 @@ fn TileEntry(comptime k: Tile) type {
             const a: Args = .{ .p = .{ p0, p1, p2, p3, p4, p5 }, .n = .{ n0, n1, n2, n3, n4, n5, n6, n7, n8, n9 }, .f = .{ f0, f1 } };
             @setEvalBranchQuota(100_000);
             switch (k) {
-                .multiply_brain => tiles.product(true, thread, group, a, &shared),
-                .multiply_half => tiles.product(false, thread, group, a, &shared),
+                .multiply_brain => tiles.product(true, tiles.Product, thread, group, a, &shared),
+                .multiply_half => tiles.product(false, tiles.Product, thread, group, a, &shared),
                 .attend_brain => tiles.attention(true, thread, group, a, &shared),
                 .attend_half => tiles.attention(false, thread, group, a, &shared),
+                .convolve_half => tiles.product(false, tiles.Convolution, thread, group, a, &shared),
             }
         }
     };

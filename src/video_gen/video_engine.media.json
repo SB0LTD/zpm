@@ -80,6 +80,49 @@
     {"id": "shift", "name": "Shift", "help": "Above 5, more steps go into the movement and the layout; below, more into the details.", "kind": "number", "min": 1, "max": 20, "step": 0.5, "usual": 5},
     {"id": "step_cache", "name": "Leave out steps", "help": "0 works out every step. Otherwise a step that would change about the same as the last one is left out for the most part: 0.05 is careful, 0.2 is fast and coarser. Takes up to 3 GB of main memory.", "kind": "number", "min": 0, "max": 0.5, "step": 0.01, "usual": 0}
    ]
+  },
+  {
+   "id": "wan2.1-vace-1.3b",
+   "name": "Wan 2.1 VACE 1.3B",
+   "license": "Apache-2.0",
+   "note": "Gives a film another look and keeps its outlines and movement, or makes a clip with what is on up to three pictures. 832 x 480. It was taught with 81 pictures at 16 a second; longer clips can drift. It needs many steps with guidance, so a clip takes many minutes. No sound. Needs an NVIDIA card with 8 GB.",
+   "tip": "Describe the whole picture as it should become, not only the change: \"a clay figure walks through a paper forest, soft studio light\". With pictures to go by, say what is on them; the model does not know them by number.",
+   "path": "C:\\Just-Things\\Projects\\Models\\wan2.1-vace-1.3b",
+   "memory_mb": 6000,
+   "tasks": ["video"],
+   "workflows": ["create", "transform"],
+   "min_side": 256,
+   "max_side": 832,
+   "grid": 16,
+   "max_pixels": 399360,
+   "width": 832,
+   "height": 480,
+   "sizes": [
+    {"name": "Wide", "width": 832, "height": 480},
+    {"name": "Tall", "width": 480, "height": 832},
+    {"name": "Square", "width": 624, "height": 624}
+   ],
+   "max_steps": 50,
+   "steps": 25,
+   "max_guidance": 10,
+   "guidance": 5,
+   "max_count": 1,
+   "max_references": 3,
+   "start_image": false,
+   "end_image": false,
+   "preview": true,
+   "fps": [16],
+   "min_seconds": 1,
+   "max_seconds": 5,
+   "seconds": 5,
+   "options": [
+    {"id": "guide", "workflows": ["transform"], "name": "What is taken from the film", "help": "Edges: the outlines of everything in it. Lines of a drawing: dark lines on light paper. Light and dark: the film without its colours; the light stays as it was. Ready made: the film is a control film already (edges, depth, pose) and is used as it is.", "kind": "choice", "choices": ["Edges", "Lines of a drawing", "Light and dark", "Ready made"]},
+    {"id": "hold", "name": "How closely it is followed", "help": "The film, or the pictures to go by. 1 is what the model was taught with; lower leaves more to the words, 0 looks at neither.", "kind": "number", "min": 0, "max": 2, "step": 0.05, "usual": 1},
+    {"id": "memory", "name": "Memory", "help": "Automatic keeps as many of the model's layers on the graphics card as the size and length of the clip leave room for. Low sends all of them there for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"]},
+    {"id": "anyway", "name": "Go on without enough memory", "help": "Takes more of the graphics card's memory than is free, which Windows then lends from main memory: that can be very slow.", "kind": "toggle"},
+    {"id": "shift", "name": "Shift", "help": "Higher spends more steps on the movement and the layout, lower on the details.", "kind": "number", "min": 1, "max": 20, "step": 0.5, "usual": 16},
+    {"id": "step_cache", "name": "Leave out steps", "help": "0 works out every step. Otherwise a step that would change about the same as the last one is left out for the most part: 0.05 is careful, 0.2 is fast and coarser. Takes up to 3 GB of main memory.", "kind": "number", "min": 0, "max": 0.5, "step": 0.01, "usual": 0}
+   ]
   }
  ]
 }

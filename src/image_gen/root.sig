@@ -13,6 +13,7 @@
 //!   plain        the layers both are made of
 const std = @import("std");
 pub const kernels = @import("kernels.sig");
+pub const tiles = @import("tiles.sig");
 pub const device = @import("device.sig");
 pub const weights = @import("weights.sig");
 pub const nn = @import("nn.sig");
