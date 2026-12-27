@@ -64,11 +64,55 @@ pub fn frame(samples: *const [WINDOW]f32, filters: []const f32, out: []f32) void
     }
 }
 
-/// Whisper's scale: at most 8 below the loudest, then around zero.
-pub fn normalize(all: []f32) void {
+pub fn loudest(all: []const f32) f32 {
     var most: f32 = -10;
     for (all) |x| most = @max(most, x);
+    return most;
+}
+/// Whisper's scale: at most 8 below the loudest, then around zero. `of`: the
+/// loudest of a longer recording that this is a part of.
+pub fn normalize(all: []f32, of: ?f32) void {
+    const most = of orelse loudest(all);
     for (all) |*x| x.* = (@max(x.*, most - 8) + 4) / 4;
+}
+
+/// The weights of `out.len / BINS` bands from 0 to 8000 Hz, by Slaney's scale:
+/// even up to 1000 Hz and by ratios above it, each band of the same area. For
+/// model files that do not bring them.
+pub fn bands(out: []f32) void {
+    const S = struct {
+        const per_log = 27.0 / @log(6.4);
+        fn hertz(x: f64) f64 {
+            return if (x < 15) x * 200.0 / 3.0 else 1000 * @exp((x - 15) / per_log);
+        }
+    };
+    const count = out.len / BINS;
+    const top = 15 + @log(8.0) * S.per_log;
+    const step = top / @as(f64, @floatFromInt(count + 1));
+    for (0..count) |m| {
+        const at: f64 = @floatFromInt(m);
+        const low = S.hertz(at * step);
+        const middle = S.hertz((at + 1) * step);
+        const high = S.hertz((at + 2) * step);
+        for (out[m * BINS ..][0..BINS], 0..) |*w, k| {
+            const f = @as(f64, @floatFromInt(k)) * 8000 / (BINS - 1);
+            w.* = @floatCast(@max(0, @min((f - low) / (middle - low), (high - f) / (high - middle))) * 2 / (high - low));
+        }
+    }
+}
+
+test "bands from 0 to 8000 Hz" {
+    var out: [128 * BINS]f32 = undefined;
+    bands(&out);
+    // Worked out apart from this, 64 bit.
+    try std.testing.expectApproxEqAbs(0.012373986, out[1], 1e-7);
+    try std.testing.expectApproxEqAbs(0.030392565, out[BINS + 1], 1e-7);
+    // Each band has the area of one hertz, as far as whole bins can tell.
+    for (90..128) |m| {
+        var sum: f64 = 0;
+        for (out[m * BINS ..][0..BINS]) |w| sum += w;
+        try std.testing.expectApproxEqAbs(1.0 / 40.0, sum, 1.5e-3);
+    }
 }
 
 test "a tone's energy is where it belongs, and the transform is one" {

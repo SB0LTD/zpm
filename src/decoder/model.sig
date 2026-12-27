@@ -402,7 +402,7 @@ pub const Model = struct {
     // ── Weights ─────────────────────────────────────────────────────────
 
     const Found = struct { info: *const gguf.TensorInfo, bytes: []const u8 };
-    fn tensor(m: *const Model, name: []const u8) ?Found {
+    pub fn tensor(m: *const Model, name: []const u8) ?Found {
         for (m.headers[0..m.part_count], m.parts[0..m.part_count]) |*h, bytes| for (h.tensors) |*t| {
             if (!std.mem.eql(u8, t.name, name)) continue;
             // `gguf.read` made sure that it lies inside the file.
@@ -411,7 +411,7 @@ pub const Model = struct {
         };
         return null;
     }
-    fn matrix(m: *Model, name: []const u8, out: usize, in: usize) Error!Matrix {
+    pub fn matrix(m: *Model, name: []const u8, out: usize, in: usize) Error!Matrix {
         const t = m.tensor(name) orelse return m.no("{s} is not in the file", .{name});
         if (t.info.dims[0] != in or t.info.rows() != out) return m.no("{s} does not have the shape its header asks for", .{name});
         switch (t.info.type) {
@@ -420,7 +420,7 @@ pub const Model = struct {
         }
         return .{ .type = t.info.type, .bytes = t.bytes, .out = out, .in = in };
     }
-    fn maybe(m: *Model, name: []const u8, len: usize) Error!Vector {
+    pub fn maybe(m: *Model, name: []const u8, len: usize) Error!Vector {
         return if (m.tensor(name) == null) &.{} else m.vector(name, len);
     }
     fn vector(m: *Model, name: []const u8, len: usize) Error!Vector {

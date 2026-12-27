@@ -5,7 +5,7 @@
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
-//!               [--checkpoints N]
+//!               [--checkpoints N] [--hearing 0|1]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -33,6 +33,9 @@
 //! each, "Picture 1: PNG, 640 x 480.", and a file that is missing or no
 //! picture is refused with the real codes. --vision 0 plays an engine that
 //! has no eyes, --tools 0 one whose model can not use tools.
+//!
+//! --hearing 1 plays an engine that takes recordings: with some in the last user
+//! message the plain answer has a line for each, "Recording 1: 2.5 seconds.".
 //!
 //! A request with a form gets the smallest JSON that fits it instead of the
 //! message back; what /say and /steps ask for is said as it is. As the real
@@ -106,6 +109,11 @@ pub const Backend = struct {
     io: ?std.Io = null,
     seen_pictures: [protocol.max_pictures]Seen = @splat(.{}),
     seen_count: usize = 0,
+    /// To open recordings with; null: no ears. Milliseconds of those in the
+    /// last user message.
+    ears: ?std.Io = null,
+    heard: [protocol.max_sounds]u64 = undefined,
+    heard_count: usize = 0,
     message: [max_context]u8 = undefined,
     token_ms: u32 = 0,
     prefill_ms: u32 = 0,
@@ -146,12 +154,43 @@ pub const Backend = struct {
         return self.io != null;
     }
 
+    pub fn hears(self: *const Backend) bool {
+        return self.ears != null;
+    }
+    /// The length of the WAVE file with this head.
+    fn lengthOf(head: *const [44]u8) ?u64 {
+        if (!std.mem.startsWith(u8, head, "RIFF") or !std.mem.eql(u8, head[8..16], "WAVEfmt ") or !std.mem.eql(u8, head[36..40], "data")) return null;
+        const each = std.mem.readInt(u32, head[28..32], .little);
+        return if (each == 0) null else @as(u64, std.mem.readInt(u32, head[40..44], .little)) * 1000 / each;
+    }
+    fn hear(self: *Backend, request: *const protocol.Generate) ?[]const u8 {
+        self.heard_count = 0;
+        for (request.messages) |*message| {
+            if (message.role == .user) self.heard_count = 0;
+            for (message.sounds) |*one| {
+                var head: [44]u8 = @splat(0);
+                switch (one.source) {
+                    .path => |path| {
+                        const file = std.Io.Dir.cwd().openFile(self.ears.?, path, .{}) catch return "a recording cannot be read";
+                        defer file.close(self.ears.?);
+                        _ = file.readPositionalAll(self.ears.?, &head, 0) catch return "a recording cannot be read";
+                    },
+                    .data => return "the test engine takes recordings as files only",
+                }
+                self.heard[self.heard_count] = lengthOf(&head) orelse return "a recording is not a WAVE file";
+                self.heard_count += 1;
+            }
+        }
+        return null;
+    }
+
     pub fn holdsForms(self: *const Backend) bool {
         return self.forms != 0;
     }
     pub fn asked(self: *Backend, request: *const protocol.Generate) ?[]const u8 {
         self.form_len = 0;
         self.tool_forms = false;
+        if (self.hears()) if (self.hear(request)) |why| return why;
         // (it does not know these fields then)
         if (self.forms == 0) return null;
         if (request.form.len > self.form.len) return "this form can not be kept to: it is too large";
@@ -372,6 +411,10 @@ pub const Backend = struct {
                 else
                     std.fmt.bufPrint(&text, "Picture {d}: JPEG.\n", .{number}) catch unreachable);
             }
+            for (self.heard[0..self.heard_count], 1..) |ms, number| {
+                var text: [96]u8 = undefined;
+                self.say(std.fmt.bufPrint(&text, "Recording {d}: {d}.{d} seconds.\n", .{ number, ms / 1000, ms % 1000 / 100 }) catch unreachable);
+            }
             self.say("You said: ");
             self.say(message);
             if (std.mem.eql(u8, message, "/error")) self.end = .fail;
@@ -551,6 +594,7 @@ const Options = struct {
     context: u32 = 4096,
     load_ms: u32 = 0,
     vision: bool = true,
+    hearing: bool = false,
     tools: bool = true,
     forms: u32 = 1,
 };
@@ -579,7 +623,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -592,6 +636,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--forms" => options.forms = number orelse wrong("--forms takes 0, 1 or 2"),
             .@"--calls" => backend.json_calls = if (std.mem.eql(u8, value, "json")) true else if (std.mem.eql(u8, value, "tags")) false else wrong("--calls takes tags or json"),
             .@"--checkpoints" => backend.saved_room = number orelse wrong("--checkpoints takes a number"),
+            .@"--hearing" => options.hearing = (number orelse wrong("--hearing takes 0 or 1")) != 0,
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),
@@ -613,6 +658,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     backend.host = &streams;
     if (options.vision) backend.io = init.io;
+    if (options.hearing) backend.ears = init.io;
     backend.forms = options.forms;
     std.debug.print("fake_engine: loading\n", .{});
     for (0..5) |step| {

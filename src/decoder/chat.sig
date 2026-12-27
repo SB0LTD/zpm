@@ -476,6 +476,12 @@ pub fn answerStart(_: Dialect, _: bool) []const u8 {
 }
 
 pub const NoOwnTokens = struct {};
+/// Stands in a message's text for its recording: this byte and the number of
+/// the recording. Neither can come from outside, where text is UTF-8.
+pub const sound_mark = 0xff;
+pub fn soundMark(n: usize) [2]u8 {
+    return .{ sound_mark, @intCast(0x80 + n) };
+}
 
 /// Turns what `render` writes into tokens.
 pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
@@ -518,8 +524,17 @@ pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
         }
         pub fn flush(self: *Self) !void {
             if (self.text_len == 0) return;
-            self.count += try self.codec.encode(self.text[0..self.text_len], self.out[self.count..]);
+            var rest: []const u8 = self.text[0..self.text_len];
             self.text_len = 0;
+            // A sink that knows no recordings gets no marks.
+            if (@hasDecl(Own, "sound")) while (std.mem.findScalar(u8, rest, sound_mark)) |at| {
+                // Only a template that cuts texts into pieces could break one.
+                if (at + 1 == rest.len or rest[at + 1] < 0x80) return error.TextTooLong;
+                self.count += try self.codec.encode(rest[0..at], self.out[self.count..]);
+                self.count += try self.own.sound(rest[at + 1] - 0x80, self.count, self.out[self.count..]);
+                rest = rest[at + 2 ..];
+            };
+            self.count += try self.codec.encode(rest, self.out[self.count..]);
         }
     };
 }

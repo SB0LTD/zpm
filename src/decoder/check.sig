@@ -5,6 +5,8 @@
 //!   check MODEL same                read at once, in parts and one by one
 //!                                   gives the same
 //!   check MODEL near                the fast paths against f32
+//!   check MODEL hear MMPROJ WAVE FILE
+//!                                   the rows of a recording, as f32, to FILE
 //!   check MODEL speed [N]           tokens a second, with N tokens read
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
@@ -28,6 +30,7 @@ var slot: u32 = 0;
 var ids: [1 << 16]u32 = undefined;
 var text: [1 << 20]u8 = undefined;
 var choices: ?*const decoder.decoder.Choices = null;
+var ears: decoder.ears.Ears = undefined;
 
 /// One argument at a time stands in a buffer; those that stay are copied.
 const Arguments = struct {
@@ -198,6 +201,21 @@ pub fn main(init: std.process.Init) !u8 {
         for (ids[150..200]) |*t| t.* ^= 1;
         go(tokens[150..200], 150, null);
         worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
+        // Rows in the place of words that are the words' own.
+        const width = e.model.width;
+        var region = try @import("page_region").reserve(4 * 200 * width);
+        defer region.close();
+        const given_rows = try region.view(f32, 0, 200 * width);
+        e.decoder.words(tokens, given_rows);
+        for ([_]usize{ 0, 100 }) |at| {
+            const nothing: [100]u32 = @splat(decoder.ears.tokenOf(1, 0));
+            try e.read(slot, &nothing, given_rows[at * width ..][0 .. 100 * width], at, engine.Never{});
+        }
+        go(tokens[199..200], 199, null);
+        const by_rows = apart(first, e.decoder.logits[0..e.model.vocabulary]);
+        // The card reads that last token with other kernels.
+        if (e.card.m == null) worst = @max(worst, by_rows);
+        try out.print("rows for words: {e:.2} apart\n", .{by_rows});
         try out.print("same: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 1e-5) "PASS" else "FAIL" });
         return @intFromBool(worst >= 1e-5);
     }
@@ -238,6 +256,32 @@ pub fn main(init: std.process.Init) !u8 {
         const worst = apart(e.decoder.logits[0..e.model.vocabulary], first);
         try out.print("near: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 0.35) "PASS" else "FAIL" });
         return @intFromBool(worst >= 0.35);
+    }
+    if (std.mem.eql(u8, what, "hear")) {
+        const from = args.keep().?;
+        const wave = args.keep().?;
+        const to = args.keep().?;
+        var clock = try stdio.Host.open();
+        const a = clock.nowNs();
+        ears.open(io, from, &e.pool, e.model.width) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ @errorName(err), if (err == error.Unsupported) ears.m.why else "" });
+            return 1;
+        };
+        defer ears.close();
+        const b = clock.nowNs();
+        ears.begin();
+        const known = try ears.add(.{ .path = wave });
+        const size = decoder.ears.rows_each * e.model.width;
+        var region = try @import("page_region").reserve(4 * known.rows * e.model.width);
+        defer region.close();
+        const all = try region.view(f32, 0, known.rows * e.model.width);
+        const windows = known.rows / decoder.ears.rows_each;
+        const c = clock.nowNs();
+        for (0..windows) |i| @memcpy(all[i * size ..][0..size], try ears.window(known.hash, i, .{}));
+        const d = clock.nowNs();
+        try cwd.writeFile(io, .{ .sub_path = to, .data = region.bytes[0 .. 4 * all.len] });
+        try out.print("hear: {d} windows, opened in {d} ms, {d} ms for each window\n", .{ windows, (b - a) / std.time.ns_per_ms, (d - c) / std.time.ns_per_ms / windows });
+        return 0;
     }
     if (std.mem.eql(u8, what, "speed")) {
         const n = if (args.next()) |a| try std.fmt.parseInt(usize, a, 10) else 512;

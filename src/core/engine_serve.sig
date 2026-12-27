@@ -41,6 +41,8 @@
 //!                                          same picture has the same ones.
 //!                                          `first`: a new request begins
 //!            sees() bool                   with loadPicture: whether it can
+//!            hears() bool                  optional: whether messages may have
+//!                                          recordings; `asked` takes them in
 //!            holdsForms() bool             optional: whether answers and tool
 //!                                          calls can be held to a form
 //!            asked(*const protocol.Generate) ?[]const u8
@@ -191,7 +193,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .load_ms = self.info.load_ms,
                 .checkpoints = @intCast(self.mark_room),
                 .checkpoint_mb = if (@hasDecl(Backend, "markBytes")) @intCast(self.backend.markBytes() >> 20) else 0,
-                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
+                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
             } });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
@@ -541,10 +543,18 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             return if (@hasDecl(Backend, "loadPicture")) self.backend.sees() else false;
         }
 
+        fn hears(self: *Self) bool {
+            return if (@hasDecl(Backend, "hears")) self.backend.hears() else false;
+        }
+
         /// Read what the pictures point at while the request still stands in
         /// the store. False: refused, and said why.
         fn loadPictures(self: *Self, request: protocol.Generate) !bool {
             var n: usize = 0;
+            if (!self.hears()) for (request.messages) |message| if (message.sounds.len > 0) {
+                try self.fail(request.id, protocol.code.no_hearing, "this engine cannot hear recordings");
+                return false;
+            };
             for (request.messages) |message| for (message.pictures) |picture| {
                 if (!self.sees()) {
                     try self.fail(request.id, protocol.code.no_vision, "this engine cannot see pictures: it was started without a vision file");

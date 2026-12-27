@@ -400,6 +400,29 @@ test "a message with pictures keeps their places" {
     }
 }
 
+test "a recording keeps its place beside pictures" {
+    const line = "{\"op\":\"generate\",\"id\":8,\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"audio\",\"path\":\"C:\\\\x.wav\"},{\"type\":\"text\",\"text\":\"ab\"},{\"type\":\"image\",\"path\":\"p\"}," ++
+        "{\"type\":\"text\",\"text\":\"cd\"},{\"type\":\"audio\",\"data\":\"UklG\"}]},{\"role\":\"user\",\"content\":\"plain\"}]}";
+    const messages = (try p.decodeRequest(line, &store)).generate.messages;
+    var out: [1024]u8 = undefined;
+    var other: p.RequestStore = undefined;
+    const again = (try p.decodeRequest(try p.writeRequest(&out, .{ .generate = .{ .id = 8, .messages = messages } }), &other)).generate.messages;
+    for ([_][]const p.Message{ messages, again }) |all| {
+        try t.expectEqualStrings("abcd", all[0].content);
+        try t.expectEqual(2, all[0].sounds.len);
+        try t.expectEqual(0, all[0].sounds[0].at);
+        try t.expectEqualStrings("C:\\x.wav", all[0].sounds[0].source.path);
+        try t.expectEqual(4, all[0].sounds[1].at);
+        try t.expectEqualStrings("UklG", all[0].sounds[1].source.data);
+        try t.expectEqual(1, all[0].pictures.len);
+        try t.expectEqual(2, all[0].pictures[0].at);
+        try t.expectEqualStrings("p", all[0].pictures[0].source.path);
+        try t.expectEqual(0, all[1].sounds.len);
+    }
+    try t.expectError(error.BadField, p.decodeRequest("{\"op\":\"generate\",\"id\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"audio\",\"path\":\"x\"}]}]}", &store));
+}
+
 test "parts that are not right are refused" {
     const cases = [_]struct { []const u8, p.RequestError }{
         .{ "{\"role\":\"user\",\"content\":[1]}", error.BadField },

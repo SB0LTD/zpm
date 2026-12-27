@@ -16,6 +16,7 @@ const Shelf = @import("shelf.sig").Shelf;
 const card = @import("card.sig");
 const guess = @import("guess.sig");
 const folder = @import("folder.sig");
+const ears = @import("ears.sig");
 pub const chat = @import("chat.sig");
 
 pub const most_context = 1 << 18;
@@ -58,10 +59,13 @@ pub const Options = struct {
     look_up: bool = false,
     draft: ?Draft = null,
     ahead: usize = 8,
+    /// What makes recordings readable for the model.
+    hearing: ?Hearing = null,
     /// For tests: also guesses that do not pay.
     guess_always: bool = false,
 
     pub const Draft = struct { engine: *Engine, path: []const u8, card_layers: usize = std.math.maxInt(usize), kind: kept.Kind = .f16 };
+    pub const Hearing = struct { ears: *ears.Ears, path: []const u8 };
     pub const Given = struct { path: []const u8, strength: f32 = 1 };
     /// Only those that the processor multiplies with: the file's own pages,
     /// a copy of them, or the pages held so that they are never put aside.
@@ -80,6 +84,11 @@ pub const Engine = struct {
     workers: *Pool = undefined,
     /// The small model that guesses.
     draft: ?*Engine = null,
+    ears: ?*ears.Ears = null,
+    /// The token that stands before a recording.
+    sound_begins: u32 = 0,
+    /// The template in the file says nothing of recordings: ours is used.
+    own_template: bool = false,
     look_up: bool = false,
     guess_always: bool = false,
     shared_batch: usize = 0,
@@ -228,6 +237,22 @@ pub const Engine = struct {
         e.shared_batch = options.shared_batch;
         e.workers = &e.pool;
         if (big) |b| e.workers = b.workers else try e.pool.start(options.threads);
+        if (options.hearing) |h| {
+            e.sound_begins = e.text.special("[BEGIN_AUDIO]") orelse return m.no("this chat model has no token for recordings, so a file for hearing does not suit it", .{});
+            h.ears.open(io, h.path, e.workers, m.width) catch |err| {
+                const why = switch (err) {
+                    error.Unsupported => h.ears.m.why,
+                    error.Damaged => "it is damaged or not complete",
+                    error.NotEnoughMemory => "there is not enough memory",
+                };
+                return m.no("the file for hearing can not be used: {s}", .{why[0..@min(why.len, 190)]});
+            };
+            e.ears = h.ears;
+            // Its pages were copied.
+            if (builtin.os.tag == .windows) _ = VirtualUnlock(h.ears.map.?.memory.ptr, h.ears.map.?.memory.len);
+            e.own_template = options.template == null and std.mem.find(u8, e.chat.source, "AUDIO]") == null;
+            if (e.own_template) e.chat.source = ears.template;
+        }
         // The small model comes first: it gains only when it is fast.
         var room = options.card;
         if (options.draft) |d| if (plan.ahead > 0) {
@@ -281,6 +306,7 @@ pub const Engine = struct {
         }
         for (e.decoder.strengths) |*all| all.* = e.usual();
         e.print = e.fingerprint(options.exact);
+        if (e.ears) |x| e.print = std.hash.Wyhash.hash(e.print, x.one.bytes[0..@min(4096, x.one.bytes.len)]);
         try e.settle(options.weights);
         if (options.shelf) |place| {
             e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io };
@@ -402,6 +428,7 @@ pub const Engine = struct {
     extern "kernel32" fn SetProcessWorkingSetSize(*anyopaque, usize, usize) callconv(.winapi) c_int;
     pub fn close(e: *Engine, io: std.Io) void {
         if (e.draft) |d| d.close(io);
+        if (e.ears) |x| x.close();
         e.pool.stop();
         e.card.close();
         for (e.adapters[0..e.adapter_count]) |*a| a.close(io);
@@ -411,7 +438,7 @@ pub const Engine = struct {
         e.body.close();
         e.head.close();
     }
-    fn map(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
+    pub fn map(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const size = try file.length(io);
@@ -441,10 +468,10 @@ pub const Engine = struct {
     };
 
     /// Reads a part of a prompt: at most `decoder.batch` tokens, the first of
-    /// them at place `at`.
-    pub fn read(e: *Engine, slot: usize, tokens: []const u32, at: usize, stop: anytype) !void {
+    /// them at place `at`. `heard`: the rows, when they are of a recording.
+    pub fn read(e: *Engine, slot: usize, tokens: []const u32, heard: ?[]const f32, at: usize, stop: anytype) !void {
         for (e.rows[0..tokens.len], 0..) |*row, i| row.* = .{ .slot = @intCast(slot), .place = @intCast(at + i) };
-        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .prompt = true, .scores = .none }, stop);
+        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .heard = heard, .prompt = true, .scores = .none }, stop);
     }
     /// One more token in each of some conversations; `scores` then has a line
     /// for each. The last token of a prompt is read so too: a prompt read anew

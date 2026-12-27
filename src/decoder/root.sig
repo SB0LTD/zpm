@@ -12,6 +12,7 @@ pub const guess = @import("guess.sig");
 pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
 pub const shelf = @import("shelf.sig");
+pub const ears = @import("ears.sig");
 pub const Storage = @import("model_export").Storage;
 pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
@@ -25,5 +26,6 @@ test {
     _ = calls;
     _ = form;
     _ = guess;
+    _ = ears;
     _ = @import("tests.sig");
 }

@@ -52,6 +52,8 @@ pub const Choices = struct {
 pub const Ask = struct {
     tokens: []const u32,
     rows: []const Row,
+    /// Rows of numbers in the place of these tokens' words.
+    heard: ?[]const f32 = null,
     /// Tokens of a prompt: they follow each other in one conversation, and
     /// the card may round a little more. Others are each of any conversation,
     /// and what one gives does not depend on the rest.
@@ -174,6 +176,15 @@ pub const Decoder = struct {
         @memset(d.strengths, @splat(0));
     }
 
+    /// The rows of numbers that stand for words.
+    pub fn words(d: *const Decoder, tokens: []const u32, out: []f32) void {
+        const m = d.m;
+        // The types were checked when the file was opened.
+        for (tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), out[i * m.width ..][0..m.width]) catch unreachable;
+        if (m.word_gain != 1) for (out[0 .. tokens.len * m.width]) |*x| {
+            x.* *= m.word_gain;
+        };
+    }
     /// `stop` is asked before each layer.
     pub fn read(d: *Decoder, ask: Ask, stop: anytype) (error{Cancelled} || card.Error)!void {
         const m = d.m;
@@ -181,11 +192,7 @@ pub const Decoder = struct {
         const half = m.turns[0].len;
         const line = @max(d.batch, linesOf(d.plan));
         std.debug.assert(n > 0 and n == ask.rows.len and n <= if (ask.prompt) d.batch else linesOf(d.plan));
-        // The types were checked when the file was opened.
-        for (ask.tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), d.x[i * m.width ..][0..m.width]) catch unreachable;
-        if (m.word_gain != 1) for (d.x[0 .. n * m.width]) |*x| {
-            x.* *= m.word_gain;
-        };
+        if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
         for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
             const a = @as(f64, @floatFromInt(row.place)) * speed;
             to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };

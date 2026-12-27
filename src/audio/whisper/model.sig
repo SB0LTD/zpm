@@ -163,15 +163,33 @@ pub const Model = struct {
     /// Reads one window. `samples` begin 200 before it and end 200 after
     /// it: WINDOW_SAMPLES + 400, silence where there is no sound.
     pub fn hear(self: *Model, samples: []const f32, cancel: Cancel) error{Cancelled}!void {
+        mel.normalize(self.listen(samples), null);
+        try self.understand(cancel);
+        const d = self.shape.state;
+        const x = self.hidden[0 .. POSITIONS * d];
+        // What the decoder asks about stays the same for the whole window.
+        for (self.text_layers[0..self.shape.text_layers], 0..) |*l, i| {
+            try cancel.check();
+            self.multiply(&l.cross.key, x.ptr, d, POSITIONS, self.key.ptr);
+            self.multiply(&l.cross.value, x.ptr, d, POSITIONS, self.value.ptr);
+            self.pool.each(self.shape.heads, &Store{ .model = self, .layer = i });
+        }
+        self.position = 0;
+    }
+    /// The energies of a window, a row for each place, not yet normalized.
+    pub fn listen(self: *Model, samples: []const f32) []f32 {
         std.debug.assert(samples.len == WINDOW_SAMPLES + mel.WINDOW);
         const s = self.shape;
-        const d = s.state;
         @memset(self.bands[0..s.mels], 0);
         @memset(self.bands[(FRAMES + 1) * s.mels ..], 0);
         const bands = self.bands[s.mels..][0 .. FRAMES * s.mels];
         self.pool.each(FRAMES / 50, &Listen{ .samples = samples, .filters = self.filters, .mels = s.mels, .out = bands });
-        mel.normalize(bands);
-
+        return bands;
+    }
+    /// From the normalized energies to `hidden`.
+    pub fn understand(self: *Model, cancel: Cancel) error{Cancelled}!void {
+        const s = self.shape;
+        const d = s.state;
         @memset(self.folded[0..d], 0);
         @memset(self.folded[(FRAMES + 1) * d ..], 0);
         const folded = self.folded[d..][0 .. FRAMES * d];
@@ -202,14 +220,6 @@ pub const Model = struct {
             self.feed(l, x);
         }
         self.rows(.norm, x, d, self.audio_norm);
-        // What the decoder asks about stays the same for the whole window.
-        for (self.text_layers[0..s.text_layers], 0..) |*l, i| {
-            try cancel.check();
-            self.multiply(&l.cross.key, x.ptr, d, POSITIONS, self.key.ptr);
-            self.multiply(&l.cross.value, x.ptr, d, POSITIONS, self.value.ptr);
-            self.pool.each(s.heads, &Store{ .model = self, .layer = i });
-        }
-        self.position = 0;
     }
 
     // ── Writing ──
