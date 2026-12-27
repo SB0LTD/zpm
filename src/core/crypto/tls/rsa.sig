@@ -338,22 +338,35 @@ pub fn verifyPkcs1Sha256(pk: *const PublicKey, msg: []const u8, sig: []const u8)
 
 // ── RSASSA-PSS verification (RFC 8017 §8.1.2 / §9.1.2, EMSA-PSS-VERIFY) ──
 // TLS 1.3 signs CertificateVerify with RSA-PSS (rsa_pss_rsae_sha256/384). The
-// salt length equals the hash length (MGF1 with the same hash). Only SHA-256
-// and SHA-384 are needed for the servers we talk to.
+// salt length equals the hash length (MGF1 with the same hash).
 
-fn mgf1Sha256(seed: []const u8, out: []u8) void {
+/// The digest of `msg` into `out`; its length.
+fn digestOf(hash: Hash, msg: []const u8, out: *[64]u8) usize {
+    switch (hash) {
+        .sha256 => out[0..32].* = sha256.hash(msg),
+        .sha384 => out[0..48].* = sha512_mod.sha384(msg),
+        .sha512 => out.* = sha512_mod.sha512(msg),
+    }
+    return switch (hash) {
+        .sha256 => 32,
+        .sha384 => 48,
+        .sha512 => 64,
+    };
+}
+
+fn mgf1(hash: Hash, seed: []const u8, out: []u8) void {
     // MGF1: T = T || Hash(seed || counter_be32) until out is filled.
     var counter: u32 = 0;
     var pos: usize = 0;
     while (pos < out.len) : (counter += 1) {
-        var buf: [512]u8 = undefined;
+        var buf: [64 + 4]u8 = undefined;
         @memcpy(buf[0..seed.len], seed);
         buf[seed.len] = @intCast((counter >> 24) & 0xFF);
         buf[seed.len + 1] = @intCast((counter >> 16) & 0xFF);
         buf[seed.len + 2] = @intCast((counter >> 8) & 0xFF);
         buf[seed.len + 3] = @intCast(counter & 0xFF);
-        const block = sha256.hash(buf[0 .. seed.len + 4]);
-        const n = @min(block.len, out.len - pos);
+        var block: [64]u8 = undefined;
+        const n = @min(digestOf(hash, buf[0 .. seed.len + 4], &block), out.len - pos);
         @memcpy(out[pos .. pos + n], block[0..n]);
         pos += n;
     }
@@ -361,8 +374,15 @@ fn mgf1Sha256(seed: []const u8, out: []u8) void {
 
 /// Verify RSASSA-PSS with SHA-256 (MGF1-SHA256, salt length = 32).
 pub fn verifyPssSha256(pk: *const PublicKey, msg: []const u8, sig: []const u8) bool {
-    const hlen: usize = 32;
-    const slen: usize = 32; // TLS uses salt length == hash length
+    return verifyPss(pk, .sha256, msg, sig);
+}
+
+/// Verify RSASSA-PSS: MGF1 with the same hash, and a salt as long as the hash
+/// (the only one TLS uses).
+pub fn verifyPss(pk: *const PublicKey, hash: Hash, msg: []const u8, sig: []const u8) bool {
+    var m_hash: [64]u8 = undefined;
+    const hlen = digestOf(hash, msg, &m_hash);
+    const slen = hlen;
     if (sig.len != pk.k) return false;
     if (pk.k > MAX_MODULUS_BYTES) return false;
 
@@ -374,9 +394,9 @@ pub fn verifyPssSha256(pk: *const PublicKey, msg: []const u8, sig: []const u8) b
     const emlen = pk.k;
 
     // emBits = modBits - 1. For a k-byte EM whose top bit may need masking.
+    if (emlen < hlen + slen + 2) return false;
     // Last byte must be 0xbc.
     if (em[emlen - 1] != 0xbc) return false;
-    if (emlen < hlen + slen + 2) return false;
 
     const db_len = emlen - hlen - 1;
     const masked_db = em[0..db_len];
@@ -384,7 +404,7 @@ pub fn verifyPssSha256(pk: *const PublicKey, msg: []const u8, sig: []const u8) b
 
     // dbMask = MGF1(H, db_len); DB = maskedDB XOR dbMask.
     var db_mask: [MAX_LIMBS * 8]u8 = undefined;
-    mgf1Sha256(h, db_mask[0..db_len]);
+    mgf1(hash, h, db_mask[0..db_len]);
     var db: [MAX_LIMBS * 8]u8 = undefined;
     var i: usize = 0;
     while (i < db_len) : (i += 1) db[i] = masked_db[i] ^ db_mask[i];
@@ -392,20 +412,19 @@ pub fn verifyPssSha256(pk: *const PublicKey, msg: []const u8, sig: []const u8) b
     // Clear the leftmost bits: emBits = 8*emlen - 1 → clear top bit of DB[0].
     db[0] &= 0x7F;
 
-    // DB = PS (0x00..) || 0x01 || salt. Find the 0x01 separator.
-    var idx: usize = 0;
-    while (idx < db_len - slen - 1 and db[idx] == 0) : (idx += 1) {}
-    if (idx >= db_len or db[idx] != 0x01) return false;
-    const salt = db[db_len - slen .. db_len];
+    // DB = PS (0x00..) || 0x01 || salt, the 0x01 right before the salt.
+    const one = db_len - slen - 1;
+    for (db[0..one]) |b| if (b != 0) return false;
+    if (db[one] != 0x01) return false;
+    const salt = db[one + 1 .. db_len];
 
     // M' = 0x00*8 || mHash || salt ; H' = Hash(M') ; compare to H.
-    const m_hash = sha256.hash(msg);
-    var mprime: [8 + 32 + 64]u8 = undefined;
-    var p: usize = 0;
-    while (p < 8) : (p += 1) mprime[p] = 0;
-    @memcpy(mprime[8 .. 8 + hlen], &m_hash);
+    var mprime: [8 + 64 + 64]u8 = undefined;
+    @memset(mprime[0..8], 0);
+    @memcpy(mprime[8 .. 8 + hlen], m_hash[0..hlen]);
     @memcpy(mprime[8 + hlen .. 8 + hlen + slen], salt);
-    const hprime = sha256.hash(mprime[0 .. 8 + hlen + slen]);
+    var hprime: [64]u8 = undefined;
+    _ = digestOf(hash, mprime[0 .. 8 + hlen + slen], &hprime);
 
     var diff: u8 = 0;
     i = 0;

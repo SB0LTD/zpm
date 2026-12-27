@@ -2,7 +2,7 @@
 //! streamed model answers.
 //!
 //! Built on zpm_http's URL, request and response parsing and the TLS 1.3
-//! client; what is new here is that the body is never collected, the transfer
+//! client (1.2 for servers that know nothing newer); what is new here is that the body is never collected, the transfer
 //! can be cancelled from another thread, and credentials are tied to the
 //! origin they were given for: a redirect to any other scheme, host or port
 //! loses the Authorization header for the rest of the exchange.
@@ -119,6 +119,30 @@ pub const Result = struct {
     authorized: bool = false,
 };
 
+/// What error.CertificateInvalid means this time, in plain words.
+pub fn certificateText(trouble: ?tlsc.CertTrouble, out: *[96]u8) []const u8 {
+    const t = trouble orelse return "The site could not prove that its certificate is its own.";
+    switch (t.why) {
+        .expired, .not_yet => {
+            if (t.date < 0 or t.date > 253402300799) return "The certificate of this site is not valid.";
+            const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+            const s: std.time.epoch.EpochSeconds = .{ .secs = @intCast(t.date) };
+            const day = s.getEpochDay().calculateYearDay();
+            const month = day.calculateMonthDay();
+            const at = 3 * (@as(usize, month.month.numeric()) - 1);
+            return std.fmt.bufPrint(out, "The certificate of this site {s} {d} {s} {d}.", .{
+                if (t.why == .expired) "ran out on" else "is not good before",
+                @as(u32, month.day_index) + 1,
+                months[at..][0..3],
+                day.year,
+            }) catch unreachable;
+        },
+        .other_name => return "The certificate of this site is for another name.",
+        .untrusted => return "The certificate of this site is from nobody this computer trusts.",
+        .other => return "The certificate of this site is not valid.",
+    }
+}
+
 pub const url_max = http.MAX_URL_BYTES;
 const max_record = 16384 + 256;
 
@@ -158,6 +182,9 @@ pub const Exchange = struct {
     stream: net.Stream = .{},
     conn: tlsc.Conn = undefined,
     secure: bool = false,
+    /// After error.CertificateInvalid: what is wrong with it, for
+    /// `certificateText`. Null: the site did not prove that it is its own.
+    trouble: ?tlsc.CertTrouble = null,
     head_buf: [64 * 1024]u8 = undefined,
     request_buf: [24 * 1024]u8 = undefined,
     header_buf: [8 * 1024]u8 = undefined,
@@ -244,6 +271,7 @@ pub const Exchange = struct {
 
     fn open(self: *Exchange, url: Url, opts: Options) Error!void {
         self.close();
+        self.trouble = null;
         var connect_ms = opts.connect_ms;
         if (self.stream.deadline_ms != 0) {
             const left = self.stream.deadline_ms -| sys.monotonicMs();
@@ -263,7 +291,7 @@ pub const Exchange = struct {
         sys.random(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
         var client: tlsc.Client = undefined;
-        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = opts.roots_fn }, &entropy) catch return error.TlsFailed;
+        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = opts.roots_fn, .tls12 = true }, &entropy) catch return error.TlsFailed;
         defer client.wipe();
         var out: [tlsc.Client.MAX_OUTPUT]u8 = undefined;
         const hello = client.start(&out) catch return error.TlsFailed;
@@ -274,9 +302,12 @@ pub const Exchange = struct {
             const len = std.mem.readInt(u16, record[3..5], .big);
             if (len > max_record) return error.TlsFailed;
             try self.readExact(record[5..][0..len]);
-            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| return switch (err) {
-                error.CertInvalid => error.CertificateInvalid,
-                else => error.TlsFailed,
+            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| {
+                // The server is told why, if it can still be told.
+                if (client.goodbye().len != 0) self.stream.writeAll(client.goodbye()) catch {};
+                if (err != error.CertInvalid) return error.TlsFailed;
+                self.trouble = client.certTrouble();
+                return error.CertificateInvalid;
             };
             if (step.written != 0) try self.stream.writeAll(out[0..step.written]);
         }

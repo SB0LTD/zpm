@@ -168,6 +168,15 @@ test "http_stream: redirects keep credentials at home" {
     try testing.expectError(error.InsecureUrl, get("/public", base, &c));
 }
 
+test "http_stream: what is wrong with a certificate, in words" {
+    var out: [96]u8 = undefined;
+    try testing.expectEqualStrings("The certificate of this site ran out on 12 Apr 2015.", http.certificateText(.{ .why = .expired, .date = 1428883199 }, &out));
+    try testing.expectEqualStrings("The certificate of this site is not good before 1 Jan 2026.", http.certificateText(.{ .why = .not_yet, .date = 1767225600 }, &out));
+    try testing.expectEqualStrings("The certificate of this site is for another name.", http.certificateText(.{ .why = .other_name }, &out));
+    try testing.expectEqualStrings("The certificate of this site is from nobody this computer trusts.", http.certificateText(.{ .why = .untrusted }, &out));
+    try testing.expectEqualStrings("The site could not prove that its certificate is its own.", http.certificateText(null, &out));
+}
+
 test "http_stream: refused inputs never reach the network" {
     var c: http.Collector = .{ .out = &body_buf };
     const s = c.sink();
