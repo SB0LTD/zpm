@@ -6,7 +6,7 @@ const sql = @import("sql");
 const DB = sql.Database(.{ .external_storage = true, .tables = 1, .columns = 4,
     .rows_per_table = 4, .text_bytes = 32, .integer_bits = 32,
     .work_rows = 128, .result_rows = 128 });
-const count = 100000;
+pub const count = 100000;
 var rows: [count]DB.StorageRowSlot = undefined;
 var versions: [count * 2]DB.StorageVersion = undefined;
 var row_index: [262144]u32 = undefined;
@@ -14,7 +14,7 @@ var key_index: [524288]u32 = undefined;
 var refs: [1024]u32 = undefined;
 var db: DB = .{};
 var result: DB.Result = .{};
-var assertions: usize = 0;
+pub var assertions: usize = 0;
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -262,7 +262,7 @@ var dim_key_index:[2][256]u32=undefined;
 var dim_scan_values:[2][32*4]i64=undefined;
 var dim_scan_nonnull:[2][32]u64=undefined;
 var dim_scan_live:[2][32]u8=undefined;
-var star_refs:[512]u32=undefined;
+pub var star_refs:[512]u32=undefined;
 const star_query="SELECT s.region,COUNT(*),SUM(f.amt*p.unit) FROM facts f JOIN shops s ON s.id=f.shop JOIN products p ON p.id=f.product GROUP BY s.region ORDER BY s.region NULLS LAST";
 fn starRejected(source:[]const u8,expected:sql.Error) !void {
     const before=star_result;
@@ -314,7 +314,7 @@ fn starDistinctModel(expected_bitmap_bytes:usize) !void {
     try check(star.workspace.query.stream_stats.rows==count and star.workspace.query.stream_stats.distinct_bitmap_bytes==expected_bitmap_bytes);
     try check(star.workspace.query.stream_stats.scratch_refs<=star_refs.len);
 }
-fn joinedGroups() !void {
+pub fn joinedGroups() !void {
     try star.bindStorage(.{
         .{.rows=&fact_rows,.versions=&fact_versions,.row_index=&fact_row_index,.key_index=&fact_key_index,
           .scan_values=&fact_scan_values,.scan_nonnull=&fact_scan_nonnull,.scan_live=&fact_scan_live},
@@ -443,7 +443,7 @@ const mixed_bytes=Mixed.backingBytes(16,32,512) catch unreachable;
 var mixed_memory:[mixed_bytes]u8 align(16)=undefined;
 var mixed:Mixed=.{};
 var mixed_result:Mixed.Result=.{};
-fn mixedInputs() !void {
+pub fn mixedInputs() !void {
     try mixed.bindMemory(&mixed_memory,16,32,512);
     try mixed.execute("CREATE TABLE f(id INT PRIMARY KEY,p INT,label TEXT,n NUMERIC)",&mixed_result);
     try mixed.execute("CREATE TABLE d(id INT PRIMARY KEY,m INT)",&mixed_result);
@@ -468,7 +468,7 @@ fn mixedInputs() !void {
     try check(mixed.workspace.query.stream_stats.gathered_rows==2);
 }
 
-fn distinctFallbackCases() !void {
+pub fn distinctFallbackCases() !void {
     const D=sql.Database(.{.tables=1,.columns=4,.rows_per_table=8,.work_rows=64});
     var database:D=.{};var output:D.Result=.{};
     try database.execute("CREATE TABLE d(id INT PRIMARY KEY,g INT,n BIGINT,label TEXT)",&output);
@@ -491,7 +491,7 @@ const DistinctLarge=sql.Database(.{.external_storage=true,.tables=1,.columns=3,.
 var distinct_backing:[DistinctLarge.backingBytes(count,count*2,512) catch unreachable]u8 align(16)=undefined;
 var distinct_db:DistinctLarge=.{};var distinct_result:DistinctLarge.Result=.{};
 var expected_distinct:[20][50000]bool=undefined;
-fn realisticDistinctDomain() !void {
+pub fn realisticDistinctDomain() !void {
     @memset(std.mem.asBytes(&expected_distinct),0);
     try distinct_db.bindMemory(&distinct_backing,count,count*2,512);
     try distinct_db.execute("CREATE TABLE d(id INT PRIMARY KEY,g INT,n INT)",&distinct_result);
@@ -510,13 +510,11 @@ fn realisticDistinctDomain() !void {
     try check(distinct_db.workspace.query.stream_stats.scratch_refs<=512);
 }
 
+// Seven database types in one program take 9 GB to compile, more than the ARM
+// runners have: test_sql_stream_join.sig runs the other four functions.
 pub fn main() !void {
-    try realisticDistinctDomain();
-    try distinctFallbackCases();
     try large();
     try equality();
     try highCardinalityFallback();
-    try joinedGroups();
-    try mixedInputs();
-    std.debug.print("{{\"suite\":\"sql-stream-group\",\"pass\":true,\"assertions\":{d},\"rows\":{d},\"query_refs\":{d},\"joined_rows\":{d},\"joined_query_refs\":{d}}}\n", .{assertions,count,refs.len,count,star_refs.len});
+    std.debug.print("{{\"suite\":\"sql-stream-group\",\"pass\":true,\"assertions\":{d},\"rows\":{d},\"query_refs\":{d}}}\n", .{assertions,count,refs.len});
 }
