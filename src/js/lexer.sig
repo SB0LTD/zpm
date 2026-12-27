@@ -56,6 +56,8 @@ pub const Token = struct {
     v2: Value = Value.undef,
     /// Template: it ends here, no hole follows.
     tail: bool = false,
+    /// A number or an escape of the old kind (010, "\1"): not in strict code.
+    old: bool = false,
 };
 
 pub const Lexer = struct {
@@ -66,6 +68,8 @@ pub const Lexer = struct {
     fail_at: u32 = 0,
     message: [200]u8 = undefined,
     message_len: usize = 0,
+    /// Modules have no comments like those of HTML.
+    module: bool = false,
 
     pub fn fail(l: *Lexer, at: usize, comptime fmt: []const u8, args: anytype) Error {
         l.fail_at = @intCast(@min(at, l.src.len));
@@ -94,12 +98,12 @@ pub const Lexer = struct {
                     } else if (l.peek(1) == '*') {
                         const from = l.i;
                         const end = std.mem.indexOfPos(u8, l.src, l.i + 2, "*/") orelse return l.fail(from, "Invalid or unexpected token", .{});
-                        if (std.mem.indexOfScalar(u8, l.src[from..end], '\n') != null) nl = true;
+                        if (std.mem.indexOfAny(u8, l.src[from..end], "\r\n") != null or std.mem.indexOf(u8, l.src[from..end], "\u{2028}") != null or std.mem.indexOf(u8, l.src[from..end], "\u{2029}") != null) nl = true;
                         l.i = end + 2;
                     } else return nl;
                 },
-                '<' => if (std.mem.startsWith(u8, l.src[l.i..], "<!--")) l.lineEnd() else return nl,
-                '-' => if ((nl or l.i == 0) and std.mem.startsWith(u8, l.src[l.i..], "-->")) l.lineEnd() else return nl,
+                '<' => if (!l.module and std.mem.startsWith(u8, l.src[l.i..], "<!--")) l.lineEnd() else return nl,
+                '-' => if (!l.module and (nl or l.i == 0) and std.mem.startsWith(u8, l.src[l.i..], "-->")) l.lineEnd() else return nl,
                 '#' => if (l.i == 0 and l.peek(1) == '!') l.lineEnd() else return nl,
                 else => {
                     if (c < 0x80) return nl;
@@ -126,7 +130,7 @@ pub const Lexer = struct {
     }
     fn isPart(cp: u32) bool {
         if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_' or cp == '$';
-        return isLetter(cp) or cp == 0x200C or cp == 0x200D;
+        return isLetter(cp) or cp == 0x200C or cp == 0x200D or cp == 0xFF65 or (cp >= 0x1FBF0 and cp <= 0x1FBF9);
     }
     /// Letters and marks, roughly: whatever is not known to be a sign.
     pub fn isLetter(cp: u32) bool {
@@ -164,7 +168,8 @@ pub const Lexer = struct {
                 try l.name(&t);
                 t.t = .private;
                 t.kw = .none;
-                t.v = Value.str(try strings.atom(l.vm, l.src[t.start..l.i]));
+                // (as written, or with what its escapes stand for)
+                t.v = Value.str(if (t.escaped) try strings.intern(l.vm, try strings.concat(l.vm, try strings.atom(l.vm, "#"), t.v.asStr())) else try strings.atom(l.vm, l.src[t.start..l.i]));
             },
             else => try l.mark(&t),
         }
@@ -204,6 +209,13 @@ pub const Lexer = struct {
         }
         l.i = i;
         t.v = Value.str(try strings.intern(l.vm, try strings.wide(l.vm, l.buf.slice())));
+        // A word of the language stays one, however it is written and
+        // whatever follows it.
+        if (l.buf.n >= 2 and l.buf.n <= 11) {
+            var w: [11]u8 = undefined;
+            for (l.buf.slice(), 0..) |u, k| w[k] = if (u < 128) @intCast(u) else 0;
+            t.kw = keywords.get(w[0..l.buf.n]) orelse .none;
+        }
     }
     fn put(l: *Lexer, u: u16) Error!void {
         _ = l.buf.add(&l.vm.scratch, u) catch return error.OutOfMemory;
@@ -267,17 +279,24 @@ pub const Lexer = struct {
             if (l.peek(0) == 'n') {
                 l.i += 1;
                 t.t = .bigint;
-                t.v = Value.str(try strings.latin(l.vm, l.src[t.start .. l.i - 1]));
+                var all: [1102]u8 = undefined;
+                @memcpy(all[0..2], l.src[t.start..][0..2]);
+                @memcpy(all[2..][0..n], b[0..n]);
+                t.v = Value.str(try strings.latin(l.vm, all[0 .. n + 2]));
             }
         } else {
             try l.digits(10, &b, &n);
+            const zero = n > 1 and b[0] == '0';
+            t.old = zero;
+            if (zero and std.mem.indexOfScalar(u8, l.src[t.start..l.i], '_') != null) return l.fail(l.i, "Numeric separator can not be used after leading 0", .{});
             if (l.peek(0) == 'n') {
+                if (zero) return l.fail(l.i, "Invalid BigInt syntax", .{});
                 l.i += 1;
                 t.t = .bigint;
                 t.v = Value.str(try strings.latin(l.vm, b[0..n]));
-            } else if (n > 1 and b[0] == '0' and l.peek(0) != '.') {
+            } else if (zero and strings.radix(b[1..n], 8) != null) {
                 // An old octal number, unless it has an 8 or a 9.
-                t.num = strings.radix(b[1..n], 8) orelse strings.parse(b[0..n]);
+                t.num = strings.radix(b[1..n], 8).?;
             } else {
                 if (l.peek(0) == '.') {
                     b[n] = '.';
@@ -299,11 +318,11 @@ pub const Lexer = struct {
             }
         }
         const c = l.peek(0);
-        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$') return l.fail(l.i, "Invalid or unexpected token", .{});
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c == '\\') return l.fail(l.i, "Invalid or unexpected token", .{});
     }
 
     /// An escape at `\`: puts its units; false when it is not valid.
-    fn escape(l: *Lexer, in_template: bool) Error!bool {
+    fn escape(l: *Lexer, t: *Token, in_template: bool) Error!bool {
         l.i += 1;
         const c = l.peek(0);
         l.i += 1;
@@ -336,6 +355,7 @@ pub const Lexer = struct {
                     try l.put(0);
                     return true;
                 }
+                if (c != '0' or std.ascii.isDigit(l.peek(0))) t.old = true;
                 var x: u16 = c - '0';
                 var k: usize = 1;
                 while (k < 3 and l.peek(0) >= '0' and l.peek(0) <= '7' and x * 8 + (l.peek(0) - '0') < 256) : (k += 1) {
@@ -343,6 +363,11 @@ pub const Lexer = struct {
                     l.i += 1;
                 }
                 try l.put(x);
+            },
+            '8', '9' => {
+                if (in_template) return false;
+                t.old = true;
+                try l.put(c);
             },
             else => {
                 l.i -= 1;
@@ -374,7 +399,7 @@ pub const Lexer = struct {
             if (c == q) break;
             if (c == '\\') {
                 t.escaped = true;
-                if (!try l.escape(false)) return l.fail(l.i, "Invalid escape sequence", .{});
+                if (!try l.escape(t, false)) return l.fail(l.i, "Invalid escape sequence", .{});
             } else if (c < 0x80) {
                 try l.put(c);
                 l.i += 1;
@@ -399,7 +424,7 @@ pub const Lexer = struct {
             if (c == '`') break;
             if (c == '$' and l.peek(1) == '{') break;
             if (c == '\\') {
-                if (!try l.escape(true)) good = false;
+                if (!try l.escape(t, true)) good = false;
             } else if (c == '\r') {
                 returns = true;
                 try l.put('\n');
@@ -429,14 +454,23 @@ pub const Lexer = struct {
         t.end = @intCast(l.i);
     }
 
+    fn lineEnds(l: *const Lexer) bool {
+        if (l.i >= l.src.len) return true;
+        const c = l.src[l.i];
+        return c == '\n' or c == '\r' or (c == 0xE2 and (std.mem.startsWith(u8, l.src[l.i..], "\u{2028}") or std.mem.startsWith(u8, l.src[l.i..], "\u{2029}")));
+    }
+
     /// A slash was read where a value is expected: the regular expression.
     pub fn regex(l: *Lexer, t: *Token) Error!void {
         l.i = t.start + 1;
         var in_class = false;
         while (true) : (l.i += 1) {
-            if (l.i >= l.src.len or l.src[l.i] == '\n') return l.fail(t.start, "Invalid regular expression: missing /", .{});
+            if (l.lineEnds()) return l.fail(t.start, "Invalid regular expression: missing /", .{});
             switch (l.src[l.i]) {
-                '\\' => l.i += 1,
+                '\\' => {
+                    l.i += 1;
+                    if (l.lineEnds()) return l.fail(t.start, "Invalid regular expression: missing /", .{});
+                },
                 '[' => in_class = true,
                 ']' => in_class = false,
                 '/' => if (!in_class) break,
@@ -447,7 +481,8 @@ pub const Lexer = struct {
         t.v = Value.str(try strings.utf8(l.vm, l.src[t.start + 1 .. l.i]));
         l.i += 1;
         const f = l.i;
-        while (std.ascii.isAlphabetic(l.peek(0))) l.i += 1;
+        while (std.ascii.isAlphanumeric(l.peek(0))) l.i += 1;
+        if (l.peek(0) == '\\' or l.peek(0) == '_' or l.peek(0) == '$') return l.fail(t.start, "Invalid regular expression flags", .{});
         t.v2 = Value.str(try strings.atom(l.vm, l.src[f..l.i]));
         t.end = @intCast(l.i);
     }

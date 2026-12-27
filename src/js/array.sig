@@ -311,8 +311,15 @@ fn copyWithin(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const x = try relative(vm, arg(args, 1), n, 0);
     const y = try relative(vm, arg(args, 2), n, n);
     const count = @min(y -| x, n - to);
+    // (the numbers may have come from code that took the elements away)
+    const typed = o.class == .typed;
+    if (typed and count > 0 and object.outside(o)) return vm.throw(.TypeError, "The typed array has no elements any more", .{});
     for (0..count) |q| {
         const i = if (x < to) count - 1 - q else q;
+        if (typed) {
+            if (try has(vm, o, x + i) and try has(vm, o, to + i)) try vm.putIndex(o, to + i, try vm.getIndex(o, x + i));
+            continue;
+        }
         if (try has(vm, o, x + i)) try vm.putIndex(o, to + i, try vm.getIndex(o, x + i)) else try del(vm, o, to + i);
     }
     return Value.obj(o);
@@ -354,6 +361,8 @@ fn search(vm: *Vm, this: Value, args: []const Value) Error!Value {
 const Walk = enum { forEach, map, filter, some, every, find, findIndex, findLast, findLastIndex, flatMap };
 fn walk(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const kind: Walk = @enumFromInt(vm.callee.d.native.magic);
+    // (methods of typed arrays look at every place, also at one that is gone)
+    const every = vm.callee.d.native.data2.isBool();
     const o = try vm.toObject(this);
     const n = try vm.lengthOf(o);
     const f = arg(args, 0);
@@ -369,7 +378,7 @@ fn walk(vm: *Vm, this: Value, args: []const Value) Error!Value {
     };
     const seeks = switch (kind) {
         .find, .findIndex, .findLast, .findLastIndex => true,
-        else => false,
+        else => every,
     };
     for (0..n) |k| {
         const i = if (kind == .findLast or kind == .findLastIndex) n - 1 - k else k;
@@ -416,6 +425,7 @@ fn flat(vm: *Vm, this: Value, args: []const Value) Error!Value {
 }
 fn reduce(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const right = vm.callee.d.native.magic == 1;
+    const every = vm.callee.d.native.data2.isBool();
     const o = try vm.toObject(this);
     const n = try vm.lengthOf(o);
     const f = arg(args, 0);
@@ -424,7 +434,7 @@ fn reduce(vm: *Vm, this: Value, args: []const Value) Error!Value {
     var have = args.len > 1;
     for (0..n) |k| {
         const i = if (right) n - 1 - k else k;
-        if (!try has(vm, o, i)) continue;
+        if (!every and !try has(vm, o, i)) continue;
         const v = try vm.getIndex(o, i);
         if (!have) {
             acc = v;

@@ -14,7 +14,7 @@ const Value = val.Value;
 const Object = val.Object;
 
 // A module is an array of our own with these places.
-const S = enum(u32) { code, boxes, requests, deps, imports, exports, state, promise, space, count };
+const S = enum(u32) { code, boxes, requests, deps, imports, exports, state, promise, space, space_box, count };
 fn at(m: *Object, s: S) *Value {
     return &object.itemsOf(m)[@intFromEnum(s)];
 }
@@ -107,25 +107,48 @@ pub fn synthetic(vm: *Vm, values: *Object) Error!*Object {
     return m;
 }
 
-fn resolve(vm: *Vm, m: *Object, name: Value, depth: u32) Error!?Value {
-    if (depth > 60) return null;
+/// The box of an export; a hole when two modules give it, null for none.
+fn resolve(vm: *Vm, m: *Object, name: Value) Error!?Value {
+    return resolveIn(vm, m, name, try vm.newArray(0));
+}
+/// `seen`: modules and names on the way here, a ring of them gives nothing.
+fn resolveIn(vm: *Vm, m: *Object, name: Value, seen: *Object) Error!?Value {
+    if (@frameAddress() < vm.stack_low) return vm.throw(.RangeError, "Maximum call stack size exceeded", .{});
     var i: usize = 0;
+    while (i < seen.d.array.used) : (i += 2) {
+        const x = object.itemsOf(seen)[i..][0..2];
+        if (x[0].eql(Value.obj(m)) and object.sameValue(x[1], name)) return null;
+    }
+    try object.append(vm, seen, Value.obj(m));
+    try object.append(vm, seen, name);
+    i = 0;
     while (i < list(m, .exports).len) : (i += 3) {
         const e = list(m, .exports)[i..][0..3].*;
-        if (!object.sameValue(e[0], name)) continue;
+        if (e[0].isUndef() or !object.sameValue(e[0], name)) continue;
         if (e[2].isUndef()) return list(m, .boxes)[@intCast(e[1].asInt())];
         const dep = list(m, .deps)[@intCast(e[1].asInt())].asObj();
-        if (e[2].eql(Value.str(vm.a.@"*"))) return Value.cell(try vm.newBox(try namespace(vm, dep)));
-        return resolve(vm, dep, e[2], depth + 1);
+        if (e[2].eql(Value.str(vm.a.@"*"))) return try spaceBox(vm, dep);
+        return resolveIn(vm, dep, e[2], seen);
     }
     if (object.sameValue(name, Value.str(vm.a.default))) return null;
+    var found: ?Value = null;
     i = 0;
     while (i < list(m, .exports).len) : (i += 3) {
         const e = list(m, .exports)[i..][0..3].*;
         if (!e[0].isUndef()) continue;
-        if (try resolve(vm, list(m, .deps)[@intCast(e[1].asInt())].asObj(), name, depth + 1)) |b| return b;
+        const b = try resolveIn(vm, list(m, .deps)[@intCast(e[1].asInt())].asObj(), name, seen) orelse continue;
+        if (b.isHole()) return b;
+        if (found) |o| {
+            if (!o.eql(b)) return Value.hole;
+        } else found = b;
     }
-    return null;
+    return found;
+}
+/// Always the same box for the namespace of a module.
+fn spaceBox(vm: *Vm, m: *Object) Error!Value {
+    const s = try namespace(vm, m);
+    if (at(m, .space_box).isUndef()) at(m, .space_box).* = Value.cell(try vm.newBox(s));
+    return at(m, .space_box).*;
 }
 /// `import * as`: an object with a getter for each export.
 pub fn namespace(vm: *Vm, m: *Object) Error!Value {
@@ -149,7 +172,8 @@ fn addNames(vm: *Vm, o: *Object, top: *Object, m: *Object, depth: u32) Error!voi
         if (depth > 0 and object.sameValue(e[0], Value.str(vm.a.default))) continue;
         const k = try strings.keyOf(vm, e[0]);
         if (object.find(o, k) != null) continue;
-        const b = try resolve(vm, top, e[0], 0) orelse continue;
+        const b = try resolve(vm, top, e[0]) orelse continue;
+        if (b.isHole()) continue;
         const f = try vm.native("", readBox, 0);
         f.d.native.data = b;
         try object.add(vm, o, k, try object.pair(vm, Value.obj(f), Value.undef), .{ .accessor = true, .configurable = false });
@@ -163,19 +187,35 @@ fn readBox(vm: *Vm, _: Value, _: []const Value) Error!Value {
 
 fn link(vm: *Vm, m: *Object) Error!void {
     if (at(m, .state).asInt() != 0) return;
+    try vm.deep();
     at(m, .state).* = Value.int(1);
     for (0..list(m, .deps).len) |i| try link(vm, list(m, .deps)[i].asObj());
     var i: usize = 0;
+    // What is handed on must be there, whoever asks for it.
+    while (i < list(m, .exports).len) : (i += 3) {
+        const e = list(m, .exports)[i..][0..3].*;
+        if (e[0].isUndef() or e[2].isUndef() or e[2].eql(Value.str(vm.a.@"*"))) continue;
+        const b = try resolve(vm, m, e[0]) orelse return missing(vm, m, e[1], e[2]);
+        if (b.isHole()) return ambiguous(vm, m, e[1], e[2]);
+    }
+    i = 0;
     while (i < list(m, .imports).len) : (i += 3) {
         const x = list(m, .imports)[i..][0..3].*;
         const dep = list(m, .deps)[@intCast(x[0].asInt())].asObj();
-        const b = if (x[1].eql(Value.str(vm.a.@"*"))) Value.cell(try vm.newBox(try namespace(vm, dep))) else try resolve(vm, dep, x[1], 0) orelse {
-            var t: [80]u8 = undefined;
-            var q: [100]u8 = undefined;
-            return vm.throw(.SyntaxError, "The requested module '{s}' does not provide an export named '{s}'", .{ try vm.utf8(list(m, .requests)[@intCast(x[0].asInt())], &q), try vm.utf8(x[1], &t) });
-        };
+        const b = if (x[1].eql(Value.str(vm.a.@"*"))) try spaceBox(vm, dep) else try resolve(vm, dep, x[1]) orelse return missing(vm, m, x[0], x[1]);
+        if (b.isHole()) return ambiguous(vm, m, x[0], x[1]);
         list(m, .boxes)[@intCast(x[2].asInt())] = b;
     }
+}
+fn missing(vm: *Vm, m: *Object, from: Value, name: Value) Error {
+    var t: [80]u8 = undefined;
+    var q: [100]u8 = undefined;
+    return vm.throw(.SyntaxError, "The requested module '{s}' does not provide an export named '{s}'", .{ try vm.utf8(list(m, .requests)[@intCast(from.asInt())], &q), try vm.utf8(name, &t) });
+}
+fn ambiguous(vm: *Vm, m: *Object, from: Value, name: Value) Error {
+    var t: [80]u8 = undefined;
+    var q: [100]u8 = undefined;
+    return vm.throw(.SyntaxError, "The requested module '{s}' contains conflicting star exports for name '{s}'", .{ try vm.utf8(list(m, .requests)[@intCast(from.asInt())], &q), try vm.utf8(name, &t) });
 }
 /// Joins the modules and runs them, those asked for first. The promise is
 /// there when all are done.
@@ -186,6 +226,7 @@ pub fn start(vm: *Vm, m: *Object) Error!*Object {
 }
 fn begin(vm: *Vm, m: *Object) Error!*Object {
     if (at(m, .promise).as(.promise)) |p| return p;
+    try vm.deep();
     const p = try promise.new(vm);
     at(m, .promise).* = Value.obj(p);
     // Modules that are ready do not make the others wait: they run at once.

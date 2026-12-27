@@ -259,13 +259,14 @@ pub fn install(vm: *Vm) Error!void {
     try Both(.map).install(vm, vm.proto.map);
     try Both(.set).install(vm, vm.proto.set);
     const ws = try vm.newObject();
+    try object.set(vm, ws, Value.sym(vm.sym.toStringTag), try vm.str("WeakSet"), .{ .writable = false, .enumerable = false });
     for ([_][]const u8{ "WeakSet", "WeakMap" }, [_]*Object{ ws, vm.proto.weakmap }, 0..) |name, p, i| {
         const c = try make(vm, name, weakCreate, 0, p);
         c.d.native.magic = @intCast(i);
         c.d.native.data = Value.obj(p);
         try vm.method(p, "has", weakHas, 1);
         try vm.method(p, "delete", weakDelete, 1);
-        try vm.method(p, if (i == 1) "set" else "add", weakSet, 1);
+        try vm.method(p, if (i == 1) "set" else "add", weakSet, @intCast(i + 1));
         if (i == 1) try vm.method(p, "get", weakGet, 1);
     }
 }

@@ -142,6 +142,9 @@ pub const Value = extern struct {
     pub inline fn asBox(v: Value) *Box {
         return @ptrFromInt(v.addr());
     }
+    pub fn isBox(v: Value) bool {
+        return v.tag() == T_INNER and v.isCell() and v.asCell().kind == .box;
+    }
     pub inline fn markerKind(v: Value) u8 {
         return @truncate(v.bits >> 40 & 0x7F);
     }
@@ -302,6 +305,11 @@ pub const BigInt = extern struct {
 };
 
 /// A variable that a closure shares.
+/// Whether this build looks for faults of its own.
+pub const safe = switch (@import("builtin").mode) {
+    .Debug, .ReleaseSafe => true,
+    else => false,
+};
 pub const Box = extern struct { cell: Cell, v: Value };
 
 pub const Prop = extern struct {
@@ -318,6 +326,9 @@ pub const PropFlags = packed struct(u32) {
     accessor: bool = false,
     _: u28 = 0,
     pub const all = PropFlags{};
+    pub fn plain(f: PropFlags) bool {
+        return f.writable and f.enumerable and f.configurable and !f.accessor;
+    }
     /// Methods of built-in objects.
     pub const hidden = PropFlags{ .enumerable = false };
     pub const frozen = PropFlags{ .writable = false, .enumerable = false, .configurable = false };
@@ -403,8 +414,11 @@ pub const Iterator = extern struct { of: Value, at: u32, kind: u32, extra: Value
 pub const Generator = extern struct { frame: ?*Frame, state: u32, running: u32, link: Value };
 pub const Promise = extern struct { result: Value, waiting: Value, state: u32, handled: u32 };
 pub const Proxy = extern struct { target: Value, handler: Value };
-pub const Buffer = extern struct { data: ?[*]u8, len: u32, _: u32 };
-pub const Typed = extern struct { buffer: *Object, off: u32, len: u32, type: u32, _: u32 };
+/// No data: its bytes were given away. room: most bytes it may have, and one;
+/// 0: its length is fixed.
+pub const Buffer = extern struct { data: ?[*]u8, len: u32, room: u32 };
+/// follows (1): it is as long as the buffer lets it be.
+pub const Typed = extern struct { buffer: *Object, off: u32, len: u32, type: u32, follows: u32 = 0 };
 pub const Regexp = extern struct { source: *String, program: ?*Cell, flags: u32, _: u32 };
 
 pub const Object = extern struct {
@@ -460,8 +474,6 @@ pub const Code = extern struct {
     /// Pairs of code address and source position, going up.
     lines: ?[*]u32,
     n_lines: u32,
-    /// For direct eval: names of what it can reach.
-    n_names: u32,
 };
 pub const CodeFlags = packed struct(u32) {
     strict: bool = false,
@@ -472,7 +484,9 @@ pub const CodeFlags = packed struct(u32) {
     class: bool = false,
     derived: bool = false,
     simple_params: bool = true,
-    _: u24 = 0,
+    /// Gives a field its value, or is a static block: has no `arguments`.
+    field: bool = false,
+    _: u23 = 0,
 };
 /// Program text, for error messages and Function.prototype.toString.
 pub const Source = extern struct {

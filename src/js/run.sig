@@ -52,9 +52,19 @@ pub fn newClosure(vm: *Vm, code: *Code, r: ?*Run) Error!*Object {
     if (code.n_ups > 0) {
         const cell = try vm.alloc(.raw, 8 + 8 * @as(usize, code.n_ups));
         const ups: [*]*val.Box = @ptrFromInt(@intFromPtr(cell) + 8);
-        const x = r.?;
+        const x = r orelse return vm.throw(.SyntaxError, "This code needs the variables around it", .{});
         for (code.ups.?[0..code.n_ups], 0..) |u, i| {
-            ups[i] = if (u & 0x8000_0000 != 0) vm.stack[x.base + (u & 0x7FFF_FFFF)].asBox() else x.func.d.function.ups.?[u];
+            const own = u & 0x8000_0000 != 0;
+            const at = u & 0x7FFF_FFFF;
+            if (own and at < x.code.n_locals and vm.stack[x.base + at].isBox()) {
+                ups[i] = vm.stack[x.base + at].asBox();
+            } else if (!own and at < x.code.n_ups) {
+                ups[i] = x.func.d.function.ups.?[at];
+            } else {
+                // (a fault of the compiler: an empty box is safe, whatever is there is not)
+                if (val.safe) std.debug.panic("js: a closure takes a variable {x} that has no box", .{u});
+                ups[i] = try vm.newBox(Value.hole);
+            }
         }
         o.d.function.ups = ups;
     }
@@ -279,6 +289,7 @@ pub fn resumeFrame(vm: *Vm, g: *Object, mode: Mode, v: Value) Error!Step {
 }
 /// A promise that a function waited for is settled.
 pub fn wake(vm: *Vm, g: *Object, ok: bool, v: Value) Error!void {
+    if (g.d.generator.state == iterate.ends) return iterate.goOn(vm, g, if (ok) .next else .throw, v);
     const f = g.d.generator.frame orelse return;
     if (f.func.d.function.code.flags.generator) return iterate.goOn(vm, g, if (ok) .next else .throw, v);
     const s = try resumeFrame(vm, g, if (ok) .next else .throw, v);
@@ -305,7 +316,8 @@ fn unwind(vm: *Vm, r: *Run) Error!bool {
                 // [iterator next mark]
                 const e = vm.exception;
                 const it = vm.stack[r.sp - 2];
-                if (it.isObject()) {
+                // (one that failed while it was asked is not closed)
+                if (it.isObject() and v.markerPc() == 0) {
                     iterate.close(vm, it) catch |x| if (x == error.Stop) return x;
                 }
                 vm.exception = e;
@@ -358,7 +370,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
     };
 
     r.suspended = .no;
-    if (r.woken and @as(Op, @enumFromInt(pc[0])) != .delegate) {
+    if (r.woken and pc[0] != @intFromEnum(Op.delegate) and pc[0] != @intFromEnum(Op.delegate_async)) {
         r.woken = false;
         switch (r.mode) {
             .next => {
@@ -705,6 +717,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 if (!v.isInt() and !v.isSymbol()) (sp - 1)[0] = try strings.keyOf(vm, v);
             },
             .super_get => {
+                if (!(sp - 2)[0].isObject()) return vm.throw(.SyntaxError, "'super' keyword unexpected here", .{});
                 const home = (sp - 2)[0].asObj();
                 const k = try strings.keyOf(vm, (sp - 1)[0]);
                 const v = if (home.proto) |p| try object.get(vm, p, k, (sp - 3)[0]) else Value.undef;
@@ -713,6 +726,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
             },
             .super_put => {
                 const v = (sp - 1)[0];
+                if (!(sp - 3)[0].isObject()) return vm.throw(.SyntaxError, "'super' keyword unexpected here", .{});
                 const k = try strings.keyOf(vm, (sp - 2)[0]);
                 const home = (sp - 3)[0].asObj();
                 const this = (sp - 4)[0];
@@ -1030,7 +1044,82 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 sp -= 2;
                 (sp - 1)[0] = v;
             },
-            .super_new, .eval, .with_get, .with_put => return vm.throw(.SyntaxError, "Direct eval is not supported here", .{}),
+            .super_new => return vm.throw(.SyntaxError, "'super' keyword unexpected here", .{}),
+            .eval => {
+                const n = u32At(pc);
+                const here = consts[u32At(pc + 4)].asObj();
+                pc += 8;
+                const all = n == 0xFFFF_FFFF;
+                const count = if (all) 1 else n;
+                const args = if (all) object.itemsOf((sp - 1)[0].asObj()) else (sp - n)[0..n];
+                const f = (sp - count - 1)[0];
+                const v = if (f.isObject() and f.asObj() == vm.eval_function) try directEval(vm, r, here, if (args.len > 0) args[0] else Value.undef) else try vm.call(f, Value.undef, args);
+                sp -= count;
+                (sp - 1)[0] = v;
+            },
+            .to_object => (sp - 1)[0] = Value.obj(try vm.toObject((sp - 1)[0])),
+            .vars_object => {
+                sp[0] = Value.obj(try vm.bare(null));
+                sp += 1;
+            },
+            .with_get, .with_put => {
+                const k = try strings.key(vm, consts[u32At(pc)].asStr());
+                const how = pc[4];
+                const o = (sp - 1)[0].asObj();
+                if (!try holds(vm, o, k, how & 1 != 0)) {
+                    sp -= 1;
+                    pc += 9;
+                    continue;
+                }
+                if (op == .with_put) {
+                    try object.put(vm, o, k, (sp - 2)[0], Value.obj(o), code.flags.strict);
+                    sp -= 2;
+                } else if (how & 4 != 0) {
+                    (sp - 1)[0] = Value.boolean(try object.delete(vm, o, k, false));
+                } else {
+                    const v = try object.get(vm, o, k, Value.obj(o));
+                    if (how & 2 != 0) {
+                        // (only an object of `with` is `this` for its functions)
+                        if (how & 1 == 0) (sp - 1)[0] = Value.undef;
+                        sp[0] = v;
+                        sp += 1;
+                    } else (sp - 1)[0] = v;
+                }
+                pc = bytes + u32At(pc + 5);
+            },
+            .eval_var => {
+                const k = consts[u32At(pc)];
+                pc += 4;
+                sp -= 1;
+                const own = sp[0].isObject();
+                const o = if (own) sp[0].asObj() else vm.global;
+                if (!own and object.find(vm.lexicals, k) != null) return declared(vm, k);
+                if (object.find(o, k) == null) {
+                    if (o.flags.fixed) return vm.throw(.TypeError, "Cannot declare a variable: the global object is not extensible", .{});
+                    try object.add(vm, o, k, Value.undef, .{});
+                }
+            },
+            .eval_func => {
+                const k = consts[u32At(pc)];
+                pc += 4;
+                const own = (sp - 1)[0].isObject();
+                const o = if (own) (sp - 1)[0].asObj() else vm.global;
+                const f = (sp - 2)[0];
+                if (!own and object.find(vm.lexicals, k) != null) return declared(vm, k);
+                var flags = val.PropFlags{};
+                if (object.find(o, k)) |p| if (!p.flags.configurable) {
+                    if (p.flags.accessor or !p.flags.writable or !p.flags.enumerable) return vm.throw(.TypeError, "Cannot declare a function over a fixed property", .{});
+                    flags.configurable = false;
+                };
+                try object.set(vm, o, k, f, flags);
+                sp -= 2;
+            },
+            .ref_key => {
+                // (nothing has no members, whatever the key's text would do)
+                const v = (sp - 1)[0];
+                if ((sp - 2)[0].isNullish()) _ = try vm.get((sp - 2)[0], if (v.isObject()) try vm.key("[object]") else v);
+                if (!v.isInt() and !v.isSymbol()) (sp - 1)[0] = try strings.keyOf(vm, v);
+            },
             .bind_this => {
                 if ((sp - 1)[0].asObj().d.function.fields) |l| try makeFields(vm, l, (sp - 2)[0]);
             },
@@ -1164,6 +1253,21 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 }
                 sp += 1;
             },
+            .iter_take_at => {
+                // [iterator next mark], and so many values of the target
+                const at = sp - 3 - u32At(pc);
+                pc += 4;
+                const it = at[0];
+                sp[0] = Value.undef;
+                if (it.isObject()) {
+                    at[0] = Value.undef;
+                    if (try iterate.next(vm, it, at[1])) |x| {
+                        sp[0] = x;
+                        at[0] = it;
+                    }
+                }
+                sp += 1;
+            },
             .iter_rest => {
                 const it = (sp - 3)[0];
                 const a = try vm.newArray(0);
@@ -1185,6 +1289,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 if (it.isObject()) try iterate.close(vm, it);
             },
             .async_next => {
+                (sp - 1)[0] = Value.marker(m_iter, 1);
                 sp[0] = try vm.call((sp - 2)[0], (sp - 3)[0], &.{});
                 sp += 1;
             },
@@ -1196,6 +1301,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                     pc = bytes + u32At(pc);
                 } else {
                     (sp - 1)[0] = try vm.get(v, Value.str(vm.a.value));
+                    (sp - 2)[0] = Value.marker(m_iter, 0);
                     pc += 4;
                 }
             },
@@ -1292,6 +1398,59 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 r.sp = (@intFromPtr(sp) - @intFromPtr(vm.stack)) / 8;
                 r.suspended = .yield;
                 return vm.get(res, Value.str(vm.a.value));
+            },
+            .delegate_async => {
+                // [iterator next received]: asks the inner one. Above it go
+                // how it was asked, and the promise of its answer.
+                const it = (sp - 3)[0];
+                const v = if (r.woken) r.value else (sp - 1)[0];
+                var how: i32 = if (r.woken) @intCast(@intFromEnum(r.mode)) else 0;
+                r.woken = false;
+                var res = v;
+                if (how == 0) {
+                    res = try vm.call((sp - 2)[0], it, &.{v});
+                } else {
+                    const f = try vm.get(it, Value.str(if (how == 1) vm.a.throw else vm.a.@"return"));
+                    if (!f.isNullish()) {
+                        res = try vm.call(f, it, &.{v});
+                    } else if (how == 1) {
+                        // 3: it was closed, for it cannot be told of errors.
+                        const c = try vm.get(it, Value.str(vm.a.@"return"));
+                        how = if (c.isNullish()) 5 else 3;
+                        res = if (c.isNullish()) Value.undef else try vm.call(c, it, &.{});
+                    } else how = 4;
+                }
+                (sp - 1)[0] = Value.int(how);
+                sp[0] = res;
+                sp += 1;
+            },
+            .delegate_done => {
+                const how = (sp - 2)[0].asInt();
+                const res = (sp - 1)[0];
+                if (how != 4 and how != 5 and !res.isObject()) return vm.throw(.TypeError, "Iterator result is not an object", .{});
+                if (how == 3 or how == 5) return vm.throw(.TypeError, "The iterator does not provide a 'throw' method", .{});
+                const over = how == 4 or (try vm.get(res, Value.str(vm.a.done))).truthy();
+                const v = if (how == 4) res else try vm.get(res, Value.str(vm.a.value));
+                sp -= 1;
+                if (over and (how == 2 or how == 4)) {
+                    r.sp = (@intFromPtr(sp) - @intFromPtr(vm.stack)) / 8;
+                    live = false;
+                    if (try finish(vm, r, v)) |q| return q;
+                    live = true;
+                    sp = vm.stack + r.sp;
+                    pc = bytes + r.pc;
+                    continue;
+                }
+                if (over) {
+                    (sp - 1)[0] = v;
+                    pc = bytes + u32At(pc);
+                    continue;
+                }
+                (sp - 1)[0] = Value.undef;
+                r.pc = u32At(pc + 4);
+                r.sp = (@intFromPtr(sp) - @intFromPtr(vm.stack)) / 8;
+                r.suspended = .yield;
+                return v;
             },
             .dup => {
                 sp[0] = (sp - 1)[0];
@@ -1478,14 +1637,57 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 l.* = try bump(vm, l.*, d);
             },
             .const_error => {
-                const c = consts[u32At(pc)];
-                var b: [100]u8 = undefined;
-                _ = vm.keyText(c, &b);
+                if (u32At(pc) == 0xFFFF_FFFF) return vm.throw(.ReferenceError, "Unsupported reference to 'super'", .{});
                 return vm.throw(.TypeError, "Assignment to constant variable.", .{});
             },
-            .import_call => (sp - 1)[0] = try vm.host.import(vm, (sp - 1)[0], code.source),
+            .import_call => {
+                const v = importCall(vm, (sp - 2)[0], (sp - 1)[0], code.source) catch |e| blk: {
+                    if (e != error.Throw) return e;
+                    const p = try promise.new(vm);
+                    try promise.reject(vm, p, vm.exception);
+                    break :blk Value.obj(p);
+                };
+                sp -= 1;
+                (sp - 1)[0] = v;
+            },
         }
     }
+}
+
+/// The attributes are looked at, but say nothing that is needed here.
+fn importCall(vm: *Vm, name: Value, options: Value, from: ?*val.Source) Error!Value {
+    const s = Value.str(try vm.toString(name));
+    if (!options.isUndef()) {
+        if (!options.isObject()) return vm.throw(.TypeError, "The second argument of import() must be an object", .{});
+        const with = try vm.getName(options, "with");
+        if (!with.isUndef()) {
+            if (!with.isObject()) return vm.throw(.TypeError, "The 'with' option of import() must be an object", .{});
+            const names = try object.keys(vm, with.asObj(), .{ .only_enumerable = true });
+            for (0..names.d.array.used) |i| {
+                const v = try vm.get(with, try strings.keyOf(vm, object.itemsOf(names)[i]));
+                if (!v.isString()) return vm.throw(.TypeError, "Import attribute values must be strings", .{});
+            }
+        }
+    }
+    return vm.host.import(vm, s, from);
+}
+/// The text sees what is around the call; `here`: see `site` of the compiler.
+fn directEval(vm: *Vm, r: *Run, here: *Object, x: Value) Error!Value {
+    if (!x.isString()) return x;
+    const s = try vm.text(x);
+    const n = strings.utf8Len(s.chars());
+    const c = try vm.alloc(.raw, 8 + n);
+    const code = try vm.compileIn(strings.toUtf8(s.chars(), @as([*]u8, @ptrCast(c))[8..][0..n]), "eval", 1, .eval, .js, here);
+    std.mem.doNotOptimizeAway(c);
+    return callFunction(vm, try newClosure(vm, code, r), Value.undef, &.{}, Value.undef);
+}
+/// Whether an object gives a name its value. `with`: a list in it may say
+/// that some names do not count.
+fn holds(vm: *Vm, o: *Object, k: Value, with: bool) Error!bool {
+    if (!try object.has(vm, o, k)) return false;
+    if (!with) return true;
+    const list = try object.get(vm, o, Value.sym(vm.sym.unscopables), Value.obj(o));
+    return !(list.isObject() and (try vm.get(list, k)).truthy());
 }
 
 /// return() from outside, or the end of a finally block that it ran: the

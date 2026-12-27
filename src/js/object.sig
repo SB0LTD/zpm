@@ -133,9 +133,22 @@ pub fn append(vm: *Vm, o: *Object, v: Value) Error!void {
     }
     try setItem(vm, o, o.d.array.len, v);
 }
-pub fn setLength(vm: *Vm, o: *Object, n: u32) Error!void {
-    _ = vm;
+/// It stops at an element that may not be deleted.
+pub fn setLength(vm: *Vm, o: *Object, n0: u32) Error!void {
     const a = &o.d.array;
+    var n = n0;
+    if (n < a.len and o.n > 0) {
+        for (o.props.?[0..o.n]) |p| if (p.key.isInt() and p.key.asInt() >= n and !p.flags.configurable) {
+            n = @intCast(p.key.asInt() + 1);
+        };
+        var i: u32 = 0;
+        while (i < o.n) {
+            const k = o.props.?[i].key;
+            // (deleting may take the last ones away)
+            if (k.isInt() and k.asInt() >= n) _ = try delete(vm, o, k, false);
+            i += 1;
+        }
+    }
     if (n < a.used) {
         for (a.items.?[n..a.used]) |*v| v.* = Value.undef;
         a.used = n;
@@ -224,7 +237,9 @@ pub fn has(vm: *Vm, o0: *Object, key: Value) Error!bool {
             const p = try proxyParts(vm, x);
             const trap = try vm.get(p.handler, Value.str(vm.a.has));
             if (trap.isNullish()) return has(vm, p.target, key);
-            return (try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key) })).truthy();
+            if ((try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key) })).truthy()) return true;
+            if (try getOwn(vm, p.target, key)) |own| if (!own.flags.configurable or !try extensible(vm, p.target)) return lies(vm, "has");
+            return false;
         }
         if (find(x, key) != null) return true;
         if ((x.flags.exotic or x.flags.lazy or @intFromEnum(x.class) > 0) and try getOwn(vm, x, key) != null) return true;
@@ -262,7 +277,11 @@ pub fn get(vm: *Vm, start: *Object, key: Value, this: Value) Error!Value {
                 const p = try proxyParts(vm, x);
                 const trap = try vm.get(p.handler, Value.str(vm.a.get));
                 if (trap.isNullish()) return get(vm, p.target, key, if (this.eql(Value.obj(x))) this else this);
-                return vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key), this });
+                const v = try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key), this });
+                if (try getOwn(vm, p.target, key)) |own| if (!own.flags.configurable) {
+                    if (if (own.flags.accessor) own.get.isUndef() and !v.isUndef() else !own.flags.writable and !sameValue(own.v, v)) return lies(vm, "get");
+                };
+                return v;
             },
             .typed => {
                 if (key.isInt()) {
@@ -320,7 +339,9 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
                     if (x.flags.length_fixed or x.flags.frozen) return refuse(vm, strict, x, key);
                     const n = try vm.toNumber(v);
                     const u: u32 = if (n >= 0 and n <= 4294967295 and n == @floor(n)) @intFromFloat(n) else return vm.throw(.RangeError, "Invalid array length", .{});
-                    return setLength(vm, x, u);
+                    try setLength(vm, x, u);
+                    if (x.d.array.len != u) return refuse(vm, strict, x, key);
+                    return;
                 }
             },
             .function, .native => if (x.flags.lazy and (key.eql(Value.str(vm.a.prototype)) or key.eql(Value.str(vm.a.name)) or key.eql(Value.str(vm.a.length)))) {
@@ -336,6 +357,9 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
                     var buf: [80]u8 = undefined;
                     return vm.throw(.TypeError, "'set' on proxy: trap returned falsish for property '{s}'", .{vm.keyText(key, &buf)});
                 }
+                if (ok.truthy()) if (try getOwn(vm, p.target, key)) |own| if (!own.flags.configurable) {
+                    if (if (own.flags.accessor) own.set.isUndef() else !own.flags.writable and !sameValue(own.v, v)) return lies(vm, "set");
+                };
                 return;
             },
             .typed => if (key.isInt()) {
@@ -401,26 +425,35 @@ pub fn defineOwn(vm: *Vm, o: *Object, key: Value, d: Own, strict: bool) Error!vo
             const i: u32 = @intCast(key.asInt());
             const there = i < o.d.array.used and !o.d.array.items.?[i].isHole();
             if (o.flags.frozen or (o.flags.fixed and !there)) return if (there) redefine(vm, key) else notExtensible(vm, true, key);
-            if (!d.flags.accessor) return setItem(vm, o, i, d.v);
+            if (i >= o.d.array.len and o.flags.length_fixed) return redefine(vm, key);
+            // Elements with flags of their own are kept as properties.
+            if (d.flags.plain()) return setItem(vm, o, i, d.v);
             if (there) o.d.array.items.?[i] = Value.hole;
             if (i >= o.d.array.len) o.d.array.len = i + 1;
         } else if (o.class == .array and key.eql(Value.str(vm.a.length))) {
-            if (!d.v.isUndef()) try put(vm, o, key, d.v, Value.obj(o), true);
+            if (d.flags.accessor) return redefine(vm, key);
+            const fixed = o.flags.length_fixed or o.flags.frozen;
+            const n = if (d.v.isInt()) @as(f64, @floatFromInt(d.v.asInt())) else try vm.toNumber(d.v);
+            if (!(n >= 0 and n <= 4294967295 and n == @floor(n))) return vm.throw(.RangeError, "Invalid array length", .{});
+            if (d.flags.configurable or d.flags.enumerable) return redefine(vm, key);
+            if (fixed and (d.flags.writable or n != @as(f64, @floatFromInt(o.d.array.len)))) return redefine(vm, key);
+            if (!fixed) try setLength(vm, o, @intFromFloat(n));
             if (!d.flags.writable) o.flags.length_fixed = true;
+            if (n != @as(f64, @floatFromInt(o.d.array.len))) return redefine(vm, key);
             return;
         }
     }
-    if (o.class == .typed and key.isInt()) return typedSet(vm, o, @intCast(key.asInt()), d.v);
+    if (o.class == .typed and key.isInt()) {
+        if (!d.flags.plain() or key.asInt() >= typedLen(o)) return redefine(vm, key);
+        return typedSet(vm, o, @intCast(key.asInt()), d.v);
+    }
     const v = if (d.flags.accessor) try pair(vm, d.get, d.set) else d.v;
     if (find(o, key)) |p| {
-        if (!p.flags.configurable) {
-            const same = if (p.flags.accessor and d.flags.accessor) blk: {
-                const q: *val.Pair = @ptrCast(p.v.asCell());
-                break :blk q.get.eql(d.get) and q.set.eql(d.set);
-            } else !p.flags.accessor and !d.flags.accessor and sameValue(p.v, d.v);
-            const may = !p.flags.accessor and !d.flags.accessor and p.flags.writable;
-            if (d.flags.configurable or p.flags.enumerable != d.flags.enumerable or (!same and !may) or (!p.flags.writable and d.flags.writable and !d.flags.accessor)) return redefine(vm, key);
-        }
+        const old = if (p.flags.accessor) blk: {
+            const q: *val.Pair = @ptrCast(p.v.asCell());
+            break :blk Own{ .get = q.get, .set = q.set, .flags = p.flags };
+        } else Own{ .v = p.v, .flags = p.flags };
+        if (!mayBecome(old, d)) return redefine(vm, key);
         p.v = v;
         p.flags = d.flags;
         return;
@@ -430,6 +463,64 @@ pub fn defineOwn(vm: *Vm, o: *Object, key: Value, d: Own, strict: bool) Error!vo
         return vm.throw(.TypeError, "Cannot define property {s}, object is not extensible", .{vm.keyText(key, &buf)});
     }
     try add(vm, o, key, v, d.flags);
+}
+/// Whether a property may be defined anew like this.
+fn mayBecome(p: Own, d: Own) bool {
+    if (p.flags.configurable) return true;
+    if (d.flags.configurable or p.flags.enumerable != d.flags.enumerable or p.flags.accessor != d.flags.accessor) return false;
+    if (p.flags.accessor) return p.get.eql(d.get) and p.set.eql(d.set);
+    return p.flags.writable or !d.flags.writable and sameValue(p.v, d.v);
+}
+/// Defines what a descriptor says, over what is there already.
+pub fn define(vm: *Vm, o: *Object, key: Value, d: Value) Error!void {
+    if (o.class != .proxy) return defineOwn(vm, o, key, try toOwn(vm, d, try getOwn(vm, o, key)), true);
+    // Only the fields that it has, read once.
+    const from = d.object() orelse return vm.throw(.TypeError, "Property description must be an object", .{});
+    const clean = try vm.newObject();
+    for ([_][]const u8{ "enumerable", "configurable", "value", "writable", "get", "set" }) |n| {
+        if (try fieldOf(vm, from, n)) |v| try vm.setName(clean, n, if (n[0] == 'e' or n[0] == 'c' or n[0] == 'w') Value.boolean(v.truthy()) else v);
+    }
+    const want = try toOwn(vm, Value.obj(clean), null);
+    const p = try proxyParts(vm, o);
+    const trap = try vm.get(p.handler, try vm.key("defineProperty"));
+    if (trap.isNullish()) return define(vm, p.target, key, Value.obj(clean));
+    if (!(try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key), Value.obj(clean) })).truthy()) return vm.throw(.TypeError, "'defineProperty' on proxy: trap returned falsish", .{});
+    const stuck = try fieldOf(vm, clean, "configurable") != null and !want.flags.configurable;
+    const old = try getOwn(vm, p.target, key) orelse {
+        if (stuck or !try extensible(vm, p.target)) return lies(vm, "defineProperty");
+        return;
+    };
+    const new = try toOwn(vm, Value.obj(clean), old);
+    if (!mayBecome(old, new) or stuck and old.flags.configurable) return lies(vm, "defineProperty");
+    if (!old.flags.accessor and !new.flags.accessor and !old.flags.configurable and old.flags.writable and !new.flags.writable) return lies(vm, "defineProperty");
+}
+/// A trap gave an answer that its target rules out.
+fn lies(vm: *Vm, trap: []const u8) Error {
+    return vm.throw(.TypeError, "'{s}' on proxy: the trap's answer does not fit the proxy target", .{trap});
+}
+pub fn extensible(vm: *Vm, o: *Object) Error!bool {
+    if (o.class != .proxy) return !o.flags.fixed;
+    const p = try proxyParts(vm, o);
+    const trap = try vm.getName(p.handler, "isExtensible");
+    if (trap.isNullish()) return extensible(vm, p.target);
+    const is = (try vm.call(trap, p.handler, &.{Value.obj(p.target)})).truthy();
+    if (is != try extensible(vm, p.target)) return lies(vm, "isExtensible");
+    return is;
+}
+pub fn preventExtensions(vm: *Vm, o: *Object) Error!bool {
+    if (o.class != .proxy) {
+        // (what follows its buffer may get more elements)
+        if (o.class == .typed and (o.d.typed.follows == 1 or o.d.typed.buffer.d.buffer.room > 0)) return false;
+        if (o.flags.lazy) try settle(vm, o);
+        o.flags.fixed = true;
+        return true;
+    }
+    const p = try proxyParts(vm, o);
+    const trap = try vm.getName(p.handler, "preventExtensions");
+    if (trap.isNullish()) return preventExtensions(vm, p.target);
+    if (!(try vm.call(trap, p.handler, &.{Value.obj(p.target)})).truthy()) return false;
+    if (try extensible(vm, p.target)) return lies(vm, "preventExtensions");
+    return true;
 }
 fn redefine(vm: *Vm, key: Value) Error!void {
     var buf: [80]u8 = undefined;
@@ -443,6 +534,7 @@ pub fn delete(vm: *Vm, o: *Object, key: Value, strict: bool) Error!bool {
         if (trap.isNullish()) return delete(vm, p.target, key, strict);
         const ok = (try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key) })).truthy();
         if (!ok and strict) return vm.throw(.TypeError, "'deleteProperty' on proxy: trap returned falsish", .{});
+        if (ok) if (try getOwn(vm, p.target, key)) |own| if (!own.flags.configurable or !try extensible(vm, p.target)) return lies(vm, "deleteProperty");
         return ok;
     }
     if (o.flags.lazy) try settle(vm, o);
@@ -490,8 +582,26 @@ pub fn keys(vm: *Vm, o: *Object, w: Which) Error!*Object {
         const list = try vm.call(trap, p.handler, &.{Value.obj(p.target)});
         const l = list.object() orelse return vm.throw(.TypeError, "CreateListFromArrayLike called on non-object", .{});
         const n = try vm.lengthOf(l);
+        const seen = try vm.bare(null);
         for (0..n) |i| {
-            const k = try strings.keyOf(vm, try vm.getIndex(l, i));
+            const given = try vm.getIndex(l, i);
+            if (!given.isString() and !given.isSymbol()) return vm.throw(.TypeError, "'ownKeys' on proxy: the trap gave a key that is no string or symbol", .{});
+            const k = try strings.keyOf(vm, given);
+            if (find(seen, k) != null) return vm.throw(.TypeError, "'ownKeys' on proxy: trap returned duplicate entries", .{});
+            try add(vm, seen, k, Value.undef, .{});
+        }
+        // What may not go must be there; of one that takes nothing more, all.
+        const open = try extensible(vm, p.target);
+        const own_keys = try keys(vm, p.target, .{ .symbols = true });
+        for (0..own_keys.d.array.used) |i| {
+            const k = try strings.keyOf(vm, itemsOf(own_keys)[i]);
+            if (find(seen, k) != null) continue;
+            const own = try getOwn(vm, p.target, k) orelse continue;
+            if (!open or !own.flags.configurable) return lies(vm, "ownKeys");
+        }
+        if (!open and n != own_keys.d.array.used) return lies(vm, "ownKeys");
+        for (0..seen.n) |i| {
+            const k = seen.props.?[i].key;
             if (k.isSymbol()) {
                 if (!w.symbols) continue;
             } else if (!w.strings) continue;
@@ -505,22 +615,22 @@ pub fn keys(vm: *Vm, o: *Object, w: Which) Error!*Object {
     }
     if (o.flags.lazy) try settle(vm, o);
     if (w.strings) {
+        // Integer keys kept as properties, sorted.
+        var ints: u32 = 0;
+        if (o.props) |props| for (props[0..o.n]) |p| {
+            if (p.key.isInt() and (p.flags.enumerable or !w.only_enumerable)) ints += 1;
+        };
         switch (o.class) {
             .array, .arguments => for (0..o.d.array.used) |i| {
-                if (i < o.d.array.used and !o.d.array.items.?[i].isHole()) try append(vm, out, Value.str(try vm.toString(Value.count(i))));
+                if (i < o.d.array.used and !o.d.array.items.?[i].isHole()) try append(vm, out, if (ints > 0) Value.count(i) else Value.str(try vm.toString(Value.count(i))));
             },
             .string => for (0..o.d.boxed.v.asStr().len) |i| try append(vm, out, Value.str(try vm.toString(Value.count(i)))),
             .typed => for (0..typedLen(o)) |i| try append(vm, out, Value.str(try vm.toString(Value.count(i)))),
             .host => if (o.flags.exotic) try vm.host.keys(vm, o, out),
             else => {},
         }
-        // Integer keys kept as properties, sorted.
-        var ints: u32 = 0;
-        if (o.props) |props| for (props[0..o.n]) |p| {
-            if (p.key.isInt() and (p.flags.enumerable or !w.only_enumerable)) ints += 1;
-        };
         if (ints > 0) {
-            const from = out.d.array.used;
+            const from = if (hasItems(o)) 0 else out.d.array.used;
             for (0..o.n) |i| {
                 const p = o.props.?[i];
                 if (p.key.isInt() and (p.flags.enumerable or !w.only_enumerable)) try append(vm, out, p.key);
@@ -554,7 +664,10 @@ pub fn getProto(vm: *Vm, o: *Object) Error!?*Object {
         const p = try proxyParts(vm, o);
         const trap = try vm.get(p.handler, try vm.key("getPrototypeOf"));
         if (trap.isNullish()) return getProto(vm, p.target);
-        return (try vm.call(trap, p.handler, &.{Value.obj(p.target)})).object();
+        const v = try vm.call(trap, p.handler, &.{Value.obj(p.target)});
+        if (!v.isObject() and !v.isNil()) return vm.throw(.TypeError, "'getPrototypeOf' on proxy: trap returned neither object nor null", .{});
+        if (!try extensible(vm, p.target) and try getProto(vm, p.target) != v.object()) return lies(vm, "getPrototypeOf");
+        return v.object();
     }
     return o.proto;
 }
@@ -563,7 +676,9 @@ pub fn setProto(vm: *Vm, o: *Object, p: ?*Object) Error!bool {
         const x = try proxyParts(vm, o);
         const trap = try vm.get(x.handler, try vm.key("setPrototypeOf"));
         if (trap.isNullish()) return setProto(vm, x.target, p);
-        return (try vm.call(trap, x.handler, &.{ Value.obj(x.target), if (p) |q| Value.obj(q) else Value.nil })).truthy();
+        if (!(try vm.call(trap, x.handler, &.{ Value.obj(x.target), if (p) |q| Value.obj(q) else Value.nil })).truthy()) return false;
+        if (!try extensible(vm, x.target) and try getProto(vm, x.target) != p) return lies(vm, "setPrototypeOf");
+        return true;
     }
     if (o.proto == p) return true;
     if (o.flags.fixed) return false;
@@ -670,8 +785,19 @@ fn proxyOwn(vm: *Vm, o: *Object, key: Value) Error!?Own {
     const trap = try vm.get(p.handler, try vm.key("getOwnPropertyDescriptor"));
     if (trap.isNullish()) return getOwn(vm, p.target, key);
     const d = try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key) });
-    if (d.isUndef()) return null;
-    return try toOwn(vm, d, null);
+    const old = try getOwn(vm, p.target, key);
+    if (d.isUndef()) {
+        if (old) |own| if (!own.flags.configurable or !try extensible(vm, p.target)) return lies(vm, "getOwnPropertyDescriptor");
+        return null;
+    }
+    if (!d.isObject()) return vm.throw(.TypeError, "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined", .{});
+    const open = try extensible(vm, p.target);
+    const r = try toOwn(vm, d, null);
+    if (old) |own| {
+        if (!mayBecome(own, r)) return lies(vm, "getOwnPropertyDescriptor");
+        if (!r.flags.configurable and (own.flags.configurable or !r.flags.accessor and !r.flags.writable and own.flags.writable)) return lies(vm, "getOwnPropertyDescriptor");
+    } else if (!open or !r.flags.configurable) return lies(vm, "getOwnPropertyDescriptor");
+    return r;
 }
 
 // ── Typed arrays ────────────────────────────────────────────────────────────
@@ -690,7 +816,16 @@ pub fn typedLen(o: *const Object) u32 {
     const size = sizeOfType(@enumFromInt(t.type));
     const b = t.buffer.d.buffer.len;
     if (t.off > b) return 0;
-    return @min(t.len, (b - t.off) / size);
+    const most = (b - t.off) / size;
+    if (t.follows == 1) return most;
+    return if (t.len <= most) t.len else 0;
+}
+/// The buffer is gone, or became too small for it.
+pub fn outside(o: *const Object) bool {
+    const t = &o.d.typed;
+    const b = &t.buffer.d.buffer;
+    if (b.data == null or t.off > b.len) return true;
+    return t.follows == 0 and t.len > (b.len - t.off) / sizeOfType(@enumFromInt(t.type));
 }
 pub fn typedBytes(o: *const Object) []u8 {
     const t = &o.d.typed;

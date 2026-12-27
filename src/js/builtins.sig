@@ -84,10 +84,18 @@ pub fn install(vm: *Vm) Error!void {
         .{ "escape", escapeOld, 1 },
         .{ "unescape", unescapeOld, 1 },
     });
+    vm.eval_function = (try vm.getName(Value.obj(g), "eval")).asObj();
+    // What only prelude.js may use; it takes this away again.
+    const n = try vm.newObject();
+    try vm.setHidden(g, "$native", Value.obj(n));
+    try methods(vm, n, &.{ .{ "isError", isError, 1 }, .{ "typed", @import("typed.sig").checked, 3 }, .{ "regexp", @import("regexp.sig").others, 5 } });
     _ = try vm.evaluate(@embedFile("prelude.js"), "prelude", 1, .script);
 }
 fn nothing(_: *Vm, _: Value, _: []const Value) Error!Value {
     return Value.undef;
+}
+fn isError(_: *Vm, _: Value, args: []const Value) Error!Value {
+    return Value.boolean(arg(args, 0).as(.@"error") != null);
 }
 /// Indirect eval: the text sees only the global scope.
 fn evalText(vm: *Vm, _: Value, args: []const Value) Error!Value {
@@ -145,43 +153,62 @@ fn freeze(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const kind = vm.callee.d.native.magic; // freeze seal preventExtensions
     const v = arg(args, 0);
     const o = v.object() orelse return v;
+    if (kind == 0 and o.class == .typed and object.typedLen(o) > 0) return vm.throw(.TypeError, "Cannot freeze array buffer views with elements", .{});
+    if (!try object.preventExtensions(vm, o)) return vm.throw(.TypeError, "Cannot prevent extensions", .{});
+    if (kind == 2) return v;
     if (o.class == .proxy) {
-        const p = try object.proxyParts(vm, o);
-        return freeze(vm, Value.undef, &.{Value.obj(p.target)});
+        const names = try object.keys(vm, o, .{ .symbols = true });
+        for (0..names.d.array.used) |i| {
+            const k = try strings.keyOf(vm, object.itemsOf(names)[i]);
+            const d = try vm.newObject();
+            try vm.setName(d, "configurable", Value.no);
+            if (kind == 0) {
+                const own = try object.getOwn(vm, o, k) orelse continue;
+                if (!own.flags.accessor) try vm.setName(d, "writable", Value.no);
+            }
+            try object.define(vm, o, k, Value.obj(d));
+        }
+        return v;
     }
-    if (kind < 2) {
-        if (o.flags.lazy) try object.settle(vm, o);
-        if (o.props) |ps| for (ps[0..o.n]) |*p| {
-            if (p.key.isSymbol() and p.key.asSym().how == 1) continue;
-            p.flags.configurable = false;
-            if (kind == 0) p.flags.writable = false;
-        };
-        if (object.hasItems(o)) {
-            if (kind == 0) o.flags.frozen = true;
-            // (sealed arrays: elements may not be deleted; that is not kept)
+    if (object.hasItems(o)) {
+        if (kind == 0) o.flags.frozen = true else for (0..o.d.array.used) |i| {
+            // Elements that may not be deleted are kept as properties.
+            const x = object.itemsOf(o)[i];
+            if (x.isHole()) continue;
+            object.itemsOf(o)[i] = Value.hole;
+            try object.add(vm, o, Value.int(@intCast(i)), x, .{ .configurable = false });
         }
     }
-    o.flags.fixed = true;
+    if (o.props) |ps| for (ps[0..o.n]) |*p| {
+        if (p.key.isSymbol() and p.key.asSym().how == 1) continue;
+        p.flags.configurable = false;
+        if (kind == 0 and !p.flags.accessor) p.flags.writable = false;
+    };
     return v;
 }
 fn isFrozen(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const kind = vm.callee.d.native.magic; // isFrozen isSealed isExtensible
     const o = arg(args, 0).object() orelse return Value.boolean(kind != 2);
-    if (kind == 2) return Value.boolean(try extensible(vm, o));
-    if (!o.flags.fixed) return Value.no;
-    if (object.hasItems(o) and o.d.array.used > 0 and !o.flags.frozen and kind == 0) return Value.no;
+    if (try object.extensible(vm, o)) return Value.boolean(kind == 2);
+    if (kind == 2) return Value.no;
+    if (o.class == .proxy or o.class == .typed) {
+        const names = try object.keys(vm, o, .{ .symbols = true });
+        for (0..names.d.array.used) |i| {
+            const own = try object.getOwn(vm, o, try strings.keyOf(vm, object.itemsOf(names)[i])) orelse continue;
+            if (own.flags.configurable or kind == 0 and !own.flags.accessor and own.flags.writable) return Value.no;
+        }
+        return Value.yes;
+    }
+    if (object.hasItems(o) and !o.flags.frozen) {
+        for (object.itemsOf(o)) |x| if (!x.isHole()) return Value.no;
+        if (kind == 0 and o.class == .array and !o.flags.length_fixed) return Value.no;
+    }
+    if (o.flags.lazy) try object.settle(vm, o);
     if (o.props) |ps| for (ps[0..o.n]) |p| {
-        if (p.key.isHole()) continue;
+        if (p.key.isHole() or p.key.isSymbol() and p.key.asSym().how == 1) continue;
         if (p.flags.configurable or kind == 0 and p.flags.writable and !p.flags.accessor) return Value.no;
     };
     return Value.yes;
-}
-fn extensible(vm: *Vm, o: *Object) Error!bool {
-    if (o.class != .proxy) return !o.flags.fixed;
-    const p = try object.proxyParts(vm, o);
-    const trap = try vm.getName(p.handler, "isExtensible");
-    if (trap.isNullish()) return extensible(vm, p.target);
-    return (try vm.call(trap, p.handler, &.{Value.obj(p.target)})).truthy();
 }
 fn getPrototypeOf(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(arg(args, 0));
@@ -206,7 +233,7 @@ fn defineAll(vm: *Vm, o: *Object, d: Value) Error!void {
     const names = try object.keys(vm, from, .{ .symbols = true, .only_enumerable = true });
     for (0..names.d.array.used) |i| {
         const k = try strings.keyOf(vm, object.itemsOf(names)[i]);
-        try object.defineOwn(vm, o, k, try object.toOwn(vm, try object.get(vm, from, k, d), try object.getOwn(vm, o, k)), true);
+        try object.define(vm, o, k, try object.get(vm, from, k, d));
     }
 }
 fn defineProperties(vm: *Vm, _: Value, args: []const Value) Error!Value {
@@ -217,7 +244,7 @@ fn defineProperties(vm: *Vm, _: Value, args: []const Value) Error!Value {
 fn defineProperty(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const o = arg(args, 0).object() orelse return vm.throw(.TypeError, "Object.defineProperty called on non-object", .{});
     const k = try strings.keyOf(vm, arg(args, 1));
-    try object.defineOwn(vm, o, k, try object.toOwn(vm, arg(args, 2), try object.getOwn(vm, o, k)), true);
+    try object.define(vm, o, k, arg(args, 2));
     return args[0];
 }
 fn getOwnDescriptor(vm: *Vm, _: Value, args: []const Value) Error!Value {
@@ -311,9 +338,20 @@ fn setProtoProperty(vm: *Vm, this: Value, args: []const Value) Error!Value {
     }
     return Value.undef;
 }
+fn lookupAccessor(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    const setter = vm.callee.d.native.magic == 1;
+    var o: ?*Object = try vm.toObject(this);
+    const k = try strings.keyOf(vm, arg(args, 0));
+    while (o) |x| : (o = try object.getProto(vm, x)) {
+        const own = try object.getOwn(vm, x, k) orelse continue;
+        return if (!own.flags.accessor) Value.undef else if (setter) own.set else own.get;
+    }
+    return Value.undef;
+}
 fn defineAccessor(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const setter = vm.callee.d.native.magic == 1;
     const o = try vm.toObject(this);
+    if (!arg(args, 1).isCallable()) return vm.throw(.TypeError, "Object.prototype.__defineGetter__: Expecting function", .{});
     const k = try strings.keyOf(vm, arg(args, 0));
     var own = object.Own{ .flags = .{ .accessor = true } };
     if (try object.getOwn(vm, o, k)) |old| if (old.flags.accessor) {
@@ -354,6 +392,7 @@ fn installObject(vm: *Vm) Error!void {
         .{ "valueOf", valueOf, 0 },
     });
     try family(vm, p, defineAccessor, enum { __defineGetter__, __defineSetter__ }, 2);
+    try family(vm, p, lookupAccessor, enum { __lookupGetter__, __lookupSetter__ }, 1);
     try vm.getter(p, Value.str(vm.a.__proto__), "__proto__", getProtoProperty, setProtoProperty);
 }
 
@@ -416,6 +455,14 @@ fn newFunction(vm: *Vm, _: Value, args: []const Value) Error!Value {
     try b.ascii("\n})");
     return runText(vm, try b.done(), "Function");
 }
+fn restricted(vm: *Vm, this: Value, _: []const Value) Error!Value {
+    // (an old function has nobody to name, but may be asked)
+    if (this.as(.function)) |o| {
+        const x = o.d.function.code.flags;
+        if (!x.strict and !x.arrow and !x.method and !x.generator and !x.async) return Value.nil;
+    }
+    return vm.throw(.TypeError, "'caller', 'callee' and 'arguments' may not be asked for on strict functions or their arguments", .{});
+}
 fn hasInstance(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return Value.boolean(try vm.ordinaryInstance(arg(args, 0), this));
 }
@@ -424,6 +471,8 @@ fn installFunction(vm: *Vm) Error!void {
     try object.set(vm, p, Value.str(vm.a.name), Value.str(vm.empty), .{ .writable = false, .enumerable = false });
     _ = try constructor(vm, "Function", newFunction, 1, p);
     try methods(vm, p, &.{ .{ "call", functionCall, 1 }, .{ "apply", functionApply, 2 }, .{ "bind", functionBind, 1 }, .{ "toString", functionToString, 0 } });
+    const never = Value.obj(try vm.native("", restricted, 0));
+    for ([_][]const u8{ "caller", "arguments" }) |name| try object.set(vm, p, try vm.key(name), try object.pair(vm, never, never), .{ .accessor = true, .enumerable = false });
     const h = try vm.native("[Symbol.hasInstance]", hasInstance, 1);
     vm.extra_roots[0] = Value.obj(h);
     try object.set(vm, p, Value.sym(vm.sym.hasInstance), Value.obj(h), val.PropFlags.frozen);
@@ -1026,10 +1075,26 @@ fn reflectGet(vm: *Vm, _: Value, args: []const Value) Error!Value {
 fn quietly(vm: *Vm, r: Error!void) Error!Value {
     r catch |e| {
         // (what a trap or a setter throws goes on)
-        if (e == error.Throw and vm.exception.as(.@"error") != null and vm.exception.asObj().proto == vm.proto.TypeError) return Value.no;
+        if (e == error.Throw and vm.exception.as(.@"error") != null and vm.exception.asObj().proto == vm.proto.TypeError) {
+            // (but not that a trap lied)
+            var b: [100]u8 = undefined;
+            const why = try vm.utf8(Value.str(try strings.sub(vm, try vm.text(try vm.getName(vm.exception, "message")), 0, @min(30, (try vm.text(try vm.getName(vm.exception, "message"))).len))), &b);
+            if (std.mem.indexOf(u8, why, "on proxy: the trap") == null) return Value.no;
+        }
         return e;
     };
     return Value.yes;
+}
+/// (a ring of prototypes is an answer here, not an error)
+fn quietly2(vm: *Vm, r: Error!bool) Error!Value {
+    const ok = r catch |e| {
+        if (e == error.Throw and vm.exception.as(.@"error") != null) {
+            var b: [40]u8 = undefined;
+            if (std.mem.startsWith(u8, try vm.utf8(try vm.getName(vm.exception, "message"), &b), "Cyclic")) return Value.no;
+        }
+        return e;
+    };
+    return Value.boolean(ok);
 }
 fn reflectSet(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const o = try target(vm, args);
@@ -1047,6 +1112,7 @@ fn reflectKeys(vm: *Vm, _: Value, args: []const Value) Error!Value {
 fn reflectDefine(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const o = try target(vm, args);
     const k = try strings.keyOf(vm, arg(args, 1));
+    if (o.class == .proxy) return quietly(vm, object.define(vm, o, k, arg(args, 2)));
     const d = try object.toOwn(vm, arg(args, 2), try object.getOwn(vm, o, k));
     return quietly(vm, object.defineOwn(vm, o, k, d, true));
 }
@@ -1054,7 +1120,10 @@ fn reflectProto(vm: *Vm, _: Value, args: []const Value) Error!Value {
     return if (try object.getProto(vm, try target(vm, args))) |p| Value.obj(p) else Value.nil;
 }
 fn reflectSetProto(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    return Value.boolean(try object.setProto(vm, try target(vm, args), arg(args, 1).object()));
+    const o = try target(vm, args);
+    const p = arg(args, 1);
+    if (!p.isObject() and !p.isNil()) return vm.throw(.TypeError, "Object prototype may only be an Object or null: undefined", .{});
+    return quietly2(vm, object.setProto(vm, o, p.object()));
 }
 fn reflectApply(vm: *Vm, _: Value, args: []const Value) Error!Value {
     if (!arg(args, 0).isCallable()) return vm.throw(.TypeError, "Reflect.apply was called on a value that is no function", .{});
@@ -1103,12 +1172,14 @@ fn installReflect(vm: *Vm) Error!void {
         .{ "apply", reflectApply, 3 },          .{ "construct", reflectConstruct, 2 },
         .{ "getOwnPropertyDescriptor", getOwnDescriptor, 2 },
     });
-    const o = try vm.getName(Value.obj(vm.global), "Object");
-    try vm.setHidden(r, "isExtensible", try vm.getName(o, "isExtensible"));
+    try vm.method(r, "isExtensible", struct {
+        fn f(m: *Vm, _: Value, args: []const Value) Error!Value {
+            return Value.boolean(try object.extensible(m, try target(m, args)));
+        }
+    }.f, 1);
     try vm.method(r, "preventExtensions", struct {
         fn f(m: *Vm, _: Value, args: []const Value) Error!Value {
-            (try target(m, args)).flags.fixed = true;
-            return Value.yes;
+            return Value.boolean(try object.preventExtensions(m, try target(m, args)));
         }
     }.f, 1);
     const c = try vm.native("Proxy", newProxy, 2);

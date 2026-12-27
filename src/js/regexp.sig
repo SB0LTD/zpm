@@ -51,9 +51,9 @@ const O = enum(u32) {
     _,
 };
 const back_bit = 0x100; // reads towards the start (lookbehind)
+const case_bit = 0x200; // large and small letters are the same
+const line_bit = 0x400; // ^ and $ also at the lines
 const INF = 0xFFFF_FFFF;
-
-const Set = struct { from: u32, to: u32 };
 
 const Compiler = struct {
     vm: *Vm,
@@ -63,7 +63,9 @@ const Compiler = struct {
     i: usize = 0,
     out: heap.List(u32) = .{},
     names: heap.List(u32) = .{},
-    n_names: u32 = 0,
+    /// Places in `names` that may have matched together with what comes now:
+    /// one name may stand twice only in different alternatives.
+    live: heap.List(u32) = .{},
     groups: u32 = 1,
     /// All groups of the pattern, counted before.
     total: u32 = 1,
@@ -110,7 +112,12 @@ const Compiler = struct {
             .char, .any, .all, .set, .back => c.back,
             else => false,
         };
-        try c.emit(@intFromEnum(o) | if (reads) @as(u32, back_bit) else 0);
+        const any_case = switch (o) {
+            .char, .set, .back, .word, .not_word => c.flags & Flags.i != 0,
+            else => false,
+        };
+        const lines = (o == .start or o == .end) and c.flags & Flags.m != 0;
+        try c.emit(@intFromEnum(o) + (if (reads) @as(u32, back_bit) else 0) + (if (any_case) @as(u32, case_bit) else 0) + (if (lines) @as(u32, line_bit) else 0));
     }
     /// Words put in at `at`.
     fn insert(c: *C, at: u32, words_: []const u32) Fail!void {
@@ -123,49 +130,84 @@ const Compiler = struct {
         return c.out.n;
     }
 
-    fn countGroups(c: *C) void {
-        var i: usize = 0;
-        var in_class = false;
-        while (i < c.p.len()) : (i += 1) {
-            switch (c.p.at(i)) {
-                '\\' => i += 1,
-                '[' => in_class = true,
-                ']' => in_class = false,
-                '(' => if (!in_class) {
-                    if (i + 1 < c.p.len() and c.p.at(i + 1) == '?') {
-                        if (i + 3 < c.p.len() and c.p.at(i + 2) == '<' and c.p.at(i + 3) != '=' and c.p.at(i + 3) != '!') {
-                            c.total += 1;
-                            c.has_names = true;
-                        }
-                    } else c.total += 1;
+    /// Counts the groups and reads their names: \k may come before them.
+    fn countGroups(c: *C) Fail!void {
+        const v = c.flags & Flags.v != 0;
+        var in_class: u32 = 0;
+        while (c.more()) {
+            const u = c.peek();
+            c.i += 1;
+            switch (u) {
+                '\\' => c.i += 1,
+                '[' => if (v or in_class == 0) {
+                    in_class += 1;
+                },
+                ']' => in_class -|= 1,
+                '(' => if (in_class == 0) {
+                    if (c.eat('?')) {
+                        if (c.is("<=") or c.is("<!") or !c.eat('<')) continue;
+                        c.has_names = true;
+                        const at = c.names.n;
+                        _ = try c.names.add(c.a, c.total);
+                        _ = try c.names.add(c.a, 0);
+                        try c.groupName();
+                        c.names.items[at + 1] = c.names.n - at - 2;
+                    }
+                    c.total += 1;
                 },
                 else => {},
             }
         }
+        c.i = 0;
+    }
+    /// Behind the "<": the name's units are added to `names`.
+    fn groupName(c: *C) Fail!void {
+        var first = true;
+        while (true) : (first = false) {
+            if (!c.more()) return c.bad("Invalid capture group name");
+            var p = c.p.point(c.i);
+            c.i += p.n;
+            if (p.cp == '>') break;
+            if (p.cp == '\\') {
+                if (!c.eat('u')) return c.bad("Invalid Unicode escape");
+                p.cp = try c.unicodeEscape(true) orelse return c.bad("Invalid Unicode escape");
+            }
+            const ok = p.cp == '$' or p.cp == '_' or p.cp <= 0x10FFFF and uni.hasProperty(@intCast(p.cp), if (first) .id_start else .id_continue) or !first and (p.cp == 0x200C or p.cp == 0x200D);
+            if (!ok) return c.bad("Invalid capture group name");
+            if (p.cp >= 0x10000) {
+                _ = try c.names.add(c.a, 0xD800 + (p.cp - 0x10000 >> 10));
+                _ = try c.names.add(c.a, 0xDC00 + (p.cp & 0x3FF));
+            } else _ = try c.names.add(c.a, p.cp);
+        }
+        if (first) return c.bad("Invalid capture group name");
     }
 
     fn alternatives(c: *C) Fail!void {
         c.depth += 1;
         defer c.depth -= 1;
-        if (c.depth > 200) return c.bad("Too many groups in each other");
+        if (c.depth > 200 or @frameAddress() < c.vm.stack_low) return c.bad("Too many groups in each other");
         const from = c.here();
+        const live = c.live.n;
         try c.sequence();
-        while (c.eat('|')) {
+        if (c.eat('|')) {
             // split first second … jmp end; second: …
             const n = c.here() - from;
             try c.insert(from, &.{ @intFromEnum(O.split), 2, n + 3 });
             try c.op(.jmp);
             const j = c.here();
             try c.emit(0);
-            const second = c.here();
-            try c.alternatives1();
+            // Names of the first may come again in the others.
+            const first = c.live.slice()[live..];
+            const kept = try c.a.alloc(u32, first.len);
+            @memcpy(kept, first);
+            c.live.n = live;
+            c.depth -= 1; // (one after the other, not in each other)
+            defer c.depth += 1;
+            if (@frameAddress() < c.vm.stack_low) return c.bad("Too many alternatives");
+            try c.alternatives();
+            for (kept) |x| _ = try c.live.add(c.a, x);
             c.out.items[j] = c.here() - j;
-            std.debug.assert(second == j + 1);
-            return;
         }
-    }
-    fn alternatives1(c: *C) Fail!void {
-        return c.alternatives();
     }
     fn sequence(c: *C) Fail!void {
         const from = c.here();
@@ -350,40 +392,43 @@ const Compiler = struct {
                 return !behind and !c.unicode();
             }
             if (!c.eat('<')) {
-                // (?i:…) and the like
+                // (?i-m:…) and the like
                 const old = c.flags;
-                var on = true;
-                while (c.more()) {
+                var seen: u32 = 0;
+                var off = false;
+                while (true) {
                     const u = c.peek();
+                    if (!c.more()) return c.bad("Invalid group");
                     c.i += 1;
-                    const f: u32 = switch (u) {
+                    const x: u32 = switch (u) {
                         'i' => Flags.i,
                         'm' => Flags.m,
                         's' => Flags.s,
                         '-' => {
-                            on = false;
+                            if (off) return c.bad("Multiple dashes in flag group");
+                            off = true;
                             continue;
                         },
                         ':' => break,
                         else => return c.bad("Invalid group"),
                     };
-                    if (f == Flags.i) return c.bad("(?i:) is not supported");
-                    if (on) c.flags |= f else c.flags &= ~f;
+                    if (seen & x != 0) return c.bad("Repeated flag in flag group");
+                    seen |= x;
+                    if (off) c.flags &= ~x else c.flags |= x;
                 }
+                if (seen == 0) return c.bad("Invalid flag group");
                 try c.alternatives();
                 c.flags = old;
                 if (!c.eat(')')) return c.bad("Unterminated group");
                 return true;
             }
-            const at = c.i;
-            while (c.more() and c.peek() != '>') c.i += 1;
-            if (c.i == at or !c.more()) return c.bad("Invalid capture group name");
-            const name = c.p.sub(at, c.i);
+            // The name was read before.
+            while (c.peek() != '>') c.i += 1;
             c.i += 1;
-            _ = try c.names.add(c.a, c.groups);
-            _ = try c.names.add(c.a, @intCast(name.len()));
-            for (0..name.len()) |k| _ = try c.names.add(c.a, name.at(k));
-            c.n_names += 1;
+            var at: u32 = 0;
+            while (c.names.items[at] != c.groups) at += 2 + c.names.items[at + 1];
+            for (c.live.slice()) |x| if (std.mem.eql(u32, c.nameAt(x), c.nameAt(at))) return c.bad("Duplicate capture group name");
+            _ = try c.live.add(c.a, at);
         }
         const g = c.groups;
         c.groups += 1;
@@ -396,9 +441,13 @@ const Compiler = struct {
         return true;
     }
 
+    fn nameAt(c: *const C, at: u32) []const u32 {
+        return c.names.items[at + 2 ..][0..c.names.items[at + 1]];
+    }
+
     fn char(c: *C, cp: u32) Fail!void {
         try c.op(.char);
-        try c.emit(if (c.flags & Flags.i != 0) fold(cp) else cp);
+        try c.emit(if (c.flags & Flags.i != 0) fold(cp, c.unicode()) else cp);
     }
 
     fn escape(c: *C) Fail!void {
@@ -417,14 +466,21 @@ const Compiler = struct {
         if (u == 'k' and (c.has_names or c.unicode())) {
             c.i += 1;
             if (!c.eat('<')) return c.bad("Invalid named reference");
-            const at = c.i;
-            while (c.more() and c.peek() != '>') c.i += 1;
-            if (!c.more()) return c.bad("Invalid named reference");
-            const name = c.p.sub(at, c.i);
-            c.i += 1;
-            const g = c.groupNamed(name) orelse return c.bad("Invalid named capture referenced");
-            try c.op(.back);
-            return c.emit(g);
+            // Of groups with one name at most one has matched; the others
+            // are empty here.
+            const known = c.names.n;
+            try c.groupName();
+            const name = c.names.items[known..c.names.n];
+            c.names.n = known;
+            var at: u32 = 0;
+            var found = false;
+            while (at < known) : (at += 2 + c.names.items[at + 1]) if (std.mem.eql(u32, c.nameAt(at), name)) {
+                try c.op(.back);
+                try c.emit(c.names.items[at]);
+                found = true;
+            };
+            if (!found) return c.bad("Invalid named capture referenced");
+            return;
         }
         // d D w W s S p P
         const save = c.i;
@@ -443,28 +499,6 @@ const Compiler = struct {
         c.i = save;
         try c.char(try c.charEscape(false));
     }
-    fn groupNamed(c: *C, name: Chars) ?u32 {
-        // The group may come later: go through the pattern.
-        var i: usize = 0;
-        var g: u32 = 0;
-        var in_class = false;
-        while (i < c.p.len()) : (i += 1) switch (c.p.at(i)) {
-            '\\' => i += 1,
-            '[' => in_class = true,
-            ']' => in_class = false,
-            '(' => if (!in_class) {
-                if (i + 1 < c.p.len() and c.p.at(i + 1) == '?') {
-                    if (i + 3 >= c.p.len() or c.p.at(i + 2) != '<' or c.p.at(i + 3) == '=' or c.p.at(i + 3) == '!') continue;
-                    g += 1;
-                    const e = i + 3 + name.len();
-                    if (e < c.p.len() and c.p.at(e) == '>' and c.p.sub(i + 3, e).eql(name)) return g;
-                } else g += 1;
-            },
-            else => {},
-        };
-        return null;
-    }
-
     /// The value of an escape that stands for one character.
     fn charEscape(c: *C, in_class: bool) Fail!u32 {
         const p = if (c.unicode()) c.p.point(c.i) else @TypeOf(c.p.point(0)){ .cp = c.peek(), .n = 1 };
@@ -491,6 +525,10 @@ const Compiler = struct {
                     return l & 31;
                 }
                 if (c.unicode()) return c.bad("Invalid unicode escape");
+                if (in_class and (c.peek() >= '0' and c.peek() <= '9' or c.peek() == '_')) {
+                    c.i += 1;
+                    return c.p.at(c.i - 1) & 31;
+                }
                 c.i -= 1;
                 return '\\';
             },
@@ -500,29 +538,37 @@ const Compiler = struct {
                 return 'x';
             },
             'u' => {
-                if (c.unicode() and c.eat('{')) {
-                    var x: u32 = 0;
-                    var n: usize = 0;
-                    while (c.more() and c.peek() != '}') : (n += 1) x = x * 16 + (c.hex(1) orelse return c.bad("Invalid Unicode escape"));
-                    if (!c.eat('}') or n == 0 or x > 0x10FFFF) return c.bad("Invalid Unicode escape");
-                    return x;
-                }
-                if (c.hex(4)) |x| {
-                    if (c.unicode() and x & 0xFC00 == 0xD800 and c.is("\\u")) {
-                        const at = c.i;
-                        c.i += 2;
-                        if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + ((x & 0x3FF) << 10 | (y & 0x3FF));
-                        c.i = at;
-                    }
-                    return x;
-                }
+                if (try c.unicodeEscape(c.unicode())) |x| return x;
                 if (c.unicode()) return c.bad("Invalid Unicode escape");
                 return 'u';
             },
+            'k' => if (c.has_names) return c.bad("Invalid named reference"),
             else => {},
         }
-        if (c.unicode() and !(p.cp < 128 and std.mem.indexOfScalar(u8, "^$\\.*+?()[]{}|/-&!#%,:;<=>@`~", @intCast(p.cp)) != null)) return c.bad("Invalid escape");
+        const known: []const u8 = if (in_class and c.flags & Flags.v != 0) "^$\\.*+?()[]{}|/-&!#%,:;<=>@`~" else if (in_class) "^$\\.*+?()[]{}|/-" else "^$\\.*+?()[]{}|/";
+        if (c.unicode() and !(p.cp < 128 and std.mem.indexOfScalar(u8, known, @intCast(p.cp)) != null)) return c.bad("Invalid escape");
         return p.cp;
+    }
+    /// Behind \u. `full`: also {…} and pairs of surrogates.
+    fn unicodeEscape(c: *C, full: bool) Fail!?u32 {
+        if (full and c.eat('{')) {
+            var x: u32 = 0;
+            var n: usize = 0;
+            while (c.more() and c.peek() != '}') : (n += 1) {
+                x = x * 16 + (c.hex(1) orelse return c.bad("Invalid Unicode escape"));
+                if (x > 0x10FFFF) return c.bad("Invalid Unicode escape");
+            }
+            if (!c.eat('}') or n == 0) return c.bad("Invalid Unicode escape");
+            return x;
+        }
+        const x = c.hex(4) orelse return null;
+        if (full and x & 0xFC00 == 0xD800 and c.is("\\u")) {
+            const at = c.i;
+            c.i += 2;
+            if (c.hex(4)) |y| if (y & 0xFC00 == 0xDC00) return 0x10000 + ((x & 0x3FF) << 10 | (y & 0x3FF));
+            c.i = at;
+        }
+        return x;
     }
     fn hex(c: *C, n: usize) ?u32 {
         if (c.i + n > c.p.len()) return null;
@@ -537,7 +583,8 @@ const Compiler = struct {
     }
 
     // A set: kind 0: [inverted, ranges, properties, ranges…, properties…];
-    // 1 and 2: [length of the first, first, second], both or the first alone.
+    // 1 to 3: [length of the first, first, second]: in both, in the first
+    // alone, in one of them; and 4 more: the opposite.
 
     fn range(c: *C, h: u32, a: u32, b: u32) Fail!void {
         // Ranges come before the properties.
@@ -552,13 +599,15 @@ const Compiler = struct {
     }
     const digits = [_]u32{ '0', '9' };
     const words = [_]u32{ '0', '9', 'A', 'Z', '_', '_', 'a', 'z' };
+    /// Without case, two more letters are the same as k and s.
+    const words_any = words ++ [_]u32{ 0x17F, 0x17F, 0x212A, 0x212A };
     const spaces = [_]u32{ 9, 13, 32, 32, 160, 160, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF };
     /// \d and the like, into the set at h.
     fn classEscape(c: *C, h: u32) Fail!bool {
         const u = c.peek();
         const list: []const u32 = switch (u) {
             'd', 'D' => &digits,
-            'w', 'W' => &words,
+            'w', 'W' => if (c.unicode() and c.flags & Flags.i != 0) &words_any else &words,
             's', 'S' => &spaces,
             'p', 'P' => {
                 if (!c.unicode()) return false;
@@ -572,7 +621,10 @@ const Compiler = struct {
                     n += 1;
                 }
                 if (!c.eat('}')) return c.bad("Invalid property name");
-                const q = propertyNamed(buf[0..n]) orelse return c.bad("Invalid property name");
+                const q = propertyNamed(buf[0..n]) orelse {
+                    if (c.flags & Flags.v != 0 and u == 'p') for ([_][]const u8{ "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Modifier_Sequence", "RGI_Flag_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence", "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji" }) |s| if (std.mem.eql(u8, s, buf[0..n])) return c.bad("this property of strings is not supported");
+                    return c.bad("Invalid property name");
+                };
                 try c.property(h, q[0] | (if (u == 'P') @as(u32, 0x100) else 0), q[1]);
                 return true;
             },
@@ -594,42 +646,142 @@ const Compiler = struct {
         return true;
     }
     fn class(c: *C) Fail!void {
+        const start = c.here();
+        var texts: Texts = .{};
         try c.op(.set);
         const l = c.here();
         try c.emit(0);
-        try c.setBody();
+        if (c.flags & Flags.v != 0) texts = try c.setOfSets() else try c.setBody();
         c.out.items[l] = c.here() - l - 1;
+        // Longer texts of it come first: (?:abc|ab|[...])
+        const all = texts.list.slice();
+        std.mem.sort([]const u32, all, {}, shorter);
+        for (all) |t| {
+            const rest = c.here() - start;
+            const k: u32 = @intCast(2 * t.len);
+            try c.op(.split);
+            try c.emit(2);
+            try c.emit(k + 3);
+            for (0..t.len) |i| {
+                try c.op(.char);
+                try c.emit(t[if (c.back) t.len - 1 - i else i]);
+            }
+            try c.op(.jmp);
+            try c.emit(rest + 1);
+            std.mem.rotate(u32, c.out.slice()[start..], rest);
+        }
     }
-    /// Behind the "[".
-    fn setBody(c: *C) Fail!void {
+    fn shorter(_: void, a: []const u32, b: []const u32) bool {
+        return a.len < b.len;
+    }
+    /// The members of a class that are more than one character, or none.
+    const Texts = struct {
+        list: heap.List([]const u32) = .{},
+        may: bool = false,
+        fn has(t: *const Texts, x: []const u32) bool {
+            for (t.list.slice()) |y| if (std.mem.eql(u32, x, y)) return true;
+            return false;
+        }
+    };
+    /// Behind the "[", with the v flag: classes in classes, && and --.
+    fn setOfSets(c: *C) Fail!Texts {
+        c.depth += 1;
+        defer c.depth -= 1;
+        if (c.depth > 200 or @frameAddress() < c.vm.stack_low) return c.bad("Too many classes in each other");
         const from = c.here();
+        const inverted = c.eat('^');
+        var texts: Texts = .{};
+        var n: u32 = 0; // operands
+        // The plain characters, always the last part.
+        var h = try c.leaf();
+        while (true) {
+            if (!c.more()) return c.bad("Unterminated character class");
+            if (c.eat(']')) break;
+            const minus = c.is("--");
+            if (minus or c.is("&&")) {
+                if (n != 1) return c.bad("Invalid set operation in character class");
+                while (!c.eat(']')) {
+                    if (!c.is(if (minus) "--" else "&&")) return c.bad("Invalid set operation in character class");
+                    c.i += 2;
+                    if (c.peek() == '&') return c.bad("Invalid character in character class");
+                    const len = c.here() - from;
+                    const other = if (c.eat('[')) try c.setOfSets() else blk: {
+                        const q = try c.leaf();
+                        break :blk try c.operand(q, false);
+                    };
+                    try c.insert(from, &.{ if (minus) 2 else 1, len });
+                    var kept: Texts = .{ .may = texts.may and (minus or other.may) };
+                    for (texts.list.slice()) |t| if (other.has(t) != minus) {
+                        _ = try kept.list.add(c.a, t);
+                    };
+                    texts = kept;
+                }
+                break;
+            }
+            n += 1;
+            var more_: Texts = .{};
+            if (c.eat('[')) {
+                const at = c.here();
+                more_ = try c.setOfSets();
+                const len = c.here() - at;
+                std.mem.rotate(u32, c.out.slice()[h - 1 ..], at - (h - 1));
+                try c.insert(h - 1, &.{ 3, len });
+                h += 2 + len;
+            } else more_ = try c.operand(h, true);
+            texts.may = texts.may or more_.may;
+            for (more_.list.slice()) |t| if (!texts.has(t)) {
+                _ = try texts.list.add(c.a, t);
+            };
+        }
+        if (inverted) {
+            if (texts.may) return c.bad("Negated character class may contain strings");
+            if (c.out.items[from] == 0) c.out.items[from + 1] = 1 else c.out.items[from] += 4;
+        }
+        return texts;
+    }
+    /// An empty set of characters.
+    fn leaf(c: *C) Fail!u32 {
         try c.emit(0);
         const h = c.here();
         for (0..3) |_| try c.emit(0);
-        const inverted = c.eat('^');
-        if (inverted) c.out.items[h] = 1;
-        const v = c.flags & Flags.v != 0;
-        while (true) {
-            if (!c.more()) return c.bad("Unterminated character class");
-            if (c.eat(']')) return;
-            if (v and (c.is("--") or c.is("&&"))) {
-                const kind: u32 = if (c.peek() == '-') 2 else 1;
-                c.i += 2;
-                c.out.items[h] = 0;
-                const n = c.here() - from;
-                try c.insert(from, &.{ kind, n });
-                if (c.eat('[')) try c.setBody() else {
-                    try c.emit(0);
-                    const q = c.here();
-                    for (0..3) |_| try c.emit(0);
-                    try c.item(q);
+        return h;
+    }
+    fn operand(c: *C, h: u32, ranges: bool) Fail!Texts {
+        var texts: Texts = .{};
+        if (c.is("\\q{")) {
+            c.i += 3;
+            var end = false;
+            while (!end) {
+                var t: heap.List(u32) = .{};
+                while (true) {
+                    if (!c.more()) return c.bad("Invalid escape");
+                    end = c.eat('}');
+                    if (end or c.eat('|')) break;
+                    const cp = try c.setChar(h) orelse return c.bad("Invalid escape");
+                    _ = try t.add(c.a, cp);
                 }
-                if (c.is("--") or c.is("&&")) return c.bad("Only one set operation in a class is supported");
-                if (!c.eat(']')) return c.bad("Invalid set operation in character class");
-                if (inverted) return c.bad("Inverted set operations are not supported");
-                return;
+                if (t.n == 1) {
+                    try c.range(h, t.items[0], t.items[0]);
+                    continue;
+                }
+                texts.may = true;
+                for (t.slice()) |*x| if (c.flags & Flags.i != 0) {
+                    x.* = fold(x.*, true);
+                };
+                if (!texts.has(t.slice())) _ = try texts.list.add(c.a, t.slice());
             }
-            if (v and c.peek() == '[') return c.bad("Classes in classes are only supported behind -- and &&");
+        } else if (ranges) try c.item(h) else {
+            const x = try c.setChar(h) orelse return texts;
+            try c.range(h, x, x);
+        }
+        return texts;
+    }
+    /// Behind the "[".
+    fn setBody(c: *C) Fail!void {
+        const h = try c.leaf();
+        if (c.eat('^')) c.out.items[h] = 1;
+        while (!c.eat(']')) {
+            if (!c.more()) return c.bad("Unterminated character class");
             try c.item(h);
         }
     }
@@ -655,6 +807,11 @@ const Compiler = struct {
             return try c.charEscape(true);
         }
         if (!c.more()) return c.bad("Unterminated character class");
+        if (c.flags & Flags.v != 0 and c.peek() < 128) {
+            const u: u8 = @intCast(c.peek());
+            if (std.mem.indexOfScalar(u8, "()[]{}/-|", u) != null) return c.bad("Invalid character in character class");
+            if (std.mem.indexOfScalar(u8, "&!#$%*+,.:;<=>?@^`~", u) != null and c.is(&.{ u, u })) return c.bad("Invalid set operation in character class");
+        }
         const p = if (c.unicode()) c.p.point(c.i) else @TypeOf(c.p.point(0)){ .cp = c.peek(), .n = 1 };
         c.i += p.n;
         return p.cp;
@@ -673,32 +830,72 @@ const categories = [_]struct { n: []const u8, long: []const u8 }{
     .{ .n = "Sc", .long = "Currency_Symbol" }, .{ .n = "Sk", .long = "Modifier_Symbol" },     .{ .n = "So", .long = "Other_Symbol" },
     .{ .n = "Z", .long = "Separator" },      .{ .n = "Zs", .long = "Space_Separator" },       .{ .n = "Zl", .long = "Line_Separator" },
     .{ .n = "Zp", .long = "Paragraph_Separator" }, .{ .n = "C", .long = "Other" },            .{ .n = "Cc", .long = "Control" },
-    .{ .n = "Cf", .long = "Format" },
+    .{ .n = "Cf", .long = "Format" },         .{ .n = "Cn", .long = "Unassigned" },         .{ .n = "Co", .long = "Private_Use" },
+    .{ .n = "Cs", .long = "Surrogate" },      .{ .n = "LC", .long = "Cased_Letter" },       .{ .n = "M", .long = "Combining_Mark" },
+    .{ .n = "Nd", .long = "digit" },         .{ .n = "P", .long = "punct" },               .{ .n = "Cc", .long = "cntrl" },
+};
+/// The short names of the scripts, in the order of `uni.Script`.
+const scripts = "AdlmAghbAhomArabArmiArmnAvstBaliBamuBassBatkBengBhksBopoBrahBraiBugiBuhdCakmCansCariChamCherChrsCoptCpmnCprtCyrlDevaDiakDogrDsrtDuplEgypElbaElymEthiGaraGeorGlagGongGonmGothGranGrekGujrGukhGuruHangHaniHanoHatrHebrHiraHluwHmngHmnpHrktHungItalJavaKaliKanaKawiKharKhmrKhojKitsKndaKraiKthiLanaLaooLatnLepcLimbLinaLinbLisuLyciLydiMahjMakaMandManiMarcMedfMendMercMeroMlymModiMongMrooMteiMultMymrNagmNandNarbNbatNewaNkooNshuOgamOlckOnaoOrkhOryaOsgeOsmaOugrPalmPaucPermPhagPhliPhlpPhnxPlrdPrtiRjngRohgRunrSamrSarbSaurSgnwShawShrdSiddSindSinhSogdSogoSoraSoyoSundSunuSyloSyrcTagbTakrTaleTaluTamlTangTavtTeluTfngTglgThaaThaiTibtTirhTnsaTodrTotoTutgUgarVaiiVithWaraWchoXpeoXsuxYeziYiiiZanbZinhZyyyZzzz";
+comptime {
+    if (scripts.len != 4 * std.meta.fieldNames(uni.Script).len) @compileError("The short names of the scripts do not fit unicode.sig");
+}
+/// The properties that patterns may ask for, by both names.
+const binaries = [_]struct { []const u8, []const u8, uni.Binary }{
+    .{ "ASCII_Hex_Digit", "AHex", .ascii_hex_digit }, .{ "Alphabetic", "Alpha", .alphabetic }, .{ "Bidi_Control", "Bidi_C", .bidi_control },
+    .{ "Bidi_Mirrored", "Bidi_M", .bidi_mirrored }, .{ "Case_Ignorable", "CI", .case_ignorable }, .{ "Cased", "Cased", .cased },
+    .{ "Changes_When_Casefolded", "CWCF", .changes_when_casefolded }, .{ "Changes_When_Casemapped", "CWCM", .changes_when_casemapped },
+    .{ "Changes_When_Lowercased", "CWL", .changes_when_lowercased }, .{ "Changes_When_NFKC_Casefolded", "CWKCF", .changes_when_nfkc_casefolded },
+    .{ "Changes_When_Titlecased", "CWT", .changes_when_titlecased }, .{ "Changes_When_Uppercased", "CWU", .changes_when_uppercased },
+    .{ "Dash", "Dash", .dash }, .{ "Default_Ignorable_Code_Point", "DI", .default_ignorable_code_point }, .{ "Deprecated", "Dep", .deprecated },
+    .{ "Diacritic", "Dia", .diacritic }, .{ "Emoji", "Emoji", .emoji }, .{ "Emoji_Component", "EComp", .emoji_component },
+    .{ "Emoji_Modifier", "EMod", .emoji_modifier }, .{ "Emoji_Modifier_Base", "EBase", .emoji_modifier_base },
+    .{ "Emoji_Presentation", "EPres", .emoji_presentation }, .{ "Extended_Pictographic", "ExtPict", .extended_pictographic },
+    .{ "Extender", "Ext", .extender }, .{ "Grapheme_Base", "Gr_Base", .grapheme_base }, .{ "Grapheme_Extend", "Gr_Ext", .grapheme_extend },
+    .{ "Hex_Digit", "Hex", .hex_digit }, .{ "IDS_Binary_Operator", "IDSB", .ids_binary_operator }, .{ "IDS_Trinary_Operator", "IDST", .ids_trinary_operator },
+    .{ "ID_Continue", "IDC", .id_continue }, .{ "ID_Start", "IDS", .id_start }, .{ "Ideographic", "Ideo", .ideographic },
+    .{ "Join_Control", "Join_C", .join_control }, .{ "Logical_Order_Exception", "LOE", .logical_order_exception }, .{ "Lowercase", "Lower", .lowercase },
+    .{ "Math", "Math", .math }, .{ "Noncharacter_Code_Point", "NChar", .noncharacter_code_point }, .{ "Pattern_Syntax", "Pat_Syn", .pattern_syntax },
+    .{ "Pattern_White_Space", "Pat_WS", .pattern_white_space }, .{ "Quotation_Mark", "QMark", .quotation_mark }, .{ "Radical", "Radical", .radical },
+    .{ "Regional_Indicator", "RI", .regional_indicator }, .{ "Sentence_Terminal", "STerm", .sentence_terminal }, .{ "Soft_Dotted", "SD", .soft_dotted },
+    .{ "Terminal_Punctuation", "Term", .terminal_punctuation }, .{ "Unified_Ideograph", "UIdeo", .unified_ideograph }, .{ "Uppercase", "Upper", .uppercase },
+    .{ "Variation_Selector", "VS", .variation_selector }, .{ "White_Space", "space", .white_space }, .{ "XID_Continue", "XIDC", .xid_continue },
+    .{ "XID_Start", "XIDS", .xid_start },
 };
 /// Kind (1 category, 2 script, 3 binary) and number.
 fn propertyNamed(name: []const u8) ?[2]u32 {
     var key = name;
     var is_script = false;
+    var is_category = false;
     if (std.mem.indexOfScalar(u8, name, '=')) |e| {
         key = name[e + 1 ..];
         const k = name[0..e];
         if (std.mem.eql(u8, k, "Script") or std.mem.eql(u8, k, "sc") or std.mem.eql(u8, k, "Script_Extensions") or std.mem.eql(u8, k, "scx")) is_script = true else if (!std.mem.eql(u8, k, "General_Category") and !std.mem.eql(u8, k, "gc")) return null;
+        is_category = !is_script;
     }
     if (is_script) {
-        const s = std.meta.stringToEnum(uni.Script, key) orelse return null;
-        return .{ 2, @intFromEnum(s) };
+        if (std.meta.stringToEnum(uni.Script, key)) |s| return .{ 2, @intFromEnum(s) };
+        if (std.mem.eql(u8, key, "Qaac")) return .{ 2, @intFromEnum(uni.Script.Coptic) };
+        if (std.mem.eql(u8, key, "Qaai")) return .{ 2, @intFromEnum(uni.Script.Inherited) };
+        var at: u32 = 0;
+        if (key.len == 4) while (at * 4 < scripts.len) : (at += 1) if (std.mem.eql(u8, scripts[at * 4 ..][0..4], key)) return .{ 2, at };
+        return null;
     }
     for (categories, 0..) |c, i| if (std.mem.eql(u8, c.n, key) or std.mem.eql(u8, c.long, key)) return .{ 1, @intCast(i) };
+    if (is_category) return null;
     if (std.mem.eql(u8, key, "Any")) return .{ 3, 255 };
     if (std.mem.eql(u8, key, "ASCII")) return .{ 3, 254 };
-    var low: [64]u8 = undefined;
-    const b = std.meta.stringToEnum(uni.Binary, std.ascii.lowerString(&low, key)) orelse return null;
-    return .{ 3, @intFromEnum(b) };
+    if (std.mem.eql(u8, key, "Assigned")) return .{ 3, 253 };
+    for (binaries) |b| if (std.mem.eql(u8, b[0], key) or std.mem.eql(u8, b[1], key)) return .{ 3, @intFromEnum(b[2]) };
+    return null;
 }
 fn hasProperty(kind: u32, x: u32, cp: u32) bool {
     const c: u21 = @intCast(cp);
     return switch (kind) {
         1 => blk: {
+            if (std.mem.eql(u8, categories[x].n, "LC")) break :blk switch (uni.generalCategory(c)) {
+                .Lu, .Ll, .Lt => true,
+                else => false,
+            };
             var low: [4]u8 = undefined;
             const n = @tagName(uni.generalCategory(c));
             for (n, 0..) |ch, i| low[i] = std.ascii.toLower(ch);
@@ -707,21 +904,28 @@ fn hasProperty(kind: u32, x: u32, cp: u32) bool {
             break :blk std.mem.startsWith(u8, low[0..n.len], w);
         },
         2 => @intFromEnum(uni.enumerated(c, .script)) == x,
-        else => if (x == 255) true else if (x == 254) cp < 128 else uni.hasProperty(c, @enumFromInt(x)),
+        else => if (x == 255) true else if (x == 254) cp < 128 else if (x == 253) uni.generalCategory(c) != .Cn else uni.hasProperty(c, @enumFromInt(x)),
     };
 }
-fn inSet(s: []const u32, cp: u32, no_case: bool) bool {
+fn inSet(s: []const u32, cp: u32, no_case: bool, unicode: bool) bool {
     if (s[0] != 0) {
-        const a = inSet(s[2..], cp, no_case);
-        const b = inSet(s[2 + s[1] ..], cp, no_case);
-        return a and (if (s[0] == 1) b else !b);
+        const a = inSet(s[2..], cp, no_case, unicode);
+        const kind = s[0] & 3;
+        const hit = if (a == (kind == 3)) a else inSet(s[2 + s[1] ..], cp, no_case, unicode) != (kind == 2);
+        return hit != (s[0] & 4 != 0);
     }
     const n = s[2];
     const ranges = s[4..][0 .. n * 2];
     const props = s[4 + n * 2 ..][0 .. s[3] * 2];
     const hit = listed(ranges, props, cp) or no_case and blk: {
-        const f = fold(cp);
-        break :blk listed(ranges, props, f) or listed(ranges, props, lower(f));
+        const f = fold(cp, unicode);
+        const more: u32 = if (!unicode) 0 else switch (f) {
+            's' => 0x17F,
+            'k' => 0x212A,
+            0xE5 => 0x212B,
+            else => 0,
+        };
+        break :blk listed(ranges, props, f) or listed(ranges, props, lower(f)) or listed(ranges, props, upper(f)) or more != 0 and listed(ranges, props, more);
     };
     return hit != (s[1] == 1);
 }
@@ -732,11 +936,19 @@ fn listed(r: []const u32, p: []const u32, cp: u32) bool {
     while (i < p.len) : (i += 2) if (hasProperty(p[i] & 0xFF, p[i + 1], cp) != (p[i] & 0x100 != 0)) return true;
     return false;
 }
-fn fold(cp: u32) u32 {
+/// What stands for a letter and its other case: the large one, with the
+/// flags u and v the small one.
+fn fold(cp: u32, unicode: bool) u32 {
+    if (unicode) return if (cp == 0x131) cp else lower(upper(cp));
+    if (cp < 128) return if (cp >= 'a' and cp <= 'z') cp - 32 else cp;
+    const u = upper(cp);
+    return if (u >= 128) u else cp;
+}
+fn upper(cp: u32) u32 {
     if (cp < 128) return if (cp >= 'a' and cp <= 'z') cp - 32 else cp;
     var b: [uni.longest_case_mapping]u21 = undefined;
     const m = uni.caseMapping(@intCast(cp), .upper, &b);
-    return if (m.len == 1 and m[0] >= 128) m[0] else cp;
+    return if (m.len == 1) m[0] else cp;
 }
 fn lower(cp: u32) u32 {
     if (cp < 128) return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
@@ -764,8 +976,6 @@ pub fn create(vm: *Vm, source: *val.String, flags: *val.String, proto: *Object) 
     const mark = vm.scratch.used;
     defer vm.scratch.used = mark;
     var c = Compiler{ .vm = vm, .a = &vm.scratch, .p = src.chars(), .flags = f, .source = src };
-    c.countGroups();
-    c.regs = c.total * 2;
     build(&c) catch |e| return switch (e) {
         error.OutOfMemory => vm.outOfMemory(),
         else => |x| x,
@@ -785,6 +995,8 @@ pub fn create(vm: *Vm, source: *val.String, flags: *val.String, proto: *Object) 
     return o;
 }
 fn build(c: *Compiler) Compiler.Fail!void {
+    try c.countGroups();
+    c.regs = c.total * 2;
     try c.op(.save);
     try c.emit(0);
     try c.alternatives();
@@ -845,18 +1057,20 @@ const Matcher = struct {
         if (m.unicode() and i > 1 and u & 0xFC00 == 0xDC00 and m.s.at(i - 2) & 0xFC00 == 0xD800) return .{ .cp = m.s.point(i - 2).cp, .n = 2 };
         return .{ .cp = u, .n = 1 };
     }
-    fn isWord(m: *const M, i: u32) bool {
+    fn isWord(m: *const M, i: u32, any_case: bool) bool {
         if (i >= m.s.len()) return false;
         const u = m.s.at(i);
+        if (any_case and (u == 0x17F or u == 0x212A)) return m.unicode();
         return u < 128 and (std.ascii.isAlphanumeric(@intCast(u)) or u == '_');
     }
     /// Whether the character fits the one-character instruction at pc.
     inline fn fits(m: *const M, pc: u32, cp: u32) bool {
+        const no_case = m.p[pc] & case_bit != 0;
         return switch (@as(O, @enumFromInt(m.p[pc] & 0xFF))) {
-            .char => cp == m.p[pc + 1] or m.flags & Flags.i != 0 and fold(cp) == m.p[pc + 1],
+            .char => cp == m.p[pc + 1] or no_case and fold(cp, m.unicode()) == m.p[pc + 1],
             .any => !(cp == '\n' or cp == '\r' or cp == 0x2028 or cp == 0x2029),
             .all => true,
-            else => inSet(m.p[pc + 2 ..], cp, m.flags & Flags.i != 0),
+            else => inSet(m.p[pc + 2 ..], cp, no_case, m.unicode()),
         };
     }
     fn lineEnd(u: u16) bool {
@@ -960,15 +1174,15 @@ const Matcher = struct {
                 },
                 .start => blk: {
                     pc += 1;
-                    break :blk i == 0 or m.flags & Flags.m != 0 and lineEnd(m.s.at(i - 1));
+                    break :blk i == 0 or w & line_bit != 0 and lineEnd(m.s.at(i - 1));
                 },
                 .end => blk: {
                     pc += 1;
-                    break :blk i == n or m.flags & Flags.m != 0 and lineEnd(m.s.at(i));
+                    break :blk i == n or w & line_bit != 0 and lineEnd(m.s.at(i));
                 },
                 .word, .not_word => |o| blk: {
                     pc += 1;
-                    const at = (i > 0 and m.isWord(i - 1)) != m.isWord(i);
+                    const at = (i > 0 and m.isWord(i - 1, w & case_bit != 0)) != m.isWord(i, w & case_bit != 0);
                     break :blk at == (o == .word);
                 },
                 .back => blk: {
@@ -979,10 +1193,12 @@ const Matcher = struct {
                     const len = b - a;
                     const at = if (w & back_bit != 0) (if (i >= len) i - len else break :blk false) else i;
                     if (at + len > n) break :blk false;
-                    for (0..len) |k| {
-                        const x = m.s.at(a + k);
-                        const y = m.s.at(at + k);
-                        if (x != y and !(m.flags & Flags.i != 0 and fold(x) == fold(y))) break :blk false;
+                    var k: u32 = 0;
+                    while (k < len) {
+                        const x = m.after(a + k);
+                        const y = m.after(at + k);
+                        if (x.cp != y.cp and !(w & case_bit != 0 and fold(x.cp, m.unicode()) == fold(y.cp, m.unicode()))) break :blk false;
+                        k += x.n;
                     }
                     i = if (w & back_bit != 0) at else at + len;
                     break :blk true;
@@ -1129,9 +1345,11 @@ pub fn result(vm: *Vm, o: *Object, m: []const u32, s: *val.String) Error!Value {
 pub fn step(vm: *Vm, o: *Object, s: *val.String) Error!?[]const u32 {
     const f = o.d.regexp.flags;
     const moving = f & (Flags.g | Flags.y) != 0;
-    const from = if (moving) try lastIndex(vm, o) else 0;
+    // (it is read in any case, which may run a script)
+    const last = try lastIndex(vm, o);
+    const from = if (moving) last else 0;
     if (from > s.len) {
-        try setLast(vm, o, 0);
+        if (moving) try setLast(vm, o, 0);
         return null;
     }
     const m = try find(vm, o, s.chars(), from, f & Flags.y != 0) orelse {
@@ -1139,6 +1357,7 @@ pub fn step(vm: *Vm, o: *Object, s: *val.String) Error!?[]const u32 {
         return null;
     };
     if (moving) try setLast(vm, o, m[1]);
+    remember(vm, o, s, m[0]);
     return m;
 }
 /// Behind an empty match the search goes on one character later.
@@ -1147,6 +1366,84 @@ pub fn past(o: *Object, s: *val.String, m: []const u32) usize {
     if (m[1] >= s.len) return m[1] + 1;
     return m[1] + if (o.d.regexp.flags & (Flags.u | Flags.v) != 0) s.chars().point(m[1]).n else 1;
 }
+// The methods that others may replace: exec and the flags. As long as they are
+// the engine's own, a RegExp is matched directly; else the functions of
+// prelude.js go the long way that the standard describes.
+const own_roots = 23; // exec, get flags; then RegExp.$1: object, text, start
+/// These are in the way of the prototype's properties.
+const watched = [_][]const u8{ "exec", "flags" };
+
+/// A RegExp that nobody has changed.
+fn pristine(vm: *Vm, v: Value) bool {
+    const o = v.as(.regexp) orelse return false;
+    const p = vm.proto.regexp;
+    if (o.proto != p or o.n != 1) return false;
+    const last = o.props.?[0];
+    if (!last.v.isInt() or !last.flags.writable) return false;
+    for (vm.regexp_at, 0..) |at, i| {
+        if (at >= p.n or p.props.?[at].v.bits != vm.extra_roots[own_roots + i].bits) return false;
+    }
+    return true;
+}
+/// The answer of the long way, or null: it is not needed.
+fn long(vm: *Vm, this: Value, args: []const Value) Error!?Value {
+    if (pristine(vm, this)) return null;
+    if (!this.isObject()) return vm.throw(.TypeError, "Receiver is not an object", .{});
+    const f = vm.callee.d.native.data;
+    if (!f.isCallable()) return null;
+    return try vm.call(f, Value.undef, &.{ this, arg(args, 0), arg(args, 1) });
+}
+/// From prelude.js: the long ways of test, match, replace, search, split.
+pub fn others(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    const p = vm.proto.regexp;
+    for ([_]Value{ try vm.key("test"), Value.sym(vm.sym.match), Value.sym(vm.sym.replace), Value.sym(vm.sym.search), Value.sym(vm.sym.split) }, 0..) |k, i| object.find(p, k).?.v.asObj().d.native.data = arg(args, i);
+    for (watched, 0..) |n, i| {
+        const q = object.find(p, try vm.key(n)).?;
+        vm.extra_roots[own_roots + i] = q.v;
+        vm.regexp_at[i] = @intCast((@intFromPtr(q) - @intFromPtr(p.props.?)) / @sizeOf(val.Prop));
+    }
+    return Value.undef;
+}
+
+/// What RegExp.$1 and its like tell of: found again when they are asked for.
+fn remember(vm: *Vm, o: *Object, s: *val.String, at: u32) void {
+    vm.extra_roots[own_roots + 2] = Value.obj(o);
+    vm.extra_roots[own_roots + 3] = Value.str(s);
+    vm.extra_roots[own_roots + 4] = Value.count(at);
+}
+fn legacy(vm: *Vm, _: Value, _: []const Value) Error!Value {
+    const kind = vm.callee.d.native.magic; // 1 to 9, input, match, paren, left, right
+    const o = vm.extra_roots[own_roots + 2].object() orelse return Value.str(vm.empty);
+    const s = vm.extra_roots[own_roots + 3].asStr();
+    if (kind == 10) return Value.str(s);
+    const mark = vm.scratch.used;
+    defer vm.scratch.used = mark;
+    const m = try find(vm, o, s.chars(), @intFromFloat(vm.extra_roots[own_roots + 4].asNum()), true) orelse return Value.str(vm.empty);
+    const g: usize = switch (kind) {
+        11 => 0,
+        12 => m.len / 2 - 1,
+        13 => return piece(vm, s, 0, m[0]),
+        14 => return piece(vm, s, m[1], @intCast(s.len)),
+        else => kind,
+    };
+    if (g * 2 >= m.len or kind == 12 and g == 0 or m[g * 2] == none) return Value.str(vm.empty);
+    return piece(vm, s, m[g * 2], m[g * 2 + 1]);
+}
+fn compileAnew(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    const o = try of(vm, this);
+    const src = arg(args, 0);
+    if (src.as(.regexp)) |r| {
+        if (!arg(args, 1).isUndef()) return vm.throw(.TypeError, "Invalid flags for a pattern that is a RegExp", .{});
+        o.d = r.d;
+    } else {
+        const fl = arg(args, 1);
+        const n = try create(vm, if (src.isUndef()) vm.empty else try vm.text(src), if (fl.isUndef()) vm.empty else try vm.text(fl), vm.proto.regexp);
+        o.d = n.d;
+    }
+    try setLast(vm, o, 0);
+    return this;
+}
+
 fn exec(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try of(vm, this);
     const s = try vm.text(arg(args, 0));
@@ -1155,7 +1452,8 @@ fn exec(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return result(vm, o, try step(vm, o, s) orelse return Value.nil, s);
 }
 fn testIt(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const o = this.as(.regexp) orelse return Value.boolean(!(try vm.invoke(this, "exec", args)).isNil());
+    if (try long(vm, this, args)) |v| return v;
+    const o = try of(vm, this);
     const s = try vm.text(arg(args, 0));
     const mark = vm.scratch.used;
     defer vm.scratch.used = mark;
@@ -1163,14 +1461,28 @@ fn testIt(vm: *Vm, this: Value, args: []const Value) Error!Value {
 }
 fn newRegexp(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const nt = vm.nt;
+    const own = Value.obj(vm.callee);
     const src = arg(args, 0);
     const fl = arg(args, 1);
     const old = src.as(.regexp);
-    if (nt.isUndef() and old != null and fl.isUndef()) return src;
+    const like = try isPattern(vm, src);
+    if (nt.isUndef() and like and fl.isUndef() and (try vm.get(src, Value.str(vm.a.constructor))).eql(own)) return src;
+    var from = src;
+    var how = fl;
+    if (old == null and like) {
+        from = try vm.getName(src, "source");
+        if (fl.isUndef()) how = try vm.getName(src, "flags");
+    }
     const proto = try vm.protoFor(nt, vm.proto.regexp);
-    const p = if (old) |o| o.d.regexp.source else if (src.isUndef()) vm.empty else try vm.text(src);
-    const f = if (!fl.isUndef()) try vm.text(fl) else if (old) |o| try flagText(vm, o) else vm.empty;
+    const p = if (old) |o| o.d.regexp.source else if (from.isUndef()) vm.empty else try vm.text(from);
+    const f = if (!how.isUndef()) try vm.text(how) else if (old) |o| try flagText(vm, o) else vm.empty;
     return Value.obj(try create(vm, p, f, proto));
+}
+/// Something that wants to be taken for a RegExp.
+pub fn isPattern(vm: *Vm, v: Value) Error!bool {
+    if (!v.isObject()) return false;
+    const m = try vm.get(v, Value.sym(vm.sym.match));
+    return if (m.isUndef()) v.as(.regexp) != null else m.truthy();
 }
 fn flagText(vm: *Vm, o: *Object) Error!*val.String {
     var b: [8]u8 = undefined;
@@ -1182,7 +1494,12 @@ fn flagText(vm: *Vm, o: *Object) Error!*val.String {
     return strings.latin(vm, b[0..n]);
 }
 fn getFlags(vm: *Vm, this: Value, _: []const Value) Error!Value {
-    return Value.str(try flagText(vm, try of(vm, this)));
+    if (!this.isObject()) return vm.throw(.TypeError, "RegExp.prototype.flags getter called on non-object", .{});
+    var b = strings.Builder{ .vm = vm };
+    for ([_][]const u8{ "hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky" }, Flags.letters) |n, c| {
+        if ((try vm.getName(this, n)).truthy()) try b.unit(c);
+    }
+    return Value.str(try b.done());
 }
 fn getFlag(vm: *Vm, this: Value, _: []const Value) Error!Value {
     const magic = vm.callee.d.native.magic;
@@ -1208,8 +1525,8 @@ fn getSource(vm: *Vm, this: Value, _: []const Value) Error!Value {
             '[' => in_class = true,
             ']' => in_class = false,
             '/' => if (!in_class) try b.unit('\\'),
-            '\n' => {
-                try b.ascii("\\n");
+            '\n', '\r', 0x2028, 0x2029 => {
+                try b.ascii(if (u == '\n') "\\n" else if (u == '\r') "\\r" else if (u == 0x2028) "\\u2028" else "\\u2029");
                 continue;
             },
             else => {},
@@ -1228,6 +1545,7 @@ fn toString(vm: *Vm, this: Value, _: []const Value) Error!Value {
 }
 
 pub fn match(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (try long(vm, this, args)) |v| return v;
     const o = try of(vm, this);
     if (o.d.regexp.flags & Flags.g == 0) return exec(vm, this, args);
     const s = try vm.text(arg(args, 0));
@@ -1240,11 +1558,13 @@ pub fn match(vm: *Vm, this: Value, args: []const Value) Error!Value {
         vm.scratch.used = mark;
         const m = try find(vm, o, s.chars(), at, o.d.regexp.flags & Flags.y != 0) orelse break;
         try object.append(vm, out, try piece(vm, s, m[0], m[1]));
+        remember(vm, o, s, m[0]);
         at = past(o, s, m);
     }
     return if (out.d.array.used == 0) Value.nil else Value.obj(out);
 }
 fn search(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (try long(vm, this, args)) |v| return v;
     const o = try of(vm, this);
     const s = try vm.text(arg(args, 0));
     const mark = vm.scratch.used;
@@ -1307,6 +1627,7 @@ pub fn answer(vm: *Vm, b: *strings.Builder, with: Value, s: *val.String, m: []co
     try b.str(try vm.toString(try vm.call(with, Value.undef, object.itemsOf(list))));
 }
 pub fn replace(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (try long(vm, this, args)) |v| return v;
     const o = try of(vm, this);
     const s = try vm.text(arg(args, 0));
     const with = if (arg(args, 1).isCallable()) args[1] else Value.str(try vm.text(arg(args, 1)));
@@ -1320,7 +1641,7 @@ pub fn replace(vm: *Vm, this: Value, args: []const Value) Error!Value {
         const mark = vm.scratch.used;
         defer vm.scratch.used = mark;
         const m = (if (all) try find(vm, o, s.chars(), at, f & Flags.y != 0) else try step(vm, o, s)) orelse break;
-        if (done == 0 and at == 0 and m[0] == 0) {} // (nothing stands before it)
+        remember(vm, o, s, m[0]);
         try b.chars(s.chars().sub(done, m[0]));
         try answer(vm, &b, with, s, m, try named(vm, o, m, s, false));
         done = m[1];
@@ -1332,6 +1653,7 @@ pub fn replace(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return Value.str(try b.done());
 }
 pub fn split(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (try long(vm, this, args)) |v| return v;
     const o = try of(vm, this);
     const s = try vm.text(arg(args, 0));
     const limit: u32 = if (arg(args, 1).isUndef()) none else vm_mod.toU32(try vm.toNumber(args[1]));
@@ -1367,29 +1689,27 @@ pub fn split(vm: *Vm, this: Value, args: []const Value) Error!Value {
     try object.append(vm, out, Value.str(try strings.sub(vm, s, done, s.len)));
     return Value.obj(out);
 }
-fn matchAll(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const o = try of(vm, this);
-    const s = try vm.text(arg(args, 0));
-    const list = try vm.newArray(0);
-    const mark = vm.scratch.used;
-    defer vm.scratch.used = mark;
-    var at = try lastIndex(vm, o);
-    while (at <= s.len) {
-        vm.scratch.used = mark;
-        const m = try find(vm, o, s.chars(), at, o.d.regexp.flags & Flags.y != 0) orelse break;
-        try object.append(vm, list, try result(vm, o, m, s));
-        at = past(o, s, m);
-        if (o.d.regexp.flags & Flags.g == 0) break;
-    }
-    return Value.obj(try @import("iterate.sig").new(vm, Value.obj(list), .values));
-}
 fn escapeText(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    const s = (try vm.text(arg(args, 0))).chars();
+    if (!arg(args, 0).isString()) return vm.throw(.TypeError, "RegExp.escape takes a string", .{});
+    const s = (try vm.text(args[0])).chars();
     var b = strings.Builder{ .vm = vm };
-    for (0..s.len()) |i| {
-        const u = s.at(i);
-        if (u < 128 and std.mem.indexOfScalar(u8, "^$\\.*+?()[]{}|/", @intCast(u)) != null) try b.unit('\\');
-        try b.unit(u);
+    var i: usize = 0;
+    while (i < s.len()) {
+        const p = s.point(i);
+        const first = i == 0;
+        i += p.n;
+        var t: [8]u8 = undefined;
+        if (p.cp >= 9 and p.cp <= 13) {
+            try b.unit('\\');
+            try b.unit("tnvfr"[p.cp - 9]);
+        } else if (p.cp < 128 and std.mem.indexOfScalar(u8, "^$\\.*+?()[]{}|/", @intCast(p.cp)) != null) {
+            try b.unit('\\');
+            try b.unit(@intCast(p.cp));
+        } else if (first and p.cp < 128 and std.ascii.isAlphanumeric(@intCast(p.cp)) or p.cp < 128 and std.mem.indexOfScalar(u8, ",-=<>#&!%:;@~'`\" ", @intCast(p.cp)) != null or p.cp == 0xA0) {
+            try b.ascii(std.fmt.bufPrint(&t, "\\x{x:0>2}", .{p.cp}) catch unreachable);
+        } else if (p.cp == 0xFEFF or p.cp >= 0xD800 and p.cp < 0xE000 or p.cp > 127 and p.cp < 0x10000 and std.mem.indexOfScalar(u32, &.{ 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 }, p.cp) != null or p.cp >= 0x2000 and p.cp <= 0x200A) {
+            try b.ascii(std.fmt.bufPrint(&t, "\\u{x:0>4}", .{p.cp}) catch unreachable);
+        } else try b.point(p.cp);
     }
     return Value.str(try b.done());
 }
@@ -1398,6 +1718,14 @@ pub fn install(vm: *Vm) Error!void {
     const p = vm.proto.regexp;
     const c = try @import("builtins.sig").constructor(vm, "RegExp", newRegexp, 2, p);
     try vm.method(c, "escape", escapeText, 1);
+    // Of the last match, as old pages ask for it: RegExp.$1, RegExp["$&"]
+    for ([_][2][]const u8{ .{ "$1", "" }, .{ "$2", "" }, .{ "$3", "" }, .{ "$4", "" }, .{ "$5", "" }, .{ "$6", "" }, .{ "$7", "" }, .{ "$8", "" }, .{ "$9", "" }, .{ "input", "$_" }, .{ "lastMatch", "$&" }, .{ "lastParen", "$+" }, .{ "leftContext", "$`" }, .{ "rightContext", "$'" } }, 1..) |n, i| for (n) |x| {
+        if (x.len == 0) continue;
+        const k = try vm.key(x);
+        try vm.getter(c, k, x, legacy, null);
+        @as(*val.Pair, @ptrCast(object.find(c, k).?.v.asCell())).get.asObj().d.native.magic = @intCast(i);
+    };
+    try vm.method(p, "compile", compileAnew, 2);
     try vm.method(p, "exec", exec, 1);
     try vm.method(p, "test", testIt, 1);
     try vm.method(p, "toString", toString, 0);
@@ -1412,7 +1740,6 @@ pub fn install(vm: *Vm) Error!void {
     const S = struct { s: *val.Symbol, n: []const u8, f: vm_mod.NativeFn, l: u16 };
     for ([_]S{
         .{ .s = vm.sym.match, .n = "[Symbol.match]", .f = match, .l = 1 },
-        .{ .s = vm.sym.matchAll, .n = "[Symbol.matchAll]", .f = matchAll, .l = 1 },
         .{ .s = vm.sym.replace, .n = "[Symbol.replace]", .f = replace, .l = 2 },
         .{ .s = vm.sym.search, .n = "[Symbol.search]", .f = search, .l = 1 },
         .{ .s = vm.sym.split, .n = "[Symbol.split]", .f = split, .l = 2 },

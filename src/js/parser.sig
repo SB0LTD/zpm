@@ -22,7 +22,7 @@ pub const K = enum(u8) {
     template, // list: strings and expressions in turn
     tagged, // a: tag, b: list of cooked, raw, expression, cooked, raw ..
     regex, // v, v2 in b as a value node
-    ident, // v: name, a: variable, b: scope
+    ident, // v: name, a: variable, b: scope, list c/d: objects asked first
     array, // list
     object, // list of prop
     prop, // a: key, b: value, op: Prop
@@ -50,7 +50,7 @@ pub const K = enum(u8) {
     yield, // a, flag: delegate
     await, // a
     new_target,
-    import_call, // a
+    import_call, // a, b: options
     import_meta,
     hole,
     // patterns
@@ -124,6 +124,20 @@ pub const Var = struct {
     /// Another of the same name in the same scope stands for it.
     dead: bool = false,
     next: u32 = NONE,
+    /// The scope that its declaration stands in.
+    at: u32 = 0,
+    /// A `var` that a function in a block makes, unless it is in the way.
+    annex: bool = false,
+    /// A `var` of sloppy eval code: it goes to the function around, or to
+    /// the global object.
+    hoisted: bool = false,
+    /// What stands for a hoisted one there; of a function in a block: the
+    /// `var` that gets it too.
+    outer: u32 = NONE,
+    /// `this` around an eval, in a derived constructor.
+    derived: bool = false,
+    /// The compiler gave it a box already.
+    made: bool = false,
     pub fn lexical(v: *const Var) bool {
         return v.kind == .let or v.kind == .@"const" or v.kind == .class;
     }
@@ -131,17 +145,30 @@ pub const Var = struct {
 pub const Scope = struct {
     parent: u32,
     func: u32,
-    kind: enum { function, name, block, loop, @"switch", with },
+    /// `body`: of a function whose parameters hold functions of their own.
+    kind: enum { function, name, block, loop, @"switch", with, @"catch", body, class },
     first: u32 = NONE,
     last: u32 = NONE,
     /// A direct eval may name anything it can see.
     eval: bool = false,
+    /// An object whose properties are variables here: that of `with`, or
+    /// the one with what a direct eval declared.
     with_var: u32 = NONE,
+    /// A function with a sloppy direct eval in it.
+    dynamic: bool = false,
+    /// Of a class: from here on its private names are known.
+    from: u32 = 0,
+    /// Around an eval: of a function whose parameters the eval stands in.
+    params: bool = false,
+    fn holdsVars(s: *const Scope) bool {
+        return s.kind == .function or s.kind == .body;
+    }
 };
 pub const Func = struct {
     parent: u32,
     scope: u32 = NONE,
     name_scope: u32 = NONE,
+    body_scope: u32 = NONE,
     name: Value = Value.undef,
     flags: val.CodeFlags = .{},
     params: u32 = 0,
@@ -158,6 +185,8 @@ pub const Func = struct {
     has_eval: bool = false,
     is_eval: bool = false,
     default_ctor: bool = false,
+    /// Of an arrow function: its parameters are read.
+    begun: bool = false,
 };
 pub const Import = struct { from: *String, name: ?*String, local: ?*String, pos: u32 };
 pub const Export = struct { name: ?*String, local: ?*String, from: ?*String, pos: u32 };
@@ -189,8 +218,18 @@ pub const Parser = struct {
     no_in: bool = false,
     depth: u32 = 0,
     table: []u32 = &.{},
-    /// Outer names of a direct eval.
-    outer: ?*const Outer = null,
+    /// What a direct eval can see: scopes with their variables, the innermost
+    /// first; see `site` of the compiler.
+    outer: ?*val.Object = null,
+    /// The function that is the whole program.
+    main: u32 = 0,
+    saw_eval: bool = false,
+    /// The object that gets what this eval code declares.
+    eval_vars: u32 = NONE,
+    in_params: bool = false,
+    /// Labels around, of the function under way.
+    labels: heap.List(Value) = .{},
+    first_label: u32 = 0,
     /// The outermost variables are those of all scripts.
     shared: bool = false,
     top_await: bool = false,
@@ -214,7 +253,6 @@ pub const Parser = struct {
     /// Names of interfaces and types.
     types: heap.List(*String) = .{},
 
-    pub const Outer = struct { names: []const Value, strict: bool, method: bool };
     const P = Parser;
 
     pub fn init(vm: *Vm, src: []const u8) Parser {
@@ -312,14 +350,14 @@ pub const Parser = struct {
     }
     fn declare(p: *P, name: *String, kind: Var.Kind, scope: u32) Error!u32 {
         const s = &p.scopes.items[scope];
-        const i = try p.vars.add(p.arena, .{ .name = name, .kind = kind, .scope = scope, .func = s.func, .pos = p.prev_end });
+        const i = try p.vars.add(p.arena, .{ .name = name, .kind = kind, .scope = scope, .func = s.func, .pos = p.prev_end, .at = p.scope });
         if (s.last == NONE) s.first = i else p.vars.items[s.last].next = i;
         s.last = i;
         return i;
     }
     fn fnScope(p: *const P) u32 {
         var s = p.scope;
-        while (p.scopes.items[s].kind != .function) s = p.scopes.items[s].parent;
+        while (!p.scopes.items[s].holdsVars()) s = p.scopes.items[s].parent;
         return s;
     }
     fn declareAs(p: *P, name: *String, kind: Var.Kind) Error!u32 {
@@ -349,27 +387,58 @@ pub const Parser = struct {
     // ── Programs ────────────────────────────────────────────────────────────
 
     pub fn program(p: *P, kind: Kind, strict: bool) Error!void {
-        _ = try p.funcs.add(p.arena, .{ .parent = NONE, .flags = .{ .strict = strict or kind == .module, .async = kind == .module or kind == .function, .method = kind == .function } });
-        _ = try p.scopes.add(p.arena, .{ .parent = NONE, .func = 0, .kind = .function });
-        p.funcs.items[0].scope = 0;
-        p.funcs.items[0].is_eval = kind == .eval;
+        if (p.outer) |o| try p.outerScopes(o);
+        const inside = p.outer != null;
+        p.main = try p.funcs.add(p.arena, .{ .parent = if (inside) 0 else NONE, .flags = .{ .strict = strict or kind == .module or (inside and p.funcs.items[0].flags.strict), .async = kind == .module or kind == .function, .method = kind == .function, .arrow = inside } });
+        p.func = p.main;
+        p.scope = try p.scopes.add(p.arena, .{ .parent = if (inside) p.scope else NONE, .func = p.main, .kind = .function });
+        p.funcs.items[p.main].scope = p.scope;
+        p.funcs.items[p.main].is_eval = kind == .eval;
         p.is_module = kind == .module;
+        p.l.module = p.is_module;
         p.shared = kind == .script;
         p.top_await = kind == .module or kind == .function;
         try p.next();
         const from = p.tmp.n;
-        try p.directives(0);
+        try p.directives(p.main);
         while (!p.is(.eof)) try p.push(try p.statement(true));
         const l = try p.pop(from);
-        const f = &p.funcs.items[0];
+        const f = &p.funcs.items[p.main];
         f.body = l[0];
         f.n_body = l[1];
         f.to = @intCast(p.l.src.len);
         try p.resolve();
         if (p.ts and p.is_module) try p.dropTypes();
+        for (p.exports.slice(), 0..) |e, i| if (e.name) |name| {
+            for (p.exports.items[0..i]) |o| if (o.name == name and !p.ts) return p.l.fail(e.pos, "Duplicate export of '{s}'", .{p.nameText(name)});
+        };
+    }
+
+    /// The scopes around a direct eval, as those of a function around it.
+    fn outerScopes(p: *P, o: *val.Object) Error!void {
+        const items = @import("object.sig").itemsOf(o);
+        _ = try p.funcs.add(p.arena, .{ .parent = NONE, .flags = .{ .strict = items[2].asInt() == 1 } });
+        var i = items.len;
+        while (i > 3) {
+            i -= 3;
+            if (!items[i].isUndef()) continue;
+            const kind: @FieldType(Scope, "kind") = @enumFromInt(items[i + 1].asInt());
+            p.scope = try p.scopes.add(p.arena, .{ .parent = if (p.scopes.n == 0) NONE else p.scope, .func = 0, .kind = kind, .eval = true, .params = items[i + 2].asInt() == 1 });
+            var j = i + 3;
+            while (j < items.len and !items[j].isUndef()) : (j += 3) {
+                const name = items[j].asStr();
+                const v = try p.declare(name, @enumFromInt(items[j + 1].asInt() & 0xFF), p.scope);
+                const w = &p.vars.items[v];
+                w.derived = items[j + 1].asInt() & 0x100 != 0;
+                w.slot = @bitCast(items[j + 2].asInt());
+                w.captured = true;
+                if (name == p.vm.a.@"%with" or name == p.vm.a.@"%vars") p.scopes.items[p.scope].with_var = v;
+            }
+        }
     }
 
     fn directives(p: *P, f: u32) Error!void {
+        var old = false;
         while (p.is(.string)) {
             const text = p.l.src[p.t.start..p.t.end];
             const save_ = p.save();
@@ -377,19 +446,34 @@ pub const Parser = struct {
             const ends = p.is(.semi) or p.is(.rbrace) or p.is(.eof) or p.t.nl;
             p.restore(save_);
             if (!ends) return;
-            if (std.mem.eql(u8, text[1 .. text.len - 1], "use strict")) p.funcs.items[f].flags.strict = true;
+            old = old or p.t.old;
+            if (std.mem.eql(u8, text[1 .. text.len - 1], "use strict")) {
+                p.funcs.items[f].flags.strict = true;
+                if (!p.funcs.items[f].flags.simple_params) return p.l.fail(p.t.start, "Illegal 'use strict' directive in function with non-simple parameter list", .{});
+            }
+            if (old and p.funcs.items[f].flags.strict) return p.oldText();
             try p.push(try p.statement(false));
         }
     }
 
-    const Save = struct { i: usize, t: lex.Token, prev: u32, nodes: u32, lists: u32, tmp: u32, vars: u32, scopes: u32, funcs: u32, func: u32, scope: u32, depth: u32, last: u32, no_in: bool, cond: bool, no_cond: bool, props: u32 };
+    fn oldText(p: *P) Error {
+        return p.l.fail(p.t.start, "Octal escape sequences and literals are not allowed in strict mode", .{});
+    }
+    /// Before a number or text of the old kind is taken.
+    fn checkOld(p: *P) Error!void {
+        if (p.t.old and p.cur().flags.strict) return p.oldText();
+    }
+
+    const Save = struct { labels: u32, in_params: bool, i: usize, t: lex.Token, prev: u32, nodes: u32, lists: u32, tmp: u32, vars: u32, scopes: u32, funcs: u32, func: u32, scope: u32, depth: u32, last: u32, no_in: bool, cond: bool, no_cond: bool, props: u32 };
     fn save(p: *P) Save {
-        return .{ .i = p.l.i, .t = p.t, .prev = p.prev_end, .nodes = p.nodes.n, .lists = p.lists.n, .tmp = p.tmp.n, .vars = p.vars.n, .scopes = p.scopes.n, .funcs = p.funcs.n, .func = p.func, .scope = p.scope, .depth = p.depth, .last = p.scopes.items[p.scope].last, .no_in = p.no_in, .cond = p.cond, .no_cond = p.no_cond, .props = p.props.n };
+        return .{ .labels = p.labels.n, .in_params = p.in_params, .i = p.l.i, .t = p.t, .prev = p.prev_end, .nodes = p.nodes.n, .lists = p.lists.n, .tmp = p.tmp.n, .vars = p.vars.n, .scopes = p.scopes.n, .funcs = p.funcs.n, .func = p.func, .scope = p.scope, .depth = p.depth, .last = p.scopes.items[p.scope].last, .no_in = p.no_in, .cond = p.cond, .no_cond = p.no_cond, .props = p.props.n };
     }
     fn restore(p: *P, s: Save) void {
         p.l.i = s.i;
         p.t = s.t;
         p.prev_end = s.prev;
+        p.labels.n = s.labels;
+        p.in_params = s.in_params;
         p.nodes.n = s.nodes;
         p.lists.n = s.lists;
         p.tmp.n = s.tmp;
@@ -459,24 +543,28 @@ pub const Parser = struct {
             },
             .ident => if (!p.t.escaped) switch (p.t.kw) {
                 .@"var" => return p.varStatement(.@"var"),
-                .@"const" => return p.varStatement(.@"const"),
+                .@"const" => return if (decls) p.varStatement(.@"const") else p.l.fail(pos, "Lexical declaration cannot appear in a single-statement context", .{}),
                 .let => {
                     const s = p.save();
                     try p.next();
                     const yes = p.is(.lbracket) or p.is(.lbrace) or (p.is(.ident) and (!p.t.kw.reserved()));
+                    const list_ = p.is(.lbracket);
                     p.restore(s);
-                    if (yes) return p.varStatement(.let);
+                    if (yes and decls) return p.varStatement(.let);
+                    if (list_) return p.l.fail(pos, "Lexical declaration cannot appear in a single-statement context", .{});
                 },
-                .function => return p.funcStatement(false, pos),
+                .function => return if (decls) p.funcStatement(false, pos) else p.l.fail(pos, "In strict mode code, functions can only be declared at top level or inside a block", .{}),
                 .async => {
                     const s = p.save();
                     try p.next();
-                    if (p.isKw(.function) and !p.t.nl) return p.funcStatement(true, pos);
+                    if (p.isKw(.function) and !p.t.nl) return if (decls) p.funcStatement(true, pos) else p.l.fail(pos, "Async functions can only be declared at the top level or inside a block", .{});
                     p.restore(s);
                 },
                 .class => {
+                    if (!decls) return p.unexpected();
                     try p.next();
                     if (!p.is(.ident)) return p.unexpected();
+                    try p.className();
                     const v = try p.declareAs(p.t.v.asStr(), .class);
                     const target = try p.ident(p.t.v.asStr(), p.t.start);
                     const c = try p.class(pos);
@@ -490,8 +578,8 @@ pub const Parser = struct {
                 .@"if" => {
                     try p.next();
                     const test_ = try p.parens();
-                    const a = try p.statement(false);
-                    const b = if (try p.eatKw(.@"else")) try p.statement(false) else NONE;
+                    const a = try p.branch();
+                    const b = if (try p.eatKw(.@"else")) try p.branch() else NONE;
                     return p.add(.{ .k = .@"if", .a = test_, .b = a, .c = b, .pos = pos });
                 },
                 .@"for" => return p.forStatement(),
@@ -512,7 +600,7 @@ pub const Parser = struct {
                 .@"try" => return p.tryStatement(),
                 .@"return" => {
                     try p.next();
-                    if (p.func == 0 and !p.funcs.items[0].flags.method) return p.l.fail(pos, "Illegal return statement", .{});
+                    if (p.func == p.main and !p.cur().flags.method or p.cur().flags.field) return p.l.fail(pos, "Illegal return statement", .{});
                     const a = if (p.is(.semi) or p.is(.rbrace) or p.is(.eof) or p.t.nl) NONE else try p.expression();
                     try p.semicolon();
                     return p.add(.{ .k = .@"return", .a = a, .pos = pos });
@@ -572,14 +660,44 @@ pub const Parser = struct {
         // A label, or an expression.
         if (p.is(.ident) and !p.t.kw.reserved()) {
             const s = p.save();
-            const name = p.t.v;
+            const name = p.t;
             try p.next();
-            if (try p.eat(.colon)) return p.add(.{ .k = .labeled, .v = name, .a = try p.statement(false), .pos = pos });
+            if (try p.eat(.colon)) {
+                if (p.badName(name)) {
+                    p.restore(s);
+                    return p.unexpected();
+                }
+                for (p.labels.items[p.first_label..p.labels.n]) |l| if (l.eql(name.v)) return p.l.fail(pos, "Label '{s}' has already been declared", .{p.nameText(name.v.asStr())});
+                _ = try p.labels.add(p.arena, name.v);
+                defer p.labels.n = s.labels;
+                // A plain function may have a label, outside strict code.
+                const plain = decls and !p.cur().flags.strict and p.isKw(.function) and !try p.starAhead();
+                return p.add(.{ .k = .labeled, .v = name.v, .a = if (plain) try p.funcStatement(false, p.t.start) else try p.statement(false), .pos = pos });
+            }
             p.restore(s);
         }
         const e = try p.expression();
         try p.semicolon();
         return p.add(.{ .k = .expr, .a = e, .pos = pos });
+    }
+
+    fn starAhead(p: *P) Error!bool {
+        const m = p.mark();
+        try p.next();
+        const yes = p.is(.mul);
+        p.back(m);
+        return yes;
+    }
+    /// Of `if`: a plain function may stand there without a block, in old code.
+    fn branch(p: *P) Error!u32 {
+        if (!p.isKw(.function) or p.cur().flags.strict or try p.starAhead()) return p.statement(false);
+        const pos = p.t.start;
+        const s = try p.open(.block);
+        const from = p.tmp.n;
+        try p.push(try p.funcStatement(false, pos));
+        const l = try p.pop(from);
+        p.close(s);
+        return p.add(.{ .k = .block, .a = l[0], .b = l[1], .x = s, .pos = pos });
     }
 
     fn parens(p: *P) Error!u32 {
@@ -647,7 +765,7 @@ pub const Parser = struct {
         const pos = p.t.start;
         if (p.is(.ident)) {
             const name = p.t.v.asStr();
-            try p.checkName();
+            try p.checkBinding(kind);
             try p.next();
             _ = try p.declareAs(name, kind);
             return p.ident(name, pos);
@@ -675,6 +793,7 @@ pub const Parser = struct {
             while (!p.is(.rbrace)) {
                 const at = p.t.start;
                 if (try p.eat(.ellipsis)) {
+                    if (!p.is(.ident)) return p.unexpected();
                     try p.push(try p.add(.{ .k = .pat_rest, .a = try p.binding(kind), .pos = at }));
                     break;
                 }
@@ -685,7 +804,7 @@ pub const Parser = struct {
                 if (try p.eat(.colon)) {
                     target = try p.bindingDefault(kind);
                 } else {
-                    if (name.t != .ident or name.kw.reserved()) return p.unexpected();
+                    if (name.t != .ident or p.badBinding(name, kind)) return p.l.fail(name.start, "Unexpected token '{s}'", .{p.l.src[name.start..name.end]});
                     _ = try p.declareAs(name.v.asStr(), kind);
                     target = try p.ident(name.v.asStr(), at);
                     if (try p.eat(.assign)) target = try p.withDefault(target, at);
@@ -720,11 +839,12 @@ pub const Parser = struct {
         if (!p.is(.ident)) return p.unexpected();
         const name = p.t.v.asStr();
         const at = p.t.start;
+        try p.checkBinding(.@"var");
         try p.next();
-        const top = p.scopes.items[p.scope].kind == .function;
+        const top = p.scopes.items[p.scope].holdsVars();
         const v = try p.declare(name, if (top) .@"var" else .func, p.scope);
         // Outside strict code the name is seen in the whole function too.
-        if (!top and !p.cur().flags.strict) _ = try p.declareAs(name, .@"var");
+        if (!top and !p.cur().flags.strict and !async and !gen) p.vars.items[try p.declareAs(name, .@"var")].annex = true;
         p.may_sig = p.ts;
         const f = try p.function(.{ .async = async, .generator = gen }, pos, Value.str(name), false);
         if (p.no_body) return p.gone(before, pos);
@@ -737,22 +857,25 @@ pub const Parser = struct {
         const pos = p.t.start;
         try p.next();
         const is_await = p.isKw(.await);
-        if (is_await) try p.next();
+        if (is_await) {
+            if (!p.canWait()) return p.unexpected();
+            try p.next();
+        }
         try p.want(.lparen);
         const s = try p.open(.loop);
         defer p.close(s);
         var head: u32 = NONE;
         p.no_in = true;
-        if (p.isKw(.@"var") or p.isKw(.@"const") or p.isKw(.let)) decl: {
-            const kind: Var.Kind = if (p.isKw(.@"var")) .@"var" else if (p.isKw(.@"const")) .@"const" else .let;
-            if (kind == .let) {
-                const sv = p.save();
-                try p.next();
-                const name = p.is(.ident) and !p.isKw(.of) and !p.isKw(.in) or p.is(.lbracket) or p.is(.lbrace);
-                p.restore(sv);
-                if (!name) break :decl;
-            }
-            head = try p.varList(kind);
+        var kind: ?Var.Kind = if (p.isKw(.@"var")) .@"var" else if (p.isKw(.@"const")) .@"const" else null;
+        if (p.isKw(.let)) {
+            // (`let` may be a name)
+            const sv = p.save();
+            try p.next();
+            if (p.is(.ident) and !p.isKw(.of) and !p.isKw(.in) or p.is(.lbracket) or p.is(.lbrace)) kind = .let;
+            p.restore(sv);
+        }
+        if (kind) |k| {
+            head = try p.varList(k);
         } else if (!p.is(.semi)) {
             const sv = p.save();
             const at = p.t.start;
@@ -764,8 +887,22 @@ pub const Parser = struct {
                 .lparen, .lbracket, .lbrace => true,
                 else => false,
             };
+            const async = p.isKw(.async);
+            const let = p.isKw(.let);
             if (left) head = try p.leftSide();
-            if (left and (p.isKw(.of) or p.isKw(.in))) {
+            var target = left and (p.isKw(.of) or p.isKw(.in));
+            if (target and p.isKw(.of) and !is_await and p.node(head).k == .ident) {
+                if (let) return p.unexpected();
+                if (async) {
+                    // for (async of => ..;;)
+                    const m = p.mark();
+                    try p.next();
+                    target = !p.is(.arrow);
+                    p.back(m);
+                    if (target) return p.unexpected();
+                }
+            }
+            if (target) {
                 head = try p.toPattern(head);
             } else {
                 p.restore(sv);
@@ -776,12 +913,21 @@ pub const Parser = struct {
         p.no_in = false;
         if (head != NONE and (p.isKw(.of) or p.isKw(.in))) {
             const of = p.isKw(.of);
+            if (is_await and !of) return p.unexpected();
+            const h = p.node(head).*;
+            if (h.k == .vars) {
+                if (h.b != 1) return p.l.fail(h.pos, "Invalid left-hand side in for-loop: Must have a single binding.", .{});
+                const d = p.node(p.lists.items[h.a]).*;
+                const old = !of and !p.cur().flags.strict and h.op == @intFromEnum(Var.Kind.@"var") and p.node(d.a).k == .ident;
+                if (d.b != NONE and !old) return p.l.fail(h.pos, "for-in or for-of loop variable declaration may not have an initializer.", .{});
+            }
             try p.next();
             const right = if (of) try p.assignment() else try p.expression();
             try p.want(.rparen);
             const body_ = try p.statement(false);
             return p.add(.{ .k = if (of) .for_of else .for_in, .flag = is_await, .a = head, .b = right, .c = body_, .x = s, .pos = pos });
         }
+        if (is_await) return p.unexpected();
         try p.want(.semi);
         const test_ = if (p.is(.semi)) NONE else try p.expression();
         try p.want(.semi);
@@ -798,10 +944,15 @@ pub const Parser = struct {
         try p.want(.lbrace);
         const s = try p.open(.@"switch");
         const from = p.tmp.n;
+        var defaults: u32 = 0;
         while (!try p.eat(.rbrace)) {
             const at = p.t.start;
             var test_: u32 = NONE;
-            if (try p.eatKw(.case)) test_ = try p.expression() else try p.wantKw(.default);
+            if (try p.eatKw(.case)) test_ = try p.expression() else {
+                try p.wantKw(.default);
+                defaults += 1;
+                if (defaults > 1) return p.l.fail(at, "More than one default clause in switch statement", .{});
+            }
             try p.want(.colon);
             const inner = p.tmp.n;
             while (!p.is(.rbrace) and !p.isKw(.case) and !p.isKw(.default)) {
@@ -822,10 +973,17 @@ pub const Parser = struct {
         var n = Node{ .k = .@"try", .pos = pos };
         n.a = try p.block(.block);
         if (try p.eatKw(.@"catch")) {
-            const s = try p.open(.block);
+            const s = try p.open(.@"catch");
             n.x = s;
             if (try p.eat(.lparen)) {
+                const first = p.vars.n;
                 n.b = try p.binding(.@"catch");
+                // (only a single name may be declared again with var)
+                if (p.node(n.b).k != .ident) for (p.vars.items[first..p.vars.n]) |*v| {
+                    if (v.kind != .@"catch") continue;
+                    v.kind = .let;
+                    v.ready = p.prev_end;
+                };
                 if (p.ts) try p.annotation();
                 try p.want(.rparen);
             }
@@ -880,6 +1038,7 @@ pub const Parser = struct {
         }
         if (p.is(.ident)) {
             const name = p.t.v.asStr();
+            try p.checkName();
             try p.next();
             _ = try p.declare(name, .import, 0);
             if (p.ts and p.is(.assign)) {
@@ -899,6 +1058,7 @@ pub const Parser = struct {
             try p.wantKw(.as);
             const name = p.t.v.asStr();
             if (!p.is(.ident)) return p.unexpected();
+            try p.checkName();
             try p.next();
             _ = try p.declare(name, .import, 0);
             _ = try p.imports.add(p.arena, .{ .from = nobody, .name = try p.atom("*"), .local = name, .pos = pos });
@@ -908,9 +1068,15 @@ pub const Parser = struct {
             while (!try p.eat(.rbrace)) {
                 const drop = try p.typeWord();
                 only_types = only_types or drop;
+                const plain = p.t;
                 const name = try p.exportName();
                 var local = name;
-                if (try p.eatKw(.as)) local = try p.exportName();
+                if (p.isKw(.as)) {
+                    try p.next();
+                    try p.checkName();
+                    if (!p.is(.ident)) return p.unexpected();
+                    local = try p.exportName();
+                } else if (plain.t != .ident or p.badName(plain)) return p.l.fail(plain.start, "Unexpected token in import", .{});
                 if (drop) {
                     if (!p.is(.rbrace)) try p.want(.comma);
                     continue;
@@ -933,6 +1099,7 @@ pub const Parser = struct {
         try p.wantKw(.from);
         const from = try p.moduleName();
         for (p.imports.items[first..p.imports.n]) |*i| i.from = from;
+        for (p.imports.items[first..p.imports.n]) |i| if (i.local) |l| if (l == p.vm.a.eval or l == p.vm.a.arguments) return p.l.fail(i.pos, "Unexpected eval or arguments in strict mode", .{});
         if (first == p.imports.n) _ = try p.imports.add(p.arena, .{ .from = from, .name = null, .local = null, .pos = 0 });
         try p.semicolon();
     }
@@ -974,8 +1141,10 @@ pub const Parser = struct {
         }
         if (try p.eat(.lbrace)) {
             const first = p.exports.n;
+            var bad: ?lex.Token = null;
             while (!try p.eat(.rbrace)) {
                 const drop = only_types or try p.typeWord();
+                if (!p.is(.ident) or p.badName(p.t)) bad = p.t;
                 const local = try p.exportName();
                 const name = if (try p.eatKw(.as)) try p.exportName() else local;
                 if (drop) {
@@ -988,7 +1157,7 @@ pub const Parser = struct {
             if (try p.eatKw(.from)) {
                 const from = try p.moduleName();
                 for (p.exports.items[first..p.exports.n]) |*e| e.from = from;
-            }
+            } else if (bad) |t| return p.l.fail(t.start, "Unexpected token '{s}' in export", .{p.l.src[t.start..t.end]});
             try p.semicolon();
             return none;
         }
@@ -1034,8 +1203,10 @@ pub const Parser = struct {
             return value;
         }
         const first = p.vars.n;
+        if (!p.ts and !(p.isKw(.@"var") or p.isKw(.let) or p.isKw(.@"const") or p.isKw(.function) or p.isKw(.class) or p.isKw(.async))) return p.unexpected();
         const s = try p.statement(true);
         const n = p.node(s);
+        if (!p.ts and n.k != .vars and n.k != .func_decl) return p.l.fail(pos, "Unexpected token 'export'", .{});
         const count = p.vars.n;
         for (first..count) |i| {
             const v = p.vars.items[i];
@@ -1069,6 +1240,9 @@ pub const Parser = struct {
         const no_in = p.no_in;
         const cond = p.cond;
         const first = p.props.n;
+        const in_params = p.in_params;
+        p.in_params = false;
+        defer p.in_params = in_params;
         p.no_in = false;
         p.cond = false;
         if (p.ts and p.isAngle()) try p.typeParams();
@@ -1087,6 +1261,11 @@ pub const Parser = struct {
     }
     fn params(p: *P, f: u32, end: T) Error!void {
         const from = p.tmp.n;
+        const in_params = p.in_params;
+        p.in_params = true;
+        defer p.in_params = in_params;
+        const first_var = p.vars.n;
+        const first_node = p.nodes.n;
         var length: u16 = 0;
         var simple = true;
         var counting = true;
@@ -1106,6 +1285,7 @@ pub const Parser = struct {
                 const rest = try p.binding(.param);
                 if (p.ts) try p.annotation();
                 try p.push(try p.add(.{ .k = .pat_rest, .a = rest, .pos = pos }));
+                p.set(first, f);
                 simple = false;
                 if (!p.is(end)) return p.l.fail(p.t.start, "Rest parameter must be last formal parameter", .{});
                 break;
@@ -1126,6 +1306,7 @@ pub const Parser = struct {
             if (n.k != .ident) simple = false;
             if (n.k == .pat_default) counting = false;
             if (counting) length += 1;
+            p.set(first, f);
             try p.push(b);
             if (!p.is(end)) try p.want(.comma);
         }
@@ -1136,13 +1317,39 @@ pub const Parser = struct {
         x.n_params = l[1];
         x.length = length;
         x.flags.simple_params = simple;
+        if (simple) {
+            for (p.vars.items[first_var..p.vars.n]) |*v| v.ready = 0;
+        } else if (p.funcs.n > f + 1 or p.scopes.items[p.scope].eval or p.namesArguments(first_node)) {
+            // Functions among the parameters do not see the body's variables,
+            // and `arguments` is not one that the body declares.
+            const s = try p.open(.body);
+            p.funcs.items[f].body_scope = s;
+        }
+    }
+    fn namesArguments(p: *P, first: u32) bool {
+        for (p.nodes.items[first..p.nodes.n]) |*n| if (n.k == .ident and n.v.asStr() == p.vm.a.arguments) return true;
+        return false;
+    }
+    /// The parameters since `first` have their values from here on.
+    fn set(p: *P, first: u32, f: u32) void {
+        for (p.vars.items[first..p.vars.n]) |*v| if (v.kind == .param and v.func == f) {
+            v.ready = p.prev_end;
+        };
     }
     /// `props`: parameters that are fields too.
     fn body(p: *P, f: u32, props: []const *String) Error!void {
         const from = p.tmp.n;
         if (!p.is(.lbrace)) return p.unexpected();
+        const labels = p.first_label;
+        p.first_label = p.labels.n;
+        defer p.first_label = labels;
+        const in_params = p.in_params;
+        p.in_params = false;
+        defer p.in_params = in_params;
+        const strict = p.funcs.items[f].flags.strict;
         try p.next();
         try p.directives(f);
+        if (!strict and p.funcs.items[f].flags.strict) try p.strictNames(f);
         const derived = p.funcs.items[f].flags.derived;
         var left = props.len > 0 and derived;
         if (props.len > 0 and !derived) try p.setProps(props);
@@ -1167,6 +1374,21 @@ pub const Parser = struct {
         try p.next();
     }
 
+    /// "use strict" in a body counts for the names before it.
+    fn strictNames(p: *P, f: u32) Error!void {
+        const x = &p.funcs.items[f];
+        if (!x.flags.method and x.name.isString() and strictWord(p.nameText(x.name.asStr()))) return p.l.fail(x.from, "Unexpected eval, arguments or reserved word in strict mode", .{});
+        var v = p.scopes.items[x.scope].first;
+        while (v != NONE) : (v = p.vars.items[v].next) {
+            const w = &p.vars.items[v];
+            if (w.kind == .param and strictWord(p.nameText(w.name))) return p.l.fail(w.pos, "Unexpected eval, arguments or reserved word in strict mode", .{});
+        }
+    }
+    fn strictWord(s: []const u8) bool {
+        inline for (.{ "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield", "eval", "arguments" }) |w| if (std.mem.eql(u8, s, w)) return true;
+        return false;
+    }
+
     /// this.a = a
     fn setProps(p: *P, props: []const *String) Error!void {
         const pos = p.t.start;
@@ -1181,7 +1403,17 @@ pub const Parser = struct {
         try p.next();
         const gen = try p.eat(.mul);
         var name = Value.undef;
-        if (p.is(.ident) and !p.t.kw.reserved()) {
+        if (p.is(.ident)) {
+            // (its own kind says what the name may be)
+            const x = p.cur();
+            const flags = x.flags;
+            x.flags.async = async;
+            x.flags.generator = gen;
+            x.flags.arrow = false;
+            x.flags.field = false;
+            const bad = p.badBinding(p.t, .@"var");
+            p.cur().flags = flags;
+            if (bad) return p.unexpected();
             name = p.t.v;
             try p.next();
         }
@@ -1197,11 +1429,15 @@ pub const Parser = struct {
         const no_in = p.no_in;
         const cond = p.cond;
         const props = p.props.n;
+        const in_params = p.in_params;
+        defer p.in_params = in_params;
         p.cond = false;
         ok: {
             var typed = false;
             if (p.is(.ident)) {
+                p.in_params = true;
                 const b = p.binding(.param) catch |e| if (e == error.Syntax) break :ok else return e;
+                p.in_params = in_params;
                 p.vars.items[p.vars.n - 1].of = 0;
                 const from = p.tmp.n;
                 try p.push(b);
@@ -1225,6 +1461,8 @@ pub const Parser = struct {
             if (!p.is(.arrow) or p.t.nl) break :ok;
             // `=>` and then a slash is a regular expression: the parser reads it.
             try p.next();
+            p.in_params = false;
+            p.funcs.items[f].begun = true;
             if (p.is(.lbrace)) {
                 p.no_in = false;
                 try p.body(f, &.{});
@@ -1251,9 +1489,10 @@ pub const Parser = struct {
         var name: u32 = NONE;
         const strict = p.cur().flags.strict;
         p.cur().flags.strict = true;
-        const s = try p.open(.block);
-        if (p.is(.ident) and !p.isKw(.extends) and !p.t.kw.reserved() and !(p.ts and p.word("implements"))) {
+        const s = try p.open(.class);
+        if (p.is(.ident) and !p.isKw(.extends) and !(p.ts and p.word("implements"))) {
             const at = p.t.start;
+            try p.className();
             const v = try p.declare(p.t.v.asStr(), .@"const", s);
             p.vars.items[v].check = true;
             name = try p.ident(p.t.v.asStr(), at);
@@ -1262,17 +1501,53 @@ pub const Parser = struct {
         if (p.ts and p.isAngle()) try p.typeParams();
         const base = if (try p.eatKw(.extends)) try p.leftSide() else NONE;
         if (p.ts and p.word("implements")) try p.typeNames();
+        p.scopes.items[s].from = p.t.start;
         try p.want(.lbrace);
         const from = p.tmp.n;
+        var ctors: u32 = 0;
         while (!try p.eat(.rbrace)) {
             if (try p.eat(.semi)) continue;
             if (p.is(.eof)) return p.unexpected();
-            if (try p.classMember(base != NONE)) |m| try p.push(m);
+            const m = try p.classMember(base != NONE) orelse continue;
+            const n = p.node(m).*;
+            if (n.b != NONE and p.node(n.b).k == .func and p.funcs.items[p.node(n.b).a].flags.class) {
+                ctors += 1;
+                if (ctors > 1) return p.l.fail(n.pos, "A class may only have one constructor", .{});
+            }
+            try p.onlyOnce(from, n);
+            try p.push(m);
         }
         const l = try p.pop(from);
         p.close(s);
         p.cur().flags.strict = strict;
         return p.add(.{ .k = .class, .a = name, .b = base, .c = l[0], .d = l[1], .x = s, .pos = pos });
+    }
+
+    fn className(p: *P) Error!void {
+        const x = p.cur();
+        const strict = x.flags.strict;
+        x.flags.strict = true;
+        const bad = p.badBinding(p.t, .class);
+        p.cur().flags.strict = strict;
+        if (bad) return p.unexpected();
+    }
+    /// A private name is declared once, or as a pair of get and set.
+    fn onlyOnce(p: *P, from: u32, n: Node) Error!void {
+        const name = p.privateName(n) orelse return;
+        const get = @intFromEnum(PropOp.get);
+        const set_ = @intFromEnum(PropOp.set);
+        if (std.mem.eql(u8, p.nameText(name), "#constructor")) return p.l.fail(n.pos, "Classes may not have a private field named '#constructor'", .{});
+        for (p.tmp.items[from..p.tmp.n]) |i| {
+            const o = p.node(i).*;
+            const other = p.privateName(o) orelse continue;
+            if (other != name) continue;
+            if (o.flag == n.flag and ((o.op == get and n.op == set_) or (o.op == set_ and n.op == get))) continue;
+            return p.l.fail(n.pos, "Identifier '{s}' has already been declared", .{p.nameText(name)});
+        }
+    }
+    fn privateName(p: *P, n: Node) ?*String {
+        if (n.a == NONE or n.computed or p.node(n.a).k != .ident) return null;
+        return p.node(n.a).v.asStr();
     }
 
     fn keyFollows(p: *const P) bool {
@@ -1291,12 +1566,16 @@ pub const Parser = struct {
         var drop = p.ts and try p.memberWords();
         var n = Node{ .k = .member_def, .op = @intFromEnum(PropOp.method), .pos = pos };
         var flags = val.CodeFlags{ .method = true, .strict = true };
+        const inner = val.CodeFlags{ .method = true, .strict = true, .field = true };
+        const in_params = p.in_params;
+        p.in_params = false;
+        defer p.in_params = in_params;
         // Words that may be names or say something.
         if (p.isKw(.static)) {
             const s = p.save();
             try p.next();
             if (p.is(.lbrace)) {
-                const f = try p.openFunc(flags, pos);
+                const f = try p.openFunc(inner, pos);
                 try p.body(f, &.{});
                 p.closeFunc(f);
                 n.op = @intFromEnum(PropOp.static_block);
@@ -1334,7 +1613,7 @@ pub const Parser = struct {
             const op: PropOp = if (p.isKw(.get)) .get else .set;
             const s = p.save();
             try p.next();
-            if (p.keyFollows()) n.op = @intFromEnum(op) else p.restore(s);
+            if (p.keyFollows() and !p.is(.mul)) n.op = @intFromEnum(op) else p.restore(s);
         }
         const key_token = p.t;
         if (p.is(.private)) {
@@ -1347,10 +1626,14 @@ pub const Parser = struct {
             try p.next();
         } else n.a = try p.propKey(&n.computed);
         if (p.ts and (p.is(.question) or p.is(.not))) try p.next();
+        const named = !n.computed and key_token.t != .private and (key_token.t == .ident or key_token.t == .string);
+        const like_ctor = named and key_token.v.asStr().chars().eql(p.vm.a.constructor.chars());
+        const proto_ = n.flag and named and key_token.v.asStr().chars().eql(p.vm.a.prototype.chars());
+        if (proto_) return p.l.fail(pos, "Classes may not have a static property named 'prototype'", .{});
         if (p.is(.lparen) or (p.ts and p.isAngle())) {
-            const is_ctor = !n.flag and !n.computed and n.op == @intFromEnum(PropOp.method) and key_token.t != .private and
-                key_token.v.isString() and key_token.v.asStr() == p.vm.a.constructor;
+            const is_ctor = !n.flag and like_ctor;
             if (is_ctor) {
+                if (n.op != @intFromEnum(PropOp.method) or flags.async or flags.generator) return p.l.fail(pos, "Class constructor may not be an accessor, a generator or async", .{});
                 flags.class = true;
                 flags.derived = derived;
             }
@@ -1362,14 +1645,16 @@ pub const Parser = struct {
                 p.forget(before);
                 return null;
             }
+            try p.accessorParams(n.op, f, pos);
             n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
             return try p.add(n);
         }
+        if (like_ctor) return p.l.fail(pos, "Classes may not have a field named 'constructor'", .{});
         if (n.op != @intFromEnum(PropOp.method) or flags.async or flags.generator) return p.unexpected();
         n.op = @intFromEnum(PropOp.field);
         if (p.ts) try p.annotation();
         if (try p.eat(.assign)) {
-            const f = try p.openFunc(flags, p.t.start);
+            const f = try p.openFunc(inner, p.t.start);
             const e = try p.assignment();
             if (!n.computed) p.nameAs(e, if (key_token.t == .number) p.vm.empty else p.node(n.a).v.asStr());
             p.funcs.items[f].expr = e;
@@ -1382,6 +1667,12 @@ pub const Parser = struct {
             return null;
         }
         return try p.add(n);
+    }
+
+    fn accessorParams(p: *P, op: u8, f: u32, pos: u32) Error!void {
+        const x = p.funcs.items[f];
+        if (op == @intFromEnum(PropOp.get) and x.n_params != 0) return p.l.fail(pos, "Getter must not have any formal parameters.", .{});
+        if (op == @intFromEnum(PropOp.set) and (x.n_params != 1 or p.node(p.list(x.params, 1)[0]).k == .pat_rest)) return p.l.fail(pos, "Setter must have exactly one formal parameter.", .{});
     }
 
     // ── Expressions ─────────────────────────────────────────────────────────
@@ -1410,16 +1701,58 @@ pub const Parser = struct {
         return p.add(.{ .k = .seq, .a = l[0], .b = l[1], .pos = pos });
     }
 
-    fn checkName(p: *P) Error!void {
-        if (p.t.kw.reserved()) return p.unexpected();
-        const strict = p.cur().flags.strict;
-        switch (p.t.kw) {
-            .yield => if (strict or p.cur().flags.generator) return p.unexpected(),
-            .await => if (p.cur().flags.async or p.is_module) return p.unexpected(),
-            .let, .static => if (strict) return p.unexpected(),
-            .eval, .arguments => {},
-            else => {},
+    /// A word that cannot be the name of a variable here.
+    fn badName(p: *P, t: lex.Token) bool {
+        if (t.kw.reserved()) return true;
+        const x = p.cur().flags;
+        // An arrow function's parameters belong to what is around it.
+        const around = if (x.arrow and p.in_params and p.cur().parent != NONE) p.funcs.items[p.cur().parent].flags else x;
+        switch (t.kw) {
+            .yield => return x.strict or x.generator or around.generator,
+            .await => return x.async or around.async or p.is_module or p.inField(),
+            .let, .static => return x.strict,
+            .none => {
+                if (!x.strict or t.t != .ident) return false;
+                const w = t.v.asStr();
+                return w.len >= 6 and w.len <= 10 and strictWord(p.nameText(w));
+            },
+            else => return false,
         }
+    }
+    /// In a static block, or the parameters of an arrow function in one.
+    fn inField(p: *P) bool {
+        var f = p.func;
+        while (p.funcs.items[f].flags.arrow and !p.funcs.items[f].begun and p.funcs.items[f].parent != NONE) f = p.funcs.items[f].parent;
+        return p.funcs.items[f].flags.field;
+    }
+    fn badBinding(p: *P, t: lex.Token, kind: Var.Kind) bool {
+        if ((t.kw == .eval or t.kw == .arguments) and p.cur().flags.strict) return true;
+        if (t.kw == .let and (kind == .let or kind == .@"const" or kind == .class)) return true;
+        return p.badName(t);
+    }
+    fn checkName(p: *P) Error!void {
+        if (p.badName(p.t)) return p.unexpected();
+    }
+    fn checkBinding(p: *P, kind: Var.Kind) Error!void {
+        if (!p.badBinding(p.t, kind)) return;
+        if (p.t.kw == .eval or p.t.kw == .arguments) return p.l.fail(p.t.start, "Unexpected eval or arguments in strict mode", .{});
+        return p.unexpected();
+    }
+    /// What may stand left of `=`.
+    fn isTarget(p: *P, i: u32) bool {
+        const n = p.node(i);
+        return switch (n.k) {
+            .member, .index, .private, .super_member, .super_index => true,
+            .ident => {
+                const name = n.v.asStr();
+                if (name == p.vm.a.this) return false;
+                return !(p.cur().flags.strict and (name == p.vm.a.eval or name == p.vm.a.arguments));
+            },
+            else => false,
+        };
+    }
+    fn canWait(p: *P) bool {
+        return (p.cur().flags.async or (p.top_await and p.func == p.main)) and !p.in_params;
     }
 
     pub fn assignment(p: *P) Error!u32 {
@@ -1427,7 +1760,10 @@ pub const Parser = struct {
         defer p.depth -= 1;
         const pos = p.t.start;
         if (p.is(.ident) and !p.t.escaped) {
-            if (p.t.kw == .yield and p.cur().flags.generator and p.func != 0) return p.yield();
+            if (p.t.kw == .yield and p.cur().flags.generator) {
+                if (p.in_params) return p.l.fail(pos, "Yield expression not allowed in formal parameter", .{});
+                return p.yield();
+            }
             if (p.t.kw == .async) {
                 const s = p.save();
                 try p.next();
@@ -1456,7 +1792,7 @@ pub const Parser = struct {
         var target = left;
         if (op == .assign and (n.k == .array or n.k == .object) and !n.paren) {
             target = try p.toPattern(left);
-        } else if (n.k != .ident and n.k != .member and n.k != .index and n.k != .private and n.k != .super_member and n.k != .super_index)
+        } else if (!p.isTarget(left))
             return p.l.fail(pos, "Invalid left-hand side in assignment", .{});
         try p.next();
         const right = try p.assignment();
@@ -1478,26 +1814,37 @@ pub const Parser = struct {
     /// A literal that turns out to be the target of an assignment.
     fn toPattern(p: *P, i: u32) Error!u32 {
         const n = p.node(i).*;
+        if (@frameAddress() < p.vm.stack_low) return p.l.fail(n.pos, "Too much nesting", .{});
         switch (n.k) {
-            .ident, .member, .index, .private, .super_member, .super_index, .pat_array, .pat_object, .hole => return i,
+            .ident, .member, .index, .private, .super_member, .super_index => if (!p.isTarget(i)) return p.badTarget(n.pos),
+            .pat_array, .pat_object => if (n.paren) return p.badTarget(n.pos),
+            .hole => {},
             .assign => {
-                if (n.op != @intFromEnum(T.assign)) return p.badTarget(n.pos);
+                if (n.op != @intFromEnum(T.assign) or n.paren) return p.badTarget(n.pos);
                 const t = try p.toPattern(n.a);
                 p.node(i).* = .{ .k = .pat_default, .a = t, .b = n.b, .pos = n.pos, .end = n.end };
             },
-            .pat_default => {},
+            .pat_default => if (!p.isTarget(n.a)) return p.badTarget(n.pos),
             .spread => {
+                // (a comma after it, or a value for when there is none)
+                if (n.flag or p.node(n.a).k == .assign) return p.badTarget(n.pos);
                 const t = try p.toPattern(n.a);
                 p.node(i).* = .{ .k = .pat_rest, .a = t, .pos = n.pos, .end = n.end };
             },
             .array => {
-                for (p.list(n.a, n.b)) |e| _ = try p.toPattern(e);
+                if (n.paren) return p.badTarget(n.pos);
+                for (p.list(n.a, n.b), 1..) |e, k| {
+                    if (p.node(e).k == .spread and k < n.b) return p.badTarget(n.pos);
+                    _ = try p.toPattern(e);
+                }
                 p.node(i).k = .pat_array;
             },
             .object => {
-                for (p.list(n.a, n.b)) |e| {
-                    const m = p.node(e);
+                if (n.paren) return p.badTarget(n.pos);
+                for (p.list(n.a, n.b), 1..) |e, k| {
+                    const m = p.node(e).*;
                     if (m.op == @intFromEnum(PropOp.spread)) {
+                        if (k < n.b or m.flag or !p.isTarget(m.b)) return p.badTarget(m.pos);
                         const t = try p.toPattern(m.b);
                         p.node(e).* = .{ .k = .pat_rest, .a = t, .pos = n.pos, .end = n.end };
                         continue;
@@ -1558,6 +1905,7 @@ pub const Parser = struct {
         const pos = p.t.start;
         var left: u32 = undefined;
         if (p.is(.private)) {
+            if (min >= 8) return p.unexpected();
             const id = try p.ident(p.t.v.asStr(), pos);
             try p.next();
             if (!p.isKw(.in)) return p.unexpected();
@@ -1575,11 +1923,15 @@ pub const Parser = struct {
             const op: u8 = if (p.t.t == .ident) (if (p.isKw(.in)) op_in else op_instanceof) else @intFromEnum(p.t.t);
             const at = p.t.start;
             const kind: K = if (pr <= 3) .logical else .binary;
-            if (pr == 12 and p.node(left).k == .unary and !p.node(left).paren)
+            if (pr == 12 and !p.node(left).paren and (p.node(left).k == .unary or (p.node(left).k == .value and p.node(left).flag)))
                 return p.l.fail(at, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", .{});
             try p.next();
             // (** binds to the right)
             const right = try p.binary(if (pr == 12) 11 else pr);
+            if (kind == .logical) for ([_]u32{ left, right }) |s| {
+                const m = p.node(s);
+                if (m.k == .logical and !m.paren and (m.op == @intFromEnum(T.nullish)) != (op == @intFromEnum(T.nullish))) return p.l.fail(at, "?? cannot be mixed with && and || without parentheses", .{});
+            };
             left = try p.add(.{ .k = kind, .op = op, .a = left, .b = right, .pos = pos });
         }
     }
@@ -1615,8 +1967,8 @@ pub const Parser = struct {
                 .void => .void,
                 .delete => .delete,
                 .await => {
-                    const f = p.cur();
-                    if (f.flags.async or (p.top_await and p.func == 0)) {
+                    if (p.cur().flags.async or (p.top_await and p.func == p.main)) {
+                        if (p.in_params) return p.l.fail(pos, "Illegal await-expression in formal parameters of async function", .{});
                         try p.next();
                         return p.add(.{ .k = .await, .a = try p.unary(), .pos = pos });
                     }
@@ -1633,20 +1985,25 @@ pub const Parser = struct {
         };
         try p.next();
         const a = try p.unary();
+        if (op == .delete) try p.checkDelete(a, pos);
         // -5 is a number.
         const n = p.node(a);
         if (op == .neg and n.k == .value and n.v.isNumber() and !n.paren) {
             n.v = Value.num(-n.v.asNum());
+            n.flag = true;
             n.pos = pos;
             return a;
         }
         return p.add(.{ .k = .unary, .op = @intFromEnum(op), .a = a, .pos = pos });
     }
+    fn checkDelete(p: *P, a: u32, pos: u32) Error!void {
+        const n = p.node(a).*;
+        const m = if (n.k == .chain) p.node(n.a).* else n;
+        if (m.k == .private) return p.l.fail(pos, "Private fields can not be deleted", .{});
+        if (m.k == .ident and m.v.asStr() != p.vm.a.this and p.cur().flags.strict) return p.l.fail(pos, "Delete of an unqualified identifier in strict mode.", .{});
+    }
     fn checkTarget(p: *P, a: u32, pos: u32, how: []const u8) Error!void {
-        switch (p.node(a).k) {
-            .ident, .member, .index, .private, .super_member, .super_index => {},
-            else => return p.l.fail(pos, "Invalid left-hand side expression in {s} operation", .{how}),
-        }
+        if (!p.isTarget(a)) return p.l.fail(pos, "Invalid left-hand side expression in {s} operation", .{how});
     }
     fn postfix(p: *P) Error!u32 {
         const pos = p.t.start;
@@ -1703,20 +2060,21 @@ pub const Parser = struct {
             }
             try p.special(e);
         } else if (p.isKw(.import)) {
-            try p.next();
-            if (try p.eat(.dot)) {
-                if (!p.isKw(.meta)) return p.unexpected();
-                try p.next();
-                e = try p.add(.{ .k = .import_meta, .pos = pos });
+            if (try p.importMeta(pos)) |m| {
+                e = m;
             } else {
                 try p.want(.lparen);
+                const no_in = p.no_in;
+                p.no_in = false;
                 const a = try p.assignment();
+                var b: u32 = NONE;
                 if (try p.eat(.comma)) {
-                    if (!p.is(.rparen)) _ = try p.assignment();
+                    if (!p.is(.rparen)) b = try p.assignment();
                     _ = try p.eat(.comma);
                 }
+                p.no_in = no_in;
                 try p.want(.rparen);
-                e = try p.add(.{ .k = .import_call, .a = a, .pos = pos });
+                e = try p.add(.{ .k = .import_call, .a = a, .b = b, .pos = pos });
             }
         } else e = try p.primary();
         while (true) switch (p.t.t) {
@@ -1742,10 +2100,13 @@ pub const Parser = struct {
                 try p.next();
                 const l = try p.args();
                 const n = p.node(e);
-                if (n.k == .ident and !chain and n.v.asStr() == p.vm.a.eval) p.sawEval();
+                if (n.k == .ident and !n.paren and !chain and n.v.asStr() == p.vm.a.eval) p.sawEval();
                 e = try p.add(.{ .k = .call, .a = e, .b = l[0], .c = l[1], .d = p.scope, .pos = pos });
             },
-            .template => e = try p.tagged(e, pos),
+            .template => {
+                if (chain) return p.l.fail(p.t.start, "Invalid tagged template on optional chain", .{});
+                e = try p.tagged(e, pos);
+            },
             // a! and a<T>
             .not => if (p.ts and !p.t.nl) try p.next() else break,
             .lt, .shl => if (!p.ts or !try p.callTypes()) break,
@@ -1785,6 +2146,10 @@ pub const Parser = struct {
     }
 
     fn sawEval(p: *P) void {
+        p.saw_eval = true;
+        // What it declares needs a place in the function around.
+        const o = p.fnScope();
+        if (!p.cur().flags.strict and p.scopes.items[o].func != p.main) p.scopes.items[o].dynamic = true;
         var s = p.scope;
         while (s != NONE) : (s = p.scopes.items[s].parent) {
             p.scopes.items[s].eval = true;
@@ -1792,17 +2157,32 @@ pub const Parser = struct {
         }
     }
 
+    /// import.meta, or null (with `import` taken).
+    fn importMeta(p: *P, pos: u32) Error!?u32 {
+        try p.next();
+        if (!try p.eat(.dot)) return null;
+        if (!p.isKw(.meta)) return p.unexpected();
+        if (!p.is_module and !p.reading) return p.l.fail(pos, "Cannot use 'import.meta' outside a module", .{});
+        try p.next();
+        return try p.add(.{ .k = .import_meta, .pos = pos });
+    }
     fn newExpr(p: *P) Error!u32 {
+        try p.enter();
+        defer p.depth -= 1;
         const pos = p.t.start;
         try p.next();
         if (try p.eat(.dot)) {
             if (!p.isKw(.target)) return p.unexpected();
             try p.next();
-            const e = try p.add(.{ .k = .new_target, .c = p.scope, .pos = pos });
-            p.node(e).a = try p.ident(p.vm.a.@"%new", pos);
-            return e;
+            const id = try p.ident(p.vm.a.@"%new", pos);
+            return p.add(.{ .k = .new_target, .a = id, .c = p.scope, .pos = pos });
         }
-        var e = if (p.isKw(.new)) try p.newExpr() else try p.primary();
+        var e: u32 = undefined;
+        if (p.isKw(.new)) {
+            e = try p.newExpr();
+        } else if (p.isKw(.import)) {
+            e = try p.importMeta(pos) orelse return p.unexpected();
+        } else e = try p.primary();
         while (true) switch (p.t.t) {
             .dot => {
                 try p.next();
@@ -1814,6 +2194,7 @@ pub const Parser = struct {
             .lt, .shl => if (!p.ts or !try p.callTypes()) break,
             else => break,
         };
+        if (p.is(.qdot)) return p.l.fail(p.t.start, "Invalid optional chain from new expression", .{});
         var l = [2]u32{ 0, 0 };
         if (try p.eat(.lparen)) l = try p.args();
         return p.add(.{ .k = .new, .a = e, .b = l[0], .c = l[1], .pos = pos });
@@ -1881,6 +2262,7 @@ pub const Parser = struct {
                 return p.ident(t.v.asStr(), pos);
             },
             .number => {
+                try p.checkOld();
                 try p.next();
                 return p.add(.{ .k = .value, .v = Value.num(t.num), .pos = pos });
             },
@@ -1890,6 +2272,7 @@ pub const Parser = struct {
                 return p.add(.{ .k = .value, .v = v, .pos = pos });
             },
             .string => {
+                try p.checkOld();
                 try p.next();
                 return p.add(.{ .k = .value, .v = t.v, .pos = pos });
             },
@@ -1945,6 +2328,7 @@ pub const Parser = struct {
                     const at = p.t.start;
                     if (try p.eat(.ellipsis)) {
                         try p.push(try p.add(.{ .k = .spread, .a = try p.assignment(), .pos = at }));
+                        p.node(p.nodes.n - 1).flag = p.is(.comma);
                     } else try p.push(try p.assignment());
                     if (!p.is(.rbracket)) try p.want(.comma);
                 }
@@ -1972,6 +2356,7 @@ pub const Parser = struct {
     fn propKey(p: *P, computed: *bool) Error!u32 {
         const t = p.t;
         const pos = t.start;
+        try p.checkOld();
         switch (t.t) {
             .ident, .string => {
                 try p.next();
@@ -2024,6 +2409,7 @@ pub const Parser = struct {
         if (try p.eat(.ellipsis)) {
             n.op = @intFromEnum(PropOp.spread);
             n.b = try p.assignment();
+            n.flag = p.is(.comma);
             return p.add(n);
         }
         var flags = val.CodeFlags{ .method = true };
@@ -2045,6 +2431,7 @@ pub const Parser = struct {
         if (p.is(.lparen) or (p.ts and p.isAngle())) {
             n.op = @intFromEnum(op);
             const f = try p.function(flags, pos, if (n.computed) Value.undef else p.node(n.a).v, false);
+            try p.accessorParams(n.op, f, pos);
             n.b = try p.add(.{ .k = .func, .a = f, .pos = pos });
             return p.add(n);
         }
@@ -2054,7 +2441,7 @@ pub const Parser = struct {
             if (!n.computed) p.nameAs(n.b, p.node(n.a).v.asStr());
             return p.add(n);
         }
-        if (name.t != .ident or (name.kw.reserved() and !name.escaped)) return p.unexpected();
+        if (name.t != .ident or n.computed or p.badName(name)) return p.l.fail(name.start, "Unexpected token '{s}'", .{p.l.src[name.start..@min(name.end, name.start + 60)]});
         n.op = @intFromEnum(PropOp.shorthand);
         n.b = try p.ident(name.v.asStr(), pos);
         // { a = 1 } makes sense only as a pattern.
@@ -2495,6 +2882,7 @@ pub const Parser = struct {
         try p.push(try p.add(.{ .k = .expr, .a = e, .pos = pos }));
     }
     fn isText(p: *P, i: u32, texts: []const *String) bool {
+        if (@frameAddress() < p.vm.stack_low) return false;
         const n = p.node(i);
         return switch (n.k) {
             .value => n.v.isString(),
@@ -2920,44 +3308,203 @@ pub const Parser = struct {
 
     fn resolve(p: *P) Error!void {
         // Room for the hidden variables that turn up on the way.
-        const size = std.math.ceilPowerOfTwoAssert(usize, (p.vars.n + p.funcs.n * 4 + 16) * 2);
+        const size = std.math.ceilPowerOfTwoAssert(usize, (p.vars.n + p.funcs.n * 7 + 16) * 2);
         p.table = try p.arena.alloc(u32, size);
         @memset(p.table, NONE);
-        var i: u32 = 0;
-        while (i < p.vars.n) : (i += 1) {
+        const sloppy_eval = p.funcs.items[p.main].is_eval and !p.funcs.items[p.main].flags.strict;
+        const main = p.funcs.items[p.main].scope;
+        const n = p.vars.n;
+        for (0..n) |i| if (!p.vars.items[i].annex) try p.enroll(@intCast(i));
+        for (0..n) |i| if (p.vars.items[i].annex) p.enrollAnnex(@intCast(i));
+        for (0..n) |i| try p.checkVar(@intCast(i));
+        if (sloppy_eval) for (0..n) |i| {
             const v = &p.vars.items[i];
-            const at = p.slotOf(v.scope, v.name);
-            const had = p.table[at];
-            if (had == NONE) {
-                p.table[at] = i;
-                continue;
-            }
-            const o = &p.vars.items[had];
-            v.dead = true;
-            if (v.kind == .special) continue;
-            if (v.lexical() or o.lexical() or v.kind == .import or o.kind == .import) {
-                if (v.kind == .param or o.kind == .special) continue;
-                return p.l.fail(p.declPos(v), "Identifier '{s}' has already been declared", .{p.nameText(v.name)});
-            }
-            // The later function or parameter of the same name counts.
-            if (v.of != NONE and (v.kind == .param or o.kind != .param)) {
-                o.of = v.of;
-                if (v.kind == .param) o.kind = .param;
-            } else if (v.of != NONE) {
-                // A function named like a parameter replaces it.
-                p.table[at] = i;
-                v.dead = false;
-            }
+            if (v.scope == main and v.kind == .@"var" and !v.dead) try p.hoist(@intCast(i));
+        };
+        if (p.saw_eval) try p.evalSpecials();
+        // `var arguments` of a body begins with the function's own.
+        for (p.main..p.funcs.n) |k| {
+            const x = p.funcs.items[k];
+            if (x.body_scope == NONE or x.flags.arrow or x.flags.field) continue;
+            if (p.lookup(x.body_scope, p.vm.a.arguments) != NONE) _ = try p.hidden(x.scope, p.vm.a.arguments);
         }
-        // Names that are in the way of outer `var`s of block functions.
-        i = 0;
+        var i: u32 = 0;
         while (i < p.nodes.n) : (i += 1) {
             if (p.nodes.items[i].k == .ident) try p.resolveOne(i);
         }
-        // Everything a direct eval might want.
-        for (p.vars.items[0..p.vars.n]) |*v| {
+        if (p.saw_eval) try p.evalReach();
+    }
+    fn clash(p: *P, v: *const Var) Error {
+        return p.l.fail(p.declPos(v), "Identifier '{s}' has already been declared", .{p.nameText(v.name)});
+    }
+    /// Puts a variable in the table, if its name is still free there.
+    fn enroll(p: *P, i: u32) Error!void {
+        const v = &p.vars.items[i];
+        const at = p.slotOf(v.scope, v.name);
+        const had = p.table[at];
+        if (had == NONE) {
+            p.table[at] = i;
+            return;
+        }
+        const o = &p.vars.items[had];
+        v.dead = true;
+        if (v.kind == .special) return;
+        const x = p.funcs.items[v.func].flags;
+        if (v.lexical() or o.lexical() or v.kind == .import or o.kind == .import) {
+            if (v.kind == .param or o.kind == .special) return;
+            return p.clash(v);
+        }
+        if (v.kind == .param and o.kind == .param and (x.strict or x.arrow or x.method or !x.simple_params))
+            return p.l.fail(p.declPos(v), "Duplicate parameter name not allowed in this context", .{});
+        if (v.kind == .@"catch") return p.clash(v);
+        // Two functions of one name in a block: only plain ones in old code.
+        if (v.kind == .func or (p.is_module and v.scope == 0 and (v.of != NONE or o.of != NONE) and !p.ts)) {
+            if (v.of == NONE or o.of == NONE or x.strict) return p.clash(v);
+            for ([_]u32{ v.of, o.of }) |f| if (p.funcs.items[f].flags.async or p.funcs.items[f].flags.generator) return p.clash(v);
+        }
+        // The later function or parameter of the same name counts.
+        if (v.of != NONE and (v.kind == .param or o.kind != .param)) {
+            o.of = v.of;
+            if (v.kind == .param) o.kind = .param;
+        } else if (v.of != NONE) {
+            // A function named like a parameter replaces it.
+            p.table[at] = i;
+            v.dead = false;
+        }
+    }
+    /// A function in a block is a `var` of the function around too, when that
+    /// would be no error.
+    fn enrollAnnex(p: *P, i: u32) void {
+        const v = &p.vars.items[i];
+        v.dead = true;
+        const own = p.lookup(v.at, v.name);
+        var s = p.scopes.items[v.at].parent;
+        while (s != v.scope) : (s = p.scopes.items[s].parent) {
+            const w = p.lookup(s, v.name);
+            if (w != NONE and p.vars.items[w].kind != .@"catch") return;
+        }
+        const sc = p.scopes.items[s];
+        if (sc.kind == .body) {
+            const w = p.lookup(sc.parent, v.name);
+            if (w != NONE and p.vars.items[w].kind == .param) return;
+        }
+        var to = p.lookup(s, v.name);
+        if (to == NONE) {
+            to = i;
+            v.dead = false;
+            p.table[p.slotOf(s, v.name)] = i;
+        } else if (p.vars.items[to].kind != .@"var") return;
+        if (own != NONE) p.vars.items[own].outer = to;
+    }
+    /// A `var` may not go through a scope with a let of its name, and a let
+    /// not stand in the body whose parameter or caught value has its name.
+    fn checkVar(p: *P, i: u32) Error!void {
+        const v = &p.vars.items[i];
+        if (v.kind == .@"var" and !v.annex) {
+            var s = v.at;
+            while (s != v.scope) : (s = p.scopes.items[s].parent) {
+                const w = p.lookup(s, v.name);
+                if (w == NONE) continue;
+                const o = &p.vars.items[w];
+                if (o.lexical() or o.kind == .func) return p.clash(v);
+            }
+        } else if (v.lexical() or v.kind == .func) {
+            const up = p.scopes.items[v.scope].parent;
+            if (up == NONE) return;
+            const around = p.scopes.items[up];
+            if (around.kind != .@"catch" and p.scopes.items[v.scope].kind != .body) return;
+            const w = p.lookup(up, v.name);
+            if (w != NONE and p.vars.items[w].kind != .special) return p.clash(v);
+        }
+    }
+    /// A `var` or function of sloppy eval code goes where a `var` of the
+    /// calling function would.
+    fn hoist(p: *P, i: u32) Error!void {
+        const v = &p.vars.items[i];
+        v.hoisted = true;
+        var s = p.scopes.items[v.scope].parent;
+        while (s != NONE) : (s = p.scopes.items[s].parent) {
+            const w = p.lookup(s, v.name);
+            const holds = p.scopes.items[s].holdsVars();
+            if (w != NONE) {
+                const o = &p.vars.items[w];
+                // (what parameters declare is not for eval code among them)
+                if (o.lexical() or o.kind == .func or o.kind == .import or p.scopes.items[s].params) {
+                    if (!v.annex) return p.clash(v);
+                    v.dead = true;
+                    return;
+                }
+                if (holds) {
+                    if (o.kind == .special and o.slot == NONE) return p.noArguments(0);
+                    v.outer = w;
+                    try p.reach(w, p.main);
+                }
+            }
+            if (!holds) continue;
+            if (p.scopes.items[s].with_var != NONE) {
+                p.eval_vars = p.scopes.items[s].with_var;
+                try p.reach(p.eval_vars, p.main);
+            }
+            return;
+        }
+    }
+    /// What only comes into being when it is named: an eval may name it.
+    fn evalSpecials(p: *P) Error!void {
+        const a = &p.vm.a;
+        var s: u32 = 0;
+        while (s < p.scopes.n) : (s += 1) {
+            const sc = p.scopes.items[s];
+            if (sc.dynamic) {
+                const v = try p.hidden(s, a.@"%vars");
+                p.scopes.items[s].with_var = v;
+            }
+            const f = p.funcs.items[sc.func].flags;
+            if (!sc.eval or sc.kind != .function or f.arrow or (sc.func == 0 and p.outer != null)) continue;
+            _ = try p.hidden(s, a.this);
+            if (sc.func == p.main) continue;
+            _ = try p.hidden(s, a.@"%new");
+            if (f.method) _ = try p.hidden(s, a.@"%home");
+            if (f.derived) _ = try p.hidden(s, a.@"%fn");
+            if (!f.field) _ = try p.hidden(s, a.arguments);
+        }
+    }
+    fn hidden(p: *P, s: u32, name: *String) Error!u32 {
+        const had = p.lookup(s, name);
+        if (had != NONE) return had;
+        const v = try p.declare(name, .special, s);
+        p.table[p.slotOf(s, name)] = v;
+        return v;
+    }
+    /// All that a direct eval can see lies in boxes, and every function on
+    /// the way hands it on.
+    fn evalReach(p: *P) Error!void {
+        for (p.vars.slice()) |*v| {
             if (p.scopes.items[v.scope].eval) v.captured = true;
         }
+        for (p.main..p.funcs.n) |i| {
+            const f = p.funcs.items[i];
+            if (!f.has_eval) continue;
+            const own = f.ups.n;
+            var s = p.scopes.items[f.scope].parent;
+            while (s != NONE) : (s = p.scopes.items[s].parent) {
+                if (p.scopes.items[s].func == i) continue;
+                var v = p.scopes.items[s].first;
+                next: while (v != NONE) : (v = p.vars.items[v].next) {
+                    const w = p.vars.items[v];
+                    if (w.dead or w.hoisted or p.isShared(&w) or w.kind == .special and w.func == 0 and p.outer != null and w.slot == NONE) continue;
+                    const ups = &p.funcs.items[i].ups;
+                    for (ups.items[0..own]) |x| if (x == v) continue :next;
+                    _ = try ups.add(p.arena, v);
+                }
+            }
+        }
+    }
+    /// A variable of the scripts' top level, which all scripts see.
+    fn isShared(p: *const P, v: *const Var) bool {
+        return p.shared and v.scope == 0 and v.kind != .special;
+    }
+    fn noArguments(p: *P, pos: u32) Error {
+        return p.l.fail(pos, "'arguments' is not allowed in class field initializer or static initialization block", .{});
     }
     fn declPos(p: *P, v: *const Var) usize {
         const src = p.l.src;
@@ -2976,40 +3523,71 @@ pub const Parser = struct {
         return name == a.this or name == a.@"%new" or name == a.@"%fn" or name == a.@"%home" or name == a.arguments;
     }
     fn resolveOne(p: *P, at: u32) Error!void {
+        const a = &p.vm.a;
         const n = p.node(at);
         const name = n.v.asStr();
         const special_name = p.isSpecial(name);
+        const private = name.len > 0 and name.chars().at(0) == '#';
         const from = p.scopes.items[n.b].func;
+        const asked = p.tmp.n;
         var s = n.b;
-        while (s != NONE) {
-            var v = p.lookup(s, name);
+        var v: u32 = NONE;
+        while (s != NONE) : (s = p.scopes.items[s].parent) {
+            v = p.lookup(s, name);
             const sc = p.scopes.items[s];
-            if (v == NONE and special_name and sc.kind == .function and !p.funcs.items[sc.func].flags.arrow and !(sc.func == 0 and (p.outer != null or name == p.vm.a.arguments))) {
-                v = try p.declare(name, .special, s);
-                p.table[p.slotOf(s, name)] = v;
-            }
+            if (v != NONE and (p.vars.items[v].hoisted or (private and n.pos < sc.from))) v = NONE;
+            if (v == NONE and special_name and sc.kind == .function and !p.funcs.items[sc.func].flags.arrow and !(sc.func == 0 and (p.outer != null or name == a.arguments)))
+                v = try p.hidden(s, name);
             if (v != NONE) {
-                n.a = v;
-                try p.use(at, v, from);
-                return;
+                if (special_name and p.vars.items[v].kind == .special) try p.mayBe(n, name, sc.func, v);
+                break;
             }
-            s = sc.parent;
+            if (sc.with_var != NONE and !private and (!special_name or name == a.arguments)) try p.push(sc.with_var);
         }
-        if (name.len > 0 and name.chars().at(0) == '#') return p.l.fail(n.pos, "Private field '{s}' must be declared in an enclosing class", .{p.nameText(name)});
-        n.a = NONE;
+        if (p.tmp.n > asked) {
+            for (p.tmp.items[asked..p.tmp.n]) |w| try p.reach(w, from);
+            const l = try p.pop(asked);
+            n.c = l[0];
+            n.d = l[1];
+        }
+        n.a = v;
+        if (v != NONE) return p.use(at, v, from);
+        if (private) return p.l.fail(n.pos, "Private field '{s}' must be declared in an enclosing class", .{p.nameText(name)});
+        if (name == a.@"%home" or name == a.@"%fn") return p.l.fail(n.pos, "'super' keyword unexpected here", .{});
+        if (name == a.@"%new") return p.l.fail(n.pos, "new.target expression is not allowed here", .{});
+    }
+    /// super, new.target and arguments only stand in functions that have them.
+    fn mayBe(p: *P, n: *const Node, name: *String, func: u32, v: u32) Error!void {
+        const a = &p.vm.a;
+        const x = p.funcs.items[func].flags;
+        if (func == 0 and p.outer != null) {
+            // (those of an eval are there because they may be)
+            if (p.vars.items[v].slot == NONE) return p.noArguments(n.pos);
+            return;
+        }
+        if (name == a.@"%home" and (func == p.main or !x.method)) return p.l.fail(n.pos, "'super' keyword unexpected here", .{});
+        if (name == a.@"%fn" and !x.derived) return p.l.fail(n.pos, "'super' keyword unexpected here", .{});
+        if (name == a.@"%new" and func == p.main and !x.method) return p.l.fail(n.pos, "new.target expression is not allowed here", .{});
+        if (name == a.arguments and x.field) return p.noArguments(n.pos);
+    }
+    /// Function `from` uses variable vi: every function on the way hands it on.
+    fn reach(p: *P, vi: u32, from: u32) Error!void {
+        const v = &p.vars.items[vi];
+        if (v.func == from or p.isShared(v)) return;
+        v.captured = true;
+        var f = from;
+        while (f != v.func) : (f = p.funcs.items[f].parent) _ = try p.upIndex(f, vi);
     }
     fn use(p: *P, at: u32, vi: u32, from: u32) Error!void {
         const n = p.node(at);
         const v = &p.vars.items[vi];
-        if (v.func != from and !(p.shared and v.scope == 0 and v.kind != .special)) {
-            v.captured = true;
-            // Every function on the way hands it on.
-            var f = from;
-            while (f != v.func) : (f = p.funcs.items[f].parent) {
-                _ = try p.upIndex(f, vi);
-            }
+        try p.reach(vi, from);
+        const derived_this = v.kind == .special and v.name == p.vm.a.this and (v.derived or p.funcs.items[v.func].flags.derived);
+        // (parameters with defaults are set one after the other)
+        if (v.kind == .param and n.pos < v.ready) {
+            n.check = true;
+            v.check = true;
         }
-        const derived_this = v.kind == .special and v.name == p.vm.a.this and p.funcs.items[v.func].flags.derived;
         if (v.lexical() or derived_this) {
             if (v.func != from or n.pos < v.ready or v.check or p.scopes.items[v.scope].kind == .@"switch" or derived_this) {
                 n.check = true;

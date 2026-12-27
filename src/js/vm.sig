@@ -44,6 +44,7 @@ const Atoms = struct {
     @"%fn": *String,
     @"%home": *String,
     @"%with": *String,
+    @"%vars": *String,
     __proto__: *String,
     message: *String,
     stack: *String,
@@ -211,6 +212,9 @@ pub const Vm = struct {
     iter_next: *Object = undefined,
     array_values: *Object = undefined,
     promise_then: *Object = undefined,
+    eval_function: *Object = undefined,
+    /// Places of what regexp.sig watches in RegExp.prototype.
+    regexp_at: [2]u32 = @splat(0),
     extra_roots: [32]Value = @splat(Value.undef),
     host: Host = .{},
     ticks: i32 = 10000,
@@ -266,7 +270,8 @@ pub const Vm = struct {
             vm.stack_top = @intFromPtr(teb.NtTib.StackBase);
             // (where the thread's stack ends, whatever was asked for)
             const end: *const usize = @ptrFromInt(@intFromPtr(teb) + 0x1478);
-            vm.stack_low = @max(vm.stack_low, end.* + (128 << 10));
+            // (what an error needs, and the largest frames between two checks)
+            vm.stack_low = @max(vm.stack_low, end.* + @min(384 << 10, (vm.stack_top - end.*) / 4));
         }
     }
 
@@ -283,7 +288,7 @@ pub const Vm = struct {
         vm.jobs = try vm.newArray(0);
         vm.rejected = try vm.newArray(0);
         if (!vm.reads) return builtins.install(vm);
-        inline for (.{ &vm.iter_next, &vm.array_values, &vm.promise_then, &vm.callee }) |o| o.* = vm.global;
+        inline for (.{ &vm.iter_next, &vm.array_values, &vm.promise_then, &vm.eval_function, &vm.callee }) |o| o.* = vm.global;
     }
 
     // ── Memory ──────────────────────────────────────────────────────────────
@@ -346,7 +351,7 @@ pub const Vm = struct {
         }
         for (vm.singles) |s| if (s) |x| h.mark(@ptrCast(x));
         h.mark(@ptrCast(vm.empty));
-        inline for (.{ vm.global, vm.lexicals, vm.jobs, vm.rejected, vm.symbols, vm.iter_next, vm.array_values, vm.promise_then, vm.callee }) |o| {
+        inline for (.{ vm.global, vm.lexicals, vm.jobs, vm.rejected, vm.symbols, vm.iter_next, vm.array_values, vm.promise_then, vm.eval_function, vm.callee }) |o| {
             if (vm.ready) h.mark(@ptrCast(o));
         }
         vm.markValue(vm.exception);
@@ -547,7 +552,7 @@ pub const Vm = struct {
     pub fn newBuffer(vm: *Vm, n: usize) Error!*Object {
         if (n > 1 << 30) return vm.throw(.RangeError, "Array buffer allocation failed", .{});
         const o = try vm.newOf(.buffer, vm.proto.buffer);
-        o.d = .{ .buffer = .{ .data = null, .len = @intCast(n), ._ = 0 } };
+        o.d = .{ .buffer = .{ .data = null, .len = @intCast(n), .room = 0 } };
         const c = try vm.alloc(.raw, 8 + @max(n, 8));
         o.d.buffer.data = @ptrFromInt(@intFromPtr(c) + 8);
         return o;
@@ -1062,6 +1067,10 @@ pub const Vm = struct {
         return vm.compileAs(src, name, line, kind, if (jsx) .jsx else .js);
     }
     pub fn compileAs(vm: *Vm, src: []const u8, name: []const u8, line: u32, kind: parser.Kind, lang: parser.Lang) Error!*val.Code {
+        return vm.compileIn(src, name, line, kind, lang, null);
+    }
+    /// `outer`: what a direct eval can see.
+    pub fn compileIn(vm: *Vm, src: []const u8, name: []const u8, line: u32, kind: parser.Kind, lang: parser.Lang, outer: ?*Object) Error!*val.Code {
         const mark = vm.scratch.used;
         defer vm.scratch.used = mark;
         vm.heap.hold += 1;
@@ -1078,6 +1087,7 @@ pub const Vm = struct {
         var p = parser.Parser.init(vm, s.utf8[0..src.len]);
         p.jsx = lang == .jsx or lang == .tsx;
         p.ts = lang == .ts or lang == .tsx;
+        p.outer = outer;
         const made = blk: {
             p.program(kind, false) catch |e| break :blk e;
             if (kind == .module) vm.extra_roots[31] = Value.obj(@import("module.sig").describe(vm, &p) catch |e| break :blk e);

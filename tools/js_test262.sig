@@ -71,6 +71,10 @@ fn gc(v: *js.Vm, _: Value, _: []const Value) Error!Value {
     v.collect();
     return Value.undef;
 }
+fn detach(v: *js.Vm, _: Value, a: []const Value) Error!Value {
+    _ = try v.invoke(arg(a, 0), "transfer", &.{});
+    return Value.nil;
+}
 fn absent(v: *js.Vm, _: Value, _: []const Value) Error!Value {
     return v.throw(.TypeError, "The runner of the tests does not have this", .{});
 }
@@ -81,9 +85,9 @@ fn host() Error!void {
     try vm.setName(o, "global", Value.obj(vm.global));
     try vm.method(o, "evalScript", evalScript, 1);
     try vm.method(o, "gc", gc, 0);
-    // No second realm, no other threads, no buffers without their bytes
+    // No second realm, no other threads
     try vm.method(o, "createRealm", absent, 0);
-    try vm.method(o, "detachArrayBuffer", absent, 1);
+    try vm.method(o, "detachArrayBuffer", detach, 1);
     const g = try vm.newObject();
     try vm.setName(o, "agent", Value.obj(g));
     for ([_][]const u8{ "start", "broadcast", "getReport", "sleep", "monotonicNow" }) |n| try vm.method(g, n, absent, 0);

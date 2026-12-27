@@ -154,8 +154,8 @@ pub fn openAsync(vm: *Vm, v: Value) Error![2]Value {
     // A plain iterator whose values are waited for.
     const s = try open(vm, v);
     const o = try vm.newObject();
-    for ([_][]const u8{ "next", "return" }, 0..) |name, i| {
-        const f = try vm.native(name, waitingNext, 0);
+    for ([_][]const u8{ "next", "return", "throw" }, 0..) |name, i| {
+        const f = try vm.native(name, waitingStep, 1);
         f.d.native.data = s[0];
         f.d.native.data2 = s[1];
         f.d.native.magic = @intCast(i);
@@ -163,20 +163,59 @@ pub fn openAsync(vm: *Vm, v: Value) Error![2]Value {
     }
     return .{ Value.obj(o), try vm.getName(Value.obj(o), "next") };
 }
-fn waitingNext(vm: *Vm, _: Value, _: []const Value) Error!Value {
+fn waitingStep(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const d = vm.callee.d.native;
-    if (d.magic == 1) {
-        try close(vm, d.data);
-        return result(vm, Value.undef, true);
-    }
-    const v = try next(vm, d.data, d.data2) orelse return result(vm, Value.undef, true);
     const p = try promise.new(vm);
-    const f = try vm.native("", wrapped, 1);
-    try promise.subscribe(vm, try promise.from(vm, v), Value.obj(f), Value.undef, Value.obj(p));
+    ofPlain(vm, d.data, d.data2, d.magic, args, p) catch |e| {
+        if (e != error.Throw) return e;
+        try promise.reject(vm, p, vm.exception);
+    };
     return Value.obj(p);
 }
+/// next (0), return (1) or throw (2) of a plain iterator; the promise p gets
+/// the answer when its value is there.
+fn ofPlain(vm: *Vm, it: Value, f0: Value, how: u32, args: []const Value, p: *Object) Error!void {
+    var f = f0;
+    if (how > 0) {
+        f = try vm.get(it, Value.str(if (how == 1) vm.a.@"return" else vm.a.throw));
+        if (f.isNullish()) {
+            if (how == 1) return promise.resolve(vm, p, try result(vm, if (args.len > 0) args[0] else Value.undef, true));
+            try close(vm, it);
+            return vm.throw(.TypeError, "The iterator does not provide a 'throw' method", .{});
+        }
+    }
+    const r = try vm.call(f, it, args[0..@min(1, args.len)]);
+    if (!r.isObject()) return vm.throw(.TypeError, "Iterator result is not an object", .{});
+    const over = (try vm.get(r, Value.str(vm.a.done))).truthy();
+    const v = try vm.get(r, Value.str(vm.a.value));
+    const closes = !over and how != 1;
+    const on = promise.from(vm, v) catch |e| {
+        if (e == error.Throw and closes) try closeQuietly(vm, it);
+        return e;
+    };
+    const ok = try vm.native("", wrapped, 1);
+    ok.d.native.magic = @intFromBool(over);
+    var bad = Value.undef;
+    if (closes) {
+        const b = try vm.native("", failed, 1);
+        b.d.native.data = it;
+        bad = Value.obj(b);
+    }
+    try promise.subscribe(vm, on, Value.obj(ok), bad, Value.obj(p));
+}
+/// Closes it because of an error, which stays the one that counts.
+fn closeQuietly(vm: *Vm, it: Value) Error!void {
+    const keep = vm.exception;
+    close(vm, it) catch |e| if (e != error.Throw) return e;
+    vm.exception = keep;
+}
 fn wrapped(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    return result(vm, args[0], false);
+    return result(vm, args[0], vm.callee.d.native.magic == 1);
+}
+fn failed(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    vm.exception = args[0];
+    try closeQuietly(vm, vm.callee.d.native.data);
+    return error.Throw;
 }
 
 // ── for-in ──────────────────────────────────────────────────────────────────
@@ -247,6 +286,8 @@ fn genStep(vm: *Vm, this: Value, args: []const Value, mode: run.Mode) Error!Valu
 }
 
 // Async generators: calls queue up in `link`; state 4 waits for a promise.
+// 5: for the value of a return() that it gets then; 6: the same at its end.
+pub const ends = 6;
 
 fn asyncNext(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return ask(vm, this, args, .next);
@@ -275,15 +316,23 @@ fn takeFirst(vm: *Vm, q: *Object) Error!Value {
 fn pump(vm: *Vm, g: *Object) Error!void {
     const d = &g.d.generator;
     const q = d.link.asObj();
-    while (q.d.array.used > 0 and d.running == 0 and d.state != 4) {
+    while (q.d.array.used > 0 and d.running == 0 and d.state < 4) {
         const x = object.itemsOf(q)[0..3].*;
         const mode: run.Mode = @enumFromInt(x[0].asInt());
+        if (mode == .@"return") {
+            // Its value is waited for first.
+            if (d.state == 1 and d.frame.?.starts == 1) {
+                d.state = 2;
+                d.frame = null;
+            }
+            d.state = if (d.state == 1) 5 else ends;
+            return run.awaitFor(vm, g, x[1]);
+        }
         if (d.state == 2) {
             const p = (try takeFirst(vm, q)).asObj();
             switch (mode) {
                 .next => try promise.resolve(vm, p, try result(vm, Value.undef, true)),
-                .throw => try promise.reject(vm, p, x[1]),
-                .@"return" => try promise.resolve(vm, p, try result(vm, x[1], true)),
+                else => try promise.reject(vm, p, x[1]),
             }
             continue;
         }
@@ -307,8 +356,15 @@ fn drive(vm: *Vm, g: *Object, mode: run.Mode, v: Value) Error!void {
 }
 /// What an async generator waited for is there.
 pub fn goOn(vm: *Vm, g: *Object, mode: run.Mode, v: Value) Error!void {
+    const was = g.d.generator.state;
+    if (was == ends) {
+        g.d.generator.state = 2;
+        const p = (try takeFirst(vm, g.d.generator.link.asObj())).asObj();
+        if (mode == .next) try promise.resolve(vm, p, try result(vm, v, true)) else try promise.reject(vm, p, v);
+        return pump(vm, g);
+    }
     g.d.generator.state = 1;
-    try drive(vm, g, mode, v);
+    try drive(vm, g, if (was == 5 and mode == .next) .@"return" else mode, v);
     try pump(vm, g);
 }
 

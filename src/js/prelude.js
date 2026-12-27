@@ -8,6 +8,9 @@ const def = (o, methods) => {
     Object.defineProperty(o, k, d);
   }
 };
+const native = g.$native, apply = Reflect.apply;
+delete g.$native;
+const isObject = (o) => (typeof o === "object" && o !== null) || typeof o === "function";
 const callable = (f) => {
   if (typeof f !== "function") throw new TypeError(`${typeof f === "object" ? "#<Object>" : String(f)} is not a function`);
   return f;
@@ -22,34 +25,71 @@ def(P.prototype, {
     return this.then((v) => P.resolve(f()).then(() => v), (e) => P.resolve(f()).then(() => { throw e; }));
   },
 });
-const gather = (C, list, each) => new C((ok, bad) => {
-  let left = 1, i = 0;
-  const out = [], done = () => { if (--left === 0) ok(out); };
-  for (const p of list) {
-    const k = i++;
-    left++;
-    out[k] = undefined;
-    each(C.resolve(p), (v) => { out[k] = v; done(); }, bad);
-  }
-  done();
-});
-def(P, {
-  all(list) { return gather(this, list, (p, ok, bad) => p.then(ok, bad)); },
-  allSettled(list) {
-    return gather(this, list, (p, ok) => p.then((value) => ok({ status: "fulfilled", value }), (reason) => ok({ status: "rejected", reason })));
-  },
-  race(list) { return new this((ok, bad) => { for (const p of list) this.resolve(p).then(ok, bad); }); },
-  any(list) {
-    return new this((ok, bad) => {
-      gather(P, list, (p, fail) => p.then(ok, fail)).then((e) => bad(new AggregateError(e, "All promises were rejected")), bad);
+// Hands over what a list gives, and closes it when that fails.
+const each = (list, f) => {
+  const it = open(list);
+  for (let v; (v = pull(it)) !== end; ) try { f(v); } catch (e) { quiet(it.it); throw e; }
+};
+const all = (C, list, step, done) => {
+  const { promise, resolve, reject } = withResolvers(C);
+  try {
+    const take = callable(C.resolve), out = [];
+    let left = 1, i = 0;
+    const less = () => { if (--left === 0) done(out, resolve, reject); };
+    each(list, (v) => {
+      const k = i++;
+      out[k] = undefined;
+      left++;
+      let was = false;
+      const put = (f) => (x) => { if (was) return; was = true; out[k] = f ? f(x) : x; less(); };
+      const p = apply(take, C, [v]), [ok, bad] = step(put, resolve, reject);
+      p.then(ok, bad);
     });
-  },
-  withResolvers() {
+    less();
+  } catch (e) { reject(e); }
+  return promise;
+};
+const withResolvers = (C) => {
+  if (C === P) {
     let resolve, reject;
-    const promise = new this((a, b) => { resolve = a; reject = b; });
+    const promise = new P((a, b) => { resolve = a; reject = b; });
     return { promise, resolve, reject };
+  }
+  if (typeof C !== "function") throw new TypeError("Promise constructor expected");
+  let resolve, reject;
+  const promise = new C((a, b) => {
+    if (resolve !== undefined || reject !== undefined) throw new TypeError("Promise executor has already been invoked");
+    resolve = a;
+    reject = b;
+  });
+  callable(resolve);
+  callable(reject);
+  return { promise, resolve, reject };
+};
+def(P, {
+  all(list) { return all(this, list, (put, ok, bad) => [put(), bad], (out, ok) => ok(out)); },
+  allSettled(list) {
+    return all(this, list, (put) => {
+      const a = put((value) => ({ status: "fulfilled", value }));
+      const b = put((reason) => ({ status: "rejected", reason }));
+      return [a, b];
+    }, (out, ok) => ok(out));
   },
-  try(f, ...args) { return new this((ok) => ok(f(...args))); },
+  race(list) {
+    const { promise, resolve, reject } = withResolvers(this);
+    try {
+      const take = callable(this.resolve);
+      each(list, (v) => { apply(take, this, [v]).then(resolve, reject); });
+    } catch (e) { reject(e); }
+    return promise;
+  },
+  any(list) { return all(this, list, (put, ok) => [ok, put()], (out, ok, bad) => bad(new AggregateError(out, "All promises were rejected"))); },
+  withResolvers() { return withResolvers(this); },
+  try(f, ...args) {
+    const { promise, resolve, reject } = withResolvers(this);
+    try { resolve(f(...args)); } catch (e) { reject(e); }
+    return promise;
+  },
   get [Symbol.species]() { return this; },
 });
 
@@ -62,30 +102,291 @@ Object.defineProperty(Iterator, "prototype", { value: IP, writable: false });
 def(IP, { constructor: Iterator });
 def(g, { Iterator });
 const again = (it) => ({ [Symbol.iterator]: () => it });
+// An iterator with its next(), read once.
+const end = Symbol();
+const direct = (it) => {
+  if (!isObject(it)) throw new TypeError("Iterator helper called on non-object");
+  return { it, next: it.next };
+};
+const open = (list) => {
+  const f = list[Symbol.iterator];
+  if (typeof f !== "function") throw new TypeError("The value is not iterable");
+  return direct(apply(f, list, []));
+};
+const pull = (r) => {
+  const x = apply(callable(r.next), r.it, []);
+  if (!isObject(x)) throw new TypeError("Iterator result is not an object");
+  return x.done ? end : x.value;
+};
+const shut = (it) => {
+  const f = it.return;
+  if (f !== undefined && f !== null && !isObject(apply(callable(f), it, []))) throw new TypeError("Iterator result is not an object");
+};
+// While another error is on its way
+const quiet = (it) => { try { shut(it); } catch {} };
+const shutAll = (list, e) => {
+  let bad = e !== undefined, why = e;
+  for (let i = list.length - 1; i >= 0; i--) try { if (bad) quiet(list[i]); else shut(list[i]); } catch (x) { bad = true; why = x; }
+  if (bad) throw why;
+};
+const helped = (it, f) => {
+  if (!isObject(it)) throw new TypeError("Iterator helper called on non-object");
+  if (typeof f !== "function") { quiet(it); callable(f); }
+  return direct(it);
+};
+const counted = (it, n) => {
+  if (!isObject(it)) throw new TypeError("Iterator helper called on non-object");
+  try {
+    n = Number(n);
+    if (n !== n) throw new RangeError("The limit must be a number");
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError("The limit must be positive");
+  } catch (e) { quiet(it); throw e; }
+  return n;
+};
+class Helper {
+  #step; #close; #state = 0; // 1: it runs, 2: it is over
+  constructor(step, close) { this.#step = step; this.#close = close; }
+  next() {
+    if (this.#state === 1) throw new TypeError("Generator is already running");
+    if (this.#state === 2) return { value: undefined, done: true };
+    this.#state = 1;
+    let v = end;
+    try { v = this.#step(); } finally { this.#state = v === end ? 2 : 0; }
+    return v === end ? { value: undefined, done: true } : { value: v, done: false };
+  }
+  return() {
+    if (this.#state === 1) throw new TypeError("Generator is already running");
+    if (this.#state === 0) {
+      this.#state = 1;
+      try { this.#close(); } finally { this.#state = 2; }
+    }
+    return { value: undefined, done: true };
+  }
+}
+const helper = (r, step) => new Helper(step, () => shut(r.it));
+Object.setPrototypeOf(Helper.prototype, IP);
+delete Helper.prototype.constructor;
+Object.defineProperty(Helper.prototype, Symbol.toStringTag, { value: "Iterator Helper", configurable: true });
+// What a value of flatMap() or from() goes through; texts only for from()
+const flat = (v, texts) => {
+  if (!isObject(v) && !(texts && typeof v === "string")) throw new TypeError("The value is not an object");
+  const f = v[Symbol.iterator];
+  if (f === undefined || f === null) return direct(v);
+  return direct(apply(callable(f), v, []));
+};
 def(IP, {
-  *map(f) { let i = 0; callable(f); for (const v of again(this)) yield f(v, i++); },
-  *filter(f) { let i = 0; callable(f); for (const v of again(this)) if (f(v, i++)) yield v; },
-  *take(n) { if (n > 0) for (const v of again(this)) { yield v; if (--n <= 0) break; } },
-  *drop(n) { for (const v of again(this)) if (n > 0) n--; else yield v; },
-  *flatMap(f) { let i = 0; callable(f); for (const v of again(this)) yield* f(v, i++); },
+  map(f) {
+    const r = helped(this, f);
+    let i = 0;
+    return helper(r, () => {
+      const v = pull(r);
+      if (v === end) return end;
+      try { return f(v, i++); } catch (e) { quiet(r.it); throw e; }
+    });
+  },
+  filter(f) {
+    const r = helped(this, f);
+    let i = 0;
+    return helper(r, () => {
+      for (let v; (v = pull(r)) !== end; ) try { if (f(v, i++)) return v; } catch (e) { quiet(r.it); throw e; }
+      return end;
+    });
+  },
+  take(limit) {
+    let n = counted(this, limit);
+    const r = direct(this);
+    return helper(r, () => {
+      if (n <= 0) { shut(r.it); return end; }
+      n--;
+      return pull(r);
+    });
+  },
+  drop(limit) {
+    let n = counted(this, limit);
+    const r = direct(this);
+    return helper(r, () => {
+      for (; n > 0; n--) if (pull(r) === end) return end;
+      return pull(r);
+    });
+  },
+  flatMap(f) {
+    const r = helped(this, f);
+    let i = 0, inner = null;
+    return new Helper(() => {
+      while (true) {
+        if (inner === null) {
+          const v = pull(r);
+          if (v === end) return end;
+          try { inner = flat(f(v, i++)); } catch (e) { quiet(r.it); throw e; }
+        }
+        let v;
+        try { v = pull(inner); } catch (e) { quiet(r.it); throw e; }
+        if (v !== end) return v;
+        inner = null;
+      }
+    }, () => {
+      if (inner !== null) try { shut(inner.it); } catch (e) { quiet(r.it); throw e; }
+      shut(r.it);
+    });
+  },
   reduce(f, ...init) {
-    let has = init.length > 0, acc = init[0], i = 0;
-    callable(f);
-    for (const v of again(this)) { if (has) acc = f(acc, v, i); else { acc = v; has = true; } i++; }
-    if (!has) throw new TypeError("Reduce of a done iterator with no initial value");
+    const r = helped(this, f);
+    let acc = init[0], i = 0;
+    if (init.length === 0) {
+      acc = pull(r);
+      if (acc === end) throw new TypeError("Reduce of a done iterator with no initial value");
+      i = 1;
+    }
+    for (let v; (v = pull(r)) !== end; ) try { acc = f(acc, v, i++); } catch (e) { quiet(r.it); throw e; }
     return acc;
   },
-  toArray() { return [...again(this)]; },
-  forEach(f) { let i = 0; callable(f); for (const v of again(this)) f(v, i++); },
-  some(f) { let i = 0; callable(f); for (const v of again(this)) if (f(v, i++)) return true; return false; },
-  every(f) { let i = 0; callable(f); for (const v of again(this)) if (!f(v, i++)) return false; return true; },
-  find(f) { let i = 0; callable(f); for (const v of again(this)) if (f(v, i++)) return v; },
+  toArray() { const r = direct(this), out = []; for (let v; (v = pull(r)) !== end; ) out.push(v); return out; },
+  forEach(f) {
+    const r = helped(this, f);
+    let i = 0;
+    for (let v; (v = pull(r)) !== end; ) try { f(v, i++); } catch (e) { quiet(r.it); throw e; }
+  },
+  some(f) { return sought(this, f, (x) => x, () => true, false); },
+  every(f) { return sought(this, f, (x) => !x, () => false, true); },
+  find(f) { return sought(this, f, (x) => x, (v) => v); },
 });
+const sought = (it, f, hit, found, none) => {
+  const r = helped(it, f);
+  let i = 0;
+  for (let v; (v = pull(r)) !== end; ) {
+    let x;
+    try { x = hit(f(v, i++)); } catch (e) { quiet(r.it); throw e; }
+    if (x) { shut(r.it); return found(v); }
+  }
+  return none;
+};
+class Wrap {
+  #r;
+  constructor(r) { this.#r = r; }
+  next() { return apply(this.#r.next, this.#r.it, []); }
+  return() {
+    const { it } = this.#r, f = it.return;
+    return f === undefined || f === null ? { value: undefined, done: true } : apply(f, it, []);
+  }
+}
+Object.setPrototypeOf(Wrap.prototype, IP);
+delete Wrap.prototype.constructor;
+const optionsOf = (o) => {
+  if (o === undefined) return Object.create(null);
+  if (!isObject(o)) throw new TypeError("The options are no object");
+  return o;
+};
+// Goes through several at once; `made` puts the values of a round together.
+const zipped = (its, mode, padding, made) => {
+  let left = its.slice();
+  const alive = its.map(() => true);
+  const step = () => {
+    const out = [];
+    if (its.length === 0) return end;
+    for (let i = 0; i < its.length; i++) {
+      if (!alive[i]) { out[i] = padding[i]; continue; }
+      let v;
+      const drop = () => { alive[i] = false; left = left.filter((r) => r !== its[i]); };
+      const rest = () => left.map((r) => r.it);
+      try { v = pull(its[i]); } catch (e) { drop(); shutAll(rest(), e); throw e; }
+      if (v === end) {
+        drop();
+        if (mode === "shortest") { shutAll(rest()); return end; }
+        if (mode === "strict") {
+          if (i > 0) { const e = new TypeError("The iterators have different lengths"); shutAll(rest(), e); }
+          for (let k = 1; k < its.length; k++) {
+            let x;
+            try { x = pull(its[k]); } catch (e) { left = left.filter((r) => r !== its[k]); shutAll(rest(), e); throw e; }
+            if (x === end) left = left.filter((r) => r !== its[k]); else shutAll(rest(), new TypeError("The iterators have different lengths"));
+          }
+          return end;
+        }
+        if (left.length === 0) return end;
+        v = padding[i];
+      }
+      out[i] = v;
+    }
+    return made(out);
+  };
+  return new Helper(step, () => shutAll(left.map((r) => r.it)));
+};
+const zipOptions = (options) => {
+  options = optionsOf(options);
+  let mode = options.mode, padding;
+  if (mode === undefined) mode = "shortest";
+  if (mode !== "shortest" && mode !== "longest" && mode !== "strict") throw new TypeError("The mode must be shortest, longest or strict");
+  if (mode === "longest") {
+    padding = options.padding;
+    if (padding !== undefined && !isObject(padding)) throw new TypeError("The padding is no object");
+  }
+  return [mode, padding];
+};
 def(Iterator, {
   from(x) {
-    const it = x[Symbol.iterator] ? x[Symbol.iterator]() : x;
-    if (it instanceof Iterator) return it;
-    return (function* () { yield* again(it); })();
+    const r = flat(x, true);
+    return r.it instanceof Iterator ? r.it : new Wrap(r);
+  },
+  concat(...items) {
+    const list = items.map((x) => {
+      if (!isObject(x)) throw new TypeError("Iterator.concat takes iterable objects");
+      return [callable(x[Symbol.iterator]), x];
+    });
+    let i = 0, now = null;
+    return new Helper(() => {
+      while (true) {
+        if (now === null) {
+          if (i === list.length) return end;
+          const [f, x] = list[i++];
+          now = direct(apply(f, x, []));
+        }
+        const v = pull(now);
+        if (v !== end) return v;
+        now = null;
+      }
+    }, () => { if (now !== null) shut(now.it); });
+  },
+  zip(list, options) {
+    if (!isObject(list)) throw new TypeError("Iterator.zip takes an iterable object");
+    const [mode, pad] = zipOptions(options), its = [], from = open(list);
+    while (true) {
+      let v;
+      try { v = pull(from); } catch (e) { shutAll(its.map((r) => r.it), e); }
+      if (v === end) break;
+      try { its.push(flat(v)); } catch (e) { shutAll([from.it, ...its.map((r) => r.it)], e); }
+    }
+    const padding = [];
+    if (pad !== undefined) try {
+      const p = open(pad);
+      let more = true;
+      for (let i = 0; i < its.length; i++) {
+        const v = more ? pull(p) : end;
+        if (v === end) more = false;
+        padding[i] = v === end ? undefined : v;
+      }
+      if (more) shut(p.it);
+    } catch (e) { shutAll(its.map((r) => r.it), e); }
+    return zipped(its, mode, padding, (out) => out);
+  },
+  zipKeyed(o, options) {
+    if (!isObject(o)) throw new TypeError("Iterator.zipKeyed takes an object");
+    const [mode, pad] = zipOptions(options), its = [], keys = [];
+    let padding = [];
+    try {
+      for (const k of Reflect.ownKeys(o)) {
+        if (!Reflect.getOwnPropertyDescriptor(o, k)?.enumerable) continue;
+        const v = o[k];
+        if (v === undefined) continue;
+        keys.push(k);
+        its.push(flat(v));
+      }
+      if (pad !== undefined) padding = keys.map((k) => pad[k]);
+    } catch (e) { shutAll(its.map((r) => r.it), e); }
+    return zipped(its, mode, padding, (out) => {
+      const r = Object.create(null);
+      keys.forEach((k, i) => { r[k] = out[i]; });
+      return r;
+    });
   },
 });
 
@@ -107,15 +408,301 @@ def(Map, {
   },
 });
 for (const C of [Map, Set, Array, ArrayBuffer]) def(C, { get [Symbol.species]() { return this; } });
-def(Set.prototype, {
-  union(o) { const r = new Set(this); for (const v of again(o.keys())) r.add(v); return r; },
-  intersection(o) { const r = new Set(); for (const v of this) if (o.has(v)) r.add(v); return r; },
-  difference(o) { const r = new Set(); for (const v of this) if (!o.has(v)) r.add(v); return r; },
-  symmetricDifference(o) { const r = new Set(this); for (const v of again(o.keys())) if (this.has(v)) r.delete(v); else r.add(v); return r; },
-  isSubsetOf(o) { for (const v of this) if (!o.has(v)) return false; return true; },
-  isSupersetOf(o) { for (const v of again(o.keys())) if (!this.has(v)) return false; return true; },
-  isDisjointFrom(o) { for (const v of this) if (o.has(v)) return false; return true; },
+// What the methods of sets need of the other one, read once.
+const setLike = (o) => {
+  if (!isObject(o)) throw new TypeError("The argument is not an object");
+  const size = Number(o.size);
+  if (size !== size) throw new TypeError("The size of the argument is not a number");
+  if (Math.trunc(size) < 0) throw new RangeError("The size of the argument is negative");
+  const has = callable(o.has), keys = callable(o.keys);
+  return {
+    size: Math.trunc(size),
+    has: (v) => !!apply(has, o, [v]),
+    keys() { return direct(apply(keys, o, [])); },
+  };
+};
+const SP = Set.prototype, sizeOf = Object.getOwnPropertyDescriptor(SP, "size").get;
+const { has: setHas, add: setAdd, delete: setDelete, values: setValues } = SP;
+const setNext = Object.getPrototypeOf(new Set().values()).next;
+// Its members, also those that come while they are gone through
+const members = function* (s) {
+  const it = apply(setValues, s, []);
+  for (let x; !(x = apply(setNext, it, [])).done; ) yield x.value;
+};
+const copyOf = (s) => { const r = new Set(); for (const v of members(s)) apply(setAdd, r, [v]); return r; };
+def(SP, {
+  union(o) {
+    apply(sizeOf, this, []);
+    const keys = setLike(o).keys(), r = copyOf(this);
+    for (let v; (v = pull(keys)) !== end; ) apply(setAdd, r, [v]);
+    return r;
+  },
+  intersection(o) {
+    const n = apply(sizeOf, this, []), other = setLike(o), r = new Set();
+    if (n <= other.size) { for (const v of members(this)) if (other.has(v)) apply(setAdd, r, [v]); } else {
+      const keys = other.keys();
+      for (let v; (v = pull(keys)) !== end; ) if (apply(setHas, this, [v])) apply(setAdd, r, [v]);
+    }
+    return r;
+  },
+  difference(o) {
+    const n = apply(sizeOf, this, []), other = setLike(o), r = copyOf(this);
+    if (n <= other.size) { for (const v of members(this)) if (other.has(v)) apply(setDelete, r, [v]); } else {
+      const keys = other.keys();
+      for (let v; (v = pull(keys)) !== end; ) apply(setDelete, r, [v]);
+    }
+    return r;
+  },
+  symmetricDifference(o) {
+    apply(sizeOf, this, []);
+    const keys = setLike(o).keys(), r = copyOf(this);
+    for (let v; (v = pull(keys)) !== end; ) if (apply(setHas, this, [v])) apply(setDelete, r, [v]); else apply(setAdd, r, [v]);
+    return r;
+  },
+  isSubsetOf(o) {
+    const n = apply(sizeOf, this, []), other = setLike(o);
+    if (n > other.size) return false;
+    for (const v of members(this)) if (!other.has(v)) return false;
+    return true;
+  },
+  isSupersetOf(o) {
+    const n = apply(sizeOf, this, []), other = setLike(o);
+    if (n < other.size) return false;
+    const keys = other.keys();
+    for (let v; (v = pull(keys)) !== end; ) if (!apply(setHas, this, [v])) { shut(keys.it); return false; }
+    return true;
+  },
+  isDisjointFrom(o) {
+    const n = apply(sizeOf, this, []), other = setLike(o);
+    if (n <= other.size) { for (const v of members(this)) if (other.has(v)) return false; } else {
+      const keys = other.keys();
+      for (let v; (v = pull(keys)) !== end; ) if (apply(setHas, this, [v])) { shut(keys.it); return false; }
+    }
+    return true;
+  },
 });
+for (const C of [Map, WeakMap]) {
+  const { has, get, set } = C.prototype;
+  def(C.prototype, {
+    getOrInsert(k, v) {
+      if (apply(has, this, [k])) return apply(get, this, [k]);
+      apply(set, this, [k, v]);
+      return v;
+    },
+    getOrInsertComputed(k, f) {
+      if (C === WeakMap && !isObject(k) && (typeof k !== "symbol" || Symbol.keyFor(k) !== undefined)) throw new TypeError("Invalid value used as weak map key");
+      const there = apply(has, this, [k]);
+      callable(f);
+      if (there) return apply(get, this, [k]);
+      if (k === 0) k = 0; // (not -0)
+      const v = f(k);
+      apply(set, this, [k, v]);
+      return v;
+    },
+  });
+}
+def(Error, { isError: native.isError });
+def(Math, {
+  // Exact: partial sums that do not overlap, rounded once at the end.
+  sumPrecise(list) {
+    let parts = [], state = -0, big = 0, n = 0;
+    each(list, (x) => {
+      if (typeof x !== "number") throw new TypeError("Math.sumPrecise takes numbers");
+      if (++n > 2 ** 53 - 1) throw new RangeError("Too many numbers");
+      if (x !== x || Math.abs(x) === Infinity) { state = Math.abs(state) === Infinity || state !== state ? state + x : x; return; }
+      if (Math.abs(state) === Infinity || state !== state) return;
+      if (x === 0) { if (!Object.is(x, -0) && parts.length === 0) state = 0; return; }
+      state = 0;
+      const next = [];
+      for (let y of parts) {
+        if (Math.abs(x) < Math.abs(y)) [x, y] = [y, x];
+        let hi = x + y;
+        if (Math.abs(hi) === Infinity) { // 2**1024 is counted apart
+          const s = Math.sign(hi);
+          big += s;
+          x = x - s * 2 ** 1023 - s * 2 ** 1023;
+          if (Math.abs(x) < Math.abs(y)) [x, y] = [y, x];
+          hi = x + y;
+        }
+        const lo = y - (hi - x);
+        if (lo !== 0) next.push(lo);
+        x = hi;
+      }
+      if (x !== 0) next.push(x);
+      parts = next;
+    });
+    if (Math.abs(state) === Infinity || state !== state) return state;
+    let i = parts.length - 1;
+    let hi = 0, lo = 0;
+    if (big !== 0) {
+      const next = i >= 0 ? parts[i--] : 0;
+      // Enough to come back below the largest number, or too much
+      if (Math.abs(big) > 1 || (big > 0) === (next > 0) && next !== 0 || next === 0) return big > 0 ? Infinity : -Infinity;
+      hi = big * 2 ** 1023 + next / 2;
+      lo = next / 2 - (hi - big * 2 ** 1023);
+      hi *= 2;
+      lo *= 2;
+      if (Math.abs(hi) === Infinity) return hi;
+    } else if (i >= 0) hi = parts[i--];
+    else return state;
+    while (i >= 0 && lo === 0) {
+      const x = hi, y = parts[i--];
+      hi = x + y;
+      lo = y - (hi - x);
+    }
+    // Halfway, the rest says to which side.
+    if (i >= 0 && (lo < 0 && parts[i] < 0 || lo > 0 && parts[i] > 0)) {
+      const y = lo * 2, x = hi + y;
+      if (y === x - hi) hi = x;
+    }
+    return hi;
+  },
+});
+
+// ── RegExp: the long way, for those that were changed ──
+const RP = RegExp.prototype, plainExec = RP.exec;
+const execOf = (r, s) => {
+  const f = r.exec;
+  if (typeof f !== "function") return apply(plainExec, r, [s]);
+  const m = apply(f, r, [s]);
+  if (m !== null && !isObject(m)) throw new TypeError("The answer of exec() is neither an object nor null");
+  return m;
+};
+const toLength = (v) => { v = Math.trunc(+v); return v > 0 ? Math.min(v, 2 ** 53 - 1) : 0; };
+const after = (s, i, full) => {
+  if (!full || i + 1 >= s.length) return i + 1;
+  return i + (s.codePointAt(i) > 0xffff ? 2 : 1);
+};
+const isFull = (flags) => flags.includes("u") || flags.includes("v");
+const speciesOf = (o, C) => {
+  const c = o.constructor;
+  if (c === undefined) return C;
+  if (!isObject(c)) throw new TypeError("The constructor is not an object");
+  return c[Symbol.species] ?? C;
+};
+// $1, $&, $<name> and the rest in the text of a replacement
+const filled = (t, hit, s, at, groups, named) => {
+  let out = "", i = 0;
+  while (true) {
+    const d = t.indexOf("$", i);
+    if (d < 0 || d === t.length - 1) return out + t.slice(i);
+    out += t.slice(i, d);
+    const c = t[d + 1];
+    i = d + 2;
+    if (c === "$") out += "$";
+    else if (c === "&") out += hit;
+    else if (c === "`") out += s.slice(0, at);
+    else if (c === "'") out += s.slice(Math.min(at + hit.length, s.length));
+    else if (c >= "0" && c <= "9") {
+      let n = +c;
+      const e = t[i];
+      if (e >= "0" && e <= "9" && n * 10 + +e > 0 && n * 10 + +e <= groups.length) { n = n * 10 + +e; i++; }
+      if (n > 0 && n <= groups.length) out += groups[n - 1] ?? "";
+      else out += "$" + c;
+    } else if (c === "<" && named !== undefined && t.indexOf(">", i) >= 0) {
+      const e = t.indexOf(">", i), v = named[t.slice(i, e)];
+      if (v !== undefined) out += `${v}`;
+      i = e + 1;
+    } else { out += "$"; i--; }
+  }
+};
+native.regexp(
+  (r, s) => execOf(r, `${s}`) !== null,
+  (r, s) => {
+    s = `${s}`;
+    const flags = `${r.flags}`;
+    if (!flags.includes("g")) return execOf(r, s);
+    const out = [];
+    r.lastIndex = 0;
+    for (let m; (m = execOf(r, s)) !== null; ) {
+      const t = `${m[0]}`;
+      out.push(t);
+      if (t === "") r.lastIndex = after(s, toLength(r.lastIndex), isFull(flags));
+    }
+    return out.length ? out : null;
+  },
+  (r, s, by) => {
+    s = `${s}`;
+    if (typeof by !== "function") by = `${by}`;
+    const flags = `${r.flags}`, all = flags.includes("g"), hits = [];
+    if (all) r.lastIndex = 0;
+    for (let m; (m = execOf(r, s)) !== null; ) {
+      hits.push(m);
+      if (!all) break;
+      if (`${m[0]}` === "") r.lastIndex = after(s, toLength(r.lastIndex), isFull(flags));
+    }
+    let out = "", done = 0;
+    for (const m of hits) {
+      const n = Math.max(toLength(m.length) - 1, 0), hit = `${m[0]}`, at = Math.max(Math.min(Math.trunc(+m.index) || 0, s.length), 0), groups = [];
+      for (let i = 1; i <= n; i++) groups.push(m[i] === undefined ? undefined : `${m[i]}`);
+      let named = m.groups, put;
+      if (typeof by === "function") put = `${by(hit, ...groups, at, s, ...(named === undefined ? [] : [named]))}`;
+      else {
+        if (named !== undefined) named = Object(named);
+        if (named === null) throw new TypeError("The groups are null");
+        put = filled(by, hit, s, at, groups, named);
+      }
+      if (at >= done) { out += s.slice(done, at) + put; done = at + hit.length; }
+    }
+    return done >= s.length ? out : out + s.slice(done);
+  },
+  (r, s) => {
+    s = `${s}`;
+    const was = r.lastIndex;
+    if (!Object.is(was, 0)) r.lastIndex = 0;
+    const m = execOf(r, s);
+    if (!Object.is(r.lastIndex, was)) r.lastIndex = was;
+    return m === null ? -1 : m.index;
+  },
+  (r, s, limit) => {
+    s = `${s}`;
+    const C = speciesOf(r, RegExp), flags = `${r.flags}`, out = [];
+    const re = new C(r, flags.includes("y") ? flags : flags + "y");
+    limit = limit === undefined ? 2 ** 32 - 1 : limit >>> 0;
+    if (limit === 0) return out;
+    if (s === "") return execOf(re, s) === null ? [s] : out;
+    let done = 0, at = 0;
+    while (at < s.length) {
+      re.lastIndex = at;
+      const m = execOf(re, s), e = m === null ? 0 : Math.min(toLength(re.lastIndex), s.length);
+      if (m === null || e === done) { at = after(s, at, isFull(flags)); continue; }
+      out.push(s.slice(done, at));
+      if (out.length === limit) return out;
+      done = e;
+      const n = Math.max(toLength(m.length) - 1, 0);
+      for (let i = 1; i <= n; i++) { out.push(m[i]); if (out.length === limit) return out; }
+      at = done;
+    }
+    out.push(s.slice(done));
+    return out;
+  },
+);
+class Matches {
+  #r; #s; #all; #full; #over = false;
+  constructor(r, s, all, full) { this.#r = r; this.#s = s; this.#all = all; this.#full = full; }
+  next() {
+    if (this.#over) return { value: undefined, done: true };
+    const m = execOf(this.#r, this.#s);
+    if (m === null || !this.#all) this.#over = true;
+    if (m === null) return { value: undefined, done: true };
+    if (this.#all && `${m[0]}` === "") this.#r.lastIndex = after(this.#s, toLength(this.#r.lastIndex), this.#full);
+    return { value: m, done: false };
+  }
+}
+Object.setPrototypeOf(Matches.prototype, IP);
+delete Matches.prototype.constructor;
+Object.defineProperty(Matches.prototype, Symbol.toStringTag, { value: "RegExp String Iterator", configurable: true });
+def(RP, {
+  [Symbol.matchAll](s) {
+    if (!isObject(this)) throw new TypeError("Receiver is not an object");
+    s = `${s}`;
+    const C = speciesOf(this, RegExp), flags = `${this.flags}`, r = new C(this, flags);
+    r.lastIndex = toLength(this.lastIndex);
+    return new Matches(r, s, flags.includes("g"), isFull(flags));
+  },
+});
+def(RegExp, { get [Symbol.species]() { return this; } });
+
 def(Array, {
   async fromAsync(list, f, self) {
     const out = [];
@@ -132,20 +719,240 @@ Object.defineProperty(Array.prototype, Symbol.unscopables, {
 
 // ── Typed arrays: what Array does, on their elements ──
 const TA = Object.getPrototypeOf(Uint8Array), TP = TA.prototype, AP = Array.prototype;
-for (const n of ["at", "every", "some", "forEach", "find", "findIndex", "findLast", "findLastIndex", "includes", "indexOf", "lastIndexOf", "join", "reduce", "reduceRight", "reverse", "copyWithin", "keys", "entries", "values", "toString"])
-  def(TP, { [n]: AP[n] });
+for (const n of ["at", "every", "some", "forEach", "find", "findIndex", "findLast", "findLastIndex", "includes", "indexOf", "lastIndexOf", "join", "reduce", "reduceRight", "reverse", "copyWithin", "keys", "entries", "values"])
+  def(TP, { [n]: native.typed(AP[n], n, AP[n].length) });
+def(TP, { toString: AP.toString, [Symbol.iterator]: TP.values });
+const kinds = {}, nameOf = Object.getOwnPropertyDescriptor(TP, Symbol.toStringTag).get;
+for (const n of ["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float16", "Float32", "Float64", "BigInt64", "BigUint64"]) kinds[n + "Array"] = g[n + "Array"];
+const kindOf = (o) => {
+  const n = apply(nameOf, o, []);
+  if (n === undefined) throw new TypeError("this is not a typed array.");
+  return kinds[n];
+};
+const isBig = (o) => apply(nameOf, o, [])[0] === "B";
+const lengthOf = Object.getOwnPropertyDescriptor(TP, "length").get;
+const look = native.typed(() => {}, "", 0); // throws when `this` has no elements any more
+const { slice: plainSlice, subarray: plainPart, sort: plainSort } = TP;
+const madeBy = (C, args) => {
+  const r = new C(...args);
+  apply(look, r, []);
+  if (args.length === 1 && typeof args[0] === "number" && apply(lengthOf, r, []) < args[0]) throw new TypeError("The new typed array is too short");
+  return r;
+};
+const like = (o, args) => {
+  const K = kindOf(o), r = madeBy(speciesOf(o, K), args);
+  if (isBig(r) !== isBig(o)) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions");
+  return r;
+};
+const start = (v, n) => { v = Math.trunc(+v) || 0; return v < 0 ? Math.max(0, n + v) : Math.min(v, n); };
 def(TP, {
-  [Symbol.iterator]: AP.values,
-  map(f, self) { const r = new this.constructor(this.length); for (let i = 0; i < r.length; i++) r[i] = f.call(self, this[i], i, this); return r; },
-  filter(f, self) { return new this.constructor(AP.filter.call(this, f, self)); },
-  toReversed() { return new this.constructor(this).reverse(); },
-  toSorted(f) { return new this.constructor(this).sort(f); },
-  with(i, v) { const r = new this.constructor(this); r[i < 0 ? i + r.length : i] = v; return r; },
-  toLocaleString(...a) { return AP.map.call(this, (v) => v.toLocaleString(...a)).join(","); },
+  map(f, self) {
+    apply(look, this, []);
+    callable(f);
+    const n = apply(lengthOf, this, []), r = like(this, [n]);
+    for (let i = 0; i < n; i++) r[i] = apply(f, self, [this[i], i, this]);
+    return r;
+  },
+  filter(f, self) {
+    apply(look, this, []);
+    callable(f);
+    const n = apply(lengthOf, this, []), out = [];
+    for (let i = 0; i < n; i++) { const v = this[i]; if (apply(f, self, [v, i, this])) out.push(v); }
+    const r = like(this, [out.length]);
+    for (let i = 0; i < out.length; i++) r[i] = out[i];
+    return r;
+  },
+  slice(from, to) {
+    apply(look, this, []);
+    const K = kindOf(this), n = apply(lengthOf, this, []);
+    from = start(from, n);
+    to = to === undefined ? n : start(to, n);
+    if (speciesOf(this, K) === K) return apply(plainSlice, this, [from, to]);
+    const many = Math.max(0, to - from), r = like(this, [many]);
+    if (many > 0) {
+      apply(look, this, []);
+      to = Math.min(to, apply(lengthOf, this, []));
+      for (let i = from; i < to; i++) r[i - from] = this[i];
+    }
+    return r;
+  },
+  subarray(from, to) {
+    const K = kindOf(this);
+    if (speciesOf(this, K) === K) return apply(plainPart, this, [from, to]);
+    const p = apply(plainPart, this, [from, to]);
+    return like(this, to === undefined && this.buffer.resizable ? [p.buffer, p.byteOffset] : [p.buffer, p.byteOffset, p.length]);
+  },
+  toReversed() { apply(look, this, []); return apply(plainSlice, this, []).reverse(); },
+  toSorted(f) {
+    if (f !== undefined) callable(f);
+    apply(look, this, []);
+    return apply(plainSort, apply(plainSlice, this, []), [f]);
+  },
+  with(i, v) {
+    apply(look, this, []);
+    const n = apply(lengthOf, this, []);
+    i = Math.trunc(+i) || 0;
+    if (i < 0) i += n;
+    v = isBig(this) ? BigInt.asIntN(64, big(v)) : +v;
+    if (i < 0 || i >= apply(lengthOf, this, [])) throw new RangeError("Invalid typed array index");
+    const r = new (kindOf(this))(n);
+    for (let k = 0; k < n; k++) r[k] = k === i ? v : this[k];
+    return r;
+  },
+  toLocaleString(...a) {
+    apply(look, this, []);
+    const out = [], n = apply(lengthOf, this, []);
+    for (let i = 0; i < n; i++) { const v = this[i]; out.push(v === undefined ? "" : `${v.toLocaleString(...a)}`); }
+    return out.join(",");
+  },
 });
+const big = (v) => { const b = new BigInt64Array(1); b[0] = v; return b[0]; };
 def(TA, {
-  from(list, f, self) { return new this(Array.from(list, f, self)); },
-  of(...v) { return new this(v); },
+  from(list, f, self) {
+    if (typeof this !== "function") throw new TypeError("this is not a constructor");
+    if (f !== undefined) callable(f);
+    const m = list[Symbol.iterator];
+    let from = list;
+    if (m !== undefined && m !== null) { from = []; const it = direct(apply(callable(m), list, [])); for (let v; (v = pull(it)) !== end; ) from.push(v); }
+    const n = toLength(from.length), r = madeBy(this, [n]);
+    for (let i = 0; i < n; i++) { const v = from[i]; r[i] = f === undefined ? v : apply(f, self, [v, i]); }
+    return r;
+  },
+  of(...v) {
+    if (typeof this !== "function") throw new TypeError("this is not a constructor");
+    const r = madeBy(this, [v.length]);
+    for (let i = 0; i < v.length; i++) r[i] = v[i];
+    return r;
+  },
+  get [Symbol.species]() { return this; },
+});
+
+// ── Bytes as text ──
+const plain64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const letters = { base64: plain64, base64url: plain64.slice(0, 62) + "-_" };
+const bytes = (o) => {
+  if (!isObject(o) || apply(nameOf, o, []) !== "Uint8Array") throw new TypeError("this is not a Uint8Array");
+  return o;
+};
+const option = (o, name, list) => {
+  const v = o[name];
+  if (v === undefined) return list[0];
+  if (!list.includes(v)) throw new TypeError(`Invalid value for ${name}`);
+  return v;
+};
+const values = {};
+for (const k in letters) { values[k] = {}; [...letters[k]].forEach((c, i) => { values[k][c] = i; }); }
+// { read, out, error }: up to `most` bytes
+const read64 = (s, alphabet, last, most) => {
+  const out = [], known = values[alphabet], bad = (why) => ({ read, out, error: new SyntaxError(why) });
+  let read = 0, i = 0, chunk = [];
+  if (most === 0) return { read, out };
+  const skip = () => { while (i < s.length && " \t\n\f\r".includes(s[i])) i++; };
+  const flush = (strict) => {
+    const [a, b, c] = chunk;
+    if (strict && (chunk.length === 2 ? b & 15 : c & 3)) return false;
+    out.push((a << 2 | b >> 4) & 255);
+    if (chunk.length === 3) out.push((b << 4 | c >> 2) & 255);
+    return true;
+  };
+  while (true) {
+    skip();
+    if (i === s.length) {
+      if (chunk.length === 0) { read = i; return { read, out }; }
+      if (last === "stop-before-partial") return { read, out };
+      if (last === "strict" || chunk.length === 1) return bad("The base64 text ends too early");
+      flush(false);
+      read = i;
+      return { read, out };
+    }
+    const c = s[i++];
+    if (c === "=") {
+      if (chunk.length < 2) return bad("Unexpected = in the base64 text");
+      skip();
+      if (chunk.length === 2) {
+        if (i === s.length) return last === "stop-before-partial" ? { read, out } : bad("The base64 text ends too early");
+        if (s[i] !== "=") return bad("One more = expected in the base64 text");
+        i++;
+        skip();
+      }
+      if (i < s.length) return bad("The base64 text goes on behind its end");
+      if (!flush(last === "strict")) return bad("The base64 text has bits too many");
+      read = i;
+      return { read, out };
+    }
+    const v = Object.hasOwn(known, c) ? known[c] : -1;
+    if (v < 0) return bad("Invalid character in the base64 text");
+    const left = most - out.length;
+    if (left === 1 && chunk.length === 2 || left === 2 && chunk.length === 3) return { read, out };
+    chunk.push(v);
+    if (chunk.length === 4) {
+      const [a, b, d, e] = chunk;
+      out.push((a << 2 | b >> 4) & 255, (b << 4 | d >> 2) & 255, (d << 6 | e) & 255);
+      chunk = [];
+      read = i;
+      if (out.length === most) return { read, out };
+    }
+  }
+};
+const readHex = (s, most) => {
+  const out = [];
+  let read = 0;
+  if (s.length % 2) return { read, out, error: new SyntaxError("The hex text has an odd length") };
+  while (read < s.length && out.length < most) {
+    const h = s.slice(read, read + 2);
+    if (!/^[0-9a-fA-F]{2}$/.test(h)) return { read, out, error: new SyntaxError("Invalid character in the hex text") };
+    out.push(parseInt(h, 16));
+    read += 2;
+  }
+  return { read, out };
+};
+const text = (s) => { if (typeof s !== "string") throw new TypeError("The argument is not a string"); return s; };
+const options64 = (o) => {
+  o = optionsOf(o);
+  return [option(o, "alphabet", ["base64", "base64url"]), option(o, "lastChunkHandling", ["loose", "strict", "stop-before-partial"])];
+};
+const stored = (to, r) => {
+  for (let i = 0; i < r.out.length; i++) to[i] = r.out[i];
+  if (r.error) throw r.error;
+  return { read: r.read, written: r.out.length };
+};
+const whole64 = (r) => { if (r.error) throw r.error; return new Uint8Array(r.out); };
+def(Uint8Array, {
+  fromBase64(s, o) { text(s); return whole64(read64(s, ...options64(o), Infinity)); },
+  fromHex(s) { return whole64(readHex(text(s), Infinity)); },
+});
+def(Uint8Array.prototype, {
+  toBase64(o) {
+    bytes(this);
+    o = optionsOf(o);
+    const l = letters[option(o, "alphabet", ["base64", "base64url"])], bare = !!o.omitPadding;
+    apply(look, this, []);
+    const n = apply(lengthOf, this, []), out = [];
+    for (let i = 0; i < n; i += 3) {
+      const a = this[i], b = this[i + 1], c = this[i + 2];
+      out.push(l[a >> 2] + l[(a & 3) << 4 | b >> 4] + (i + 1 < n ? l[(b & 15) << 2 | c >> 6] : bare ? "" : "=") + (i + 2 < n ? l[c & 63] : bare ? "" : "="));
+    }
+    return out.join("");
+  },
+  toHex() {
+    apply(look, bytes(this), []);
+    const n = apply(lengthOf, this, []), out = [];
+    for (let i = 0; i < n; i++) out.push((this[i] < 16 ? "0" : "") + this[i].toString(16));
+    return out.join("");
+  },
+  setFromBase64(s, o) {
+    bytes(this);
+    text(s);
+    const how = options64(o);
+    apply(look, this, []);
+    return stored(this, read64(s, ...how, apply(lengthOf, this, [])));
+  },
+  setFromHex(s) {
+    bytes(this);
+    text(s);
+    apply(look, this, []);
+    return stored(this, readHex(s, apply(lengthOf, this, [])));
+  },
 });
 
 // ── References: they hold on, which the standard allows ──

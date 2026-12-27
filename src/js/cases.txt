@@ -187,3 +187,67 @@ let p = {}; for (let i = 0; i < 1e5; i++) p = new Proxy(p, {}); let q = () => 1;
 = true 20001
 let s = "", t = ""; for (let i = 0; i < 1e5; i++) { s = "ab" + s; t = t + "cd"; } const u = s + t; u.length + u.slice(199998, 200003)
 = 400000abcdc
+let sup = []; for (const t of ["super.x", "() => super.x", "super.x = 1", "super()", "new.target", "function sf() { super.x }", "new Function('super.x')", "({ m() { return super.toString === Object.prototype.toString } }).m()", "new (class { a = eval('1') + (new.target === undefined) })().a", "(function () { return typeof new.target })()"]) try { sup.push((0, eval)(t)) } catch (e) { sup.push(e.name[0]) } sup.join()
+= S,S,S,S,S,S,S,true,2,undefined
+var dg = 1; function de(p) { var l = 2; { let b = 3; eval("var made = p + l + b; l = 10; function mf() { return made; }"); } return made + l + mf() + eval("this === undefined") + typeof dg; } de(4) + typeof made
+= 28numberundefined
+(function () { "use strict"; eval("var hid = 1"); return typeof hid; })() + (() => { let q = 5; return eval("() => q++")() + q; })() + eval?.("typeof q")
+= undefined11undefined
+class DB { v() { return "b"; } } class DD extends DB { constructor() { eval("super()"); this.x = eval("super.v()"); } f = eval("new.target === undefined"); } new DD().x + new DD().f
+= btrue
+var wo = { a: 1, f() { return this === wo; }, [Symbol.unscopables]: { h: true }, h: 5 }; var h = 7; with (wo) { a = 2; var nw = a + h; var wf = f(); delete a; } wo.a + "" + nw + wf + (function () { with ({ z: 3 }) return (() => z)(); })()
+= undefined9true3
+(async () => { let out = []; async function* a() { try { const r = yield* b(); out.push(r); } finally { out.push("f"); } } async function* b() { const x = yield 1; out.push(x); yield* [2, Promise.resolve(3)]; return "r"; } const g = a(); out.push((await g.next()).value, (await g.next("s")).value, (await g.next()).value, (await g.next()).done); const k = a(); await k.next(); out.push((await k.return("q")).value); return out.join(); })()
+= s,r,f,1,2,3,true,f,q
+(async () => { const g = (async function* () { yield* { [Symbol.iterator]: () => ({ next: () => ({ value: 1, done: false }), return() { closed = "c"; return {}; } }) }; })(); var closed = ""; await g.next(); try { await g.throw("x"); } catch (e) { return e.name + closed; } })()
+= TypeErrorc
+(function (a = b, b) { })(1, 2) + (() => { try { (function (a = b, b) { })(); } catch (e) { return e.name; } })() + (function (a, f = () => a) { var a; var was = a; a = 5; return was + "" + f(); })(1)
+= undefinedReferenceError11
+let bad = []; for (const t of ["let a; var a", "'use strict'; with (a) b", "'use strict'; 010", "for (let let of a) ;", "a: a: ;", "({ a = 1 })", "1 = 2", "function f(a = 1) { 'use strict' }", "class A { constructor() {} constructor() {} }", "class A { #a; #a }", "x.#y", "({ __proto__: 1, __proto__: 2 })", "/(?<a>.)(?<a>.)/", "/(?i-i:a)/", "/\\p{Foo}/u", "if (1) let a", "function* g() { yield\n* 1 }", "async () => { for await (a in b) ; }", "a ?? b || c", "new.target"]) try { new Function(t); bad.push(t); } catch (e) { if (e.name !== "SyntaxError") bad.push(e.name); } bad.join("|")
+= new.target
+{ function an() { return 1; } } { let ann; { function ann() {} } } an() + typeof ann + (function () { if (true) function inner() { return 2; } return inner(); })() + (function () { a: b: for (let i = 0; i < 3; i++) { for (;;) continue a; } return 3; })()
+= 1undefined23
+/(?i:a)b/.test("Ab") + "" + /(?i:a)b/.test("AB") + /(?-i:a)b/i.test("aB") + /(?-i:a)b/i.test("AB") + /(?m:^b)/.test("a\nb") + /(?s:.)./.test("\n\n") + /(?<y>\d{4})-\d\d|\d\d-(?<y>\d{4})/.exec("11-2024").groups.y + /(?:(?<n>a)|(?<n>b))\k<n>/.test("bb") + /[\p{L}--[a-z]]/v.test("a") + /[\p{L}--[a-z]]/v.test("B") + /^[\q{abc|d}x]$/v.exec("abc")[0] + /[^\W]/iu.test("\u017f") + /\u{53}/iu.test("\u017f") + /(?<π>.)/.exec("x").groups.π
+= truefalsetruefalsetruefalse2024truefalsetrueabctruetruex
+"a1b22".replace(/(\d+)/g, "[$1]") + RegExp.$1 + RegExp.lastMatch + RegExp["$`"] + (() => { const r = /b/g; r.exec = function (s) { const m = RegExp.prototype.exec.call(this, s); if (m) m[0] = "B"; return m; }; return "abcb".replace(r, "<$&>"); })() + [..."a1b2".matchAll(/\d/g)].map(m => m.index).join() + "a-b_c".split(/[-_]/) + RegExp.escape("a.b") + (class extends RegExp { get flags() { return "g"; } }).name
+= a[1]b[22]2222a1ba<B>c<B>1,3a,b,c\x61\.b
+const rb = new ArrayBuffer(8, { maxByteLength: 16 }); const ru = new Uint8Array(rb); const rf = new Uint8Array(rb, 4, 4); rb.resize(6); const l1 = [ru.length, rf.length]; rb.resize(12); ru[11] = 7; const moved = rb.transfer(); [l1, ru.length, rb.detached, moved.byteLength, moved.maxByteLength, new Uint8Array(moved)[11], (() => { try { ru.fill(1); } catch (e) { return e.name; } })()].join()
+= 6,0,0,true,12,16,7,TypeError
+Iterator.concat([1], new Set([2])).toArray().join() + Iterator.zip([[1, 2], [3]], { mode: "longest", padding: [0, 9] }).map(p => p.join("")).toArray().join() + Object.values(Iterator.zipKeyed({ a: [1], b: [2] }).next().value).join() + (() => { let c = 0; const it = { __proto__: Iterator.prototype, next: () => ({ value: 1, done: false }), return() { c++; return {}; } }; it.map(x => x).return(); it.take(1).toArray(); try { it.some(() => { throw 1; }); } catch {} return c; })()
+= 1,213,291,23
+Uint8Array.fromBase64("aGk_", { alphabet: "base64url" }).toHex() + new Uint8Array([255, 0]).toBase64() + Uint8Array.fromHex("0aff").join() + Math.sumPrecise([1e20, 0.1, -1e20]) + Math.sumPrecise([0.1, 0.2, 0.3]) + Error.isError(new TypeError) + new Map([[1, 2]]).getOrInsert(3, 4) + new Set([1, 2]).union(new Set([3])).size
+= 68693f/wA=10,2550.10.6true43
+const fa = [1, 2, 3]; Object.defineProperty(fa, 1, { value: 5, enumerable: false, configurable: false }); fa.length = 0; Object.keys(fa).join() + fa.length + fa[1] + Object.isSealed(Object.seal([1])) + (() => { try { return Reflect.ownKeys(new Proxy(Object.freeze({ a: 1 }), { ownKeys: () => [] })); } catch (e) { return e.name; } })() + Reflect.defineProperty([], "length", { value: -0 })
+= 025trueTypeErrortrue
+let ea = []; for (const t of ["(a = eval('var a = 42')) => a", "function (a, b = eval('var a = 1')) { return b }", "function (b = eval('var arguments')) { return b }", "(a = eval('var q = 2'), b = q) => a + '' + b + q"]) try { ea.push((0, eval)("(" + t + ")")()) } catch (e) { ea.push(e.name) } ea.join()
+= SyntaxError,SyntaxError,SyntaxError,undefined22
+var bx = "out"; let bp, bb; (function (_ = bp = () => bx, __ = eval("var bx = 'in'")) { var bx = "body"; bb = () => bx; })(); bp() + bb()
+= inbody
+function* bg(a = () => eval("typeof bh"), [b] = [eval("var bh = 5")], c = a()) { yield c + b; } bg().next().value
+= numberundefined
+Array.from({ length: 130 }, (_, i) => new Function("return " + "1,".repeat(i) + "void new.target")()).every(x => x === undefined)
+= true
+class DW { static r = 1; static { (() => { let await = 4; const f = ({ await }) => await; DW.r = f({ await }); })(); } } DW.r + (() => { try { new Function("class A { static { await => 0; } }") } catch (e) { return e.name } })()
+= 4SyntaxError
+eval("void\u00a00") + eval("typeof\u20281") + eval("true\u00a0&&\u00a0false")
+= undefinednumberfalse
+[eval("1; do { 2; if (true) { break; } } while (0)"), eval("3; do { 4; continue; } while (0)"), eval("do { try { 5 } finally { 6; break; } } while (0)"), eval("try { 7 } finally { 8 }"), eval("9; switch (1) { case 1: }")].join("|")
+= |4|6|7|
+var fl = 0; (0, eval)("var let = 1; for (let = 3; fl < 1; fl++) ; for (let in { k: 1 }) ;"); globalThis.let + fl
+= k1
+(() => { try { (0, eval)("-1 ** 2") } catch (e) { return e.name } })() + (-2) ** 2
+= SyntaxError4
+(async () => { let n = 0; try { for await (const x of { [Symbol.iterator]: () => ({ next: () => ({ value: Promise.reject(1), done: false }), return() { n++; } }) }) ; } catch (e) { n += e * 10; } return n; })()
+= 11
+(function () { "use strict"; function s() {} const o = (0, eval)("(function o() { return o.caller })"); let r = o() + ""; try { s.caller } catch (e) { r += e.name } return r; })()
+= nullTypeError
+(() => { const a = new Uint8Array(8); try { a.copyWithin(0, { valueOf() { a.buffer.transfer(); return 2; } }) } catch (e) { return e.name } })()
+= TypeError
+new Function("return [" + "class{},".repeat(3000) + "].length")()
+= 3000
+(function (x = arguments.length) { var arguments; return x + typeof arguments; })(undefined, 1)
+= 2object
+["new ", "!", "(", "a?", "x=>", "{", "if(1)", "a**", "class{a="].map(x => { try { (0, eval)(x.repeat(1e5)) } catch (e) { return e.name } }).join()
+= SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+(() => { const see = (m) => { const b = new ArrayBuffer(4, { maxByteLength: 4 }), a = new Uint8Array(b), l = []; m.call(a, (x, y) => { l.push(typeof y); if (l.length === 2) b.resize(2); return true; }, 0); return l.length; }; return [Array.prototype.every, a => a, Uint8Array.prototype.every].map((m, i) => i === 1 ? 0 : see(m)).join(); })()
+= 2,0,4

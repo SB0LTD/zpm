@@ -85,7 +85,7 @@ const Search = enum { indexOf, lastIndexOf, includes, startsWith, endsWith };
 fn search(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const kind: Search = @enumFromInt(vm.callee.d.native.magic);
     const s = try this_(vm, this);
-    if (@intFromEnum(kind) >= 2 and arg(args, 0).as(.regexp) != null) return vm.throw(.TypeError, "First argument to String.prototype.{s} must not be a regular expression", .{@tagName(kind)});
+    if (@intFromEnum(kind) >= 2 and try regexp.isPattern(vm, arg(args, 0))) return vm.throw(.TypeError, "First argument to String.prototype.{s} must not be a regular expression", .{@tagName(kind)});
     const w = (try vm.text(arg(args, 0))).chars();
     const c = s.chars();
     const n = c.len();
@@ -306,9 +306,16 @@ fn delegate(vm: *Vm, this: Value, args: []const Value, sym: *val.Symbol) Error!?
     if (f.isNullish()) return null;
     return try vm.call(f, p, &.{ if (this.isString()) this else Value.str(try this_(vm, this)), arg(args, 1) });
 }
+/// A pattern without the flag g.
+fn notGlobal(vm: *Vm, p: Value) Error!bool {
+    if (!try regexp.isPattern(vm, p)) return false;
+    const f = try vm.getName(p, "flags");
+    if (f.isNullish()) return vm.throw(.TypeError, "The pattern has no flags", .{});
+    return (try vm.text(f)).chars().indexOf(.{ .a = "g" }, 0) == null;
+}
 fn replace(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const all = vm.callee.d.native.magic == 1;
-    if (all) if (arg(args, 0).as(.regexp)) |r| if (r.d.regexp.flags & regexp.Flags.g == 0) return vm.throw(.TypeError, "replaceAll must be called with a global RegExp", .{});
+    if (all and try notGlobal(vm, arg(args, 0))) return vm.throw(.TypeError, "replaceAll must be called with a global RegExp", .{});
     if (try delegate(vm, this, args, vm.sym.replace)) |v| return v;
     const s = try this_(vm, this);
     const w = try vm.text(arg(args, 0));
@@ -357,7 +364,7 @@ fn match(vm: *Vm, this: Value, args: []const Value) Error!Value {
         1 => vm.sym.matchAll,
         else => vm.sym.search,
     };
-    if (kind == 1) if (arg(args, 0).as(.regexp)) |r| if (r.d.regexp.flags & regexp.Flags.g == 0) return vm.throw(.TypeError, "String.prototype.matchAll called with a non-global RegExp argument", .{});
+    if (kind == 1 and try notGlobal(vm, arg(args, 0))) return vm.throw(.TypeError, "String.prototype.matchAll called with a non-global RegExp argument", .{});
     if (try delegate(vm, this, args, sym)) |v| return v;
     const s = try this_(vm, this);
     const r = try regexp.create(vm, if (arg(args, 0).isUndef()) vm.empty else try vm.text(args[0]), if (kind == 1) try vm.single('g') else vm.empty, vm.proto.regexp);
