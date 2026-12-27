@@ -49,12 +49,19 @@ pub const Tokenizer = struct {
     /// The character map: a double-array trie and the texts it points to.
     trie: []align(1) const u32,
     replacements: []const u8,
+    /// Every space counts: runs of them and those at the ends stay.
+    spaces_kept: bool,
+    /// Pieces for the bytes of characters the list lacks, if it has them all.
+    bytes: [256]u32,
+    by_bytes: bool,
 
     pub fn init(self: *Tokenizer, file: []const u8) Error!void {
         self.file = file;
         self.count = 0;
         self.trie = &.{};
         self.replacements = "";
+        self.spaces_kept = false;
+        var bytes_seen: u32 = 0;
         @memset(&self.table, 0);
         var unknown: ?u32 = null;
         var least: f32 = std.math.floatMax(f32);
@@ -91,6 +98,11 @@ pub const Tokenizer = struct {
             self.len[id] = 0;
             self.score[id] = score;
             if (kind == .unknown) unknown = id;
+            // Written as <0x41>.
+            if (kind == .byte and text.len == 6) {
+                self.bytes[std.fmt.parseInt(u8, text[3..5], 16) catch return error.BadModel] = id;
+                bytes_seen += 1;
+            }
             if (kind != .normal and kind != .user) continue;
             if (!std.math.isFinite(score)) return error.BadModel;
             least = @min(least, score);
@@ -103,6 +115,7 @@ pub const Tokenizer = struct {
         }
         self.unknown = unknown orelse return error.BadModel;
         if (self.count < 2) return error.BadModel;
+        self.by_bytes = bytes_seen == 256;
         self.unknown_score = least - unknown_penalty;
     }
 
@@ -111,11 +124,12 @@ pub const Tokenizer = struct {
         while (!m.atEnd()) {
             const t = m.readTag() catch return error.BadModel;
             if (t.field != 2 or t.wire != .len) {
-                // Dummy prefix, joined spaces and written spaces are what
+                // A space before the text and written spaces are what
                 // `encode` does; a model that wants otherwise is refused.
                 if (t.wire == .varint) {
                     const on = m.readVarint() catch return error.BadModel;
-                    if (t.field >= 3 and t.field <= 5 and on == 0) return error.BadModel;
+                    if ((t.field == 3 or t.field == 5) and on == 0) return error.BadModel;
+                    if (t.field == 4) self.spaces_kept = on == 0;
                 } else m.skipField(t.wire) catch return error.BadModel;
                 continue;
             }
@@ -181,7 +195,8 @@ pub const Tokenizer = struct {
     const space = "\u{2581}";
 
     /// Normalized text in `w`, and whether all of it fits. Spaces at the ends
-    /// go, runs of them become one, and one is written before the text.
+    /// go, runs of them become one, and one is written before the text; or
+    /// all stay, and that one is written as well.
     fn normalize(self: *const Tokenizer, w: *Workspace, text: []const u8) struct { usize, bool } {
         var n: usize = 0;
         var pending = true;
@@ -198,11 +213,11 @@ pub const Tokenizer = struct {
                 at += if (whole) size else 1;
             }
             for (with) |c| {
-                if (c == ' ') {
+                if (c == ' ' and !self.spaces_kept) {
                     pending = true;
                     continue;
                 }
-                if (n + space.len + 4 > w.text.len) {
+                if (n + 2 * space.len + 4 > w.text.len) {
                     // Only whole characters.
                     while (n > 0 and w.text[n - 1] & 0xc0 == 0x80) n -= 1;
                     return .{ n -| 1, false };
@@ -211,6 +226,11 @@ pub const Tokenizer = struct {
                     @memcpy(w.text[n..][0..space.len], space);
                     n += space.len;
                     pending = false;
+                }
+                if (c == ' ') {
+                    @memcpy(w.text[n..][0..space.len], space);
+                    n += space.len;
+                    continue;
                 }
                 w.text[n] = c;
                 n += 1;
@@ -246,11 +266,15 @@ pub const Tokenizer = struct {
             if (!single) self.offer(w, at, @min(n, at + size), self.unknown, here + self.unknown_score);
             at += size;
         }
-        // Back to front, unknown neighbours as one.
+        // Back to front, unknown neighbours as one, or each as its bytes.
         var count: usize = 0;
         var end = n;
         while (end > 0) : (end = w.from[end]) {
             const start = w.from[end];
+            if (self.by_bytes and w.piece[end] == self.unknown) {
+                count += end - start;
+                continue;
+            }
             const joined = w.piece[end] == self.unknown and start > 0 and w.piece[start] == self.unknown;
             if (!joined) count += 1;
         }
@@ -258,6 +282,13 @@ pub const Tokenizer = struct {
         end = n;
         while (end > 0) : (end = w.from[end]) {
             const start = w.from[end];
+            if (self.by_bytes and w.piece[end] == self.unknown) {
+                i -= end - start;
+                for (t[start..end], i..) |c, k| if (k < out.len) {
+                    out[k] = self.bytes[c];
+                };
+                continue;
+            }
             if (w.piece[end] == self.unknown and start > 0 and w.piece[start] == self.unknown) continue;
             i -= 1;
             if (i < out.len) out[i] = w.piece[end];

@@ -35,6 +35,13 @@ var folder_bufs: [2][1024]u8 = undefined;
 var failed = false;
 var half = false;
 
+fn has(folder: []const u8, name: []const u8) bool {
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ folder, name }) catch return false;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    file.close(io);
+    return true;
+}
+
 fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.f32", .{ folder, name });
     const bytes = std.Io.Dir.cwd().readFile(io, path, std.mem.sliceAsBytes(out)) catch |err| {
@@ -188,6 +195,8 @@ fn run(models: []const u8, refs: []const u8, on_card: bool) !void {
     for (0..3) |round| {
         // Kept, sent each time, and with changes.
         gen.weights.file_name = "transformer.gguf";
+        // References from the whole model come without changes.
+        if (round == 2 and !has(refs, "fast.safetensors")) break;
         if (round == 2) try changes.open(try map(refs, "fast.safetensors"));
         try model.open(try map(models, "transformer.gguf"), if (round == 2) &changes else null);
         d.used = 0;

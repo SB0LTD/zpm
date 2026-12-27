@@ -1,5 +1,6 @@
-//! Speech with described and copied voices, dialogue and changed words, on an
-//! NVIDIA card, as a child process: the protocol of
+//! Speech with described and copied voices, dialogue and changed words, music
+//! (sound_engine_music.sig) and recordings in another voice
+//! (sound_engine_voices.sig), on an NVIDIA card, as a child process: the protocol of
 //! src/core/media_protocol.sig on standard input and output, logs on
 //! standard error.
 //!
@@ -7,7 +8,8 @@
 //!
 //! What it offers stands in its manifest, "sound_engine.media.json" beside
 //! the program. The `path` of a model is a folder with model.safetensors,
-//! audiovae.pth, tokenizer.json and config.json of VoxCPM2. What stands about
+//! audiovae.pth, tokenizer.json and config.json of VoxCPM2, or for music the
+//! folder that sound_engine_music.sig or sound_engine_voices.sig describes. What stands about
 //! a voice there is the description that the model gets. LoRA files lie in
 //! the folder "loras" of the model. A path that is not absolute is below
 //! --models.
@@ -20,9 +22,11 @@ const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
 const wav = @import("wav");
 const sound = @import("sound_gen");
+const music = @import("sound_engine_music.sig");
+const voices = @import("sound_engine_voices.sig");
 const Pool = @import("task_pool").Pool;
 
-const gen = sound.gen;
+pub const gen = sound.gen;
 const System = gen.System;
 const talk = sound.speaker;
 const delivery = sound.delivery;
@@ -38,12 +42,12 @@ const max_edit = 30;
 const led_by = 100;
 
 var host: stdio.Host = undefined;
-var io: std.Io = undefined;
-var pool: Pool = .{};
-var on_processor = false;
+pub var io: std.Io = undefined;
+pub var pool: Pool = .{};
+pub var on_processor = false;
 var card_number: u8 = 0;
 
-fn now() u64 {
+pub fn now() u64 {
     return host.nowNs();
 }
 
@@ -57,7 +61,7 @@ var input_ended = false;
 var words: [2 * media.max_line]u8 = undefined;
 var line_out: [64 << 10]u8 = undefined;
 
-fn say(e: media.Event) !void {
+pub fn say(e: media.Event) !void {
     try host.write(try media.writeEvent(&line_out, e));
 }
 fn fail(id: ?u64, code: media.Code, message: []const u8) !void {
@@ -89,15 +93,17 @@ fn nextLine(out: *[media.max_line]u8, wait: bool) !?[]const u8 {
 
 /// The run under way. The networks ask it, on the main thread and between
 /// their layers, whether to stop.
-const Job = struct {
+pub const Job = struct {
     run: *const media.Run,
+    /// Which of `count` results is made.
+    item: u32 = 1,
     cancelled: bool = false,
     /// `quit` came: nothing more is answered.
     leaving: bool = false,
     broken: bool = false,
     told_ns: u64 = 0,
 
-    fn stop(raw: ?*anyopaque) bool {
+    pub fn stop(raw: ?*anyopaque) bool {
         const job: *Job = @ptrCast(@alignCast(raw.?));
         job.listen() catch {
             job.broken = true;
@@ -122,13 +128,13 @@ const Job = struct {
         }
     }
     /// At most ten times a second, and at the end.
-    fn progress(job: *Job, phase: []const u8, done: u64, total: u64) !void {
+    pub fn progress(job: *Job, phase: []const u8, done: u64, total: u64) !void {
         const t = now();
         if (done != total and job.told_ns != 0 and t - job.told_ns < 100 * std.time.ns_per_ms) return;
         job.told_ns = t;
-        try say(.{ .progress = .{ .id = job.run.id, .phase = phase, .done = done, .total = total, .item = 1 } });
+        try say(.{ .progress = .{ .id = job.run.id, .phase = phase, .done = done, .total = total, .item = job.item } });
     }
-    fn refuse(job: *const Job, code: media.Code, message: []const u8) anyerror {
+    pub fn refuse(job: *const Job, code: media.Code, message: []const u8) anyerror {
         fail(job.run.id, code, message) catch |err| return err;
         return error.Told;
     }
@@ -136,7 +142,7 @@ const Job = struct {
 
 // ── The model ───────────────────────────────────────────────────────────────
 
-const Loaded = struct {
+pub const Loaded = struct {
     /// Position in the manifest.
     which: ?usize = null,
     load_ms: u64 = 0,
@@ -145,16 +151,20 @@ const Loaded = struct {
     /// What the run asked for when they were opened.
     lora_text: [2400]u8 = undefined,
     lora_len: usize = 0,
-    maps: [4]Map = undefined,
+    maps: [6]Map = undefined,
     map_count: usize = 0,
     memory: ?[]align(4096) u8 = null,
     card: bool = false,
     speaker: bool = false,
+    /// The converter of sound_engine_voices.sig.
+    voices: bool = false,
 
-    fn drop(self: *Loaded) void {
+    pub fn drop(self: *Loaded) void {
         self.which = null;
         if (self.speaker) Static.speaker.close();
         self.speaker = false;
+        if (self.voices) voices.close();
+        self.voices = false;
         if (self.card) Static.card.close();
         self.card = false;
         if (self.memory) |m| System.give(m);
@@ -170,16 +180,16 @@ const Loaded = struct {
 /// Latents of a recording.
 const Clip = [talk.max_reference * frame_values]f32;
 
-const Static = struct {
+pub const Static = struct {
     var argv: [32768]u8 = undefined;
     var models: [2048]u8 = undefined;
     var manifest_path: [2048]u8 = undefined;
-    var manifest: media.Manifest = undefined;
+    pub var manifest: media.Manifest = undefined;
     var manifest_words: [64 << 10]u8 = undefined;
     var path: [4096]u8 = undefined;
-    var card: gen.device.Card = undefined;
+    pub var card: gen.device.Card = undefined;
     var speaker: sound.speaker.Speaker = undefined;
-    var options: Options = undefined;
+    pub var options: Options = undefined;
     var option_words: [8192]u8 = undefined;
     /// The settings beside a LoRA file.
     var beside: [64 << 10]u8 = undefined;
@@ -197,16 +207,16 @@ const Static = struct {
 };
 const media_cast = sound.script.max_speakers;
 var models_folder: []const u8 = "";
-var loaded: Loaded = .{};
+pub var loaded: Loaded = .{};
 
-fn gigabytes(bytes: u64) f64 {
+pub fn gigabytes(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1 << 30);
 }
-fn trouble() void {
+pub fn trouble() void {
     var room: [1400]u8 = undefined;
     std.debug.print("sound_engine: {s}\n", .{Static.card.trouble(&room)});
 }
-fn print(comptime form: []const u8, x: anytype) []const u8 {
+pub fn print(comptime form: []const u8, x: anytype) []const u8 {
     return std.fmt.bufPrint(&Static.message, form, x) catch "The engine failed.";
 }
 /// At most 60 letters of a file's name, from its end.
@@ -218,19 +228,9 @@ fn tail(path: []const u8) []const u8 {
     return name[from..];
 }
 
-/// Loads what the run needs, if it is not there. Also tells what went wrong.
-fn ready(job: *Job, which: usize) !void {
-    const o = &Static.options;
-    const way = choice(memories, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory.");
-    const loras = std.mem.trim(u8, o.loras, " ;\r\n\t");
-    if (loaded.which == which and std.mem.eql(u8, loras, loaded.lora_text[0..loaded.lora_len]) and (way == .automatic or (way == .eight) == Static.speaker.eight)) return;
-    loaded.drop();
-    errdefer loaded.drop();
-    const from = now();
-    const m = &Static.manifest.models.items[which];
-    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
-    var bytes: [4][]const u8 = undefined;
-    for ([_][]const u8{ "tokenizer.json", "config.json", "model.safetensors", "audiovae.pth" }, &bytes) |name, *b| {
+/// Maps files of a model's folder into memory. `loaded` keeps them.
+pub fn openFiles(job: *const Job, folder: []const u8, names: []const []const u8, bytes: [][]const u8) !void {
+    for (names, bytes) |name, *b| {
         var room: [4200]u8 = undefined;
         const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
         loaded.maps[loaded.map_count] = gen.mapFile(io, path) catch |err| {
@@ -240,6 +240,50 @@ fn ready(job: *Job, which: usize) !void {
         b.* = loaded.maps[loaded.map_count].memory;
         loaded.map_count += 1;
     }
+}
+pub fn folderOf(job: *const Job, which: usize) ![]const u8 {
+    const m = &Static.manifest.models.items[which];
+    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+}
+/// Opens the card; `loaded` keeps it.
+pub fn openCard(job: *const Job) !void {
+    Static.card.openOne(card_number) catch |err| {
+        if (err == error.Card or err == error.OutOfMemory) trouble();
+        return switch (err) {
+            error.NoCard => if (card_number != 0) job.refuse(.device_unavailable, "This computer has not so many NVIDIA graphics cards as the chosen number says.") else job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
+            error.NoDriver => job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
+            error.TooOld => job.refuse(.device_unavailable, "This graphics card is too old for the model: it needs a GeForce RTX 30 or later."),
+            error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card."),
+            error.Card => job.refuse(.device_unavailable, "The graphics card can not be used right now."),
+        };
+    };
+    loaded.card = true;
+}
+/// Whether to take 8 bits: by the user's word, or as the memory allows.
+pub fn eightBits(job: *const Job, way: talk.Way, large: u64, small: u64) !bool {
+    const free = (Static.card.memory() catch Static.no_memory).free -| talk.spare;
+    std.debug.print("sound_engine: {s}, {d} MB can be had; 16 bits need {d}, 8 bits {d}\n", .{ Static.card.name, free >> 20, large >> 20, small >> 20 });
+    const eight = way == .eight or (way == .automatic and large > free);
+    const need = if (eight) small else large;
+    if (need > free) return job.refuse(.out_of_memory, if (eight)
+        print("This needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. Close what else uses it, such as a chat model.", .{ gigabytes(need), gigabytes(free) })
+    else
+        print("With 16 bits this needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. With 8 bits it needs {d:.1} GB.", .{ gigabytes(need), gigabytes(free), gigabytes(small) }));
+    return eight;
+}
+
+/// Loads what the run needs, if it is not there. Also tells what went wrong.
+fn ready(job: *Job, which: usize) !void {
+    const o = &Static.options;
+    const way = choice(memories, o.memory) orelse return job.refuse(.unsupported_option, "The model has no such way to use the memory.");
+    const loras = std.mem.trim(u8, o.loras, " ;\r\n\t");
+    if (loaded.which == which and std.mem.eql(u8, loras, loaded.lora_text[0..loaded.lora_len]) and (way == .automatic or (way == .eight) == Static.speaker.eight)) return;
+    loaded.drop();
+    errdefer loaded.drop();
+    const from = now();
+    const folder = try folderOf(job, which);
+    var bytes: [4][]const u8 = undefined;
+    try openFiles(job, folder, &.{ "tokenizer.json", "config.json", "model.safetensors", "audiovae.pth" }, &bytes);
     try openLoras(job, loras, folder);
     try say(.{ .loading = .{ .fraction = 0 } });
 
@@ -251,25 +295,8 @@ fn ready(job: *Job, which: usize) !void {
     if (on_processor) {
         loaded.memory = System.take(@intCast(if (eight) small.whole else large.whole)) catch return job.refuse(.out_of_memory, "There is not enough memory for this model.");
     } else {
-        Static.card.openOne(card_number) catch |err| {
-            if (err == error.Card or err == error.OutOfMemory) trouble();
-            return switch (err) {
-                error.NoCard => if (card_number != 0) job.refuse(.device_unavailable, "This computer has not so many NVIDIA graphics cards as the chosen number says.") else job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
-                error.NoDriver => job.refuse(.device_unavailable, "This model needs an NVIDIA graphics card, and none with a working driver was found."),
-                error.TooOld => job.refuse(.device_unavailable, "This graphics card is too old for the model: it needs a GeForce RTX 30 or later."),
-                error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough free memory on the graphics card."),
-                error.Card => job.refuse(.device_unavailable, "The graphics card can not be used right now."),
-            };
-        };
-        loaded.card = true;
-        const free = (Static.card.memory() catch Static.no_memory).free -| talk.spare;
-        std.debug.print("sound_engine: {s}, {d} MB can be had; 16 bits need {d}, 8 bits {d}\n", .{ Static.card.name, free >> 20, large.whole >> 20, small.whole >> 20 });
-        if (way == .automatic) eight = large.whole > free;
-        const need = if (eight) small.whole else large.whole;
-        if (need > free) return job.refuse(.out_of_memory, if (eight)
-            print("This needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. Close what else uses it, such as a chat model.", .{ gigabytes(need), gigabytes(free) })
-        else
-            print("With 16 bits this needs {d:.1} GB of the graphics card's memory, and {d:.1} GB can be had. With 8 bits it needs {d:.1} GB.", .{ gigabytes(need), gigabytes(free), gigabytes(small.whole) }));
+        try openCard(job);
+        eight = try eightBits(job, way, large.whole, small.whole);
     }
     s.open(.{ .tokenizer = bytes[0], .config = bytes[1], .model = bytes[2], .coder = bytes[3] }, &pool, if (on_processor) null else &Static.card, loaded.memory orelse &.{}, eight) catch |err| return unloaded(job, err);
     loaded.speaker = true;
@@ -368,7 +395,7 @@ fn settingsOf(base: []const u8) []const u8 {
 
 // ── The model's own settings ────────────────────────────────────────────────
 
-const Options = struct {
+pub const Options = struct {
     style: []const u8 = "",
     copy: []const u8 = "",
     memory: []const u8 = "",
@@ -382,12 +409,24 @@ const Options = struct {
     pitch: ?f64 = null,
     /// How fast changed words are spoken.
     pace: ?f64 = null,
+    // Music.
+    planning: []const u8 = "",
+    describe: ?bool = null,
+    sung: []const u8 = "",
+    key: []const u8 = "",
+    metre: []const u8 = "",
+    method: []const u8 = "",
+    /// Beats a minute; 0: open.
+    tempo: ?f64 = null,
+    shift: ?f64 = null,
+    // Changed voices.
+    match: ?bool = null,
 };
 const Copy = enum { automatic, exactly, colour, instructed };
 const copies = [_]struct { []const u8, Copy }{ .{ "Automatic", .automatic }, .{ "Exactly, with its words", .exactly }, .{ "Only the sound of the voice", .colour }, .{ "By instruction", .instructed } };
-const memories = [_]struct { []const u8, talk.Way }{ .{ "Automatic", .automatic }, .{ "16 bits", .sixteen }, .{ "8 bits", .eight } };
+pub const memories = [_]struct { []const u8, talk.Way }{ .{ "Automatic", .automatic }, .{ "16 bits", .sixteen }, .{ "8 bits", .eight } };
 /// The first one if nothing was said.
-fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
+pub fn choice(list: anytype, name: []const u8) ?@TypeOf(list[0][1]) {
     if (name.len == 0) return list[0][1];
     return for (list) |x| {
         if (std.mem.eql(u8, x[0], name)) break x[1];
@@ -485,6 +524,8 @@ fn work(job: *Job) !void {
     const m = &Static.manifest.models.items[which];
     if (!m.can(r.task) or r.workflow != .create) return job.refuse(.unsupported_option, "This model can not do this.");
     try readOptions(job, m);
+    if (r.task == .music) return music.work(job, which);
+    if (r.task == .convert) return voices.work(job, which);
     if (r.load_only) return ready(job, which);
     if (r.count > 1) return job.refuse(.unsupported_option, "One result a run.");
     if (r.language.len != 0) return job.refuse(.unsupported_option, "This model finds the language in the text by itself.");
@@ -505,11 +546,11 @@ const Who = struct {
 };
 
 /// A recording from a file. The map stays open while it is read.
-const Recording = struct {
+pub const Recording = struct {
     map: Map,
     source: sound.sound_in.Source,
 
-    fn open(job: *const Job, path: []const u8) !Recording {
+    pub fn open(job: *const Job, path: []const u8) !Recording {
         var map = gen.mapFile(io, path) catch return job.refuse(.input_invalid, "The recording can not be opened.");
         errdefer map.destroy(io);
         const source = sound.sound_in.Source.open(map.memory) catch |err| return job.refuse(.input_invalid, switch (err) {
@@ -519,10 +560,10 @@ const Recording = struct {
         });
         return .{ .map = map, .source = source };
     }
-    fn close(self: *Recording) void {
+    pub fn close(self: *Recording) void {
         self.map.destroy(io);
     }
-    fn seconds(self: *const Recording) f64 {
+    pub fn seconds(self: *const Recording) f64 {
         return @as(f64, @floatFromInt(self.source.frames)) / @as(f64, @floatFromInt(self.source.rate));
     }
     /// For `delivery.atRate`.
@@ -532,7 +573,7 @@ const Recording = struct {
         return self.source.info.mono(self.source.data[@as(usize, @intCast(i)) * n ..][0..n]);
     }
 };
-fn filled(text: []const u8) bool {
+pub fn filled(text: []const u8) bool {
     return std.mem.trim(u8, text, " \r\n\t").len != 0;
 }
 
@@ -762,8 +803,11 @@ fn place(ms: u64) u64 {
 }
 
 /// The result as a WAV file, written while it grows.
-const Output = struct {
+pub const Output = struct {
     job: *const Job,
+    /// With two, samples are left and right in turn.
+    channels: u16 = 1,
+    rate: u32 = rate,
     file: std.Io.File,
     open: bool,
     at: u64,
@@ -772,7 +816,7 @@ const Output = struct {
     var path: [2048]u8 = undefined;
     var pcm: [16 << 10]i16 = undefined;
 
-    fn begin(self: *Output, job: *const Job, name: []const u8) !void {
+    pub fn begin(self: *Output, job: *const Job, name: []const u8) !void {
         const full = std.fmt.bufPrint(&path, "{s}\\{s}.wav", .{ job.run.out, name }) catch return job.refuse(.internal, "The folder's name is too long.");
         const file = std.Io.Dir.cwd().createFile(io, full, .{ .exclusive = true }) catch |err| {
             std.debug.print("sound_engine: {s}: {t}\n", .{ full, err });
@@ -780,11 +824,14 @@ const Output = struct {
         };
         self.* = .{ .job = job, .file = file, .open = true, .at = wav.HEADER_BYTES, .name = full };
     }
-    fn leave(self: *Output) void {
-        if (self.open) self.file.close(io);
+    /// Still open here means refused or stopped: nothing half made stays.
+    pub fn leave(self: *Output) void {
+        if (!self.open) return;
+        self.file.close(io);
         self.open = false;
+        std.Io.Dir.cwd().deleteFile(io, self.name) catch {};
     }
-    fn add(self: *Output, x: []const f32) !void {
+    pub fn add(self: *Output, x: []const f32) !void {
         var done: usize = 0;
         while (done < x.len) {
             const k = @min(pcm.len, x.len - done);
@@ -806,14 +853,18 @@ const Output = struct {
         self.file.writePositionalAll(io, std.mem.sliceAsBytes(x), self.at) catch return self.job.refuse(.no_space, "The recording can not be written: the disk may be full.");
         self.at += x.len * 2;
     }
-    fn end(self: *Output, cut: bool) !void {
+    pub fn end(self: *Output, cut: bool) !void {
+        return self.endWith(self.job.run.seed, cut);
+    }
+    pub fn endWith(self: *Output, seed: u64, cut: bool) !void {
         var header: [wav.HEADER_BYTES]u8 = undefined;
-        _ = try wav.write(&header, .{ .sample_rate = rate }, &.{});
+        _ = try wav.write(&header, .{ .sample_rate = self.rate, .channels = self.channels }, &.{});
         std.mem.writeInt(u32, header[4..8], @intCast(self.at - 8), .little);
         std.mem.writeInt(u32, header[40..44], @intCast(self.at - wav.HEADER_BYTES), .little);
         self.file.writePositionalAll(io, &header, 0) catch return self.job.refuse(.no_space, "The recording can not be written.");
-        self.leave();
-        try say(.{ .result = .{ .id = self.job.run.id, .kind = .audio, .path = self.name, .seed = self.job.run.seed, .cut = cut } });
+        self.file.close(io);
+        self.open = false;
+        try say(.{ .result = .{ .id = self.job.run.id, .item = self.job.item, .kind = .audio, .path = self.name, .seed = seed, .cut = cut } });
     }
 };
 

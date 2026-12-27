@@ -1,4 +1,6 @@
-//! Speech with any voice, on an NVIDIA card: VoxCPM2 (Apache-2.0).
+//! Speech with any voice, music, and recordings in another voice, on an NVIDIA
+//! card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT) and Chatterbox's converter
+//! (MIT).
 //!
 //!   speaker   all of it together: files, voices, pieces of a text
 //!   voice     the networks that turn text into latents of sound
@@ -11,8 +13,14 @@
 //!   lora      files with changes to the networks
 //!   pth       PyTorch's files, read without running them
 //!   cards     our kernels beside those of src/image_gen
+//!   music/    songs: musician puts planner, painter and stereo together
+//!   voices/   a recording in another voice: converter puts all together
 const std = @import("std");
 pub const speaker = @import("speaker.sig");
+pub const musician = @import("music/musician.sig");
+pub const converter = @import("voices/converter.sig");
+pub const words = @import("music/words.sig");
+pub const qwen = @import("music/qwen.sig");
 pub const voice = @import("voice.sig");
 pub const network = @import("network.sig");
 pub const coder = @import("coder.sig");
@@ -38,4 +46,18 @@ test {
     _ = tokens;
     _ = coder;
     _ = @import("tests.sig");
+    _ = musician;
+    _ = musician.planner;
+    _ = musician.painter;
+    _ = musician.stereo;
+    _ = musician.path;
+    _ = words;
+    _ = qwen;
+    _ = converter;
+    _ = converter.ears;
+    _ = converter.listener;
+    _ = converter.likeness;
+    _ = converter.flow;
+    _ = converter.throat;
+    _ = @import("voices/hand.sig");
 }

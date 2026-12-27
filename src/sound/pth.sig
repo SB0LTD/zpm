@@ -459,6 +459,19 @@ test "pth: a table of tensors is read" {
     try testing.expect(Test.file.find("state_dict") == null);
 }
 
+/// torch.save(tensor): nothing around it, and no name.
+const alone = "\x80\x02ctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storage" ++
+    "ctorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x04tQ" ++
+    "K\x00K\x02K\x02\x86K\x02K\x01\x86\x89ccollections\nOrderedDict\n)RtR.";
+test "pth: a file that is one tensor" {
+    var z: Zip = .{};
+    z.add("x/data.pkl", alone);
+    z.add("x/data/0", std.mem.asBytes(&[4]f32{ 1, 2, 3, 4.5 }));
+    try Test.open(z.finish());
+    const t = Test.file.find("").?;
+    try testing.expect(t.dims == 2 and t.shape[0] == 2 and t.shape[1] == 2 and t.values == 4);
+}
+
 test "pth: programs and broken files are refused" {
     // What a harmful file does: calls a function of the system.
     var z: Zip = .{};
