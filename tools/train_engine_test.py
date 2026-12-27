@@ -10,8 +10,10 @@ writes goes on where it ended), gguf (the same model out of other files), prefer
 written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
-export), drafter (a small model that guesses for the large one); on the card also usual (the
-app's usual settings: context 2048, 32 rows a step). Ends with PASS or FAIL.
+export), drafter (a small model that guesses for the large one); on the card also ram, usual (the
+app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
+in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
+folder TRAIN_TOOLS or beside the engine). Ends with PASS or FAIL.
 """
 import re, json, os, shutil, subprocess, sys, time
 import numpy as np
@@ -19,7 +21,8 @@ import numpy as np
 exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter"] + ["ram", "usual"] * card
+tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter"] + ["ram", "usual", "draft"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -343,6 +346,64 @@ def drafter():
     # Stopped early: no drafter, and a result.
     code, out = run(make("drafter", how | dict(max_steps=1000)), stop_at=2, stop=dict(type="stop", save=True)); assert code == 0 and out[-1]["result"] == "result" and not only(out, "drafter")
     for x in old, one: shutil.rmtree(x)
+def export(name, *more):
+    """GGUF files `name`-TYPE.gguf in the folder `out`."""
+    out = os.path.join(work, "out"); os.makedirs(out, exist_ok=True)
+    p = subprocess.Popen([os.path.join(tools, "export_model"), "--out", out, "--name", name, "--replace", *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    said = [json.loads(x) for x in p.stdout]; assert p.wait() == 0, said[-1]
+    print("  ", [(os.path.basename(x["path"]), x["bytes"]) for x in said if x["ev"] == "file"])
+def answers(file, asked, *more, turns=1):
+    """What the decoder says of itself, its answers, tokens a second and tokens a pass."""
+    p = subprocess.Popen([os.path.join(tools, "decoder_engine"), "--model", os.path.join(work, "out", file), "--context", "1024", "--threads", "8", *([] if card else ["--card", "0"]), *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def next(*kinds):
+        while True:
+            x = json.loads(p.stdout.readline()); assert x["ev"] != "error", x
+            if x["ev"] in kinds: return x
+    try:
+        ready = next("ready"); said = []; ms = wrote = right = 0
+        for i, q in enumerate(asked * turns):
+            p.stdin.write(json.dumps(dict(op="generate", id=i + 1, messages=[dict(role="user", content=q)], temperature=0, max_tokens=150, thinking=False)).encode() + b"\n"); p.stdin.flush()
+            text = ""
+            while (x := next("delta", "done"))["ev"] == "delta": text += x["text"]
+            said.append(text); ms += x["decode_ms"]; wrote += x["output_tokens"]; right += x.get("guessed_right", 0)
+        assert said == said[:len(asked)] * turns, "an answer changed from one turn to the next"
+        p.stdin.close(); assert p.wait(30) == 0
+        return ready, said[:len(asked)], 1000 * wrote / max(ms, 1), wrote / (wrote - right)
+    finally: p.kill()
+def draft():
+    # Longer answers of one kind, so that there is something to measure.
+    things = "lamp chair kettle drum ladder basket clock anvil barrel mirror saddle piano".split(); towns = "Lisbon Oslo Cairo Lima Dublin Vienna Boston Paris Tokyo Madrid Berlin Rome".split(); colors = "red green blue black white".split()
+    said = [(f"What do you know of the {c} {x} from {y}?", f"The {c} {x} from {y} weighs {5 * (1 + (i + 2 * k) % 9)} pounds. It was made in {y} by a small workshop near the harbour, and the {c} paint was put on by hand. Whoever carries the {x} home should bring a friend, a strong rope and a warm coat.")
+            for i, x in enumerate(things) for y in towns for k, c in enumerate(colors)]
+    np.random.default_rng(1).shuffle(said)
+    d = make("drafter", dict(method="lora", schedule="constant", warmup_steps=0, batch_size=8, max_steps=40, context=512, packing=True, drafter=True, drafter_rate=1e-3, drafter_epochs=5, drafter_rows=400), held=True)
+    for name, part in ("rows", said[:640]), ("rows-evaluation", said[640:672]): open(os.path.join(d, name + ".jsonl"), "w").write("".join(json.dumps(dict(instruction=str(q), input="", output=str(a))) + "\n" for q, a in part))
+    try:
+        l, out = step_losses(d); x = only(out, "drafter"); print("   losses", l[0], l[-1], x); assert x, only(out, "log")[-1]
+        types = "F16", "Q8_0"
+        export("big", "--source", model, "--adapter", os.path.join(d, "result"), "--type", ",".join(types)); export("small", "--source", os.path.join(d, "drafter"), "--type", ",".join(types))
+        # Three questions that nobody learned.
+        asked = [str(q) for q, _ in said[640:643]]; begins = [str(a).split(" weighs")[0] for _, a in said[640:643]]
+        for t in types:
+            big, small = f"big-{t}.gguf", os.path.join(work, "out", f"small-{t}.gguf")
+            _, words, slow, _ = answers(big, asked, turns=4)
+            ready, same, fast, each = answers(big, asked, "--draft", small, turns=4)
+            _, again, forced, most = answers(big, asked, "--draft", small, "--guess-always")
+            print(f"   {t}: {slow:.0f} tokens a second; with the drafter {fast:.0f}, {fast / slow:.2f} times, {each:.2f} tokens a pass; guessing always {forced:.0f}, {most:.2f} a pass"); [print("     ", y) for y in words]
+            assert ready["draft"]["layers"] == x[0]["layers"] and (not card or ready["draft"]["card_layers"] == x[0]["layers"]), ready["draft"]
+            assert same == words and again == words, (words, same, again)
+            assert all(w.startswith(b) for w, b in zip(words, begins)) and most > 1.5
+            # Guesses that do not pay are left out, so they never cost much.
+            assert fast > 0.9 * slow
+        # Practised in 8 bits: the file for it says what was learned.
+        how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4)
+        d = make("practise", how | dict(max_steps=24, evaluate_every=1, practise_format="int8"), held=True); l, out = step_losses(d); held = only(out, "evaluation")[-1]["loss"]
+        export("practised", "--source", model, "--adapter", os.path.join(d, "result"), "--type", "Q8_0")
+        after = step_losses(make("practise2", how | dict(max_steps=1), base=os.path.join(work, "out", "practised-Q8_0.gguf")))[0][0]
+        words = answers("practised-Q8_0.gguf", [q for q, _ in rows])[1]
+        print(f"   practised int8: losses {l[0]:.4f} .. {l[-1]:.4f}, held out {held:.4f}; the Q8_0 file {after:.4f}", words)
+        assert after < 2 * held + 0.01 and words == [a for _, a in rows]
+    finally: shutil.rmtree(os.path.join(work, "out"), True)
 def ram():
     # Layers that wait in RAM change where they lie and no byte of the result.
     def go(*how, **more):
