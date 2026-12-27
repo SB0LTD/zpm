@@ -214,7 +214,7 @@ test "adler32 of 'abc' is known" {
 
 test "encode a 2x2 image round-trips through the decoder" {
     const std = @import("std");
-    const decode = @import("png_decode.sig");
+    const decode = @import("png_decode");
     const rgba = [_]u8{
         255, 0,   0,   255, 0,   255, 0,   255,
         0,   0,   255, 255, 255, 255, 0,   255,

@@ -1,0 +1,472 @@
+//! The backward pass against central differences, in f64: every operator of
+//! every shape the engine takes, by nudging each kind of weight.
+const std = @import("std");
+const model = @import("model.sig");
+const matrix = @import("matrix.sig");
+const optimizer = @import("optimizer.sig");
+const random = @import("random.sig");
+const Memory = @import("memory.sig").Memory;
+const Pool = @import("task_pool").Pool;
+const eyes = @import("eyes.sig");
+const quantize = @import("model_export").quantize;
+
+pub const Case = struct {
+    shape: model.Shape,
+    bias: bool = false,
+    full: bool = true,
+    adapter: bool = false,
+    /// With the lengths of DoRA.
+    dora: bool = false,
+    learn: model.Learn = .{ .scale = 1.0 / 7.0 },
+    recompute: model.Recompute = .on,
+    /// For the card: layers whose work it keeps.
+    kept: usize = 1,
+    /// And whose frozen matrices wait in RAM.
+    away: usize = 0,
+    /// The inputs of the layers wait there too.
+    inputs_away: bool = false,
+    /// Learns the sum of the squares of the words' losses.
+    judged: bool = false,
+    /// For the card: gives vectors, and learns from pulls on them.
+    vectors: bool = false,
+    /// Frozen weights in 4 bits.
+    small: bool = false,
+    /// Longest line.
+    most: usize = 24,
+    /// The layers' matrices are rounded like this in the passes.
+    practise: ?quantize.Type = null,
+    /// So much of the loss is the distance from another model.
+    follow: f64 = 0,
+    /// Pictures in the line, with adapters on the eyes or without.
+    eyes: ?Sight = null,
+    /// 75 tokens instead of the short line.
+    long: bool = false,
+};
+pub const Sight = enum { frozen, adapter, dora };
+const eyes_shape: eyes.Shape = .{ .patch = 2, .width = 16, .layers = 2, .heads = 2, .inner = 24, .side = 5, .out = base.width };
+pub const base: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 8, .inner = 64, .eps = 1e-6 };
+
+pub fn Build(comptime F: type) type {
+    return struct {
+        memory: Memory = .{},
+        pool: Pool = .{},
+        m: model.Model(F) = undefined,
+        params: []model.Param(F) = undefined,
+        n: usize = 0,
+
+        fn fill(b: *@This(), key: u64, n: usize, size: f64) ![]F {
+            const out = try b.memory.take(F, n);
+            for (out, 0..) |*x, i| x.* = @floatCast((random.unit(key, i) - 0.5) * size);
+            return out;
+        }
+        fn param(b: *@This(), name: []const u8, rows: usize, cols: usize, size: f64, around: f64) !u32 {
+            const p = &b.params[b.n];
+            p.* = .{ .name = name, .rows = rows, .cols = cols, .w = try b.fill(100 + b.n, rows * cols, size), .g = try b.memory.take(F, rows * cols) };
+            for (p.w) |*x| x.* += @floatCast(around);
+            b.n += 1;
+            return @intCast(b.n - 1);
+        }
+        fn dense(b: *@This(), at: *model.Linear(F), key: u64, out: usize, in: usize, way: Sight) !void {
+            at.* = .{ .out = out, .in = in, .weight = .{ .plain = .of((try b.fill(key, out * in, 0.6)).ptr, in) }, .bias = try b.fill(key + 1, out, 0.3) };
+            if (way == .frozen) return;
+            at.a = try b.param("eyes a", b.m.rank, in, 0.5, 0);
+            at.b = try b.param("eyes b", out, b.m.rank, 0.5, 0);
+            if (way == .dora) {
+                at.length = try b.param("eyes length", 1, out, 0.4, 0.9);
+                at.now = try b.memory.take(F, out);
+            }
+        }
+        fn see(b: *@This(), way: Sight) !void {
+            const s = &eyes_shape;
+            const e = &(try b.memory.take(eyes.Eyes(F), 1))[0];
+            b.m.rank = 3;
+            e.* = .{ .shape = s.*, .most = 32 };
+            const w = s.width;
+            e.patch = .{ .out = w, .in = s.dots(), .weight = .{ .plain = .of((try b.fill(400, w * s.dots(), 0.6)).ptr, s.dots()) }, .bias = try b.fill(401, w, 0.3) };
+            e.places = .of((try b.fill(402, s.side * s.side * w, 1)).ptr, w);
+            e.blocks = try b.memory.take(eyes.Block(F), s.layers);
+            for (e.blocks, 0..) |*x, i| {
+                x.* = .{};
+                for (&x.linear, std.enums.values(eyes.Part), 0..) |*o, part, k| {
+                    const size = s.sizeOf(part);
+                    try b.dense(o, 410 + i * 20 + k * 2, size[0], size[1], way);
+                }
+                x.first = .{ .gain = try b.fill(420 + i * 20, w, 2), .bias = try b.fill(421 + i * 20, w, 1) };
+                x.second = .{ .gain = try b.fill(422 + i * 20, w, 2), .bias = try b.fill(423 + i * 20, w, 1) };
+            }
+            e.last = .{ .gain = try b.fill(460, w, 2), .bias = try b.fill(461, w, 1) };
+            try b.dense(&e.join, 470, 4 * w, 4 * w, .frozen);
+            try b.dense(&e.give, 472, s.out, 4 * w, .frozen);
+            b.m.eyes = e;
+        }
+        /// Vectors of a model that is followed, for `n` words.
+        pub fn others(b: *@This(), n: usize) ![]const f32 {
+            const out = try b.memory.take(f32, n * b.m.shape.width);
+            for (out, 0..) |*x, i| x.* = @floatCast(random.unit(33, i) * 2 - 1);
+            return out;
+        }
+        pub fn make(b: *@This(), c: Case) !void {
+            b.params = try b.memory.take(model.Param(F), 200);
+            const s = c.shape;
+            b.m = .{ .shape = s, .pool = &b.pool, .scale = 0.7, .rank = if (c.adapter) 3 else 0 };
+            const turns = try b.memory.take(f64, s.head / 2);
+            for (turns, 0..) |*t, i| t.* = std.math.pow(f64, 100, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(s.head)));
+            // Then only half of each head is turned.
+            b.m.turns = if (s.gated) turns[0 .. s.head / 4] else turns;
+            if (c.full) {
+                b.m.table = .{ .param = try b.param("table", s.vocab, s.width, 1, 0) };
+                b.m.out = if (s.tied) undefined else .{ .param = try b.param("out", s.vocab, s.width, 1, 0) };
+                b.m.last = .{ .param = try b.param("last", 1, s.width, 0.5, 1) };
+            } else {
+                b.m.table = .{ .plain = .of((try b.fill(1, s.vocab * s.width, 1)).ptr, s.width) };
+                b.m.out = .{ .plain = .of((try b.fill(2, s.vocab * s.width, 1)).ptr, s.width) };
+                b.m.last = .{ .gain = try b.fill(3, s.width, 1) };
+            }
+            b.m.layers = try b.memory.take(model.Layer(F), s.layers);
+            for (b.m.layers, 0..) |*l, i| {
+                l.* = .{};
+                const state = s.delta.keys > 0 and i % 2 == 0;
+                for (&l.linear, 0..) |*x, k| {
+                    const size = s.sizeOf(@fromBackingInt(@intCast(k)), state);
+                    if (size[0] == 0) continue;
+                    x.* = .{ .out = size[0], .in = size[1] };
+                    const name = @tagName(@as(model.Module, @fromBackingInt(@intCast(k))));
+                    if (c.full) {
+                        x.weight = .{ .param = try b.param(name, size[0], size[1], 0.6, 0) };
+                    } else if (c.small) {
+                        const bytes = try b.memory.take(u8, size[0] * size[1] / 32 * 18);
+                        for (0..size[0]) |r| {
+                            var row: [256]f32 = undefined;
+                            for (row[0..size[1]], 0..) |*v, j| v.* = @floatCast((random.unit(50 + i * 16 + k, r * size[1] + j) - 0.5) * 0.6);
+                            try quantize.encodeRow(.q4_0, row[0..size[1]], bytes[r * size[1] / 32 * 18 ..][0 .. size[1] / 32 * 18], null, null);
+                        }
+                        x.weight = .{ .packed_rows = .{ .type = .q4_0, .bytes = bytes } };
+                    } else x.weight = .{ .plain = .of((try b.fill(50 + i * 16 + k, size[0] * size[1], 0.6)).ptr, size[1]) };
+                    if (c.bias and k < 3) x.bias_param = try b.param("bias", 1, size[0], 0.2, 0);
+                    if (c.adapter and !(i == 1 and k == 4)) {
+                        x.a = try b.param("a", 3, size[1], 0.5, 0);
+                        x.b = try b.param("b", size[0], 3, 0.5, 0);
+                        if (c.dora) {
+                            x.length = try b.param("length", 1, size[0], 0.4, 0.9);
+                            x.now = try b.memory.take(F, size[0]);
+                        }
+                    }
+                }
+                if (state) {
+                    const e = &s.delta;
+                    l.still = .{
+                        .sums = try b.fill(300 + i, e.mixed() * e.kernel, 1.5),
+                        .rate = try b.fill(320 + i, e.values, 2),
+                        .step = try b.fill(340 + i, e.values, 2),
+                        .gain = try b.fill(360 + i, e.value, 2),
+                    };
+                }
+                inline for (.{ "first", "second", "q", "k" }, .{ s.width, s.width, s.head, s.head }) |name, n| {
+                    if (n == s.width or s.qk_norm and !state) @field(l, name) = if (c.full) .{ .param = try b.param(name, 1, n, 0.5, 1) } else .{ .gain = try b.fill(7, n, 1) };
+                }
+            }
+            if (c.eyes) |way| try b.see(way);
+            b.m.params = b.params[0..b.n];
+            b.m.practise = c.practise;
+            b.m.follows = c.follow > 0;
+            try b.m.prepare(&b.memory, c.most, c.recompute, true, c.learn.dropout > 0);
+            b.m.renew();
+        }
+    };
+}
+pub const tokens = [_]u32{ 3, 7, 7, 1, 30, 22, 9, 4, 11, 2, 39, 0, 5, 6, 8, 3, 17, 21 };
+const targets = [_]i32{ -1, 7, 1, -1, 22, 9, -1, 11, 2, -1, 0, 5, -1, 8, 3, 17, 21, -1 };
+pub const line: model.Line = .{ .tokens = &tokens, .targets = &targets, .segments = &.{ .{ .start = 0, .end = 11 }, .{ .start = 11, .end = 18 } } };
+
+/// A picture of 4 by 6 patches, one of 2 by 4 and words, in two texts.
+const first_dots = dots(4 * 6 * 4 * 3, 71);
+const second_dots = dots(2 * 4 * 4 * 3, 72);
+fn dots(comptime n: usize, key: u64) [n]u8 {
+    @setEvalBranchQuota(100_000);
+    var out: [n]u8 = undefined;
+    for (&out, 0..) |*o, i| o.* = @truncate(random.mix(key, i));
+    return out;
+}
+const pictures = [_]model.Picture{ .{ .at = 2, .high = 4, .wide = 6, .dots = &first_dots }, .{ .at = 13, .high = 2, .wide = 4, .dots = &second_dots } };
+/// 0 to 1, then 2 by 3 from 2 on, then from 5 on; 0 and 1, 1 by 2, from 4 on.
+const seen_axes = [_][3]u32{
+    .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 2, 3 }, .{ 2, 2, 4 }, .{ 2, 3, 2 }, .{ 2, 3, 3 }, .{ 2, 3, 4 }, .{ 5, 5, 5 }, .{ 6, 6, 6 }, .{ 7, 7, 7 },
+    .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 2, 3 }, .{ 4, 4, 4 }, .{ 5, 5, 5 }, .{ 6, 6, 6 },
+};
+const seen_targets = [_]i32{ -1, -1, -1, -1, -1, -1, -1, 11, 2, 9, -1, -1, -1, -1, 17, 21, 3, -1 };
+pub const seen_line: model.Line = .{ .tokens = &tokens, .targets = &seen_targets, .segments = line.segments, .axes = &seen_axes, .pictures = &pictures };
+
+const long_tokens = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [75]u32 = undefined;
+    for (&out, 0..) |*o, i| o.* = @intCast(random.mix(73, i) % 40);
+    break :blk out;
+};
+const long_targets = blk: {
+    var out: [75]i32 = @splat(-1);
+    for (&out, 0..) |*o, i| if (i % 3 == 1) {
+        o.* = @intCast(long_tokens[74 - i]);
+    };
+    break :blk out;
+};
+const long_line: model.Line = .{ .tokens = &long_tokens, .targets = &long_targets, .segments = &.{ .{ .start = 0, .end = 70 }, .{ .start = 70, .end = 75 } } };
+
+var squares: f64 = 0;
+fn weigh(_: *anyopaque, _: *const model.Line, losses: []const f64, pulls: []f64) void {
+    squares = 0;
+    for (losses, pulls) |x, *p| {
+        squares += x * x;
+        p.* = 2 * x;
+    }
+}
+pub const judge: model.Judge = .{ .context = @ptrCast(&squares), .weigh = weigh };
+
+fn check(what: Case) !void {
+    var c = what;
+    if (c.judged) c.learn.judge = judge;
+    const S = struct {
+        var b: Build(f64) = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(c);
+    if (c.follow > 0) c.learn.follow = .{ .share = c.follow, .vectors = try S.b.others(tokens.len) };
+    const m = &S.b.m;
+    const text = if (c.long) &long_line else if (c.eyes == null) &line else &seen_line;
+    _ = try m.train(text, &c.learn);
+    const keep = try S.b.memory.take([]f64, m.params.len);
+    for (keep, m.params) |*k, *p| {
+        k.* = try S.b.memory.take(f64, p.g.len);
+        @memcpy(k.*, p.g);
+    }
+    for (m.params, keep, 0..) |*p, g, i| {
+        // The last matrix makes the scores of the other model as well, which
+        // count as fixed: differences would move them.
+        if (c.follow > 0 and m.out == .param and i == m.out.param) continue;
+        var total: f64 = 0;
+        for (g) |x| total += @abs(x);
+        try std.testing.expect(total > 1e-9);
+        for (0..8) |k| {
+            const at: usize = @intCast(random.mix(i, k) % p.w.len);
+            const old = p.w[at];
+            const h = 1e-5;
+            p.w[at] = old + h;
+            var up = try m.train(text, &c.learn);
+            if (c.judged) up = squares;
+            p.w[at] = old - h;
+            var down = try m.train(text, &c.learn);
+            if (c.judged) down = squares;
+            p.w[at] = old;
+            const want = (up - down) / (2 * h) * c.learn.scale;
+            if (@abs(want - g[at]) > 1e-8 + 1e-6 * @abs(want)) {
+                std.debug.print("{s} {d} [{d}]: {d} by differences, {d} by hand\n", .{ p.name, i, at, want, g[at] });
+                return error.WrongGradient;
+            }
+        }
+    }
+}
+
+test "gradients: Llama, all weights" {
+    try check(.{ .shape = base });
+}
+test "gradients: Qwen2, biases, one table, nothing recomputed" {
+    var s = base;
+    s.tied = true;
+    try check(.{ .shape = s, .bias = true, .recompute = .off });
+}
+test "gradients: Qwen3, norms of q and k, smoothing" {
+    var s = base;
+    s.qk_norm = true;
+    s.groups = 1;
+    try check(.{ .shape = s, .learn = .{ .scale = 0.2, .smoothing = 0.1 } });
+}
+test "gradients: adapters with dropout and noise, frozen weights in 4 bits" {
+    var s = base;
+    s.qk_norm = true;
+    for ([_]model.Recompute{ .on, .off }) |r| try check(.{ .shape = s, .full = false, .adapter = true, .small = true, .recompute = r, .learn = .{ .scale = 0.2, .dropout = 0.3, .noise = 5, .key = 9 } });
+}
+test "gradients: DoRA with dropout, in 4 bits" {
+    try check(.{ .shape = base, .full = false, .adapter = true, .dora = true, .small = true, .learn = .{ .scale = 0.2, .dropout = 0.2, .key = 4 } });
+}
+const mixed: model.Shape = .{ .vocab = 40, .width = 32, .layers = 3, .heads = 4, .groups = 2, .head = 16, .inner = 64, .eps = 1e-6, .qk_norm = true, .gated = true, .delta = .{ .keys = 2, .key = 4, .values = 4, .value = 6, .kernel = 4 } };
+test "gradients: Qwen3.5, layers with a state and gated attention" {
+    try check(.{ .shape = mixed });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .dora = true, .recompute = .off });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .learn = .{ .scale = 0.2, .dropout = 0.3, .key = 5 } });
+}
+test "gradients: eyes, their adapters alone and with those of the layers" {
+    try check(.{ .shape = mixed, .full = false, .eyes = .adapter });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .eyes = .frozen });
+    try check(.{ .shape = mixed, .full = false, .adapter = true, .dora = true, .eyes = .dora, .learn = .{ .scale = 0.2, .dropout = 0.2, .noise = 3, .key = 6 } });
+}
+test "gradients: a state over more tokens than are kept at once" {
+    var s = mixed;
+    s.layers = 1;
+    try check(.{ .shape = s, .full = false, .adapter = true, .long = true, .most = 80 });
+}
+test "gradients: words weighed by their losses" {
+    try check(.{ .shape = base, .judged = true, .learn = .{ .scale = 1 } });
+}
+test "gradients: adapters beside trained weights" {
+    try check(.{ .shape = base, .adapter = true });
+}
+test "gradients: following another model, with smoothing" {
+    try check(.{ .shape = base, .follow = 0.3, .learn = .{ .scale = 0.2, .smoothing = 0.1 } });
+}
+test "gradients: a model that follows itself stays where it is" {
+    const S = struct {
+        var b: Build(f64) = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .follow = 1 });
+    const m = &S.b.m;
+    const own = try S.b.memory.take(f64, tokens.len * base.width);
+    const same = try S.b.memory.take(f32, own.len);
+    try m.vectors(&line, null, own);
+    for (same, own) |*o, x| o.* = @floatCast(x);
+    const loss = try m.train(&line, &.{ .scale = 1, .follow = .{ .share = 1, .vectors = same } });
+    try std.testing.expectApproxEqAbs(0, loss, 1e-6);
+    for (m.params) |*p| for (p.g) |x| try std.testing.expectApproxEqAbs(0, x, 1e-4);
+}
+/// Practising a format gives the loss and the gradients of a model whose
+/// matrices are the rounded ones.
+fn straight(c: Case) !void {
+    const S = struct {
+        var b: Build(f64) = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(c);
+    const m = &S.b.m;
+    const memory = &S.b.memory;
+    m.plainly = true;
+    const plain = try m.loss(&line);
+    m.plainly = false;
+    try std.testing.expect(@abs(try m.loss(&line) - plain) > 1e-6);
+    const loss = try m.train(&line, &c.learn);
+    const keep = try memory.take([]f64, m.params.len);
+    for (keep, m.params) |*k, *p| {
+        k.* = try memory.take(f64, p.g.len);
+        @memcpy(k.*, p.g);
+        @memset(p.g, 0);
+    }
+    const put = try memory.take([]f64, m.layers.len * model.module_count);
+    for (put, 0..) |*w, i| {
+        const x = &m.layers[i / model.module_count].linear[i % model.module_count];
+        w.* = try memory.take(f64, x.out * x.in);
+        const now = m.rounded(x);
+        for (0..x.out) |row| for (0..x.in) |col| {
+            var one: [1]f64 = undefined;
+            var v = now.part(row, col, &one)[0];
+            // The adapter comes on top again.
+            if (x.a != model.no_param) for (0..m.rank) |k| {
+                v -= m.scale * m.params[x.b].w[row * m.rank + k] * m.params[x.a].w[k * x.in + col];
+            };
+            w.*[row * x.in + col] = v;
+        };
+    }
+    for (put, 0..) |w, i| {
+        const x = &m.layers[i / model.module_count].linear[i % model.module_count];
+        if (x.weight == .param) @memcpy(m.params[x.weight.param].w, w) else x.weight = .{ .plain = .of(w.ptr, x.in) };
+    }
+    m.practise = null;
+    try std.testing.expectApproxEqRel(loss, try m.train(&line, &c.learn), 1e-10);
+    for (m.params, keep) |*p, old| {
+        var off: f64 = 0;
+        var all: f64 = 0;
+        for (p.g, old) |x, y| {
+            off = @max(off, @abs(x - y));
+            all = @max(all, @abs(x));
+        }
+        if (off <= 1e-9 * all) continue;
+        std.debug.print("{s}: {d} of {d}\n", .{ p.name, off, all });
+        return error.WrongGradient;
+    }
+}
+test "practising a format: the gradient goes straight through the rounding" {
+    for ([_]quantize.Type{ .q4_0, .q8_0 }) |kind| {
+        try straight(.{ .shape = base, .practise = kind });
+        try straight(.{ .shape = base, .full = false, .adapter = true, .practise = kind });
+        try straight(.{ .shape = base, .full = false, .adapter = true, .dora = true, .practise = kind });
+        try straight(.{ .shape = base, .adapter = true, .practise = kind, .recompute = .off });
+    }
+}
+test "a format that was practised loses less when it is exported" {
+    const S = struct {
+        var b: Build(f32) = undefined;
+        var text: [96]u32 = undefined;
+        var next: [96]i32 = undefined;
+    };
+    S.b = .{};
+    try S.b.pool.start(3);
+    defer S.b.pool.stop();
+    defer S.b.memory.close();
+    try S.b.make(.{ .shape = base, .most = 96, .practise = .q4_0 });
+    const m = &S.b.m;
+    // Four texts by chance, to be learned by heart.
+    for (&S.text, 0..) |*t, i| t.* = @intCast(random.mix(91, i) % base.vocab);
+    for (&S.next, 0..) |*t, i| t.* = if (i % 24 == 23) -1 else @intCast(S.text[i + 1]);
+    var parts: [4]model.Segment = undefined;
+    for (&parts, 0..) |*p, i| p.* = .{ .start = @intCast(i * 24), .end = @intCast(i * 24 + 24) };
+    const all: model.Line = .{ .tokens = &S.text, .targets = &S.next, .segments = &parts };
+    const states = try S.b.memory.take(optimizer.State, m.params.len);
+    const start = try S.b.memory.take([]f32, m.params.len);
+    for (states, start, m.params) |*s, *w, *p| {
+        s.* = try .init(.full, &S.b.memory, p.w.len);
+        w.* = try S.b.memory.take(f32, p.w.len);
+    }
+    const Teach = struct {
+        fn go(x: *model.Model(f32), at: *const model.Line, with: []optimizer.State, steps: usize, first: f64) !void {
+            for (with) |*s| @memset(s.room, 0);
+            for (1..steps + 1) |step| {
+                for (x.params) |*p| @memset(p.g, 0);
+                _ = try x.train(at, &.{ .scale = 1.0 / 92.0 });
+                const left = 1 - @as(f64, @floatFromInt(step - 1)) / @as(f64, @floatFromInt(steps));
+                for (x.params, with, 0..) |*p, *s, i| s.update(x.pool, p.w, p.g, &.{ .step = step, .rate = first * left, .decay = 0, .beta1 = 0.9, .beta2 = 0.999 }, i);
+            }
+        }
+    };
+    m.plainly = true;
+    try Teach.go(m, &all, states, 250, 5e-3);
+    for (start, m.params) |w, *p| @memcpy(w, p.w);
+    var after: [2]f64 = undefined;
+    var before: [2]f64 = undefined;
+    for (&after, &before, [_]bool{ true, false }) |*rounded, *unrounded, plainly| {
+        for (start, m.params) |w, *p| @memcpy(p.w, w);
+        m.plainly = plainly;
+        try Teach.go(m, &all, states, 150, 1e-3);
+        m.plainly = true;
+        unrounded.* = try m.loss(&all) / 92;
+        m.plainly = false;
+        rounded.* = try m.loss(&all) / 92;
+    }
+    if (after[1] < after[0]) return;
+    std.debug.print("learned plainly: loss {d:.4}, exported {d:.4}; practised: {d:.4}, exported {d:.4}\n", .{ before[0], after[0], before[1], after[1] });
+    return error.NothingGained;
+}
+test "the same bits on any number of threads, in f32" {
+    const S = struct {
+        var b: Build(f32) = undefined;
+    };
+    var first: [4]u64 = undefined;
+    for ([_]usize{ 1, 2, 5, 8 }, 0..) |threads, i| {
+        S.b = .{};
+        try S.b.pool.start(threads);
+        defer S.b.pool.stop();
+        defer S.b.memory.close();
+        const c: Case = .{ .shape = base, .adapter = true, .learn = .{ .scale = 0.1, .dropout = 0.1, .key = 4 } };
+        try S.b.make(c);
+        const loss = try S.b.m.train(&line, &c.learn);
+        var h = std.hash.Wyhash.init(@bitCast(loss));
+        for (S.b.m.params) |*p| h.update(std.mem.sliceAsBytes(p.g));
+        first[i] = h.final();
+        try std.testing.expectEqual(first[0], first[i]);
+    }
+}

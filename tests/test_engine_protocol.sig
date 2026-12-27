@@ -1,0 +1,436 @@
+//! engine_protocol: round trips, hostile and truncated lines, characters and
+//! markers split at every byte, and stop strings.
+const std = @import("std");
+const p = @import("engine_protocol");
+const t = std.testing;
+
+var store: p.RequestStore = undefined;
+var line_buffer: [p.max_line + 1]u8 = undefined;
+
+fn refused(expected: anyerror, line: []const u8) !void {
+    try t.expectError(expected, p.decodeRequest(line, &store));
+}
+
+test "a generate request survives the trip with every field" {
+    const messages = [_]p.Message{
+        .{ .role = .system, .content = "Be brief.\n\"Quotes\" and \\ and \u{1F600}\x01" },
+        .{ .role = .user, .content = "" },
+        .{ .role = .assistant, .content = "ok", .reasoning = "think", .tool_calls = "[{\"id\":\"a\",\n\"function\":{\"name\":\"f\",\"arguments\":{}}}]" },
+        .{ .role = .tool, .content = "42", .tool_call_id = "a" },
+    };
+    const line = try p.writeRequest(&line_buffer, .{ .generate = .{
+        .id = std.math.maxInt(u64),
+        .messages = &messages,
+        .max_tokens = 77,
+        .sampling = .{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 1.5, .seed = std.math.maxInt(u64) },
+        .thinking = true,
+        .thinking_budget = 500,
+        .stop = &.{ "\n\n", "END" },
+        .tools = "[{\"name\":\"f\"}]",
+    } });
+    try t.expectEqual(line.len - 1, std.mem.indexOfScalar(u8, line, '\n').?);
+    const g = (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate;
+    try t.expectEqual(std.math.maxInt(u64), g.id);
+    try t.expectEqual(messages.len, g.messages.len);
+    for (messages, g.messages) |a, b| {
+        try t.expectEqual(a.role, b.role);
+        try t.expectEqualStrings(a.content, b.content);
+        try t.expectEqualDeep(a.reasoning, b.reasoning);
+        try t.expectEqualStrings(a.tool_call_id, b.tool_call_id);
+    }
+    try t.expectEqualStrings("[{\"id\":\"a\", \"function\":{\"name\":\"f\",\"arguments\":{}}}]", g.messages[2].tool_calls);
+    try t.expectEqual(77, g.max_tokens);
+    try t.expectEqual(p.Sampling{ .temperature = 0.7, .top_p = 0.95, .top_k = 40, .min_p = 0.05, .repeat_penalty = 1.1, .presence_penalty = 1.5, .seed = std.math.maxInt(u64) }, g.sampling);
+    try t.expect(g.thinking);
+    try t.expectEqual(500, g.thinking_budget.?);
+    try t.expectEqualStrings("\n\n", g.stop[0]);
+    try t.expectEqualStrings("END", g.stop[1]);
+    try t.expectEqualStrings("[{\"name\":\"f\"}]", g.tools);
+}
+
+test "the fields of thinking and presence are optional and checked" {
+    const start = "{\"op\":\"generate\",\"id\":1,\"messages\":[]";
+    // A request of an app that knows neither, and one that gives no number.
+    for ([_][]const u8{ start ++ "}", start ++ ",\"thinking_budget\":null}" }) |line|
+        try t.expectEqual(null, (try p.decodeRequest(line, &store)).generate.thinking_budget);
+    try t.expectEqual(0, (try p.decodeRequest(start ++ ",\"thinking_budget\":0}", &store)).generate.thinking_budget.?);
+    for ([_][]const u8{ "-1", "1.5", "true", "\"9\"" }) |bad| {
+        var line: [128]u8 = undefined;
+        try refused(error.BadField, try std.fmt.bufPrint(&line, "{s},\"thinking_budget\":{s}}}", .{ start, bad }));
+    }
+    // An engine that knows neither sees nothing new.
+    const plain = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .thinking = true } });
+    try t.expect(std.mem.indexOf(u8, plain, "budget") == null and std.mem.indexOf(u8, plain, "presence") == null);
+    try t.expect((p.Sampling{ .presence_penalty = 2.5 }).problem() != null);
+    try t.expect((p.Sampling{ .presence_penalty = std.math.nan(f32) }).problem() != null);
+    try t.expect(!(p.Sampling{ .presence_penalty = 1.5 }).greedy());
+    var text: [64]u8 = undefined;
+    const ready = (try p.decodeEvent("{\"ev\":\"ready\",\"model\":\"m\",\"context\":1,\"load_ms\":1,\"features\":[\"thinking_budget\",\"new\"]}", &text)).ready;
+    try t.expect(ready.features.thinking_budget and !ready.features.presence_penalty and !ready.features.thinking);
+    const line = try p.writeEvent(&line_buffer, .{ .ready = ready });
+    try t.expectEqualDeep(ready.features, (try p.decodeEvent(line[0 .. line.len - 1], &text)).ready.features);
+}
+
+test "cancel, quit, missing fields and unknown fields" {
+    try t.expectEqual(9, (try p.decodeRequest("{\"op\":\"cancel\",\"id\":9}", &store)).cancel);
+    try t.expectEqual(p.Request.quit, try p.decodeRequest(" { \"op\" : \"quit\" } ", &store));
+    const g = (try p.decodeRequest("{\"id\":1,\"new\":{\"op\":[1,{}]},\"messages\":[{\"x\":[],\"role\":\"user\",\"content\":null}],\"op\":\"generate\",\"tools\":[],\"stop\":null}", &store)).generate;
+    try t.expectEqual(p.Sampling{}, g.sampling);
+    try t.expect(!g.thinking and g.max_tokens == 0 and g.tools.len == 0 and g.stop.len == 0);
+    var out: [64]u8 = undefined;
+    try t.expectEqualStrings("{\"op\":\"quit\"}\n", try p.writeRequest(&out, .quit));
+    try t.expectEqualStrings("{\"op\":\"cancel\",\"id\":3}\n", try p.writeRequest(&out, .{ .cancel = 3 }));
+}
+
+test "hostile requests are refused, and keep the id when they had one" {
+    try refused(error.Malformed, "");
+    try refused(error.Malformed, "[]");
+    try refused(error.Malformed, "nonsense");
+    try refused(error.Malformed, "{\"op\":\"quit\"}{}");
+    try refused(error.Malformed, "{\"op\" \"quit\"}");
+    try refused(error.Malformed, "{\"op\":\"quit\",}");
+    try refused(error.Malformed, "{\"op\":\"qu\nit\"}");
+    try refused(error.Malformed, "{\"op\":\"quit\",\"a\":\"\xff\"}");
+    try refused(error.Malformed, "{\"op\":\"quit\",\"a\":01}");
+    try refused(error.Malformed, "{\"op\":\"quit\",\"a\":\"\\x\"}");
+    try refused(error.MissingField, "{}");
+    try refused(error.UnknownOperation, "{\"op\":\"launch\"}");
+    try refused(error.UnknownOperation, "{\"op\":7}");
+    try refused(error.MissingField, "{\"op\":\"cancel\"}");
+    try refused(error.MissingField, "{\"op\":\"cancel\",\"id\":-1}");
+    try refused(error.MissingField, "{\"op\":\"generate\",\"id\":1}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"messages\":[{\"role\":\"root\"}],\"id\":4}");
+    try t.expectEqual(4, store.id.?);
+    try refused(error.MissingField, "{\"op\":\"generate\",\"id\":1,\"messages\":[{\"content\":\"x\"}]}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[7]}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"top_k\":-1}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"temperature\":1e99}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"temperature\":\"hot\"}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"thinking\":1}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"max_tokens\":4294967296}");
+    try refused(error.BadField, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"stop\":[\"\"]}");
+    try refused(error.StopTooLong, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"stop\":[\"" ++ "x" ** 257 ++ "\"]}");
+    try refused(error.TooManyStops, "{\"op\":\"generate\",\"id\":1,\"messages\":[],\"stop\":[" ++ "\"x\"," ** 16 ++ "\"x\"]}");
+    try refused(error.Malformed, "{\"op\":\"generate\",\"id\":1,\"messages\":[{\"role\":\"user\",\"content\":\"\\ud800\"}]}");
+    try refused(error.Malformed, "{\"op\":" ++ "[" ** 200);
+    try refused(error.Malformed, "{\"op\":" ++ "[" ** 64 ++ "]" ** 64 ++ "}");
+    // More messages than there is room for, in a line that is short enough.
+    @memcpy(line_buffer[0..37], "{\"op\":\"generate\",\"id\":1,\"messages\":[ ");
+    var n: usize = 37;
+    for (0..p.max_messages + 1) |i| {
+        const item = if (i == 0) "{\"role\":\"user\"}" else ",{\"role\":\"user\"}";
+        @memcpy(line_buffer[n..][0..item.len], item);
+        n += item.len;
+    }
+    @memcpy(line_buffer[n..][0..2], "]}");
+    try refused(error.TooManyMessages, line_buffer[0 .. n + 2]);
+    @memset(&line_buffer, ' ');
+    try refused(error.LineTooLong, &line_buffer);
+}
+
+test "no cut of a valid line is accepted, and no changed byte is a crash" {
+    const line = "{\"op\":\"generate\",\"id\":12,\"messages\":[{\"role\":\"user\",\"content\":\"h\\u00e9\\ud83d\\ude00 \\\"x\\\"\",\"tool_calls\":[{\"a\":[1.5e3]}]}],\"temperature\":0.5,\"stop\":[\"a\"],\"thinking\":true}";
+    _ = try p.decodeRequest(line, &store);
+    for (0..line.len) |n| try refused(error.Malformed, line[0..n]);
+    var changed: [line.len]u8 = undefined;
+    for (0..line.len) |i| for (0..256) |c| {
+        changed = line.*;
+        changed[i] = @intCast(c);
+        _ = p.decodeRequest(&changed, &store) catch continue;
+    };
+}
+
+test "a message of 1 MiB passes and one byte more does not" {
+    const head = "{\"op\":\"generate\",\"id\":1,\"messages\":[{\"role\":\"user\",\"content\":\"";
+    const tail = "\"}]}";
+    @memset(&line_buffer, 'x');
+    @memcpy(line_buffer[0..head.len], head);
+    @memcpy(line_buffer[p.max_line - tail.len ..][0..tail.len], tail);
+    const g = (try p.decodeRequest(line_buffer[0..p.max_line], &store)).generate;
+    try t.expectEqual(p.max_line - head.len - tail.len, g.messages[0].content.len);
+    try t.expectError(error.Full, p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = store.text[0..p.max_line] }} } }));
+}
+
+test "values a request cannot carry are refused by the writer" {
+    var out: [512]u8 = undefined;
+    try t.expectError(error.BadText, p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "\xc3" }} } }));
+    try t.expectError(error.BadJson, p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{}, .tools = "[1" } }));
+    try t.expectError(error.Full, p.writeRequest(out[0..20], .{ .generate = .{ .id = 1, .messages = &.{} } }));
+}
+
+test "sampling values an engine cannot use" {
+    try t.expect((p.Sampling{}).problem() == null and (p.Sampling{}).greedy());
+    try t.expect(!(p.Sampling{ .temperature = 0.1 }).greedy() and !(p.Sampling{ .repeat_penalty = 1.1 }).greedy());
+    try t.expect((p.Sampling{ .temperature = -1 }).problem() != null);
+    try t.expect((p.Sampling{ .temperature = std.math.nan(f32) }).problem() != null);
+    try t.expect((p.Sampling{ .top_p = 0 }).problem() != null);
+    try t.expect((p.Sampling{ .min_p = 1.5 }).problem() != null);
+    try t.expect((p.Sampling{ .repeat_penalty = 0 }).problem() != null);
+}
+
+test "what an engine says of its load survives the trip" {
+    var ready: p.Ready = .{
+        .model = "m",
+        .context = 4096,
+        .load_ms = 5,
+        .features = .{ .cancel = true },
+        .parallel = 4,
+        .model_context = 131072,
+        .layers = 28,
+        .card_layers = 20,
+        .card = "NVIDIA \"RTX\"",
+        .cache_type = "q8",
+        .batch = 512,
+        .shared_batch = 64,
+        .checkpoints = 8,
+        .checkpoint_mb = 51,
+        .load = "read",
+        .rounded = "Q4_K_M",
+        .card_mb = .{ .weights = 400, .cache = 100, .work = 166 },
+        .look_up = true,
+        .guesses = 8,
+        .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500, .cache_type = "q4" },
+    };
+    try t.expect(ready.adapters.add(.{ .name = "a", .strength = 0.5 }));
+    try t.expect(ready.adapters.add(.{ .name = "b", .strength = -1 }));
+    try t.expect(ready.notes.add(.{ .code = "context_cut", .value = .{ .number = 4096 }, .reason = "why" }));
+    try t.expect(ready.notes.add(.{ .code = "slow_weights", .value = .{ .name = "Q3_K" }, .reason = "" }));
+    var out: [2048]u8 = undefined;
+    var text: [512]u8 = undefined;
+    for ([_]p.Event{
+        .{ .ready = ready },
+        .{ .done = .{ .id = 5, .reason = .stop, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5, .guessed = 9, .guessed_right = 7 } },
+    }) |event| {
+        const line = try p.writeEvent(&out, event);
+        try t.expectEqualDeep(event, try p.decodeEvent(line[0 .. line.len - 1], &text));
+    }
+    const start = "{\"ev\":\"ready\",\"model\":\"m\",\"context\":1,\"load_ms\":1,\"features\":[],";
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"notes\":[1]}", &text));
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"draft\":7}", &text));
+    try t.expectError(error.MissingField, p.decodeEvent(start ++ "\"adapters\":[{\"name\":\"a\"}]}", &text));
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"adapters\":[" ++ "{\"name\":\"a\",\"strength\":1}," ** 8 ++ "{\"name\":\"a\",\"strength\":1}]}", &text));
+}
+
+test "a chat template survives the trip" {
+    var out: [512]u8 = undefined;
+    var text: [256]u8 = undefined;
+    for ([_]p.Template{ .{ .thinking = true }, .{ .tools = true, .text = "{{ \"a\\n\" }}\n{%- if x -%}" } }) |template| {
+        const line = try p.writeTemplate(&out, template);
+        try t.expectEqualDeep(template, try p.decodeTemplate(line[0 .. line.len - 1], &text));
+    }
+    try t.expectError(error.UnknownEvent, p.decodeTemplate("{\"ev\":\"error\"}", &text));
+}
+
+test "a request without guesses survives the trip" {
+    var out: [512]u8 = undefined;
+    for ([_]bool{ true, false }) |guess| {
+        const line = try p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "x" }}, .guess = guess } });
+        try t.expectEqual(!guess, std.mem.indexOf(u8, line, "guess") != null);
+        try t.expectEqual(guess, (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate.guess);
+    }
+}
+
+test "every event survives the trip" {
+    const events = [_]p.Event{
+        .{ .loading = 0.25 },
+        .{ .ready = .{ .model = "Qwen \"4\"", .context = 91392, .load_ms = 12345, .features = .{ .cancel = true, .tools = true } } },
+        .{ .prefill = .{ .id = 1, .done = 2, .total = 3, .reused = 1 } },
+        .{ .delta = .{ .id = 5, .channel = .reasoning, .text = "a\n\u{1F600}\"\\\x00" } },
+        .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
+        .{ .failed = .{ .id = null, .code = "x", .message = "y" } },
+        .{ .failed = .{ .id = 8, .code = "x", .message = "" } },
+    };
+    var out: [512]u8 = undefined;
+    var text: [512]u8 = undefined;
+    for (events) |event| {
+        const line = try p.writeEvent(&out, event);
+        try t.expectEqual('\n', line[line.len - 1]);
+        try t.expectEqualDeep(event, try p.decodeEvent(line[0 .. line.len - 1], &text));
+        for (0..line.len - 1) |n| try t.expectError(error.Malformed, p.decodeEvent(line[0..n], &text));
+    }
+    try t.expectError(error.UnknownEvent, p.decodeEvent("{\"ev\":\"later\"}", &text));
+    try t.expectError(error.MissingField, p.decodeEvent("{\"id\":1}", &text));
+    try t.expectError(error.BadField, p.decodeEvent("{\"ev\":\"loading\",\"fraction\":2}", &text));
+    try t.expectError(error.BadField, p.decodeEvent("{\"ev\":\"delta\",\"id\":1,\"channel\":\"aside\",\"text\":\"\"}", &text));
+    try t.expectError(error.StoreFull, p.decodeEvent("{\"ev\":\"delta\",\"id\":1,\"channel\":\"text\",\"text\":\"hello\"}", text[0..6]));
+    try t.expectError(error.BadText, p.writeEvent(&out, .{ .delta = .{ .id = 1, .channel = .text, .text = "\xe2\x82" } }));
+    try t.expectError(error.Full, p.writeEvent(out[0..30], events[1]));
+    // Unknown fields and features are ignored.
+    const ready = (try p.decodeEvent("{\"x\":[],\"features\":[\"sculpture\",\"cancel\"],\"load_ms\":1,\"context\":2,\"model\":\"m\",\"ev\":\"ready\"}", &text)).ready;
+    try t.expectEqual(p.Features{ .cancel = true }, ready.features);
+}
+
+test "lines: any chunking, long lines dropped whole, a cut end noticed" {
+    const Lines = p.Lines(16);
+    const input = "one\r\n\n  two  \n0123456789abcdefXYZ\nthree\n0123456789abcde\nfo";
+    for (1..input.len) |chunk| {
+        var lines: Lines = undefined;
+        lines.reset();
+        var seen: [8][]const u8 = undefined;
+        var text: [64]u8 = undefined;
+        var used: usize = 0;
+        var count: usize = 0;
+        var rest: []const u8 = input;
+        while (true) {
+            while (lines.next()) |item| {
+                const line = switch (item) {
+                    .line => |l| l,
+                    .too_long => "<long>",
+                };
+                @memcpy(text[used..][0..line.len], line);
+                seen[count] = text[used..][0..line.len];
+                used += line.len;
+                count += 1;
+            }
+            if (rest.len == 0) break;
+            const space = lines.space();
+            const n = @min(space.len, chunk, rest.len);
+            try t.expect(n != 0);
+            @memcpy(space[0..n], rest[0..n]);
+            lines.commit(n);
+            rest = rest[n..];
+        }
+        try t.expectEqual(5, count);
+        for ([_][]const u8{ "one", "two", "<long>", "three", "0123456789abcde" }, seen[0..5]) |a, b| try t.expectEqualStrings(a, b);
+        try t.expect(lines.unfinished());
+    }
+}
+
+test "characters split at every byte come out whole" {
+    const text = "h\u{e9}\u{20ac}\u{1F600}z";
+    for (0..text.len + 1) |cut| {
+        var joiner: p.Utf8Joiner = .{};
+        var out: [128]u8 = undefined;
+        const a = try joiner.push(text[0..cut], out[0..64]);
+        try t.expect(std.unicode.utf8ValidateSlice(a));
+        const b = try joiner.push(text[cut..], out[a.len..]);
+        try t.expectEqualStrings(text, out[0 .. a.len + b.len]);
+        var last: [12]u8 = undefined;
+        try t.expectEqual(0, joiner.finish(&last).len);
+    }
+    var joiner: p.Utf8Joiner = .{};
+    var out: [128]u8 = undefined;
+    try t.expectEqualStrings("\u{FFFD}a\u{FFFD}\u{FFFD}b", try joiner.push("\xffa\xc3\xf8b", &out));
+    try t.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", try joiner.push("\xed\xa0\x80", &out));
+    try t.expectEqualStrings("", try joiner.push("\xf0\x9f\x98", &out));
+    var last: [12]u8 = undefined;
+    try t.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", joiner.finish(&last));
+}
+
+fn split(reasoning: bool, text: []const u8, cut: usize, want_reasoning: []const u8, want_text: []const u8) !void {
+    var splitter: p.ReasoningSplitter = .init(reasoning);
+    var got: [2][256]u8 = undefined;
+    var lens: [2]usize = .{ 0, 0 };
+    var out: [256]u8 = undefined;
+    for ([_][]const u8{ text[0..cut], text[cut..], "" }, 0..) |piece, i| {
+        const parts = if (i == 2) try splitter.finish(&out) else try splitter.push(piece, &out);
+        for ([_][]const u8{ parts.reasoning, parts.text }, &got, &lens) |part, *to, *len| {
+            @memcpy(to[len.*..][0..part.len], part);
+            len.* += part.len;
+        }
+    }
+    try t.expectEqualStrings(want_reasoning, got[0][0..lens[0]]);
+    try t.expectEqualStrings(want_text, got[1][0..lens[1]]);
+}
+
+test "reasoning markers split at every byte" {
+    const cases = [_]struct { bool, []const u8, []const u8, []const u8 }{
+        .{ true, "\nwhy < 3 </b>\n</think>\n\nSo.", "why < 3 </b>\n", "So." },
+        .{ true, "a</</think>b</think>c", "a</", "b</think>c" },
+        .{ true, "never closed </thin", "never closed </thin", "" },
+        .{ false, " \n<think>\nhm</think>\nyes", "hm", "yes" },
+        .{ false, "<thin air", "", "<thin air" },
+        .{ false, "  plain", "", "  plain" },
+        .{ false, "Use <think> here</think>", "", "Use <think> here</think>" },
+        .{ false, "<think></think>\n\nx\n\ny", "", "x\n\ny" },
+        .{ false, "<<think>", "", "<<think>" },
+        .{ false, " " ** 40 ++ "<think>", "", " " ** 40 ++ "<think>" },
+    };
+    for (cases) |case| for (0..case[1].len + 1) |cut| try split(case[0], case[1], cut, case[2], case[3]);
+}
+
+test "stop strings found across pieces, the earliest first" {
+    const text = "one two STO STOP three";
+    for (0..text.len + 1) |cut| {
+        var finder: p.StopFinder = .{};
+        try finder.init(&.{ "three", "STOP", "zzz" });
+        var got: [64]u8 = undefined;
+        var n: usize = 0;
+        var out: [512]u8 = undefined;
+        for ([_][]const u8{ text[0..cut], text[cut..] }) |piece| {
+            const found = try finder.push(piece, &out);
+            @memcpy(got[n..][0..found.text.len], found.text);
+            n += found.text.len;
+            if (found.stopped) break;
+        } else return error.NotStopped;
+        try t.expectEqualStrings("one two STO ", got[0..n]);
+    }
+    var finder: p.StopFinder = .{};
+    try finder.init(&.{"\n\n"});
+    var out: [512]u8 = undefined;
+    try t.expectEqualStrings("a", (try finder.push("a\n", &out)).text);
+    try t.expectEqualStrings("\n", finder.finish());
+}
+
+test "a message with pictures keeps their places" {
+    const line = "{\"op\":\"generate\",\"id\":7,\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"text\",\"text\":\"a\\u00e9\"},{\"type\":\"image\",\"path\":\"C:\\\\x.png\"},{\"text\":\"bc\",\"type\":\"text\"}," ++
+        "{\"type\":\"image\",\"data\":\"AAAA\",\"name\":\"extra\"},{\"type\":\"text\",\"text\":\"d\"}]}," ++
+        "{\"role\":\"user\",\"content\":\"plain\"},{\"role\":\"tool\",\"content\":[{\"type\":\"image\",\"path\":\"y\"}]}]}";
+    const messages = (try p.decodeRequest(line, &store)).generate.messages;
+    try t.expectEqualStrings("a\u{e9}bcd", messages[0].content);
+    try t.expectEqual(2, messages[0].pictures.len);
+    try t.expectEqual(3, messages[0].pictures[0].at);
+    try t.expectEqualStrings("C:\\x.png", messages[0].pictures[0].source.path);
+    try t.expectEqual(5, messages[0].pictures[1].at);
+    try t.expectEqualStrings("AAAA", messages[0].pictures[1].source.data);
+    try t.expectEqualStrings("plain", messages[1].content);
+    try t.expectEqual(0, messages[1].pictures.len);
+    try t.expectEqualStrings("", messages[2].content);
+    try t.expectEqualStrings("y", messages[2].pictures[0].source.path);
+    // Out and in again.
+    var out: [1024]u8 = undefined;
+    const written = try p.writeRequest(&out, .{ .generate = .{ .id = 7, .messages = messages } });
+    var other: p.RequestStore = undefined;
+    const again = (try p.decodeRequest(written, &other)).generate.messages;
+    for (messages, again) |a, b| {
+        try t.expectEqualStrings(a.content, b.content);
+        try t.expectEqual(a.pictures.len, b.pictures.len);
+        for (a.pictures, b.pictures) |x, y| try t.expectEqualDeep(x, y);
+    }
+}
+
+test "parts that are not right are refused" {
+    const cases = [_]struct { []const u8, p.RequestError }{
+        .{ "{\"role\":\"user\",\"content\":[1]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"text\":\"x\"}]}", error.MissingField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"sound\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}", error.MissingField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":3}]}", error.BadField },
+        .{ "{\"role\":\"system\",\"content\":[{\"type\":\"image\",\"path\":\"x\"}]}", error.BadField },
+        .{ "{\"role\":\"assistant\",\"content\":[{\"type\":\"image\",\"path\":\"x\"}]}", error.BadField },
+        .{ "{\"role\":\"user\",\"content\":[" ++ "{\"type\":\"image\",\"path\":\"x\"}," ** 32 ++ "{\"type\":\"image\",\"path\":\"x\"}]}", error.TooManyPictures },
+    };
+    for (cases) |case| {
+        var line: [4096]u8 = undefined;
+        try t.expectError(case[1], p.decodeRequest(try std.fmt.bufPrint(&line, "{{\"op\":\"generate\",\"id\":1,\"messages\":[{s}]}}", .{case[0]}), &store));
+    }
+}
+
+test "a form goes along and is checked" {
+    const start = "{\"op\":\"generate\",\"id\":1,\"messages\":[]";
+    const plain = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{} } });
+    try t.expect(std.mem.indexOf(u8, plain, "form") == null);
+    const line = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .form = "{\"type\":\n\"object\"}", .tool_forms = true } });
+    const back = (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate;
+    try t.expectEqualStrings("{\"type\": \"object\"}", back.form);
+    try t.expect(back.tool_forms);
+    try t.expectEqualStrings("", (try p.decodeRequest(start ++ ",\"form\":null}", &store)).generate.form);
+    try refused(error.BadField, start ++ ",\"form\":[]}");
+    try refused(error.BadField, start ++ ",\"form\":\"json\"}");
+    try t.expectError(error.BadJson, p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .form = "[]" } }));
+    var text: [64]u8 = undefined;
+    const said = try p.writeEvent(&line_buffer, .{ .ready = .{ .model = "m", .context = 1, .load_ms = 1, .features = .{ .forms = true } } });
+    try t.expect((try p.decodeEvent(said[0 .. said.len - 1], &text)).ready.features.forms);
+}

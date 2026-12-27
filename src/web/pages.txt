@@ -1,0 +1,221 @@
+# Whole pages and what they write to the console ("= "). No fonts are there.
+--- the loop of an array that lies about its length ends
+<script>const a={length:3,0:1,2:3};console.log([].slice.call(a).length,[].slice.call([],0,0).length,[].unshift.call([]));</script>
+= 3 0 0
+--- for with odd beginnings
+<script>for(void 0;;)break;for(typeof x;;)break;function*g(){for(yield 1;;)break}console.log([...g()].length)</script>
+= 1
+--- a page nested too deep is still laid out
+<body><script>let h='';for(let i=0;i<2000;i++)h+='<div>';document.body.innerHTML=h;console.log(document.body.offsetWidth>0,document.querySelectorAll('div').length)</script>
+= More than 500 elements lie inside each other. The deepest are not shown.
+= true 2000
+--- calc in calc without end
+<div id=a style="width:10px"></div><script>a.style.width='calc('.repeat(5000)+'1px'+')'.repeat(5000);console.log(a.offsetWidth)</script>
+= 10
+--- 3D: half a turn mirrors, an eye makes near things large
+<style>body{margin:0}#a{width:100px;height:50px;transform:rotateY(180deg)}#p{perspective:100px;perspective-origin:0 0;width:100px;height:100px}#b{width:10px;height:10px;transform-origin:0 0;transform:translateZ(50px)}#s{transform-style:preserve-3d;transform:rotateY(90deg)}#t{width:40px;height:10px;transform:rotateY(-90deg)}</style><div id=a></div><div id=p><div id=b></div></div><div id=s><div id=t></div></div>
+<script>const r=x=>{const q=x.getBoundingClientRect();return [q.x,q.y,q.width,q.height].map(n=>Math.round(n)).join()};console.log(r(a),r(b));console.log(getComputedStyle(a).transform.slice(0,9),getComputedStyle(document.body).transform);console.log(document.elementFromPoint(5,60).id)</script>
+= 0,0,100,50 0,50,20,20
+= matrix3d( none
+= b
+--- shadow trees keep to themselves
+<style>p{width:11px}x-a::part(q){width:33px}x-a{width:300px;display:block}</style><p id=o></p><x-a><i id=l>light</i></x-a><script>
+const x=document.querySelector('x-a'),r=x.attachShadow({mode:'open'});r.innerHTML='<style>p{width:22px}:host{width:200px;height:9px}::slotted(i){display:block;width:44px}</style><p></p><b part=q style="display:block"></b><slot></slot><button>b</button>';
+const w=n=>n.offsetWidth;console.log(w(o),w(r.querySelector('p')),w(r.querySelector('b')),w(l),w(x),x.offsetHeight);
+console.log(document.querySelectorAll('p').length,l.assignedSlot===r.querySelector('slot'),x.children.length,x.innerHTML);
+document.onclick=e=>console.log('doc',e.target===x,e.composedPath().length>3);r.onclick=e=>console.log('root',e.target.localName);r.querySelector('button').click();
+r.querySelector('button').dispatchEvent(new Event('click',{bubbles:true}));
+l.slot='none';console.log(w(l));try{x.attachShadow({mode:'open'})}catch(e){console.log(e.name)}
+const s=new CSSStyleSheet;s.replaceSync('p{width:55px}');r.adoptedStyleSheets=[s];console.log(w(r.querySelector('p')),w(o));</script>
+= 11 22 33 44 300 9
+= 1 true 1 <i id="l">light</i>
+= root button
+= doc true true
+= root button
+= 0
+= NotSupportedError
+= 55 11
+--- a shadow tree that is written in the page
+<div id=d><template shadowrootmode=open><style>:host{width:70px}</style><slot name=a></slot></template><i slot=a id=i style="display:block;width:5px">x</i></div><script>console.log(d.offsetWidth,i.offsetWidth,d.shadowRoot.mode,d.childNodes.length)</script>
+= 70 5 open 1
+--- slotchange and closed roots
+<x-b></x-b><script>const b=document.querySelector('x-b'),r=b.attachShadow({mode:'closed'});r.innerHTML='<slot></slot>';r.addEventListener('slotchange',e=>console.log('change',e.target.assignedNodes().length));b.append('t');console.log(b.shadowRoot)</script>
+= null
+= change 1
+--- canvas filters and tones
+<canvas id=c width=20 height=20></canvas><script>const x=c.getContext('2d');x.fillStyle='#808080';x.fillRect(0,0,20,20);x.globalCompositeOperation='color';x.fillStyle='red';x.fillRect(0,0,20,20);const d=x.getImageData(5,5,1,1).data;console.log(x.globalCompositeOperation,d[0]>d[1]+50,d[1]===d[2]);
+x.globalCompositeOperation='source-over';x.filter='grayscale(1)';x.fillRect(0,0,20,20);const e=x.getImageData(5,5,1,1).data;console.log(x.filter,e[0]===e[1]&&e[1]===e[2]);x.filter='nonsense';console.log(x.filter)</script>
+= color true true
+= grayscale(1) true
+= grayscale(1)
+--- a click sets a box past what a library put on it, as React does
+<body><input type=checkbox id=c><script>const P=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked');let seen=c.checked;Object.defineProperty(c,'checked',{configurable:true,get(){return P.get.call(this)},set(v){seen=v;P.set.call(this,v)}});c.onclick=()=>console.log(seen,c.checked);c.click()</script>
+= false true
+--- errors name the line of the page
+<script>window.onerror=(m,f,l)=>{console.log(l);return true}</script><p>
+<script>
+x.y
+</script>
+<script>document.write('<i>\n\n</i>')</script>
+<script>
+q.r
+</script>
+<script type=module>
+a.b
+</script>
+= 3
+= 7
+= 10
+--- what spans all columns lies between them
+<style>body{margin:0}#p{columns:2;column-gap:20px;width:220px;column-rule:2px solid red}#p div{height:10px}#s{column-span:all}</style><div id=p><div id=a></div><div id=b></div><div id=s></div><div id=c></div><div id=d></div></div><script>console.log([a,b,s,c,d].map(n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join(' '),p.offsetHeight)</script>
+= 0,0,100 120,0,100 0,10,220 0,20,100 120,20,100 30
+--- rules, selectors and colours nested without end are passed over
+<style>p{width:8px}</style><p id=p></p><script>const n=3e4;for(const [a,b,c] of [[':is(','p',')'],['p:not(','i',')'],['@media all{','p{width:1px}','}'],['p{&{','width:1px','}}']]){const s=document.createElement('style');s.textContent=a.repeat(n)+b+c.repeat(n)+(a.endsWith('(')?'{width:1px}':'');document.head.append(s)}
+p.style.color='color-mix(in srgb,'.repeat(n)+'red,blue)'.repeat(n);p.style.display='grid';p.style.gridTemplateColumns='repeat(9,'.repeat(n)+'1px'+')'.repeat(n);console.log(p.offsetWidth,CSS.supports('(not '.repeat(n)+'(color:red)'+')'.repeat(n))!==undefined)</script>
+= 8 true
+--- a selector looks everywhere it must, and no further
+<style>.a .b>.c u{display:block;width:7px}.zz u{width:9px!important}b ~ .c u{width:9px!important}</style><div class=a><div class=b><p></p><i></i><div class=c><p></p><u id=u></u></div></div></div><script>console.log(['.a > .b p ~ .c > p + u','.a i + p ~ u','.b > i ~ .c u','.a .a u','div div div > u','div div div div > u',':not(.a .c) > u'].map(s=>+u.matches(s)).join(''),u.offsetWidth)</script>
+= 1010100 7
+--- a large shadow with round corners
+<button style="border-radius:3px;box-shadow:0 0 9999px 9999px red">x</button><script>requestAnimationFrame(()=>console.log('drawn'))</script>
+= drawn
+--- TypeScript in a page, with and without JSX
+<script>window.React={createElement:(t,p,...c)=>typeof t=='function'?t({...p,children:c}):t+':'+c.join('')}</script>
+<script type="text/babel" data-presets="react,typescript">
+interface P { n: number; children?: any }
+const Box = <T,>({ n }: P & { t?: T }): string => <b>{n as number}</b>;
+console.log(<Box<string> n={1 + 1} t="x">It's</Box>);
+</script>
+<script type="text/typescript">enum Kind { A, B } console.log(Kind[1], Kind.A as number)</script>
+<script type="module" lang="ts">
+import { A, type B } from "data:text/javascript,export const A=1";
+import { OnlyType } from "data:text/javascript,";
+import type X from "nowhere";
+interface Local {}
+export type { B }; export { Local };
+const a: OnlyType = A;
+console.log(a);
+</script>
+= b:2
+= B 0
+= 1
+--- a table takes in what is no row or cell
+<style>body{margin:0;font:10px monospace}figure{display:table;margin:20px 0 0 30px}figcaption{display:table-caption;caption-side:bottom}img{width:50px;height:20px;display:inline-block;vertical-align:top}.t{display:table}.c{display:table-cell;width:40px;height:10px}</style><figure><span><img id=i></span><figcaption>a</figcaption></figure><div class=t><div class=c id=a></div> <div class=c id=b></div></div><script>const R=n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()};console.log(R(i),a.offsetTop===b.offsetTop,b.offsetLeft-a.offsetLeft)</script>
+= 30,20,50 true 40
+--- columns give way to min-width, and to what scrolls
+<style>body{margin:0;width:200px}.w{width:600px;height:1px}</style><div style="display:grid;grid-template-columns:auto"><main id=a style="min-width:0"><div class=w></div></main></div><div style="display:grid;grid-template-columns:repeat(4,1fr)"><p id=b style="grid-column:1/span 4;margin:0"><i class=w style="display:block"></i></p></div><div style="display:grid"><div style="width:100%;min-width:fit-content" id=c><i style="display:inline-block;width:90px"></i> <i style="display:inline-block;width:90px"></i> <i style="display:inline-block;width:90px"></i></div></div><div style="display:grid;height:18px;place-items:center"><svg id=d viewBox="0 0 40 10" style="width:auto;height:100%;display:block"></svg></div><script>console.log(a.offsetWidth,b.offsetWidth,c.offsetWidth,d.getBoundingClientRect().height)</script>
+= 200 200 200 18
+--- calculations in media, and conditions of imports
+<style>@import url("data:text/css,%23a{width:5px}") supports(display:grid) screen and (min-width:calc(300px + 1px));@import url("data:text/css,%23a{height:5px}") print;@import url("data:text/css,%23a{color:red!important}%23b{width:3px}") layer(x);#b{height:4px}@media (max-width:calc(401px - 1px)){#b{margin-left:6px}}@media (width >= max(401px,20em)){#b{margin-left:9px}}@layer y{#b{width:8px}}</style><div id=a></div><div id=b></div><script>console.log(a.offsetWidth,a.offsetHeight,b.offsetWidth,b.offsetHeight,getComputedStyle(b).marginLeft)</script>
+= 5 0 8 4 6px
+--- words that may break anywhere make a box narrow
+<style>body{margin:0;font:10px monospace}div{width:min-content}</style><div id=a style="overflow-wrap:break-word">aaaaaaaaaa</div><div id=b style="overflow-wrap:anywhere">aaaaaaaaaa</div><div id=c style="word-break:break-word">aaaaaaaaaa</div><script>console.log(a.offsetWidth>b.offsetWidth*5,b.offsetWidth===c.offsetWidth)</script>
+= true true
+--- no 3D, and the page is told
+<canvas id=c></canvas><script>c.addEventListener('webglcontextcreationerror',e=>console.log(e.type,e.statusMessage.length>20));console.log(c.getContext('webgl2'),c.getContext('nonsense'),typeof WebGLRenderingContext)</script>
+= WebGL is not there: this viewer draws pages with the processor, without 3D hardware. getContext("webgl2") gives null.
+= webglcontextcreationerror true
+= null null undefined
+--- a worker: messages, a port, an error and the end
+<script>
+const w=new Worker(URL.createObjectURL(new Blob([`importScripts(URL.createObjectURL(new Blob(['var k=2'])));
+onmessage=e=>{const{m,p,bad}=e.data;if(bad)throw 'bad';if(p){p.onmessage=x=>p.postMessage(x.data+1);return}
+postMessage({n:m.get('a')*k,d:e.data.d,same:e.data.me===e.data,b:e.data.b.byteLength,doc:typeof document,win:typeof window,name,i:self instanceof DedicatedWorkerGlobalScope,o:origin})}`])),{name:'x'});
+w.onmessage=e=>{console.log(JSON.stringify(e.data));const c=new MessageChannel();c.port1.onmessage=x=>{console.log('port',x.data);w.postMessage({bad:1})};w.postMessage({p:c.port2},[c.port2]);c.port1.postMessage(4)};
+w.onerror=e=>{console.log('error',e.message);w.terminate();w.postMessage(1);console.log('end')};
+const me={m:new Map([['a',21]]),d:new Date(0),b:new ArrayBuffer(8)};me.me=me;w.postMessage(me,[me.b]);console.log(me.b.byteLength);
+</script>
+= 0
+= {"n":42,"d":"1970-01-01T00:00:00.000Z","same":true,"b":8,"doc":"undefined","win":"undefined","name":"x","i":true,"o":"https://page.test"}
+= port 5
+= Uncaught bad
+= error Uncaught bad
+= end
+--- a script in an attribute finds the names of its element, its form and the document
+<form action="/x"><input value=1 id=i onclick="value+=2;console.log(value,tagName,action,typeof querySelector,this===event.target,d)"></form><script>var d='mine';i.click()</script>
+= 12 INPUT https://page.test/x function true mine
+--- streams: tee, transform, pipe
+<script>
+(async()=>{const s=new ReadableStream({n:0,pull(c){this.n<3?c.enqueue(new Uint8Array([97+this.n++])):c.close()}});const[a,b]=s.tee();
+console.log(await new Response(a).text(),await new Response(b.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({transform(x,c){c.enqueue(x.toUpperCase())},flush(c){c.enqueue('!')}})).pipeThrough(new TextEncoderStream())).text());
+const l=[];await ReadableStream.from([1,2]).pipeTo(new WritableStream({write(x){l.push(x)},close(){l.push('end')}}));console.log(l.join(),s.locked);
+const e=new ReadableStream({start(c){c.error(new RangeError('no'))}});await e.getReader().read().catch(x=>console.log(x.name))})()
+</script>
+= abc ABC!
+= 1,2,end true
+= RangeError
+--- a page inside of the page: its own world, messages, a port, moving on, taken away
+<iframe id=f name=in style="width:200px;height:100px;border:0" srcdoc="<style>body{margin:0;background:#0f0}</style><p id=x>in</p><script>var own=1;addEventListener('message',e=>{if(e.ports[0]){e.ports[0].postMessage([innerWidth,innerHeight,name,origin,parent!==self,top===parent]);return}e.source.postMessage({got:e.data,from:e.origin},'*');parent.postMessage('not for you','https://other.test')});try{parent.document}catch(e){console.log('in',e.name)}</script>"></iframe>
+<script>
+const F=f,w=f.contentWindow;console.log(w===f.contentWindow,f.contentDocument,typeof own);
+addEventListener('message',e=>{console.log(JSON.stringify(e.data),e.origin,e.source===w);const c=new MessageChannel();c.port1.onmessage=x=>{console.log('port',JSON.stringify(x.data));f.onload=()=>{console.log('again');F.remove();console.log(w.closed,F.contentWindow)};f.srcdoc='<p>two'};w.postMessage(0,'/',[c.port2])},{once:true});
+f.onload=()=>{console.log('loaded',typeof x);w.postMessage({a:[1,new Date(5)]},'https://page.test')};
+addEventListener('load',()=>console.log('all'));
+</script>
+= contentDocument of an iframe is not supported in this viewer.
+= true null undefined
+= in SecurityError
+= loaded undefined
+= all
+= {"got":{"a":[1,"1970-01-01T00:00:00.005Z"]},"from":"https://page.test"} https://page.test true
+= Failed to execute 'postMessage' on 'DOMWindow': The target origin provided ('https://other.test') does not match the recipient window's origin ('https://page.test').
+= port [200,100,"in","https://page.test",true,true]
+= again
+= true null
+--- a sandbox
+<script>addEventListener('message',e=>console.log(e.data,e.origin))</script>
+<iframe sandbox srcdoc="<script>parent.postMessage('no','*')</script>"></iframe>
+<iframe sandbox="allow-scripts" srcdoc="<script>let s;try{localStorage}catch(e){s=e.name}parent.postMessage(s+' '+origin,'*')</script>"></iframe>
+= The sandbox of a page inside of the page allows it no scripts.
+= SecurityError null null
+--- readings stand above their signs
+<p style="font:20px/1.5 sans-serif"><ruby><span id=a>AB</span><rp>(</rp><rt id=b>x</rt><rp>)</rp></ruby> <span id=c>C</span></p>
+<script>const r=(i)=>document.getElementById(i).getBoundingClientRect(),A=r('a'),B=r('b'),C=r('c');console.log(B.bottom<=A.top+6,Math.abs((A.left+A.right-B.left-B.right)/2)<1,Math.abs(A.bottom-C.bottom)<1,B.height)</script>
+= true true true 10
+--- names of elements give way to what scripts make
+<script id=__NEXT_DATA__ type=application/json>{"page":"/"}</script><p id=a1></p><p id=a2></p><p id=a3></p><p id=a4></p><p id=a5></p><p id=toString></p><p id=addEventListener></p>
+<script>
+"use strict";
+console.log(__NEXT_DATA__.textContent,'__NEXT_DATA__' in window,Object.hasOwn(window,'__NEXT_DATA__'));
+window.__NEXT_DATA__=JSON.parse(document.getElementById('__NEXT_DATA__').textContent);
+console.log(__NEXT_DATA__.page,Object.hasOwn(window,'__NEXT_DATA__'));
+delete window.__NEXT_DATA__;console.log(__NEXT_DATA__.id);
+a1=1;Object.defineProperty(window,'a5',{value:5,configurable:true});
+console.log(a1,a5,typeof toString,typeof addEventListener,typeof a6);
+</script>
+<script>var a2;function a3(){} let a4=4;console.log(typeof a2,typeof a3,a4,window.a4.id)</script>
+= {"page":"/"} true false
+= / true
+= __NEXT_DATA__
+= 1 5 function function undefined
+= undefined function 4 a4
+--- the names in a document and in a form
+<form name=fo><input name=action><input name=plain></form><img name=pic id=pid><form name=title></form>
+<script>console.log(document.fo===fo,document.pic===document.pid,document.title.tagName,'zz' in document);fo.plain=1;fo.mine=2;document.fo=3;console.log(fo.plain.name,fo.mine,document.fo.tagName,fo.action.name)</script>
+= true true FORM false
+= plain 2 FORM action
+--- one of a kind: their classes, times, documents of their own
+<p id=p></p><script>
+console.log(navigator instanceof Navigator,location instanceof Location,history instanceof History,performance instanceof Performance,Object.hasOwn(history,'pushState'),typeof History.prototype.pushState,String(navigator),typeof setImmediate);
+const was=History.prototype.pushState;History.prototype.pushState=function(...a){console.log('pushed',a[2]);return was.apply(this,a)};history.pushState({a:1},'','?x');console.log(location.search,history.state.a);
+performance.mark('a',{startTime:5,detail:{q:1}});performance.mark('b',{startTime:9});const m=performance.measure('m','a','b'),n=performance.measure('n',{start:'a',duration:2});
+console.log(m.startTime,m.duration,n.duration,performance.measure('o','navigationStart','a').duration,performance.getEntriesByName('a','mark')[0].detail.q);
+performance.clearMarks('a');try{performance.measure('x','a')}catch(e){console.log(e.name)}
+console.log(performance.getEntriesByType('mark').length,performance.getEntriesByType('navigation')[0].type,performance.getEntriesByType('measure').length);
+const d=document.implementation.createHTMLDocument('');d.body.innerHTML='<form></form><form></form>';console.log(d.body.childNodes.length,d.body.firstChild.ownerDocument===d,d.defaultView,p.ownerDocument===document,document.ownerDocument);
+const a=document.createAttribute('Title');a.value='t';p.setAttributeNode(a);console.log(p.title,a.ownerElement===p,p.webkitMatchesSelector('[title=t]'));
+new PerformanceObserver(l=>console.log(l.getEntries().map(e=>e.name).join())).observe({type:'measure',buffered:true});
+requestIdleCallback(i=>console.log(i.didTimeout,i.timeRemaining()>0));
+onload=()=>setTimeout(()=>{const e=performance.getEntriesByType('navigation')[0];console.log(e.loadEventEnd>0,performance.timing.loadEventEnd>=performance.timing.navigationStart)},20);
+</script>
+= true true true true false function [object Navigator] undefined
+= pushed ?x
+= ?x 1
+= 5 4 2 5 1
+= SyntaxError
+= 1 navigate 3
+= 2 true null true null
+= t true true
+= m,n,o
+= false true
+= true true

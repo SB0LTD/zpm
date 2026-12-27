@@ -1,0 +1,577 @@
+//! Wan's transformer (2.2 TI2V 5B): a noisy clip, a time and an encoded
+//! prompt to the direction in which the clip lies. Written after the
+//! reference in Hugging Face's diffusers (transformer_wan.py, Apache-2.0);
+//! the names in the file are those of Wan's own code.
+//!
+//! Sizes are read from the file, so that small models work, too.
+const std = @import("std");
+const gen = @import("image_gen");
+const files = @import("files.sig");
+const device = gen.device;
+const nn = gen.nn;
+const weights = gen.weights;
+const Device = device.Device;
+const Dense = files.Dense;
+const Cache = gen.step_cache.Cache;
+pub const Error = files.Error;
+
+pub const lanes = 128;
+pub const max_width = 5120;
+pub const max_layers = 40;
+/// Tokens the prompt is filled up to; all of them are looked at.
+pub const words = 512;
+/// Places a side for one token.
+pub const side = 2;
+const time_width = 256;
+const epsilon = 1e-6;
+/// Rows of the feed-forward part at a time.
+const forward_rows = 1024;
+/// Products of numbers in one look around, so that the screen, which may
+/// hang on the same card, never waits long.
+const most_at_once = 1 << 40;
+
+/// Six rows for each block, or two for the end: shift, scale and gate, for
+/// the look around and for the feed-forward part.
+const Six = [6 * max_width]f32;
+
+const Look = struct {
+    q: Dense,
+    k: Dense,
+    v: Dense,
+    out: Dense,
+    q_gain: u64 = 0,
+    k_gain: u64 = 0,
+
+    fn open(file: *const files.Gguf, changes: ?*files.Changes, name: []const u8, width: u64) Error!Look {
+        var n: weights.Name = .{};
+        return .{
+            .q = try .open(file, changes, try n.of("{s}.q", .{name}), width, width),
+            .k = try .open(file, changes, try n.of("{s}.k", .{name}), width, width),
+            .v = try .open(file, changes, try n.of("{s}.v", .{name}), width, width),
+            .out = try .open(file, changes, try n.of("{s}.o", .{name}), width, width),
+        };
+    }
+    fn place(self: *Look, d: *Device, file: *const files.Gguf, changes: ?*files.Changes, name: []const u8, width: usize) Error!void {
+        var n: weights.Name = .{};
+        self.q.bias = try files.rowOn(d, file, changes, try n.of("{s}.q", .{name}), true, width);
+        self.k.bias = try files.rowOn(d, file, changes, try n.of("{s}.k", .{name}), true, width);
+        self.v.bias = try files.rowOn(d, file, changes, try n.of("{s}.v", .{name}), true, width);
+        self.out.bias = try files.rowOn(d, file, changes, try n.of("{s}.o", .{name}), true, width);
+        self.q_gain = try files.rowOn(d, file, changes, try n.of("{s}.norm_q", .{name}), false, width);
+        self.k_gain = try files.rowOn(d, file, changes, try n.of("{s}.norm_k", .{name}), false, width);
+    }
+
+    /// x (in the products' kind) looks at `seen`; out[n][width] f32.
+    fn run(self: *const Look, d: *Device, x: u64, n: u64, seen: u64, keys: u64, turned: u64, out: u64) Error!void {
+        const width = self.q.matrix.outputs;
+        const heads = width / lanes;
+        const kind = device.width(d.operand);
+        const mark = d.used;
+        defer d.used = mark;
+        const q = try d.take(n * width * kind);
+        const k = try d.take(keys * width * kind);
+        const v = try d.take(keys * width * kind);
+        try sorted(d, &self.q, x, n, self.q_gain, turned, q);
+        try sorted(d, &self.k, seen, keys, self.k_gain, turned, k);
+        try sorted(d, &self.v, seen, keys, 0, 0, v);
+        if (d.card != null) {
+            const some = std.math.clamp(most_at_once / (n * keys * lanes * 2), 1, heads);
+            var head: u64 = 0;
+            while (head < heads) : (head += some) try d.attend(.{
+                .p = .{ q + head * n * lanes * kind, k + head * keys * lanes * kind, v + head * keys * lanes * kind, out + head * lanes * 4, 0, 0 },
+                .n = .{ @intCast(n), @intCast(keys), lanes, @intCast(@min(some, heads - head)), 1, @intCast(width), 0, 0, 0, 0 },
+                .f = .{ 1 / @sqrt(@as(f32, lanes)), 0 },
+            }, d.operand);
+        } else try (nn.Attention{ .q = q, .k = k, .v = v, .heads = heads, .lanes = lanes, .queries = n, .keys = keys }).run(d, out);
+        try d.run(.convert, n * width, .{ .p = .{ out, q, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try self.out.apply(d, q, n, out);
+    }
+    fn sorted(d: *Device, m: *const Dense, x: u64, n: u64, gain: u64, turned: u64, out: u64) Error!void {
+        const width = m.matrix.outputs;
+        const mark = d.used;
+        defer d.used = mark;
+        const y = try d.take(n * width * 4);
+        try m.apply(d, x, n, y);
+        if (gain != 0) {
+            const rms = try d.take(n * 4);
+            try d.run(.row_rms, n, .{ .p = .{ y, rms, 0, 0, 0, 0 }, .n = .{ @intCast(width), 1, @intCast(width), 0, 0, 0, 0, 0, 0, 0 }, .f = .{ epsilon, 0 } });
+            try d.run(.scaled, n * width, .{ .p = .{ y, rms, gain, 0, y, 0 }, .n = .{ @intCast(width), nn.number(.f32), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        }
+        try d.run(.sort_heads, n * width, .{ .p = .{ y, 0, 0, turned, out, 0 }, .n = .{ lanes, @intCast(width / lanes), 0, @intCast(width), @intCast(n), nn.number(d.operand), 0, 0, 0, 0 } });
+    }
+};
+
+const Block = struct {
+    own: Look,
+    prompt: Look,
+    up: Dense,
+    down: Dense,
+    /// Shift and scale before the look at the prompt.
+    norm: u64 = 0,
+
+    fn matrices(self: *Block) [10]*nn.Matrix {
+        var all: [10]*nn.Matrix = undefined;
+        for (&all, self.denses()) |*m, x| m.* = &x.matrix;
+        return all;
+    }
+    fn denses(self: *Block) [10]*Dense {
+        return .{ &self.own.q, &self.own.k, &self.own.v, &self.own.out, &self.prompt.q, &self.prompt.k, &self.prompt.v, &self.prompt.out, &self.up, &self.down };
+    }
+
+    /// x[n][width] f32, changed in place. `now` and `start` are six rows on
+    /// the device each; the first `still` rows go by `start`.
+    fn run(self: *const Block, d: *Device, x: u64, n: u64, still: u64, turned: u64, text: u64, now: u64, start: u64) Error!void {
+        const width = self.up.matrix.inputs;
+        const hidden = self.up.matrix.outputs;
+        const kind = device.width(d.operand);
+        const row = width * 4;
+        const mark = d.used;
+        defer d.used = mark;
+        {
+            const inside = d.used;
+            defer d.used = inside;
+            const y = try d.take(n * width * 4);
+            const in = try d.take(n * width * kind);
+            try shifted(d, x, n, width, still, now, start, in);
+            try self.own.run(d, in, n, in, n, turned, y);
+            try d.run(.add_gated, n * width, .{ .p = .{ x, y, now + 2 * row, start + 2 * row, 0, 0 }, .n = .{ @intCast(width), @intCast(still), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try shifted(d, x, n, width, 0, self.norm, 0, in);
+            try self.prompt.run(d, in, n, text, words, 0, y);
+            try d.run(.add, n * width, .{ .p = .{ x, y, 0, 0, 0, 0 } });
+        }
+        const up = try self.up.unpack(d);
+        const down = try self.down.unpack(d);
+        const some: u64 = @min(n, forward_rows);
+        const in = try d.take(some * width * kind);
+        const wide = try d.take(some * hidden * 4);
+        const bent = try d.take(some * hidden * kind);
+        const y = try d.take(some * width * 4);
+        var from: u64 = 0;
+        while (from < n) : (from += some) {
+            const rows = @min(some, n - from);
+            const here = x + from * width * 4;
+            const left: u32 = @intCast(@min(rows, still -| from));
+            try shifted(d, here, rows, width, left, now + 3 * row, start + 3 * row, in);
+            try d.multiply(.{ .rows = rows, .inner = width, .columns = hidden, .x = in, .w = up, .out = wide });
+            try d.run(.gelu, rows * hidden, .{ .p = .{ wide, self.up.bias, 0, bent, 0, 0 }, .n = .{ @intCast(hidden), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try d.multiply(.{ .rows = rows, .inner = hidden, .columns = width, .x = bent, .w = down, .out = y });
+            try d.run(.bias, rows * width, .{ .p = .{ y, self.down.bias, 0, 0, 0, 0 }, .n = .{ @intCast(width), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try d.run(.add_gated, rows * width, .{ .p = .{ here, y, now + 5 * row, start + 5 * row, 0, 0 }, .n = .{ @intCast(width), left, 0, 0, 0, 0, 0, 0, 0, 0 } });
+        }
+    }
+};
+
+/// Normed rows times a scale and plus a shift.
+fn shifted(d: *Device, x: u64, n: u64, width: u64, still: u64, by: u64, first: u64, out: u64) Error!void {
+    const mark = d.used;
+    defer d.used = mark;
+    const moments = try d.take(n * 8);
+    try d.run(.row_moments, n, .{ .p = .{ x, moments, 0, 0, 0, 0 }, .n = .{ @intCast(width), 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .f = .{ epsilon, 0 } });
+    try d.run(.shifted, n * width, .{ .p = .{ x, moments, by, out, first, 0 }, .n = .{ @intCast(width), nn.number(d.operand), @intCast(still), 0, 0, 0, 0, 0, 0, 0 } });
+}
+
+/// A clip in tokens.
+pub const Shape = struct {
+    frames: usize,
+    high: usize,
+    wide: usize,
+
+    pub fn picture(s: Shape) usize {
+        return s.high * s.wide;
+    }
+    pub fn tokens(s: Shape) usize {
+        return s.frames * s.picture();
+    }
+    /// Places of the latents.
+    pub fn places(s: Shape) usize {
+        return s.tokens() * side * side;
+    }
+};
+
+/// What a time does to the model.
+pub const Time = struct {
+    /// NaN: nothing worked out yet.
+    t: f32 = std.math.nan(f32),
+    embedded: [max_width]f32 = undefined,
+    six: Six = undefined,
+};
+
+pub const Transformer = struct {
+    file: files.Gguf = .{},
+    changes: ?*files.Changes = null,
+    width: usize = 0,
+    hidden: usize = 0,
+    layers: usize = 0,
+    text_width: usize = 0,
+    /// Channels of the latents.
+    deep: usize = 0,
+    blocks: [max_layers]Block = undefined,
+    tables: [max_layers]Six = undefined,
+    last_table: [2 * max_width]f32 = undefined,
+    time0: Dense = .{},
+    time2: Dense = .{},
+    time_six: Dense = .{},
+    time0_bias: [max_width]f32 = undefined,
+    time2_bias: [max_width]f32 = undefined,
+    time_six_bias: Six = undefined,
+    text0: Dense = .{},
+    text2: Dense = .{},
+    in_weight: u64 = 0,
+    in_bias: u64 = 0,
+    last: Dense = .{},
+    last_weight: u64 = 0,
+    /// Where the matrices of the blocks start on the device, how many blocks
+    /// stay there and how many are there now.
+    first: u64 = 0,
+    kept: usize = 0,
+    loaded: usize = 0,
+
+    pub fn open(self: *Transformer, bytes: []const u8, changes: ?*files.Changes) Error!void {
+        self.changes = changes;
+        self.loaded = 0;
+        self.kept = 0;
+        const f = &self.file;
+        try f.open(bytes);
+        const in = try f.shape("patch_embedding.weight");
+        if (in.len != 5) return weights.wrong("patch_embedding.weight has {d} dimensions", .{in.len});
+        self.width = @intCast(in[0]);
+        self.deep = @intCast(in[1]);
+        self.hidden = @intCast((try f.shape("blocks.0.ffn.0.weight"))[0]);
+        self.text_width = @intCast((try f.shape("text_embedding.0.weight"))[1]);
+        if (self.width == 0 or self.width % lanes != 0 or self.width > max_width or self.hidden % 16 != 0 or self.hidden > files.max_row or self.text_width % 16 != 0 or self.deep > max_deep or self.deep % 4 != 0) return weights.wrong("a model of {d} by {d} numbers is not known here", .{ self.width, self.hidden });
+        self.layers = 0;
+        while (self.layers < max_layers) : (self.layers += 1) {
+            const i = self.layers;
+            var prefix: weights.Name = .{};
+            var name: weights.Name = .{};
+            const at = try prefix.of("blocks.{d}", .{i});
+            if (!f.has(try name.of("{s}.modulation", .{at}))) break;
+            self.blocks[i] = .{
+                .own = try .open(f, changes, try name.of("{s}.self_attn", .{at}), self.width),
+                .prompt = try .open(f, changes, try name.of("{s}.cross_attn", .{at}), self.width),
+                .up = try .open(f, changes, try name.of("{s}.ffn.0", .{at}), self.hidden, self.width),
+                .down = try .open(f, changes, try name.of("{s}.ffn.2", .{at}), self.width, self.hidden),
+            };
+            (try f.tensor(try name.of("{s}.modulation", .{at}), &.{ 6, self.width })).read(0, self.tables[i][0 .. 6 * self.width]);
+        }
+        if (self.layers == 0) return weights.wrong("the file has no layers", .{});
+        (try f.tensor("head.modulation", &.{ 2, self.width })).read(0, self.last_table[0 .. 2 * self.width]);
+        self.time0 = try .open(f, changes, "time_embedding.0", self.width, time_width);
+        self.time2 = try .open(f, changes, "time_embedding.2", self.width, self.width);
+        self.time_six = try .open(f, changes, "time_projection.1", 6 * self.width, self.width);
+        try files.row(f, changes, "time_embedding.0", true, self.time0_bias[0..self.width]);
+        try files.row(f, changes, "time_embedding.2", true, self.time2_bias[0..self.width]);
+        try files.row(f, changes, "time_projection.1", true, self.time_six_bias[0 .. 6 * self.width]);
+        self.text0 = try .open(f, changes, "text_embedding.0", self.width, self.text_width);
+        self.text2 = try .open(f, changes, "text_embedding.2", self.width, self.width);
+        self.last = try .open(f, changes, "head.head", self.patch(), self.width);
+    }
+    pub const max_deep = 64;
+    pub const block_slots = 10;
+    pub const slots = max_layers * block_slots + 6;
+    /// Every matrix that may be changed, by its number; null: this model has
+    /// no such layer.
+    pub fn dense(self: *Transformer, slot: usize) ?*Dense {
+        if (slot < max_layers * block_slots) return if (slot / block_slots < self.layers) self.blocks[slot / block_slots].denses()[slot % block_slots] else null;
+        return switch (slot - max_layers * block_slots) {
+            0 => &self.text0,
+            1 => &self.text2,
+            2 => &self.time0,
+            3 => &self.time2,
+            4 => &self.time_six,
+            else => &self.last,
+        };
+    }
+    /// Numbers of a token.
+    pub fn patch(self: *const Transformer) usize {
+        return self.deep * side * side;
+    }
+
+    pub fn matrixBytes(self: *Transformer) u64 {
+        var sum: u64 = 0;
+        for (self.blocks[0..self.layers]) |*b| for (b.matrices()) |m| {
+            sum += m.bytes();
+        };
+        return sum;
+    }
+    /// Everything but the matrices of the blocks; then `keep`, then `load`.
+    pub fn place(self: *Transformer, d: *Device) Error!void {
+        const f = &self.file;
+        const c = self.changes;
+        const w = self.width;
+        for (self.blocks[0..self.layers], 0..) |*b, i| {
+            var prefix: weights.Name = .{};
+            var name: weights.Name = .{};
+            const at = try prefix.of("blocks.{d}", .{i});
+            try b.own.place(d, f, c, try name.of("{s}.self_attn", .{at}), w);
+            try b.prompt.place(d, f, c, try name.of("{s}.cross_attn", .{at}), w);
+            b.up.bias = try files.rowOn(d, f, c, try name.of("{s}.ffn.0", .{at}), true, self.hidden);
+            b.down.bias = try files.rowOn(d, f, c, try name.of("{s}.ffn.2", .{at}), true, w);
+            // Together: a multiple of 256 bytes each.
+            b.norm = try files.rowOn(d, f, c, try name.of("{s}.norm3", .{at}), true, w);
+            if (try files.rowOn(d, f, c, try name.of("{s}.norm3", .{at}), false, w) != b.norm + w * 4) unreachable;
+        }
+        self.in_weight = try d.take(w * self.patch() * device.width(d.operand));
+        {
+            const mark = d.used;
+            defer d.used = mark;
+            const from = try f.tensor("patch_embedding.weight", &.{ w, self.deep, 1, side, side });
+            const raw = try d.take(from.bytes.len);
+            try d.put(raw, from.bytes);
+            try d.run(.unpack, from.values, .{ .p = .{ raw, self.in_weight, 0, 0, 0, 0 }, .n = .{ nn.number(from.kind), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        }
+        self.in_bias = try files.rowOn(d, f, c, "patch_embedding", true, w);
+        self.text0.bias = try files.rowOn(d, f, c, "text_embedding.0", true, w);
+        self.text2.bias = try files.rowOn(d, f, c, "text_embedding.2", true, w);
+        self.last.bias = try files.rowOn(d, f, c, "head.head", true, self.patch());
+        self.last_weight = try self.last.unpack(d);
+        self.first = d.base + d.used;
+        self.loaded = 0;
+    }
+    /// Keeps as many blocks as leave `room` free, at most `most`, and gives
+    /// back where the free part starts.
+    pub fn keep(self: *Transformer, d: *const Device, most: usize, room: u64) u64 {
+        // The processor uses the file itself.
+        if (d.card == null) return self.first - d.base;
+        var at = self.first - d.base;
+        const all = @min(most, self.layers);
+        self.kept = for (self.blocks[0..all], 0..) |*b, i| {
+            var bytes: u64 = 0;
+            for (b.matrices()) |m| bytes += m.bytes();
+            if (at + bytes + room > d.size) break i;
+            at += bytes;
+        } else all;
+        self.loaded = @min(self.loaded, self.kept);
+        for (self.blocks[self.kept..self.layers]) |*b| for (b.matrices()) |m| {
+            m.place = 0;
+        };
+        return at;
+    }
+    /// Puts the matrices of the next block on the device. False: all are there.
+    pub fn load(self: *Transformer, d: *Device) Error!bool {
+        if (self.loaded >= self.kept) return false;
+        var at = self.first;
+        for (self.blocks[0..self.loaded]) |*b| for (b.matrices()) |m| {
+            at += m.bytes();
+        };
+        // The disk works ahead by two blocks.
+        for (self.blocks[self.loaded..@min(self.kept, self.loaded + 3)], 0..) |*b, i| {
+            if (i == 2 or self.loaded == 0) for (b.matrices()) |m| device.Pages.soon(m.from.bytes);
+        }
+        for (self.blocks[self.loaded].matrices()) |m| {
+            try m.keep(d, at);
+            device.Pages.done(m.from.bytes);
+            at += m.bytes();
+        }
+        self.loaded += 1;
+        return true;
+    }
+    pub fn part(self: *const Transformer) f32 {
+        return if (self.kept == 0) 1 else @as(f32, @floatFromInt(self.loaded)) / @as(f32, @floatFromInt(self.kept));
+    }
+    /// The memory from `from` on is used for something else: `load` brings
+    /// back what lay there.
+    pub fn yield(self: *Transformer, d: *const Device, from: u64) void {
+        if (d.card == null) return;
+        var at = self.first;
+        for (self.blocks[0..self.loaded], 0..) |*b, i| {
+            for (b.matrices()) |m| at += m.bytes();
+            if (at > from) {
+                self.loaded = i;
+                return;
+            }
+        }
+    }
+
+    /// Memory that `step` needs at most, beside what stays.
+    pub fn stepBytes(self: *const Transformer, d: *const Device, s: Shape) u64 {
+        const n: u64 = s.tokens();
+        const w: u64 = self.width;
+        const kind = device.width(d.operand);
+        var extra: u64 = 0;
+        var forward_extra: u64 = 0;
+        for (self.blocks[0..self.layers], 0..) |b, i| {
+            var copy = b;
+            // As if sent each time, when it is.
+            const sent = d.card != null and i >= self.kept;
+            for (copy.denses(), 0..) |m, k| {
+                if (!sent) m.matrix.place = 1;
+                if (k < 8) extra = @max(extra, m.extra(d)) else forward_extra = @max(forward_extra, m.extra(d));
+            }
+        }
+        const looking = n * w * (4 + 4 * kind + 4) + @as(u64, words) * w * (2 * kind + 4) + w * w * kind + extra;
+        const forward = 2 * w * self.hidden * kind + forward_extra + @min(n, forward_rows) * (w * (4 + kind) + self.hidden * (4 + kind) + 8);
+        return n * w * 4 + 12 * w * 4 + n * 8 + @max(looking, forward) + n * lanes * 4 + (2 << 20);
+    }
+
+    /// The turn of each token by its place in time and in the picture.
+    pub fn turns(d: *Device, s: Shape) Error!u64 {
+        const Line = [lanes / 2][2]f32;
+        const to = try d.take(s.tokens() * @sizeOf(Line));
+        const across = lanes / 6 * 2;
+        const axes = [3]usize{ lanes - 2 * across, across, across };
+        var lines: [128]Line = undefined;
+        for (0..s.tokens()) |i| {
+            const p = [3]usize{ i / s.picture(), i / s.wide % s.high, i % s.wide };
+            const line = &lines[i % lines.len];
+            var at: usize = 0;
+            for (p, axes) |where, axis| for (0..axis / 2) |k| {
+                const angle: f64 = @as(f64, @floatFromInt(where)) / std.math.pow(f64, 10000, @as(f64, @floatFromInt(2 * k)) / @as(f64, @floatFromInt(axis)));
+                line[at] = .{ @floatCast(@cos(angle)), @floatCast(@sin(angle)) };
+                at += 1;
+            };
+            const n = i % lines.len + 1;
+            if (n == lines.len or i + 1 == s.tokens()) try d.put(to + (i + 1 - n) * @sizeOf(Line), std.mem.sliceAsBytes(lines[0..n]));
+        }
+        return to;
+    }
+
+    /// `t`: 1000 for noise, 0 for the finished clip.
+    pub fn time(self: *const Transformer, pool: anytype, t: f32, out: *Time) void {
+        if (out.t == t) return;
+        var waves: [time_width]f32 = undefined;
+        for (0..time_width / 2) |i| {
+            // As the reference does it, in f32.
+            const power: f32 = -@as(f32, @floatCast(@log(@as(f64, 10000)))) * @as(f32, @floatFromInt(i)) / (time_width / 2);
+            const angle = t * @exp(power);
+            waves[i] = @cos(angle);
+            waves[time_width / 2 + i] = @sin(angle);
+        }
+        const w = self.width;
+        var between: [max_width]f32 = undefined;
+        @memcpy(between[0..w], self.time0_bias[0..w]);
+        self.time0.applyHere(pool, &waves, between[0..w]);
+        silu(between[0..w]);
+        @memcpy(out.embedded[0..w], self.time2_bias[0..w]);
+        self.time2.applyHere(pool, between[0..w], out.embedded[0..w]);
+        @memcpy(between[0..w], out.embedded[0..w]);
+        silu(between[0..w]);
+        @memcpy(out.six[0 .. 6 * w], self.time_six_bias[0 .. 6 * w]);
+        self.time_six.applyHere(pool, between[0..w], out.six[0 .. 6 * w]);
+        out.t = t;
+    }
+    fn silu(x: []f32) void {
+        for (x) |*v| v.* = v.* / (1 + @exp(-v.*));
+    }
+
+    pub fn promptBytes(self: *const Transformer, d: *const Device) u64 {
+        return words * self.width * device.width(d.operand);
+    }
+    /// The encoded prompt, made ready once for all steps: from[count][text
+    /// width] on this processor to out[words][width] in the products' kind.
+    pub fn prompt(self: *const Transformer, d: *Device, from: []const f32, out: u64) Error!void {
+        const mark = d.used;
+        defer d.used = mark;
+        const kind = device.width(d.operand);
+        const all = words * self.text_width;
+        const raw = try d.take(all * 4);
+        const in = try d.take(words * @max(self.text_width, self.width) * kind);
+        const y = try d.take(words * self.width * 4);
+        try d.put(raw, std.mem.sliceAsBytes(from));
+        const zeros: [4096]u8 = @splat(0);
+        var at = from.len * 4;
+        while (at < all * 4) : (at += zeros.len) try d.put(raw + at, zeros[0..@min(zeros.len, all * 4 - at)]);
+        try d.run(.convert, all, .{ .p = .{ raw, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try self.text0.apply(d, in, words, y);
+        try d.run(.gelu, words * self.width, .{ .p = .{ y, 0, 0, in, 0, 0 }, .n = .{ @intCast(self.width), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try self.text2.apply(d, in, words, y);
+        try d.run(.convert, words * self.width, .{ .p = .{ y, out, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+        try d.breathe();
+    }
+
+    /// Called after each block; with a `cache` the last number may follow the
+    /// first.
+    pub const Told = struct {
+        cache: ?*Cache = null,
+        context: ?*anyopaque = null,
+        done: ?*const fn (?*anyopaque, block: usize, blocks: usize) void = null,
+    };
+
+    /// One look at the clip: latents[frame][y][x][channel] on this processor
+    /// to the way from the clip to the noise, in the same order. The first
+    /// `still` tokens have the time `start`, as they are finished already.
+    pub fn step(self: *const Transformer, d: *Device, latents: []const f32, s: Shape, now: *const Time, start: *const Time, still: usize, turned: u64, text: u64, told: Told, out: []f32) Error!void {
+        const mark = d.used;
+        defer d.used = mark;
+        const n = s.tokens();
+        const w = self.width;
+        const p = self.patch();
+        const kind = device.width(d.operand);
+        const x = try d.take(n * w * 4);
+        {
+            const inside = d.used;
+            defer d.used = inside;
+            const raw = try d.take(n * p * 4);
+            const in = try d.take(n * p * kind);
+            var some: [64][max_deep * side * side]f32 = undefined;
+            const room: []f32 = @as([*]f32, @ptrCast(&some))[0 .. some.len * p];
+            var from: usize = 0;
+            while (from < n) : (from += some.len) {
+                const count = @min(some.len, n - from);
+                for (0..count) |i| self.token(s, from + i, latents, room[i * p ..][0..p]);
+                try d.put(raw + from * p * 4, std.mem.sliceAsBytes(room[0 .. count * p]));
+            }
+            try d.run(.convert, n * p, .{ .p = .{ raw, in, 0, 0, 0, 0 }, .n = .{ nn.number(.f32), nn.number(d.operand), 0, 0, 0, 0, 0, 0, 0, 0 } });
+            try d.multiply(.{ .rows = n, .inner = p, .columns = w, .x = in, .w = self.in_weight, .out = x });
+            try d.run(.bias, n * w, .{ .p = .{ x, self.in_bias, 0, 0, 0, 0 }, .n = .{ @intCast(w), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+        }
+        const six = try d.take(6 * w * 4);
+        const start_six = try d.take(6 * w * 4);
+        var rows: [6 * max_width]f32 = undefined;
+        const all: usize = n * w;
+        if (told.cache) |c| try c.before(d, x, all);
+        const skipped = for (self.blocks[0..self.layers], self.tables[0..self.layers], 0..) |*b, *table, i| {
+            for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
+                for (rows[0 .. 6 * w], table[0 .. 6 * w], t.six[0 .. 6 * w]) |*r, a, c| r.* = a + c;
+                for ([_]usize{ 1, 4 }) |k| for (rows[k * w ..][0..w]) |*r| {
+                    r.* += 1;
+                };
+                try d.put(to, std.mem.sliceAsBytes(rows[0 .. 6 * w]));
+            }
+            try b.run(d, x, n, still, turned, text, six, start_six);
+            try d.breathe();
+            const enough = i == 0 and self.layers > 1 and if (told.cache) |c| try c.enough(d, x, all) else false;
+            if (told.done) |f| f(told.context, if (enough) self.layers else i + 1, self.layers);
+            if (enough) break true;
+        } else false;
+        if (told.cache) |c| if (!skipped and self.layers > 1) try c.after(d, x, all);
+        for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
+            for (0..2) |k| for (rows[k * w ..][0..w], self.last_table[k * w ..][0..w], t.embedded[0..w]) |*r, a, c| {
+                r.* = a + c + @as(f32, @floatFromInt(k));
+            };
+            try d.put(to, std.mem.sliceAsBytes(rows[0 .. 2 * w]));
+        }
+        const in = try d.take(n * w * kind);
+        try shifted(d, x, n, w, still, six, start_six, in);
+        const y = try d.take(n * p * 4);
+        try d.multiply(.{ .rows = n, .inner = w, .columns = p, .x = in, .w = self.last_weight, .out = y });
+        try d.run(.bias, n * p, .{ .p = .{ y, self.last.bias, 0, 0, 0, 0 }, .n = .{ @intCast(p), 0, 0, 0, 0, 0, 0, 0, 0, 0 } });
+        var some: [64][max_deep * side * side]f32 = undefined;
+        const room: []f32 = @as([*]f32, @ptrCast(&some))[0 .. some.len * p];
+        var from: usize = 0;
+        while (from < n) : (from += some.len) {
+            const count = @min(some.len, n - from);
+            try d.get(std.mem.sliceAsBytes(room[0 .. count * p]), y + from * p * 4);
+            for (0..count) |i| self.untoken(s, from + i, room[i * p ..][0..p], out);
+        }
+    }
+    /// A token of the model's input: [channel][y][x].
+    fn token(self: *const Transformer, s: Shape, i: usize, latents: []const f32, to: []f32) void {
+        const t = i / s.picture();
+        const y = i / s.wide % s.high * side;
+        const x = i % s.wide * side;
+        for (0..side) |v| for (0..side) |u| {
+            const from = latents[((t * s.high * side + y + v) * s.wide * side + x + u) * self.deep ..][0..self.deep];
+            for (from, 0..) |value, c| to[(c * side + v) * side + u] = value;
+        };
+    }
+    /// One of its output: [y][x][channel].
+    fn untoken(self: *const Transformer, s: Shape, i: usize, from: []const f32, out: []f32) void {
+        const t = i / s.picture();
+        const y = i / s.wide % s.high * side;
+        const x = i % s.wide * side;
+        for (0..side) |v| for (0..side) |u| {
+            @memcpy(out[((t * s.high * side + y + v) * s.wide * side + x + u) * self.deep ..][0..self.deep], from[(v * side + u) * self.deep ..][0..self.deep]);
+        };
+    }
+};

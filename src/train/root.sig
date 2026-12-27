@@ -1,0 +1,58 @@
+//! Training of language models and of the picture model Z-Image, on an NVIDIA
+//! card or the processor. `run.sig` and `picture_run.sig` hold the whole job,
+//! `tools/train_engine.sig` is the program around it.
+pub const matrix = @import("matrix.sig");
+pub const model = @import("model.sig");
+pub const eyes = @import("eyes.sig");
+pub const random = @import("random.sig");
+pub const optimizer = @import("optimizer.sig");
+pub const jinja = @import("jinja.sig");
+pub const json = @import("json.sig");
+pub const words = @import("words.sig");
+pub const files = @import("files.sig");
+pub const memory = @import("memory.sig");
+pub const checkpoint = @import("checkpoint.sig");
+pub const watch = @import("watch.sig");
+pub const load = @import("load.sig");
+pub const rows = @import("rows.sig");
+pub const run = @import("run.sig");
+pub const card = @import("card.sig");
+pub const card_kernels = @import("card_kernels.sig");
+pub const card_teams = @import("card_teams.sig");
+pub const card_model = @import("card_model.sig");
+pub const card_test = @import("card_test.sig");
+/// Pictures in rows with words. Its tests are run through picture_root.sig.
+pub const sights = @import("sights.sig");
+/// Pictures instead of texts. Its tests are run through picture_root.sig.
+pub const picture_run = @import("picture_run.sig");
+pub const picture_coder = @import("picture_coder.sig");
+
+test {
+    _ = matrix;
+    _ = eyes;
+    _ = @import("delta.sig");
+    _ = random;
+    _ = memory;
+    _ = files;
+    _ = checkpoint;
+    _ = @import("saver.sig");
+    _ = watch;
+    _ = load;
+    _ = @import("starts.sig");
+    _ = @import("prefer.sig");
+    _ = @import("pairs.sig");
+    _ = @import("rewards.sig");
+    _ = @import("run_parts.sig");
+    _ = @import("reinforce.sig");
+    _ = @import("answers.sig");
+    _ = @import("drafter.sig");
+    _ = @import("events.sig");
+    _ = rows;
+    _ = run;
+    _ = words;
+    _ = json;
+    _ = jinja;
+    _ = optimizer;
+    _ = @import("model_test.sig");
+    _ = card_test;
+}

@@ -1,0 +1,256 @@
+//! Checks a model file by numbers, for tools/decoder_test.py and by hand:
+//!
+//!   check MODEL tokens FILE         the tokens of a text file
+//!   check MODEL scores FILE IDS..   scores after each token, as f32, to FILE
+//!   check MODEL same                read at once, in parts and one by one
+//!                                   gives the same
+//!   check MODEL near                the fast paths against f32
+//!   check MODEL speed [N]           tokens a second, with N tokens read
+//!
+//! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
+//! (on the card) `--step N` (tokens read at once),
+//! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
+//! front of the rest.
+//! Of a model made of experts `scores` also writes, to FILE.experts, which of
+//! them each token went to: u32 by layer, token and rank. `near` lets the
+//! second way take the experts of the first, so that a choice between two that
+//! are almost alike does not hide how near the rest is.
+//! On the card `near` holds its kernels for many tokens against those for one.
+const std = @import("std");
+const process = @import("sig_process");
+const stdio = @import("engine_stdio");
+const decoder = @import("decoder");
+const engine = decoder.engine;
+
+var e: engine.Engine = .{};
+/// Which conversation: the last there is.
+var slot: u32 = 0;
+var ids: [1 << 16]u32 = undefined;
+var text: [1 << 20]u8 = undefined;
+var choices: ?*const decoder.decoder.Choices = null;
+
+/// One argument at a time stands in a buffer; those that stay are copied.
+const Arguments = struct {
+    var buffer: [32768]u8 = undefined;
+    var kept: [8192]u8 = undefined;
+    it: process.Argv_Iterator,
+    used: usize = 0,
+
+    fn next(a: *Arguments) ?[]const u8 {
+        return (a.it.next() catch null) orelse return null;
+    }
+    fn keep(a: *Arguments) ?[]const u8 {
+        const s = a.next() orelse return null;
+        if (s.len > kept.len - a.used) return null;
+        @memcpy(kept[a.used..][0..s.len], s);
+        a.used += s.len;
+        return kept[a.used - s.len .. a.used];
+    }
+};
+const Quiet = struct {
+    pub fn at(_: Quiet, _: f32) !void {}
+};
+
+/// Any tokens will do where only two ways are compared.
+fn fill(n: usize) []const u32 {
+    var random = std.Random.DefaultPrng.init(5);
+    for (ids[0..n]) |*t| t.* = random.random().uintLessThan(u32, @intCast(e.text.texts.len));
+    return ids[0..n];
+}
+fn read(tokens: []const u32, most: usize) void {
+    var at: usize = 0;
+    while (at < tokens.len) {
+        const n = @min(@min(most, e.decoder.batch), tokens.len - at);
+        go(tokens[at..][0..n], at, null);
+        at += n;
+    }
+}
+/// The scores after the last token, or after each to `all`. A few go the way
+/// of an answer's tokens.
+fn go(tokens: []const u32, at: usize, all: ?[]f32) void {
+    var rows: [512]decoder.Row = undefined;
+    for (rows[0..tokens.len], at..) |*row, place| row.* = .{ .slot = slot, .place = @intCast(place) };
+    e.decoder.read(.{ .tokens = tokens, .rows = rows[0..tokens.len], .prompt = tokens.len > 3, .scores = if (all != null) .each else .last, .to = all, .choices = choices }, engine.Never{}) catch unreachable;
+}
+/// The largest difference, as a share of the spread of the scores.
+fn apart(a: []const f32, b: []const f32) f64 {
+    var worst: f64 = 0;
+    var sum: f64 = 0;
+    var square: f64 = 0;
+    for (a, b) |x, y| {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return std.math.inf(f64);
+        worst = @max(worst, @abs(@as(f64, x) - y));
+        sum += x;
+        square += @as(f64, x) * x;
+    }
+    const n: f64 = @floatFromInt(a.len);
+    return worst / @sqrt(square / n - (sum / n) * (sum / n));
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    var args: Arguments = .{ .it = .init(init.minimal.args.vector, &Arguments.buffer) };
+    _ = args.next();
+    const path = args.keep() orelse return 2;
+    var options: engine.Options = .{ .threads = 16, .context = 2048 };
+    var step: usize = 512;
+    var given: [engine.most_adapters]engine.Options.Given = undefined;
+    const what = while (args.keep()) |a| {
+        if (std.mem.eql(u8, a, "--exact")) options.exact = true else if (std.mem.eql(u8, a, "--threads")) {
+            options.threads = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--layers")) {
+            options.card_layers = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--experts-on-processor")) {
+            options.experts_here = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--step")) {
+            step = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--card")) {
+            options.card = try std.fmt.parseInt(u64, args.next().?, 10) << 20;
+        } else if (std.mem.eql(u8, a, "--slots")) {
+            options.slots = try std.fmt.parseInt(usize, args.next().?, 10);
+            slot = @intCast(options.slots - 1);
+        } else if (std.mem.eql(u8, a, "--cache-type")) {
+            options.kind = std.meta.stringToEnum(@TypeOf(options.kind), args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--load")) {
+            options.weights = std.meta.stringToEnum(@TypeOf(options.weights), args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--round")) {
+            options.round = decoder.folder.Round.fromLabel(args.next().?).?;
+        } else if (std.mem.eql(u8, a, "--lora")) {
+            const x = args.keep().?;
+            given[options.adapters.len] = .{ .path = x, .strength = try std.fmt.parseFloat(f32, args.next().?) };
+            options.adapters = given[0 .. options.adapters.len + 1];
+        } else if (std.mem.eql(u8, a, "--context")) {
+            options.context = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else break a;
+    } else return 2;
+    const io = init.io;
+    e.open(io, path, options, Quiet{}) catch {
+        std.debug.print("{s}\n", .{e.problem()});
+        return 1;
+    };
+    defer e.close(io);
+    std.debug.print("{d} of {d} layers on the card {s} {s}\n", .{ e.card.layers.len, e.model.layers.len, e.card.card.name, e.card.why });
+    var out_buf: [64 << 10]u8 = undefined;
+    var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const out = &out_file.interface;
+    defer out.flush() catch {};
+    const cwd = std.Io.Dir.cwd();
+
+    if (std.mem.eql(u8, what, "tokens")) {
+        const all = try cwd.readFile(io, args.next().?, &text);
+        const n = try e.text.encode(all, &ids);
+        for (ids[0..n]) |t| try out.print("{d} ", .{t});
+        try out.print("\n", .{});
+        // And back.
+        var same = true;
+        var at: usize = 0;
+        for (ids[0..n], 0..) |t, i| {
+            var b: [512]u8 = undefined;
+            const s = e.text.decode(t, i == 0, &b);
+            if (!std.mem.startsWith(u8, all[at..], s)) same = false;
+            at = @min(all.len, at + s.len);
+        }
+        try out.print("{s}\n", .{if (same and at == all.len) "back the same" else "not the same back"});
+        return 0;
+    }
+    if (std.mem.eql(u8, what, "scores")) {
+        const to = args.keep().?;
+        var n: usize = 0;
+        while (args.next()) |a| : (n += 1) ids[n] = try std.fmt.parseInt(u32, a, 10);
+        const size = e.model.vocabulary;
+        var region = try @import("page_region").reserve(4 * size * n);
+        defer region.close();
+        const all = try region.view(f32, 0, size * n);
+        const used = e.model.experts_used;
+        var chosen = try @import("page_region").reserve(@max(4, 4 * e.model.layers.len * n * used));
+        defer chosen.close();
+        @memset(chosen.bytes, 0);
+        const list: decoder.decoder.Choices = .{ .all = try chosen.view(u32, 0, e.model.layers.len * n * used), .places = n, .used = used };
+        if (used > 0) choices = &list;
+        var at: usize = 0;
+        while (at < n) {
+            const k = @min(step, @min(e.decoder.batch, n - at));
+            go(ids[at..][0..k], at, all[at * size ..][0 .. k * size]);
+            at += k;
+        }
+        try cwd.writeFile(io, .{ .sub_path = to, .data = region.bytes[0 .. 4 * size * n] });
+        var name: [4096]u8 = undefined;
+        if (used > 0) try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.experts", .{to}), .data = std.mem.sliceAsBytes(list.all) });
+        return 0;
+    }
+    if (std.mem.eql(u8, what, "same")) {
+        const tokens = fill(200);
+        const Keep = struct {
+            var first: [engine.most_vocabulary]f32 = undefined;
+        };
+        const first = Keep.first[0..e.model.vocabulary];
+        read(tokens, 128);
+        @memcpy(first, e.decoder.logits[0..e.model.vocabulary]);
+        var worst: f64 = 0;
+        // The card reads single tokens with other kernels: `near` is for them.
+        const parts = [_]usize{ 7, 64, 1 };
+        for (parts[0..if (e.card.m != null) 2 else 3]) |some| {
+            read(tokens, some);
+            worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
+        }
+        // And after a part of it was overwritten by another text.
+        for (ids[150..200]) |*t| t.* ^= 1;
+        read(tokens, 128);
+        for (ids[150..200]) |*t| t.* ^= 1;
+        go(tokens[150..200], 150, null);
+        worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
+        try out.print("same: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 1e-5) "PASS" else "FAIL" });
+        return @intFromBool(worst >= 1e-5);
+    }
+    if (std.mem.eql(u8, what, "near")) {
+        const tokens = fill(100);
+        const Keep = struct {
+            var first: [engine.most_vocabulary]f32 = undefined;
+        };
+        const used = e.model.experts_used;
+        const count = e.model.layers.len * tokens.len * used;
+        var chosen = try @import("page_region").reserve(@max(4, 2 * 4 * count));
+        defer chosen.close();
+        @memset(chosen.bytes, 0);
+        var lists: [2]decoder.decoder.Choices = undefined;
+        for (&lists, 0..) |*x, i| x.* = .{ .all = try chosen.view(u32, 4 * i * count, count), .places = tokens.len, .used = used };
+        if (used > 0) choices = &lists[0];
+        read(tokens, 100);
+        const first = Keep.first[0..e.model.vocabulary];
+        @memcpy(first, e.decoder.logits[0..e.model.vocabulary]);
+        // On the card the exact path is the one for single tokens.
+        e.decoder.engine.exact = true;
+        const other: usize = if (e.card.m != null) 1 else 100;
+        if (used > 0) {
+            choices = &lists[1];
+            read(tokens, other);
+            var differ: usize = 0;
+            for (0..e.model.layers.len) |l| for (0..tokens.len) |place| {
+                const mine = lists[1].of(l, place);
+                differ += for (lists[0].of(l, place)) |x| {
+                    if (std.mem.indexOfScalar(u32, mine, x) == null) break 1;
+                } else @as(usize, 0);
+            };
+            try out.print("experts: {d} of {d} choices differ; with its own choices at most {e:.2} apart\n", .{ differ, e.model.layers.len * tokens.len, apart(e.decoder.logits[0..e.model.vocabulary], first) });
+            lists[0].given = true;
+            choices = &lists[0];
+        }
+        read(tokens, other);
+        const worst = apart(e.decoder.logits[0..e.model.vocabulary], first);
+        try out.print("near: at most {e:.2} apart: {s}\n", .{ worst, if (worst < 0.35) "PASS" else "FAIL" });
+        return @intFromBool(worst >= 0.35);
+    }
+    if (std.mem.eql(u8, what, "speed")) {
+        const n = if (args.next()) |a| try std.fmt.parseInt(usize, a, 10) else 512;
+        var clock = try stdio.Host.open();
+        const tokens = fill(n + 32);
+        read(tokens[0..@min(n, 512)], 512);
+        const a = clock.nowNs();
+        read(tokens[0..n], 512);
+        const b = clock.nowNs();
+        for (0..32) |i| go(tokens[n + i ..][0..1], n + i, null);
+        const c = clock.nowNs();
+        try out.print("{d} threads: reads {d:.0} tokens/s, writes {d:.1} tokens/s\n", .{ options.threads, @as(f64, @floatFromInt(n)) * 1e9 / @as(f64, @floatFromInt(b - a)), 32e9 / @as(f64, @floatFromInt(c - b)) });
+        return 0;
+    }
+    return 2;
+}

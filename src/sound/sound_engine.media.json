@@ -1,0 +1,388 @@
+{
+ "protocol": 1,
+ "id": "sbai-sound",
+ "name": "sbai sound",
+ "program": "sound_engine.exe",
+ "args": [],
+ "loads": true,
+ "models": [
+  {
+   "id": "voxcpm2",
+   "name": "VoxCPM2",
+   "license": "Apache-2.0",
+   "note": "Speaks 30 languages, Hebrew among them, and finds the language in the text by itself. Describes voices in words, copies them from a recording and changes words of a recording.",
+   "path": "C:\\Just-Things\\Projects\\Models\\voxcpm2",
+   "memory_mb": 5000,
+   "tasks": [
+    "speech",
+    "edit_speech"
+   ],
+   "max_text": 4000,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "clone": true,
+   "max_input_s": 30,
+   "max_ranges": 8,
+   "max_cast": 4,
+   "present_words": true,
+   "voices": [
+    {
+     "id": "any",
+     "name": "Any voice",
+     "about": ""
+    },
+    {
+     "id": "calm-woman",
+     "name": "Calm woman",
+     "about": "A calm, warm voice of a woman in her forties, speaking clearly"
+    },
+    {
+     "id": "young-woman",
+     "name": "Young woman",
+     "about": "A bright, friendly voice of a young woman, lively pace"
+    },
+    {
+     "id": "deep-man",
+     "name": "Deep man",
+     "about": "A deep, resonant voice of a man in his fifties, slow and steady"
+    },
+    {
+     "id": "young-man",
+     "name": "Young man",
+     "about": "A relaxed, natural voice of a young man, conversational"
+    },
+    {
+     "id": "newsreader",
+     "name": "Newsreader",
+     "about": "A middle-aged man reading the news, low neutral voice, precise, even pace"
+    },
+    {
+     "id": "storyteller",
+     "name": "Storyteller",
+     "about": "An old man telling a story, gentle, expressive, unhurried"
+    },
+    {
+     "id": "child",
+     "name": "Child",
+     "about": "A cheerful voice of a child, high and quick"
+    }
+   ],
+   "options": [
+    {
+     "id": "style",
+     "name": "Voice and style in words",
+     "help": "For example: whispering, sad and slow. It goes together with the voice chosen above.",
+     "kind": "text",
+     "task": "speech"
+    },
+    {
+     "id": "copy",
+     "name": "Copying a voice",
+     "help": "For a recorded voice only. Exactly: goes on from the recording and its words, in the same language. Only the sound: also for another language. By instruction: as the words above say.",
+     "kind": "choice",
+     "choices": [
+      "Automatic",
+      "Exactly, with its words",
+      "Only the sound of the voice",
+      "By instruction"
+     ],
+     "task": "speech"
+    },
+    {
+     "id": "longest",
+     "name": "Longest duration in seconds",
+     "help": "0: as long as the text needs. The end is cut off otherwise, and the result says so.",
+     "kind": "number",
+     "min": 0,
+     "max": 600,
+     "step": 1,
+     "usual": 0,
+     "task": "speech"
+    },
+    {
+     "id": "pace",
+     "name": "Speed of the change",
+     "help": "For changed words, or for the marked parts if no words are changed.",
+     "kind": "number",
+     "min": 0.5,
+     "max": 2,
+     "step": 0.05,
+     "usual": 1,
+     "task": "edit_speech"
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Changed after speaking. Far from 0 it sounds made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance",
+     "help": "How closely it keeps to the text and the voice.",
+     "kind": "number",
+     "min": 1,
+     "max": 4,
+     "step": 0.1,
+     "usual": 2
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 4,
+     "max": 50,
+     "step": 1,
+     "usual": 10
+    },
+    {
+     "id": "temperature",
+     "name": "Variation",
+     "help": "Low sounds even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0.8,
+     "max": 1.3,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "loras",
+     "name": "LoRA files",
+     "help": "Voices taught to this model: a name from its folder \"loras\" and a strength, such as anna 0.8. The model is loaded again after a change.",
+     "kind": "text"
+    },
+    {
+     "id": "memory",
+     "name": "Numbers of the model",
+     "help": "Automatic takes 8 bits if the graphics card has too little free memory for 16.",
+     "kind": "choice",
+     "choices": [
+      "Automatic",
+      "16 bits",
+      "8 bits"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ace-step-1.5",
+   "name": "ACE-Step 1.5",
+   "license": "MIT",
+   "note": "Songs of up to ten minutes with lyrics or without, in stereo. Makes marked parts anew, longer versions and other versions of a song. Makes no single sound effects.",
+   "tip": "Name the style, the instruments, the mood and the voice. In the lyrics a line such as [verse] or [chorus] begins a part.",
+   "path": "C:\\Just-Things\\Projects\\Models\\ace-step-1.5",
+   "memory_mb": 5000,
+   "tasks": [
+    "music"
+   ],
+   "music_ways": [
+    "song",
+    "again",
+    "extend",
+    "cover"
+   ],
+   "lyrics": "may",
+   "instrumental": "may",
+   "max_text": 4000,
+   "min_seconds": 10,
+   "max_seconds": 600,
+   "seconds": 60,
+   "max_input_s": 480,
+   "max_ranges": 8,
+   "max_count": 4,
+   "strength": 0.5,
+   "options": [
+    {
+     "id": "planning",
+     "name": "Planning",
+     "help": "For a new song. Full: a plan and the song in rough first, then the song. Plan only: tempo, key and a fuller description. Off: the description goes to the music part as it is.",
+     "kind": "choice",
+     "choices": [
+      "Full",
+      "Plan only",
+      "Off"
+     ]
+    },
+    {
+     "id": "describe",
+     "name": "Fuller description",
+     "help": "The planner writes your description anew, with more in it. Off: your words as they are.",
+     "kind": "toggle",
+     "usual": 1
+    },
+    {
+     "id": "tempo",
+     "name": "Tempo in beats a minute",
+     "help": "0: as the planner finds. Otherwise 30 to 300; less counts as 30.",
+     "kind": "number",
+     "min": 0,
+     "max": 300,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "key",
+     "name": "Key",
+     "help": "Such as C# minor or Bb major. Empty: as the planner finds.",
+     "kind": "text"
+    },
+    {
+     "id": "metre",
+     "name": "Metre",
+     "kind": "choice",
+     "choices": [
+      "As the planner finds",
+      "2/4",
+      "3/4",
+      "4/4",
+      "6/8"
+     ]
+    },
+    {
+     "id": "sung",
+     "name": "Language of the lyrics",
+     "help": "The planner finds many more than are listed here. English is sung most clearly; in Hebrew the words were hardly to be understood.",
+     "kind": "choice",
+     "choices": [
+      "As the planner finds",
+      "English",
+      "German",
+      "Spanish",
+      "French",
+      "Italian",
+      "Portuguese",
+      "Russian",
+      "Hebrew",
+      "Arabic",
+      "Turkish",
+      "Polish",
+      "Hindi",
+      "Japanese",
+      "Korean",
+      "Chinese"
+     ]
+    },
+    {
+     "id": "method",
+     "name": "Sampler",
+     "help": "Heun asks twice for each step and takes twice as long. New noise each step varies more.",
+     "kind": "choice",
+     "choices": [
+      "Euler",
+      "Heun",
+      "New noise each step"
+     ]
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "The model was made for 8.",
+     "kind": "number",
+     "min": 1,
+     "max": 20,
+     "step": 1,
+     "usual": 8
+    },
+    {
+     "id": "shift",
+     "name": "Shift",
+     "help": "High spends more steps on the outline, low on the details.",
+     "kind": "number",
+     "min": 1,
+     "max": 5,
+     "step": 0.5,
+     "usual": 3
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance of the planner",
+     "help": "How closely the rough song keeps to the plan.",
+     "kind": "number",
+     "min": 1,
+     "max": 4,
+     "step": 0.1,
+     "usual": 2
+    },
+    {
+     "id": "temperature",
+     "name": "Variation of the planner",
+     "help": "Low is even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.05,
+     "usual": 0.85
+    },
+    {
+     "id": "memory",
+     "name": "Numbers of the model",
+     "help": "Automatic takes 8 bits if the graphics card has too little free memory for 16.",
+     "kind": "choice",
+     "choices": [
+      "Automatic",
+      "16 bits",
+      "8 bits"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "chatterbox-vc",
+   "name": "Chatterbox voice changer",
+   "license": "MIT",
+   "note": "Says a recording again in another voice, with its words, pauses and tempo. Made for speech, not for singing.",
+   "tip": "Ten clear seconds of the voice, without music or other people, work best.",
+   "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
+   "memory_mb": 900,
+   "tasks": [
+    "convert"
+   ],
+   "clone": true,
+   "max_input_s": 1800,
+   "options": [
+    {
+     "id": "match",
+     "name": "Match the voice's pitch",
+     "help": "Measures both and moves the result where the voice speaks. For voices much higher or lower than the recording.",
+     "kind": "toggle",
+     "usual": 0
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the result: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -24,
+     "max": 24,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "guidance",
+     "name": "Closeness to the voice",
+     "help": "High keeps closer to the voice, 0 lets the recording lead and is twice as fast.",
+     "kind": "number",
+     "min": 0,
+     "max": 3,
+     "step": 0.1,
+     "usual": 0.7
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 1,
+     "max": 50,
+     "step": 1,
+     "usual": 10
+    }
+   ]
+  }
+ ]
+}

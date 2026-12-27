@@ -355,7 +355,8 @@ pub const Client = struct {
             }
 
             if (fr.opcode != .continuation) msg_op = fr.opcode;
-            if (total + fr.payload_len > self.recv_buf.len) return Error.MessageTooBig;
+            // (a length may be anything up to 2^64)
+            if (fr.payload_len > self.recv_buf.len - total) return Error.MessageTooBig;
             try self.readExact(self.recv_buf[total .. total + fr.payload_len]);
             total += fr.payload_len;
 

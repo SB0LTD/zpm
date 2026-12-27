@@ -1,0 +1,219 @@
+const std = @import("std");
+const text = @import("text_encoder.sig");
+
+fn pieces(comptime line: []const u8, comptime want: []const []const u8) !void {
+    var at: usize = 0;
+    for (want) |w| {
+        const n = text.pieceLength(line[at..]);
+        try std.testing.expectEqualStrings(w, line[at..][0..n]);
+        at += n;
+    }
+    try std.testing.expectEqual(line.len, at);
+}
+
+test "a prompt is split as the model's tokenizer does it" {
+    try pieces("A red  fox, isn't it?", &.{ "A", " red", " ", " fox", ",", " isn", "'t", " it", "?" });
+    try pieces("in 1234\n\n  x ", &.{ "in", " ", "1", "2", "3", "4", "\n\n", " ", " x", " " });
+    try pieces("a\t\"GOOD\"!\r\n", &.{ "a", "\t", "\"GOOD", "\"!\r\n" });
+    // A mark is not a letter to it.
+    try pieces("\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", &.{ "\u{928}\u{92e}\u{938}", "\u{94d}\u{924}", "\u{947}" });
+}
+
+const tiles = @import("tiles.sig");
+const kernels = @import("kernels.sig");
+
+/// The tensor cores' instruction, played for the 32 threads of a warp.
+fn tensor(a: *const [32][4]u32, b: *const [32][2]u32, c: *[32][4]f32) void {
+    const H = tiles.Hold;
+    var x: [16][16]f32 = undefined;
+    var y: [16][8]f32 = undefined;
+    for (0..32) |t| {
+        const lane: u32 = @intCast(t);
+        for (a[t], 0..) |r, i| for (0..2) |j| {
+            const h = H.a(lane, @intCast(i));
+            x[h[0]][h[1] + j] = @as(f16, @bitCast(@as(u16, @truncate(r >> @intCast(j * 16)))));
+        };
+        for (b[t], 0..) |r, i| for (0..2) |j| {
+            const h = H.b(lane, @intCast(i));
+            y[h[0] + j][h[1]] = @as(f16, @bitCast(@as(u16, @truncate(r >> @intCast(j * 16)))));
+        };
+    }
+    for (c, 0..) |*rs, t| for (rs, 0..) |*r, i| {
+        const h = H.c(@intCast(t), @intCast(i));
+        for (0..16) |k| r.* += x[h[0]][k] * y[k][h[1]];
+    };
+}
+
+fn fill(out: []f16, seed: u64) void {
+    var r: std.Random.DefaultPrng = .init(seed);
+    for (out) |*x| x.* = @floatCast(r.random().floatNorm(f32) * 0.5);
+}
+
+test "tiles: a product as the threads of the card make it" {
+    for ([_]u32{ 1, 2, 8 }) |together| try productTest(together);
+}
+fn productTest(together: u32) !void {
+    @setEvalBranchQuota(100_000);
+    const P = tiles.Product;
+    const rows = 3 * 128 + 13;
+    const columns = 266;
+    const inner = 80;
+    const S = struct {
+        var x: [rows * (inner + 8)]f16 align(16) = undefined;
+        var w: [columns * inner]f16 align(16) = undefined;
+        var out: [rows * (columns + 3)]f32 = @splat(-7);
+        var shared: [P.words]u16 align(16) = undefined;
+        var c: [tiles.threads]P.Sums = undefined;
+    };
+    fill(&S.x, 1);
+    fill(&S.w, 2);
+    const a: kernels.Args = .{ .p = .{ @intFromPtr(&S.x), @intFromPtr(&S.w), @intFromPtr(&S.out), 0, 0, 0 }, .n = .{ inner, columns, rows, inner + 8, inner, columns + 3, together, 0, 0, 0 } };
+    @memset(&S.out, -7);
+    for (0..P.blocks(a)) |g| {
+        const group: u32 = @intCast(g);
+        S.c = @splat(@splat(@splat(@splat(0))));
+        var k: u32 = 0;
+        while (k < inner) : (k += P.depth) {
+            for (0..tiles.threads) |t| P.bring(@intCast(t), group, a, k, &S.shared);
+            for (0..P.depth / 16) |step| for (0..4) |warp| {
+                inline for (0..4) |m| inline for (0..8) |n| {
+                    var l: [32][4]u32 = undefined;
+                    var r: [32][2]u32 = undefined;
+                    var c: [32][4]f32 = undefined;
+                    for (0..32) |i| {
+                        const t: u32 = @intCast(warp * 32 + i);
+                        l[i] = P.left(t, m, @intCast(step * 16), &S.shared);
+                        r[i] = P.right(t, n, @intCast(step * 16), &S.shared);
+                        c[i] = S.c[t][m][n];
+                    }
+                    tensor(&l, &r, &c);
+                    for (0..32) |i| S.c[warp * 32 + i][m][n] = c[i];
+                };
+            };
+        }
+        for (0..tiles.threads) |t| P.leave(@intCast(t), group, a, &S.c[t]);
+    }
+    for (0..rows) |r| for (0..columns + 3) |c| {
+        const got = S.out[r * (columns + 3) + c];
+        if (c >= columns) {
+            try std.testing.expectEqual(-7, got);
+            continue;
+        }
+        var want: f32 = 0;
+        for (0..inner) |k| want += @as(f32, S.x[r * (inner + 8) + k]) * S.w[c * inner + k];
+        try std.testing.expectApproxEqAbs(want, got, 1e-4);
+    };
+}
+
+fn attentionTest(comptime lanes: u32, comptime heads: u32, comptime share: u32, comptime causal: bool) !void {
+    @setEvalBranchQuota(100_000);
+    const A = tiles.Attention;
+    const queries = 70;
+    const keys = if (causal) queries else 45;
+    const S = struct {
+        var q: [heads * queries * lanes]f16 align(16) = undefined;
+        var k: [heads / share * keys * lanes]f16 align(16) = undefined;
+        var v: [heads / share * keys * lanes]f16 align(16) = undefined;
+        var out: [queries * heads * lanes]f32 = undefined;
+        var shared: [A.words]u16 align(16) = undefined;
+        var state: [tiles.threads]A.State = undefined;
+        var c: [tiles.threads]A.Scores = undefined;
+        var most: [tiles.threads][2]f32 = undefined;
+        var p: [tiles.threads][2][4]u32 = undefined;
+    };
+    fill(&S.q, 3);
+    fill(&S.k, 4);
+    fill(&S.v, 5);
+    // Large enough that shares differ much.
+    for (&S.q) |*x| x.* *= 6;
+    const factor = 1 / @sqrt(@as(f32, lanes));
+    const a: kernels.Args = .{
+        .p = .{ @intFromPtr(&S.q), @intFromPtr(&S.k), @intFromPtr(&S.v), @intFromPtr(&S.out), 0, 0 },
+        .n = .{ queries, keys, lanes, heads, share, heads * lanes, @intFromBool(causal), 0, 0, 0 },
+        .f = .{ factor, 0 },
+    };
+    for (0..A.blocks(a)) |g| {
+        const group: u32 = @intCast(g);
+        S.state = @splat(.{});
+        var key: u32 = 0;
+        while (key < keys) : (key += A.keys) {
+            S.c = @splat(@splat(@splat(0)));
+            var lane: u32 = 0;
+            while (lane < lanes) : (lane += A.part) {
+                for (0..tiles.threads) |i| {
+                    const t: u32 = @intCast(i);
+                    A.bringQueries(t, group, a, lane, &S.shared);
+                    A.bringKeys(t, group, a, key, lane, lane == 0, &S.shared);
+                }
+                for (0..A.part / 16) |step| for (0..4) |warp| inline for (0..4) |n| {
+                    var l: [32][4]u32 = undefined;
+                    var r: [32][2]u32 = undefined;
+                    var c: [32][4]f32 = undefined;
+                    for (0..32) |i| {
+                        const t: u32 = @intCast(warp * 32 + i);
+                        l[i] = A.query(t, @intCast(step * 16), &S.shared);
+                        r[i] = A.keyOf(t, n, @intCast(step * 16), &S.shared);
+                        c[i] = S.c[t][n];
+                    }
+                    tensor(&l, &r, &c);
+                    for (0..32) |i| S.c[warp * 32 + i][n] = c[i];
+                };
+            }
+            for (0..tiles.threads) |t| S.most[t] = A.peak(@intCast(t), group, a, key, &S.c[t]);
+            for (0..tiles.threads) |t| {
+                var m = S.most[t / 4 * 4];
+                for (1..4) |i| for (&m, S.most[t / 4 * 4 + i]) |*x, y| {
+                    x.* = @max(x.*, y);
+                };
+                S.p[t] = A.shares(&S.state[t], m, &S.c[t], false);
+            }
+            for (0..4) |warp| inline for (0..2) |half| inline for (0..16) |n| {
+                var l: [32][4]u32 = undefined;
+                var r: [32][2]u32 = undefined;
+                var c: [32][4]f32 = undefined;
+                for (0..32) |i| {
+                    const t: u32 = @intCast(warp * 32 + i);
+                    l[i] = S.p[t][half];
+                    r[i] = A.valueOf(t, n, half, &S.shared);
+                    c[i] = S.state[t].out[n];
+                }
+                tensor(&l, &r, &c);
+                for (0..32) |i| S.state[warp * 32 + i].out[n] = c[i];
+            };
+        }
+        for (0..tiles.threads) |t| {
+            var whole: [2]f32 = .{ 0, 0 };
+            for (0..4) |i| for (&whole, S.state[t / 4 * 4 + i].sum) |*x, y| {
+                x.* += y;
+            };
+            A.leave(@intCast(t), group, a, &S.state[t], whole);
+        }
+    }
+    for (0..heads) |h| for (0..queries) |q| {
+        var scores: [keys]f64 = undefined;
+        var most: f64 = -1e30;
+        const seen = if (causal) q + 1 else keys;
+        for (scores[0..seen], 0..) |*s, k| {
+            s.* = 0;
+            for (0..lanes) |l| s.* += @as(f64, S.q[(h * queries + q) * lanes + l]) * S.k[(h / share * keys + k) * lanes + l];
+            s.* *= factor;
+            most = @max(most, s.*);
+        }
+        var sum: f64 = 0;
+        for (scores[0..seen]) |*s| {
+            s.* = @exp(s.* - most);
+            sum += s.*;
+        }
+        for (0..lanes) |l| {
+            var want: f64 = 0;
+            for (scores[0..seen], 0..) |s, k| want += s / sum * S.v[(h / share * keys + k) * lanes + l];
+            try std.testing.expectApproxEqAbs(want, S.out[(q * heads + h) * lanes + l], 2e-3);
+        }
+    };
+}
+
+test "tiles: attention as the threads of the card make it" {
+    try attentionTest(128, 2, 1, false);
+    try attentionTest(128, 4, 2, true);
+    try attentionTest(512, 1, 1, false);
+}

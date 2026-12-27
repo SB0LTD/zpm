@@ -444,6 +444,126 @@ pub const Inflate = struct {
     }
 };
 
+/// A packed text that comes bit by bit: `feed` gives on at once whatever can
+/// be read already, and the rest waits for more. (`Inflate.decompress` wants
+/// all of it.)
+pub const Flow = struct {
+    state: Inflate = .init(),
+    at: enum { head, stored, codes, end } = .head,
+    last: bool = false,
+    /// Of a stored block.
+    left: usize = 0,
+    lit: HuffTable = .EMPTY,
+    dist: HuffTable = .EMPTY,
+    bits: u32 = 0,
+    bit_count: u5 = 0,
+    /// What was fed and not read yet; the longest thing that has to be there
+    /// as a whole are the tables of a block, 570 bytes.
+    held: [4096 + longest]u8 = undefined,
+    held_n: usize = 0,
+
+    const longest = 1024;
+    /// False: nobody wants more; `feed` ends with error.OutputFull.
+    pub const Give = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, bytes: []const u8) bool };
+
+    /// `out`: room for what comes out; it is given on when it is full, and
+    /// at the end of the call. What comes after the text is left alone.
+    pub fn feed(self: *Flow, bytes: []const u8, out: []u8, give: Give) InflateError!void {
+        var rest = bytes;
+        var n: usize = 0;
+        while (rest.len > 0 and self.at != .end) {
+            const k = @min(rest.len, self.held.len - self.held_n);
+            @memcpy(self.held[self.held_n..][0..k], rest[0..k]);
+            self.held_n += k;
+            rest = rest[k..];
+            var br: BitReader = .{ .data = self.held[0..self.held_n], .pos = 0, .bit_buf = self.bits, .bit_count = self.bit_count };
+            while (self.at != .end) {
+                const before = br;
+                self.step(&br, out, &n, give) catch |err| {
+                    if (err != error.InputExhausted) return err;
+                    br = before;
+                    break;
+                };
+            }
+            self.bits = br.bit_buf;
+            self.bit_count = br.bit_count;
+            const more = self.held_n - br.pos;
+            if (more > longest and self.at != .end) return error.InvalidCodeLengths;
+            for (0..more) |i| self.held[i] = self.held[br.pos + i];
+            self.held_n = more;
+        }
+        if (n > 0 and !give.f(give.ctx, out[0..n])) return error.OutputFull;
+    }
+    /// One thing: the head of a block, a stored byte or a code. It takes all
+    /// it needs from `br` before it does anything, so that it can be tried
+    /// again when there is more.
+    fn step(self: *Flow, br: *BitReader, out: []u8, n: *usize, give: Give) InflateError!void {
+        switch (self.at) {
+            .head => {
+                const last = br.readBits(1) orelse return error.InputExhausted;
+                const kind = br.readBits(2) orelse return error.InputExhausted;
+                switch (kind) {
+                    0 => {
+                        br.alignToByte();
+                        const len = br.readU16LE() orelse return error.InputExhausted;
+                        const nlen = br.readU16LE() orelse return error.InputExhausted;
+                        if (len != ~nlen) return error.InvalidStoredLen;
+                        self.left = len;
+                        self.at = .stored;
+                    },
+                    1, 2 => {
+                        self.lit = .EMPTY;
+                        self.dist = .EMPTY;
+                        if (kind == 1) {
+                            buildFixedLitLen(&self.lit);
+                            buildFixedDist(&self.dist);
+                        } else try readDynamicTables(br, &self.lit, &self.dist);
+                        self.at = .codes;
+                    },
+                    else => return error.InvalidBlockType,
+                }
+                self.last = last == 1;
+            },
+            .stored => {
+                if (self.left == 0) return self.over();
+                const byte = br.readByte() orelse return error.InputExhausted;
+                self.left -= 1;
+                try self.put(byte, out, n, give);
+            },
+            .codes => {
+                const sym = try self.lit.decode(br);
+                if (sym < 256) return self.put(@intCast(sym), out, n, give);
+                if (sym == 256) return self.over();
+                if (sym - 257 >= 29) return error.InvalidLengthCode;
+                const len_entry = len_table[sym - 257];
+                var length: usize = len_entry.base;
+                if (len_entry.extra > 0) length += br.readBits(len_entry.extra) orelse return error.InputExhausted;
+                const dist_sym = try self.dist.decode(br);
+                if (dist_sym >= 30) return error.InvalidDistance;
+                const dist_entry = dist_table[dist_sym];
+                var distance: usize = dist_entry.base;
+                if (dist_entry.extra > 0) distance += br.readBits(dist_entry.extra) orelse return error.InputExhausted;
+                if (distance > self.state.window_pos) return error.InvalidDistance;
+                for (0..length) |_| try self.put(self.state.window[(self.state.window_pos -% distance) & (WINDOW_SIZE - 1)], out, n, give);
+            },
+            .end => {},
+        }
+    }
+    fn over(self: *Flow) void {
+        self.at = if (self.last) .end else .head;
+    }
+    fn put(self: *Flow, byte: u8, out: []u8, n: *usize, give: Give) InflateError!void {
+        if (n.* == out.len) {
+            if (!give.f(give.ctx, out)) return error.OutputFull;
+            n.* = 0;
+        }
+        out[n.*] = byte;
+        n.* += 1;
+        self.state.window[self.state.window_pos & (WINDOW_SIZE - 1)] = byte;
+        self.state.window_pos += 1;
+    }
+};
+
 /// Read dynamic Huffman code tables (BTYPE=10 header).
 /// Decodes the code-length Huffman tree, then uses it to decode
 /// the literal/length and distance trees.
@@ -718,4 +838,62 @@ test "inflate: huffman table build and decode" {
     if (s0 != 0) return error.TestUnexpectedResult;
     const s1 = table.decode(&br) catch return error.TestUnexpectedResult;
     if (s1 != 1) return error.TestUnexpectedResult;
+}
+
+test "inflate: bit by bit, and nothing is held back" {
+    // Three pieces of a server that flushes after each; the second has tables
+    // of its own. Made with zlib.
+    const pieces = [_][]const u8{
+        "\x4a\x49\x2c\x49\xb4\x52\xc8\xcf\x4b\xe5\xe2\x02\x00\x00\x00\xff\xff",
+        "\x5c\xd5\x59\x76\x1b\x31\x0c\x44\xd1\xad\xbc\x25\x10\x9c\xb9\x9c\xd8\x8a\x33\xd8\xca\x68\xcb\x49\x56\x1f\xb6\xba\x1b\x04\x59\x5f\x04\x7e\x84\xa3\x7b\x54\xba\xdc" ++
+        "\x9f\x8e\xf3\x25\x3c\x9c\x4f\xcf\xe3\xe3\xf9\x0e\x5c\x2e\x97\x73\x88\x7c\xec\x39\xa7\xc4\xd3\x96\x73\xcc\x7c\xba\xe7\x9c\x0b\x9f\xf7\x9c\x8b\xca\x97\x23\xe7\xa6" ++
+        "\x8d\x4f\x77\x3c\xeb\x5b\x78\x79\xd1\xc1\x73\xbd\x5e\x75\x0a\x7c\xeb\xd1\x31\xf2\x7d\x8b\xce\x89\x1f\xf7\xe8\x22\xf3\x73\x8f\x6e\x0a\xbf\x8e\xe8\xaa\x8e\x33\x1a" ++
+        "\xaf\xfa\x2d\x38\xde\xde\x74\x10\x6e\xb7\x9b\x4e\x9e\xf7\x1e\x1d\x03\x7f\xb6\xe8\x1c\xf9\x7b\x8f\x2e\x12\xff\xf6\xe8\x26\xf3\xe1\x88\xae\x8a\x9e\xe1\x2b\x0a\xe0" ++
+        "\x1b\x03\x20\x38\x0c\x40\x10\x2c\x40\xf0\x4c\x00\x21\x30\x03\x84\xc8\x02\x10\x12\x5f\x8f\xe8\x2a\xeb\x19\xa1\xa0\x0e\xa1\x32\x18\x42\xc3\x28\x44\x87\x45\x88\xc2" ++
+        "\x64\x10\x3d\x33\x41\x0c\x2c\x02\x31\xf2\xfb\x88\xae\x92\x9e\x11\x33\xea\x10\x0b\x83\x21\x56\x8c\x42\x6c\x58\x84\xe4\x98\x0c\x92\x30\x13\x24\xcf\x22\x90\x02\x0f" ++
+        "\x47\x74\x15\xf5\x8c\x94\x50\x87\x94\x31\xbf\x83\x82\x51\x48\x15\x8b\x90\x1a\x93\x41\x76\xcc\x04\x59\x58\x04\xb2\xe7\xf9\x88\xae\x82\x9e\x91\x23\xea\x90\x13\x83" ++
+        "\x21\x67\x8c\x42\x2e\x58\x84\x5c\x99\x0c\x72\x63\x26\x28\x8e\x45\xa0\x08\xaf\x47\x74\xe5\xf5\x8c\x12\x50\x87\x12\x19\x0c\x25\x61\x14\x4a\xc6\x22\x94\xc2\x64\x50" ++
+        "\x2a\x33\x41\x69\x2c\x02\xd5\xf5\x36\xda\xa3\x2b\xd1\x33\xaa\x47\x1d\x6a\x60\x30\xd4\x88\x51\xa8\x89\xa9\x89\x32\x93\x41\x2d\xcc\x04\xb5\xb2\x08\xd4\xd6\x4b\x69" ++
+        "\x8f\xb6\xd7\x28\xcf\x26\xa8\x43\xf3\x0c\x86\x16\x30\x0a\x2d\x62\x11\x5a\x62\x32\x68\x99\x99\xa0\x15\x16\x81\x56\x7b\x29\xed\xd1\x95\x6d\x51\xc7\xfb\x18\x84\x01" ++
+        "\x21\xce\x63\x20\xc4\x05\x2c\x84\xb8\xc8\x04\x21\x2e\x31\x43\x88\xcb\x2c\x10\xe2\xca\xf6\xf7\x70\xcf\xd8\x99\x3a\x75\x8d\xa7\x51\xeb\x8e\x21\x22\xbd\xe5\x8d\x88" ++
+        "\xf4\x9e\xb7\x22\xd2\x9b\x7e\x12\x91\xde\xf5\xb3\x88\xf4\xb6\x5f\x44\xa4\xf7\xfd\xf5\xc8\xd8\x8d\x5e\x95\x5e\xf5\xe3\xcf\xa2\x97\xfd\x46\xf3\x1f\x00\x00\xff\xff",
+        "\x83\xf0\x52\xf3\x80\x3e\x00\x00",
+    };
+    const Got = struct {
+        b: [4096]u8 = undefined,
+        n: usize = 0,
+        most: usize = 4096,
+        fn take(ctx: *anyopaque, bytes: []const u8) bool {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            if (g.n + bytes.len > g.most) return false;
+            @memcpy(g.b[g.n..][0..bytes.len], bytes);
+            g.n += bytes.len;
+            return true;
+        }
+    };
+    // In one go, and byte for byte; through a small room and a large one.
+    for ([_]usize{ 1, 7, 100000 }) |step| for ([_]usize{ 5, 900 }) |room| {
+        var flow: Flow = .{};
+        var got: Got = .{};
+        var out: [900]u8 = undefined;
+        for (pieces, [_]usize{ 11, 1812, 1823 }) |piece, whole| {
+            var i: usize = 0;
+            while (i < piece.len) : (i += step) try flow.feed(piece[i..@min(piece.len, i + step)], out[0..room], .{ .ctx = &got, .f = Got.take });
+            // All that was packed so far is there.
+            if (got.n != whole) return error.TestUnexpectedResult;
+        }
+        if (flow.at != .end or !mem.eql(u8, got.b[0..11], "data: one\n\n") or !mem.eql(u8, got.b[got.n - 11 .. got.n], "data: end\n\n")) return error.TestUnexpectedResult;
+        var sum: u32 = 0;
+        for (got.b[0..got.n]) |c| sum = sum *% 31 +% c;
+        if (sum != 2284699834) return error.TestUnexpectedResult;
+        // What follows is not read.
+        try flow.feed("anything", &out, .{ .ctx = &got, .f = Got.take });
+        if (got.n != 1823) return error.TestUnexpectedResult;
+    };
+    var flow: Flow = .{};
+    var got: Got = .{ .most = 4 };
+    var out: [64]u8 = undefined;
+    if (flow.feed(pieces[0], &out, .{ .ctx = &got, .f = Got.take })) |_| return error.TestUnexpectedResult else |err| if (err != error.OutputFull) return error.TestUnexpectedResult;
+    flow = .{};
+    if (flow.feed("\x07", &out, .{ .ctx = &got, .f = Got.take })) |_| return error.TestUnexpectedResult else |err| if (err != error.InvalidBlockType) return error.TestUnexpectedResult;
 }

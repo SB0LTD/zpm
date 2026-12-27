@@ -1,0 +1,283 @@
+1 + 2 * 3
+= 7
+let a = 1; { let a = 2; } a
+= 1
+const f = (x, y = x + 1, ...r) => x + y + r.length; f(1) + "," + f(1, 1, 1, 1)
+= 3,4
+var {p, q: [r, ...s], ...t} = {p: 1, q: [2, 3, 4], u: 5, v: 6}; [p, r, s, JSON.stringify(t)].join("|")
+= 1|2|3,4|{"u":5,"v":6}
+class A { #x = 1; static n = 5; get x() { return this.#x; } set x(v) { this.#x = v * 2; } static make() { return new this(); } m() { return "A"; } }
+class B extends A { y = 7; constructor() { super(); this.x = 4; } m() { return super.m() + "B"; } }
+const b1 = B.make(); [b1.x, b1.y, b1.m(), B.n, b1 instanceof A, B.name].join()
+= 8,7,AB,5,true,B
+function* g1() { const x = yield 1; try { yield x * 2; } finally { yield 99; } } const i1 = g1(); [i1.next().value, i1.next(5).value, i1.return(3).value, JSON.stringify(i1.next()), JSON.stringify(i1.next())].join()
+= 1,10,99,{"value":3,"done":true},{"done":true}
+async function af() { let s = 0; for (const p of [1, Promise.resolve(2), 3]) s += await p; try { await Promise.reject(new Error("no")); } catch (e) { s += e.message; } return s; } af()
+= 6no
+async function* ag() { yield 1; yield await Promise.resolve(2); } (async () => { let o = []; for await (const v of ag()) o.push(v); for await (const v of [Promise.resolve(7)]) o.push(v); return o.join(); })()
+= 1,2,7
+function tf() { try { return "a"; } finally { try { throw 1 } catch { } } } tf()
+= a
+function tf2() { for (const x of [1,2,3]) { try { if (x == 2) return x; continue; } finally { tf2.n = (tf2.n || 0) + 1; } } } tf2() + "," + tf2.n
+= 2,2
+[..."héllo😀"].length + "," + "héllo😀".length
+= 6,7
+`a${1 + 1}b${[1, 2]}`
+= a2b1,2
+const o1 = { a: { b: null } }; [o1?.a?.b?.c, o1.x?.y.z.w, o1.a.b ?? "d"].join("|")
+= ||d
+let fo = "", fi = 0; for (void 0 !== fi && (fi = 2); fi--;) fo += fi; for (typeof fi == "number" && (fi = 0), fo += "-"; fi < 2; fi++) fo += fi; for (!fi; fi < 3; fi++) fo += "!"; for ([fi] of [[7]]) fo += fi; for (fi in { k: 1 }) fo += fi; fo
+= 10-01!7k
+function* fy() { for (yield 1; false;); return 2; } [...fy()].join()
+= 1
+null.foo
+= TypeError: Cannot read properties of null (reading 'foo')
+const u1 = {}; u1.foo.bar()
+= TypeError: Cannot read properties of undefined (reading 'bar')
+const u2 = {}; u2.foo()
+= TypeError: u2.foo is not a function
+nope
+= ReferenceError: nope is not defined
+const c1 = 1; c1 = 2
+= TypeError: Assignment to constant variable.
+x9; let x9 = 1
+= ReferenceError: Cannot access 'x9' before initialization
+let s1 = 0; outer: for (let i = 0; i < 5; i++) { for (let j = 0; j < 5; j++) { if (j == 3) continue outer; if (i == 3) break outer; s1 += j; } } s1
+= 9
+const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f()).join()
+= 0,1,2
+switch (3) { case 1: "a"; break; case 3: "b"; default: "c" }
+= c
+let w1 = 0; do { w1++; if (w1 == 2) continue; } while (w1 < 5); w1
+= 5
+Object.entries({ b: 1, 2: 2, 1: 3 }).flat().join()
+= 1,3,2,2,b,1
+[3, 1, 2].sort().concat([10, 9, 1].sort((a, b) => a - b)).join()
+= 1,2,3,1,9,10
+[1, 2, 3, 4].filter(x => x % 2).map(x => x * x).reduce((a, b) => a + b, 0)
+= 10
+const m1 = new Map([["a", 1], ["b", 2]]); m1.set("c", 3); m1.delete("a"); [...m1.entries()].join(";") + m1.size
+= b,2;c,32
+const s2 = new Set([1, 1, 2, NaN, NaN]); s2.size + [...s2].join()
+= 31,2,NaN
+(0.1 + 0.2) + " " + 1e21 + " " + 1 / 3 + " " + 5e-324 + " " + -0 + " " + 123456789012345680000
+= 0.30000000000000004 1e+21 0.3333333333333333 5e-324 0 123456789012345680000
+[(1.005).toFixed(2), (1.45).toFixed(1), (0).toFixed(2), (-1.5).toFixed(0), (1234.5678).toFixed(2), (0.000001).toFixed(7), (123.456).toPrecision(4), (0.00001).toPrecision(1), (12345).toExponential(2), (255).toString(16), (0.5).toString(2), (0.1).toString(3).slice(0, 12)].join()
+= 1.00,1.4,0.00,-2,1234.57,0.0000010,123.5,0.00001,1.23e+4,ff,0.1,0.0022002200
+"2024-01-15".replace(/(\d+)-(\d+)-(\d+)/, "$3/$2/$1") + "aXbX".replaceAll("X", (m, i) => i)
+= 15/01/2024a1b3
+"a1b22c333".match(/\d+/g).join() + /(?<y>\d{4})/.exec("in 2024!").groups.y + "x,y;z".split(/[,;]/).length
+= 1,22,33320243
+/^(?:a|ab)(?:c|bcd)(d*)$/.exec("abcd").join("|") + /(?<=\$)\d+(\.\d*)?/.exec("cost $10.50")[0] + /(a+)+b/.test("aaaaaaaaaaaaaaaaaaaaaaac")
+= abcd|10.50false
+[..."a-b_c".matchAll(/[a-z]/g)].map(m => m.index).join() + "\u05d0\u05d1".replace(/\p{L}/gu, "x") + "ÀB".toLowerCase()
+= 0,2,4xxàb
+JSON.stringify({ a: [1, "x\n", null, undefined, () => 1], b: undefined, d: new Date(0), n: NaN }, null, 1).replaceAll("\n", "~")
+= {~ "a": [~  1,~  "x\n",~  null,~  null,~  null~ ],~ "d": "1970-01-01T00:00:00.000Z",~ "n": null~}
+JSON.stringify(JSON.parse('{"a":[1,2,{"b":"\\u0041"}],"c":-1.5e2}'))
+= {"a":[1,2,{"b":"A"}],"c":-150}
+JSON.parse("{a}")
+= SyntaxError: Unexpected token 'a' in JSON at position 1 (line 1 column 2)
+new Date(Date.UTC(2024, 1, 29, 12)).toISOString() + " " + new Date("2024-02-29").getUTCDay() + new Date(2020, 0, 31).toDateString()
+= 2024-02-29T12:00:00.000Z 4Fri Jan 31 2020
+(1234567.891).toLocaleString() + (0.256).toLocaleString("en-US", { style: "percent" }) + (1234.5).toLocaleString("en-US", { style: "currency", currency: "USD" })
+= 1,234,567.89126%$1,234.50
+new Date(Date.UTC(2024, 0, 5, 15, 4)).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + "|" + new Date(0).toLocaleDateString() + "|" + new Date(0).toLocaleTimeString()
+= Jan 5, 3:04 PM|1/1/1970|12:00:00 AM
+2n ** 100n + " " + (-7n / 2n) + (-7n % 2n) + (-7n >> 1n) + (5n & -2n) + " " + BigInt("0xff") + (2n > 1) + (1n == 1) + 123456789012345678901234567890n / 987654321n
+= 1267650600228229401496703205376 -3-1-44 255truetrue124999998873437499901
+const px = new Proxy({}, { get: (t, k) => "<" + String(k) + ">", has: () => true }); px.abc + ("zz" in px)
+= <abc>true
+Symbol("q").toString() + typeof Symbol.iterator + [typeof null, typeof 1n, typeof (() => 1)]
+= Symbol(q)symbolobject,bigint,function
+const t1 = new Uint8Array([1, 2, 300]); t1[1] = 5; [...t1.map(x => x + 1)].join() + t1.length + new Float32Array([1.1])[0].toFixed(3) + new DataView(new Uint8Array([1, 2]).buffer).getUint16(0)
+= 2,6,4531.100258
+Promise.all([1, Promise.resolve(2)]).then(v => v.join()).finally(() => 5)
+= 1,2
+Promise.allSettled([Promise.reject(1), 2]).then(r => r.map(x => x.status).join())
+= rejected,fulfilled
+Promise.any([Promise.reject(1), Promise.resolve(3)]).then(x => x)
+= 3
+const log = []; setTimeout0 = f => f; Promise.resolve().then(() => log.push(1)).then(() => log.push(3)); Promise.resolve().then(() => log.push(2)); (async () => { log.push(0); await null; log.push("a"); })(); new Promise(r => r()).then(() => new Promise(r => setTimeout0(r()))).then(() => log.join())
+= 0,1,2,a,3
+var h1 = 5; var h1f = hoisted(); function hoisted() { return typeof h1; } h1f
+= number
+(function () { return typeof arguments + arguments.length; })(1, 2)
+= object2
+const gs = { get v() { return 1; }, ["c" + 1]: 2, m() { return super.toString === Object.prototype.toString; } }; gs.v + gs.c1 + "" + gs.m()
+= 3true
+class E1 extends Error { constructor(m) { super(m); this.name = "E1"; } } try { throw new E1("boo"); } catch (e) { `${e} ${e instanceof E1} ${e instanceof Error} ${e.stack.split("\n")[0]}` }
+= E1: boo true true Error: boo
+class L1 extends Array { sum() { return this.reduce((a, b) => a + b, 0); } } const l1 = L1.from([1, 2, 3]); l1.sum() + l1.map(x => x * 2).sum() + "" + l1.length + (l1 instanceof L1)
+= 183true
+new Function("a", "b", "return a * b")(6, 7) + (0, eval)("var ee = 3; ee + 1")
+= 46
+let n1 = 5; n1 **= 2; n1 ||= 9; let n2 = null; n2 ??= 4; n2 &&= 8; n1 + n2 + (n1++ + ++n1)
+= 85
+[1, [2, [3, [4]]]].flat(Infinity).join() + [1, 2, 3].at(-1) + [5, 1].toSorted().join() + [1, 2, 3].includes(2) + [, 1].length + Array.from({ length: 3 }, (_, i) => i * i).join("")
+= 1,2,3,431,5true2014
+const it1 = { *[Symbol.iterator]() { try { yield 1; yield 2; } finally { it1.closed = true; } } }; for (const x of it1) break; const [k1] = it1; it1.closed + "" + k1
+= true1
+function rec(n) { return n ? rec(n - 1) + 1 : 0; } rec(5000)
+= 5000
+function inf() { inf(); } inf()
+= RangeError: Maximum call stack size exceeded
+for (var kk in { a: 1, b: 2 }) kk; kk + Object.keys([5, 6]).join()
+= b0,1
+Object.groupBy([1, 2, 3], x => (x % 2 ? "odd" : "even")).odd.join() + new Set([1, 2]).union(new Set([3])).size + structuredCloneMissing()
+= ReferenceError: structuredCloneMissing is not defined
+parseInt("12px") + parseFloat("3.5e1x") + Number("") + Number("0x1F") + Number(" 12 ") + (Number("1 2") + "")
+= 90NaN
+"abc".padStart(5, "*") + "x".repeat(3) + " t ".trim() + "a,b".split(",").length + "abc".slice(-2) + "abc".substring(2, 0) + "abc".at(-1) + "z".codePointAt(0) + "b".localeCompare("a")
+= **abcxxxt2bcabc1221
+encodeURIComponent("a b&ü/😀") + decodeURIComponent("%C3%BC%20") + escape("ü")
+= a%20b%26%C3%BC%2F%F0%9F%98%80ü %FC
+const wm = new WeakMap(); const wk = {}; wm.set(wk, 5); wm.get(wk) + "" + wm.has({}) + Object.keys(wk).length
+= 5false0
+let str = ""; for (let i = 0; i < 1000; i++) str += i; str.length + str.slice(-6)
+= 2890998999
+Math.max(1, 5, 3) + Math.min() + Math.round(-2.5) + Math.sign(-3) + Math.hypot(3, 4) + Math.trunc(-1.7)
+= Infinity
+label: { "x"; break label; } var {length} = "abcd"; length
+= 4
+({}).toString() + [] + {} + [1] + (null + 1) + ("5" * "2") + ("5" + 2) + (true + true) + ([] == false) + (null == undefined) + (NaN != NaN)
+= [object Object][object Object]1110522truetruetrue
+var fnn = function () {}; var ob = { arrow: () => {}, meth() {}, get gg() { return 1; } }; [fnn.name, ob.arrow.name, ob.meth.name, fnn.length, (class { static x = 1 }).x, function(){}.name === ""].join()
+= fnn,arrow,meth,0,1,true
+Object.freeze([1]).push(2)
+= TypeError: Cannot add property 1, object is not extensible
+"use strict"; const fz = Object.freeze({ a: 1 }); fz.a = 2
+= TypeError: Cannot assign to read only property 'a' of object
+let 5x
+= SyntaxError: Invalid or unexpected token
+if (1 { }
+= SyntaxError: Unexpected token '{'
+const tg = (s, ...v) => s.raw.join("|") + v.join(); tg`a\n${1}b${2}`
+= a\n|b|1,2
+var async1 = async x => await x; var get = 1, set = 2, of = 3, let1 = get + set + of; async1(let1)
+= 6
+const a1 = 5; const re1 = a1 / 2 / 1; const re2 = /=/g.test("a=b"); re1 + "" + re2
+= 2.5true
+var x1 = 1
+var y1 = x1
+++x1
+y1 + x1
+= 3
+new (class { static #p = 3; static q() { return this.#p; } has(o) { return #z in o; } #z = 1 })().has({}) + ""
+= false
+Reflect.ownKeys(class { static a() {} }).join() + [10, 1, 5].findLast(x => x > 2) + Object.is(-0, 0)
+= prototype,length,name,a5false
+[1, 2, 3].values().map(x => x * 2).toArray().join() + [..."ab"].entries().next().value.join() + Array.from(new Map([[1, 2]]).keys())
+= 2,4,60,a1
+new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false, minute: "2-digit" }).format(new Date(Date.UTC(2024, 6, 1, 12, 30))) + new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(1234.5)
+= 08:301.234,50 €
+((l, o = {}, need = "date") => { o = { ...o }; const has = k => o[k] !== undefined; return has("a") + need; })(1, { a: 1 }, "x")
+= truex
+(function (l, o = {}, need = "date") { o = { ...o }; const has = (...k) => k.some((n) => o[n] !== undefined); return has("b", "a") + need; })(1, { a: 1 }, "x")
+= truex
+function thrower(n) { if (n == 0) throw new Error("deep"); return thrower(n - 1); } let caught = 0; for (let i = 0; i < 3; i++) try { thrower(20) } catch (e) { caught += e.message.length } caught + [3, 1, 2].map(function (x) { try { return thrower(x) } catch { return x } finally { caught++ } }).join() + caught
+= 123,1,215
+function Pt(x) { this.x = x; if (x == 2) return { x: "other" }; } Pt.prototype.get = function () { return this.x; }; new Pt(1).get() + new Pt(2).x + new (class { constructor() { this.k = [...arguments].length } })(1, 2).k
+= 1other2
+(function me(a, b) { var s; return (() => { s = a + b; return typeof me + me.length + s; })(); })(5, 6)
+= function211
+/^\ud83d\ude00$/u.test("\u{1f600}") + " " + " a ".trimLeft() + "|" + " a ".trimRight() + "|" + (String.prototype.trimRight === String.prototype.trimEnd)
+= true a | a|true
+let p = {}; for (let i = 0; i < 1e5; i++) p = new Proxy(p, {}); let q = () => 1; for (let i = 0; i < 1e5; i++) q = q.bind(0); let r = []; for (const f of [() => p.x, () => q()]) try { r.push(f()) } catch (e) { r.push(e.name) } r.every(x => x === "RangeError" || x === 1 || x === undefined) + " " + new Function("return " + "1+".repeat(20000) + "1")()
+= true 20001
+let s = "", t = ""; for (let i = 0; i < 1e5; i++) { s = "ab" + s; t = t + "cd"; } const u = s + t; u.length + u.slice(199998, 200003)
+= 400000abcdc
+let sup = []; for (const t of ["super.x", "() => super.x", "super.x = 1", "super()", "new.target", "function sf() { super.x }", "new Function('super.x')", "({ m() { return super.toString === Object.prototype.toString } }).m()", "new (class { a = eval('1') + (new.target === undefined) })().a", "(function () { return typeof new.target })()"]) try { sup.push((0, eval)(t)) } catch (e) { sup.push(e.name[0]) } sup.join()
+= S,S,S,S,S,S,S,true,2,undefined
+var dg = 1; function de(p) { var l = 2; { let b = 3; eval("var made = p + l + b; l = 10; function mf() { return made; }"); } return made + l + mf() + eval("this === undefined") + typeof dg; } de(4) + typeof made
+= 28numberundefined
+(function () { "use strict"; eval("var hid = 1"); return typeof hid; })() + (() => { let q = 5; return eval("() => q++")() + q; })() + eval?.("typeof q")
+= undefined11undefined
+class DB { v() { return "b"; } } class DD extends DB { constructor() { eval("super()"); this.x = eval("super.v()"); } f = eval("new.target === undefined"); } new DD().x + new DD().f
+= btrue
+var wo = { a: 1, f() { return this === wo; }, [Symbol.unscopables]: { h: true }, h: 5 }; var h = 7; with (wo) { a = 2; var nw = a + h; var wf = f(); delete a; } wo.a + "" + nw + wf + (function () { with ({ z: 3 }) return (() => z)(); })()
+= undefined9true3
+(async () => { let out = []; async function* a() { try { const r = yield* b(); out.push(r); } finally { out.push("f"); } } async function* b() { const x = yield 1; out.push(x); yield* [2, Promise.resolve(3)]; return "r"; } const g = a(); out.push((await g.next()).value, (await g.next("s")).value, (await g.next()).value, (await g.next()).done); const k = a(); await k.next(); out.push((await k.return("q")).value); return out.join(); })()
+= s,r,f,1,2,3,true,f,q
+(async () => { const g = (async function* () { yield* { [Symbol.iterator]: () => ({ next: () => ({ value: 1, done: false }), return() { closed = "c"; return {}; } }) }; })(); var closed = ""; await g.next(); try { await g.throw("x"); } catch (e) { return e.name + closed; } })()
+= TypeErrorc
+(function (a = b, b) { })(1, 2) + (() => { try { (function (a = b, b) { })(); } catch (e) { return e.name; } })() + (function (a, f = () => a) { var a; var was = a; a = 5; return was + "" + f(); })(1)
+= undefinedReferenceError11
+let bad = []; for (const t of ["let a; var a", "'use strict'; with (a) b", "'use strict'; 010", "for (let let of a) ;", "a: a: ;", "({ a = 1 })", "1 = 2", "function f(a = 1) { 'use strict' }", "class A { constructor() {} constructor() {} }", "class A { #a; #a }", "x.#y", "({ __proto__: 1, __proto__: 2 })", "/(?<a>.)(?<a>.)/", "/(?i-i:a)/", "/\\p{Foo}/u", "if (1) let a", "function* g() { yield\n* 1 }", "async () => { for await (a in b) ; }", "a ?? b || c", "new.target"]) try { new Function(t); bad.push(t); } catch (e) { if (e.name !== "SyntaxError") bad.push(e.name); } bad.join("|")
+= new.target
+{ function an() { return 1; } } { let ann; { function ann() {} } } an() + typeof ann + (function () { if (true) function inner() { return 2; } return inner(); })() + (function () { a: b: for (let i = 0; i < 3; i++) { for (;;) continue a; } return 3; })()
+= 1undefined23
+/(?i:a)b/.test("Ab") + "" + /(?i:a)b/.test("AB") + /(?-i:a)b/i.test("aB") + /(?-i:a)b/i.test("AB") + /(?m:^b)/.test("a\nb") + /(?s:.)./.test("\n\n") + /(?<y>\d{4})-\d\d|\d\d-(?<y>\d{4})/.exec("11-2024").groups.y + /(?:(?<n>a)|(?<n>b))\k<n>/.test("bb") + /[\p{L}--[a-z]]/v.test("a") + /[\p{L}--[a-z]]/v.test("B") + /^[\q{abc|d}x]$/v.exec("abc")[0] + /[^\W]/iu.test("\u017f") + /\u{53}/iu.test("\u017f") + /(?<π>.)/.exec("x").groups.π
+= truefalsetruefalsetruefalse2024truefalsetrueabctruetruex
+"a1b22".replace(/(\d+)/g, "[$1]") + RegExp.$1 + RegExp.lastMatch + RegExp["$`"] + (() => { const r = /b/g; r.exec = function (s) { const m = RegExp.prototype.exec.call(this, s); if (m) m[0] = "B"; return m; }; return "abcb".replace(r, "<$&>"); })() + [..."a1b2".matchAll(/\d/g)].map(m => m.index).join() + "a-b_c".split(/[-_]/) + RegExp.escape("a.b") + (class extends RegExp { get flags() { return "g"; } }).name
+= a[1]b[22]2222a1ba<B>c<B>1,3a,b,c\x61\.b
+const rb = new ArrayBuffer(8, { maxByteLength: 16 }); const ru = new Uint8Array(rb); const rf = new Uint8Array(rb, 4, 4); rb.resize(6); const l1 = [ru.length, rf.length]; rb.resize(12); ru[11] = 7; const moved = rb.transfer(); [l1, ru.length, rb.detached, moved.byteLength, moved.maxByteLength, new Uint8Array(moved)[11], (() => { try { ru.fill(1); } catch (e) { return e.name; } })()].join()
+= 6,0,0,true,12,16,7,TypeError
+Iterator.concat([1], new Set([2])).toArray().join() + Iterator.zip([[1, 2], [3]], { mode: "longest", padding: [0, 9] }).map(p => p.join("")).toArray().join() + Object.values(Iterator.zipKeyed({ a: [1], b: [2] }).next().value).join() + (() => { let c = 0; const it = { __proto__: Iterator.prototype, next: () => ({ value: 1, done: false }), return() { c++; return {}; } }; it.map(x => x).return(); it.take(1).toArray(); try { it.some(() => { throw 1; }); } catch {} return c; })()
+= 1,213,291,23
+Uint8Array.fromBase64("aGk_", { alphabet: "base64url" }).toHex() + new Uint8Array([255, 0]).toBase64() + Uint8Array.fromHex("0aff").join() + Math.sumPrecise([1e20, 0.1, -1e20]) + Math.sumPrecise([0.1, 0.2, 0.3]) + Error.isError(new TypeError) + new Map([[1, 2]]).getOrInsert(3, 4) + new Set([1, 2]).union(new Set([3])).size
+= 68693f/wA=10,2550.10.6true43
+const fa = [1, 2, 3]; Object.defineProperty(fa, 1, { value: 5, enumerable: false, configurable: false }); fa.length = 0; Object.keys(fa).join() + fa.length + fa[1] + Object.isSealed(Object.seal([1])) + (() => { try { return Reflect.ownKeys(new Proxy(Object.freeze({ a: 1 }), { ownKeys: () => [] })); } catch (e) { return e.name; } })() + Reflect.defineProperty([], "length", { value: -0 })
+= 025trueTypeErrortrue
+let ea = []; for (const t of ["(a = eval('var a = 42')) => a", "function (a, b = eval('var a = 1')) { return b }", "function (b = eval('var arguments')) { return b }", "(a = eval('var q = 2'), b = q) => a + '' + b + q"]) try { ea.push((0, eval)("(" + t + ")")()) } catch (e) { ea.push(e.name) } ea.join()
+= SyntaxError,SyntaxError,SyntaxError,undefined22
+var bx = "out"; let bp, bb; (function (_ = bp = () => bx, __ = eval("var bx = 'in'")) { var bx = "body"; bb = () => bx; })(); bp() + bb()
+= inbody
+function* bg(a = () => eval("typeof bh"), [b] = [eval("var bh = 5")], c = a()) { yield c + b; } bg().next().value
+= numberundefined
+Array.from({ length: 130 }, (_, i) => new Function("return " + "1,".repeat(i) + "void new.target")()).every(x => x === undefined)
+= true
+class DW { static r = 1; static { (() => { let await = 4; const f = ({ await }) => await; DW.r = f({ await }); })(); } } DW.r + (() => { try { new Function("class A { static { await => 0; } }") } catch (e) { return e.name } })()
+= 4SyntaxError
+eval("void\u00a00") + eval("typeof\u20281") + eval("true\u00a0&&\u00a0false")
+= undefinednumberfalse
+[eval("1; do { 2; if (true) { break; } } while (0)"), eval("3; do { 4; continue; } while (0)"), eval("do { try { 5 } finally { 6; break; } } while (0)"), eval("try { 7 } finally { 8 }"), eval("9; switch (1) { case 1: }")].join("|")
+= |4|6|7|
+var fl = 0; (0, eval)("var let = 1; for (let = 3; fl < 1; fl++) ; for (let in { k: 1 }) ;"); globalThis.let + fl
+= k1
+(() => { try { (0, eval)("-1 ** 2") } catch (e) { return e.name } })() + (-2) ** 2
+= SyntaxError4
+(async () => { let n = 0; try { for await (const x of { [Symbol.iterator]: () => ({ next: () => ({ value: Promise.reject(1), done: false }), return() { n++; } }) }) ; } catch (e) { n += e * 10; } return n; })()
+= 11
+(function () { "use strict"; function s() {} const o = (0, eval)("(function o() { return o.caller })"); let r = o() + ""; try { s.caller } catch (e) { r += e.name } return r; })()
+= nullTypeError
+(() => { const a = new Uint8Array(8); try { a.copyWithin(0, { valueOf() { a.buffer.transfer(); return 2; } }) } catch (e) { return e.name } })()
+= TypeError
+new Function("return [" + "class{},".repeat(3000) + "].length")()
+= 3000
+(function (x = arguments.length) { var arguments; return x + typeof arguments; })(undefined, 1)
+= 2object
+["new ", "!", "(", "a?", "x=>", "{", "if(1)", "a**", "class{a="].map(x => { try { (0, eval)(x.repeat(1e5)) } catch (e) { return e.name } }).join()
+= SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
+(() => { const see = (m) => { const b = new ArrayBuffer(4, { maxByteLength: 4 }), a = new Uint8Array(b), l = []; m.call(a, (x, y) => { l.push(typeof y); if (l.length === 2) b.resize(2); return true; }, 0); return l.length; }; return [Array.prototype.every, a => a, Uint8Array.prototype.every].map((m, i) => i === 1 ? 0 : see(m)).join(); })()
+= 2,0,4
+"a".concat() + "a".concat(1, null, "b") + String.prototype.concat.length + String.prototype.concat.call(5, 6)
+= aa1nullb156
+[Symbol.prototype, BigInt.prototype].map((p) => { try { return p.valueOf.call(p) } catch (e) { return e.name } }).join() + Number.prototype.valueOf() + Boolean.prototype.valueOf()
+= TypeError,TypeError0false
+[Object.getOwnPropertyNames(function f(a, b) {}).slice(0, 2), Object.getOwnPropertyNames(Math.max)].join("|")
+= length,name|length,name
+(() => { const d = (o, k) => Object.getOwnPropertyDescriptor(o, k); return [d({ get a() { return 1 } }, "a").get.name, d(class { set ["b" + 1](v) {} }.prototype, "b1").set.name, d(Map.prototype, "size").get.name, d(Promise, Symbol.species).get.name].join() })()
+= get a,set b1,get size,get [Symbol.species]
+class A1 extends Array { get two() { return this.length * 2 } } const a11 = new A1(1, 2, 3).map((x) => x + 1); [a11 instanceof A1, a11.two, a11.join(), a11.filter((x) => x > 2) instanceof A1, A1.from([1]) instanceof A1, [].concat(a11, [5, [6]]).length, a11.slice(1).constructor.name].join()
+= true,6,2,3,4,true,true,5,A1
+class P1 extends Promise { } (async () => [P1.resolve(1).then((x) => x) instanceof P1, P1.reject(2).catch((x) => x) instanceof P1, await P1.all([1, P1.resolve(2)]), await P1.resolve(3).finally(() => 9)].join())()
+= true,true,1,2,3
+[[1][Symbol.iterator](), new Map().keys(), new Set().values(), ""[Symbol.iterator]()].map((x) => Object.prototype.toString.call(x)).join() + [...new Map([[1, 2]])] + [..."ab"]
+= [object Array Iterator],[object Map Iterator],[object Set Iterator],[object String Iterator]1,2a,b
+(function () { "use strict"; const t = Object.getOwnPropertyDescriptor(arguments, "callee").get; let e; try { arguments.callee } catch (x) { e = x.name } return [e, Object.isFrozen(t), t.name === "" && t.length === 0, Object.getPrototypeOf(async function* () { }).constructor.name].join() })()
+= TypeError,true,true,AsyncGeneratorFunction
+JSON.stringify([JSON.rawJSON("1e1000"), JSON.isRawJSON({}), JSON.parse("[1,2]", function (k, v) { return k === "0" ? undefined : v })])
+= [1e1000,false,[null,2]]
+(() => { const w = new WeakMap(), s = Symbol(), o = {}; w.set(s, 1).set(o, 2); return [w.get(s), w.get(o), w.delete(s), w.has(s), w.has(o), new WeakSet([s]).has(s)].join() })()
+= 1,2,true,false,true,true
+(() => { const l = [], d = new DisposableStack(); d.defer(() => l.push(1)); d.adopt(5, (x) => l.push(x)); d.use({ [Symbol.dispose]() { throw 7 } }); d.defer(() => { throw 8 }); try { d.dispose() } catch (e) { l.push(e.name, e.error, e.suppressed, d.disposed) } return l.join() })()
+= 5,1,SuppressedError,7,8,true
+(() => { const t = new Uint8Array(2); t["-0"] = 1; t["1.5"] = 1; t[5] = 1; t.x = 3; return [Object.keys(t), "-0" in t, t["1.5"], Object.create(t)[9], new Uint8Array(new Set([4, 5]))].join("|") })()
+= 0,1,x|false|||4,5
+decodeURIComponent("%41") + unescape("%u0042%4g%+1") + (() => { try { decodeURIComponent("%+1") } catch (e) { return e.name } })()
+= AB%4g%+1URIError
+[...Iterator.from([1, 2, 3, 4, 5]).chunks(2)].join("|") + " " + [...[1, 2, 3].values().windows(2)].join("|") + [1, 2].values().includes(2) + ["a", null, 1].values().join("-")
+= 1,2|3,4|5 1,2|2,3truea--1
+(() => { let s = 0; const p = new Proxy({ a: 1 }, { defineProperty(t, k, d) { s++; return Reflect.defineProperty(t, k, d) } }); p.a = 2; p.b = 3; return [p.a, p.b, s].join() })()
+= 2,3,2

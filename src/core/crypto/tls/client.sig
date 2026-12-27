@@ -8,6 +8,7 @@
 //   x509_verify.sig — chain building + validation against the CA bundle
 //   ca_bundle.sig   — embedded trusted roots
 //   sha512.sig      — SHA-384/512 (for SHA-384 cert signatures)
+//   tls12.sig       — what TLS 1.2 needs beside it (ClientOptions.tls12)
 //   (this file)     — TLS 1.3 record layer + handshake over std.Io.net.Stream
 //
 // Kept as one build module (relative sibling imports) so the whole stack
@@ -21,12 +22,19 @@ pub const ca_bundle = @import("ca_bundle.sig");
 pub const sha512 = @import("sha512.sig");
 pub const tls = @import("tls.sig");
 pub const winsock = @import("winsock.sig");
+/// The other side, over the caller's buffers. Only a build that uses it needs
+/// the module "entropy".
+pub const server = @import("server.sig");
+/// A made-up authority for tests; trusted nowhere.
+pub const test_pki = @import("testvec_pki.sig");
 
 // The main public surface: a TLS 1.3 handshake + Conn for wss://.
 pub const handshake = tls.handshake;
 // Injectable-trust-store variant + its provider type, for callers that supply
 // their own anchors instead of the embedded Mozilla bundle.
 pub const handshakeWithRoots = tls.handshakeWithRoots;
+// With every option of the client, TLS 1.2 for old servers among them.
+pub const handshakeWithOptions = tls.handshakeWithOptions;
 pub const RootsFn = tls.RootsFn;
 pub const parseRootsDer = tls.parseRootsDer;
 pub const Cert = tls.Cert;
@@ -37,6 +45,9 @@ pub const Transport = tls.Transport;
 pub const Client = tls.Client;
 pub const ClientOptions = tls.ClientOptions;
 pub const ChainCheck = tls.ChainCheck;
+// Why a certificate chain was refused, with the date it ran out.
+pub const CertTrouble = tls.CertTrouble;
+pub const CertWhy = tls.CertWhy;
 pub const Progress = tls.Progress;
 pub const Session = tls.Session;
 // Windows hostname resolver; native buffered Socket/entropy also support Linux.
@@ -61,5 +72,7 @@ test {
     @import("std").testing.refAllDecls(sha512);
     @import("std").testing.refAllDecls(tls);
     @import("std").testing.refAllDecls(@import("record.sig"));
+    @import("std").testing.refAllDecls(@import("tls12.sig"));
+    _ = @import("tls12_test.sig");
     @import("std").testing.refAllDecls(winsock);
 }

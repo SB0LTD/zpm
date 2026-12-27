@@ -1,0 +1,283 @@
+//! Chat models of the Llama family as a child process: the protocol of
+//! src/core/engine_protocol.sig on standard input and output, logs on
+//! standard error.
+//!
+//!   decoder_engine --model PATH [options]
+//!
+//! PATH is a GGUF file, the first of its parts, or a folder with config.json,
+//! tokenizer.json and safetensors as models are published.
+//!
+//!   --round T            what the weights of such a folder are rounded to in
+//!                        memory: f16, q8_0, q6_k, q5_k_m, q4_k_m or another
+//!                        type of the exporter (f16)
+//!   --context N          tokens of a conversation (4096)
+//!   --parallel N         answers written at once, each with all of the
+//!                        context, so that their memory adds up (1, up to 64)
+//!   --threads N          of the processor (8, up to 32)
+//!   --card MB            how much of an NVIDIA card may be taken; 0 leaves it
+//!                        alone (what is free)
+//!   --card-layers N      how many layers may go there (as many as fit)
+//!   --experts-on-processor N  of a model made of experts: those of its first
+//!                        N layers stay with the processor, while the rest of
+//!                        these layers may go to the card, so that more layers
+//!                        fit there (0)
+//!   --cache-type T       f16, q8 or q4: numbers of the memory of what was
+//!                        read (f16)
+//!   --batch N            tokens of a prompt read at once (512; the processor
+//!                        reads at most 128)
+//!   --shared-batch N     and how many between two tokens of answers that are
+//!                        written meanwhile: fewer keep those answers even,
+//!                        more read the prompt sooner (128; 32 on the
+//!                        processor)
+//!   --lora PATH          an adapter: a GGUF file, or a folder with
+//!                        adapter_model.safetensors; up to 8 times
+//!   --lora-strength X    of the adapter named last (1)
+//!   --template FILE      a chat template in place of the model's own
+//!   --load WAY           mapped, read or locked: the weights the processor
+//!                        needs stay in the file's pages, are copied, or are
+//!                        held in memory (mapped)
+//!   --cache-dir FOLDER   keeps what was read there, for the next start
+//!   --cache-disk MB      how much of it (10240)
+//!   --look-up            guesses the next tokens from what stands in the
+//!                        conversation already; the answers stay the same
+//!   --draft PATH         guesses them with a small model that has the same
+//!                        tokens
+//!   --draft-card-layers N  how many of its layers may go to the card (all)
+//!   --draft-cache-type T   f16, q8 or q4: its memory of what was read (f16)
+//!   --guesses N          tokens guessed at once (8, up to 16); only as many
+//!                        are read as pay by the measured times
+//!   --guess-always       for tests: all of them are
+//!
+//!   decoder_engine --check-template FILE
+//!
+//! says whether a chat template works, without a model.
+//!
+//!   decoder_engine --show-template PATH
+//!
+//! says what the chat template of a model is, a file or a folder, without
+//! loading it. Both answer with one line and end; see `Template` in
+//! engine_protocol.sig.
+const std = @import("std");
+const builtin = @import("builtin");
+const process = @import("sig_process");
+const protocol = @import("engine_protocol");
+const stdio = @import("engine_stdio");
+const kernels = @import("tts_kokoro").kernels;
+const decoder = @import("decoder");
+const engine = decoder.engine;
+const Server = @import("decoder_server.sig").Server;
+
+var server: Server = undefined;
+var it: engine.Engine = .{};
+var small: engine.Engine = .{};
+var codec: engine.Codec = .{ .text = &it.text };
+var host: stdio.Host = undefined;
+var line: [64 << 10]u8 = undefined;
+
+fn say(event: protocol.Event) !void {
+    try host.write(try protocol.writeEvent(&line, event));
+}
+fn wrong(message: []const u8) noreturn {
+    std.debug.print("decoder_engine: {s}\n", .{message});
+    std.process.exit(2);
+}
+const Progress = struct {
+    pub fn at(_: Progress, fraction: f32) !void {
+        try say(.{ .loading = fraction });
+    }
+};
+fn failed(message: []const u8) !u8 {
+    std.debug.print("decoder_engine: {s}\n", .{message});
+    try say(.{ .failed = .{ .id = null, .code = protocol.code.load_failed, .message = message } });
+    return 1;
+}
+
+fn tell(template: []const u8) !u8 {
+    host.write(protocol.writeTemplate(&Given.answer, .{ .thinking = it.chat.thinks(), .tools = it.chat.usesTools(), .text = template }) catch return failed("the chat template is too long or not text")) catch return 1;
+    return 0;
+}
+
+const Given = struct {
+    var argument: [32768]u8 = undefined;
+    var kept: [64 << 10]u8 = undefined;
+    var used: usize = 0;
+    var template: [512 << 10]u8 = undefined;
+    var rooms: [6 << 20]u8 = undefined;
+    var answer: [protocol.max_line + 1]u8 = undefined;
+    var adapters: [engine.most_adapters]engine.Options.Given = undefined;
+
+    fn keep(text: []const u8) []const u8 {
+        if (text.len > kept.len - used) wrong("the arguments are too long");
+        @memcpy(kept[used..][0..text.len], text);
+        used += text.len;
+        return kept[used - text.len .. used];
+    }
+    fn number(text: []const u8, comptime name: []const u8) usize {
+        return std.fmt.parseInt(u32, text, 10) catch wrong(name ++ " takes a number");
+    }
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    host = try .open();
+    var path: []const u8 = "";
+    var template: []const u8 = "";
+    var only_check = false;
+    var only_show = false;
+    var adapters: usize = 0;
+    var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
+    var options: engine.Options = .{ .threads = @min(8, std.Thread.getCpuCount() catch 1) };
+    var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
+    _ = try args.next();
+    while (try args.next()) |name| {
+        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", exact };
+        if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
+        const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
+        if (option == .exact) {
+            options.exact = true;
+            continue;
+        }
+        if (option == .@"guess-always") {
+            options.guess_always = true;
+            continue;
+        }
+        if (option == .@"look-up") {
+            options.look_up = true;
+            continue;
+        }
+        const value = try args.next() orelse wrong("an option needs a value");
+        switch (option) {
+            .model => path = Given.keep(value),
+            .@"show-template" => {
+                path = Given.keep(value);
+                only_show = true;
+            },
+            .context => options.context = Given.number(value, "--context"),
+            .parallel => options.slots = Given.number(value, "--parallel"),
+            .threads => options.threads = Given.number(value, "--threads"),
+            .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
+            .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
+            .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),
+            .@"cache-type" => options.kind = std.meta.stringToEnum(@TypeOf(options.kind), value) orelse wrong("--cache-type is f16, q8 or q4"),
+            .batch => options.batch = Given.number(value, "--batch"),
+            .@"shared-batch" => options.shared_batch = Given.number(value, "--shared-batch"),
+            .lora => {
+                if (adapters == Given.adapters.len) wrong("at most 8 adapters can be loaded");
+                Given.adapters[adapters] = .{ .path = Given.keep(value) };
+                adapters += 1;
+            },
+            .@"lora-strength" => {
+                if (adapters == 0) wrong("--lora-strength comes after its --lora");
+                const x = std.fmt.parseFloat(f32, value) catch wrong("--lora-strength takes a number");
+                if (!(@abs(x) <= 100)) wrong("--lora-strength is too large");
+                Given.adapters[adapters - 1].strength = x;
+            },
+            .template, .@"check-template" => {
+                template = Given.keep(value);
+                only_check = option == .@"check-template";
+            },
+            .load => options.weights = std.meta.stringToEnum(engine.Options.Weights, value) orelse wrong("--load is mapped, read or locked"),
+            .round => options.round = decoder.folder.Round.fromLabel(value) orelse wrong("--round is a type of weights, as q4_k_m"),
+            .@"cache-dir" => options.shelf = Given.keep(value),
+            .@"cache-disk" => options.shelf_bytes = @as(u64, Given.number(value, "--cache-disk")) << 20,
+            .draft => draft.path = Given.keep(value),
+            .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
+            .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
+            .guesses => options.ahead = Given.number(value, "--guesses"),
+            .exact, .@"look-up", .@"guess-always" => unreachable,
+        }
+    }
+    if (draft.path.len > 0) options.draft = draft;
+    if (options.ahead < 1 or options.ahead > decoder.guess.most) wrong("--guesses is from 1 to 16");
+    options.adapters = Given.adapters[0..adapters];
+    if (template.len > 0) options.template = std.Io.Dir.cwd().readFile(init.io, template, &Given.template) catch return failed("the file with the chat template can not be read");
+    if (options.template) |t| if (t.len == Given.template.len) return failed("the chat template is too long");
+    if (only_show) {
+        // Room for a tokenizer_config.json with many tokens.
+        const room = decoder.reserve(32 << 20) catch return failed("there is not enough memory");
+        const text = it.templateOf(init.io, path, room.bytes) orelse return failed(it.problem());
+        it.chat.source = text;
+        return tell(text);
+    }
+    if (only_check) {
+        it.chat.open(options.template.?, &Given.rooms);
+        var why: [500]u8 = undefined;
+        if (it.chat.wrong(&why)) |message| return failed(message);
+        return tell("");
+    }
+    if (path.len == 0) wrong("--model is missing");
+    if (options.context < 16) wrong("--context is too small");
+    if (options.slots < 1 or options.slots > engine.most_slots) wrong("--parallel is from 1 to 64");
+    if (options.batch < 1) wrong("--batch is too small");
+    options.threads = std.math.clamp(options.threads, 1, 32);
+    // The build takes what the processor it was made on can do.
+    const wide = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+    if (wide and kernels.Isa.detect() == .portable) return failed("this program needs a processor with AVX2");
+    const start = host.nowNs();
+    try say(.{ .loading = 0 });
+    it.open(init.io, path, options, Progress{}) catch return failed(it.problem());
+
+    const plan = &it.decoder.plan;
+    var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context, it.text.texts)) catch return failed("there is not enough memory for that many answers at once");
+    var space: decoder.Storage = .init(region.bytes);
+    server.init(&it, &codec, &host, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
+    var facts = ready(&options);
+    facts.load_ms = (host.nowNs() -| start) / std.time.ns_per_ms;
+    try server.emit(.{ .ready = facts });
+    server.run() catch |err| {
+        std.debug.print("decoder_engine: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    region.close();
+    it.close(init.io);
+    return 0;
+}
+
+/// What the load came to. `notes` names each way in which it is less than
+/// what was asked for or usual.
+fn ready(options: *const engine.Options) protocol.Ready {
+    const m = &it.model;
+    const plan = &it.decoder.plan;
+    const card = &it.card;
+    const thinks = it.chat.thinks();
+    const cache = card.layers.len * plan.slots * it.decoder.shape.slotBytes();
+    const made = it.made.bytes.len > 0;
+    var out: protocol.Ready = .{
+        .model = m.name,
+        .context = @intCast(plan.context),
+        .load_ms = 0,
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true, .forms = true },
+        .parallel = @intCast(plan.slots),
+        .model_context = std.math.lossyCast(u32, m.context),
+        .layers = @intCast(m.layers.len),
+        .card_layers = @intCast(card.layers.len),
+        .card = card.card.name,
+        .cache_type = @tagName(plan.kind),
+        .batch = @intCast(it.decoder.batch),
+        .shared_batch = @intCast(server.sharedBatch()),
+        .load = if (made and options.weights == .mapped) "read" else @tagName(options.weights),
+        .rounded = if (made) options.round.label() else "",
+        .card_mb = .{ .weights = megabytes(card.used - card.work -| cache), .cache = megabytes(cache), .work = megabytes(card.work) },
+        .look_up = it.look_up,
+        .guesses = @intCast(plan.ahead),
+    };
+    if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers.len), .card_mb = megabytes(d.card.used), .cache_type = @tagName(d.decoder.plan.kind) };
+    for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
+
+    const on = @min(options.card_layers, m.layers.len);
+    if (options.card > 0 and card.layers.len < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers.len }, .reason = card.why });
+    if (options.experts_here > 0) {
+        var count: usize = 0;
+        for (m.layers.len - card.layers.len..m.layers.len) |i| count += @intFromBool(decoder.decoder.expertsHere(m, plan.*, i));
+        _ = out.notes.add(.{ .code = "experts_on_processor", .value = .{ .number = count }, .reason = if (m.experts == 0) "this model is not made of experts" else "so many layers of the card have their experts on the processor" });
+    }
+    if (plan.context < options.context) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
+    if (it.slowType()) |label| _ = out.notes.add(.{ .code = "slow_weights", .value = .{ .name = label }, .reason = "this type is slow on the processor" });
+    if (it.decoder.batch < options.batch and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });
+    if (options.shared_batch > it.decoder.batch) _ = out.notes.add(.{ .code = "shared_batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "it is no more than what is read at once" });
+    if ((options.look_up or options.draft != null) and plan.ahead < options.ahead) _ = out.notes.add(.{ .code = "guesses_cut", .value = .{ .number = plan.ahead }, .reason = "so many answers at once leave room for no more" });
+    if (it.not_locked > 0) _ = out.notes.add(.{ .code = "not_locked", .value = .{ .number = it.not_locked >> 20 }, .reason = "the system did not let these megabytes be held in memory" });
+    return out;
+}
+fn megabytes(bytes: u64) u32 {
+    return @intCast(bytes >> 20);
+}
