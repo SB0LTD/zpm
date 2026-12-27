@@ -264,6 +264,14 @@ pub fn Mvcc(comptime config: types.Config) type {
             combo_count: u32 = 0,
             combo_mark: u32 = 0,
 
+            /// The command id of the statement that starts now: a new one,
+            /// or the last statement's when that one only read (`quiet`).
+            /// Everything that starts a command takes its id here, or the
+            /// next statement would share it and not see its rows.
+            pub fn nextCommand(self: *Tx) void {
+                if (self.quiet) self.quiet = false else self.cid +%= 1;
+            }
+
             /// `sub`: the innermost open savepoint's serial, 0 outside.
             pub fn ref(self: *const Tx, slot: usize) storage.TxRef {
                 return .{ .slot = @intCast(slot), .epoch = self.epoch, .sub = if (self.sub_serial == 0) 0 else self.subtransaction() };

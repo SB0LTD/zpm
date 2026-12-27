@@ -6955,7 +6955,7 @@ pub fn Database(comptime config: Config) type {
         pub fn insertDatabaseAttributes(self: *Self, slot: u16, oid: u32, attributes: *const DatabaseAttributes) Error!void {
             reader_exclusion.require();
             const tx = &self.txs[slot];
-            tx.cid +%= 1;
+            tx.nextCommand();
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             const view: DatabaseView = .{ .oid = oid, .name = "", .current = false, .owner = attributes.owner, .is_template = attributes.is_template,
                 .allow_connections = attributes.allow_connections, .connection_limit = attributes.connection_limit, .tablespace = attributes.tablespace };
@@ -7100,7 +7100,7 @@ pub fn Database(comptime config: Config) type {
             } else {
                 if (tx.pin != null) return error.QueryCanceled;
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
-                if (tx.quiet) tx.quiet = false else tx.cid +%= 1;
+                tx.nextCommand();
                 tx.progress = 0;
                 tx.progress_affected = 0;
                 tx.mysql_insert_value = null;
@@ -12549,7 +12549,8 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute {s} in a read-only transaction", .{name}).raise();
             }
             if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
-            tx.cid = std.math.add(u32, tx.cid, 1) catch return error.ProgramLimitExceeded;
+            if (tx.cid == std.math.maxInt(u32)) return error.ProgramLimitExceeded;
+            tx.nextCommand();
             var snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             if (tx.snapshot_csn == null) {
                 tx.snapshot_csn = self.csn;
@@ -22915,7 +22916,7 @@ pub fn Database(comptime config: Config) type {
         pub fn stampShared(self: *Self, slot: u16, version: u64) Error!void {
             reader_exclusion.require();
             const tx = &self.txs[slot];
-            tx.cid +%= 1;
+            tx.nextCommand();
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             var next: O.Object = .{ .kind = .shared_version };
             const existing = self.catalog_objects.findKey(&next, snap);
@@ -23029,7 +23030,7 @@ pub fn Database(comptime config: Config) type {
         pub fn adoptDatabaseAcl(self: *Self, slot: u16, other: *const Self) Error!void {
             reader_exclusion.require();
             const tx = &self.txs[slot];
-            tx.cid +%= 1;
+            tx.nextCommand();
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             for (&other.catalog_objects.items) |*o| {
                 if (o.kind != .database_acl or !CO.sharedObject(o) or !O.visible(o, .{ .csn = other.csn })) continue;
@@ -23048,7 +23049,7 @@ pub fn Database(comptime config: Config) type {
         pub fn forgetDatabases(self: *Self, slot: u16, context: ?*const anyopaque, live: *const fn (?*const anyopaque, u32) bool) Error!bool {
             reader_exclusion.require();
             const tx = &self.txs[slot];
-            tx.cid +%= 1;
+            tx.nextCommand();
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             var any = false;
             for (&self.catalog_objects.items, 0..) |*o, index| {
@@ -48232,7 +48233,7 @@ pub fn Database(comptime config: Config) type {
                 if (copy.direction != .from) return error.UnsupportedStatement;
                 _ = try self.copyOptions(&copy);
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
-                tx.cid +%= 1;
+                tx.nextCommand();
                 tx.fk_replica = self.replicationReplica();
                 snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
                 if (tx.read_only) return error.ReadOnlyTransaction;
@@ -51892,7 +51893,7 @@ pub fn Database(comptime config: Config) type {
             if (!pending) return;
             const tx = &self.txs[slot];
             if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
-            tx.cid +%= 1;
+            tx.nextCommand();
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
             tx.subs[tx.sub_len] = .{ .statement = true, .write_start = @intCast(tx.write_len), .lock_start = @intCast(tx.lock_len) };
             tx.sub_len += 1;

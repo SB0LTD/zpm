@@ -289,6 +289,15 @@ fn sqlPageRecovery() !void {
     try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), "abc"));
     primary.abort(slot);
 
+    // A request takes its own command id after a query that used none up:
+    // the next query sees the object.
+    const reading = try primary.begin();
+    try primary.statement(reading, "SELECT 1", &result, .{});
+    _ = try primary.largeObjectStatement(reading, .{ .from_bytes = .{ .oid = 55001, .bytes = .{ .raw = "xyz" } } }, &.{}, true);
+    try primary.statement(reading, "SELECT lo_get(55001)", &result, .{});
+    try expect(std.mem.eql(u8, result.row(0)[0].bytea.slice(), "xyz"));
+    primary.abort(reading);
+
     try copied.copyFromInto(&primary);
     try queryBytes(&copied, "SELECT lo_get(55000)", "abc");
 

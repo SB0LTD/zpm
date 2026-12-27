@@ -582,6 +582,29 @@ fn copySnapshotHorizon() !void {
     try empty();
 }
 
+/// COPY takes its own command id after a query that used none up: the next
+/// query sees its rows, in one transaction and more than once.
+fn copyAfterQuery() !void {
+    db = .{};
+    try autocommit("CREATE TABLE counted (id INTEGER PRIMARY KEY)");
+    const slot = try db.begin();
+    _ = try run(slot, "INSERT INTO counted VALUES (1)");
+    var total: i64 = 1;
+    for ([_][]const u8{ "4", "8", "16" }) |text| {
+        _ = try db.copyBegin(slot, "COPY counted FROM STDIN", false);
+        var row: DB.Row = undefined;
+        try db.copyBuild(slot, "COPY counted FROM STDIN", &.{text}, &row);
+        try db.copyInsert(slot, &row);
+        try check(try db.copyEnd(slot) == 1);
+        total += try std.fmt.parseInt(i64, text, 10);
+        try check(try value(slot, "SELECT CAST(SUM(id) AS BIGINT) FROM counted") == total);
+        try check(try value(slot, "SELECT CAST(SUM(id) AS BIGINT) FROM counted") == total);
+    }
+    commit(slot);
+    try check(try fresh("SELECT CAST(SUM(id) AS BIGINT) FROM counted") == 29);
+    try empty();
+}
+
 pub fn main() !void {
     try visibility();
     try statementSubtransactions();
@@ -599,6 +622,7 @@ pub fn main() !void {
     try lockUpgradeFullList();
     try resumedReclamationPressure();
     try copySnapshotHorizon();
+    try copyAfterQuery();
     try check(assertions > 0);
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-mvcc\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
