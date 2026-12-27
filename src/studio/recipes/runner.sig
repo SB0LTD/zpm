@@ -334,6 +334,8 @@ pub const Runner = struct {
     /// Texts that stay for the whole run.
     keep: rows.Arena,
     order: [max_steps]u16,
+    /// Why each step left out its last row.
+    reasons: [max_steps]checks.Verdict,
     n_order: usize,
     counts: [max_steps]StepCount,
     hidden: [max_steps + 64][]const u8,
@@ -430,10 +432,15 @@ pub const Runner = struct {
         if (print != if (feed) |f| f.print >> 1 else 0) return error.SourceChanged;
         const total = s.get("total").int(u64) orelse return error.BadFile;
         var it = s.get("steps").items();
-        for (r.counts[0..r.recipe.n]) |*c| {
+        for (r.counts[0..r.recipe.n], r.reasons[0..r.recipe.n]) |*c, *last| {
             const x = it.next() orelse return error.BadFile;
             inline for (.{ "done", "dropped", "failed", "again", "tokens_in", "tokens_out" }) |k| @field(c, k) = x.get(k).int(u64) orelse return error.BadFile;
             c.cost = x.get("cost").float() orelse return error.BadFile;
+            // (older runs do not have it)
+            var room: [160]u8 = undefined;
+            if (x.get("why").escaped()) |e| if (json.unescape(e, &room)) |t| {
+                last.* = .fail("{s}", .{t});
+            };
         }
         r.base = r.counts;
         try r.prepare(issues, report);
@@ -730,7 +737,7 @@ pub const Runner = struct {
             return;
         };
         if (got.ptr != s.buf.ptr) std.mem.copyForwards(u8, s.buf[0..got.len], got);
-        s.len = got.len;
+        s.len = rows.pack(s.buf[0..got.len]).len;
     }
 
     /// Answers of this block from before a stop.
@@ -742,9 +749,10 @@ pub const Runner = struct {
             const n = r.answers.readAt(at, buf) catch return error.WriteFailed;
             if (n == 0) break;
             var from: usize = 0;
-            while (std.mem.findScalarPos(u8, buf[0..n], from, '\n')) |e| {
-                const line: Value = .{ .raw = buf[from..e] };
+            while (std.mem.findScalarPos(u8, buf[0..n], from, '\n')) |first| {
                 const start = at + from;
+                const e = entryEnd(buf[0..n], from, first);
+                const line: Value = .{ .raw = rows.pack(buf[from..e]) };
                 from = e + 1;
                 good = at + from;
                 if (!rows.valid(line.raw)) continue;
@@ -755,13 +763,26 @@ pub const Runner = struct {
                 const usage = .{ line.get("i").int(u64) orelse 0, line.get("o").int(u64) orelse 0, line.get("$").float() orelse 0 };
                 if (start >= r.covered) r.count(i, usage[0], usage[1], usage[2]);
                 if (s.state != .alive or rows.get(s.text(), r.recipe.all()[i].name()).kind() != .missing) continue;
-                r.addColumns(s, @intCast(i), line.get("c").raw);
+                if (line.get("c").kind() == .object) r.addColumns(s, @intCast(i), line.get("c").raw);
             }
             if (from == 0) break; // half a line at the end
             at += from;
         }
         if (good != r.answers_len) r.answers.truncate(good) catch return error.WriteFailed;
         r.answers_len = 0; // read once; the file goes on growing
+    }
+
+    /// Where the answer that begins at `from` ends. It is one line; those of
+    /// older versions could have line breaks inside. `first`: the first one.
+    fn entryEnd(buf: []const u8, from: usize, first: usize) usize {
+        const opening = "{\"r\":";
+        if (!std.mem.startsWith(u8, buf[from..first], opening) or rows.valid(buf[from..first])) return first;
+        var at = first;
+        while (!std.mem.startsWith(u8, buf[at + 1 ..], opening)) {
+            at = std.mem.findScalarPos(u8, buf, at + 1, '\n') orelse return first;
+            if (buf[at - 1] == '}' and rows.valid(buf[from..at])) return at;
+        }
+        return first;
     }
 
     fn finishBlock(r: *Runner, n: usize) Error!void {
@@ -832,7 +853,7 @@ pub const Runner = struct {
                 };
                 if (!w.overflow) {
                     r.countDone(i);
-                    return w.bytes();
+                    return rows.pack(w.buf[0..w.len]);
                 }
             }
             if (!w.overflow) r.countDone(i);
@@ -849,7 +870,7 @@ pub const Runner = struct {
             r.leaveOut(s, @intCast(shape orelse 0), .failed, .fail("The row is too long.", .{}));
             return null;
         }
-        return w.bytes();
+        return rows.pack(w.buf[0..w.len]);
     }
 
     fn saveState(r: *Runner, status: Status, covered: u64) Error!void {
@@ -894,9 +915,10 @@ pub const Runner = struct {
         w.endObject();
         w.key("steps");
         w.beginArray();
-        for (r.recipe.all(), r.counts[0..r.recipe.n], r.base[0..r.recipe.n]) |*s, c, whole| {
+        for (r.recipe.all(), r.counts[0..r.recipe.n], r.base[0..r.recipe.n], r.reasons[0..r.recipe.n]) |*s, c, whole, *last| {
             w.beginObject();
             w.field("name", s.name());
+            if (last.len > 0) w.field("why", last.text());
             inline for (.{ "done", "dropped", "failed" }) |k| {
                 w.key(k);
                 w.int(@intCast(@field(whole, k)));
@@ -918,7 +940,7 @@ pub const Runner = struct {
 
     // ── Rows ────────────────────────────────────────────────────────────────
 
-    /// `columns`: a JSON object whose members join the row.
+    /// `columns`: a JSON object whose members join the row, packed.
     fn addColumns(r: *Runner, s: *Slot, i: u16, columns: []const u8) void {
         const in = std.mem.trim(u8, columns, " ");
         const inner = in[1 .. in.len - 1];
@@ -961,6 +983,7 @@ pub const Runner = struct {
         s.state = how;
         s.why = why;
         s.why_step = i;
+        r.reasons[i] = why;
         if (how == .failed) r.counts[i].failed += 1 else r.counts[i].dropped += 1;
         r.mutex.unlock();
         r.say(how == .failed, i, "Row {d} left out: {s}", .{ s.row + 1, why.text() });
@@ -1032,7 +1055,7 @@ pub const Runner = struct {
         }
         w.endObject();
         if (w.overflow) return r.leaveOut(s, i, .failed, .fail("The value is too long.", .{}));
-        r.addColumns(s, i, w.bytes());
+        r.addColumns(s, i, rows.pack(w.buf[0..w.len]));
     }
 
     fn formula(r: *Runner, i: u16, look: template.Lookup, a: *rows.Arena, out: []u8, w: *json.Writer, p: *template.Problem) template.Error!void {
@@ -1300,7 +1323,7 @@ pub const Runner = struct {
                         r.extras(i, kind, &w, l.messages[0..n], thoughts);
                         w.endObject();
                         if (w.overflow) return error.TextFull;
-                        break w.bytes();
+                        break rows.pack(w.buf[0..w.len]);
                     }
                 }
                 if (mends == 0 or n + 2 > l.messages.len) break null;

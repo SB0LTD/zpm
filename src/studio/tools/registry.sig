@@ -297,7 +297,7 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "run_powershell", .title = "Run PowerShell", .description = "Run a Windows PowerShell script in the chat's private folder. No network.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "code", .parameters =
     \\{"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}
     },
-    .{ .name = "run_command", .title = "Run a command", .description = "Run one Windows cmd.exe command line in the chat's private folder. No network.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "command", .parameters =
+    .{ .name = "run_command", .title = "Run a command", .description = "Run one Windows cmd.exe command line in the chat's private folder. No network. dir lists a folder of it with /b, /s, /ad and /a-d; other switches do nothing. del deletes files.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "command", .parameters =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000}},"required":["command"],"additionalProperties":false}
     },
     .{ .name = "fetch_page", .title = "Read a web page", .description = "Read one public web page as text. Long pages continue from offset.", .effects = .{ .network = true }, .target = .url, .target_key = "url", .parameters =

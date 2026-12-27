@@ -54,6 +54,43 @@ test "sandbox: every limit holds on this machine, then code runs" {
     try has(r, "granted");
     try testing.expect(std.mem.find(u8, r.output, "secret") == null);
 
+    // `dir`, which cmd itself can not do in a container.
+    r = try box.run(&space, .{ .language = .command, .code = "echo x>one.txt & echo y>two.csv & mkdir deep & echo z>deep\\three.txt & dir /b" });
+    for ([_][]const u8{ "one.txt", "two.csv", "deep" }) |want| try has(r, want);
+    try testing.expect(std.mem.find(u8, r.output, "three.txt") == null and std.mem.find(u8, r.errors, "denied") == null);
+    r = try box.run(&space, .{ .language = .command, .code = "dir" });
+    for ([_][]const u8{ "Directory of", "<DIR>", "one.txt" }) |want| try has(r, want);
+    r = try box.run(&space, .{ .language = .command, .code = "dir /s /b *.txt" });
+    for ([_][]const u8{ "\\one.txt", "deep\\three.txt" }) |want| try has(r, want);
+    try testing.expect(std.mem.find(u8, r.output, "two.csv") == null);
+    r = try box.run(&space, .{ .language = .command, .code = "dir /b deep & dir /ad/b" });
+    try testing.expectEqualStrings("three.txt\r\ndeep\r\n", r.output);
+    r = try box.run(&space, .{ .language = .command, .code = "mkdir empty & cd empty & dir" });
+    try has(r, "\\empty");
+    try has(r, " 0 File(s)");
+    try testing.expect(r.end == .exited and r.code == 0 and r.errors.len == 0);
+    r = try box.run(&space, .{ .language = .command, .code = "dir /b empty & rd empty" });
+    try testing.expect(r.code == 0 and r.output.len == 0);
+    r = try box.run(&space, .{ .language = .command, .code = "dir none.txt" });
+    try testing.expect(r.code != 0 and std.mem.find(u8, r.errors, "Not Found") != null);
+
+    // `del`, which fails in the same way, and what comes before it.
+    r = try box.run(&space, .{ .language = .command, .code = "findstr x one.txt & del one.txt" });
+    try has(r, "x");
+    try testing.expect(r.end == .exited and r.code == 0);
+    r = try box.run(&space, .{ .language = .command, .code = "del /q *.csv \"deep\\three.txt\" & dir /s /b" });
+    for ([_][]const u8{ "one.txt", "two.csv", "three.txt" }) |gone| try testing.expect(std.mem.find(u8, r.output, gone) == null);
+    // Files granted to it stay.
+    r = try box.run(&space, .{ .language = .command, .code = "del ..\\in\\data.txt" });
+    try testing.expect(r.code != 0);
+    r = try box.run(&space, .{ .language = .command, .code = "type ..\\in\\data.txt" });
+    try has(r, "granted");
+    // Only told: whether others of cmd's own commands ask for the root too.
+    for ([_][]const u8{ "echo a>a.txt", "copy a.txt b.txt", "ren b.txt c.txt", "move c.txt deep", "rd /s /q deep", "attrib a.txt" }) |line| {
+        r = try box.run(&space, .{ .language = .command, .code = line });
+        std.debug.print("  {s}: code {d} {s}\n", .{ line, r.code, r.errors });
+    }
+
     // The app's environment does not come along.
     r = try box.run(&space, .{ .language = .command, .code = "set" });
     try testing.expect(std.mem.find(u8, r.output, "STUDIO_PROBE") == null);

@@ -1460,6 +1460,7 @@ pub const Ui = struct {
     pub const checkbox = basic.checkbox;
     pub const radio = basic.radio;
     pub const segmented = basic.segmented;
+    pub const segmentedWidth = basic.segmentedWidth;
     pub const tabs = basic.tabs;
     pub const badge = basic.badge;
     pub const badgeWidth = basic.badgeWidth;

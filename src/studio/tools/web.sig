@@ -225,12 +225,15 @@ pub const Line = struct {
     stream: net.Stream = .{},
     conn: tlsc.Conn = undefined,
     secure: bool = false,
+    /// After error.CertificateInvalid, as in services.http_stream.
+    trouble: ?tlsc.CertTrouble = null,
     head: [64 << 10]u8 = undefined,
     request: [32 << 10]u8 = undefined,
 
     /// A request and its answer, without redirects. The head's slices are
     /// good until the next exchange.
     pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
+        self.trouble = null;
         try reach(&self.stream, url, opts, until);
         self.secure = false;
         if (url.scheme == .https) try self.handshake(url.host, opts.roots_fn);
@@ -250,7 +253,7 @@ pub const Line = struct {
         sys.random(&entropy);
         defer std.crypto.secureZero(u8, &entropy);
         var client: tlsc.Client = undefined;
-        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = roots }, &entropy) catch return error.TlsFailed;
+        client.init(.{ .hostname = host, .now = sys.unixSeconds(), .roots_fn = roots, .tls12 = true }, &entropy) catch return error.TlsFailed;
         defer client.wipe();
         var out: [tlsc.Client.MAX_OUTPUT]u8 = undefined;
         self.stream.writeAll(out[0 .. client.start(&out) catch return error.TlsFailed]) catch |err| return failure(err);
@@ -260,7 +263,12 @@ pub const Line = struct {
             const len = std.mem.readInt(u16, record[3..5], .big);
             if (len > record.len - 5) return error.TlsFailed;
             try self.exactly(record[5..][0..len]);
-            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| return if (err == error.CertInvalid) error.CertificateInvalid else error.TlsFailed;
+            const step = client.feed(record[0 .. 5 + @as(usize, len)], &out) catch |err| {
+                if (client.goodbye().len != 0) self.stream.writeAll(client.goodbye()) catch {};
+                if (err != error.CertInvalid) return error.TlsFailed;
+                self.trouble = client.certTrouble();
+                return error.CertificateInvalid;
+            };
             if (step.written != 0) self.stream.writeAll(out[0..step.written]) catch |err| return failure(err);
         }
         self.conn = client.conn(self.stream.tlsTransport());
@@ -317,6 +325,13 @@ pub const Web = struct {
     /// For `bytes`: the body as it came, inside `raw`.
     want_bytes: bool = false,
     body: []const u8 = "",
+    said: [96]u8 = undefined,
+
+    /// `explain`, and for a certificate what is wrong with it. Good until the
+    /// next call.
+    pub fn explained(self: *Web, err: anyerror) []const u8 {
+        return if (err == error.CertificateInvalid) http_stream.certificateText(self.line.trouble, &self.said) else explain(err);
+    }
 
     /// What is at an address, unread: pictures of a search. The same rules as
     /// for a page. Another host than the first is not followed.

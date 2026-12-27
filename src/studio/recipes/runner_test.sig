@@ -28,7 +28,7 @@ const Fake = struct {
     now: u32 = 0,
     /// Ask number `stop_at` stops the run, as a user would.
     stop_at: u32 = 0,
-    mode: enum { good, flaky, broken_form, down, dead, tools } = .good,
+    mode: enum { good, flaky, broken_form, down, dead, tools, spread } = .good,
     called: u32 = 0,
     slow: bool = false,
 
@@ -59,6 +59,8 @@ const Fake = struct {
             .dead => return .{ .end = .fatal, .text = "The key is wrong." },
             .broken_form => if (q.form.len > 0 and !fixed) return .{ .end = .ok, .text = "{\"answer\": 5}", .tokens_in = 1, .tokens_out = 1 },
             .tools => if (q.tools.len > 0 and last.role != .tool) return .{ .end = .ok, .calls = "[{\"id\":\"c1\",\"name\":\"add\",\"arguments\":{\"a\":1}},{\"id\":\"c2\",\"name\":\"gone\",\"arguments\":{}}]", .tokens_in = 2, .tokens_out = 1 },
+            // As models write JSON for people: over several lines.
+            .spread => if (q.form.len > 0) return .{ .end = .ok, .text = "{\r\n\t\"answer\": \"yes,\\n  and \\\"no\\\"\"\n}", .tokens_in = 10, .tokens_out = 5 },
             .good => {},
         }
         // The answer depends on the question only.
@@ -196,6 +198,8 @@ test "runner: checks, and a final shape" {
     const l = out[0..std.mem.findScalar(u8, out, '\n').?];
     try testing.expect(rows.get(l, "in").kind() == .number);
     try testing.expect(std.mem.endsWith(u8, l, "\"all\":[\"zero!\"]}"));
+    // The state says why, for each of the two steps.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, try folder.read("run.json", &S.file2), "\"why\":\""));
     // SQL without an end is left out.
     try start();
     _ = try add(.ai_code, &.{ .{ "model", "\"model\"" }, .{ "prompt", "\"{{ q }}\"" }, .{ "language", "\"sql:sqlite\"" } });
@@ -282,6 +286,49 @@ test "runner: tools are offered, called, and answered" {
     const trace = rows.get(out[0..std.mem.findScalar(u8, out, '\n').?], "text_trace").raw;
     try testing.expect(std.mem.find(u8, trace, "\"role\":\"tool\",\"content\":\"2\"") != null);
     try testing.expect(std.mem.find(u8, trace, "no tool of this name") != null);
+}
+
+test "runner: an answer over several lines is one line in the files" {
+    try start();
+    _ = try add(.ai_data, &.{ .{ "model", "\"model\"" }, .{ "prompt", "\"{{ q }}\"" }, .{ "trace", "\"last\"" } });
+    var folder: Folder = .{};
+    try folder.init();
+    defer folder.deinit();
+    var f: Fake = .{ .mode = .spread };
+    try begin(&folder, .{ .rows = 6 }, .{ .text = f.generator() });
+    try testing.expectEqual(runner.Status.done, S.r.run());
+    S.r.close();
+    const whole = try folder.read("rows.jsonl", &S.file);
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, whole, "\n"));
+    var it = std.mem.splitScalar(u8, whole[0 .. whole.len - 1], '\n');
+    while (it.next()) |l| {
+        try testing.expect(rows.valid(l));
+        try testing.expectEqualStrings("{\"answer\":\"yes,\\n  and \\\"no\\\"\"}", rows.get(l, "data").raw);
+    }
+
+    // Stopped with two answers kept. They are used again, also when they
+    // stand over several lines, as older versions wrote them.
+    for ([_]bool{ false, true }) |old| {
+        f = .{ .mode = .spread, .stop_at = 3 };
+        try begin(&folder, .{ .rows = 6, .at_once = 1 }, .{ .text = f.generator() });
+        try testing.expectEqual(runner.Status.cancelled, S.r.run());
+        S.r.close();
+        const kept = try folder.read("answers.jsonl", &S.file2);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, kept, "\n"));
+        if (old) {
+            var wide: [4096]u8 = undefined;
+            const n = std.mem.replacementSize(u8, kept, "{\"answer\":", "{\n  \"answer\":\n ");
+            _ = std.mem.replace(u8, kept, "{\"answer\":", "{\n  \"answer\":\n ", &wide);
+            var b: [sys.path_max]u8 = undefined;
+            try sys.writeFileAtomic(try sys.join(&b, folder.path(), "answers.jsonl"), wide[0..n]);
+        }
+        f = .{ .mode = .spread };
+        try S.r.reopen(S.mem.memory(), folder.path(), null, .{ .text = f.generator() }, feed, &S.issues, &S.report);
+        try testing.expectEqual(runner.Status.done, S.r.run());
+        S.r.close();
+        try testing.expectEqual(@as(u32, 4), f.asked);
+        try testing.expectEqualStrings(whole, try folder.read("rows.jsonl", &S.file2));
+    }
 }
 
 test "runner: stops, limits and crashes lose nothing" {

@@ -133,7 +133,7 @@ fn tone(path: []const u8, ms: u64, text: []const u8, seed: u64) !void {
 
 // ── Runs ────────────────────────────────────────────────────────────────────
 
-const Way = enum { slow, note, fail, refuse, crash, deaf, stray, silence };
+const Way = enum { slow, note, fail, refuse, crash, deaf, stray, silence, audible };
 fn asked(r: *const media.Run, w: Way) bool {
     const text = if (r.prompt.len != 0) r.prompt else if (std.mem.lastIndexOfAny(u8, r.source, "\\/")) |i| r.source[i + 1 ..] else r.source;
     var it = std.mem.tokenizeAny(u8, text, " .,-_\n");
@@ -169,7 +169,7 @@ fn run(r: *const media.Run) !void {
                 }
                 if (asked(r, .note)) try say(.{ .note = .{ .id = r.id, .text = "A note from the engine: this is a test." } });
             }
-            if (r.preview and r.task == .image and step % 3 == 0 and step < steps) {
+            if (r.preview and (r.task == .image or r.task == .video) and step % 3 == 0 and step < steps) {
                 const p = try std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>4}.png", .{ r.out, item, step });
                 try pattern(p, 256, @max(16, 256 * @max(1, r.height) / @max(1, r.width)), r.prompt, r.seed + item - 1, @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(steps)), 0);
                 try say(.{ .preview = .{ .id = r.id, .item = @intCast(item), .path = p } });
@@ -201,6 +201,8 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
                 const p = try std.fmt.bufPrint(path, "{s}\\{d:0>6}.png", .{ out, i + 1 });
                 try pattern(p, @min(320, @max(64, r.width)), @min(240, @max(64, r.height)), r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
             }
+            // Some engines make the sound along with the pictures.
+            if (asked(r, .audible)) try tone(try std.fmt.bufPrint(path, "{s}\\audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .frames, .path = out, .seed = seed, .fps = fps, .frames = n } });
         },
         .transcribe => {

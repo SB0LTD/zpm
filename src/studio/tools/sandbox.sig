@@ -24,6 +24,7 @@ const services = @import("studio_services");
 const sys = services.sys;
 const net = services.net_socket;
 const child = @import("child.sig");
+const listing = @import("listing.sig");
 
 pub const Cancel = net.Cancel;
 
@@ -235,9 +236,16 @@ pub const Sandbox = struct {
                 if (request.code.len > 8000) return error.CodeTooLong;
                 if (std.mem.findAny(u8, request.code, "\r\n") != null) return error.CodeTooLong;
                 var tail: [8200]u8 = undefined;
+                // (cmd's own `dir` and `del` can not work in a container)
+                var other: [8160]u8 = undefined;
+                var folder: [sys.path_max]u8 = undefined;
+                const changed = listing.rewrite(request.code, try workspace.inputPath(&folder), &other);
+                if (changed != null) for (listing.files) |x| {
+                    _ = try writeScript(workspace, &script_buf, x.name, "", x.text);
+                };
                 return self.start(workspace, .{
                     .program = std.fmt.bufPrint(&program, "{s}\\System32\\cmd.exe", .{root}) catch return error.PathTooLong,
-                    .raw_tail = std.fmt.bufPrint(&tail, "/d /s /c \"{s}\"", .{request.code}) catch return error.CodeTooLong,
+                    .raw_tail = std.fmt.bufPrint(&tail, "/d /s /c \"{s}\"", .{changed orelse request.code}) catch return error.CodeTooLong,
                     .directory = work,
                 }, request);
             },

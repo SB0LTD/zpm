@@ -181,6 +181,26 @@ pub fn rawField(w: *json.Writer, escaped: []const u8, value: []const u8) void {
     append(w, value);
 }
 
+/// Takes the white space outside of strings out of a JSON value, in place, so
+/// that it has no line breaks: a row and an answer are one line in their files.
+pub fn pack(buf: []u8) []u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    var inside = false;
+    while (i < buf.len) : (i += 1) {
+        const c = buf[i];
+        if (!inside and (c == ' ' or c == '\t' or c == '\r' or c == '\n')) continue;
+        buf[n] = c;
+        n += 1;
+        if (c == '"') inside = !inside else if (inside and c == '\\' and i + 1 < buf.len) {
+            i += 1;
+            buf[n] = buf[i];
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
 /// About how many tokens: 4 bytes each for Latin text.
 pub fn guessTokens(bytes: usize) u64 {
     return (bytes + 3) / 4;
@@ -215,4 +235,6 @@ test "rows: types, numbers, keys and odd text" {
     w.endObject();
     try t.expectEqualStrings("{\"x\":\"a\u{FFFD}b\\\"\",\"a b\":1,\"e\":1.5}", w.bytes());
     try t.expect(valid(w.bytes()));
+    var loose = "{\r\n\t\"a b\" : \" x \\\" y\\\\\" ,\n  \"c\": [ 1, { } , true ]\n}\n".*;
+    try t.expectEqualStrings("{\"a b\":\" x \\\" y\\\\\",\"c\":[1,{},true]}", pack(&loose));
 }

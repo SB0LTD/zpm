@@ -465,7 +465,7 @@ pub const table = [_]Info{
         .stem = "provider",
         .output = .provider,
         .fields = &.{
-            .{ .key = "type", .label = "Runs", .kind = .choice, .default = "\"local\"", .choices = &.{ .{ .id = "local", .label = "In this app" }, .{ .id = "openai", .label = "OpenAI-compatible service" }, .{ .id = "anthropic", .label = "Anthropic-compatible service" } }, .main = true },
+            .{ .key = "type", .label = "Where it runs", .kind = .choice, .default = "\"local\"", .choices = &.{ .{ .id = "local", .label = "In this app" }, .{ .id = "openai", .label = "OpenAI-compatible service" }, .{ .id = "anthropic", .label = "Anthropic-compatible service" } }, .main = true },
             .{ .key = "address", .label = "Address", .kind = .line, .main = true },
             .{ .key = "key", .label = "Key", .help = "Never part of an export.", .kind = .secret },
             .{ .key = "key_env", .label = "Or from this variable", .kind = .line },

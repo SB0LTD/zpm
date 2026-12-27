@@ -160,7 +160,7 @@ pub const Engine = struct {
             const r = self.remote.?;
             return r.call(r.ctx, step.tool, step.arguments, cancel, &self.out);
         }
-        return self.builtin(chat, step.tool, step.arguments, now_ms, @intCast(std.math.clamp(step.deadline_ms - now_ms, 1, 24 * 3600_000)), cancel) catch |err| .{ .ok = false, .text = explain(err) };
+        return self.builtin(chat, step.tool, step.arguments, now_ms, @intCast(std.math.clamp(step.deadline_ms - now_ms, 1, 24 * 3600_000)), cancel) catch |err| .{ .ok = false, .text = if (err == error.CertificateInvalid and self.web != null) self.web.?.explained(err) else explain(err) };
     }
 
     fn builtin(self: *Engine, chat: u64, tool: *const Tool, a: []const u8, now_ms: i64, left_ms: u32, cancel: ?*const Cancel) anyerror!agent.Result {

@@ -52,8 +52,8 @@ const usual = std.enums.directEnumArray(Part, []const []const u8, 0, .{
     .user = &.{ "user", "human", "question", "query", "prompt", "instruction", "problem", "input" },
     .assistant = &.{ "assistant", "gpt", "answer", "response", "completion", "output", "reply", "solution", "model" },
     .instruction = &.{ "instruction", "instructions", "question", "query", "prompt", "problem", "task" },
-    .input = &.{ "input", "context", "passage" },
-    .output = &.{ "output", "response", "answer", "completion", "solution", "target", "reply" },
+    .input = &.{ "input", "context", "passage", "tables", "schema" },
+    .output = &.{ "output", "response", "answer", "completion", "solution", "target", "reply", "sql", "query" },
     .prompt = &.{ "prompt", "question", "instruction", "query", "input" },
     .chosen = &.{ "chosen", "preferred", "better", "accepted", "chosen_response", "preferred_output" },
     .rejected = &.{ "rejected", "dispreferred", "worse", "rejected_response", "non_preferred_output" },
@@ -478,6 +478,12 @@ test "training: forms are found and rows made" {
     // A label that says something else is no such mark.
     m = detect(&.{ "question", "answer", "label" }, "{\"question\":\"q\",\"answer\":\"a\",\"label\":\"sports\"}");
     try testing.expect(m.form == .instruction);
+    // What the ready recipe "Questions to SQL" makes.
+    m = detect(&.{ "business", "tables", "question", "query" }, "{\"business\":\"b\",\"tables\":\"t\",\"question\":\"q\",\"query\":\"s\"}");
+    try testing.expect(m.form == .instruction and m.missing() == null);
+    try testing.expectEqualStrings("question", m.get(.instruction).?);
+    try testing.expectEqualStrings("tables", m.get(.input).?);
+    try testing.expectEqualStrings("query", m.get(.output).?);
 
     // Two texts that belong together, with a wrong one where there is one.
     m = detect(&.{ "query", "positive", "negative" }, "{\"query\":\"q\",\"positive\":\"p\",\"negative\":\"n\"}");

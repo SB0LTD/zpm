@@ -453,18 +453,25 @@ fn bar(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, value: *us
     const radius = t.radius;
     const inner = if (is_tabs) rect else rect.inset(3);
     const was = value.*;
-    // Tabs are as wide as their words when there is room; else all equal.
+    // Tabs are as wide as their words. The parts of a pill are equal while the
+    // longest word fits so, else they share the room as their words need it.
+    const parts: f32 = @floatFromInt(choices.len);
     var wants: f32 = 0;
-    if (is_tabs) for (choices) |c| {
-        wants += partWidth(ui, c);
-    };
-    const equal = !is_tabs or wants > inner.w;
+    var widest: f32 = 0;
+    for (choices) |c| {
+        const w = partWidth(ui, c);
+        wants += w;
+        widest = @max(widest, w);
+    }
+    const equal = !is_tabs and widest * parts <= inner.w;
+    const shrink = if (wants > inner.w) inner.w / wants else 1;
+    const spare = if (is_tabs or wants > inner.w) 0 else (inner.w - wants) / parts;
     if (!is_tabs) ui.ok(t.inset(ui.list, rect, radius, t.edge(t.accent, 0.3))) else ui.ok(ui.list.rect(Rect.init(rect.x, rect.bottom() - 1, rect.w, 1), t.edge(t.accent, 0.2)));
     // The mark slides to the chosen part.
     var x = inner.x;
     var spot: ?Rect = null;
     for (choices, 0..) |c, k| {
-        const w = if (equal) inner.w / @as(f32, @floatFromInt(choices.len)) else partWidth(ui, c);
+        const w = if (equal) inner.w / parts else partWidth(ui, c) * shrink + spare;
         if (k == was) spot = Rect.init(x, inner.y, w, inner.h);
         x += w;
     }
@@ -485,7 +492,7 @@ fn bar(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, value: *us
     var changed = false;
     x = inner.x;
     for (choices, 0..) |c, k| {
-        const w = if (equal) inner.w / @as(f32, @floatFromInt(choices.len)) else partWidth(ui, c);
+        const w = if (equal) inner.w / parts else partWidth(ui, c) * shrink + spare;
         const r = Rect.init(x, inner.y, w, inner.h);
         x += w;
         const i = ui.interact(r, ui.print("{d}", .{k}), .{ .role = if (is_tabs) .tab else .radio, .label = c.label, .tip = c.detail, .disabled = o.disabled orelse c.disabled, .focus = if (k == stop) .tab else .click, .selected = k == was, .checked = if (is_tabs) null else k == was });
@@ -509,6 +516,13 @@ fn bar(ui: *Ui, rect: Rect, key: []const u8, choices: []const Choice, value: *us
         focusRing(ui, face, radius - 2, i);
     }
     return changed;
+}
+
+/// The room that `segmented` needs to show every word whole.
+pub fn segmentedWidth(ui: *Ui, choices: []const Choice) f32 {
+    var w: f32 = 6;
+    for (choices) |c| w += partWidth(ui, c);
+    return @ceil(w);
 }
 
 fn partWidth(ui: *Ui, c: Choice) f32 {

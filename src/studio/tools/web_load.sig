@@ -86,6 +86,11 @@ pub const Load = struct {
     heads: [64 << 10]u8 = undefined,
     unpack: inflate.Inflate = undefined,
 
+    /// `explain`, and for a certificate what is wrong with it.
+    pub fn explained(l: *const Load, err: anyerror, out: *[96]u8) []const u8 {
+        return if (err == error.CertificateInvalid) http_stream.certificateText(l.line.trouble, out) else explain(err);
+    }
+
     pub fn run(l: *Load, a: Ask, rooms: Rooms, o: web.Options) Error!Got {
         defer l.line.close();
         const until = sys.monotonicMs() + o.total_ms;

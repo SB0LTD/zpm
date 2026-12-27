@@ -41,5 +41,6 @@ test {
     _ = engine;
     _ = child;
     _ = sandbox;
+    _ = @import("listing.sig");
     _ = @import("sandbox_test.sig");
 }

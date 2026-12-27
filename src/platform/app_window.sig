@@ -1763,6 +1763,13 @@ test "a window: size, resize edges, areas, minimum size, placement" {
     try testing.expect(!w.focused and !T.second.focused);
 }
 
+test "a letter is the one that is typed, wherever its key lies" {
+    // Windows names the letter in the number of the key; the place comes
+    // apart. On a Dvorak keyboard B is where N is on others.
+    try testing.expectEqual(input.Key.b, keyOf('B', 0x30, false));
+    try testing.expectEqual(input.Key.b, keyOf('B', 0x31, false));
+    try testing.expectEqual(input.Key.n, keyOf('N', 0x26, false));
+}
 test "messages become events" {
     try T.open(&T.w);
     defer T.w.close();

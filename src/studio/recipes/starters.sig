@@ -123,7 +123,7 @@ pub const all = [_]Starter{
     .{
         .id = "questions-to-sql",
         .title = "Questions to SQL",
-        .about = "Draws a business, a kind of query and a level, has a model ask and answer in SQL, and leaves out what is not well formed.",
+        .about = "Draws a business, a kind of query and a level, has a model write the tables, a question and the SQL, each in its own column, and leaves out what is not well formed.",
         .level = .advanced,
         .tags = &.{ "Code", "Checks" },
         .parts = &.{
@@ -141,13 +141,16 @@ pub const all = [_]Starter{
             },
             .{ .kind = .provider, .name = "provider", .column = 1, .row = 3 },
             .{ .kind = .model, .name = "writer", .column = 2, .row = 3, .settings = "{\"provider\":\"provider\",\"temperature\":0.8}" },
-            .{ .kind = .ai_text, .name = "question", .column = 2, .row = 0, .settings =
-            \\{"model":"writer","prompt":"Someone at {{ business }} wants to know something from the database. To answer it one has to {{ operation }}; the difficulty is {{ level }}.\n\nFirst give the CREATE TABLE statements of the tables involved, then the question. Style of the question: {{ tone }}. Do not give the answer."}
+            .{ .kind = .ai_code, .name = "tables", .column = 2, .row = 0, .settings =
+            \\{"model":"writer","language":"sql:sqlite","prompt":"Write the CREATE TABLE statements of a small SQLite database for {{ business }}: one to four tables, with columns that make it possible to {{ operation }}. The difficulty is {{ level }}. Write only these statements, all in one block of code, no data and no queries."}
             },
-            .{ .kind = .ai_code, .name = "query", .column = 3, .row = 0, .settings =
-            \\{"model":"writer","language":"sql:sqlite","prompt":"Write one SQLite query that answers the question. Use only the tables given.\n\n{{ question }}"}
+            .{ .kind = .ai_text, .name = "question", .column = 3, .row = 0, .settings =
+            \\{"model":"writer","prompt":"These are the tables in the database of {{ business }}:\n\n{{ tables }}\n\nWrite one question of somebody who works there and wants to know something from these tables. To answer it one has to {{ operation }}; the difficulty is {{ level }}. Style of the question: {{ tone }}. Write only the question: no SQL, no tables, no answer."}
             },
-            .{ .kind = .check_sql, .name = "check", .column = 4, .row = 0, .settings = "{\"target\":\"query\"}" },
+            .{ .kind = .ai_code, .name = "query", .column = 4, .row = 0, .settings =
+            \\{"model":"writer","language":"sql:sqlite","prompt":"These are the tables of a database:\n\n{{ tables }}\n\nWrite one SQLite query that answers this question. Use only these tables.\n\n{{ question }}"}
+            },
+            .{ .kind = .check_sql, .name = "check", .column = 5, .row = 0, .settings = "{\"target\":\"query\"}" },
         },
     },
     .{
