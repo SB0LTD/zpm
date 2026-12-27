@@ -227,6 +227,18 @@ pub const Stream = struct {
         }
     }
 
+    /// Whether a read would find something now: bytes, or the end.
+    pub fn readable(self: *Stream) bool {
+        return self.buffered() > 0 or self.look(false).read;
+    }
+    fn look(self: *Stream, write: bool) Bell.Ready {
+        var item: [1]w32.WSAPOLLFD = .{.{ .fd = self.fd, .events = w32.SOCKET_POLL.IN | (if (write) w32.SOCKET_POLL.OUT else 0), .revents = 0 }};
+        const n = w32.WSAPoll(&item, 1, 0);
+        const got = if (n > 0) item[0].revents else 0;
+        // (a failed look is found by the read that follows)
+        return .{ .read = n < 0 or self.buffered() > 0 or got & ~w32.SOCKET_POLL.OUT != 0, .write = got & w32.SOCKET_POLL.OUT != 0 };
+    }
+
     pub fn buffered(self: *const Stream) usize {
         return self.r_len - self.r_off;
     }
@@ -286,6 +298,53 @@ pub const Stream = struct {
         self.writeAll(bytes) catch return error.Io;
     }
 };
+
+/// For a thread that waits for bytes and for a word from other threads at
+/// once, without looking again and again.
+pub const Bell = struct {
+    word: ?*anyopaque = null,
+    bytes: ?*anyopaque = null,
+
+    pub const Ready = struct { read: bool, write: bool };
+
+    /// False: Windows has nothing left for it.
+    pub fn open(self: *Bell) bool {
+        // (the word is taken by the wait that hears it)
+        if (self.word == null) self.word = CreateEventW(null, 0, 0, null);
+        if (self.bytes == null) self.bytes = CreateEventW(null, 1, 0, null);
+        return self.word != null and self.bytes != null;
+    }
+    pub fn close(self: *Bell) void {
+        for ([_]*?*anyopaque{ &self.word, &self.bytes }) |h| if (h.*) |x| {
+            _ = CloseHandle(x);
+            h.* = null;
+        };
+    }
+    /// From any thread. Not lost when nobody waits yet.
+    pub fn ring(self: *const Bell) void {
+        if (self.word) |h| _ = SetEvent(h);
+    }
+    /// Until something can be read, or with `write` something be written, or
+    /// it rang, or `ms` are over. Encrypted streams: what was decrypted
+    /// already is not known here.
+    pub fn wait(self: *Bell, s: *Stream, write: bool, ms: u32) Ready {
+        _ = ResetEvent(self.bytes.?);
+        // FD_READ, FD_CLOSE, and FD_WRITE; asked anew each time, it also
+        // tells of what is there already.
+        _ = WSAEventSelect(s.fd, self.bytes, if (write) 0x23 else 0x21);
+        const now = s.look(write);
+        if (now.read or now.write) return now;
+        const both = [2]*anyopaque{ self.word.?, self.bytes.? };
+        _ = WaitForMultipleObjects(2, &both, 0, ms);
+        return s.look(write);
+    }
+};
+extern "kernel32" fn CreateEventW(?*anyopaque, c_int, c_int, ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn SetEvent(*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn ResetEvent(*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn WaitForMultipleObjects(u32, [*]const *anyopaque, c_int, u32) callconv(.winapi) u32;
+extern "ws2_32" fn WSAEventSelect(w32.SOCKET, ?*anyopaque, c_long) callconv(.winapi) c_int;
 
 /// A listening socket bound to one IPv4 address (network byte order) and
 /// owned exclusively: no other program can bind the same port over it.

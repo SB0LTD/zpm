@@ -346,6 +346,13 @@ pub fn writeFileAtomic(path: []const u8, bytes: []const u8) FileError!void {
     try db_file.replaceAtomic(try native(temp, &a), try native(path, &b));
 }
 
+/// Give a file another name on the same disk, in place of what is there.
+pub fn moveFile(from: []const u8, to: []const u8) FileError!void {
+    var a: PathBuf = undefined;
+    var b: PathBuf = undefined;
+    try db_file.replaceAtomic(try native(from, &a), try native(to, &b));
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 const testing = std.testing;
 

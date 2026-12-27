@@ -58,6 +58,12 @@ pub const Status = struct {
     detail: [proof_count]u32 = @splat(0),
     /// Set when the test could not be done at all.
     trouble: ?anyerror = null,
+    /// The program that `prove` was given: `del` runs a copy of it. Here,
+    /// since other boxes get only the status of the one that was tested.
+    helper_buf: [1024]u8 = undefined,
+    helper_len: usize = 0,
+    /// What it takes only to be there, as `prove` measured it.
+    helper_memory: u64 = 0,
 
     pub fn proven(self: *const Status) bool {
         if (!self.tested) return false;
@@ -239,15 +245,30 @@ pub const Sandbox = struct {
                 // (cmd's own `dir` and `del` can not work in a container)
                 var other: [8160]u8 = undefined;
                 var folder: [sys.path_max]u8 = undefined;
+                var copy_buf: [sys.path_max]u8 = undefined;
                 const changed = listing.rewrite(request.code, try workspace.inputPath(&folder), &other);
-                if (changed != null) for (listing.files) |x| {
-                    _ = try writeScript(workspace, &script_buf, x.name, "", x.text);
-                };
+                var copy: ?[]const u8 = null;
+                var allowed = request;
+                // Large, and never left in a chat's folder.
+                defer if (copy) |x| sys.removeFile(x) catch {};
+                if (changed) |line| {
+                    for (listing.files) |x| _ = try writeScript(workspace, &script_buf, x.name, "", x.text);
+                    if (listing.deletes(line)) {
+                        // The limit is one for the whole line: what else is
+                        // on it gets this much more too.
+                        allowed.limits.memory +|= self.status.helper_memory;
+                        copy = try sys.join(&copy_buf, try workspace.inputPath(&folder), listing.helper);
+                        // Without it the script says what is missing.
+                        copyFile(self.status.helper_buf[0..self.status.helper_len], copy.?) catch {
+                            sys.removeFile(copy.?) catch {};
+                        };
+                    }
+                }
                 return self.start(workspace, .{
                     .program = std.fmt.bufPrint(&program, "{s}\\System32\\cmd.exe", .{root}) catch return error.PathTooLong,
                     .raw_tail = std.fmt.bufPrint(&tail, "/d /s /c \"{s}\"", .{changed orelse request.code}) catch return error.CodeTooLong,
                     .directory = work,
-                }, request);
+                }, allowed);
             },
             .powershell => {
                 const script = try writeScript(workspace, &script_buf, "run.ps1", "\xEF\xBB\xBF", request.code);
@@ -431,6 +452,8 @@ pub const Sandbox = struct {
     /// address that belongs to nobody.
     pub fn prove(self: *Sandbox, parent: []const u8, probe: []const u8, probe_flag: []const u8) *const Status {
         self.status = .{};
+        self.status.helper_len = if (probe.len <= self.status.helper_buf.len) probe.len else 0;
+        @memcpy(self.status.helper_buf[0..self.status.helper_len], probe[0..self.status.helper_len]);
         self.attack(parent, probe, probe_flag) catch |err| {
             self.status = .{ .trouble = err };
             return &self.status;
@@ -541,6 +564,7 @@ pub const Sandbox = struct {
         self.put(.no_shares, share.refused(65) or share.refused(5), share.value);
 
         // Above what the program takes only to be there: its static memory counts.
+        self.status.helper_memory = own_read.result.peak_memory + (64 << 20);
         t.spare = own_read.result.peak_memory;
         const memory = try t.ask(&.{ "memory", "64" }, .{ .memory = 32 << 20 });
         t.spare = 5 * own_read.result.peak_memory;

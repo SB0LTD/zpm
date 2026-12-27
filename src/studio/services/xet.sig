@@ -8,6 +8,9 @@ const http = @import("http_stream.sig");
 const text = @import("text.sig");
 
 pub const max_piece = 128 << 10;
+/// A piece that cannot be packed is still kept as an LZ4 frame, which is then
+/// a little longer than the piece itself (15 bytes on the hub).
+const max_packed = max_piece + (1 << 10);
 /// Asked for at once: the answer describes this much of the file.
 const window: u64 = 256 << 20;
 
@@ -43,7 +46,7 @@ pub const Fetch = struct {
     places: [4096]Place = undefined,
     places_n: usize = 0,
     address: [http.url_max]u8 = undefined,
-    in: [max_piece + 8]u8 = undefined,
+    in: [max_packed + 8]u8 = undefined,
     in_n: usize = 0,
     out: [max_piece]u8 = undefined,
     grouped: [max_piece]u8 = undefined,
@@ -358,7 +361,7 @@ pub const Fetch = struct {
             if (self.in_n < 8) return true;
             const packed_n: usize = std.mem.readInt(u24, self.in[1..4], .little);
             const plain_n: usize = std.mem.readInt(u24, self.in[5..8], .little);
-            if (self.in[0] != 0 or packed_n > max_piece or plain_n > max_piece) return self.bad(error.BadAnswer);
+            if (self.in[0] != 0 or packed_n > max_packed or plain_n > max_piece) return self.bad(error.BadAnswer);
             if (self.in_n < 8 + packed_n) continue;
             self.in_n = 0;
             defer self.at += 1;
@@ -501,6 +504,38 @@ test "LZ4 frames, and pieces grouped by fours" {
     };
     try std.testing.expectEqualStrings("123456", unpack(2, plain, out[0..6], &S.room).?);
     try std.testing.expect(unpack(3, plain, out[0..6], &S.room) == null);
+}
+test "a full piece that could not be packed is longer than it was" {
+    const S = struct {
+        var f: Fetch = .{};
+        var plain: [max_piece]u8 = undefined;
+        var block: [8 + 15 + max_piece]u8 = undefined;
+        var got: [max_piece]u8 = undefined;
+        var n: usize = 0;
+        fn take(_: *anyopaque, bytes: []const u8) bool {
+            @memcpy(got[n..][0..bytes.len], bytes);
+            n += bytes.len;
+            return true;
+        }
+    };
+    for (&S.plain, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 251);
+    // Its head, the head of the frame, one block as it is, the end.
+    S.block[0] = 0;
+    std.mem.writeInt(u24, S.block[1..4], max_piece + 15, .little);
+    S.block[4] = 1;
+    std.mem.writeInt(u24, S.block[5..8], max_piece, .little);
+    @memcpy(S.block[8..15], "\x04\x22\x4d\x18\x60\x50\xfb");
+    std.mem.writeInt(u32, S.block[15..19], max_piece | 0x8000_0000, .little);
+    @memcpy(S.block[19..][0..max_piece], &S.plain);
+    @memset(S.block[19 + max_piece ..], 0);
+    S.f.take = .{ .ctx = &S.f, .on_data = S.take };
+    S.f.to = 1;
+    S.f.wanted = max_piece;
+    // In two parts, as they may come.
+    try std.testing.expect(Fetch.pieces(&S.f, S.block[0..70_000]));
+    try std.testing.expect(!Fetch.pieces(&S.f, S.block[70_000..]));
+    try std.testing.expect(S.f.finished and S.f.fault == null);
+    try std.testing.expectEqualSlices(u8, &S.plain, S.got[0..S.n]);
 }
 test "the address for a pass, and both shapes of an answer" {
     var b: [300]u8 = undefined;

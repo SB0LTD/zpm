@@ -1453,7 +1453,14 @@ pub const Runner = struct {
             },
             else => {},
         }) catch return error.TextFull;
-        if (form.len > 0 and !keeps) w.print("{s}Answer only with JSON that fits this schema:\n{s}", .{ if (w.end > 0) "\n\n" else "", form }) catch return error.TextFull;
+        if (form.len > 0 and !keeps) {
+            w.print("{s}Answer only with JSON that fits this schema:\n{s}", .{ if (w.end > 0) "\n\n" else "", form }) catch return error.TextFull;
+            // Small models read a schema badly: what it wants, in words.
+            var it = rows.get(form, "required").items();
+            var n: usize = 0;
+            while (it.next()) |x| : (n += 1) w.print("{s}{s}", .{ if (n == 0) "\nThe answer is one JSON object. Each of these keys must be in it: " else ", ", x.raw }) catch return error.TextFull;
+            if (n > 0) w.writeAll(".") catch return error.TextFull;
+        }
         a.len += w.end;
         return w.buffered();
     }

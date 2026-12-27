@@ -1026,7 +1026,9 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
                     f.attempts += 1;
                     if (why == .checksum) f.checksum_failures += 1;
                     const again = switch (why) {
-                        .offline, .timed_out, .server_error, .rate_limited, .bad_answer => f.attempts < self.options.attempts,
+                        .offline, .timed_out, .server_error, .rate_limited => f.attempts < self.options.attempts,
+                        // (what made no sense twice will hardly do so later)
+                        .bad_answer => f.attempts < @min(self.options.attempts, 3),
                         .checksum => f.checksum_failures < 2,
                         else => false,
                     };

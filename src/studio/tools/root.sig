@@ -12,6 +12,7 @@ pub const files = @import("files.sig");
 pub const html_text = @import("html_text.sig");
 pub const web = @import("web.sig");
 pub const web_load = @import("web_load.sig");
+pub const web_socket = @import("web_socket.sig");
 pub const mcp = @import("mcp.sig");
 pub const skills = @import("skills.sig");
 pub const memory = @import("memory.sig");
@@ -21,6 +22,7 @@ pub const engine = @import("engine.sig");
 pub const child = @import("child.sig");
 pub const sandbox = @import("sandbox.sig");
 pub const sandbox_probe = @import("sandbox_probe.sig");
+pub const sandbox_delete = @import("sandbox_delete.sig");
 test {
     _ = json;
     _ = registry;
@@ -33,6 +35,7 @@ test {
     _ = html_text;
     _ = web;
     _ = web_load;
+    _ = web_socket;
     _ = @import("mcp_test.sig");
     _ = skills;
     _ = memory;
@@ -42,5 +45,6 @@ test {
     _ = child;
     _ = sandbox;
     _ = @import("listing.sig");
+    _ = sandbox_delete;
     _ = @import("sandbox_test.sig");
 }

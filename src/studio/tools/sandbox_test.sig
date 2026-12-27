@@ -74,23 +74,33 @@ test "sandbox: every limit holds on this machine, then code runs" {
     r = try box.run(&space, .{ .language = .command, .code = "dir none.txt" });
     try testing.expect(r.code != 0 and std.mem.find(u8, r.errors, "Not Found") != null);
 
+    // Only told: whether others of cmd's own commands ask for the root too.
+    for ([_][]const u8{ "echo a>a.txt", "copy a.txt b.txt", "ren b.txt c.txt", "move c.txt deep", "mkdir gone", "rd gone", "attrib a.txt", "del a.txt" }) |line| {
+        r = try box.run(&space, .{ .language = .command, .code = line });
+        std.debug.print("  {s}: {s} code {d} {s}{s}\n", .{ line, @tagName(r.end), r.code, r.output, r.errors });
+    }
     // `del`, which fails in the same way, and what comes before it.
     r = try box.run(&space, .{ .language = .command, .code = "findstr x one.txt & del one.txt" });
+    if (r.code != 0 or r.end != .exited) std.debug.print("  del: {s} code {d}\n{s}\n{s}\n", .{ @tagName(r.end), r.code, r.output, r.errors });
     try has(r, "x");
     try testing.expect(r.end == .exited and r.code == 0);
     r = try box.run(&space, .{ .language = .command, .code = "del /q *.csv \"deep\\three.txt\" & dir /s /b" });
     for ([_][]const u8{ "one.txt", "two.csv", "three.txt" }) |gone| try testing.expect(std.mem.find(u8, r.output, gone) == null);
+    r = try box.run(&space, .{ .language = .command, .code = "del none.txt" });
+    try testing.expect(r.code == 0 and std.mem.find(u8, r.errors, "Could Not Find") != null);
     // Files granted to it stay.
     r = try box.run(&space, .{ .language = .command, .code = "del ..\\in\\data.txt" });
-    try testing.expect(r.code != 0);
+    try testing.expect(r.code == 1 and std.mem.find(u8, r.errors, "denied") != null);
     r = try box.run(&space, .{ .language = .command, .code = "type ..\\in\\data.txt" });
     try has(r, "granted");
-    // Only told: whether others of cmd's own commands ask for the root too.
-    for ([_][]const u8{ "echo a>a.txt", "copy a.txt b.txt", "ren b.txt c.txt", "move c.txt deep", "rd /s /q deep", "attrib a.txt" }) |line| {
-        r = try box.run(&space, .{ .language = .command, .code = line });
-        std.debug.print("  {s}: code {d} {s}\n", .{ line, r.code, r.errors });
-    }
-
+    // Without the studio's program nothing is deleted, and it is said.
+    const helper_len = box.helper_len;
+    box.helper_len = 0;
+    r = try box.run(&space, .{ .language = .command, .code = "echo a>stays.txt & del stays.txt" });
+    box.helper_len = helper_len;
+    try testing.expect(r.code == 1 and std.mem.find(u8, r.errors, "is not there") != null);
+    r = try box.run(&space, .{ .language = .command, .code = "del stays.txt & dir /b" });
+    try testing.expect(std.mem.find(u8, r.output, "stays.txt") == null);
     // The app's environment does not come along.
     r = try box.run(&space, .{ .language = .command, .code = "set" });
     try testing.expect(std.mem.find(u8, r.output, "STUDIO_PROBE") == null);

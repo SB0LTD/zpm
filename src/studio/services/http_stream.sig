@@ -87,6 +87,11 @@ pub const Options = struct {
     way: ?Way = null,
     /// Tests: the stand-in for https sites speaks no TLS.
     plain: bool = false,
+    /// The caller has made `headers` itself, credentials included, and
+    /// follows redirects itself: they are sent as they are, and only they.
+    vetted: bool = false,
+    /// A packed body comes as it is; the head says how it is packed.
+    as_packed: bool = false,
 };
 pub const Way = struct {
     ctx: *anyopaque,
@@ -252,7 +257,7 @@ pub const Exchange = struct {
                 }
             }
             if (sink.on_head) |on_head| if (!on_head(sink.ctx, &resp)) return error.Stopped;
-            try self.deliver(&resp, method, opts.max_body, sink, &result);
+            try self.deliver(&resp, method, opts, sink, &result);
             return result;
         }
     }
@@ -260,6 +265,7 @@ pub const Exchange = struct {
     fn checkHeaders(opts: Options) Error!void {
         for (opts.bearer) |c| if (c <= ' ' or c >= 0x7f) return error.InvalidHeader;
         for (opts.bearer_word) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidHeader;
+        if (opts.vetted) return;
         var lines = std.mem.splitSequence(u8, opts.headers, "\r\n");
         while (lines.next()) |line| {
             const colon = std.mem.findScalar(u8, line, ':') orelse line.len;
@@ -326,7 +332,7 @@ pub const Exchange = struct {
 
     fn send(self: *Exchange, url: Url, opts: Options, method: Method, body: []const u8, authorized: bool, source: ?Source) Error!void {
         var extra: text.Builder = .{ .buf = &self.header_buf };
-        extra.put(opts.headers) catch return error.HeadTooLarge;
+        if (!opts.vetted) extra.put(opts.headers) catch return error.HeadTooLarge;
         if (authorized) {
             extra.put("Authorization: ") catch return error.HeadTooLarge;
             extra.put(opts.bearer_word) catch return error.HeadTooLarge;
@@ -362,7 +368,7 @@ pub const Exchange = struct {
         const head = http.request.serializeHead(&self.request_buf, url, .{
             .method = method,
             .url = "",
-            .headers = extra.text(),
+            .headers = if (opts.vetted) opts.headers else extra.text(),
             .content_type = opts.content_type,
             .body = body,
             .user_agent = opts.user_agent,
@@ -442,12 +448,13 @@ pub const Exchange = struct {
         return self.readRaw(out);
     }
 
-    fn deliver(self: *Exchange, resp: *const http.Response, method: Method, max_body: u64, sink: Sink, result: *Result) Error!void {
+    fn deliver(self: *Exchange, resp: *const http.Response, method: Method, opts: Options, sink: Sink, result: *Result) Error!void {
+        const max_body = opts.max_body;
         // `resp` points into head_buf, which nothing below overwrites.
         if (method == .HEAD or resp.status == 204 or resp.status == 304) return;
-        if (resp.header("content-encoding")) |coding| {
+        if (!opts.as_packed) if (resp.header("content-encoding")) |coding| {
             if (coding.len > 0 and !text.eqlFold(coding, "identity")) return error.UnsupportedEncoding;
-        }
+        };
         if (resp.header("transfer-encoding")) |coding| {
             if (!text.eqlFold(coding, "chunked")) return error.UnsupportedEncoding;
             return self.deliverChunked(max_body, sink, result);

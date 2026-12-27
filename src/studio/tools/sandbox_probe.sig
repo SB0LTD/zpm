@@ -4,12 +4,14 @@
 //! from its main when its first argument is `flag`, and name itself as the
 //! probe. It harms nothing: files it is asked to write are the test's own.
 const std = @import("std");
+const sandbox_delete = @import("sandbox_delete.sig");
 
 pub const flag = "--sandbox-probe";
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var words: [8][]const u8 = undefined;
     const args = commandLine(init, &words);
+    if (args.len > 1 and std.mem.eql(u8, args[1], sandbox_delete.flag)) return sandbox_delete.main();
     if (args.len < 3 or !std.mem.eql(u8, args[1], flag)) return 100;
     return run(args[2..]);
 }

@@ -7,7 +7,7 @@
 //! puts it wherever a command line calls `dir`.
 //!
 //! `del` and `erase` fail in the same way, though the files may be deleted.
-//! Nothing else in cmd deletes a file, so `del_script` has PowerShell do it.
+//! Nothing else in cmd deletes a file, so sandbox_delete.sig does it.
 const std = @import("std");
 
 /// The files in the `in` folder of a workspace, which a program cannot change.
@@ -141,27 +141,30 @@ pub const script = crlf(
     \\
 );
 
-/// Switches: /s, /f; others do nothing. A folder means the files in it.
+/// Starts `helper`, which stands beside it. (%~0 is only the name it was
+/// called by: cmd asks no folder for that, as it would for %~dp0.)
 const del_script = crlf(
     \\@echo off
     \\setlocal EnableExtensions DisableDelayedExpansion
-    \\set sbai_del=%*
-    \\set "sbai_here=%cd%"
-    \\"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
-    ++ del_code ++ "\"\nexit /b %errorlevel%\n");
-/// One line for a batch file: no double quote and no percent sign in it.
-const del_code =
-    "$bad = 0; $names = @(); $deep = 'TopDirectoryOnly'; $force = $false; " ++
-    "foreach ($m in [regex]::Matches([string]$env:sbai_del, '\\x22([^\\x22]*)\\x22|[^\\s,;\\x22]+')) { " ++
-    "$a = $m.Value.Trim([char]34); if ($a.Length -eq 0) { continue }; " ++
-    "if ($a[0] -eq '/') { if ($a -match '/s') { $deep = 'AllDirectories' }; if ($a -match '/f') { $force = $true } } else { $names += $a.Replace('/', '\\') } }; " ++
-    "if ($names.Count -eq 0) { [Console]::Error.WriteLine('The syntax of the command is incorrect.'); exit 1 }; " ++
-    "foreach ($n in $names) { try { " ++
-    "$p = [IO.Path]::Combine($env:sbai_here, $n); if ([IO.Directory]::Exists($p)) { $p = [IO.Path]::Combine($p, '*') }; " ++
-    "$i = $p.LastIndexOf('\\'); $all = @([IO.Directory]::GetFiles($p.Substring(0, $i + 1), $p.Substring($i + 1), $deep)); " ++
-    "if ($all.Count -eq 0) { [Console]::Error.WriteLine('Could Not Find ' + $p) }; " ++
-    "foreach ($x in $all) { try { if ($force) { [IO.File]::SetAttributes($x, 'Normal') }; [IO.File]::Delete($x) } catch { $bad = 1; [Console]::Error.WriteLine($_.Exception.GetBaseException().Message) } } " ++
-    "} catch { $bad = 1; [Console]::Error.WriteLine($_.Exception.GetBaseException().Message) } }; exit $bad";
+    \\set "me=%~0"
+    \\set "me=%me:~0,-4%.exe"
+    \\if not exist "%me%" goto missing
+++ "\n\"%me%\" " ++ @import("sandbox_delete.sig").flag ++ " %*\n" ++
+    \\if "%errorlevel%"=="0" exit /b 0
+    \\if "%errorlevel%"=="1" exit /b 1
+    \\1>&2 echo The program of the studio that deletes files ended with code %errorlevel%. The limit of memory may be too low for it.
+    \\exit /b 1
+    \\:missing
+    \\1>&2 echo The program of the studio that deletes files is not there. Nothing was deleted.
+    \\exit /b 1
+    \\
+);
+/// A copy of the studio's own program, for `del`.
+pub const helper = "~del.exe";
+/// Whether a line that `rewrite` made calls for `helper`.
+pub fn deletes(line: []const u8) bool {
+    return std.mem.find(u8, line, "\\" ++ files[1].name ++ "\"") != null;
+}
 
 fn crlf(comptime text: []const u8) []const u8 {
     comptime {
@@ -263,7 +266,8 @@ test "listing: dir is replaced where it is a command, and nowhere else" {
 }
 
 test "listing: the scripts have the line ends of Windows" {
-    try testing.expect(std.mem.findAny(u8, del_code, "\"%\r\n") == null);
+    try testing.expect(std.mem.find(u8, del_script, "goto missing\r\n\"%me%\" --sandbox-delete %*\r\nif ") != null);
+    try testing.expect(deletes("call \"P\\~del.cmd\" a") and !deletes("call \"P\\~dir.cmd\" ~del.cmd"));
     try testing.expectEqual(std.mem.countScalar(u8, del_script, '\n'), std.mem.countScalar(u8, del_script, '\r'));
     try testing.expect(std.mem.startsWith(u8, script, "@echo off\r\nsetlocal "));
     try testing.expectEqual(std.mem.countScalar(u8, script, '\n'), std.mem.countScalar(u8, script, '\r'));

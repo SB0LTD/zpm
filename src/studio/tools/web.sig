@@ -230,13 +230,22 @@ pub const Line = struct {
     head: [64 << 10]u8 = undefined,
     request: [32 << 10]u8 = undefined,
 
-    /// A request and its answer, without redirects. The head's slices are
-    /// good until the next exchange.
-    pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
+    /// To an address of the site that was checked; https: with TLS.
+    pub fn open(self: *Line, url: Url, opts: Options, until: u64) Error!void {
         self.trouble = null;
         try reach(&self.stream, url, opts, until);
         self.secure = false;
         if (url.scheme == .https) try self.handshake(url.host, opts.roots_fn);
+    }
+    pub fn write(self: *Line, bytes: []const u8) Error!void {
+        if (!self.secure) return self.stream.writeAll(bytes) catch |err| return failure(err);
+        self.conn.write(bytes) catch return self.why(error.TlsFailed);
+    }
+
+    /// A request and its answer, without redirects. The head's slices are
+    /// good until the next exchange.
+    pub fn exchange(self: *Line, url: Url, request: *const http.Request, body: []u8, resp: *http.Response, opts: Options, until: u64) Error!void {
+        try self.open(url, opts, until);
         const transport: http.transport.Transport = if (self.secure) http.transport.connTransport(&self.conn) else .{ .ctx = self, .readSomeFn = rawRead, .writeAllFn = rawWrite, .closeFn = rawClose };
         const bufs: http.Buffers = .{ .body = body, .header_scratch = &self.head, .req_head = &self.request };
         http.protocol.Http1.send(url, request, &transport, bufs, false) catch return self.why(error.BadResponse);
