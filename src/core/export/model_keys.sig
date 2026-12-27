@@ -367,6 +367,20 @@ pub fn writeTokenizer(b: *gguf.Builder, c: *map.Config, first: ?[]const u8, fold
             tokens[id] = if (kinds[id] == 4) try spaced(word, space) else word;
         }
     }
+    // Some name their newest tokens only here.
+    if (catalog.readText(try space.print("{s}/tokenizer_config.json", .{home}), space)) |raw| {
+        if (json.Value.parse(raw)) |x| if (x.get("added_tokens_decoder")) |list| {
+            var it = list.members();
+            while (it.next()) |m| {
+                const id = std.fmt.parseInt(usize, m.key, 10) catch continue;
+                if (id >= n or kinds[id] != 0) continue;
+                const word = tokenText(m.value, space) orelse continue;
+                const special = if (m.value.get("special")) |v| v.boolean() orelse false else false;
+                kinds[id] = if (special or looksSpecial(word)) 3 else 4;
+                tokens[id] = word;
+            }
+        };
+    } else |err| if (err != error.MissingFile) return err;
     for (tokens, kinds, 0..) |*t, *kind, i| if (kind.* == 0) {
         t.* = try space.print("[PAD{d}]", .{i});
         kind.* = 5;
@@ -550,8 +564,34 @@ fn writeSpecial(b: *gguf.Builder, c: *map.Config, file: json.Value, added: ?json
         break :blk null;
     };
     if (template) |t| b.string("tokenizer.chat_template", t);
+    try writeDecision(b, c, home, space);
     if (file.get("normalizer")) |x| if (x.get("type")) |t| if (t.is("NFC")) b.boolean("tokenizer.ggml.normalizer.nfc", true);
     if (config) |x| if (x.get("clean_up_tokenization_spaces")) |v| if (v.boolean()) |on| b.boolean("tokenizer.ggml.clean_spaces", on);
+}
+
+pub const decision_note = "sbai-decision.json";
+pub const decision_folder = "additional_chat_templates";
+pub const decision_template = decision_folder ++ "/systemone.jinja";
+
+/// A model that chooses among options: how it is asked, and how its answer is
+/// read. The keys are llama.cpp's; sbai's TRAINING.md describes them.
+fn writeDecision(b: *gguf.Builder, c: *map.Config, home: []const u8, space: *storage.Storage) Error!void {
+    const note = catalog.readText(try space.print("{s}/{s}", .{ home, decision_note }), space) catch |err| return if (err == error.MissingFile) {} else err;
+    c.trouble = decision_note;
+    const v = json.Value.parse(note) orelse return error.ModelConfigBad;
+    const template = try catalog.readText(try space.print("{s}/{s}", .{ home, decision_template }), space);
+    const arch = c.arch.name();
+    b.string(try space.print("{s}.decision.type", .{arch}), (v.get("type") orelse return error.ModelConfigBad).word() orelse return error.ModelConfigBad);
+    for ([_][]const u8{ "choice", "score", "noul" }) |name| {
+        const t = ((v.get("temperature") orelse break).get(name) orelse continue).float() orelse return error.ModelConfigBad;
+        if (!(t > 0)) return error.ModelConfigBad;
+        b.number(try space.print("{s}.decision.temperature.{s}", .{ arch, name }), f32, @floatCast(t));
+    }
+    b.array("tokenizer.chat_templates", .string, 1);
+    b.text("systemone");
+    b.string("tokenizer.chat_template.systemone", template);
+    b.string("sbai.decision", note);
+    c.trouble = "";
 }
 
 test "model_keys: merges and special looks" {

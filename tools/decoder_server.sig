@@ -14,6 +14,7 @@ const engine = decoder.engine;
 const chat = decoder.chat;
 const Calls = decoder.calls.Calls;
 const guess = decoder.guess;
+const blocks = decoder.blocks;
 const form = decoder.form;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
@@ -78,6 +79,10 @@ const Slot = struct {
     /// Guesses made for this answer, and those that were right.
     guessed: usize = 0,
     right: usize = 0,
+
+    /// Of a diffusion model: the block being written, whose first token is
+    /// the next to be read.
+    block: blocks.Block = .{},
 
     sampler: *Sampler,
     settings: protocol.Sampling = .{},
@@ -228,7 +233,7 @@ pub const Server = struct {
             s.step() catch |err| switch (@as(anyerror, err)) {
                 error.HostWrite, error.HostRead => return err,
                 else => {
-                    std.log.err("the graphics card failed: {s}", .{s.e.card.card.trouble()});
+                    std.log.err("the graphics card failed: {s}", .{s.e.card.trouble()});
                     for (s.slots) |*slot| if (slot.state != .free) try s.fail(slot.id, code.engine_failed, "the graphics card failed");
                     try s.fail(null, code.engine_lost, "the graphics card failed; the model must be loaded again");
                     return error.EngineLost;
@@ -383,6 +388,7 @@ pub const Server = struct {
         for (request.messages) |message| if (message.pictures.len > 0) return s.fail(id, code.no_vision, "this engine cannot see pictures");
         if (request.sampling.problem()) |problem| return s.fail(id, code.invalid_sampling, problem);
         s.formOf(&request) catch return s.fail(id, code.bad_request, s.form.problem());
+        if (s.form.node_count > 0 and s.e.blocks != null) return s.fail(id, code.bad_request, "a diffusion model fills in its words out of order, so its answer can not be held to a form");
         if (s.form.tool_count > 0 and s.odd_calls) return s.fail(id, code.bad_request, "this model writes its tool calls in a way that can not be held to a form");
         if (request.form.len > 0 and request.tools.len > 0 and s.table.mark_count == 0) return s.fail(id, code.bad_request, "this model's tool calls have no mark, so it can not have tools and a form at once");
 
@@ -445,9 +451,10 @@ pub const Server = struct {
         // Half of the answer unless the request says, and always so little
         // that the closing and an eighth of the answer still fit.
         const spare = s.closing_len + @max(1, limit / 8);
-        slot.budget = if (!request.thinking or s.closing_len == 0 or limit <= spare) null else @min(request.thinking_budget orelse limit / 2, limit - spare);
+        slot.budget = if (!request.thinking or s.e.blocks != null or s.closing_len == 0 or limit <= spare) null else @min(request.thinking_budget orelse limit / 2, limit - spare);
         slot.joiner = .{};
-        slot.splitter = .init(request.thinking);
+        // Those that fill in blocks may answer without having thought.
+        slot.splitter = .init(request.thinking and s.e.blocks == null);
         // JSON that was asked for is no call.
         slot.calls = .{ .on = request.tools.len > 0 and request.form.len == 0 };
         if (s.form.node_count > 0) slot.held.form.* = s.form else slot.held.form.reset();
@@ -464,6 +471,7 @@ pub const Server = struct {
         slot.right = 0;
         slot.found = 0;
         slot.asked = false;
+        slot.block = .{};
         slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0, &s.known);
         @memcpy(slot.next[0..n], tokens);
         slot.heard = s.heard;
@@ -529,11 +537,11 @@ pub const Server = struct {
         if (2 * slot.common < slot.read) s.keep(slot);
         slot.strengths = s.askedOf(slot).*;
         e.decoder.strengths[number] = slot.strengths;
-        slot.read = slot.common;
+        slot.read = s.blocksOf(slot.common);
         slot.drafted = @min(slot.drafted, slot.common);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
             if (shelf.find(e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
-                if (shelf.load(&e.decoder, number, &found)) slot.read = found.common else |err| {
+                if (shelf.load(&e.decoder, number, &found)) slot.read = s.blocksOf(found.common) else |err| {
                     std.log.warn("a kept conversation can not be read: {s}", .{@errorName(err)});
                     slot.read = 0;
                 }
@@ -554,12 +562,20 @@ pub const Server = struct {
     /// Tokens of a prompt between two of the answers that are written.
     pub fn sharedBatch(s: *const Server) usize {
         const usual: usize = if (s.e.card.m != null) share.card else share.processor;
-        return @min(s.e.decoder.batch, if (s.e.shared_batch > 0) s.e.shared_batch else usual);
+        return @min(s.e.decoder.batch, @max(s.e.decoder.plan.block, s.blocksOf(if (s.e.shared_batch > 0) s.e.shared_batch else usual)));
+    }
+    /// So many tokens cut to whole blocks, when the model writes in blocks.
+    fn blocksOf(s: *const Server, n: usize) usize {
+        return n - n % s.e.decoder.plan.block;
+    }
+    /// How much of its prompt a slot reads before it writes: all but the last
+    /// token, which goes with the answers' tokens, or all full blocks.
+    fn toRead(s: *const Server, slot: *const Slot) usize {
+        return if (s.e.blocks != null) s.blocksOf(slot.prompt) else slot.prompt - 1;
     }
     fn readSome(s: *Server, slot: *Slot, shared: bool) !void {
         if (!slot.prepared) s.prepare(slot);
-        // All but the last, which goes with the answers' tokens.
-        const left = slot.prompt - 1 - slot.read;
+        const left = s.toRead(slot) - slot.read;
         if (left > 0) {
             var most = s.e.decoder.batch;
             if (shared) most = s.sharedBatch();
@@ -584,7 +600,7 @@ pub const Server = struct {
             s.e.read(s.numberOf(slot), slot.tokens[slot.read..][0..n], rows, slot.read, stop) catch |err| return if (err == error.Cancelled) {} else err;
             slot.read += n;
         }
-        if (slot.read + 1 < slot.prompt) return;
+        if (slot.read < s.toRead(slot)) return;
         try s.report(slot);
         if (!slot.settings.greedy()) slot.sampler.begin(slot.settings, slot.tokens[0..slot.prompt]);
         slot.state = .writing;
@@ -617,6 +633,7 @@ pub const Server = struct {
         }
     };
     fn writeAll(s: *Server) !void {
+        if (s.e.blocks != null) return s.fillAll();
         try s.guessAll();
         var pass: Rows = .{};
         var first: [engine.most_slots]usize = undefined;
@@ -661,6 +678,65 @@ pub const Server = struct {
                 s.known = slot.trust;
             }
         };
+    }
+
+    // ── Blocks ──────────────────────────────────────────────────────────
+
+    /// A round for each answer of a diffusion model.
+    fn fillAll(s: *Server) !void {
+        const size = s.e.decoder.plan.block;
+        for (s.slots, 0..) |*slot, i| if (slot.state == .writing) {
+            if (slot.len - slot.read == size) {
+                try s.e.read(i, slot.tokens[slot.read..][0..size], null, slot.read, engine.Never{});
+                slot.read += size;
+                slot.block.round = 0;
+            }
+            const b = &slot.block;
+            if (b.round == 0) b.begin(slot.tokens[slot.read..slot.len]);
+            const sampler: ?*Sampler = if (slot.settings.greedy()) null else slot.sampler;
+            s.e.fill(i, b, slot.read, sampler) catch |err| switch (err) {
+                error.InvalidLogits => {
+                    slot.state = .free;
+                    try s.fail(slot.id, code.engine_failed, "the model gave numbers that are none");
+                    continue;
+                },
+                else => return err,
+            };
+            if (slot.write_start == null) slot.write_start = s.host.nowNs();
+            // Words with no blank before them are a part of the answer.
+            while (slot.state == .writing and slot.len - slot.read < size and b.has(slot.len - slot.read)) {
+                const token = b.cells[slot.len - slot.read];
+                if (token == s.e.text.ends[0]) {
+                    try s.finish(slot, .stop);
+                } else if (try s.add(slot, token)) {
+                    try s.done(slot, .stop);
+                } else if (slot.written() == slot.limit) try s.finish(slot, .length);
+            }
+            if (slot.state == .writing) try s.showBlock(slot);
+        };
+    }
+    /// The rest of the block as it stands, up to where the answer ends. What
+    /// it says is not final before it comes as a delta.
+    fn showBlock(s: *Server, slot: *const Slot) !void {
+        const size = s.e.decoder.plan.block;
+        const texts: Texts = .{ .text = &s.e.text };
+        var text: [8 << 10]u8 = undefined;
+        var n: usize = 0;
+        for (slot.len - slot.read..size) |i| {
+            if (n + chat.max_token_bytes > text.len) break;
+            const token = slot.block.cells[i];
+            if (slot.block.has(i) and token == s.e.text.ends[0]) break;
+            const one = if (slot.block.has(i)) texts.of(token, text[n..]) else " \u{b7}";
+            std.mem.copyForwards(u8, text[n..][0..one.len], one);
+            n += one.len;
+        }
+        try s.emit(.{ .block = .{
+            .id = slot.id,
+            .channel = if (slot.thinking()) .reasoning else .text,
+            .text = blocks.whole(text[0..n]),
+            .step = @intCast(slot.block.round),
+            .steps = @intCast(s.e.blocks.?.rounds),
+        } });
     }
 
     // ── Guesses ─────────────────────────────────────────────────────────
@@ -877,7 +953,7 @@ pub const Server = struct {
     }
     fn report(s: *Server, slot: *Slot) !void {
         const now = s.host.nowNs();
-        const all = slot.read + 1 >= slot.prompt;
+        const all = slot.read >= s.toRead(slot);
         if (slot.reported != 0 and !all and now -| slot.reported < 50 * std.time.ns_per_ms) return;
         slot.reported = now;
         try s.emit(.{ .prefill = .{ .id = slot.id, .done = @intCast(if (all) slot.prompt else slot.read), .total = @intCast(slot.prompt), .reused = @intCast(slot.reused), .dropped = @intCast(slot.dropped) } });

@@ -14,7 +14,9 @@ const adapter = @import("adapter.sig");
 const kept = @import("kept.sig");
 const Shelf = @import("shelf.sig").Shelf;
 const card = @import("card.sig");
+const cards = @import("cards.sig");
 const guess = @import("guess.sig");
+const blocks = @import("blocks.sig");
 const folder = @import("folder.sig");
 const ears = @import("ears.sig");
 pub const chat = @import("chat.sig");
@@ -29,9 +31,10 @@ pub const Options = struct {
     threads: usize = 1,
     /// Everything as f32, to prove the fast paths against.
     exact: bool = false,
-    /// Bytes of the card's memory that may be taken; 0 leaves it alone.
+    /// Bytes of each card's memory that may be taken; 0 leaves them alone.
     card: u64 = std.math.maxInt(u64),
-    /// Layers that may go there.
+    cards: cards.Wish = .{},
+    /// Layers that may go there, on all cards together.
     card_layers: usize = std.math.maxInt(usize),
     /// The experts of this many of the first layers stay with the processor
     /// while the rest of those layers may go to the card.
@@ -61,6 +64,8 @@ pub const Options = struct {
     ahead: usize = 8,
     /// What makes recordings readable for the model.
     hearing: ?Hearing = null,
+    /// How a diffusion model writes; null: such a model is refused.
+    blocks: ?blocks.Way = null,
     /// For tests: also guesses that do not pay.
     guess_always: bool = false,
 
@@ -78,7 +83,7 @@ pub const Engine = struct {
     text: Text = .{},
     chat: chat.State = .{},
     decoder: Decoder = undefined,
-    card: card.Part = .{},
+    card: cards.Cards = .{},
     pool: Pool = .{},
     /// Its own threads, or those of the model it guesses for.
     workers: *Pool = undefined,
@@ -91,6 +96,9 @@ pub const Engine = struct {
     own_template: bool = false,
     look_up: bool = false,
     guess_always: bool = false,
+    /// Of a diffusion model: how it writes, and its token for a blank.
+    blocks: ?blocks.Way = null,
+    blank: u32 = 0,
     shared_batch: usize = 0,
     head: page_region.Region = undefined,
     body: page_region.Region = undefined,
@@ -127,7 +135,7 @@ pub const Engine = struct {
             error.WrongTemplate => e.why[0..e.why_len],
             error.NotEnoughMemory, error.WorkspaceFull, error.MemoryReservationFailed => std.fmt.bufPrint(&e.why, "there is not enough memory for this model with {d} conversation(s) of {d} tokens", .{ plan.slots, plan.context }) catch unreachable,
             error.FileNotFound => "the model file is not there",
-            error.CardFailed, error.CardFull => std.fmt.bufPrint(&e.why, "the graphics card failed: {s}", .{e.card.card.trouble()}) catch "the graphics card failed",
+            error.CardFailed, error.CardFull => std.fmt.bufPrint(&e.why, "the graphics card failed: {s}", .{e.card.trouble()}) catch "the graphics card failed",
             else => std.fmt.bufPrint(&e.why, "the model file can not be read: {s}", .{@errorName(err)}) catch unreachable,
         };
     }
@@ -197,6 +205,16 @@ pub const Engine = struct {
         }
         try m.read(options.context);
         try e.text.open(m);
+        if (std.mem.startsWith(u8, m.family.name, "qwen")) if (e.text.unwritten()) |blank| {
+            var way = options.blocks orelse return m.no("it is a diffusion model, which fills in blocks of words in place of writing one after the other, and it can not be used for this", .{});
+            if (!blocks.known(e.text.texts[blank])) return m.no("it is a diffusion model of a kind that this engine does not run; SDAR is one that it runs", .{});
+            if (way.length == 0) way.length = blocks.lengthIn(m.name) orelse blocks.lengthIn(path) orelse 4;
+            if (!blocks.possible(way.length)) return m.no("blocks of {d} tokens can not be done; 4, 8, 16, 32 and 64 can", .{way.length});
+            if (options.context < 2 * way.length) return m.no("the context must hold at least two blocks of {d} tokens", .{way.length});
+            if (way.rounds == 0 or way.rounds > way.length) way.rounds = way.length;
+            e.blocks = way;
+            e.blank = blank;
+        };
         if (m.vocabulary > most_vocabulary) return m.no("its vocabulary is larger than this engine holds", .{});
         if (big) |b| {
             // Tokens go from one to the other as numbers.
@@ -222,17 +240,20 @@ pub const Engine = struct {
         }
 
         const slots = std.math.clamp(options.slots, 1, most_slots);
-        const guesses = big != null or options.look_up or options.draft != null;
+        // A diffusion model has nothing to guess: it writes a block at once.
+        const block = if (e.blocks) |way| way.length else 1;
+        const guesses = block == 1 and (big != null or options.look_up or options.draft != null);
         const plan: decoder.Plan = .{
-            .context = @min(options.context, @min(m.context, most_context)),
+            .context = @min(options.context, @min(m.context, most_context)) / block * block,
+            .block = block,
             .slots = slots,
             .kind = options.kind,
-            .batch = @max(1, options.batch),
+            .batch = @max(1, options.batch / block) * block,
             .experts_here = options.experts_here,
             // No more rows at once than for the most answers.
             .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
         };
-        e.look_up = options.look_up;
+        e.look_up = options.look_up and guesses;
         e.guess_always = options.guess_always;
         e.shared_batch = options.shared_batch;
         e.workers = &e.pool;
@@ -254,18 +275,22 @@ pub const Engine = struct {
             if (e.own_template) e.chat.source = ears.template;
         }
         // The small model comes first: it gains only when it is fast.
-        var room = options.card;
         if (options.draft) |d| if (plan.ahead > 0) {
-            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .card = options.card, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
+            // It is small: of the cards that were named it gets the first.
+            var one = options.cards;
+            one.count = @min(1, one.count);
+            one.share_count = 0;
+            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
                 d.engine.explain(err, plan);
                 const why = d.engine.problem();
                 return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
             };
             e.draft = d.engine;
-            room -|= d.engine.card.used;
-            if (room == 0) e.card.why = "the model that guesses takes all that may be taken of the card";
         };
-        if (room > 0 and options.card_layers > 0 and !options.exact) try e.card.open(m, plan, room, options.card_layers, &e.space);
+        if (options.card > 0 and options.card_layers > 0 and !options.exact) e.card.open(m, plan, &options.cards, options.card, options.card_layers, if (e.draft) |d| &d.card else null, &e.space) catch |err| return switch (err) {
+            error.NoSuchCard => m.no("a graphics card that was chosen for it is not there", .{}),
+            else => err,
+        };
         errdefer e.card.close();
         e.body = try page_region.reserve(Decoder.bytesFor(m, &e.card, plan, e.workers.helpers + 1));
         e.rooms = .init(e.body.bytes);
@@ -324,6 +349,7 @@ pub const Engine = struct {
         var h = std.hash.Wyhash.hash(@backingInt(e.decoder.plan.kind), m.family.name);
         for ([_]usize{ m.width, m.layers.len, m.heads, m.groups, m.head, m.vocabulary, @intFromBool(exact) }) |x| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&x));
         for (m.turns) |all| h = std.hash.Wyhash.hash(h, std.mem.sliceAsBytes(all));
+        if (e.blocks) |way| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&way.length));
         // A little of each matrix tells one training from another.
         for (m.layers) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             if (@FieldType(model.Layer, name) == model.Matrix) h = std.hash.Wyhash.hash(h, @field(l, name).bytes[0..@min(4096, @field(l, name).bytes.len)]);
@@ -480,6 +506,42 @@ pub const Engine = struct {
     pub fn write(e: *Engine, tokens: []const u32, rows: []const decoder.Row) !void {
         try e.decoder.read(.{ .tokens = tokens, .rows = rows }, Never{});
     }
+    /// A round of the block at place `at`, whose earlier blocks were read:
+    /// a token for each blank, the likeliest or what `sampler` picks, of which
+    /// the surest stay. How sure it is of one is its probability among all
+    /// tokens, before a sampler narrows them.
+    pub fn fill(e: *Engine, slot: usize, b: *blocks.Block, at: usize, sampler: anytype) (card.Error || error{ Cancelled, InvalidLogits })!void {
+        const n = e.decoder.plan.block;
+        var tokens: [blocks.most]u32 = undefined;
+        for (tokens[0..n], e.rows[0..n], 0..) |*token, *row, i| {
+            token.* = if (b.has(i)) b.cells[i] else e.blank;
+            row.* = .{ .slot = @intCast(slot), .place = @intCast(at + i) };
+        }
+        try e.write(tokens[0..n], e.rows[0..n]);
+        var found: [blocks.most]blocks.Found = @splat(.{});
+        const look: Look = .{ .e = e, .b = b, .found = &found };
+        e.workers.each(n, &look);
+        for (found[0..n], 0..) |*x, i| if (!b.has(i)) {
+            if (!(x.share > 0 and x.share <= 1)) return error.InvalidLogits;
+            if (@TypeOf(sampler) != @TypeOf(null)) if (sampler) |s| {
+                const all = e.decoder.logits[i * e.model.vocabulary ..][0..e.text.texts.len];
+                const token = try s.pick(all);
+                x.* = .{ .token = token, .share = x.share * @exp(all[token] - all[x.token]) };
+            };
+        };
+        b.keep(found[0..n], e.blocks.?);
+    }
+    const Look = struct {
+        e: *Engine,
+        b: *const blocks.Block,
+        found: []blocks.Found,
+        pub fn run(look: *const Look, i: usize) void {
+            if (look.b.has(i)) return;
+            const all = look.e.scores(i);
+            all[look.e.blank] = -1e30;
+            look.found[i] = blocks.likeliest(all);
+        }
+    };
     /// The scores of all tokens that end an answer go to the first of them.
     pub fn scores(e: *Engine, row: usize) []f32 {
         const all = e.decoder.logits[row * e.model.vocabulary ..][0..e.text.texts.len];

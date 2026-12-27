@@ -182,6 +182,7 @@ test "what an engine says of its load survives the trip" {
         .cache_type = "q8",
         .batch = 512,
         .shared_batch = 64,
+        .block = 32,
         .checkpoints = 8,
         .checkpoint_mb = 51,
         .load = "read",
@@ -191,6 +192,8 @@ test "what an engine says of its load survives the trip" {
         .guesses = 8,
         .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500, .cache_type = "q4" },
     };
+    try t.expect(ready.cards.add(.{ .name = "one", .layers = 14, .mb = .{ .weights = 280, .cache = 70, .work = 100 } }));
+    try t.expect(ready.cards.add(.{ .name = "two", .layers = 6, .mb = .{ .weights = 120, .cache = 30, .work = 66 } }));
     try t.expect(ready.adapters.add(.{ .name = "a", .strength = 0.5 }));
     try t.expect(ready.adapters.add(.{ .name = "b", .strength = -1 }));
     try t.expect(ready.notes.add(.{ .code = "context_cut", .value = .{ .number = 4096 }, .reason = "why" }));
@@ -207,6 +210,7 @@ test "what an engine says of its load survives the trip" {
     const start = "{\"ev\":\"ready\",\"model\":\"m\",\"context\":1,\"load_ms\":1,\"features\":[],";
     try t.expectError(error.BadField, p.decodeEvent(start ++ "\"notes\":[1]}", &text));
     try t.expectError(error.BadField, p.decodeEvent(start ++ "\"draft\":7}", &text));
+    try t.expectError(error.BadField, p.decodeEvent(start ++ "\"cards\":[1]}", &text));
     try t.expectError(error.MissingField, p.decodeEvent(start ++ "\"adapters\":[{\"name\":\"a\"}]}", &text));
     try t.expectError(error.BadField, p.decodeEvent(start ++ "\"adapters\":[" ++ "{\"name\":\"a\",\"strength\":1}," ** 8 ++ "{\"name\":\"a\",\"strength\":1}]}", &text));
 }
@@ -236,6 +240,7 @@ test "every event survives the trip" {
         .{ .ready = .{ .model = "Qwen \"4\"", .context = 91392, .load_ms = 12345, .features = .{ .cancel = true, .tools = true } } },
         .{ .prefill = .{ .id = 1, .done = 2, .total = 3, .reused = 1 } },
         .{ .delta = .{ .id = 5, .channel = .reasoning, .text = "a\n\u{1F600}\"\\\x00" } },
+        .{ .block = .{ .id = 5, .channel = .text, .text = "a \u{b7} b", .step = 3, .steps = 32 } },
         .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
         .{ .failed = .{ .id = null, .code = "x", .message = "y" } },
         .{ .failed = .{ .id = 8, .code = "x", .message = "" } },

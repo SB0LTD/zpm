@@ -429,11 +429,12 @@ pub const Process = struct {
         const fits = switch (slot.event) {
             .bad_line, .exited => true,
             .engine => |*inner| switch (inner.*) {
-                .delta => |*delta| keep(slot, &used, &delta.text),
+                inline .delta, .block => |*part| keep(slot, &used, &part.text),
                 .ready => |*ready| all: {
                     var whole = keep(slot, &used, &ready.model);
                     inline for (.{ "card", "cache_type", "load", "rounded" }) |name| whole = keep(slot, &used, &@field(ready, name)) and whole;
                     if (ready.draft) |*draft| whole = keep(slot, &used, &draft.name) and whole;
+                    for (ready.cards.all[0..ready.cards.len]) |*card| whole = keep(slot, &used, &card.name) and whole;
                     for (ready.adapters.all[0..ready.adapters.len]) |*adapter| whole = keep(slot, &used, &adapter.name) and whole;
                     for (ready.notes.all[0..ready.notes.len]) |*note| {
                         whole = keep(slot, &used, &note.code) and whole;

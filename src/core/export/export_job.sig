@@ -5,6 +5,7 @@ const std = @import("std");
 const catalog = @import("catalog.sig");
 const convert = @import("convert.sig");
 const disk = @import("disk.sig");
+const experts = @import("experts.sig");
 const gguf = @import("gguf_header.sig");
 const imatrix = @import("imatrix.sig");
 const json = @import("json_view.sig");
@@ -59,6 +60,12 @@ pub const Options = struct {
     requantize: bool = false,
     /// Leaves out the extra prediction layers.
     drop_extra: bool = false,
+    /// From a GGUF of a model made of experts to a GGUF: so many of 100 are
+    /// left out of each layer. Every tensor keeps its type, so nothing is
+    /// rounded again, and the file has no type in its name.
+    leave_out: u32 = 0,
+    /// Which ones: what tools/expert_check.sig wrote. A plan needs none.
+    expert_report: ?[]const u8 = null,
     /// Only plan: sizes and types are reported, nothing is written.
     plan_only: bool = false,
     threads: u32 = 8,
@@ -85,6 +92,9 @@ pub const Watcher = struct {
     /// Memory of so many bytes for the one GGUF that is asked for, instead of
     /// a file; `output` is not used then. Null: none, `error.WorkspaceFull`.
     room: ?*const fn (*anyopaque, bytes: u64) ?[]u8 = null,
+    /// The source is a GGUF whose experts can be left out: how many a layer
+    /// has, and how many a token goes to.
+    experts: ?*const fn (*anyopaque, all: u32, used: u32) void = null,
 };
 
 pub const Error = error{
@@ -99,7 +109,10 @@ pub const Error = error{
     EmptyTensor,
     BadName,
     NothingChosen,
-} || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
+    NoExperts,
+    TooFewExperts,
+    SameName,
+} || experts.Error || disk.PathError || catalog.Error || convert.Error || gguf.WriteError || imatrix.Error || keys.Error || lora.Error || map.Error;
 
 pub const Job = struct {
     options: Options,
@@ -114,6 +127,8 @@ pub const Job = struct {
     /// Metadata shared by all files of the job.
     prelude: []const u8 = "",
     prelude_keys: u64 = 0,
+    /// Experts of a layer that stay; 0: all.
+    stay: u32 = 0,
     /// What an error is about: a tensor, setting or path.
     trouble: []const u8 = "",
     event: Event = .{ .phase = .loading },
@@ -145,6 +160,12 @@ pub const Job = struct {
         }
         for (o.name) |ch| if (ch < 32) return error.BadName;
         j.trouble = "";
+        if (o.leave_out != 0) {
+            if (o.method != .gguf or !isGguf(o.source)) return error.NoExperts;
+            if (std.ascii.eqlIgnoreCase(o.name, lastPart(o.source)[0 .. lastPart(o.source).len - 5])) return error.SameName;
+            // Its types are those of the source.
+            o.qualities = &.{.f32};
+        }
         j.stage("Reading the model");
         switch (o.method) {
             .gguf => try j.runGguf(),
@@ -253,6 +274,10 @@ pub const Job = struct {
             outs = try j.outsOfGguf(&model);
             b = try j.startPrelude();
             for (j.base.gguf.?.keys) |*k| {
+                if (j.stay != 0) {
+                    if (std.mem.endsWith(u8, k.name, ".expert_count")) b.number(k.name, u32, j.stay) else if (!std.mem.startsWith(u8, k.name, "split.") and !std.mem.eql(u8, k.name, "general.alignment")) b.copyKey(k);
+                    continue;
+                }
                 if (std.mem.eql(u8, k.name, "general.file_type") or std.mem.eql(u8, k.name, "general.quantization_version") or std.mem.eql(u8, k.name, "general.alignment") or std.mem.startsWith(u8, k.name, "split.")) continue;
                 if (o.importance != null and std.mem.startsWith(u8, k.name, "quantize.imatrix.")) continue;
                 b.copyKey(k);
@@ -338,8 +363,9 @@ pub const Job = struct {
     fn outsOfGguf(j: *Job, model: *mix.Model) Error![]const Out {
         const h = &j.base.gguf.?;
         const arch = if (h.find("general.architecture")) |k| k.str() orelse "" else "";
-        const names = [_][]const u8{ "block_count", "attention.head_count", "attention.head_count_kv", "expert_count" };
-        const into = [_]*u32{ &model.blocks, &model.heads, &model.kv_heads, &model.experts };
+        const names = [_][]const u8{ "block_count", "attention.head_count", "attention.head_count_kv", "expert_count", "expert_used_count" };
+        var used: u32 = 0;
+        const into = [_]*u32{ &model.blocks, &model.heads, &model.kv_heads, &model.experts, &used };
         for (names, into) |name, place| {
             const k = h.find(try j.space.print("{s}.{s}", .{ arch, name })) orelse continue;
             var v = k.unsigned();
@@ -356,12 +382,54 @@ pub const Job = struct {
             out.* = .{ .name = t.name, .n_dims = t.n_dims, .pieces = piece };
             for (0..t.n_dims) |d| out.dims[d] = t.shape[t.n_dims - 1 - d];
         }
+        const many = if (experts.knows(arch)) model.experts else 0;
+        if (many > 0) if (j.watcher.experts) |tell| tell(j.watcher.context, many, used);
+        if (j.options.leave_out != 0) try j.leaveOut(outs, many, used);
         std.mem.sortUnstable(Out, outs, {}, struct {
             fn less(_: void, a: Out, b: Out) bool {
                 return mix.before(a.name, b.name);
             }
         }.less);
         return outs;
+    }
+
+    /// The experts are the last dimension of their tensors and the router has a
+    /// row for each, so those that stay are copied as they are.
+    fn leaveOut(j: *Job, outs: []Out, many: u32, used: u32) Error!void {
+        const o = &j.options;
+        if (many == 0) return error.NoExperts;
+        const stay = experts.staying(many, used, o.leave_out) orelse return error.TooFewExperts;
+        var report: ?experts.Report = null;
+        if (o.expert_report) |path| {
+            j.trouble = path;
+            report = try experts.read(try catalog.readText(path, j.space), j.space);
+            var bytes: u64 = 0;
+            for (j.base.file_sizes) |s| bytes += s;
+            const r = &report.?;
+            if (r.experts != many or r.used != used or r.stay != stay or r.made.bytes != bytes) return error.ExpertReport;
+        } else if (!o.plan_only) return error.ExpertReport;
+        var routers: usize = 0;
+        var matrices: usize = 0;
+        for (outs) |*t| {
+            const part = experts.partOf(t.name) orelse continue;
+            j.trouble = t.name;
+            if (t.n_dims == 0 or t.dims[t.n_dims - 1] != many) return error.NoExperts;
+            const kept: ?[]const u32 = if (report) |*r| (r.of(mix.layerOf(t.name)) orelse return error.ExpertReport).kept else null;
+            const rows = t.rows() / many;
+            const pieces = try j.space.take(convert.Piece, stay);
+            for (pieces, 0..) |*p, i| p.* = .{ .tensor = t.pieces[0].tensor, .first = rows * if (kept) |k| k[i] else i, .rows = rows };
+            t.pieces = pieces;
+            t.dims[t.n_dims - 1] = stay;
+            switch (part) {
+                .router => routers += 1,
+                .experts => matrices += 1,
+            }
+        }
+        // Old files have a tensor for each expert.
+        if (routers == 0 or matrices != 3 * routers) return error.NoExperts;
+        j.trouble = "";
+        j.stay = @intCast(stay);
+        try j.note("{d} of {d} experts stay in each of {d} layers.", .{ stay, many, routers });
     }
 
     fn sourceType(j: *Job, t: *const Out) ?Type {
@@ -375,6 +443,10 @@ pub const Job = struct {
         var mixer = mix.Mixer{ .quality = q, .model = model, .importance = j.matrix != null };
         for (outs, list) |*t, *kind| {
             const source = j.sourceType(t);
+            if (j.stay != 0) {
+                kind.* = source.?;
+                continue;
+            }
             const now: Type = if (from_gguf) source.? else if (mix.staysFull(t.name, t.n_dims)) .f32 else if (!q.base().quantized()) q.base() else if (source == .bf16) .bf16 else .f16;
             kind.* = if (now == .f32 and !from_gguf) .f32 else mixer.pick(t.name, t.cols(), if (t.dims[3] > 1) 4 else if (t.dims[2] > 1) 3 else if (t.dims[1] > 1) 2 else 1, now);
             if (from_gguf and kind.* != source.? and source.?.quantized() and !j.options.requantize) {
@@ -493,8 +565,10 @@ pub const Job = struct {
             if (no == 0) {
                 b.raw(j.prelude);
                 b.keys += j.prelude_keys;
-                b.number("general.quantization_version", u32, 2);
-                b.number("general.file_type", u32, q.fileType());
+                if (j.stay == 0) {
+                    b.number("general.quantization_version", u32, 2);
+                    b.number("general.file_type", u32, q.fileType());
+                }
             }
             if (count > 1) {
                 b.number("split.no", u16, @intCast(no));
@@ -517,6 +591,7 @@ pub const Job = struct {
     }
 
     fn stemOf(j: *Job, q: Quality, is_adapter: bool) Error![]const u8 {
+        if (j.stay != 0) return j.options.name;
         return j.space.print("{s}{s}-{s}", .{ j.options.name, if (is_adapter) "-lora" else "", q.label() });
     }
 
@@ -1065,6 +1140,17 @@ pub const Job = struct {
             }
             try j.small(name, text);
         }
+        const from = j.options.adapter orelse j.options.source;
+        const mark = j.space.mark();
+        defer j.space.release(mark);
+        const written = catalog.readText(try j.space.print("{s}/{s}", .{ from, keys.decision_note }), j.space) catch |err| return if (err == error.MissingFile) {} else err;
+        const template = try catalog.readText(try j.space.print("{s}/{s}", .{ from, keys.decision_template }), j.space);
+        if (!disk.makeFolder(try j.space.print("{s}/{s}", .{ j.options.output, keys.decision_folder }))) {
+            j.trouble = j.options.output;
+            return error.OutputFolder;
+        }
+        try j.small(keys.decision_template, template);
+        try j.small(keys.decision_note, written);
     }
 
     /// The adapter's own tokenizer files win: training may have added tokens.
@@ -1171,6 +1257,10 @@ pub fn describe(err: Error) []const u8 {
         error.TokenizerBad => "The tokenizer files cannot be read.",
         error.TokenizerUnsupported => "Tokenizers of this kind cannot be converted yet.",
         error.SourceNotModel, error.NoModelFiles => "No model was found there.",
+        error.NoExperts => "Experts can be left out of a GGUF file only, of a Mixtral, Qwen2, Qwen3 or Granite model that is made of them.",
+        error.TooFewExperts => "So many experts can not go: a token would no longer find as many as it is sent to.",
+        error.SameName => "The file with fewer experts needs another name than the model.",
+        error.ExpertReport => "The report about the experts is missing, damaged, or was made for another model or share.",
         error.NothingChosen => "No type was chosen.",
         error.TypeNotForThis => "This type cannot be used with this export method.",
         error.OutputIsSource => "The output would replace its own source.",

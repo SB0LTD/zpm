@@ -8,17 +8,21 @@ pub const decoder = @import("decoder.sig");
 pub const calls = @import("calls.sig");
 pub const form = @import("form.sig");
 pub const card = @import("card.sig");
+pub const cards = @import("cards.sig");
 pub const guess = @import("guess.sig");
+pub const blocks = @import("blocks.sig");
 pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
 pub const shelf = @import("shelf.sig");
 pub const ears = @import("ears.sig");
+pub const experts = @import("experts.sig");
 pub const Storage = @import("model_export").Storage;
 pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
 pub const Strengths = decoder.Strengths;
 pub const Row = decoder.Row;
 pub const engine = @import("engine.sig");
+pub const decide = @import("decide.sig");
 
 test {
     _ = text;
@@ -26,6 +30,10 @@ test {
     _ = calls;
     _ = form;
     _ = guess;
+    _ = blocks;
     _ = ears;
+    _ = decide;
+    _ = cards;
+    _ = experts;
     _ = @import("tests.sig");
 }

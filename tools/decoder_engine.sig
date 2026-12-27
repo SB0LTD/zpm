@@ -14,9 +14,16 @@
 //!   --parallel N         answers written at once, each with all of the
 //!                        context, so that their memory adds up (1, up to 64)
 //!   --threads N          of the processor (8, up to 32)
-//!   --card MB            how much of an NVIDIA card may be taken; 0 leaves it
-//!                        alone (what is free)
-//!   --card-layers N      how many layers may go there (as many as fit)
+//!   --card MB            how much of each NVIDIA card may be taken; 0 leaves
+//!                        them alone (what is free)
+//!   --cards A,B          which of them, by their number in the driver's list
+//!                        or as luid:HEX, Windows' number: the first gets the
+//!                        first layers (the one with the most free memory, and
+//!                        more only when the model needs them). A card named
+//!                        twice counts as two; that is for tests
+//!   --card-shares X,Y    how the layers are shared among the cards that were
+//!                        named, as 70,30 (by their free memory)
+//!   --card-layers N      how many layers may go there in all (as many as fit)
 //!   --experts-on-processor N  of a model made of experts: those of its first
 //!                        N layers stay with the processor, while the rest of
 //!                        these layers may go to the card, so that more layers
@@ -51,6 +58,17 @@
 //!   --guesses N          tokens guessed at once (8, up to 16); only as many
 //!                        are read as pay by the measured times
 //!   --guess-always       for tests: all of them are
+//!
+//! Diffusion models (SDAR) fill in blocks of tokens over several rounds; the
+//! answers come as `block` events while they are made. For them only:
+//!
+//!   --block N            tokens of a block: 4, 8, 16, 32 or 64. It is what the
+//!                        model was trained with (what its name ends in, as
+//!                        -b32, and else 4)
+//!   --block-rounds N     at most so many rounds for a block; fewer are faster
+//!                        and guess more (as many as it has tokens)
+//!   --block-sure X       tokens with a larger probability than this stay in
+//!                        the round they come up, however many (0.85)
 //!
 //!   decoder_engine --check-template FILE
 //!
@@ -130,11 +148,12 @@ pub fn main(init: std.process.Init) !u8 {
     var only_show = false;
     var adapters: usize = 0;
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
+    var way: decoder.blocks.Way = .{};
     var options: engine.Options = .{ .threads = @min(8, std.Thread.getCpuCount() catch 1) };
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -160,6 +179,8 @@ pub fn main(init: std.process.Init) !u8 {
             .parallel => options.slots = Given.number(value, "--parallel"),
             .threads => options.threads = Given.number(value, "--threads"),
             .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
+            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and Windows' number"),
+            .@"card-shares" => options.cards.readShares(value) catch wrong("--card-shares takes numbers with commas between them that are not all 0"),
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
             .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),
             .@"cache-type" => options.kind = std.meta.stringToEnum(@TypeOf(options.kind), value) orelse wrong("--cache-type is f16, q8 or q4"),
@@ -189,11 +210,25 @@ pub fn main(init: std.process.Init) !u8 {
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
             .guesses => options.ahead = Given.number(value, "--guesses"),
+            .block => {
+                way.length = Given.number(value, "--block");
+                if (!decoder.blocks.possible(way.length)) wrong("--block is 2, 4, 8, 16, 32 or 64");
+            },
+            .@"block-rounds" => {
+                way.rounds = Given.number(value, "--block-rounds");
+                if (way.rounds == 0) wrong("--block-rounds is at least 1");
+            },
+            .@"block-sure" => {
+                way.sure = std.fmt.parseFloat(f32, value) catch wrong("--block-sure takes a number");
+                if (!(way.sure >= 0 and way.sure <= 1)) wrong("--block-sure is from 0 to 1");
+            },
             .exact, .@"look-up", .@"guess-always" => unreachable,
         }
     }
+    options.blocks = way;
     if (draft.path.len > 0) options.draft = draft;
     if (options.ahead < 1 or options.ahead > decoder.guess.most) wrong("--guesses is from 1 to 16");
+    if (!options.cards.fits()) wrong("--card-shares needs a number for each of --cards");
     options.adapters = Given.adapters[0..adapters];
     if (template.len > 0) options.template = std.Io.Dir.cwd().readFile(init.io, template, &Given.template) catch return failed("the file with the chat template can not be read");
     if (options.template) |t| if (t.len == Given.template.len) return failed("the chat template is too long");
@@ -245,43 +280,55 @@ fn ready(options: *const engine.Options) protocol.Ready {
     const plan = &it.decoder.plan;
     const card = &it.card;
     const thinks = it.chat.thinks();
-    const cache = card.layers.len * plan.slots * it.decoder.shape.slotBytes();
+    const cache = card.layers() * plan.slots * it.decoder.shape.slotBytes();
     const made = it.made.bytes.len > 0;
+    const in_blocks = it.blocks != null;
     var out: protocol.Ready = .{
         .model = m.name,
         .context = @intCast(plan.context),
         .load_ms = 0,
-        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true, .forms = true, .hearing = it.ears != null },
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks and !in_blocks, .presence_penalty = true, .forms = !in_blocks, .hearing = it.ears != null },
         .parallel = @intCast(plan.slots),
         .model_context = std.math.lossyCast(u32, m.context),
         .layers = @intCast(m.layers.len),
-        .card_layers = @intCast(card.layers.len),
-        .card = card.card.name,
+        .card_layers = @intCast(card.layers()),
+        .card = card.name(),
         .cache_type = @tagName(plan.kind),
         .batch = @intCast(it.decoder.batch),
         .shared_batch = @intCast(server.sharedBatch()),
+        .block = if (in_blocks) @intCast(plan.block) else 0,
         .load = if (made and options.weights == .mapped) "read" else @tagName(options.weights),
         .rounded = if (made) options.round.label() else "",
-        .card_mb = .{ .weights = megabytes(card.used - card.work -| cache), .cache = megabytes(cache), .work = megabytes(card.work) },
+        .card_mb = .{ .weights = megabytes(card.used() - card.work() -| cache), .cache = megabytes(cache), .work = megabytes(card.work()) },
         .look_up = it.look_up,
         .guesses = @intCast(plan.ahead),
     };
-    if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers.len), .card_mb = megabytes(d.card.used), .cache_type = @tagName(d.decoder.plan.kind) };
+    if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers()), .card_mb = megabytes(d.card.used()), .cache_type = @tagName(d.decoder.plan.kind) };
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
+    if (card.count > 1) for (card.parts[0..card.count]) |*p| {
+        const read = p.layers.len * plan.slots * it.decoder.shape.slotBytes();
+        _ = out.cards.add(.{ .name = p.card.label(), .layers = @intCast(p.layers.len), .mb = .{ .weights = megabytes(p.used - p.work -| read), .cache = megabytes(read), .work = megabytes(p.work) } });
+    };
+    for (card.idle[0..card.idle_count]) |*x| _ = out.notes.add(.{ .code = "card_not_used", .value = .{ .name = x.label() }, .reason = x.why });
+
     const on = @min(options.card_layers, m.layers.len);
-    if (options.card > 0 and card.layers.len < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers.len }, .reason = card.why });
+    if (options.card > 0 and card.layers() < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers() }, .reason = card.why });
     if (options.experts_here > 0) {
         var count: usize = 0;
-        for (m.layers.len - card.layers.len..m.layers.len) |i| count += @intFromBool(decoder.decoder.expertsHere(m, plan.*, i));
+        for (m.layers.len - card.layers()..m.layers.len) |i| count += @intFromBool(decoder.decoder.expertsHere(m, plan.*, i));
         _ = out.notes.add(.{ .code = "experts_on_processor", .value = .{ .number = count }, .reason = if (m.experts == 0) "this model is not made of experts" else "so many layers of the card have their experts on the processor" });
     }
-    if (plan.context < options.context) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
+    if (plan.context < options.context / plan.block * plan.block) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
     if (it.own_template) _ = out.notes.add(.{ .code = "template_replaced", .value = .{ .name = "voxtral" }, .reason = "the template in the model's file knows nothing of recordings" });
     if (it.slowType()) |label| _ = out.notes.add(.{ .code = "slow_weights", .value = .{ .name = label }, .reason = "this type is slow on the processor" });
-    if (it.decoder.batch < options.batch and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });
+    if (it.decoder.batch < options.batch / plan.block * plan.block and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });
     if (options.shared_batch > it.decoder.batch) _ = out.notes.add(.{ .code = "shared_batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "it is no more than what is read at once" });
-    if ((options.look_up or options.draft != null) and plan.ahead < options.ahead) _ = out.notes.add(.{ .code = "guesses_cut", .value = .{ .number = plan.ahead }, .reason = "so many answers at once leave room for no more" });
+    if (in_blocks and (options.look_up or options.draft != null)) {
+        _ = out.notes.add(.{ .code = "guesses_not_used", .value = .{ .number = plan.block }, .reason = "it is a diffusion model, which writes so many tokens at once: there is nothing to guess" });
+    } else if ((options.look_up or options.draft != null) and plan.ahead < options.ahead) _ = out.notes.add(.{ .code = "guesses_cut", .value = .{ .number = plan.ahead }, .reason = "so many answers at once leave room for no more" });
+    const way = options.blocks.?;
+    if (!in_blocks and (way.length > 0 or way.rounds > 0)) _ = out.notes.add(.{ .code = "blocks_not_used", .value = .{ .number = way.length }, .reason = "only diffusion models fill in blocks of tokens" });
     if (it.not_locked > 0) _ = out.notes.add(.{ .code = "not_locked", .value = .{ .number = it.not_locked >> 20 }, .reason = "the system did not let these megabytes be held in memory" });
     return out;
 }

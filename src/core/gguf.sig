@@ -555,9 +555,20 @@ fn validateKey(source: Source, key: KeyRef) Error!void {
     if (previous_dot) return error.InvalidMetadataKey;
 }
 
+/// The description of the format says letters and digits; files have dashes
+/// and underscores too (nomic-bert, command-r, dasheng_audiogen).
 fn validArchitecture(value: []const u8) bool {
-    for (value) |byte| if (!((byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9'))) return false;
+    for (value, 0..) |byte, i| switch (byte) {
+        'a'...'z', '0'...'9' => {},
+        '-', '_' => if (i == 0) return false,
+        else => return false,
+    };
     return value.len != 0;
+}
+
+test "gguf architecture names" {
+    for ([_][]const u8{ "llama", "qwen35moe", "nomic-bert", "dasheng_audiogen" }) |name| if (!validArchitecture(name)) return error.TestUnexpectedResult;
+    for ([_][]const u8{ "", "Llama", "-bert", "a b", "a.b" }) |name| if (validArchitecture(name)) return error.TestUnexpectedResult;
 }
 
 fn keyEquals(source: Source, key: KeyRef, literal: []const u8) Error!bool {

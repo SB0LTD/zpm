@@ -73,6 +73,8 @@ pub const Config = struct {
             .{ "MistralForCausalLM", .llama },                  .{ "mistral", .llama },
             .{ "Qwen2ForCausalLM", .qwen2 },                    .{ "qwen2", .qwen2 },
             .{ "Qwen3ForCausalLM", .qwen3 },                    .{ "qwen3", .qwen3 },
+            // The same layers; it writes in blocks, which its token for a blank tells.
+            .{ "SDARForCausalLM", .qwen3 },                     .{ "sdar", .qwen3 },
         };
         const arch = for (known) |k| {
             if (std.mem.eql(u8, k[0], label)) break k[1];
@@ -663,6 +665,7 @@ test "model_map: which models" {
     try std.testing.expectError(error.ModelUnsupported, Config.read("{\"architectures\": [\"MambaForCausalLM\"]}", &trouble));
     try std.testing.expectEqualStrings("MambaForCausalLM", trouble);
     try std.testing.expectError(error.ModelQuantized, Config.read("{\"model_type\": \"qwen3_5\", \"quantization_config\": {}}", &trouble));
+    try std.testing.expectEqual(Arch.qwen3, (try Config.read("{\"architectures\": [\"SDARForCausalLM\"], \"model_type\": \"sdar\"}", &trouble)).arch);
     try std.testing.expect(leftOut(.qwen35, "model.visual.blocks.0.attn.qkv.weight") and !leftOut(.qwen35, "model.layers.0.mlp.up_proj.weight"));
     var llama = try Config.read("{\"architectures\": [\"MistralForCausalLM\"], \"hidden_size\": 64, \"num_attention_heads\": 4, \"head_dim\": null}", &trouble);
     try std.testing.expect(llama.arch == .llama and try llama.head() == 16 and try llama.valueHeads() == 4);

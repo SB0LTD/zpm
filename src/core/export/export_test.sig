@@ -310,6 +310,37 @@ fn expectMerged(got: []const f32, scale: f32, dora: bool) !void {
     }
 }
 
+test "export: a model that chooses among options says how, in a GGUF and in a folder" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const source = try makeModel(&p);
+    const out = p.path("out", .{});
+    const ask = "{{ state }}";
+    const note = "{\"decision\":1,\"type\":\"openjev\",\"temperature\":{\"choice\":1.5,\"score\":1,\"noul\":0.75}}";
+    var seen = Seen{};
+    try saveText(p.path("model/sbai-decision.json", .{}), note);
+    // Without its template it cannot be asked.
+    const o: x.job.Options = .{ .source = source, .output = out, .name = "d", .qualities = &.{.f32}, .replace = true };
+    try testing.expectError(error.MissingFile, runJob(o, &seen));
+    try testing.expect(x.disk.makeFolder(p.path("model/additional_chat_templates", .{})));
+    try saveText(p.path("model/additional_chat_templates/systemone.jinja", .{}), ask);
+    try runJob(o, &seen);
+    const bytes = try load(p.path("out/d-F32.gguf", .{}));
+    var space = x.Storage.init(&work);
+    const h = try @import("gguf_header.sig").read(bytes, bytes.len, &space);
+    try testing.expectEqualStrings("openjev", h.find("lfm3.decision.type").?.str().?);
+    try testing.expectEqual(1.5, h.find("lfm3.decision.temperature.choice").?.float().?);
+    try testing.expectEqual(0.75, h.find("lfm3.decision.temperature.noul").?.float().?);
+    try testing.expectEqualStrings(ask, h.find("tokenizer.chat_template.systemone").?.str().?);
+    try testing.expectEqualStrings(note, h.find("sbai.decision").?.str().?);
+    var it = h.find("tokenizer.chat_templates").?.items().?;
+    try testing.expectEqualStrings("systemone", it.nextStr().?);
+    try testing.expect(it.nextStr() == null);
+    try runJob(.{ .source = source, .output = p.path("whole", .{}), .name = "d", .method = .merged, .weights = .f32 }, &seen);
+    try testing.expectEqualStrings(ask, try load(p.path("whole/additional_chat_templates/systemone.jinja", .{})));
+    try testing.expectEqualStrings(note, try load(p.path("whole/sbai-decision.json", .{})));
+}
+
 test "export: adapters merged into safetensors and GGUF, and as GGUF" {
     var p = Place{ .tmp = testing.tmpDir(.{}) };
     defer p.tmp.cleanup();
@@ -472,6 +503,122 @@ test "export: which rule splits a text" {
             try testing.expectEqualStrings(name, (try keyBytes(bytes, "tokenizer.ggml.pre"))[12..][0..name.len]);
         } else try testing.expectError(error.TokenizerUnsupported, runJob(o, &seen));
     }
+}
+
+/// Two layers, the second with four experts of which a token gets one. Every
+/// byte of a tensor is another one than its neighbours.
+fn makeExperts(path: []const u8, arch: []const u8) !void {
+    var head: [4096]u8 = undefined;
+    var b = x.gguf.Builder.init(&head);
+    b.string("general.architecture", arch);
+    var name: [64]u8 = undefined;
+    for ([_][]const u8{ "block_count", "expert_count", "expert_used_count" }, [_]u32{ 2, 4, 1 }) |k, v| b.number(try std.fmt.bufPrint(&name, "{s}.{s}", .{ arch, k }), u32, v);
+    b.number("general.file_type", u32, 7);
+    var at: u64 = 0;
+    for ([_]struct { []const u8, []const u64, x.quantize.Type }{
+        .{ "token_embd.weight", &.{ 32, 8 }, .f16 },
+        .{ "blk.0.ffn_up.weight", &.{ 32, 64 }, .q8_0 },
+        .{ "blk.1.ffn_gate_inp.weight", &.{ 32, 4 }, .f32 },
+        .{ "blk.1.ffn_gate_exps.weight", &.{ 32, 6, 4 }, .q8_0 },
+        .{ "blk.1.ffn_up_exps.weight", &.{ 32, 6, 4 }, .q4_0 },
+        .{ "blk.1.ffn_down_exps.weight", &.{ 64, 3, 4 }, .q8_0 },
+        .{ "output_norm.weight", &.{32}, .f32 },
+    }) |t| {
+        var info: x.gguf.TensorInfo = .{ .name = t[0], .n_dims = @intCast(t[1].len), .type = t[2], .offset = at };
+        for (t[1], 0..) |d, i| info.dims[i] = d;
+        b.tensor(&info);
+        at += std.mem.alignForward(u64, try info.byteSize(), 32);
+    }
+    if (partial.exists(path)) try db.remove(path);
+    var f = try db.File.createExclusive(path);
+    defer f.close();
+    try f.appendAll(try b.finish());
+    const data = file_bytes[0..@intCast(at)];
+    for (data, 0..) |*c, i| c.* = @truncate(i *% 0x9E3779B1 >> 13);
+    // Numbers that are none would be refused.
+    for (std.mem.bytesAsSlice([4]u8, data)) |*w| w[3] = 0x3d;
+    try f.appendAll(data);
+}
+test "export: experts left out of a GGUF, the others as they were" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const out = p.path("out", .{});
+    try testing.expect(x.disk.makeFolder(out));
+    const source = p.path("m.gguf", .{});
+    const note = p.path("experts.json", .{});
+    try makeExperts(source, "qwen3moe");
+    var seen = Seen{};
+    var o: x.job.Options = .{ .source = source, .output = out, .name = "m-3", .qualities = &.{.q4_0}, .leave_out = 25, .plan_only = true };
+    try runJob(o, &seen);
+    try testing.expectEqual(@as(u32, 1), seen.outputs);
+    const planned = seen.total;
+    o.plan_only = false;
+    try testing.expectError(error.ExpertReport, runJob(o, &seen));
+
+    var kept_ones = [_]u32{ 0, 2, 3 };
+    var scores = [_]f64{ 2, 0.5, 1, 3 };
+    var tokens: [4]u64 = @splat(1);
+    var layers = [_]x.experts.Layer{.{ .layer = 1, .kept = &kept_ones, .scores = &scores, .tokens = &tokens }};
+    var report: x.experts.Report = .{ .made = .{ .bytes = (try load(source)).len }, .experts = 4, .used = 1, .stay = 3, .layers = &layers };
+    var room: [128 << 10]u8 align(16) = undefined;
+    var space = x.Storage.init(&room);
+    // Of another file, or of another layer.
+    report.made.bytes += 1;
+    try saveText(note, try report.write(&space));
+    o.expert_report = note;
+    try testing.expectError(error.ExpertReport, runJob(o, &seen));
+    report.made.bytes -= 1;
+    layers[0].layer = 0;
+    try saveText(note, try report.write(&space));
+    try testing.expectError(error.ExpertReport, runJob(o, &seen));
+    layers[0].layer = 1;
+    try saveText(note, try report.write(&space));
+    o.name = "M";
+    try testing.expectError(error.SameName, runJob(o, &seen));
+    o.name = "m-3";
+    try runJob(o, &seen);
+
+    const names = [_][]const u8{ "token_embd.weight", "blk.0.ffn_up.weight", "output_norm.weight", "blk.1.ffn_gate_inp.weight", "blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight" };
+    const Old = struct {
+        var bytes: [7][8192]u8 = undefined;
+    };
+    var sizes: [7]usize = undefined;
+    const before = try openCore(source);
+    for (names, &sizes, &Old.bytes) |n, *size, *to| {
+        const t = try tensorOf(before, n);
+        size.* = t.len;
+        @memcpy(to[0..t.len], t);
+    }
+    const now = try openCore(p.path("out/m-3.gguf", .{}));
+    try testing.expectEqual(planned, now.len);
+    for (names, sizes, &Old.bytes, 0..) |n, size, *old, i| {
+        const t = try tensorOf(now, n);
+        if (i < 3) {
+            try testing.expectEqualSlices(u8, old[0..size], t);
+            continue;
+        }
+        const each = size / 4;
+        try testing.expectEqual(3 * each, t.len);
+        for (kept_ones, 0..) |e, k| try testing.expectEqualSlices(u8, old[e * each ..][0..each], t[k * each ..][0..each]);
+    }
+    space = x.Storage.init(&work);
+    const h = try x.gguf.read(now, now.len, &space);
+    try testing.expectEqual(@as(?u64, 3), h.find("qwen3moe.expert_count").?.unsigned());
+    try testing.expectEqual(@as(?u64, 1), h.find("qwen3moe.expert_used_count").?.unsigned());
+    try testing.expectEqual(@as(?u64, 7), h.find("general.file_type").?.unsigned());
+
+    // Three of four and one each: with 75 one stays, 20 takes none.
+    o.plan_only = true;
+    o.expert_report = null;
+    o.leave_out = 75;
+    try runJob(o, &seen);
+    o.leave_out = 20;
+    try testing.expectError(error.TooFewExperts, runJob(o, &seen));
+    o.leave_out = 25;
+    try makeExperts(source, "deepseek2");
+    try testing.expectError(error.NoExperts, runJob(o, &seen));
+    o.source = out;
+    try testing.expectError(error.NoExperts, runJob(o, &seen));
 }
 
 test "export: refusals name their reason" {

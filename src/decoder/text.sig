@@ -259,6 +259,13 @@ pub const Text = struct {
         for (t.added) |a| if (std.mem.eql(u8, a.text, name)) return a.id;
         return null;
     }
+    /// The token for a word not written yet, that models which refine their
+    /// text have. Their files call themselves like the model they came from.
+    pub fn unwritten(t: *const Text) ?u32 {
+        return for ([_][]const u8{ "<|MASK|>", "<MASK>", "<|mask|>", "|<MASK>|" }) |name| {
+            if (t.special(name)) |id| break id;
+        } else null;
+    }
     /// The longest added token at the start of `text`.
     pub fn addedAt(t: *const Text, text: []const u8) ?Added {
         if (!t.starts[text[0]]) return null;

@@ -1,6 +1,6 @@
-//! The last layers of a model on an NVIDIA card, through nothing but its
-//! driver, with their memory of what was read; as many layers as its memory
-//! holds. The kernels stand in card_kernels.sig.
+//! Layers of a model on an NVIDIA card, through nothing but its driver, with
+//! their memory of what was read. cards.sig says which layers. The kernels
+//! stand in card_kernels.sig.
 const std = @import("std");
 const builtin = @import("builtin");
 const exported = @import("model_export");
@@ -15,8 +15,6 @@ const Args = kernels.Args;
 
 /// Tokens of a prompt read at once, at most.
 pub const batch = 512;
-/// Left to others on the card.
-const spare = 400 << 20;
 
 pub const Error = error{
     /// The driver said no; `Card.trouble` says where.
@@ -34,8 +32,7 @@ pub const Card = struct {
     /// The last call that failed, and what it said.
     call: []const u8 = "",
     code: c_int = 0,
-    name_room: [128]u8 = undefined,
-    name: []const u8 = "",
+    name_room: [128]u8 = @splat(0),
     log: [2048]u8 = undefined,
     words: [2300]u8 = undefined,
 
@@ -48,19 +45,12 @@ pub const Card = struct {
     const jit_error_log_bytes = 6;
     const blocking_sync = 4;
 
-    /// The first card, with the kernels ready.
-    fn open(c: *Card) (error{ NoDriver, NoCard, TooOld } || Error)!void {
-        c.* = .{};
-        if (builtin.os.tag != .windows) return error.NoDriver;
-        const system_folder_only = 0x800;
-        const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return error.NoDriver;
-        inline for (@typeInfo(Driver).@"struct".field_names) |name| @field(c.driver, name) = @ptrCast(GetProcAddress(library, name) orelse return error.NoDriver);
+    /// The card at this place of the driver's list, without the kernels.
+    pub fn open(c: *Card, driver: Driver, place: usize) (error{TooOld} || Error)!void {
+        c.* = .{ .driver = driver };
         const d = &c.driver;
-        var count: c_int = 0;
-        if (d.cuInit(0) != 0 or d.cuDeviceGetCount(&count) != 0 or count < 1) return error.NoCard;
-        try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, 0));
+        try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, @intCast(place)));
         try c.check("cuDeviceGetName", d.cuDeviceGetName(&c.name_room, c.name_room.len, c.device));
-        c.name = std.mem.sliceTo(&c.name_room, 0);
         var major: c_int = 0;
         try c.check("cuDeviceGetAttribute", d.cuDeviceGetAttribute(&major, attribute_major, c.device));
         // The first with tensor cores for bf16.
@@ -68,7 +58,19 @@ pub const Card = struct {
         _ = d.cuDevicePrimaryCtxSetFlags_v2(c.device, blocking_sync);
         try c.check("cuDevicePrimaryCtxRetain", d.cuDevicePrimaryCtxRetain(&c.context, c.device));
         errdefer c.close();
-        try c.check("cuCtxSetCurrent", d.cuCtxSetCurrent(c.context));
+        try c.here();
+    }
+    pub fn label(c: *const Card) []const u8 {
+        return std.mem.sliceTo(&c.name_room, 0);
+    }
+    /// What this thread asks for next is for this card.
+    fn here(c: *Card) Error!void {
+        try c.check("cuCtxSetCurrent", c.driver.cuCtxSetCurrent(c.context));
+    }
+    /// The kernels.
+    pub fn prepare(c: *Card) Error!void {
+        const d = &c.driver;
+        try c.here();
         c.log[0] = 0;
         const options = [_]c_int{ jit_error_log, jit_error_log_bytes };
         const values = [_]?*anyopaque{ &c.log, @ptrFromInt(c.log.len) };
@@ -78,12 +80,20 @@ pub const Card = struct {
     }
     pub fn close(c: *Card) void {
         if (c.context == null) return;
-        if (c.memory != 0) _ = c.driver.cuMemFree_v2(c.memory);
+        const code = c.code;
+        c.release();
+        c.code = code;
         if (c.module) |m| _ = c.driver.cuModuleUnload(m);
         _ = c.driver.cuDevicePrimaryCtxRelease_v2(c.device);
-        c.memory = 0;
         c.module = null;
         c.context = null;
+    }
+    /// Gives the memory back; its failure is forgotten.
+    pub fn release(c: *Card) void {
+        _ = c.driver.cuCtxSetCurrent(c.context);
+        if (c.memory != 0) _ = c.driver.cuMemFree_v2(c.memory);
+        c.memory = 0;
+        c.code = 0;
     }
     /// What failed last, for people who look for the reason.
     pub fn trouble(c: *Card) []const u8 {
@@ -96,7 +106,8 @@ pub const Card = struct {
         c.code = code;
         return if (code == out_of_memory) error.CardFull else error.CardFailed;
     }
-    fn free(c: *Card) Error!u64 {
+    pub fn free(c: *Card) Error!u64 {
+        try c.here();
         var left: usize = 0;
         var total: usize = 0;
         try c.check("cuMemGetInfo", c.driver.cuMemGetInfo_v2(&left, &total));
@@ -198,11 +209,15 @@ const Layer = struct {
 
 pub const Part = struct {
     card: Card = .{},
-    /// Null when nothing runs on the card.
+    /// Null until it has its layers.
     m: ?*const model.Model = null,
-    /// The first layer on the card.
+    /// The first of its layers.
     first: usize = 0,
     layers: []Layer = &.{},
+    /// It ends the model and has the output matrix.
+    last: bool = true,
+    /// As `Wish` has it.
+    share: f32 = 0,
     norm: u64 = 0,
     out: Held = .{},
     plan: decoder.Plan = .{ .context = 0 },
@@ -215,8 +230,6 @@ pub const Part = struct {
     /// The largest rank of the adapters and length of what they give.
     rank: usize = 0,
     large: usize = 0,
-    /// Why nothing, or not all, is on the card.
-    why: []const u8 = "",
 
     used: u64 = 0,
     room: u64 = 0,
@@ -265,7 +278,7 @@ pub const Part = struct {
     fn aligned(bytes: u64) u64 {
         return std.mem.alignForward(u64, bytes, 256);
     }
-    fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
+    pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
         const without = decoder.expertsHere(m, p.plan, index);
         var all: u64 = aligned(p.plan.slots * p.shape.slotBytes());
@@ -281,69 +294,47 @@ pub const Part = struct {
         return all;
     }
 
-    /// Takes the card and as many layers as fit into `most` bytes and what is
-    /// free, at most `most_layers`. The weights come with `load`.
-    pub fn open(p: *Part, m: *const model.Model, plan: decoder.Plan, most: u64, most_layers: usize, space: *Storage) error{WorkspaceFull}!void {
+    /// Whether the kernels can run this model.
+    pub fn knows(m: *const model.Model, plan: decoder.Plan) bool {
+        return kept.Shape.of(plan.kind, m.head, m.groups, plan.context).size <= 512 and m.width % 4 == 0 and m.head % 4 == 0;
+    }
+    pub fn begin(p: *Part, m: *const model.Model, plan: decoder.Plan) void {
         p.* = .{};
         p.plan = plan;
         p.lines = decoder.Decoder.linesOf(plan);
         p.batch = @max(@min(plan.batch, batch), p.lines);
         p.shape = .of(plan.kind, m.head, m.groups, plan.context);
-        if (p.shape.size > 512 or m.width % 4 != 0 or m.head % 4 != 0) return p.not("its heads have a length the kernels do not know");
-        p.card.open() catch |err| return p.not(switch (err) {
-            error.NoDriver, error.NoCard => "there is no NVIDIA card",
-            error.TooOld => "the card has no tensor cores for bf16",
-            error.CardFull, error.CardFailed => p.card.trouble(),
-        });
-        const free = p.card.free() catch return p.not(p.card.trouble());
-        p.room = @min(most, free -| spare);
-        while (true) {
-            const layers = p.fit(m, most_layers);
-            if (layers == 0) return p.not("the card has not enough free memory for a single layer");
-            p.card.check("cuMemAlloc", p.card.driver.cuMemAlloc_v2(&p.card.memory, p.used)) catch |err| {
-                if (err != error.CardFull) return p.not(p.card.trouble());
-                // Others took some in the meantime.
-                p.room = p.used / 8 * 7;
-                continue;
-            };
-            p.first = m.layers.len - layers;
-            p.layers = try space.take(Layer, layers);
-            if (p.first > 0 and layers < most_layers) p.why = "the card is too small for all layers";
-            var count: usize = 0;
-            for (m.layers[p.first..]) |*l| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
-                if (@FieldType(Layer, name) == Held) count += @field(l, name).added.len;
-            };
-            p.pairs = try space.take(Pair, count);
-            p.lists = try space.take(u32, 3 * p.batch * p.usedOf(m));
-            p.room = p.used;
-            p.used = 0;
-            p.m = m;
-            return;
-        }
-    }
-    fn not(p: *Part, why: []const u8) void {
-        p.why = why;
-        p.card.close();
-        p.m = null;
-    }
-    /// How many layers fit; `used` becomes the bytes they take in all.
-    fn fit(p: *Part, m: *const model.Model, most: usize) usize {
-        p.rank = 0;
-        p.large = 0;
         for (m.layers) |*l| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) for (@field(l, name).added) |*a| {
                 p.rank = @max(p.rank, kernels.lineOf(a.down.out));
                 p.large = @max(p.large, kernels.lineOf(a.up.out));
             };
         };
-        p.used = p.buffers(m) + bytesOf(&m.out) + aligned(4 * m.width);
-        var n: usize = 0;
-        while (n < @min(most, m.layers.len)) : (n += 1) {
-            const more = p.layerBytes(m, m.layers.len - 1 - n);
-            if (p.used + more > p.room) break;
-            p.used += more;
-        }
-        return if (p.used > p.room) 0 else n;
+    }
+    /// Bytes it takes beside its layers.
+    pub fn fixed(p: *Part, m: *const model.Model) u64 {
+        p.used = 0;
+        return p.buffers(m) + if (p.last) bytesOf(&m.out) + aligned(4 * m.width) else 0;
+    }
+    /// Takes the memory for the layers from `first` to `end`: `used` bytes.
+    pub fn reserve(p: *Part, m: *const model.Model, end: usize) Error!void {
+        p.used = p.fixed(m);
+        for (p.first..end) |i| p.used += p.layerBytes(m, i);
+        try p.card.here();
+        try p.card.check("cuMemAlloc", p.card.driver.cuMemAlloc_v2(&p.card.memory, p.used));
+    }
+    /// Its memory stands: the lists for so many layers.
+    pub fn settle(p: *Part, m: *const model.Model, count: usize, space: *Storage) error{WorkspaceFull}!void {
+        p.layers = try space.take(Layer, count);
+        var pairs: usize = 0;
+        for (m.layers[p.first..][0..count]) |*l| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
+            if (@FieldType(Layer, name) == Held) pairs += @field(l, name).added.len;
+        };
+        p.pairs = try space.take(Pair, pairs);
+        p.lists = try space.take(u32, 3 * p.batch * p.usedOf(m));
+        p.room = p.used;
+        p.used = 0;
+        p.m = m;
     }
     /// How many experts a row goes to on the card.
     fn usedOf(p: *const Part, m: *const model.Model) usize {
@@ -372,7 +363,7 @@ pub const Part = struct {
             .{ &p.up, 4 * n * inner },
             .{ &p.turns, 2 * 4 * n * m.head },
             .{ &p.rows, 8 * n },
-            .{ &p.scores, 4 * p.lines * m.vocabulary },
+            .{ &p.scores, if (p.last) 4 * p.lines * m.vocabulary else 0 },
             .{ &p.normed[0], 4 * p.lines * width },
             .{ &p.normed[1], 2 * n * width },
             .{ &p.mixed[0], 4 * p.lines * wide },
@@ -406,8 +397,8 @@ pub const Part = struct {
     /// Bytes of weights that `load` will bring over.
     pub fn weightBytes(p: *const Part) u64 {
         const m = p.m orelse return 0;
-        var all: u64 = m.out.bytes.len;
-        for (m.layers[p.first..], p.first..) |*l, i| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
+        var all: u64 = if (p.last) m.out.bytes.len else 0;
+        for (m.layers[p.first..][0..p.layers.len], p.first..) |*l, i| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) {
                 if (!(model.ofExperts(name) and decoder.expertsHere(m, p.plan, i))) {
                     const w = &@field(l, name);
@@ -421,14 +412,17 @@ pub const Part = struct {
     /// `progress.more(bytes)` is called as it goes; `room`: `staging` bytes.
     pub fn load(p: *Part, pool: *Pool, room: []u8, progress: anytype) !void {
         const m = p.m.?;
+        try p.card.here();
         p.work = p.buffers(m);
         try p.card.zero(p.card.memory, p.used);
         const ones: [batch]f32 = @splat(1);
         try p.card.put(p.shares + 4 * p.batch * adapter.most, std.mem.sliceAsBytes(ones[0..@min(batch, p.batch)]));
         p.pair_count = 0;
-        p.norm = try p.vector(m.norm);
-        p.out = try p.matrix(&m.out, &.{}, pool, room, progress);
-        for (m.layers[p.first..], p.layers, p.first..) |*from, *to, i| {
+        if (p.last) {
+            p.norm = try p.vector(m.norm);
+            p.out = try p.matrix(&m.out, &.{}, pool, room, progress);
+        }
+        for (m.layers[p.first..][0..p.layers.len], p.layers, p.first..) |*from, *to, i| {
             const without = decoder.expertsHere(m, p.plan, i);
             to.* = .{
                 .q = try p.matrix(&from.q, from.q_bias, pool, room, progress),
@@ -498,21 +492,26 @@ pub const Part = struct {
         }
     };
 
-    /// Bytes of a group's memory, for the disk and back.
+    /// Bytes of a group's memory, for the disk and back; `layer` counts from
+    /// the model's first.
     pub fn take(p: *Part, layer: usize, slot: usize, group: usize, at: usize, to: []u8) Error!void {
+        try p.card.here();
         try p.card.get(to, p.placed(layer, slot, group) + at);
     }
     pub fn put(p: *Part, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) Error!void {
+        try p.card.here();
         try p.card.put(p.placed(layer, slot, group) + at, from);
     }
     fn placed(p: *const Part, layer: usize, slot: usize, group: usize) u64 {
-        return p.layers[layer].memory + slot * p.shape.slotBytes() + group * p.shape.groupBytes();
+        return p.layers[layer - p.first].memory + slot * p.shape.slotBytes() + group * p.shape.groupBytes();
     }
 
     /// Takes what stands in `x` (a row of numbers for each token) through the
     /// layers, with the cosines and sines of `turns`, whose second table
-    /// begins `table_line` rows later. The scores go to `to`. `x` is then free
-    /// for rows on their way to `host`, which has the experts that are not here.
+    /// begins `table_line` rows later. The scores go to `to`, or what the
+    /// layers made of the tokens back to `x` for the next card. Meanwhile `x`
+    /// is free for rows on their way to `host`, which has the experts that are
+    /// not here.
     pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
@@ -528,6 +527,7 @@ pub const Part = struct {
         const neighbours = @intFromBool(m.family.turn == .neighbours);
         const size = p.shape.size;
         const both = 2 * m.groups;
+        try c.here();
         try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
@@ -571,6 +571,7 @@ pub const Part = struct {
             }
             var a = argsOf(.{ p.heads, l.memory, values, p.mixed[how], p.rows }, .{ n, ask.rows[0].place, size, m.heads, m.heads / m.groups, wide, m.head, p.plan.context, kind, sees, both, ask.rows[0].slot }, m.score_scale);
             if (ask.prompt) a.p[4] = 0;
+            a.p[5] = p.plan.block - 1;
             a.f[1] = m.attention_cap;
             try c.team(switch (p.plan.kind) {
                 inline else => |k| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(k)) else @field(kernels.Team, "look_" ++ @tagName(k)),
@@ -595,6 +596,10 @@ pub const Part = struct {
             }
             if (l.after_forward != 0) try c.team(.norm, argsOf(.{ p.fresh, l.after_forward, p.fresh }, .{ m.width, n, 1, width, width, 0 }, m.eps));
             given = p.fresh;
+        }
+        if (!p.last) {
+            try p.join(p.x, given, 0, p.fresh, n, 0);
+            return p.fetch(x, p.x);
         }
         var i: usize = switch (ask.scores) {
             .none => n,
@@ -804,11 +809,12 @@ extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.w
 extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 
 /// Names and types from cuda.h; the versions are what its macros choose.
-const Driver = struct {
+pub const Driver = struct {
     cuInit: *const fn (u32) callconv(.c) c_int,
     cuDeviceGetCount: *const fn (*c_int) callconv(.c) c_int,
     cuDeviceGet: *const fn (*c_int, c_int) callconv(.c) c_int,
     cuDeviceGetName: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
+    cuDeviceGetLuid: *const fn (*[8]u8, *c_uint, c_int) callconv(.c) c_int,
     cuDeviceGetAttribute: *const fn (*c_int, c_int, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRetain: *const fn (*?*anyopaque, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRelease_v2: *const fn (c_int) callconv(.c) c_int,
@@ -825,4 +831,33 @@ const Driver = struct {
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
+
+    pub fn load() ?Driver {
+        if (builtin.os.tag != .windows) return null;
+        const system_folder_only = 0x800;
+        const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return null;
+        var d: Driver = undefined;
+        inline for (@typeInfo(Driver).@"struct".field_names) |name| @field(d, name) = @ptrCast(GetProcAddress(library, name) orelse return null);
+        return d;
+    }
+    pub fn devices(d: *const Driver) usize {
+        var count: c_int = 0;
+        if (d.cuInit(0) != 0 or d.cuDeviceGetCount(&count) != 0 or count < 1) return 0;
+        return @intCast(count);
+    }
+    /// The place of a card in the driver's list of `count`.
+    pub fn find(d: *const Driver, name: Name, count: usize) ?usize {
+        const wanted = switch (name) {
+            .index => |i| return if (i < count) i else null,
+            .luid => |x| x,
+        };
+        for (0..count) |i| {
+            var device: c_int = 0;
+            var bytes: [8]u8 = undefined;
+            var nodes: c_uint = 0;
+            if (d.cuDeviceGet(&device, @intCast(i)) == 0 and d.cuDeviceGetLuid(&bytes, &nodes, device) == 0 and std.mem.readInt(u64, &bytes, .little) == wanted) return i;
+        }
+        return null;
+    }
+    const Name = @import("cards.sig").Wish.Name;
 };

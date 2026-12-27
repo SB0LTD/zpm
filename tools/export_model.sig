@@ -5,6 +5,7 @@
 //!   {"ev":"progress","phase":"exporting","stage":"blk.3.attn_q.weight","file":1,"files":2,"done":123,"total":456}
 //!   {"ev":"note","text":"..."}
 //!   {"ev":"file","path":"...","bytes":123,"planned":false}
+//!   {"ev":"experts","all":32,"used":8}      the source is a GGUF made of experts
 //!   {"ev":"done","ms":1234}
 //!   {"ev":"error","code":"NotEnoughSpace","message":"...","about":"..."}
 //!   {"ev":"cancelled"}
@@ -35,6 +36,9 @@ const usage =
     \\  --memory-mb N      working memory (default 1024)
     \\  --no-mtp           leave out the extra prediction layers
     \\  --requantize       allow new types from already quantized weights
+    \\  --leave-out N      of a GGUF made of experts: N of 100 experts of each layer
+    \\                     go; the file is NAME.gguf and keeps its types
+    \\  --experts FILE     which ones: what expert_check wrote (not for --plan)
     \\  --replace          overwrite existing outputs
     \\  --fresh            do not go on with a half-written file
     \\  --no-verify        skip reading the result back
@@ -112,6 +116,15 @@ const App = struct {
         w.int(@intCast(bytes));
         w.key("planned");
         w.boolean(planned);
+        a.send(&w);
+    }
+    fn experts(raw: *anyopaque, all: u32, used: u32) void {
+        const a: *App = @ptrCast(@alignCast(raw));
+        var w = a.start("experts");
+        w.key("all");
+        w.int(all);
+        w.key("used");
+        w.int(used);
         a.send(&w);
     }
     fn stop(raw: *anyopaque) bool {
@@ -218,6 +231,10 @@ fn run(init: std.process.Init) !u8 {
             o.adapter = value;
         } else if (std.mem.eql(u8, arg, "--imatrix")) {
             o.importance = value;
+        } else if (std.mem.eql(u8, arg, "--leave-out")) {
+            o.leave_out = number(value) orelse return wrong("This is not a number.", value);
+        } else if (std.mem.eql(u8, arg, "--experts")) {
+            o.expert_report = value;
         } else if (std.mem.eql(u8, arg, "--method")) {
             const names = [_]struct { []const u8, job.Method }{ .{ "gguf", .gguf }, .{ "merged", .merged }, .{ "adapter-gguf", .adapter_gguf }, .{ "adapter", .adapter } };
             o.method = for (names) |m| {
@@ -258,7 +275,7 @@ fn run(init: std.process.Init) !u8 {
     defer region.close();
     const began = app.host.nowNs();
     var space = model_export.Storage.init(region.bytes);
-    var j = job.Job.init(o, &space, .{ .context = &app, .report = &App.report, .note = &App.note, .output = &App.output, .stop = &App.stop });
+    var j = job.Job.init(o, &space, .{ .context = &app, .report = &App.report, .note = &App.note, .output = &App.output, .stop = &App.stop, .experts = &App.experts });
     j.run() catch |err| {
         if (err == error.Cancelled) {
             var w = app.start("cancelled");

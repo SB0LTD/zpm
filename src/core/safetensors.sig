@@ -20,9 +20,12 @@ pub const Dtype = enum {
     i64,
     u64,
     boolean,
+    /// Eight bits with four, or five, for the exponent.
+    f8_e4m3,
+    f8_e5m2,
     pub fn bytes(self: Dtype) usize {
         return switch (self) {
-            .boolean, .i8, .u8 => 1,
+            .boolean, .i8, .u8, .f8_e4m3, .f8_e5m2 => 1,
             .bf16, .f16, .i16, .u16 => 2,
             .f32, .i32, .u32 => 4,
             .f64, .i64, .u64 => 8,
@@ -282,7 +285,7 @@ const Parser = struct {
                 1 => {
                     const dtype_name = try self.string(false);
                     info.dtype = dtype: {
-                        inline for (.{ .{ "BF16", Dtype.bf16 }, .{ "F16", Dtype.f16 }, .{ "F32", Dtype.f32 }, .{ "F64", Dtype.f64 }, .{ "I8", Dtype.i8 }, .{ "U8", Dtype.u8 }, .{ "I16", Dtype.i16 }, .{ "U16", Dtype.u16 }, .{ "I32", Dtype.i32 }, .{ "U32", Dtype.u32 }, .{ "I64", Dtype.i64 }, .{ "U64", Dtype.u64 }, .{ "BOOL", Dtype.boolean } }) |pair| {
+                        inline for (.{ .{ "BF16", Dtype.bf16 }, .{ "F16", Dtype.f16 }, .{ "F32", Dtype.f32 }, .{ "F64", Dtype.f64 }, .{ "I8", Dtype.i8 }, .{ "U8", Dtype.u8 }, .{ "I16", Dtype.i16 }, .{ "U16", Dtype.u16 }, .{ "I32", Dtype.i32 }, .{ "U32", Dtype.u32 }, .{ "I64", Dtype.i64 }, .{ "U64", Dtype.u64 }, .{ "BOOL", Dtype.boolean }, .{ "F8_E4M3", Dtype.f8_e4m3 }, .{ "F8_E5M2", Dtype.f8_e5m2 } }) |pair| {
                             if (eql(dtype_name, pair[0])) break :dtype pair[1];
                         }
                         return error.UnsupportedDtype;

@@ -41,6 +41,7 @@
 //!                                          same picture has the same ones.
 //!                                          `first`: a new request begins
 //!            sees() bool                   with loadPicture: whether it can
+//!            describe(*Ready) void         optional: more about the load
 //!            hears() bool                  optional: whether messages may have
 //!                                          recordings; `asked` takes them in
 //!            holdsForms() bool             optional: whether answers and tool
@@ -187,14 +188,16 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
 
         /// Serve until quit or the end of input.
         pub fn run(self: *Self) !void {
-            try self.emit(.{ .ready = .{
+            var ready: protocol.Ready = .{
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
                 .checkpoints = @intCast(self.mark_room),
                 .checkpoint_mb = if (@hasDecl(Backend, "markBytes")) @intCast(self.backend.markBytes() >> 20) else 0,
                 .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
-            } });
+            };
+            if (@hasDecl(Backend, "describe")) self.backend.describe(&ready);
+            try self.emit(.{ .ready = ready });
             while (!self.ended) {
                 while (self.lines.next()) |item| {
                     try self.handle(item);

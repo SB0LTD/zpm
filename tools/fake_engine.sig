@@ -5,7 +5,7 @@
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
-//!               [--checkpoints N] [--hearing 0|1]
+//!               [--checkpoints N] [--hearing 0|1] [--cards N]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -17,6 +17,8 @@
 //!   /long N         N tokens of text
 //!   /think N        with thinking on, N tokens of it before the answer
 //!   /say TEXT       TEXT as the model's raw output, markers included
+//!   /blocks TEXT    the same, as a diffusion model that fills in some words
+//!                   at a time over 4 steps
 //!   /tool           a call of the first tool offered; as Qwen3.5 writes it,
 //!                   or with --calls json as decoder_engine hands on those of
 //!                   every other family
@@ -42,6 +44,9 @@
 //! engine does, it refuses a form with "format" or "uniqueItems" in it, and
 //! tools whose own forms have them. --forms 0 plays an engine that knows no
 //! forms, --forms 2 one that can not keep to those of the tools.
+//!
+//! --cards N plays an engine that has put a model of 32 layers on so many
+//! graphics cards (up to 2) and says so.
 //!
 //! --checkpoints N saves so many states, as an engine whose model can not cut
 //! back what it has read; N is 0 without it, and then an edited message makes
@@ -142,12 +147,21 @@ pub const Backend = struct {
     /// Saved states: how much was read then, and a hash of it.
     saved: [256]struct { len: usize, key: u64 } = undefined,
     saved_room: usize = 0,
+    /// On how many graphics cards it says it is.
+    cards: usize = 0,
     /// For tests: slots from here on have no memory.
     saved_memory: usize = 256,
     returns: usize = 0,
+    /// Of the request at work.
+    id: u64 = 0,
+    /// Where in the script the text of /blocks begins.
+    blocks_from: ?usize = null,
     pub const mark_step = 4;
 
     const im_end = 257;
+    /// Bytes of a block, and the steps that fill it.
+    const block_size = 40;
+    const block_steps = 4;
     const Seen = struct { key: u64 = 0, png: bool = false, width: u32 = 0, height: u32 = 0 };
 
     pub fn sees(self: *const Backend) bool {
@@ -188,6 +202,7 @@ pub const Backend = struct {
         return self.forms != 0;
     }
     pub fn asked(self: *Backend, request: *const protocol.Generate) ?[]const u8 {
+        self.id = request.id;
         self.form_len = 0;
         self.tool_forms = false;
         if (self.hears()) if (self.hear(request)) |why| return why;
@@ -250,6 +265,19 @@ pub const Backend = struct {
         self.resets += 1;
     }
 
+    pub fn describe(self: *const Backend, ready: *protocol.Ready) void {
+        if (self.cards == 0) return;
+        ready.layers = 32;
+        ready.card_layers = 32;
+        const all = [_]protocol.Ready.OneCard{ .{ .name = "Best graphics card", .layers = 22, .mb = .{ .weights = 2200, .cache = 220, .work = 100 } }, .{ .name = "Test graphics card", .layers = 10, .mb = .{ .weights = 1000, .cache = 100, .work = 110 } } };
+        for (all[0..@min(self.cards, all.len)]) |x| {
+            ready.card_mb.weights += x.mb.weights;
+            ready.card_mb.cache += x.mb.cache;
+            ready.card_mb.work += x.mb.work;
+            if (self.cards > 1) _ = ready.cards.add(x);
+        }
+        ready.card = all[0].name;
+    }
     pub fn marks(self: *const Backend) usize {
         return self.saved_room;
     }
@@ -322,6 +350,7 @@ pub const Backend = struct {
     }
 
     fn next(self: *Backend) !u32 {
+        if (self.blocks_from) |from| if (self.at >= from and self.at < self.script_len and (self.at - from) % block_size == 0) try self.showBlock();
         defer self.at += 1;
         self.last = token: {
             if (self.at < self.script_len) {
@@ -344,6 +373,30 @@ pub const Backend = struct {
         return self.last;
     }
 
+    /// Plays the steps in which a diffusion model fills in the next words.
+    fn showBlock(self: *Backend) !void {
+        const host = self.host orelse return;
+        const words = self.script[self.at..@min(self.script_len, self.at + block_size)];
+        for (1..block_steps + 1) |step| {
+            var shown: [4 * block_size]u8 = undefined;
+            var n: usize = 0;
+            var it = std.mem.splitScalar(u8, words, ' ');
+            var k: usize = 0;
+            while (it.next()) |word| : (k += 1) {
+                const part = if (k * 3 % block_steps < step) word else "\u{b7}";
+                if (k > 0) {
+                    shown[n] = ' ';
+                    n += 1;
+                }
+                @memcpy(shown[n..][0..part.len], part);
+                n += part.len;
+            }
+            var room: [1024]u8 = undefined;
+            try host.write(try protocol.writeEvent(&room, .{ .block = .{ .id = self.id, .channel = .text, .text = shown[0..n], .step = @intCast(step), .steps = block_steps } }));
+            host.sleepMs(10 * self.token_ms);
+        }
+    }
+
     /// Choose the answer to what was read.
     fn write(self: *Backend) void {
         self.at = 0;
@@ -351,6 +404,7 @@ pub const Backend = struct {
         self.long = 0;
         self.plain = self.script.len;
         self.end = .stop;
+        self.blocks_from = null;
         const seen = self.history[0..self.len];
         const open = "\xf8user\n";
         const thinking = std.mem.endsWith(u8, seen, "\xfa") or std.mem.endsWith(u8, seen, "\xfa\n");
@@ -385,6 +439,9 @@ pub const Backend = struct {
         if (std.mem.startsWith(u8, message, "/long")) {
             self.long = self.script_len + count;
         } else if (std.mem.startsWith(u8, message, "/say ")) {
+            self.say(argument);
+        } else if (std.mem.startsWith(u8, message, "/blocks ")) {
+            self.blocks_from = self.script_len;
             self.say(argument);
         } else if (std.mem.eql(u8, message, "Where is which text in this picture?")) {
             // Two signs, in thousandths of the picture: left, top, right, bottom.
@@ -623,7 +680,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--hearing", @"--cards", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -637,6 +694,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--calls" => backend.json_calls = if (std.mem.eql(u8, value, "json")) true else if (std.mem.eql(u8, value, "tags")) false else wrong("--calls takes tags or json"),
             .@"--checkpoints" => backend.saved_room = number orelse wrong("--checkpoints takes a number"),
             .@"--hearing" => options.hearing = (number orelse wrong("--hearing takes 0 or 1")) != 0,
+            .@"--cards" => backend.cards = number orelse wrong("--cards takes a number"),
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),

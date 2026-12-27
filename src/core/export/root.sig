@@ -7,6 +7,7 @@ pub const gguf = @import("gguf_header.sig");
 pub const lora = @import("lora.sig");
 pub const catalog = @import("catalog.sig");
 pub const disk = @import("disk.sig");
+pub const experts = @import("experts.sig");
 pub const Storage = @import("storage.sig").Storage;
 pub const partial_file = @import("partial_file.sig");
 
@@ -18,6 +19,7 @@ test {
     _ = lora;
     _ = catalog;
     _ = disk;
+    _ = experts;
     _ = @import("convert.sig");
     _ = @import("imatrix.sig");
     _ = @import("json_view.sig");

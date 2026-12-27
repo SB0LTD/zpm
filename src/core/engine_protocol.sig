@@ -2,7 +2,7 @@
 //! that runs in its own process. One UTF-8 object per line, at most 1 MiB.
 //!
 //! App to engine: generate, cancel, quit. Engine to app: loading, ready,
-//! prefill, delta, done, error. Both directions are encoded and decoded
+//! prefill, delta, block, done, error. Both directions are encoded and decoded
 //! here, over caller-owned storage. Every line is untrusted: it is checked
 //! as strict JSON before a field is read, and nothing is ever cut short in
 //! silence. Unknown fields are ignored.
@@ -25,6 +25,7 @@ pub const max_sounds = 32;
 pub const max_adapters = 8;
 /// Things an engine may have to say about how a load went.
 pub const max_notes = 16;
+pub const max_cards = 8;
 const max_depth = 64;
 
 // ── Requests ────────────────────────────────────────────────────────────────
@@ -593,6 +594,9 @@ pub const Ready = struct {
     batch: u32 = 0,
     /// And between two tokens of answers that are written meanwhile.
     shared_batch: u32 = 0,
+    /// Tokens written at once by a model that fills in blocks; 0: one after
+    /// the other.
+    block: u32 = 0,
     /// States of a conversation that can be saved to go back to, for a model
     /// whose memory can not be cut back, and megabytes of system memory for
     /// each, taken as they are saved.
@@ -603,6 +607,9 @@ pub const Ready = struct {
     /// What a model that was not a GGUF was rounded to, as Q4_K_M.
     rounded: []const u8 = "",
     card_mb: CardMb = .{},
+    /// When there is more than one card: what each has, in the order of the
+    /// layers. The numbers above are their sum.
+    cards: List(OneCard, max_cards) = .{},
     /// Guesses at the next tokens: from the conversation, how many at once,
     /// and by which model.
     look_up: bool = false,
@@ -613,6 +620,7 @@ pub const Ready = struct {
     notes: List(Note, max_notes) = .{},
 
     pub const CardMb = struct { weights: u32 = 0, cache: u32 = 0, work: u32 = 0 };
+    pub const OneCard = struct { name: []const u8 = "", layers: u32 = 0, mb: CardMb = .{} };
     pub const Draft = struct { name: []const u8 = "", layers: u32 = 0, card_layers: u32 = 0, card_mb: u32 = 0, cache_type: []const u8 = "" };
     pub const Adapter = struct { name: []const u8 = "", strength: f32 = 0 };
     /// `value` is a number or a name, by its `code`; `reason` is for people.
@@ -644,6 +652,11 @@ pub const Ready = struct {
 /// last turn included; `dropped` counts messages left out.
 pub const Prefill = struct { id: u64, done: u32, total: u32, reused: u32, dropped: u32 = 0 };
 pub const Delta = struct { id: u64, channel: Channel, text: []const u8 };
+/// What a model that fills in blocks of words has of the block that it is at,
+/// after what came as deltas: it takes the place of the last one, may still
+/// change, and has a dot for each word that is not there yet. `step` counts
+/// the rounds over this block, of which there are at most `steps`.
+pub const Block = struct { id: u64, channel: Channel, text: []const u8, step: u32, steps: u32 };
 pub const Done = struct {
     id: u64,
     reason: Reason,
@@ -660,7 +673,7 @@ pub const Done = struct {
 };
 /// `id` null: not about one request.
 pub const Failure = struct { id: ?u64, code: []const u8, message: []const u8 };
-pub const Event = union(enum) { loading: f32, ready: Ready, prefill: Prefill, delta: Delta, done: Done, failed: Failure };
+pub const Event = union(enum) { loading: f32, ready: Ready, prefill: Prefill, delta: Delta, block: Block, done: Done, failed: Failure };
 
 /// The codes the engines here send. An app must accept others.
 pub const code = struct {
@@ -735,6 +748,14 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             w.field("channel", @tagName(delta.channel));
             try putText(&w, "text", delta.text);
         },
+        .block => |block| {
+            w.field("ev", "block");
+            number(&w, "id", block.id);
+            w.field("channel", @tagName(block.channel));
+            try putText(&w, "text", block.text);
+            number(&w, "step", block.step);
+            number(&w, "steps", block.steps);
+        },
         .done => |done| {
             w.field("ev", "done");
             number(&w, "id", done.id);
@@ -795,7 +816,7 @@ pub fn decodeTemplate(line: []const u8, store: []u8) EventError!Template {
 
 /// What an engine says about its load beyond the first protocol.
 fn writeLoad(w: *json.Writer, ready: *const Ready) error{BadText}!void {
-    inline for (.{ "model_context", "layers", "batch", "shared_batch", "guesses", "checkpoints", "checkpoint_mb" }) |name| {
+    inline for (.{ "model_context", "layers", "batch", "shared_batch", "block", "guesses", "checkpoints", "checkpoint_mb" }) |name| {
         if (@field(ready, name) != 0) number(w, name, @field(ready, name));
     }
     inline for (.{ "card", "cache_type", "load", "rounded" }) |name| {
@@ -809,6 +830,20 @@ fn writeLoad(w: *json.Writer, ready: *const Ready) error{BadText}!void {
         number(w, "cache", ready.card_mb.cache);
         number(w, "work", ready.card_mb.work);
         w.endObject();
+    }
+    if (ready.cards.len != 0) {
+        w.key("cards");
+        w.beginArray();
+        for (ready.cards.items()) |*card| {
+            w.beginObject();
+            try putText(w, "name", card.name);
+            number(w, "layers", card.layers);
+            number(w, "weights", card.mb.weights);
+            number(w, "cache", card.mb.cache);
+            number(w, "work", card.mb.work);
+            w.endObject();
+        }
+        w.endArray();
     }
     if (ready.look_up) {
         w.key("look_up");
@@ -859,7 +894,7 @@ pub const EventError = error{ Malformed, MissingField, BadField, UnknownEvent, L
 pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
     if (line.len > max_line) return error.LineTooLong;
     if (!validObject(line)) return error.Malformed;
-    const Kind = enum { loading, ready, prefill, delta, done, @"error" };
+    const Kind = enum { loading, ready, prefill, delta, block, done, @"error" };
     const kind = kind: {
         const fields: Fields = .{ .line = line };
         const token = fields.find("ev") orelse return error.MissingField;
@@ -886,6 +921,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .cache_type = try fields.stringOr("cache_type"),
             .batch = try fields.countOr(u32, "batch", 0),
             .shared_batch = try fields.countOr(u32, "shared_batch", 0),
+            .block = try fields.countOr(u32, "block", 0),
             .checkpoints = try fields.countOr(u32, "checkpoints", 0),
             .checkpoint_mb = try fields.countOr(u32, "checkpoint_mb", 0),
             .load = try fields.stringOr("load"),
@@ -895,6 +931,16 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .card_mb = card_mb: {
                 const part = try fields.object("card_mb") orelse break :card_mb .{};
                 break :card_mb .{ .weights = try part.countOr(u32, "weights", 0), .cache = try part.countOr(u32, "cache", 0), .work = try part.countOr(u32, "work", 0) };
+            },
+            .cards = cards: {
+                var out: @FieldType(Ready, "cards") = .{};
+                var list = try fields.array("cards") orelse break :cards out;
+                while (try fields.nextObject(&list)) |raw| {
+                    var part = fields.within(raw);
+                    if (!out.add(.{ .name = try part.string("name"), .layers = try part.countOr(u32, "layers", 0), .mb = .{ .weights = try part.countOr(u32, "weights", 0), .cache = try part.countOr(u32, "cache", 0), .work = try part.countOr(u32, "work", 0) } })) return error.BadField;
+                    fields.used += part.used;
+                }
+                break :cards out;
             },
             .draft = draft: {
                 var part = try fields.object("draft") orelse break :draft null;
@@ -961,6 +1007,13 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             .id = try fields.count(u64, "id"),
             .channel = std.meta.stringToEnum(Channel, try fields.string("channel")) orelse return error.BadField,
             .text = try fields.string("text"),
+        } },
+        .block => .{ .block = .{
+            .id = try fields.count(u64, "id"),
+            .channel = std.meta.stringToEnum(Channel, try fields.string("channel")) orelse return error.BadField,
+            .text = try fields.string("text"),
+            .step = try fields.count(u32, "step"),
+            .steps = try fields.count(u32, "steps"),
         } },
         .done => .{ .done = .{
             .id = try fields.count(u64, "id"),

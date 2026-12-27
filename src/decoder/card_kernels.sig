@@ -862,7 +862,8 @@ pub const teams = struct {
 
     /// For one or a few queries, each of any slot: a block makes 128 numbers
     /// of one query of one head, and each thread goes along its own keys.
-    /// p4: slot and place of each query.
+    /// p4: slot and place of each query. p5: places of a block, less one; a
+    /// query sees to the end of its block.
     fn Look(comptime kind: Kept) type {
         return struct {
             const part = 128;
@@ -886,8 +887,9 @@ pub const teams = struct {
                 var most: f32 = -3.0e38;
                 var sum: f32 = 0;
                 const place = at(u32, a.p[4] + 8 * @as(u64, query))[1];
+                const end = (place | @as(u32, @truncate(a.p[5]))) + 1;
                 var key = place + 1 - @min(place + 1, a.n[9]) + t;
-                while (key <= place) : (key += threads) {
+                while (key < end) : (key += threads) {
                     var score: f32 = 0;
                     // Whole rows are asked for before they are needed.
                     const pieces = part / 32;
@@ -955,7 +957,7 @@ pub const teams = struct {
     /// For many queries, on the tensor cores: a block makes 128 numbers of 64
     /// queries of one head and goes along the keys, 32 at a time. The
     /// shares are never written down. All are of one slot: n1 is the place of
-    /// the first and n11 the slot.
+    /// the first and n11 the slot; p5 as in `Look`.
     fn Attend(comptime kind: Kept) type {
         return struct {
             const queries = 64;
@@ -997,7 +999,8 @@ pub const teams = struct {
                 const rows = @min(queries, a.n[0] - query);
                 const kept = @as(u64, a.n[11] * a.n[10] + head / a.n[4]) * Cell(kind).whole(size, a.n[7]);
                 const q_from = a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size;
-                const seen = a.n[1] + query + rows;
+                const within: u32 = @truncate(a.p[5]);
+                const seen = ((a.n[1] + query + rows - 1) | within) + 1;
 
                 var out: [16][4]f32 = @splat(@splat(0));
                 // For the two queries a thread knows of.
@@ -1037,7 +1040,7 @@ pub const teams = struct {
                         const h = Hold.c(t % 32, i);
                         const column = key + n * 8 + h[1];
                         const place = a.n[1] + query + t / 32 * 16 + h[0];
-                        c[n][i] = if (column <= place and column < seen and place - column < a.n[9]) capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
+                        c[n][i] = if (column <= place | within and column < seen and place < column + a.n[9]) capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
                         m[i >> 1] = @max(m[i >> 1], c[n][i]);
                     };
                     var by: [2]f32 = undefined;

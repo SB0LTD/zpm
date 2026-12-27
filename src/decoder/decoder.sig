@@ -8,6 +8,7 @@ const Pool = @import("task_pool").Pool;
 const rows = @import("rows.sig");
 const model = @import("model.sig");
 const card = @import("card.sig");
+const Cards = @import("cards.sig").Cards;
 const kept = @import("kept.sig");
 const adapter = @import("adapter.sig");
 const Model = model.Model;
@@ -32,6 +33,9 @@ pub const Plan = struct {
     /// The experts of this many of the first layers stay with the processor,
     /// also when the rest of the layer is on the card.
     experts_here: usize = 0,
+    /// Tokens of a block, a power of two up to `blocks.most`: a token sees all
+    /// of its block and what is before it. 1: it sees none after itself.
+    block: usize = 1,
 };
 /// Whether a layer that may be on the card has its experts here.
 pub fn expertsHere(m: *const Model, plan: Plan, layer: usize) bool {
@@ -67,7 +71,7 @@ pub const Ask = struct {
 pub const Decoder = struct {
     m: *const Model,
     engine: rows.Engine,
-    card: *card.Part,
+    card: *Cards,
     /// Tokens read at once, and layers on the processor.
     batch: usize,
     own: usize,
@@ -77,6 +81,8 @@ pub const Decoder = struct {
     memory: []align(2) u8,
     /// For each slot.
     strengths: []Strengths,
+    /// Told what each expert gave, of the layers whose experts are here.
+    watched: ?*@import("experts.sig").Scores = null,
     /// What the first matrix of an adapter gives, and the second.
     small: []f32,
     large: []f32,
@@ -104,7 +110,7 @@ pub const Decoder = struct {
     logits: []f32,
 
     /// `p`: open already.
-    pub fn bytesFor(m: *const Model, p: *const card.Part, plan: Plan, threads: usize) usize {
+    pub fn bytesFor(m: *const Model, p: *const Cards, plan: Plan, threads: usize) usize {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
@@ -126,21 +132,21 @@ pub const Decoder = struct {
         };
         return .{ rank, out };
     }
-    fn batchOf(p: *const card.Part, plan: Plan) usize {
+    fn batchOf(p: *const Cards, plan: Plan) usize {
         return @max(@min(plan.batch, if (p.m != null) @as(usize, card.batch) else batch), linesOf(plan));
     }
     /// How many tokens may be read other than as a prompt.
     pub fn linesOf(plan: Plan) usize {
-        return @max(plan.slots * (1 + plan.ahead), 4);
+        return @max(@max(plan.slots * (1 + plan.ahead), 4), plan.block);
     }
-    fn ownOf(m: *const Model, p: *const card.Part) usize {
+    fn ownOf(m: *const Model, p: *const Cards) usize {
         return if (p.m != null) p.first else m.layers.len;
     }
     fn scoreRoom(context: usize) usize {
         return std.mem.alignForward(usize, context, 8) + 16;
     }
 
-    pub fn open(d: *Decoder, m: *const Model, p: *card.Part, pool: *Pool, plan: Plan, space: *Storage) error{WorkspaceFull}!void {
+    pub fn open(d: *Decoder, m: *const Model, p: *Cards, pool: *Pool, plan: Plan, space: *Storage) error{WorkspaceFull}!void {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
@@ -192,6 +198,8 @@ pub const Decoder = struct {
         const half = m.turns[0].len;
         const line = @max(d.batch, linesOf(d.plan));
         std.debug.assert(n > 0 and n == ask.rows.len and n <= if (ask.prompt) d.batch else linesOf(d.plan));
+        // Whole blocks: what they see is all there.
+        std.debug.assert(n % d.plan.block == 0 and ask.rows[0].place % d.plan.block == 0);
         if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
         for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
             const a = @as(f64, @floatFromInt(row.place)) * speed;
@@ -250,11 +258,11 @@ pub const Decoder = struct {
     }
     /// Bytes of a group's memory of any layer, keys counted before values.
     pub fn take(d: *Decoder, layer: usize, slot: usize, group: usize, at: usize, to: []u8) card.Error!void {
-        if (layer >= d.own) return d.card.take(layer - d.own, slot, group, at, to);
+        if (layer >= d.own) return d.card.take(layer, slot, group, at, to);
         @memcpy(to, d.remembered(layer, slot, group).bytes[at..][0..to.len]);
     }
     pub fn put(d: *Decoder, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) card.Error!void {
-        if (layer >= d.own) return d.card.put(layer - d.own, slot, group, at, from);
+        if (layer >= d.own) return d.card.put(layer, slot, group, at, from);
         @memcpy(d.remembered(layer, slot, group).bytes[at..][0..from.len], from);
     }
 
@@ -307,6 +315,7 @@ pub const Decoder = struct {
             const bend: Bend = .{ .d = d, .inner = inner };
             for (0..n) |i| bend.run(i);
             d.engine.product(&l.down.some(e * width, width), n, d.gate, &.{}, d.gathered);
+            if (d.watched) |to| for (list[0..n], 0..) |i, k| to.add(layer, e, shares[i * m.experts + e], d.gathered[k * width ..][0..width]);
             for (list[0..n], 0..) |i, k| matrix.add(all[i * width ..][0..width], d.gathered[k * width ..][0..width], shares[i * m.experts + e]);
         }
         if (l.shared_router.out > 0) {
@@ -465,11 +474,12 @@ pub const Decoder = struct {
             defer _ = d.taken.bitReset(room, .release);
             const scores = d.scores[room * scoreRoom(d.plan.context) ..][0..scoreRoom(d.plan.context)];
             for (first..@min(first + step, s.rows.len)) |i| {
-                // The places it sees: all before it, or a window of them.
-                const seen = s.rows[i].place + 1;
+                // The places it sees: all to the end of its block, or a window.
+                const own = s.rows[i].place + 1;
+                const seen = ((own - 1) | @as(u32, @intCast(d.plan.block - 1))) + 1;
                 const keys = d.remembered(a.index, s.rows[i].slot, g);
                 const values = d.remembered(a.index, s.rows[i].slot, m.groups + g);
-                const lost = if (m.near(a.index)) seen -| m.window else 0;
+                const lost = if (m.near(a.index)) own -| m.window else 0;
                 const q = d.q[(i * m.heads + head) * h ..][0..h];
                 for (scores[lost..seen], lost..) |*to, p| to.* = rows.capped(keys.dot(p, q) * m.score_scale, m.attention_cap);
                 _ = matrix.softmax(scores[lost..seen]);
