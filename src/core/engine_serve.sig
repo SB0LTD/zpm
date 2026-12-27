@@ -4,8 +4,10 @@
 //! Between turns the model's state is kept when the new conversation starts
 //! with exactly the tokens it has read. An earlier answer that comes back
 //! unchanged is given as the tokens the model wrote, since writing the same
-//! text out again may cut it differently. Anything else starts over:
-//! recurrent state cannot be cut back.
+//! text out again may cut it differently. Recurrent state cannot be cut back,
+//! so a backend may save it on the way: a conversation that parts from the
+//! old one goes on from the last saved state before that place. Without one
+//! it starts over.
 //!
 //! No I/O and no clock of its own. The parts it is made from:
 //!
@@ -19,6 +21,16 @@
 //!            logits() ![]const f32         after the last token read
 //!            extends(tokens: usize) bool   optional: false when reading so
 //!                                          many more is slower than all
+//!            marks() usize                 optional, with the next two: how
+//!                                          many states can be saved
+//!            mark(slot: usize) !bool       save the state as it is now; false:
+//!                                          there is no memory for this slot
+//!            goBack(slot: usize) !void     take it up again. What was read
+//!                                          before it has not changed since.
+//!            mark_step = 4                 optional: save only after so many
+//!                                          tokens, or twice, thrice as many;
+//!                                          at most 4
+//!            markBytes() usize             optional: of one saved state
 //!            ends_thinking = true          optional: prefill may also continue an
 //!                                          answer, so the server can end the
 //!                                          thinking when its budget is used
@@ -56,7 +68,7 @@ pub const Control = struct {
     call: *const fn (*anyopaque, usize) bool,
 
     /// `done` tokens of `rest` are read. True: stop, and return
-    /// error.Cancelled. The state counts as lost then.
+    /// error.Cancelled. The state counts as lost then, but not the saved ones.
     pub fn stop(self: Control, done: usize) bool {
         return self.call(self.context, done);
     }
@@ -85,6 +97,14 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         const Self = @This();
         const chat = if (@hasDecl(Codec, "chat")) Codec.chat else usual_chat;
         const max_spans = 512;
+        const saves = @hasDecl(Backend, "mark");
+        const mark_step: usize = if (@hasDecl(Backend, "mark_step")) Backend.mark_step else 1;
+        const max_marks = 256;
+        /// Tokens between two saved states: at the last two messages, at
+        /// those before, and where there is no message at all.
+        const apart = .{ .last = 256, .message = 1024, .any = 8192 };
+        /// The state after the first `at` tokens is in the backend's `slot`.
+        const Mark = struct { at: usize, slot: usize };
         const ends_thinking = @hasDecl(Backend, "ends_thinking") and Backend.ends_thinking;
         /// An answer in the prompt, as the model wrote it.
         const Span = struct { start: usize, len: usize, key: u64, thinking: bool };
@@ -108,6 +128,14 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         read: usize,
         /// Whether `read` is the truth about the model's state.
         known: bool,
+        /// Saved states of this conversation, in order, and room for how many.
+        marks: [max_marks]Mark,
+        mark_count: usize,
+        mark_room: usize,
+        /// Where the last was saved, or would have been.
+        marked: usize,
+        /// Begins a message.
+        opening: ?u32,
         next_tokens: [max_context]u32,
         spans: [max_spans]Span,
         span_count: usize,
@@ -137,6 +165,10 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             self.host = host;
             self.info = info;
             self.ends = .{ codec.special("<|im_end|>"), codec.special("<|endoftext|>") };
+            self.opening = codec.special("<|im_start|>");
+            self.mark_count = 0;
+            self.mark_room = if (saves) @min(max_marks, backend.marks()) else 0;
+            self.marked = 0;
             self.closing_len = 0;
             if (ends_thinking) {
                 var sink: chat.TokenSink(Codec, chat.NoOwnTokens) = .{ .codec = codec, .own = .{}, .out = &self.closing, .text = &self.text };
@@ -157,6 +189,8 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .model = self.info.model,
                 .context = @intCast(self.info.context),
                 .load_ms = self.info.load_ms,
+                .checkpoints = @intCast(self.mark_room),
+                .checkpoint_mb = if (@hasDecl(Backend, "markBytes")) @intCast(self.backend.markBytes() >> 20) else 0,
                 .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms() },
             } });
             while (!self.ended) {
@@ -237,8 +271,106 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             self.known = false;
             self.read = 0;
             self.span_count = 0;
+            self.mark_count = 0;
+            self.marked = 0;
             try self.backend.reset();
             self.known = true;
+        }
+
+        // ── Saved states ──
+
+        /// Takes up the last state saved within the first `most` tokens.
+        fn goBack(self: *Self, most: usize) !bool {
+            if (saves) {
+                var n = self.mark_count;
+                while (n > 0 and self.marks[n - 1].at > most) n -= 1;
+                if (n == 0) return false;
+                const to = self.marks[n - 1];
+                self.known = false;
+                try self.backend.goBack(to.slot);
+                self.known = true;
+                self.read = to.at;
+                self.marked = to.at;
+                self.mark_count = n;
+                return true;
+            } else return false;
+        }
+
+        /// After a stop in the middle of reading.
+        fn recover(self: *Self) !void {
+            if (!try self.goBack(self.read)) try self.startOver();
+        }
+
+        fn save(self: *Self) !void {
+            self.marked = self.read;
+            if (saves) while (self.mark_room > 0) {
+                if (self.mark_count == self.mark_room) self.dropMark();
+                const slot = for (0..self.mark_room) |one| {
+                    for (self.marks[0..self.mark_count]) |mark| {
+                        if (mark.slot == one) break;
+                    } else break one;
+                } else unreachable;
+                if (try self.backend.mark(slot)) {
+                    self.marks[self.mark_count] = .{ .at = self.read, .slot = slot };
+                    self.mark_count += 1;
+                    return;
+                }
+                // Slots are taken in order, so those before this one have
+                // their memory: only they are used from now on.
+                self.mark_room = slot;
+            };
+        }
+
+        /// Forgets the one that stands closest between its neighbours; the
+        /// newest stays.
+        fn dropMark(self: *Self) void {
+            const all = self.marks[0..self.mark_count];
+            var best: usize = 0;
+            var least: usize = std.math.maxInt(usize);
+            for (0..all.len -| 1) |i| {
+                const gap = all[i + 1].at - if (i == 0) 0 else all[i - 1].at;
+                if (gap < least) {
+                    least = gap;
+                    best = i;
+                }
+            }
+            std.mem.copyForwards(Mark, all[best .. all.len - 1], all[best + 1 ..]);
+            self.mark_count -= 1;
+        }
+
+        /// Where to stop reading the prompt: at a place to save the state, or
+        /// at its end. An edited message and a new try at an answer part from
+        /// what was read where a message begins.
+        fn nextStop(self: *const Self, count: usize) usize {
+            if (self.mark_room == 0) return count;
+            const up = struct {
+                fn f(at: usize) usize {
+                    return (at + mark_step - 1) / mark_step * mark_step;
+                }
+            }.f;
+            const tokens = self.tokens[0..count];
+            var last = count;
+            var seen: usize = 0;
+            var i = count;
+            while (i > self.read and seen < 2) {
+                i -= 1;
+                if (tokens[i] == self.opening) {
+                    last = i;
+                    seen += 1;
+                }
+            }
+            const words = self.codec.size();
+            const far = up(@max(self.read, self.marked + apart.any));
+            for (tokens[self.read..], self.read..) |token, at| {
+                // Not in the middle of a picture.
+                if (at >= far and at % mark_step == 0 and (token < words or tokens[at - 1] < words)) return at;
+                if (token != self.opening) continue;
+                // The tokens of <|im_start|>, the role and the line's end are
+                // the same for every message of that role.
+                const place = if (at - self.read < 8) up(self.read) else (at + 3) / mark_step * mark_step;
+                if (place < count and place >= self.marked + @as(usize, if (at >= last) apart.last else apart.message)) return place;
+            }
+            return count;
         }
 
         fn writeAnswer(self: *Self, request: protocol.Generate) !void {
@@ -264,9 +396,13 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
 
             const next = self.next_tokens[0..count];
             self.reused = 0;
-            if (self.known and self.read != 0 and self.read < count and std.mem.eql(u32, self.tokens[0..self.read], next[0..self.read]) and self.extends(count - self.read)) {
+            if (!self.known) try self.startOver() else if (self.read != 0) {
+                // The last token is always read: what follows it is asked for.
+                const most = @min(self.read, count - 1);
+                const same = std.mem.findDiff(u32, self.tokens[0..most], next[0..most]) orelse most;
+                if ((same != self.read or !self.extends(count - self.read)) and !try self.goBack(same)) try self.startOver();
                 self.reused = self.read;
-            } else if (!self.known or self.read != 0) try self.startOver();
+            }
             @memcpy(self.tokens[self.read..count], next[self.read..]);
             @memcpy(self.spans[0..self.next_span_count], self.next_spans[0..self.next_span_count]);
             self.span_count = self.next_span_count;
@@ -277,13 +413,18 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
             try self.report(self.read);
             const control: Control = .{ .context = self, .call = progress };
             while (self.read < count) {
+                const stop = self.nextStop(count);
+                if (stop == self.read) {
+                    try self.save();
+                    continue;
+                }
                 if (try self.stopping()) return self.done(.cancelled, start, null, 0);
-                const chunk = self.backend.prefill(self.tokens[self.read..count], control) catch |err| {
+                const chunk = self.backend.prefill(self.tokens[self.read..stop], control) catch |err| {
                     if (@as(anyerror, err) != error.Cancelled) return err;
-                    try self.startOver();
+                    try self.recover();
                     return self.done(.cancelled, start, null, 0);
                 };
-                std.debug.assert(chunk.read != 0 and chunk.read <= count - self.read);
+                std.debug.assert(chunk.read != 0 and chunk.read <= stop - self.read);
                 self.read += chunk.read;
                 token = chunk.token;
                 try self.report(self.read);
@@ -321,7 +462,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                         if (try self.stopping()) break :writing .cancelled;
                         const chunk = self.backend.prefill(self.tokens[self.read .. count + emitted], .{ .context = self, .call = closingStops }) catch |err| {
                             if (@as(anyerror, err) != error.Cancelled) return err;
-                            try self.startOver();
+                            try self.recover();
                             return self.done(.cancelled, start, decode_start, emitted);
                         };
                         self.read += chunk.read;

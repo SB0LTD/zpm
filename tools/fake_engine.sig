@@ -5,6 +5,7 @@
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
 //!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
+//!               [--checkpoints N]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -38,6 +39,10 @@
 //! engine does, it refuses a form with "format" or "uniqueItems" in it, and
 //! tools whose own forms have them. --forms 0 plays an engine that knows no
 //! forms, --forms 2 one that can not keep to those of the tools.
+//!
+//! --checkpoints N saves so many states, as an engine whose model can not cut
+//! back what it has read; N is 0 without it, and then an edited message makes
+//! it read everything again.
 //!
 //! Scenarios, about the process itself:
 //!
@@ -126,6 +131,13 @@ pub const Backend = struct {
     refusal: [160]u8 = undefined,
     logit: [vocabulary]f32 = undefined,
     resets: usize = 0,
+    /// Saved states: how much was read then, and a hash of it.
+    saved: [256]struct { len: usize, key: u64 } = undefined,
+    saved_room: usize = 0,
+    /// For tests: slots from here on have no memory.
+    saved_memory: usize = 256,
+    returns: usize = 0,
+    pub const mark_step = 4;
 
     const im_end = 257;
     const Seen = struct { key: u64 = 0, png: bool = false, width: u32 = 0, height: u32 = 0 };
@@ -197,6 +209,26 @@ pub const Backend = struct {
     pub fn reset(self: *Backend) !void {
         self.len = 0;
         self.resets += 1;
+    }
+
+    pub fn marks(self: *const Backend) usize {
+        return self.saved_room;
+    }
+    pub fn mark(self: *Backend, slot: usize) !bool {
+        if (self.len % mark_step != 0) return error.WrongPlace;
+        if (slot >= self.saved_memory) return false;
+        self.saved[slot] = .{ .len = self.len, .key = std.hash.Wyhash.hash(0, self.history[0..self.len]) };
+        return true;
+    }
+    pub fn goBack(self: *Backend, slot: usize) !void {
+        const to = self.saved[slot];
+        // What stands before it must be as it was.
+        if (std.hash.Wyhash.hash(0, self.history[0..to.len]) != to.key) return error.WrongState;
+        self.len = to.len;
+        self.returns += 1;
+    }
+    pub fn markBytes(_: *const Backend) usize {
+        return 50 << 20;
     }
 
     pub fn prefill(self: *Backend, rest: []const u32, control: serve.Control) !serve.Chunk {
@@ -547,7 +579,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--checkpoints", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -559,6 +591,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--tools" => options.tools = (number orelse wrong("--tools takes 0 or 1")) != 0,
             .@"--forms" => options.forms = number orelse wrong("--forms takes 0, 1 or 2"),
             .@"--calls" => backend.json_calls = if (std.mem.eql(u8, value, "json")) true else if (std.mem.eql(u8, value, "tags")) false else wrong("--calls takes tags or json"),
+            .@"--checkpoints" => backend.saved_room = number orelse wrong("--checkpoints takes a number"),
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),

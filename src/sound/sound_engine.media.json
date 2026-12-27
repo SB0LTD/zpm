@@ -246,7 +246,7 @@
     {
      "id": "sung",
      "name": "Language of the lyrics",
-     "help": "The planner finds many more than are listed here.",
+     "help": "The planner finds many more than are listed here. English is sung most clearly; in Hebrew the words were hardly to be understood.",
      "kind": "choice",
      "choices": [
       "As the planner finds",

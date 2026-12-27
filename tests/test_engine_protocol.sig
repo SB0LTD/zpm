@@ -181,12 +181,15 @@ test "what an engine says of its load survives the trip" {
         .card = "NVIDIA \"RTX\"",
         .cache_type = "q8",
         .batch = 512,
+        .shared_batch = 64,
+        .checkpoints = 8,
+        .checkpoint_mb = 51,
         .load = "read",
         .rounded = "Q4_K_M",
         .card_mb = .{ .weights = 400, .cache = 100, .work = 166 },
         .look_up = true,
         .guesses = 8,
-        .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500 },
+        .draft = .{ .name = "small", .layers = 24, .card_layers = 24, .card_mb = 500, .cache_type = "q4" },
     };
     try t.expect(ready.adapters.add(.{ .name = "a", .strength = 0.5 }));
     try t.expect(ready.adapters.add(.{ .name = "b", .strength = -1 }));

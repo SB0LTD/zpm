@@ -731,6 +731,14 @@ fn work(job: *Job) !void {
         }
         wish.source = Static.source[0 .. wish.given * n];
     }
+    // Before the work, which takes minutes; an empty folder does not stay.
+    var folder: [2048]u8 = undefined;
+    const out = std.fmt.bufPrint(&folder, "{s}\\1", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    std.Io.Dir.cwd().createDir(io, out, .default_dir) catch |err| {
+        std.debug.print("video_engine: {s}: {t}\n", .{ out, err });
+        return job.refuse(.internal, "The folder for the clip can not be made.");
+    };
+    errdefer std.Io.Dir.cwd().deleteDir(io, out) catch {};
     try ready(job, which, &load);
     try changed(job, m);
     try tellWords(job);
@@ -744,7 +752,7 @@ fn work(job: *Job) !void {
         cache = System.take(need) catch return job.refuse(.out_of_memory, std.fmt.bufPrint(&Static.message, "To leave out steps, {d:.1} GB of main memory are needed at this size, and there is less. Set it to 0 or make the clip smaller.", .{gigabytes(need)}) catch unreachable);
         wish.cache = cache.?;
     }
-    make(job, wish, negative) catch |err| switch (err) {
+    make(job, wish, negative, out) catch |err| switch (err) {
         error.OutOfMemory => {
             const told = tooLittle(job);
             loaded.drop();
@@ -794,7 +802,7 @@ const Steps = struct {
     }
 };
 
-fn make(job: *Job, wish: limits.Wish, negative: []const u8) !void {
+fn make(job: *Job, wish: limits.Wish, negative: []const u8, out: []const u8) !void {
     const r = job.run;
     const line = &Static.line;
     line.d.stop = .{ .context = job, .requested = &Job.stop };
@@ -833,12 +841,6 @@ fn make(job: *Job, wish: limits.Wish, negative: []const u8) !void {
         try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&Static.message, "{d} of {d} steps were left out for the most part.", .{ c.skipped, c.skipped + c.ran }) } });
     }
     const made = now();
-    var folder: [2048]u8 = undefined;
-    const out = std.fmt.bufPrint(&folder, "{s}\\1", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
-    std.Io.Dir.cwd().createDir(io, out, .default_dir) catch |err| {
-        std.debug.print("video_engine: {s}: {t}\n", .{ out, err });
-        return job.refuse(.internal, "The folder for the clip can not be made.");
-    };
     var clip: Clip = .{ .job = job, .folder = out, .wide = wish.wide, .high = wish.high, .total = wish.frames };
     defer if (clip.movie) |*x| x.drop();
     var path: [2048]u8 = undefined;

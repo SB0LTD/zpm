@@ -8,6 +8,8 @@
     decoder_test.py forms ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
     decoder_test.py noise CHECK
+    decoder_test.py hear CHECK [MODEL.gguf MMPROJ.gguf]
+    decoder_test.py hears ENGINE --model MODEL.gguf --hearing MMPROJ.gguf [more arguments] WAVE WORD
 
 `noise` does what `scores` does with small models of random numbers made here,
 one for each family, so that also those are proved whose files are large.
@@ -21,7 +23,9 @@ Q4_K_M it must not be further from that than a published Q4_K_M made without an
 importance matrix, which is what MODEL.gguf has to be. `options` tries several answers at once, adapters,
 templates, guesses and conversations kept on the disk. `guesses` measures
 what guesses at the next tokens gain. `forms` asks for JSON of several forms
-and checks every answer. `engine` talks with the engine as an app does. CHECK
+and checks every answer. `hear` compares the rows that a recording becomes with
+a calculation here, `hears` has an engine write down a recording in which WORD
+is said. `engine` talks with the engine as an app does. CHECK
 is src/decoder/check.sig, ENGINE is tools/decoder_engine.sig.
 """
 import json, os, re, struct, subprocess, sys, tempfile, time, unicodedata
@@ -737,6 +741,17 @@ def options(args):
             expect(" ".join(more), more[1] == "q4" and end["ev"] == "done" or "Peter" in said and (more[0] != "--load" or said == first), (said, e.ready.get("notes")))
             close(e)
 
+        # A long prompt beside an answer: read in smaller or larger parts.
+        beside = [dict(messages=say("Count from 1 to 100."), thinking=False, max_tokens=120, temperature=0), dict(messages=long, thinking=False, max_tokens=30, temperature=0)]
+        for given in "8", "100000":
+            e = Engine(*args, "--parallel", "2", "--shared-batch", given)
+            cut = [n for n in e.ready.get("notes", []) if n["code"] == "shared_batch_cut"]
+            expect("--shared-batch " + given, e.ready["shared_batch"] == min(int(given), e.ready["batch"]) and bool(cut) == (given != "8"), e.ready)
+            both = many(e, beside)
+            print("read beside an answer in %d ms" % both[1][1]["prefill_ms"])
+            expect("the same answer", both[1][0] == first, both[1])
+            close(e)
+
         # Guesses change how fast an answer comes, and nothing else. A model
         # guesses for itself nearly always right; its scores for a token of a
         # prompt are a little rounder than for one of an answer.
@@ -745,10 +760,15 @@ def options(args):
         plain = Engine(*args)
         want = plain.ask(**copy)[0]
         close(plain)
-        for more in ["--look-up"], ["--draft", path], ["--look-up", "--draft", path, "--guesses", "16", "--parallel", "3"]:
+        for more in ["--look-up"], ["--draft", path], ["--draft", path, "--draft-cache-type", "q8"], ["--look-up", "--draft", path, "--guesses", "16", "--parallel", "3"]:
             e = Engine(*args, *more, "--guess-always")
             said, _, end = e.ask(**copy)
             expect(" ".join(more[:1] + more[2:]) + " says the same", said == want and end.get("guessed_right", 0) > 0, (end, e.ready.get("guesses"), e.ready.get("draft")))
+            if "--draft-cache-type" in more:
+                small = e.ready["draft"]
+                expect("the small model has its own cache type", small["cache_type"] == "q8" and e.ready["cache_type"] == "f16" and small["card_mb"] <= full, (small, full))
+            elif "--draft" in more:
+                full = e.ready["draft"]["card_mb"]
             expect("with a seed too", [e.ask(**a)[0] for a in asks] == alone)
             if "--parallel" in more:
                 expect("and several at once", [a for a, _ in many(e, asks[:3])] == alone[:3])
@@ -989,6 +1009,141 @@ def tokens(check, model, path):
     return good
 
 
+# -- Hearing -------------------------------------------------------------------
+
+def make_ears(path, width, seed=3):
+    """A small encoder of random numbers in halves, as an mmproj file."""
+    r = np.random.default_rng(seed)
+    wide, layers, bands, middle = 128, 2, 128, 128
+    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+    put = lambda k, v: s(k) + (struct.pack("<I", 8) + s(v) if isinstance(v, str) else struct.pack("<If", 6, v) if isinstance(v, float) else struct.pack("<II", 4, v))
+    a = "clip.audio."
+    keys = [put(k, v) for k, v in {"general.architecture": "clip", "clip.projector_type": "voxtral", a + "embedding_length": wide, a + "feed_forward_length": 4 * wide,
+                                   a + "block_count": layers, a + "attention.head_count": wide // 64, a + "num_mel_bins": bands, a + "attention.layer_norm_epsilon": 1e-5,
+                                   a + "projection_dim": width, a + "projector.stack_factor": 4}.items()]
+    sizes = {"a.conv1d.1.weight": (3, bands, wide), "a.conv1d.1.bias": (1, wide), "a.conv1d.2.weight": (3, wide, wide), "a.conv1d.2.bias": (1, wide),
+             "a.position_embd.weight": (wide, 1500), "a.post_ln.weight": (wide,), "a.post_ln.bias": (wide,), "mm.a.mlp.1.weight": (4 * wide, middle), "mm.a.mlp.2.weight": (middle, width)}
+    for i in range(layers):
+        b = "a.blk.%d." % i
+        for n in "ln1", "ln2":
+            sizes[b + n + ".weight"] = sizes[b + n + ".bias"] = (wide,)
+        for n in "q", "k", "v", "out":
+            sizes[b + "attn_%s.weight" % n] = (wide, wide)
+            if n != "k":
+                sizes[b + "attn_%s.bias" % n] = (wide,)
+        sizes.update({b + "ffn_up.weight": (wide, 4 * wide), b + "ffn_up.bias": (4 * wide,), b + "ffn_down.weight": (4 * wide, wide), b + "ffn_down.bias": (wide,)})
+    write_gguf(path, keys, [(n, d, 1 + r.random(d[0]) if n.endswith("ln.weight") or ".ln" in n and n.endswith("weight") else
+                             r.standard_normal(int(np.prod(d))) * (0.1 if n.endswith("bias") else 1 / np.sqrt(np.prod(d[:-1])))) for n, d in sizes.items()])
+
+
+def rows_of(g, samples):
+    """What an encoder of an mmproj file makes of samples at 16 kHz: Whisper's
+    network and the two matrices behind it, as Voxtral was published with."""
+    from math import erf
+    bands, heads = g.keys["clip.audio.num_mel_bins"], g.keys["clip.audio.attention.head_count"]
+    w = lambda name: g.weight(name)
+    gelu = lambda x: 0.5 * x * (1 + np.vectorize(erf, otypes=[float])(x / 2 ** 0.5))
+    x = np.concatenate([samples, np.zeros(-len(samples) % 480000)])
+    x = np.pad(x, 200, mode="reflect")
+    hann = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(400) / 400)
+    power = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(x, 400)[:-1:160] * hann)) ** 2
+    # Slaney's scale: even up to 1000 Hz, by ratios above.
+    to_hertz = lambda m: np.where(m < 15, m * 200 / 3, 1000 * np.exp((m - 15) * np.log(6.4) / 27))
+    at = to_hertz(np.linspace(0, 15 + np.log(8) * 27 / np.log(6.4), bands + 2))
+    f = np.linspace(0, 8000, 201)
+    table = np.array([np.maximum(0, np.minimum((f - a) / (b - a), (c - f) / (c - b))) * 2 / (c - a) for a, b, c in zip(at, at[1:], at[2:])])
+    mel = np.log10(np.maximum(power @ table.T, 1e-10))
+    mel = (np.maximum(mel, mel.max() - 8) + 4) / 4
+    norm = lambda x, n: (x - x.mean(-1, keepdims=True)) / np.sqrt(x.var(-1, keepdims=True) + 1e-5) * w(n + ".weight") + w(n + ".bias")
+    out = []
+    for window in mel.reshape(-1, 3000, bands):
+        def fold(x, name, step):
+            x = np.pad(x, ((1, 1), (0, 0)))
+            k = w(name + ".weight")
+            return gelu(sum(x[i:len(x) - 2 + i][::step] @ k[:, :, i].T for i in range(3)) + w(name + ".bias").reshape(-1))
+        x = fold(fold(window, "a.conv1d.1", 1), "a.conv1d.2", 2) + w("a.position_embd.weight")
+        for i in range(g.keys["clip.audio.block_count"]):
+            b = "a.blk.%d." % i
+            y = norm(x, b + "ln1")
+            q, k, v = (np.stack(np.split(y @ w(b + "attn_%s.weight" % n).T + (0 if n == "k" else w(b + "attn_%s.bias" % n)), heads, -1)) for n in "qkv")
+            score = q @ k.transpose(0, 2, 1) / np.sqrt(q.shape[-1])
+            score = np.exp(score - score.max(-1, keepdims=True))
+            y = np.concatenate(list(score / score.sum(-1, keepdims=True) @ v), -1)
+            x = x + y @ w(b + "attn_out.weight").T + w(b + "attn_out.bias")
+            y = gelu(norm(x, b + "ln2") @ w(b + "ffn_up.weight").T + w(b + "ffn_up.bias"))
+            x = x + y @ w(b + "ffn_down.weight").T + w(b + "ffn_down.bias")
+        x = norm(x, "a.post_ln").reshape(375, -1)
+        out.append(gelu(x @ w("mm.a.mlp.1.weight").T) @ w("mm.a.mlp.2.weight").T)
+    return np.concatenate(out)
+
+
+def write_wave(path, samples):
+    b = np.clip(np.round(samples * 32768), -32768, 32767).astype("<i2").tobytes()
+    open(path, "wb").write(b"RIFF" + struct.pack("<I", 36 + len(b)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data" + struct.pack("<I", len(b)) + b)
+
+
+def hear(check, model=None, mmproj=None):
+    """The rows of a made sound against `rows_of`: with a small network of
+    random numbers, or with the files given."""
+    t = np.arange(16000 * 37) / 16000
+    r = np.random.default_rng(1)
+    # 37 seconds: two windows, the second the louder one.
+    said = (0.05 + 0.4 * (t > 31)) * np.sin(2 * np.pi * (200 + 900 * np.sin(t)) * t) + 0.01 * r.standard_normal(len(t))
+    said = np.round(said * 32768) / 32768
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        if model is None:
+            model, mmproj = os.path.join(d, "noise.gguf"), os.path.join(d, "mmproj.gguf")
+            make_noise(model, "llama")
+            make_ears(mmproj, 128)
+        wave, to = os.path.join(d, "said.wav"), os.path.join(d, "rows")
+        write_wave(wave, said)
+        print(run(check, model, "--card", "0", "--context", "64", "hear", mmproj, wave, to).strip())
+        got = np.fromfile(to, "<f4").astype(np.float64)
+        want = rows_of(Gguf(mmproj), said)
+        assert got.size == want.size == 750 * want.shape[1], (got.size, want.shape)
+        off = np.abs(got.reshape(want.shape) - want)
+        rms, most = np.sqrt((off ** 2).mean()) / want.std(), off.max() / want.std()
+        expect("rows of a recording", np.isfinite(got).all() and rms < 1e-2 and most < 1e-1, "rms %.1e, at most %.1e of their spread" % (rms, most))
+    sys.exit(len(failed))
+
+
+def hears(args):
+    """An engine with --hearing: ENGINE [arguments] WAVE WORD, where WORD is
+    said in the recording."""
+    *args, wave, word = args
+    wave = os.path.abspath(wave)
+    e = Engine(*args)
+    expect("it says that it hears", "hearing" in e.ready["features"], e.ready["features"])
+    quiet = {"temperature": 0, "thinking": False, "max_tokens": 200}
+    part = {"type": "audio", "path": wave}
+    ask = [{"role": "user", "content": [part, {"type": "text", "text": "Write down exactly what is said in this recording."}]}]
+    said, _, end = e.ask(ask, **quiet)
+    expect("what is said", word.lower() in said.lower(), (said, end))
+    first = end
+    again, _, end = e.ask(ask, **quiet)
+    expect("the same again, nothing heard twice", again == said and end["reused_tokens"] == end["prompt_tokens"] - 1, end)
+    data, _, end = e.ask([{"role": "user", "content": [{"type": "audio", "data": __import__("base64").b64encode(open(wave, "rb").read()).decode()}, ask[0]["content"][1]]}], **quiet) if os.path.getsize(wave) < 700000 else (said, 0, end)
+    expect("the same file in the line itself", data == said and end["reused_tokens"] == end["prompt_tokens"] - 1, end)
+    more = ask + [{"role": "assistant", "content": said}, {"role": "user", "content": "In which language was that? One word."}]
+    told, _, end = e.ask(more, **quiet)
+    expect("a second turn keeps the recording", end["ev"] == "done" and end["reused_tokens"] >= first["prompt_tokens"] - 1, (told, end))
+    with tempfile.TemporaryDirectory() as d:
+        still = os.path.join(d, "still.wav")
+        write_wave(still, np.zeros(16000 * 31))
+        other, _, end = e.ask([{"role": "user", "content": [{"type": "audio", "path": still}, ask[0]["content"][1]]}], **quiet)
+        expect("silence is another recording", end["ev"] == "done" and word.lower() not in other.lower() and end["reused_tokens"] < 20 and end["prompt_tokens"] > 750, (other, end))
+        bad = os.path.join(d, "bad.wav")
+        open(bad, "wb").write(b"no sound")
+        for name, source, code in ("a file that is none", {"path": bad}, "sound_unsupported"), ("a file that is not there", {"path": bad + "x"}, "sound_unreadable"), ("data that is none", {"data": "%%%"}, "sound_unreadable"):
+            _, _, end = e.ask([{"role": "user", "content": [{"type": "audio", **source}]}], **quiet)
+            expect(name, end["ev"] == "error" and end["code"] == code, end)
+    plain, _, end = e.ask(question, **quiet)
+    expect("and words alone", "Paris" in plain, plain)
+    e.send(op="quit")
+    expect("it ends", e.p.wait(20) == 0)
+    sys.exit(len(failed))
+
+
 def main():
     what = sys.argv[1]
     if what == "tokens":
@@ -1014,6 +1169,10 @@ def main():
                 good = try_(options=("--lora", file, "0.7"), adapter={k: 0.7 * v for k, v in added.items()}) and good
                 good = try_(options=("--lora", peft, "0.5", "--lora", file, "0.2", "--slots", "2"), adapter={k: 0.7 * v for k, v in added.items()}) and good
         sys.exit(0 if good else 1)
+    if what == "hear":
+        hear(*sys.argv[2:5])
+    if what == "hears":
+        hears(sys.argv[2:])
     if what == "options":
         options(sys.argv[2:])
     if what == "forms":

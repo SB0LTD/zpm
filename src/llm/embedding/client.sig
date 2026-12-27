@@ -47,6 +47,7 @@ pub const Client = struct {
     job: ?Handle,
     input: ?Handle,
     output: ?Handle,
+    errors: ?Handle,
     timer: ?Handle,
     running: bool,
     next_id: u64,
@@ -62,6 +63,9 @@ pub const Client = struct {
     name_len: usize,
     said: [512]u8,
     said_len: usize,
+    /// The last it wrote on its error stream.
+    heard: [4096]u8,
+    heard_len: usize,
     lines: protocol.Lines(1 << 16),
     events: protocol.EventStore,
     line: [protocol.max_line]u8,
@@ -71,6 +75,8 @@ pub const Client = struct {
         self.job = null;
         self.input = null;
         self.output = null;
+        self.errors = null;
+        self.heard_len = 0;
         self.timer = null;
         self.running = false;
         self.next_id = 1;
@@ -123,6 +129,31 @@ pub const Client = struct {
     /// What the engine said last about a failure.
     pub fn message(self: *const Client) []const u8 {
         return self.said[0..self.said_len];
+    }
+
+    /// What the engine wrote on its error stream since the last call, the end
+    /// of it when it is much. It lasts until the client is used again.
+    pub fn takeErrors(self: *Client) []const u8 {
+        if (!windows) return "";
+        self.drain();
+        defer self.heard_len = 0;
+        return self.heard[0..self.heard_len];
+    }
+    /// An engine whose error stream nobody reads would stop when it is full.
+    fn drain(self: *Client) void {
+        const pipe = self.errors orelse return;
+        while (true) {
+            var ready: u32 = 0;
+            if (Win.PeekNamedPipe(pipe, null, 0, null, &ready, null) == 0 or ready == 0) return;
+            if (self.heard_len == self.heard.len) {
+                const half = self.heard.len / 2;
+                std.mem.copyForwards(u8, self.heard[0..half], self.heard[half..]);
+                self.heard_len = half;
+            }
+            var n: u32 = 0;
+            if (Win.ReadFile(pipe, self.heard[self.heard_len..].ptr, @intCast(self.heard.len - self.heard_len), &n, null) == 0) return;
+            self.heard_len += n;
+        }
     }
 
     /// Vectors of several texts, row by row in `out`; as many texts as there
@@ -236,7 +267,8 @@ pub const Client = struct {
     /// Whatever is left of the process ends with its job.
     fn close(self: *Client) void {
         if (!windows) return;
-        for ([_]*?Handle{ &self.input, &self.output, &self.timer, &self.job, &self.process }) |slot| {
+        self.drain();
+        for ([_]*?Handle{ &self.input, &self.output, &self.errors, &self.timer, &self.job, &self.process }) |slot| {
             if (slot.*) |h| _ = Win.CloseHandle(h);
             slot.* = null;
         }
@@ -269,6 +301,7 @@ pub const Client = struct {
                 },
                 .too_long => return error.BadAnswer,
             };
+            self.drain();
             var ready: u32 = 0;
             if (Win.PeekNamedPipe(self.output.?, null, 0, null, &ready, null) == 0) return error.EngineEnded;
             if (ready == 0) {
@@ -317,14 +350,15 @@ pub const Client = struct {
         // Gone with the last handle to the job; no crash dialog either.
         limits.flags = 0x2000 | 0x400;
         if (Win.SetInformationJobObject(self.job.?, 9, &limits, @sizeOf(Win.JobLimits)) == 0) return error.StartFailed;
-        var child: [2]?Handle = .{ null, null };
+        var child: [3]?Handle = .{ null, null, null };
         defer for (child) |h| if (h) |x| {
             _ = Win.CloseHandle(x);
         };
         if (Win.CreatePipe(&child[0], &self.input, null, 1 << 16) == 0) return error.StartFailed;
         if (Win.CreatePipe(&self.output, &child[1], null, 1 << 20) == 0) return error.StartFailed;
+        if (Win.CreatePipe(&self.errors, &child[2], null, 1 << 16) == 0) return error.StartFailed;
         for (child) |h| if (Win.SetHandleInformation(h.?, 1, 1) == 0) return error.StartFailed;
-        // Only these two pass to the child.
+        // Only these three pass to the child.
         var attributes: [256]u8 align(16) = undefined;
         var size: usize = attributes.len;
         if (Win.InitializeProcThreadAttributeList(&attributes, 1, 0, &size) == 0) return error.StartFailed;
@@ -333,7 +367,7 @@ pub const Client = struct {
         var info: Win.StartupInfo = std.mem.zeroes(Win.StartupInfo);
         info.size = @sizeOf(Win.StartupInfo);
         info.flags = 0x100;
-        info.handles = .{ child[0], child[1], null };
+        info.handles = child;
         info.attributes = &attributes;
         var made: Win.ProcessInformation = undefined;
         // Suspended until in the job, no window, below normal priority: the

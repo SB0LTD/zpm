@@ -89,6 +89,7 @@ fn run(given: Host, context: usize) !void {
     host = given;
     backend.len = 0;
     backend.resets = 0;
+    backend.returns = 0;
     try server.init(&backend, &codec, &host, .{ .model = "m", .context = context, .load_ms = 1, .dialect = .qwen4 });
     try server.run();
 }
@@ -196,6 +197,64 @@ test "a longer conversation that begins otherwise starts over" {
     try t.expect((try turn(1)).done.?.prompt_tokens + 40 < (try turn(2)).done.?.prompt_tokens);
     try t.expectEqual(0, (try turn(2)).done.?.reused_tokens);
     try t.expectEqual(1, backend.resets);
+}
+
+const long = "x" ** 400;
+const long_first = "{\"role\":\"user\",\"content\":\"" ++ long ++ "\"}";
+const long_answer = "{\"role\":\"assistant\",\"reasoning\":\"Let me think: \u{e9}\u{1F600}.\",\"content\":\"You said: " ++ long ++ "\"}";
+
+test "an edited message and a new try go on from a saved state" {
+    backend.saved_room = 8;
+    defer backend.saved_room = 0;
+    const two = comptime chatLine("2", long_first ++ "," ++ long_answer ++ "," ++ second);
+    try run(.{ .waits = &.{
+        chatLine("1", long_first),
+        two,
+        chatLine("3", long_first ++ "," ++ long_answer ++ "," ++ first),
+        chatLine("4", long_first),
+        chatLine("5", long_first ++ "," ++ long_answer ++ "," ++ second),
+        chatLine("6", second),
+    } }, 4096);
+    const a = (try turn(1)).done.?;
+    const kept = a.prompt_tokens + a.output_tokens;
+    try t.expectEqual(kept, (try turn(2)).done.?.reused_tokens);
+    // To the start of the message that was edited.
+    try t.expectEqual((kept + 3) / 4 * 4, (try turn(3)).done.?.reused_tokens);
+    try t.expectEqualStrings("You said: one", (try turn(3)).text);
+    // To the start of the answer.
+    const again = (try turn(4)).done.?;
+    try t.expect(again.reused_tokens + 24 > a.prompt_tokens and again.reused_tokens < a.prompt_tokens);
+    try t.expectEqualStrings("You said: " ++ long, (try turn(4)).text);
+    try t.expectEqual(kept, (try turn(5)).done.?.reused_tokens);
+    try t.expectEqualStrings("You said: two", (try turn(5)).text);
+    try t.expectEqual(2, backend.returns);
+    try t.expectEqual(1, backend.resets);
+    try t.expectEqual(0, (try turn(6)).done.?.reused_tokens);
+}
+
+test "saved states with little room for them" {
+    const said = "{\"role\":\"assistant\",\"content\":\"" ++ long ++ "\"}";
+    const old = (long_first ++ "," ++ said ++ ",") ** 3;
+    defer backend.saved_room = 0;
+    defer backend.saved_memory = 256;
+    for ([_][2]usize{ .{ 1, 256 }, .{ 2, 256 }, .{ 3, 256 }, .{ 8, 256 }, .{ 8, 1 }, .{ 8, 2 }, .{ 8, 0 } }) |room| {
+        backend.saved_room = room[0];
+        backend.saved_memory = room[1];
+        // The last message changes, then one in the middle.
+        try run(.{ .waits = &.{
+            chatLine("1", old ++ first),
+            chatLine("2", old ++ long_first),
+            chatLine("3", (long_first ++ "," ++ said ++ ",") ** 2 ++ second),
+        } }, 4096);
+        const none = room[1] == 0;
+        try t.expectEqual(none, (try turn(2)).done.?.reused_tokens == 0);
+        try t.expectEqualStrings("You said: " ++ long, (try turn(2)).text);
+        try t.expectEqualStrings("You said: two", (try turn(3)).text);
+        if (room[0] == 8 and room[1] == 256) {
+            try t.expect((try turn(2)).done.?.reused_tokens > 2400);
+            try t.expect((try turn(3)).done.?.reused_tokens > 1000);
+        }
+    }
 }
 
 test "a tool call comes back as tool_calls and the state is still kept" {
