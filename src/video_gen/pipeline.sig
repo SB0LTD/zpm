@@ -7,6 +7,8 @@ const text = @import("text.sig");
 const transformer = @import("transformer.sig");
 const vae = @import("vae.sig");
 const schedule = @import("schedule.sig");
+const lora = @import("lora.sig");
+const Cache = gen.step_cache.Cache;
 const device = gen.device;
 const weights = gen.weights;
 const Device = device.Device;
@@ -27,8 +29,13 @@ const max_latent_frames = 1 + (max_frames - 1) / vae.pictures;
 const max_values = max_latent_frames * (max_pixels / (vae.factor * vae.factor)) * vae.max_deep;
 const max_text_values = text.max_tokens * text.max_width;
 
+/// Pictures a clip may begin with: the first one, or five to go on from.
+pub const max_given = 5;
+const max_given_latents = 1 + (max_given - 1) / vae.pictures;
+pub const max_loras = lora.max_files;
+
 /// Left free on the card, as the screen may hang on it, too.
-const spare = 400 << 20;
+pub const spare = 400 << 20;
 
 pub const Keep = enum { all, none };
 
@@ -40,6 +47,9 @@ pub const Files = struct {
     config: []const u8,
     /// Changes that make a few steps enough (FastWan).
     few: ?[]const u8 = null,
+    /// More memory may be asked for than is free: Windows lends the card main
+    /// memory then, which is far slower.
+    beyond: bool = false,
 };
 
 pub const Wish = struct {
@@ -53,12 +63,25 @@ pub const Wish = struct {
     /// Noise is spent earlier or later; only for the full model.
     shift: f32 = 5,
     seed: u64 = 0,
-    /// The first picture, -1 to 1, [high][wide][3].
+    /// The pictures it begins with, -1 to 1, [picture][high][wide][3].
     source: ?[]const f32 = null,
+    /// 1, or 5: then the clip goes on from them. Wan's own code gives one;
+    /// ComfyUI's Wan22ImageToVideoLatent gives any number the same way.
+    given: u32 = 1,
+    /// Layers are left out when a step says nearly the same as the last:
+    /// 0 never. Only with `cacheBytes` of `cache`.
+    step_cache: f32 = 0,
+    cache: []align(4096) u8 = &.{},
 };
 
 pub fn sizeFits(wide: u32, high: u32) bool {
     return wide % grid == 0 and high % grid == 0 and wide >= min_side and high >= min_side and wide <= max_side and high <= max_side and @as(u64, wide) * high <= max_pixels;
+}
+/// Main memory for `Wish.cache`.
+pub fn cacheBytes(self: *const Pipeline, wish: *const Wish) usize {
+    const tokens = @as(usize, 1 + (wish.frames - 1) / vae.pictures) * (wish.high / grid) * (wish.wide / grid);
+    const passes: usize = if (wish.guidance != 1) 2 else 1;
+    return passes * Cache.floats(tokens * self.model.width) * 4;
 }
 /// The pictures of a clip nearest to `seconds`, as many as the model can make.
 pub fn framesFor(seconds: f64) u32 {
@@ -74,6 +97,10 @@ pub const Pipeline = struct {
     model: Transformer = .{},
     vae: vae.Vae = .{},
     how: Keep = .all,
+    changed: lora.Set = .{},
+    caches: [2]Cache = .{ .{}, .{} },
+    /// What the last refusal for memory would have needed of the card.
+    needed: u64 = 0,
 
     // On the device.
     words: [2]u64 = .{ 0, 0 },
@@ -95,7 +122,7 @@ pub const Pipeline = struct {
     other: [max_values]f32 = undefined,
     last: [max_values]f32 = undefined,
     seen: [2][max_values]f32 = undefined,
-    source: [max_values / max_latent_frames]f32 = undefined,
+    source: [max_given_latents * (max_values / max_latent_frames)]f32 = undefined,
 
     const Said = struct {
         ids: [text.max_tokens]u32 = undefined,
@@ -133,13 +160,17 @@ pub const Pipeline = struct {
         }
         if (card) |c| {
             const free = (try c.memory()).free;
-            if (free < spare + (1 << 30)) return error.OutOfMemory;
+            self.needed = spare + (1 << 30);
+            if (free < self.needed and !files.beyond) return error.OutOfMemory;
             // `run` is not called with this one: it only counts.
             var count: Device = .{ .card = c, .pool = pool };
             const largest: transformer.Shape = .{ .frames = max_latent_frames, .high = 22, .wide = 40 };
             const model = (if (how == .all) self.model.matrixBytes() else 0) + (128 << 20) + self.model.stepBytes(&count, largest);
             const out = try self.vae.decodeBytes(&count, max_latent_frames, 44, 80) + self.vae.bytes + (128 << 20);
-            self.d = try .onCard(pool, c, std.mem.alignBackward(u64, @min(free - spare, @max(model, out)), 256));
+            const all = @max(model, out);
+            const got = std.mem.alignBackward(u64, if (files.beyond) all else @min(free - spare, all), 256);
+            errdefer self.needed = got + spare;
+            self.d = try .onCard(pool, c, got);
         } else self.d = .onProcessor(pool, memory);
         errdefer self.d.close();
         for (&self.words) |*w| w.* = try self.d.take(self.model.promptBytes(&self.d));
@@ -155,12 +186,52 @@ pub const Pipeline = struct {
     fn clear(self: *Pipeline, bytes: u64) Error!void {
         self.d.used = self.work;
         if (self.d.size - self.work >= bytes) return;
-        if (self.d.card == null or bytes > self.d.base + self.d.size - self.model.first) return error.OutOfMemory;
+        if (self.d.card == null or bytes > self.d.base + self.d.size - self.model.first) {
+            self.needed = self.model.first - self.d.base + bytes + spare;
+            return error.OutOfMemory;
+        }
         self.d.used = std.mem.alignBackward(u64, self.d.size - bytes, 256);
         self.model.yield(&self.d, self.d.base + self.d.used);
     }
     fn room(self: *const Pipeline) u64 {
         return self.d.base + self.d.size - self.model.first;
+    }
+
+    /// Other LoRA files, or other strengths; none: the model as it is. `bad`:
+    /// the file an error is about. First `opened`, then `change` with as many
+    /// bytes as it said. After an error: `plain`.
+    pub fn opened(self: *Pipeline, bytes: []const []const u8, beside: []const []const u8, strengths: []const f32, bad: *usize) lora.Error!u64 {
+        lora.Set.off(&self.model);
+        self.changed.open(&self.model, bytes, beside, strengths, bad) catch |err| {
+            self.changed.count = 0;
+            return err;
+        };
+        return self.changed.need(&self.model, self.d.operand);
+    }
+    pub fn change(self: *Pipeline, memory: []u8, bad: *usize) lora.Error!void {
+        errdefer {
+            lora.Set.off(&self.model);
+            self.changed.count = 0;
+        }
+        try self.changed.put(&self.model, self.d.pool, self.d.operand, memory, bad);
+        try self.renew();
+    }
+    /// The model as it is, without the user's files.
+    pub fn plain(self: *Pipeline) Error!void {
+        lora.Set.off(&self.model);
+        self.changed.count = 0;
+        try self.renew();
+    }
+    fn renew(self: *Pipeline) Error!void {
+        // What was worked out with the old ones.
+        self.now.t = std.math.nan(f32);
+        self.still.t = std.math.nan(f32);
+        for (&self.said) |*s| s.there = false;
+        weights.file_name = "transformer.gguf";
+        try self.clear(self.model.last.extra(&self.d) + (1 << 20));
+        try self.model.last.unpackTo(&self.d, self.model.last_weight);
+        try self.d.breathe();
+        self.d.used = self.work;
     }
 
     pub const check_parts = 3;
@@ -209,6 +280,7 @@ pub const Pipeline = struct {
     /// nothing more to do, then the steps.
     pub fn begin(self: *Pipeline, wish: Wish) Error!void {
         std.debug.assert(sizeFits(wish.wide, wish.high) and wish.frames % vae.pictures == 1 and wish.frames <= max_frames and wish.steps >= 1 and wish.steps <= max_steps and self.said[0].count != 0);
+        std.debug.assert((wish.given == 1 or wish.given == max_given) and wish.frames > wish.given);
         self.wish = wish;
         const s: transformer.Shape = .{ .frames = 1 + (wish.frames - 1) / vae.pictures, .high = wish.high / grid, .wide = wish.wide / grid };
         self.shape = s;
@@ -219,7 +291,16 @@ pub const Pipeline = struct {
         self.work = self.model.keep(&self.d, if (self.how == .all) transformer.max_layers else 0, need);
         std.debug.assert(self.d.card == null or self.model.loaded == @min(loaded, self.model.kept));
         self.d.used = self.work;
-        if (self.d.size - self.work < need) return error.OutOfMemory;
+        if (self.d.size - self.work < need) {
+            self.needed = self.work + need + spare;
+            return error.OutOfMemory;
+        }
+        for (&self.caches, 0..) |*c, i| {
+            const floats = Cache.floats(s.tokens() * self.model.width);
+            const all = std.mem.bytesAsSlice(f32, wish.cache);
+            c.* = .{ .limit = wish.step_cache };
+            if (wish.step_cache > 0 and (i == 0 or wish.guidance != 1)) c.memory = all[i * floats ..][0..floats];
+        }
 
         const n = s.places() * self.model.deep;
         const one = n / s.frames;
@@ -228,20 +309,25 @@ pub const Pipeline = struct {
         gen.schedule.noise(wish.seed, self.x[0..n]);
         if (wish.source) |pixels| {
             weights.file_name = "vae.safetensors";
-            const bytes = try self.vae.encodeBytes(&self.d, 1, s.high * 2, s.wide * 2);
+            const given = self.source[0 .. self.givenLatents() * one];
+            const bytes = try self.vae.encodeBytes(&self.d, wish.given, s.high * 2, s.wide * 2);
             try self.clear(bytes);
-            try self.vae.encode(&self.d, pixels, 1, s.high * 2, s.wide * 2, self.source[0..one]);
-            for (self.source[0..one]) |v| if (!std.math.isFinite(v)) return error.Card;
-            @memcpy(self.x[0..one], self.source[0..one]);
+            try self.vae.encode(&self.d, pixels, wish.given, s.high * 2, s.wide * 2, given);
+            for (given) |v| if (!std.math.isFinite(v)) return error.Card;
+            @memcpy(self.x[0..given.len], given);
         }
         weights.file_name = "transformer.gguf";
         for (self.words, &self.said, 0..) |to, *said, i| if (!said.there and (i == 0 or wish.guidance != 1)) {
             const w: u64 = self.model.width;
-            try self.clear(transformer.words * (self.model.text_width * 8 + w * 8) + 4 * w * (w + self.model.text_width) * 2 + (32 << 20));
+            try self.clear(transformer.words * (self.model.text_width * 8 + w * 8) + 4 * w * (w + self.model.text_width) * 2 + self.model.text0.extra(&self.d) + self.model.text2.extra(&self.d) + (32 << 20));
             try self.model.prompt(&self.d, said.encoded[0 .. said.count * self.encoder.width], to);
             said.there = true;
         };
         self.d.used = self.work;
+    }
+
+    fn givenLatents(self: *const Pipeline) usize {
+        return if (self.wish.source == null) 0 else 1 + (self.wish.given - 1) / vae.pictures;
     }
 
     /// Another part of the matrices. False: all are there.
@@ -256,17 +342,21 @@ pub const Pipeline = struct {
         while (try self.load()) {}
         const n = self.shape.places() * self.model.deep;
         const one = n / self.shape.frames;
-        const still: usize = if (self.wish.source != null) self.shape.picture() else 0;
+        const given = self.givenLatents();
+        const still: usize = given * self.shape.picture();
+        var tell = told;
         self.model.time(self.d.pool, self.levels.times[i], &self.now);
         self.model.time(self.d.pool, 0, &self.still);
         self.d.used = self.work;
         const turned = try Transformer.turns(&self.d, self.shape);
         const x = self.x[0..n];
         const way = self.way[0..n];
-        try self.model.step(&self.d, x, self.shape, &self.now, &self.still, still, turned, self.words[0], told, way);
+        if (self.wish.step_cache > 0) tell.cache = &self.caches[0];
+        try self.model.step(&self.d, x, self.shape, &self.now, &self.still, still, turned, self.words[0], tell, way);
         if (self.wish.guidance != 1) {
             const other = self.other[0..n];
-            try self.model.step(&self.d, x, self.shape, &self.now, &self.still, still, turned, self.words[1], told, other);
+            if (self.wish.step_cache > 0) tell.cache = &self.caches[1];
+            try self.model.step(&self.d, x, self.shape, &self.now, &self.still, still, turned, self.words[1], tell, other);
             for (way, other) |*w, o| w.* = o + self.wish.guidance * (w.* - o);
         }
         self.d.used = self.work;
@@ -277,8 +367,8 @@ pub const Pipeline = struct {
         } else self.solver.step(i, x, way);
         // What was given stays.
         if (still != 0) {
-            @memcpy(x[0..one], self.source[0..one]);
-            @memcpy(way[0..one], self.source[0..one]);
+            @memcpy(x[0 .. given * one], self.source[0 .. given * one]);
+            @memcpy(way[0 .. given * one], self.source[0 .. given * one]);
         }
     }
 

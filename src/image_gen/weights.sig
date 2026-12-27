@@ -167,36 +167,41 @@ pub const Gguf = struct {
 };
 
 /// A safetensors file in memory.
-pub const Safetensors = struct {
-    storage: [320]safetensors.TensorInfo = undefined,
-    index: safetensors.Index = undefined,
+pub const Safetensors = SafetensorsOf(320);
+/// With room for so many tensors.
+pub fn SafetensorsOf(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        storage: [capacity]safetensors.TensorInfo = undefined,
+        index: safetensors.Index = undefined,
 
-    pub fn open(self: *Safetensors, bytes: []const u8) Error!void {
-        self.index = safetensors.Index.parse(bytes, &self.storage) catch |err| return wrong("the header: {t}", .{err});
-    }
-    /// Looks through all numbers for damage; see Tensor.check.
-    pub fn check(self: *const Safetensors, pool: anytype) Error!void {
-        for (self.index.tensors) |*t| {
-            const one = try self.tensor(t.name, @as([]const usize, t.shape[0..t.n_dims]));
-            try one.check(pool, t.name);
+        pub fn open(self: *Self, bytes: []const u8) Error!void {
+            self.index = safetensors.Index.parse(bytes, &self.storage) catch |err| return wrong("the header: {t}", .{err});
         }
-    }
-    pub fn tensor(self: *const Safetensors, name: []const u8, shape: []const u64) Error!Tensor {
-        const t = self.index.view(name) orelse return wrong("{s} is not in the file", .{name});
-        if (t.info.n_dims != shape.len or @intFromPtr(t.data.ptr) % t.info.dtype.bytes() != 0) return wrong("{s} has {d} dimensions, wanted {any}", .{ name, t.info.n_dims, shape });
-        var values: u64 = 1;
-        for (shape, t.info.shape[0..shape.len]) |a, b| {
-            if (a != b) return wrong("{s} has the shape {any}, wanted {any}", .{ name, t.info.shape[0..shape.len], shape });
-            values *= a;
+        /// Looks through all numbers for damage; see Tensor.check.
+        pub fn check(self: *const Self, pool: anytype) Error!void {
+            for (self.index.tensors) |*t| {
+                const one = try self.tensor(t.name, @as([]const usize, t.shape[0..t.n_dims]));
+                try one.check(pool, t.name);
+            }
         }
-        return .{ .bytes = t.data, .values = values, .kind = switch (t.info.dtype) {
-            .f32 => .f32,
-            .f16 => .f16,
-            .bf16 => .bf16,
-            else => return wrong("{s} is of kind {t}, which is not known here", .{ name, t.info.dtype }),
-        } };
-    }
-};
+        pub fn tensor(self: *const Self, name: []const u8, shape: []const u64) Error!Tensor {
+            const t = self.index.view(name) orelse return wrong("{s} is not in the file", .{name});
+            if (t.info.n_dims != shape.len or @intFromPtr(t.data.ptr) % t.info.dtype.bytes() != 0) return wrong("{s} has {d} dimensions, wanted {any}", .{ name, t.info.n_dims, shape });
+            var values: u64 = 1;
+            for (shape, t.info.shape[0..shape.len]) |a, b| {
+                if (a != b) return wrong("{s} has the shape {any}, wanted {any}", .{ name, t.info.shape[0..shape.len], shape });
+                values *= a;
+            }
+            return .{ .bytes = t.data, .values = values, .kind = switch (t.info.dtype) {
+                .f32 => .f32,
+                .f16 => .f16,
+                .bf16 => .bf16,
+                else => return wrong("{s} is of kind {t}, which is not known here", .{ name, t.info.dtype }),
+            } };
+        }
+    };
+}
 
 test "damage is seen" {
     const One = struct {

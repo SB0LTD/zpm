@@ -12,6 +12,7 @@ const nn = gen.nn;
 const weights = gen.weights;
 const Device = device.Device;
 const Dense = files.Dense;
+const Cache = gen.step_cache.Cache;
 pub const Error = files.Error;
 
 pub const lanes = 128;
@@ -109,7 +110,12 @@ const Block = struct {
     norm: u64 = 0,
 
     fn matrices(self: *Block) [10]*nn.Matrix {
-        return .{ &self.own.q.matrix, &self.own.k.matrix, &self.own.v.matrix, &self.own.out.matrix, &self.prompt.q.matrix, &self.prompt.k.matrix, &self.prompt.v.matrix, &self.prompt.out.matrix, &self.up.matrix, &self.down.matrix };
+        var all: [10]*nn.Matrix = undefined;
+        for (&all, self.denses()) |*m, x| m.* = &x.matrix;
+        return all;
+    }
+    fn denses(self: *Block) [10]*Dense {
+        return .{ &self.own.q, &self.own.k, &self.own.v, &self.own.out, &self.prompt.q, &self.prompt.k, &self.prompt.v, &self.prompt.out, &self.up, &self.down };
     }
 
     /// x[n][width] f32, changed in place. `now` and `start` are six rows on
@@ -261,6 +267,21 @@ pub const Transformer = struct {
         self.last = try .open(f, changes, "head.head", self.patch(), self.width);
     }
     pub const max_deep = 64;
+    pub const block_slots = 10;
+    pub const slots = max_layers * block_slots + 6;
+    /// Every matrix that may be changed, by its number; null: this model has
+    /// no such layer.
+    pub fn dense(self: *Transformer, slot: usize) ?*Dense {
+        if (slot < max_layers * block_slots) return if (slot / block_slots < self.layers) self.blocks[slot / block_slots].denses()[slot % block_slots] else null;
+        return switch (slot - max_layers * block_slots) {
+            0 => &self.text0,
+            1 => &self.text2,
+            2 => &self.time0,
+            3 => &self.time2,
+            4 => &self.time_six,
+            else => &self.last,
+        };
+    }
     /// Numbers of a token.
     pub fn patch(self: *const Transformer) usize {
         return self.deep * side * side;
@@ -373,9 +394,9 @@ pub const Transformer = struct {
             var copy = b;
             // As if sent each time, when it is.
             const sent = d.card != null and i >= self.kept;
-            for ([_]*Dense{ &copy.own.q, &copy.prompt.q, &copy.up, &copy.down }, 0..) |m, k| {
+            for (copy.denses(), 0..) |m, k| {
                 if (!sent) m.matrix.place = 1;
-                if (k < 2) extra = @max(extra, m.extra(d)) else forward_extra = @max(forward_extra, m.extra(d));
+                if (k < 8) extra = @max(extra, m.extra(d)) else forward_extra = @max(forward_extra, m.extra(d));
             }
         }
         const looking = n * w * (4 + 4 * kind + 4) + @as(u64, words) * w * (2 * kind + 4) + w * w * kind + extra;
@@ -458,8 +479,10 @@ pub const Transformer = struct {
         try d.breathe();
     }
 
-    /// Called after each block.
+    /// Called after each block; with a `cache` the last number may follow the
+    /// first.
     pub const Told = struct {
+        cache: ?*Cache = null,
         context: ?*anyopaque = null,
         done: ?*const fn (?*anyopaque, block: usize, blocks: usize) void = null,
     };
@@ -495,7 +518,9 @@ pub const Transformer = struct {
         const six = try d.take(6 * w * 4);
         const start_six = try d.take(6 * w * 4);
         var rows: [6 * max_width]f32 = undefined;
-        for (self.blocks[0..self.layers], self.tables[0..self.layers], 0..) |*b, *table, i| {
+        const all: usize = n * w;
+        if (told.cache) |c| try c.before(d, x, all);
+        const skipped = for (self.blocks[0..self.layers], self.tables[0..self.layers], 0..) |*b, *table, i| {
             for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
                 for (rows[0 .. 6 * w], table[0 .. 6 * w], t.six[0 .. 6 * w]) |*r, a, c| r.* = a + c;
                 for ([_]usize{ 1, 4 }) |k| for (rows[k * w ..][0..w]) |*r| {
@@ -505,8 +530,11 @@ pub const Transformer = struct {
             }
             try b.run(d, x, n, still, turned, text, six, start_six);
             try d.breathe();
-            if (told.done) |f| f(told.context, i + 1, self.layers);
-        }
+            const enough = i == 0 and self.layers > 1 and if (told.cache) |c| try c.enough(d, x, all) else false;
+            if (told.done) |f| f(told.context, if (enough) self.layers else i + 1, self.layers);
+            if (enough) break true;
+        } else false;
+        if (told.cache) |c| if (!skipped and self.layers > 1) try c.after(d, x, all);
         for ([_]*const Time{ now, start }, [_]u64{ six, start_six }) |t, to| {
             for (0..2) |k| for (rows[k * w ..][0..w], self.last_table[k * w ..][0..w], t.embedded[0..w]) |*r, a, c| {
                 r.* = a + c + @as(f32, @floatFromInt(k));

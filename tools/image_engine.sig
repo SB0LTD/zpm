@@ -9,6 +9,11 @@
 //! text_encoder.gguf and vae.safetensors of Z-Image-Turbo. A path that is not
 //! absolute is below --models.
 //!
+//! Two further models look at a picture and are read anew for each run, on
+//! the processor, while the picture model stays loaded: BiRefNet cuts out
+//! what is in front (`cutout`), CLIPSeg makes a mask from words (`mask`).
+//! Their folders hold model.safetensors, and CLIPSeg's merges.txt too.
+//!
 //! --card takes another card than the first, counted from 0.
 //!
 //! --processor works without a card. It is there for tests: a small picture
@@ -240,6 +245,8 @@ const Static = struct {
     var lora_words: [16 << 10]u8 = undefined;
     /// Settings beside LoRA files.
     var beside: [256 << 10]u8 = undefined;
+    /// The names in a file of a model that looks; see `look`.
+    var looks: gen.plain.File = .{};
     /// Finds faces; its names lie in its file.
     var net: gen.faces.Net = undefined;
     var net_bytes: [2 << 20]u8 = undefined;
@@ -694,6 +701,8 @@ const Options = struct {
     guide_strength: f64 = 0.8,
     guide_from: f64 = 0,
     guide_until: f64 = 1,
+    /// `mask`: how sure a place must be that it is what the words say.
+    mask_sure: f64 = 0.4,
 };
 fn optionOf(m: *const media.Model, id: []const u8) ?*const media.Option {
     return for (m.options.slice()) |*o| {
@@ -779,6 +788,7 @@ fn work(job: *Job) !void {
     } else return job.refuse(.unsupported_option, "This engine has no such model.");
     const m = &Static.manifest.models.items[which];
     if (r.task != .image or !m.can(.image) or !m.does(r.workflow)) return job.refuse(.unsupported_option, "This model can not do this.");
+    if (r.workflow == .cutout or r.workflow == .mask) return look(job, m);
     if (r.load_only) {
         try readOptions(job, m);
         const o = &Static.options;
@@ -941,6 +951,159 @@ fn work(job: *Job) !void {
         },
         else => return err,
     };
+}
+
+// ── Looking at a picture ────────────────────────────────────────────────────
+
+/// Tells how far it is after each layer, and whether to stop.
+const Watcher = struct {
+    job: *Job,
+    total: u32,
+
+    fn ask(raw: ?*anyopaque, done: u32) bool {
+        const x: *Watcher = @ptrCast(@alignCast(raw.?));
+        x.job.progress("looking", @min(done, x.total), x.total, 1) catch {
+            x.job.broken = true;
+        };
+        return Job.stop(x.job);
+    }
+};
+
+fn look(job: *Job, m: *const media.Model) !void {
+    const r = job.run;
+    if (r.load_only) return job.refuse(.unsupported_option, "This model is small and is read for each run. There is nothing to load ahead.");
+    if (r.count != 1) return job.refuse(.unsupported_option, "This model makes one result at a time.");
+    try readOptions(job, m);
+    const limit = Static.options.mask_sure;
+    if (!(limit >= 0.05 and limit <= 0.95)) return job.refuse(.unsupported_option, "How sure a place must be lies between 0.05 and 0.95.");
+    var room: [gen.clipseg.max_things]gen.clipseg.Thing = undefined;
+    const things: []const gen.clipseg.Thing = if (r.workflow == .cutout) &.{} else gen.clipseg.split(r.prompt, &room) orelse return job.refuse(.unsupported_option, std.fmt.comptimePrint("At most {d} things can be looked for at a time.", .{gen.clipseg.max_things}));
+    if (r.workflow == .mask and things.len == 0) return job.refuse(.input_invalid, "There are no words that say what to look for.");
+    if (r.source.len == 0) return job.refuse(.input_invalid, "There is no picture to look at.");
+    const own = try open(job, r.source, "The picture", null, null, &.{}, null);
+    if (own.count() > limits.max_pixels or own.wide > 1 << 14 or own.high > 1 << 14) return job.refuse(.input_too_large, "The picture is larger than this model can work on. Make it smaller first.");
+    const rgb = Static.whole[0 .. own.count() * 3];
+    _ = try open(job, r.source, "The picture", null, own, rgb, null);
+
+    var folder_room: [4200]u8 = undefined;
+    const folder = try folderOf(job, m, &folder_room);
+    var file = try part(job, folder, "model.safetensors");
+    defer file.destroy(io);
+    Static.looks.open(file.memory) catch |err| return lookFailed(job, err);
+    const side: usize = if (r.workflow == .cutout) gen.cutout.side else gen.clipseg.side;
+    const need: usize = if (r.workflow == .cutout) gen.cutout.work_bytes else gen.clipseg.work_bytes;
+    const memory = System.take(need + own.count() * 2 + own.high * side * 3 + (32 << 20)) catch return job.refuse(.out_of_memory, "There is not enough memory to look at the picture.");
+    defer System.give(memory);
+    var watcher: Watcher = .{ .job = job, .total = if (r.workflow == .cutout) gen.cutout.layers else gen.clipseg.layers(things.len) };
+    var w: gen.plain.Worker = .{ .pool = &pool, .memory = memory, .watch = .{ .context = &watcher, .ask = &Watcher.ask } };
+    try job.progress("looking", 0, watcher.total, 1);
+    const from = now();
+    const image = w.map(side, side, 3) catch |err| return lookFailed(job, err);
+    {
+        const mark = w.used;
+        defer w.used = mark;
+        const small = w.takeOf(u8, side * side * 3) catch |err| return lookFailed(job, err);
+        const work_ = w.takeOf(u8, gen.plain.resizeRoom(3, own.high, side)) catch |err| return lookFailed(job, err);
+        gen.plain.resize(.bilinear, 3, rgb, own.high, own.wide, small, side, side, work_);
+        gen.plain.normalised(small, image.x);
+    }
+    const mask = Static.whole_mask[0..own.count()];
+    // (room for all the names there can be)
+    var words_: [gen.clipseg.max_things * (gen.clip_words.max_text + 64)]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&words_);
+    if (r.workflow == .cutout) {
+        cutOut(&w, image, own, mask) catch |err| return lookFailed(job, err);
+        var most: u8 = 0;
+        for (mask) |v| most = @max(most, v);
+        for (0..own.count()) |i| Static.rgba[i * 4 ..][0..4].* = rgb[i * 3 ..][0..3].* ++ [1]u8{mask[i]};
+        if (most < 128) said.writeAll("Nothing in this picture stands out from the rest: next to nothing is left of it.") catch unreachable;
+    } else {
+        var merges = try part(job, folder, "merges.txt");
+        defer merges.destroy(io);
+        const any = fromWords(job, &w, merges.memory, image, own, things, @floatCast(limit), mask, &said) catch |err| return lookFailed(job, err);
+        if (!any) return say(.{ .note = .{ .id = r.id, .text = said.buffered() } });
+        for (mask, 0..) |v, i| Static.rgba[i * 4 ..][0..4].* = .{ v, v, v, 255 };
+    }
+    std.debug.print("image_engine: {s} in {d} ms, at most {d} MB\n", .{ m.id, (now() - from) / std.time.ns_per_ms, w.peak >> 20 });
+    var path: [2048]u8 = undefined;
+    const name = std.fmt.bufPrint(&path, "{s}\\1.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    try save(job, name, own.wide, own.high);
+    if (said.end != 0) try say(.{ .note = .{ .id = r.id, .text = said.buffered() } });
+    try say(.{ .result = .{ .id = r.id, .item = 1, .kind = .image, .path = name } });
+}
+fn part(job: *const Job, folder: []const u8, comptime name: []const u8) !Map {
+    var full: [4400]u8 = undefined;
+    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
+    return gen.mapFile(io, path) catch |err| return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, if (err == error.FileNotFound) "The model's file " ++ name ++ " is missing." else "The model's file " ++ name ++ " can not be read.");
+}
+fn lookFailed(job: *const Job, err: anyerror) anyerror {
+    return switch (err) {
+        error.WrongModel => {
+            std.debug.print("image_engine: {s}\n", .{gen.weights.misfit});
+            return job.refuse(.model_invalid, "The model's files are damaged or of another kind. Download them again.");
+        },
+        error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough memory to look at the picture."),
+        else => err,
+    };
+}
+/// How much of each pixel belongs to what is in front, 0 to 255.
+fn cutOut(w: *gen.plain.Worker, image: gen.plain.Map, own: Size, out: []u8) !void {
+    const side = gen.cutout.side;
+    const alpha = try w.take(side * side);
+    try gen.cutout.run(w, &Static.looks, image, alpha);
+    const bytes = try w.takeOf(u8, side * side);
+    for (alpha, bytes) |a, *b| b.* = @intFromFloat(std.math.clamp(a, 0, 1) * 255);
+    const work_ = try w.takeOf(u8, gen.plain.resizeRoom(1, side, own.wide));
+    gen.plain.resize(.bicubic, 1, bytes, side, side, out, own.high, own.wide, work_);
+}
+/// 255 where one of the things is. `said`: which ones were found. False:
+/// none.
+fn fromWords(job: *const Job, w: *gen.plain.Worker, merges: []const u8, image: gen.plain.Map, own: Size, things: []const gen.clipseg.Thing, limit: f32, out: []u8, said: *std.Io.Writer) !bool {
+    const net = gen.clipseg;
+    const dictionary: gen.clip_words.Words = try .open(w, merges);
+    var ids: [gen.clip_words.max_tokens]u32 = undefined;
+    // A mistake in the words is told before the picture is looked at.
+    for (things) |t| {
+        const got = dictionary.tokens(t.text, &ids) orelse return job.refuse(.input_invalid, "The name of a thing is too long or has damaged letters.");
+        if (got.cut) return job.refuse(.input_too_large, "The name of a thing is longer than the model reads.");
+    }
+    const seen = try net.see(w, &Static.looks, image);
+    @memset(out, 0);
+    const least: u8 = @intFromFloat(@round(limit * 255));
+    var any = false;
+    var missed: [net.max_things][]const u8 = undefined;
+    var missed_n: usize = 0;
+    for (things) |t| {
+        const mark = w.used;
+        defer w.used = mark;
+        const count = dictionary.tokens(t.text, &ids).?.count;
+        var meaning: net.Meaning = undefined;
+        try net.understand(w, &Static.looks, ids[0..count], &meaning);
+        const sure = try w.take(net.places);
+        try net.find(w, &Static.looks, &seen, &meaning, sure);
+        var most: f32 = 0;
+        for (sure) |v| most = @max(most, v);
+        const areas = try net.keepAreas(sure, limit, t.most, w);
+        std.debug.print("image_engine: {s}: at most {d:.2} sure, {d} areas\n", .{ t.text, most, areas.found });
+        if (areas.kept == 0) {
+            missed[missed_n] = t.text;
+            missed_n += 1;
+            continue;
+        }
+        said.print("{s}{s}", .{ if (any) ", " else "Found: ", t.text }) catch {};
+        if (areas.kept != areas.found) said.print(" ({d} of {d} places)", .{ areas.kept, areas.found }) catch {} else if (areas.found > 1) said.print(" ({d} places)", .{areas.found}) catch {};
+        any = true;
+        const bytes = try w.takeOf(u8, net.places);
+        for (sure, bytes) |v, *b| b.* = @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+        const big = try w.takeOf(u8, own.count());
+        gen.plain.resize(.bilinear, 1, bytes, net.side, net.side, big, own.high, own.wide, try w.takeOf(u8, gen.plain.resizeRoom(1, net.side, own.wide)));
+        for (big, out) |v, *to| if (v >= least) {
+            to.* = 255;
+        };
+    }
+    for (missed[0..missed_n], 0..) |text, i| said.print("{s}{s}", .{ if (i != 0) ", " else if (any) ". Not found: " else "Not found: ", text }) catch {};
+    said.writeAll(".") catch {};
+    return any;
 }
 
 fn floats(from: []const u8, to: []f32) void {

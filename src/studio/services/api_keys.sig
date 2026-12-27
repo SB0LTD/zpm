@@ -47,7 +47,12 @@ pub const Record = struct {
     }
 };
 
-pub const Granted = struct { id: u64, access: Access };
+pub const Granted = struct {
+    id: u64,
+    access: Access,
+    /// Whose key it is when it is not the owner's. The ring gives 0.
+    person: u64 = 0,
+};
 
 pub const capacity = 64;
 

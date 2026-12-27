@@ -5,6 +5,10 @@
 //!
 //! Without --card the processor does all the work, with exact products; with
 //! --half it rounds what they read as the card does.
+//!
+//! Two parts want another model folder and are not among `all`:
+//!   image_check BIREFNET_FOLDER REFERENCE_FOLDER cutout
+//!   image_check CLIPSEG_FOLDER REFERENCE_FOLDER mask
 //! Prints a line for each part, and PASS or FAIL at the end.
 const std = @import("std");
 const process = @import("sig_process");
@@ -28,9 +32,11 @@ var b_buf: [16 << 20]f32 = undefined;
 var path_buf: [2048]u8 = undefined;
 var folder_bufs: [2][1024]u8 = undefined;
 var half = false;
+/// Stages that were compared: none is no pass.
+var compared: u32 = 0;
 var failed = false;
 
-const Part = enum { tokens, text, time, blocks, step, control, decode, encode, walk, speed, all };
+const Part = enum { tokens, text, time, blocks, step, control, decode, encode, walk, speed, all, cutout, mask };
 
 fn reference(folder: []const u8, name: []const u8, out: []f32) ![]f32 {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.f32", .{ folder, name });
@@ -57,6 +63,7 @@ fn compare(name: []const u8, got: []const f32, want: []const f32, limit: f64) vo
         whole += @as(f64, w) * w;
         most = @max(most, @abs(d));
     }
+    compared += 1;
     const part = @sqrt(off / whole);
     const good = part <= limit;
     if (!good) failed = true;
@@ -96,9 +103,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer pool.stop();
     for (parts[0..part_count]) |part| {
         if (part == .all) {
-            for (std.enums.values(Part)) |p| if (p != .all and p != .speed) try check(p, on_card, folders[0], folders[1]);
+            for (std.enums.values(Part)) |p| if (p != .all and p != .speed and p != .cutout and p != .mask) try check(p, on_card, folders[0], folders[1]);
         } else try check(part, on_card, folders[0], folders[1]);
     }
+    for (parts[0..part_count]) |part| if (part != .speed and part != .tokens and compared == 0) {
+        failed = true;
+        std.debug.print("nothing was compared\n", .{});
+    };
     std.debug.print("{s}\n", .{if (failed) "FAIL" else "PASS"});
     return @intFromBool(failed);
 }
@@ -198,11 +209,98 @@ fn walk(refs: []const u8) !void {
     }
 }
 
+const plain = gen.plain;
+var net: plain.File = .{};
+var looking_at: []const u8 = "";
+var looking_refs: []const u8 = "";
+
+/// Of features the 32 lines at even distances, which is what the scripts keep.
+fn stage(name: []const u8, m: plain.Map) void {
+    const step = @max(1, m.h / 32);
+    var n: usize = 0;
+    var y: usize = 0;
+    while (y < m.h) : (y += step) {
+        const row = m.line(y);
+        if (row.len > a_buf.len - n) return std.debug.print("{s} is too large to compare\n", .{name});
+        @memcpy(a_buf[n..][0..row.len], row);
+        n += row.len;
+    }
+    var file: [64]u8 = undefined;
+    const full = std.fmt.bufPrint(&file, "{s}_{s}", .{ looking_at, name }) catch return;
+    compare(full, a_buf[0..n], reference(looking_refs, full, &b_buf) catch {
+        failed = true;
+        return;
+    }, 2e-3);
+}
+fn readAll(folder: []const u8, name: []const u8, out: []u8) ![]u8 {
+    return std.Io.Dir.cwd().readFile(io, try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ folder, name }), out);
+}
+
+/// The nets that look at a picture: from the same pixels, stage by stage.
+fn looking(part: Part, models: []const u8, refs: []const u8) !void {
+    var opened = try gen.mapFile(io, try std.fmt.bufPrint(&path_buf, "{s}/model.safetensors", .{models}));
+    defer opened.destroy(io);
+    try net.open(opened.memory);
+    const memory = try System.take(gen.cutout.work_bytes + (64 << 20));
+    defer System.give(memory);
+    var w: plain.Worker = .{ .pool = &pool, .memory = memory, .look = &stage };
+    looking_refs = refs;
+    looking_at = if (part == .cutout) "cutout" else "mask";
+    const side: usize = if (part == .cutout) gen.cutout.side else gen.clipseg.side;
+    const bytes = try w.takeOf(u8, side * side * 3);
+    const path: []const u8 = if (part == .cutout) "cutout_picture.rgb" else "mask_picture.rgb";
+    if ((try readAll(refs, path, bytes)).len != bytes.len) return error.WrongSize;
+    const image = try w.map(side, side, 3);
+    plain.normalised(bytes, image.x);
+    const sure = try w.take(side * side);
+    const from = gen.device.now();
+    if (part == .cutout) {
+        try gen.cutout.run(&w, &net, image, sure);
+        std.debug.print("  {d} layers of {d}\n", .{ w.layers_done, gen.cutout.layers });
+    } else {
+        const seen = try gen.clipseg.see(&w, &net, image);
+        // The merges beside the net's numbers: far above any small file.
+        const merges = try w.takeOf(u8, 4 << 20);
+        const dictionary: gen.clip_words.Words = try .open(&w, try readAll(models, "merges.txt", merges));
+        // For each text its length, its bytes, the count of tokens, the tokens.
+        var list: [64 << 10]u8 align(4) = undefined;
+        var rest: []const u8 = try readAll(refs, "mask_tokens.bin", &list);
+        var good: u32 = 0;
+        var all: u32 = 0;
+        var ids: [gen.clip_words.max_tokens]u32 = undefined;
+        var first: [gen.clip_words.max_tokens]u32 = undefined;
+        var first_count: usize = 0;
+        while (rest.len != 0) : (all += 1) {
+            const len = std.mem.readInt(u32, rest[0..4], .little);
+            const text = rest[4..][0..len];
+            const count = std.mem.readInt(u32, rest[4 + len ..][0..4], .little);
+            const want = rest[8 + len ..][0 .. count * 4];
+            rest = rest[8 + len + count * 4 ..];
+            const got = dictionary.tokens(text, &ids) orelse return error.NoTokens;
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(ids[0..got.count]), want)) good += 1 else {
+                failed = true;
+                std.debug.print("other tokens for: {s}\n", .{text[0..@min(text.len, 60)]});
+            }
+            if (all == 0) {
+                first = ids;
+                first_count = got.count;
+            }
+        }
+        std.debug.print("tokens: {d} of {d} texts the same\n", .{ good, all });
+        var meaning: gen.clipseg.Meaning = undefined;
+        try gen.clipseg.understand(&w, &net, first[0..first_count], &meaning);
+        try gen.clipseg.find(&w, &net, &seen, &meaning, sure);
+        std.debug.print("  {d} layers of {d}\n", .{ w.layers_done, gen.clipseg.layers(1) });
+    }
+    std.debug.print("  {t}: {d} ms with the comparing, {d} MB\n", .{ part, (gen.device.now() - from) / 1_000_000, w.peak >> 20 });
+}
+
 fn check(part: Part, on_card: bool, models: []const u8, refs: []const u8) !void {
-    (if (part == .walk) walk(refs) else checkPart(part, on_card, models, refs)) catch |err| {
+    (if (part == .walk) walk(refs) else if (part == .cutout or part == .mask) looking(part, models, refs) else checkPart(part, on_card, models, refs)) catch |err| {
         const file = switch (part) {
             .tokens, .text => "text_encoder.gguf",
             .decode, .encode => "vae.safetensors",
+            .cutout, .mask => "model.safetensors",
             else => "transformer.gguf",
         };
         std.debug.print("{t}: {t}", .{ part, err });
@@ -382,6 +480,6 @@ fn checkPart(part: Part, on_card: bool, models: []const u8, refs: []const u8) !v
             try vae.encode(&d, pixels, high, wide, out);
             compare("encode", out, want, if (loose) 2e-2 else 1e-4);
         },
-        .walk, .all => unreachable,
+        .walk, .all, .cutout, .mask => unreachable,
     }
 }

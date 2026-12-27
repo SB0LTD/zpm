@@ -1,0 +1,173 @@
+{
+ "protocol": 1,
+ "id": "sbai-sound",
+ "name": "sbai sound",
+ "program": "sound_engine.exe",
+ "args": [],
+ "loads": true,
+ "models": [
+  {
+   "id": "voxcpm2",
+   "name": "VoxCPM2",
+   "license": "Apache-2.0",
+   "note": "Speaks 30 languages, Hebrew among them, and finds the language in the text by itself. Describes voices in words, copies them from a recording and changes words of a recording.",
+   "path": "C:\\Just-Things\\Projects\\Models\\voxcpm2",
+   "memory_mb": 5000,
+   "tasks": [
+    "speech",
+    "edit_speech"
+   ],
+   "max_text": 4000,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "clone": true,
+   "max_input_s": 30,
+   "max_ranges": 8,
+   "max_cast": 4,
+   "present_words": true,
+   "voices": [
+    {
+     "id": "any",
+     "name": "Any voice",
+     "about": ""
+    },
+    {
+     "id": "calm-woman",
+     "name": "Calm woman",
+     "about": "A calm, warm voice of a woman in her forties, speaking clearly"
+    },
+    {
+     "id": "young-woman",
+     "name": "Young woman",
+     "about": "A bright, friendly voice of a young woman, lively pace"
+    },
+    {
+     "id": "deep-man",
+     "name": "Deep man",
+     "about": "A deep, resonant voice of a man in his fifties, slow and steady"
+    },
+    {
+     "id": "young-man",
+     "name": "Young man",
+     "about": "A relaxed, natural voice of a young man, conversational"
+    },
+    {
+     "id": "newsreader",
+     "name": "Newsreader",
+     "about": "A neutral, precise voice of a newsreader, even pace"
+    },
+    {
+     "id": "storyteller",
+     "name": "Storyteller",
+     "about": "An old man telling a story, gentle, expressive, unhurried"
+    },
+    {
+     "id": "child",
+     "name": "Child",
+     "about": "A cheerful voice of a child, high and quick"
+    }
+   ],
+   "options": [
+    {
+     "id": "style",
+     "name": "Voice and style in words",
+     "help": "For example: whispering, sad and slow. It goes together with the voice chosen above.",
+     "kind": "text",
+     "task": "speech"
+    },
+    {
+     "id": "copy",
+     "name": "Copying a voice",
+     "help": "For a recorded voice only. Exactly: goes on from the recording and its words, in the same language. Only the sound: also for another language. By instruction: as the words above say.",
+     "kind": "choice",
+     "choices": [
+      "Automatic",
+      "Exactly, with its words",
+      "Only the sound of the voice",
+      "By instruction"
+     ],
+     "task": "speech"
+    },
+    {
+     "id": "longest",
+     "name": "Longest duration in seconds",
+     "help": "0: as long as the text needs. The end is cut off otherwise, and the result says so.",
+     "kind": "number",
+     "min": 0,
+     "max": 600,
+     "step": 1,
+     "usual": 0,
+     "task": "speech"
+    },
+    {
+     "id": "pace",
+     "name": "Speed of the change",
+     "help": "For changed words, or for the marked parts if no words are changed.",
+     "kind": "number",
+     "min": 0.5,
+     "max": 2,
+     "step": 0.05,
+     "usual": 1,
+     "task": "edit_speech"
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Changed after speaking. Far from 0 it sounds made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 1,
+     "usual": 0
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance",
+     "help": "How closely it keeps to the text and the voice.",
+     "kind": "number",
+     "min": 1,
+     "max": 4,
+     "step": 0.1,
+     "usual": 2
+    },
+    {
+     "id": "steps",
+     "name": "Steps",
+     "help": "More steps take longer and are sometimes cleaner.",
+     "kind": "number",
+     "min": 4,
+     "max": 50,
+     "step": 1,
+     "usual": 10
+    },
+    {
+     "id": "temperature",
+     "name": "Variation",
+     "help": "Low sounds even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.05,
+     "usual": 1
+    },
+    {
+     "id": "loras",
+     "name": "LoRA files",
+     "help": "Voices taught to this model: a name from its folder \"loras\" and a strength, such as anna 0.8. The model is loaded again after a change.",
+     "kind": "text"
+    },
+    {
+     "id": "memory",
+     "name": "Numbers of the model",
+     "help": "Automatic takes 8 bits if the graphics card has too little free memory for 16.",
+     "kind": "choice",
+     "choices": [
+      "Automatic",
+      "16 bits",
+      "8 bits"
+     ]
+    }
+   ]
+  }
+ ]
+}

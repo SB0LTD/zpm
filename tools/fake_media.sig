@@ -85,6 +85,35 @@ const Px = struct {
     var rgba: [max_side * max_side * 4]u8 = undefined;
     var out: [max_side * max_side * 4 + (1 << 17)]u8 = undefined;
 };
+/// What looking at a picture gives: with `things` a black mask with a white
+/// field for each but "unicorn", else a pattern that is there in a disc in
+/// the middle only, with a soft edge. False: nothing was found.
+fn looked(path: []const u8, side: u32, things: ?[]const u8, said: *std.Io.Writer) !bool {
+    const rgba = Px.rgba[0 .. @as(usize, side) * side * 4];
+    for (0..side) |y| for (0..side) |x| {
+        const p = rgba[(y * side + x) * 4 ..][0..4];
+        const dx = @as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(side)) - 0.5;
+        const dy = @as(f32, @floatFromInt(y)) / @as(f32, @floatFromInt(side)) - 0.5;
+        p.* = if (things != null) .{ 0, 0, 0, 255 } else .{ 220, 120, 40, @intFromFloat(std.math.clamp((0.35 - @sqrt(dx * dx + dy * dy)) * 20, 0, 1) * 255) };
+    };
+    var n: usize = 0;
+    if (things) |all| {
+        var it = std.mem.tokenizeScalar(u8, all, ',');
+        while (it.next()) |raw| {
+            const thing = std.mem.trim(u8, raw, " ");
+            if (thing.len == 0) continue;
+            const none = std.mem.startsWith(u8, thing, "unicorn");
+            try said.print("{s}: {s}. ", .{ if (none) "Not found" else "Found", thing });
+            if (none) continue;
+            const left = side / 8 + n % 3 * side / 4;
+            for (side / 4..side / 2) |y| @memset(rgba[(y * side + left) * 4 ..][0 .. side / 5 * 4], 255);
+            n += 1;
+        }
+        if (n == 0) return false;
+    }
+    try save(path, Px.out[0..try png.encodeRGBA(rgba, side, side, &Px.out)]);
+    return true;
+}
 /// `k`: how far the picture is, 0 to 1; `shift` moves it (frames).
 fn pattern(path: []const u8, w: u32, h: u32, prompt: []const u8, seed: u64, k: f32, shift: f32) !void {
     var random = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(seed, prompt));
@@ -181,7 +210,12 @@ fn run(r: *const media.Run) !void {
     const count = @max(1, r.count);
     if (r.task == .image or r.task == .video) if (r.width > max_side or r.height > max_side) return refuse(r, .unsupported_option, "This engine makes pictures up to 1024 pixels wide and high.");
     for ([_][]const u8{ r.source, r.mask, r.end_image, r.voice_file }) |path| if (path.len != 0) {
-        var f = files.File.openReadOnly(path) catch return refuse(r, .input_invalid, "An input file can not be read.");
+        // A video goes on from a folder of pictures, too.
+        const clip = r.task == .video and std.mem.eql(u8, path, r.source) and !std.ascii.endsWithIgnoreCase(path, ".png") and !std.ascii.endsWithIgnoreCase(path, ".jpg");
+        var fifth: [1200]u8 = undefined;
+        const file = if (clip) try std.fmt.bufPrint(&fifth, "{s}\\000005.png", .{path}) else path;
+        if (clip) try say(.{ .note = .{ .id = r.id, .text = if (std.mem.startsWith(u8, option(r, "keep"), "Redo")) "Begins with the first five pictures." else "Goes on from the last five pictures." } });
+        var f = files.File.openReadOnly(file) catch return refuse(r, .input_invalid, "An input file can not be read.");
         f.close();
     };
     var path: [1200]u8 = undefined;
@@ -221,6 +255,14 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
                 h = 768;
             }
             const p = try std.fmt.bufPrint(path, "{s}\\{d}.png", .{ out, item });
+            if (r.workflow == .cutout or r.workflow == .mask) {
+                var said_: [1200]u8 = undefined;
+                var said: std.Io.Writer = .fixed(&said_);
+                const any = try looked(p, 512, if (r.workflow == .mask) r.prompt else null, &said);
+                if (said.end != 0) try say(.{ .note = .{ .id = r.id, .text = std.mem.trimEnd(u8, said.buffered(), " ") } });
+                if (any) try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = p } });
+                return;
+            }
             if (!asked(r, .stray)) try pattern(p, w, h, r.prompt, seed, 1, 0);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = p, .seed = seed } });
         },
@@ -325,7 +367,8 @@ fn work() !void {
             .run => {},
         }
         const from = host.nowNs();
-        try load(&S.r);
+        // (what only looks at a picture leaves the loaded model alone)
+        if (S.r.workflow != .cutout and S.r.workflow != .mask) try load(&S.r);
         var cancelled = false;
         if (!S.r.load_only) run(&S.r) catch |err| switch (err) {
             error.Told => continue,

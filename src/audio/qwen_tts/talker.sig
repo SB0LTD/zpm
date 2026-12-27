@@ -76,6 +76,9 @@ pub const Talker = struct {
     history: [context]u16,
     frames: usize,
     random: sampler.Sampler,
+    /// How freely it chooses; `init` sets the model's own.
+    temperature: f32,
+    pub const usual_temperature = 0.9;
 
     pub fn floatsNeeded() usize {
         return Net.floats(plan_module.TALKER_LAYERS, context) + Net.floats(plan_module.PREDICTOR_LAYERS, GROUPS) + context * HEAD;
@@ -87,6 +90,7 @@ pub const Talker = struct {
         self.plan = plan;
         self.pool = pool;
         self.scratch = .{};
+        self.temperature = usual_temperature;
         const first = Net.floats(plan_module.TALKER_LAYERS, context);
         const second = Net.floats(plan_module.PREDICTOR_LAYERS, GROUPS);
         self.talker = .{ .decoder = &plan.talker, .capacity = context, .kept = memory[0..first] };
@@ -146,7 +150,7 @@ pub const Talker = struct {
     pub fn next(self: *Talker, out: *Codes) Error!bool {
         try self.pass(self.plan.codec_head);
         if (self.frames < 2) self.logits[plan_module.CODEC_EOS] = -1e30;
-        out[0] = self.random.sample(&self.logits, self.history[0..self.frames], .{ .suppress_reserved = true }) catch return error.Failed;
+        out[0] = self.random.sample(&self.logits, self.history[0..self.frames], .{ .suppress_reserved = true, .temperature = self.temperature }) catch return error.Failed;
         if (out[0] == plan_module.CODEC_EOS) return false;
         self.history[self.frames] = out[0];
         self.frames += 1;
@@ -157,7 +161,7 @@ pub const Talker = struct {
             self.input = @splat(0);
             try self.code(if (g == 1) self.plan.codec_embedding else self.plan.predictor_embeddings[g - 2], out[g - 1]);
             try self.forward(&self.predictor, g, self.plan.predictor_heads[g - 1]);
-            out[g] = self.random.sample(self.logits[0..plan_module.ACOUSTIC_VOCABULARY], &.{}, .{ .repetition_penalty = 1 }) catch return error.Failed;
+            out[g] = self.random.sample(self.logits[0..plan_module.ACOUSTIC_VOCABULARY], &.{}, .{ .repetition_penalty = 1, .temperature = self.temperature }) catch return error.Failed;
         }
         try self.frame(out);
         return true;

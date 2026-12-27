@@ -6,6 +6,11 @@
 //!   schedule     steps and noise
 //!   device       the card, or the processor for tests
 //!   pipeline     all of it together
+//!
+//! And two nets that look at a picture, on the processor:
+//!   cutout       what stands in front (BiRefNet, MIT)
+//!   clipseg      where the things are that words name (CLIPSeg, Apache-2.0)
+//!   plain        the layers both are made of
 const std = @import("std");
 pub const kernels = @import("kernels.sig");
 pub const device = @import("device.sig");
@@ -23,6 +28,10 @@ pub const lora = @import("lora.sig");
 pub const lora_facts = @import("lora_facts.sig");
 pub const schedule = @import("schedule.sig");
 pub const pipeline = @import("pipeline.sig");
+pub const plain = @import("plain.sig");
+pub const cutout = @import("cutout.sig");
+pub const clip_words = @import("clip_words.sig");
+pub const clipseg = @import("clipseg.sig");
 
 /// Memory straight from the system: too much for a program's image.
 pub const System = struct {
@@ -59,5 +68,9 @@ test {
     _ = step_cache;
     _ = enlarge;
     _ = faces;
+    _ = plain;
+    _ = cutout;
+    _ = clip_words;
+    _ = clipseg;
     _ = @import("tests.sig");
 }

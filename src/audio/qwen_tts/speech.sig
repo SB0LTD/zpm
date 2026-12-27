@@ -23,6 +23,7 @@ pub const RATE = codec_plan.SAMPLE_RATE;
 pub const FRAME = codec_plan.SAMPLES_PER_FRAME;
 pub const max_frames = talking.context;
 pub const max_tokens = talking.max_tokens;
+pub const usual_temperature = talking.Talker.usual_temperature;
 pub const Codes = talking.Codes;
 
 /// With the model's codes for them.
@@ -218,6 +219,8 @@ pub fn say(speaker: *Speaker, text: []const u8, language: usize, voice: *const v
         const s = try speaker.speak(text, language, .{ .text = sample.text, .codes = sample.codes }, seed +% @as(u64, i) *% 0x9e3779b97f4a7c15, out[0 .. most * FRAME], cancel);
         last = s.frames;
         if (!s.cut and s.frames >= n) return .{ .frames = s.frames, .sure = true };
+        // The caller wants no more than this.
+        if (s.cut and s.frames == most and most < 20 + 6 * n) return .{ .frames = s.frames, .sure = true };
     }
     return .{ .frames = last, .sure = false };
 }

@@ -8,6 +8,7 @@ const gen = @import("image_gen");
 const safetensors = @import("safetensors");
 const device = gen.device;
 const weights = gen.weights;
+const kernels = gen.kernels;
 const nn = gen.nn;
 const Device = device.Device;
 const Tensor = weights.Tensor;
@@ -231,6 +232,21 @@ pub fn rowOn(d: *Device, file: *const Gguf, changes: ?*Changes, name: []const u8
     return to;
 }
 
+/// What one of the user's files (lora.sig) adds to a matrix: up . down, in
+/// main memory as the products read it, `line` numbers for each output or
+/// input. The strength is in `up`.
+pub const More = struct {
+    kind: device.Type,
+    line: u64,
+    up: []const u8,
+    down: []const u8,
+
+    fn at(x: *const More, from: []const u8, i: u64) f32 {
+        return kernels.value(nn.number(x.kind), @intFromPtr(from.ptr), @intCast(i));
+    }
+};
+pub const max_more = 8;
+
 /// A matrix with a row that is added to its result, and what a file with
 /// changes adds to it. The changes stay in the file, too: they are sent
 /// along each time, which is little beside the matrix.
@@ -241,6 +257,7 @@ pub const Dense = struct {
     down: ?Tensor = null,
     up: ?Tensor = null,
     rank: u64 = 0,
+    more: []const More = &.{},
 
     pub fn open(file: *const Gguf, changes: ?*Changes, name: []const u8, outputs: u64, inputs: u64) Error!Dense {
         var full: weights.Name = .{};
@@ -259,28 +276,44 @@ pub const Dense = struct {
     /// Room for `unpack` beside the matrix itself.
     pub fn extra(self: *const Dense, d: *const Device) u64 {
         const file = if (self.matrix.place == 0) std.mem.alignForward(u64, self.matrix.from.bytes.len, 256) else 0;
-        if (self.down == null) return file;
+        if (self.down == null and self.more.len == 0) return file;
         const m = &self.matrix;
-        return file + (m.outputs + m.inputs) * (self.rank + 16) * 2 * device.width(d.operand) + 2 * 1280 * m.inputs * 4 + 4096;
+        var parts: u64 = 0;
+        for (self.more) |x| parts += x.up.len + x.down.len + 512;
+        if (self.down != null) parts += (m.outputs + m.inputs) * (self.rank + 16) * 2 * device.width(d.operand);
+        return file + parts + 2 * 1280 * m.inputs * 4 + 4096;
     }
 
     /// As numbers the products read, in memory that is taken for them.
     pub fn unpack(self: *const Dense, d: *Device) Error!u64 {
+        const to = try d.take(self.matrix.outputs * self.matrix.inputs * device.width(d.operand));
+        try self.unpackTo(d, to);
+        return to;
+    }
+    pub fn unpackTo(self: *const Dense, d: *Device, to: u64) Error!void {
         const m = &self.matrix;
-        const to = try d.take(m.outputs * m.inputs * device.width(d.operand));
         const mark = d.used;
         defer d.used = mark;
         var changed = m.*;
-        var added: [1]nn.Added = undefined;
+        var added: [1 + max_more]nn.Added = undefined;
+        var n: usize = 0;
         if (self.down) |down| {
             const line = std.mem.alignForward(u64, self.rank, 16);
             const a = try sent(d, &down, self.rank, m.inputs, line, true);
             const b = try sent(d, &self.up.?, m.outputs, self.rank, line, false);
             added[0] = .{ .block = 0, .matrix = 0, .first = 0, .outputs = m.outputs, .line = line, .up = b, .down = a };
-            changed.added = &added;
+            n = 1;
         }
+        for (self.more) |x| {
+            const up = try d.take(x.up.len);
+            try d.put(up, x.up);
+            const down = try d.take(x.down.len);
+            try d.put(down, x.down);
+            added[n] = .{ .block = 0, .matrix = 0, .first = 0, .outputs = m.outputs, .line = x.line, .up = up, .down = down };
+            n += 1;
+        }
+        changed.added = added[0..n];
         try changed.unpackTo(d, to);
-        return to;
     }
     /// A matrix of the file in the products' kind: its columns, or its rows,
     /// as lines of `line` numbers.
@@ -324,10 +357,19 @@ pub const Dense = struct {
         if (self.down) |down| for (m, 0..) |*x, i| {
             x.* = down.dot(i * in.len, in);
         };
+        // Those of `more` lie turned.
+        var others: [max_more][512]f32 = undefined;
+        for (self.more, others[0..self.more.len]) |*x, *o| {
+            @memset(o, 0);
+            for (in, 0..) |v, i| for (o[0..@intCast(x.line)], 0..) |*y, r| {
+                y.* += v * x.at(x.down, i * x.line + r);
+            };
+        }
         const Job = struct {
             self: *const Dense,
             in: []const f32,
             m: []const f32,
+            others: *const [max_more][512]f32,
             out: []f32,
             const each = 64;
             pub fn run(j: *const @This(), part: usize) void {
@@ -335,10 +377,13 @@ pub const Dense = struct {
                 for (j.out[from..@min(j.out.len, from + each)], from..) |*y, o| {
                     y.* += j.self.matrix.from.dot(o * j.in.len, j.in);
                     if (j.self.up) |up| y.* += up.dot(o * j.m.len, j.m);
+                    for (j.self.more, j.others[0..j.self.more.len]) |*x, *b| for (b[0..@intCast(x.line)], 0..) |v, r| {
+                        y.* += v * x.at(x.up, o * x.line + r);
+                    };
                 }
             }
         };
-        pool.each((out.len + Job.each - 1) / Job.each, &Job{ .self = self, .in = in, .m = m, .out = out });
+        pool.each((out.len + Job.each - 1) / Job.each, &Job{ .self = self, .in = in, .m = m, .others = &others, .out = out });
     }
 };
 

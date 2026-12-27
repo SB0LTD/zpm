@@ -17,8 +17,12 @@ pub const max_line = 1 << 20;
 
 pub const Task = enum { image, video, speech, transcribe, music, convert, separate, edit_speech };
 
-/// Ways to make a picture; other tasks have `create` only.
-pub const Workflow = enum { create, edit, transform, inpaint, extend, upscale, reference };
+/// Ways to make a picture; other tasks have `create` only. The last two look
+/// at the source: `cutout` gives it back with what is behind the thing in
+/// front transparent; `mask` gives a picture as large as the source, white
+/// where the things are that the prompt names ("sofa, red lamp:2": at most
+/// two of its places), or none when nothing was found.
+pub const Workflow = enum { create, edit, transform, inpaint, extend, upscale, reference, cutout, mask };
 
 /// Ways to make music; `again`: the ranges of a source anew.
 pub const MusicWay = enum { song, effect, again, extend, cover };

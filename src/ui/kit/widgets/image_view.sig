@@ -28,8 +28,8 @@ pub const ImageView = struct {
 pub const MAX_ZOOM: f32 = 32;
 
 /// `w` and `h`: the picture's size in its own pixels. True when the view
-/// moved.
-pub fn imageView(ui: *Ui, rect: Rect, key: []const u8, v: *ImageView, image: canvas.ImageId, w: f32, h: f32, o: struct { name: []const u8 = "Picture", toolbar: bool = true }) bool {
+/// moved. `under` draws what is seen through a transparent picture.
+pub fn imageView(ui: *Ui, rect: Rect, key: []const u8, v: *ImageView, image: canvas.ImageId, w: f32, h: f32, o: struct { name: []const u8 = "Picture", toolbar: bool = true, under: ?*const fn (ui: *Ui, r: Rect) void = null }) bool {
     ui.push(key);
     defer ui.pop();
     const t = ui.theme;
@@ -82,6 +82,7 @@ pub fn imageView(ui: *Ui, rect: Rect, key: []const u8, v: *ImageView, image: can
     ui.ok(t.inset(ui.list, rect, t.radius, t.edge(t.accent, 0.25)));
     ui.ok(ui.list.pushRoundClip(rect.inset(1), t.radius - 1));
     const r = Rect.init(rect.x + rect.w / 2 - (w / 2 + v.x) * zoom, rect.y + rect.h / 2 - (h / 2 + v.y) * zoom, w * zoom, h * zoom);
+    if (image != .none) if (o.under) |under| under(ui, r);
     // (no picture yet: a place for it)
     if (image == .none) basic.icon(ui, rect, .image, 32, t.faint) else ui.ok(ui.list.image(image, r, .{}));
     ui.ok(ui.list.popClip());

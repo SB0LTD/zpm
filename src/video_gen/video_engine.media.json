@@ -4,12 +4,14 @@
  "name": "sbai clips",
  "program": "video_engine.exe",
  "args": [],
+ "loads": true,
  "models": [
   {
    "id": "wan2.2-ti2v-5b-fast",
    "name": "Wan 2.2 5B, fast",
    "license": "Apache-2.0",
    "note": "Clips of up to five seconds from words, or from words and a first picture, in three steps. Needs an NVIDIA card with 8 GB.",
+   "tip": "Say what is there, what moves and how, and what the camera does: \"slow pan to the left\", \"it stays still\". One scene for each clip.",
    "path": "C:\\Just-Things\\Projects\\Models\\wan2.2-ti2v-5b",
    "memory_mb": 7000,
    "tasks": ["video"],
@@ -31,7 +33,13 @@
    "max_seconds": 5,
    "seconds": 5,
    "options": [
-    {"id": "memory", "name": "Graphics memory", "help": "Low sends the model's layers to the card for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"], "usual": 0}
+    {"id": "loras", "name": "LoRA files", "help": "Files that teach the model a style or a movement, each with a strength from -2 to 2: \"C:\\Files\\drone.safetensors 0.8; other 1\". They must be made for Wan 2.2 5B; those for 14B do not fit. A name without a folder is looked for in the folder loras beside the model's files. At most 8 together.", "kind": "text"},
+    {"id": "memory", "name": "Memory", "help": "Automatic keeps as many of the model's layers on the graphics card as the size and length of the clip leave room for. Low sends all of them there for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"]},
+    {"id": "anyway", "name": "Go on without enough memory", "help": "Takes more of the graphics card's memory than is free, which Windows then lends from main memory: that can be very slow.", "kind": "toggle"},
+    {"id": "transformer_file", "name": "File of the clip model", "help": "Another build of the same model, as a GGUF file of 6, 8, 16 or 32 bits a weight. Empty: transformer.gguf in the model's folder.", "kind": "text"},
+    {"id": "encoder_file", "name": "File of the text encoder", "help": "Another build of UMT5-XXL, as a GGUF file. Empty: text_encoder.gguf in the model's folder.", "kind": "text"},
+    {"id": "vae_file", "name": "File of the picture coder (VAE)", "help": "A .safetensors file with the same parts. Empty: vae.safetensors in the model's folder.", "kind": "text"},
+    {"id": "keep", "name": "When a clip is given", "help": "Only when the clip goes on from another one: which of its pictures stay. The model was made to begin with one picture; with five, movement goes on, but colours and faces can drift.", "kind": "choice", "choices": ["Go on from its last five pictures", "Redo what follows its first five"]}
    ]
   },
   {
@@ -39,6 +47,7 @@
    "name": "Wan 2.2 5B",
    "license": "Apache-2.0",
    "note": "The whole model with many steps, guidance and words for what to leave out. Takes many times as long as the fast one.",
+   "tip": "Say what is there, what moves and how, and what the camera does: \"slow pan to the left\", \"it stays still\". One scene for each clip.",
    "path": "C:\\Just-Things\\Projects\\Models\\wan2.2-ti2v-5b",
    "memory_mb": 7000,
    "tasks": ["video"],
@@ -61,7 +70,15 @@
    "max_seconds": 5,
    "seconds": 5,
    "options": [
-    {"id": "memory", "name": "Graphics memory", "help": "Low sends the model's layers to the card for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"], "usual": 0}
+    {"id": "loras", "name": "LoRA files", "help": "Files that teach the model a style or a movement, each with a strength from -2 to 2: \"C:\\Files\\drone.safetensors 0.8; other 1\". They must be made for Wan 2.2 5B; those for 14B do not fit. A name without a folder is looked for in the folder loras beside the model's files. At most 8 together.", "kind": "text"},
+    {"id": "memory", "name": "Memory", "help": "Automatic keeps as many of the model's layers on the graphics card as the size and length of the clip leave room for. Low sends all of them there for each step: it takes less of its memory and more time.", "kind": "choice", "choices": ["Automatic", "Low"]},
+    {"id": "anyway", "name": "Go on without enough memory", "help": "Takes more of the graphics card's memory than is free, which Windows then lends from main memory: that can be very slow.", "kind": "toggle"},
+    {"id": "transformer_file", "name": "File of the clip model", "help": "Another build of the same model, as a GGUF file of 6, 8, 16 or 32 bits a weight. Empty: transformer.gguf in the model's folder.", "kind": "text"},
+    {"id": "encoder_file", "name": "File of the text encoder", "help": "Another build of UMT5-XXL, as a GGUF file. Empty: text_encoder.gguf in the model's folder.", "kind": "text"},
+    {"id": "vae_file", "name": "File of the picture coder (VAE)", "help": "A .safetensors file with the same parts. Empty: vae.safetensors in the model's folder.", "kind": "text"},
+    {"id": "keep", "name": "When a clip is given", "help": "Only when the clip goes on from another one: which of its pictures stay. The model was made to begin with one picture; with five, movement goes on, but colours and faces can drift.", "kind": "choice", "choices": ["Go on from its last five pictures", "Redo what follows its first five"]},
+    {"id": "shift", "name": "Shift", "help": "Above 5, more steps go into the movement and the layout; below, more into the details.", "kind": "number", "min": 1, "max": 20, "step": 0.5, "usual": 5},
+    {"id": "step_cache", "name": "Leave out steps", "help": "0 works out every step. Otherwise a step that would change about the same as the last one is left out for the most part: 0.05 is careful, 0.2 is fast and coarser. Takes up to 3 GB of main memory.", "kind": "number", "min": 0, "max": 0.5, "step": 0.01, "usual": 0}
    ]
   }
  ]

@@ -104,6 +104,7 @@ pub const Event = struct {
     status: u16,
     /// 0 for keyless requests.
     key_id: u64,
+    person: u64 = 0,
     started_ms: u64,
     duration_ms: u64,
     bytes_sent: u64,
@@ -135,6 +136,12 @@ pub fn Server(comptime config: Config) type {
         routes: []const Route = &.{},
         keys: *api_keys.Ring = undefined,
         ctx: ?*anyopaque = null,
+        /// Asked for a key that is not in `keys`.
+        others: ?*const fn (ctx: ?*anyopaque, presented: []const u8) ?api_keys.Granted = null,
+        /// Asked for every request that has a route, public ones too, once
+        /// its key is known and before its body is read. What it returns is
+        /// the answer; null lets the request through.
+        gate: ?*const fn (ctx: ?*anyopaque, req: *Request, route: *const Route) ?Refusal = null,
         /// Called on the connection's thread after each request.
         observer: ?*const fn (ctx: ?*anyopaque, event: Event) void = null,
         listener: net.Listener = .{},
@@ -213,6 +220,8 @@ pub fn Server(comptime config: Config) type {
             self.running = false;
         }
 
+        pub const Refusal = struct { status: u16, code: []const u8, message: []const u8 };
+
         // ── Request ──
 
         pub const Header = struct { name: []const u8, value: []const u8 };
@@ -229,6 +238,8 @@ pub fn Server(comptime config: Config) type {
             body: []const u8 = "",
             key_id: u64 = 0,
             access: Access = .inference,
+            /// Somebody else than the owner of the keys: `Granted.person`.
+            person: u64 = 0,
             headers: []const Header,
             slot: *Slot,
             /// A body that is here already, for a request that one handler
@@ -512,8 +523,6 @@ pub fn Server(comptime config: Config) type {
                 self.stream.writeAll(bytes) catch |err| return if (err == error.SendFailed) error.ClientGone else err;
             }
 
-            const Refusal = struct { status: u16, code: []const u8, message: []const u8 };
-
             /// One request and its answer. True to keep the connection.
             fn exchange(self: *Slot) bool {
                 const server = self.server;
@@ -547,7 +556,7 @@ pub fn Server(comptime config: Config) type {
                 var req: Request = undefined;
                 var res: Response = .{ .slot = self, .head_only = false, .keep_alive = false, .http10 = false };
                 if (self.parse(self.head[0..end], &req, &res)) |refusal| {
-                    self.refuse(refusal);
+                    if (refusal.status != 421 or !self.byNumber(&req)) self.refuse(refusal);
                     return false;
                 }
                 _ = server.active.fetchAdd(1, .acq_rel);
@@ -566,6 +575,7 @@ pub fn Server(comptime config: Config) type {
                     .path = self.path,
                     .status = res.status,
                     .key_id = req.key_id,
+                    .person = req.person,
                     .started_ms = started,
                     .duration_ms = sys.monotonicMs() - started,
                     .bytes_sent = res.sent,
@@ -579,6 +589,29 @@ pub fn Server(comptime config: Config) type {
             fn refuse(self: *Slot, r: Refusal) void {
                 var res: Response = .{ .slot = self, .head_only = false, .keep_alive = false, .http10 = false };
                 res.fail(r.status, r.code, r.message) catch {};
+            }
+
+            /// Somebody opened a page by the name of the computer. A name can
+            /// be pointed anywhere, so the server answers to none; the page
+            /// says where it is.
+            fn byNumber(self: *Slot, req: *const Request) bool {
+                const server = self.server;
+                if (req.method != .GET or server.options.allowed_hosts.len != 0) return false;
+                const page = for (server.routes) |*r| {
+                    if (r.linked and r.method == .GET and std.mem.eql(u8, r.path, req.path)) break r.path;
+                } else return false;
+                const ip: [4]u8 = switch (server.options.bind) {
+                    .loopback => .{ 127, 0, 0, 1 },
+                    .network => |a| a,
+                };
+                if (std.mem.allEqual(u8, &ip, 0)) return false;
+                var where: [120]u8 = undefined;
+                var out: [900]u8 = undefined;
+                const url = std.fmt.bufPrint(&where, "http{s}://{d}.{d}.{d}.{d}:{d}{s}", .{ if (server.options.identity != null) "s" else "", ip[0], ip[1], ip[2], ip[3], server.port(), page }) catch return false;
+                const body = std.fmt.bufPrint(&out, "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Another address</title><h1>Open it by its number</h1><p>This page does not answer to the name of a computer, because a name can be made to lead elsewhere. It is at:</p><p><a href=\"{s}\">{s}</a></p></html>", .{ url, url }) catch return false;
+                var res: Response = .{ .slot = self, .head_only = false, .keep_alive = false, .http10 = false };
+                res.send(421, "text/html; charset=utf-8", body) catch {};
+                return true;
             }
 
             fn bad(message: []const u8) Refusal {
@@ -708,9 +741,14 @@ pub fn Server(comptime config: Config) type {
                     };
                     req.key_id = granted.id;
                     req.access = granted.access;
+                    req.person = granted.person;
                 }
                 const r = route orelse return if (path_known) res.fail(405, "method_not_allowed", "This address does not take that method.") else res.fail(404, "not_found", "There is nothing at this address.");
                 if (!r.public and @backingInt(req.access) < @backingInt(r.access)) return res.fail(403, "permission_denied", "This key may not do that.");
+                if (server.gate) |gate| if (gate(server.ctx, req, r)) |no| {
+                    res.keep_alive = false;
+                    return res.fail(no.status, no.code, no.message);
+                };
                 self.body_limit = r.max_body;
                 if (self.body_mode == .exact and self.body_left > r.max_body) {
                     res.keep_alive = false;
@@ -865,6 +903,7 @@ pub fn Server(comptime config: Config) type {
                 if (v.len > 7 and text.eqlFold(v[0..7], "bearer ")) presented = std.mem.trim(u8, v[7..], " ");
             } else if (req.header("x-api-key")) |v| presented = v;
             if (presented.len > 0) if (self.keys.check(presented, sys.unixMs())) |granted| return granted;
+            if (presented.len > 0) if (self.others) |ask| if (ask(self.ctx, presented)) |granted| return granted;
             // Keyless mode ignores whatever a client puts in the key field:
             // most insist on sending something.
             // Never for a browser: a page that may ask still shows a key.

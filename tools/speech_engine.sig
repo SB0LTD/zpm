@@ -235,7 +235,15 @@ fn work(job: *Job) !void {
     const m = &Static.manifest.models.items[which];
     if (!m.can(r.task) or r.workflow != .create) return job.refuse(.unsupported_option, "This model can not do this.");
     if (r.count > 1) return job.refuse(.unsupported_option, "One result a run.");
-    if (r.options.json.len != 0 and !std.mem.eql(u8, r.options.json, "{}")) return job.refuse(.unsupported_option, "This model has no further options.");
+    var o: Options = .{};
+    if (r.options.json.len != 0 and !std.mem.eql(u8, r.options.json, "{}")) {
+        if (r.task != .speech or m.options.n == 0) return job.refuse(.unsupported_option, "This model has no further options.");
+        var none: [0]u8 = .{};
+        var room: media.Room = .{ .buf = &none };
+        media.shape.parse(Options, &o, r.options.json, &room) catch return job.refuse(.unsupported_option, "One of the model's own settings can not be read.");
+        if (!(o.temperature >= 0.05 and o.temperature <= 1.5)) return job.refuse(.unsupported_option, "The temperature lies between 0.05 and 1.5.");
+        if (!(o.most_tokens >= 0 and o.most_tokens <= 8192)) return job.refuse(.unsupported_option, "The most tokens lie between 0 and 8192.");
+    }
     if (r.language.len != 0 and !offers(m, r.language)) return job.refuse(.unsupported_option, "This model does not know this language.");
     // Everything that can be wrong with the run first: loading takes time.
     switch (r.task) {
@@ -265,11 +273,19 @@ fn work(job: *Job) !void {
             if (!offers(m, tts.languages[language].code)) return job.refuse(.unsupported_option, "This model does not read this language aloud well enough.");
             try ready(job, which);
             if (r.language.len == 0 and heard == null) try say(.{ .note = .{ .id = r.id, .text = "No language was chosen: the text is read as English." } });
-            try speak(job, voice, language);
+            Static.speaker.talking.temperature = @floatCast(o.temperature);
+            try speak(job, voice, language, @intFromFloat(o.most_tokens));
         },
         else => return job.refuse(.unsupported_option, "This model can not do this."),
     }
 }
+
+/// What a model that speaks has beside the usual settings.
+const Options = struct {
+    temperature: f64 = tts.usual_temperature,
+    /// Of 80 ms each; 0: as many as the text needs.
+    most_tokens: f64 = 0,
+};
 
 /// A manifest without languages leaves them open.
 fn offers(m: *const media.Model, language: []const u8) bool {
@@ -318,7 +334,7 @@ fn fits(speaker: *tts.Speaker, piece: []const u8) bool {
     return (speaker.encode(piece, &speaker.tokens) catch return false) <= 45;
 }
 
-fn speak(job: *Job, voice: *const tts.voices.Voice, language: usize) !void {
+fn speak(job: *Job, voice: *const tts.voices.Voice, language: usize, most: usize) !void {
     const r = job.run;
     var path: [2048]u8 = undefined;
     const name = std.fmt.bufPrint(&path, "{s}\\speech.wav", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
@@ -333,10 +349,18 @@ fn speak(job: *Job, voice: *const tts.voices.Voice, language: usize) !void {
     var cutter: tts.pieces.Cutter = .{ .text = r.prompt };
     try job.progress("speaking", 0, r.prompt.len);
     var i: u64 = 0;
+    var made: usize = 0;
+    var cut = false;
     while (cutter.next(&Static.speaker, fits)) |piece| : (i += 1) {
         if (!tts.pieces.spoken(piece.text)) continue;
-        const s = try tts.say(&Static.speaker, piece.text, language, voice, r.seed +% i, &Static.samples, .{ .context = job, .requested = &Job.stop });
+        const room = if (most == 0) tts.max_frames else @min(tts.max_frames, most - made);
+        if (room == 0) {
+            cut = true;
+            break;
+        }
+        const s = try tts.say(&Static.speaker, piece.text, language, voice, r.seed +% i, Static.samples[0 .. room * tts.FRAME], .{ .context = job, .requested = &Job.stop });
         doubtful += @intFromBool(!s.sure);
+        made += s.frames;
         const n = s.frames * tts.FRAME;
         tts.level(Static.samples[0..n]);
         for (Static.samples[0..n], Static.pcm[0..n]) |x, *y| y.* = @intFromFloat(@round(x * 32767));
@@ -358,7 +382,7 @@ fn speak(job: *Job, voice: *const tts.voices.Voice, language: usize) !void {
         var text: [160]u8 = undefined;
         try say(.{ .note = .{ .id = r.id, .text = try std.fmt.bufPrint(&text, "{d} of the text's pieces may be spoken wrongly: listen to them, or try another seed.", .{doubtful}) } });
     }
-    try say(.{ .result = .{ .id = r.id, .kind = .audio, .path = name, .seed = r.seed } });
+    try say(.{ .result = .{ .id = r.id, .kind = .audio, .path = name, .seed = r.seed, .cut = cut or (most != 0 and made >= most) } });
 }
 fn write(job: *const Job, file: std.Io.File, at: *u64, pcm: []const i16) !void {
     file.writePositionalAll(io, std.mem.sliceAsBytes(pcm), at.*) catch return job.refuse(.no_space, "The recording can not be written: the disk may be full.");
