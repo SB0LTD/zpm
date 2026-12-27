@@ -17,6 +17,7 @@ const Win = struct {
     extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) c_int;
     extern "kernel32" fn RemoveDirectoryW([*:0]const u16) callconv(.winapi) c_int;
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn GetFileTime(*anyopaque, ?*u64, ?*u64, *align(4) u64) callconv(.winapi) c_int;
     extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
     extern "kernel32" fn FindFirstFileW([*:0]const u16, *Found) callconv(.winapi) *anyopaque;
     extern "kernel32" fn FindNextFileW(*anyopaque, *Found) callconv(.winapi) c_int;
@@ -66,6 +67,8 @@ fn failed(what: []const u8, path: []const u8, e: Error) Error {
 /// system may drop them again.
 pub const Map = struct {
     bytes: []const u8 = "",
+    /// When it was written last; 0 when the system does not say.
+    written: u64 = 0,
 
     pub fn open(path: []const u8) Error!Map {
         if (!windows) return error.UnsupportedPlatform;
@@ -79,7 +82,9 @@ pub const Map = struct {
         const map = Win.CreateFileMappingW(file, null, 2, 0, 0, null) orelse return failed("mapping", path, error.FileUnreadable);
         defer _ = Win.CloseHandle(map);
         const ptr = Win.MapViewOfFile(map, 4, 0, 0, 0) orelse return failed("mapping", path, error.FileUnreadable);
-        return .{ .bytes = ptr[0..@intCast(size)] };
+        var written: u64 = 0;
+        if (Win.GetFileTime(file, null, null, &written) == 0) written = 0;
+        return .{ .bytes = ptr[0..@intCast(size)], .written = written };
     }
     pub fn close(m: *Map) void {
         if (windows and m.bytes.len > 0) _ = Win.UnmapViewOfFile(m.bytes.ptr);

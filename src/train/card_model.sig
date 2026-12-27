@@ -210,6 +210,12 @@ pub const Engine = struct {
     gradients: u64 = 0,
     gradient_bytes: usize = 0,
 
+    /// The matrices that do not learn come first, so their places hang on
+    /// nothing that a run can choose but the model and its bits.
+    still_bytes: u64 = 0,
+    /// Set before `fill`: they are there already, from the run before.
+    still_there: bool = false,
+
     // On the host.
     /// Gradients of the eyes that the card does not have yet.
     eyes_wait: bool = false,
@@ -342,6 +348,10 @@ pub const Engine = struct {
         // The table alone is read on the host when another matrix is last.
         if (s.tied and !e.plan.vectors) e.table = try e.frozen(&m.table, s.vocab, s.width);
         if (!s.tied and !e.plan.vectors) e.out = try e.frozen(&m.out, s.vocab, s.width);
+        for (m.layers, e.layers, 0..) |*from, *to, l| for (&from.linear, &to.linear) |*x, *o| {
+            o.weight = if (l < e.plan.away) 0 else try e.frozen(&x.weight, x.out, x.in);
+        };
+        e.still_bytes = d.used;
         e.last = try e.vector(m.last.gain);
         // Any layer fits in the place of another.
         e.layer_bytes = 0;
@@ -361,7 +371,7 @@ pub const Engine = struct {
         var added: usize = 0;
         // Of the layers without a state, and of those with one.
         var ranks: [2][model.module_count]bool = @splat(@splat(false));
-        for (m.layers, e.layers, 0..) |*from, *to, l| {
+        for (m.layers, e.layers) |*from, *to| {
             for (&from.linear, &to.linear, &ranks[@intFromBool(from.still != null)]) |*x, *o, *r| {
                 if (x.a != model.no_param) for ([_]u32{ x.a, x.b }) |i| {
                     const bytes = matrixBytes(m.params[i].rows, m.params[i].cols);
@@ -376,7 +386,6 @@ pub const Engine = struct {
                     }
                     sized = @max(sized, x.out);
                 }
-                o.weight = if (l < e.plan.away) 0 else try e.frozen(&x.weight, x.out, x.in);
                 o.bias = try e.vector(x.bias);
                 if (e.plan.practise != null and x.a != model.no_param) added = @max(added, x.out * x.in * 4);
                 if (x.weight != .plain or e.plan.practise != null) widest = @max(widest, matrixBytes(x.out, x.in));
@@ -523,13 +532,13 @@ pub const Engine = struct {
         try e.place();
         const m = e.m;
         const s = &m.shape;
-        if (s.tied and !e.plan.vectors) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
-        if (!s.tied and !e.plan.vectors) try e.send(&m.out, null, .{ .card = e.out }, s.vocab, s.width);
+        if (s.tied and !e.plan.vectors and !e.still_there) try e.send(&m.table, null, .{ .card = e.table }, s.vocab, s.width);
+        if (!s.tied and !e.plan.vectors and !e.still_there) try e.send(&m.out, null, .{ .card = e.out }, s.vocab, s.width);
         try e.d.put(e.last, std.mem.sliceAsBytes(m.last.gain));
         for (m.layers, e.layers, 0..) |*from, *to, l| {
             for (&from.linear, &to.linear, e.offsets[@intFromBool(from.still != null)]) |*x, *o, offset| {
                 try e.check();
-                try e.send(&x.weight, x.source, if (l < e.plan.away) .{ .ram = ram[l * e.layer_bytes + offset ..] } else .{ .card = o.weight }, x.out, x.in);
+                if (!e.still_there) try e.send(&x.weight, x.source, if (l < e.plan.away) .{ .ram = ram[l * e.layer_bytes + offset ..] } else .{ .card = o.weight }, x.out, x.in);
                 try e.d.put(o.bias, std.mem.sliceAsBytes(x.bias));
             }
             inline for (.{ "first", "second", "q", "k" }) |name| try e.d.put(@field(to, name), std.mem.sliceAsBytes(@field(from, name).gain));

@@ -10,10 +10,11 @@ writes goes on where it ended), gguf (the same model out of other files), prefer
 written aside), base (an adapter on a base model named by hand), pairs
 (questions and the texts that belong to them), grpo
 (learning from rewards), judge (rewards from a judge), events (the file for TensorBoard), practise (learning with the rounding of an
-export), drafter (a small model that guesses for the large one); on the card also ram, usual (the
+export), drafter (a small model that guesses for the large one), after (several runs in one process); on the card also ram, usual (the
 app's usual settings: context 2048, 32 rows a step) and draft (what came out as GGUF files
 in the decoder, with and without the drafter; needs export_model and decoder_engine, in the
-folder TRAIN_TOOLS or beside the engine). Ends with PASS or FAIL.
+folder TRAIN_TOOLS or beside the engine), practised (the export of a small format that was
+practised holds exactly that; needs export_model and train_practise_check there). Ends with PASS or FAIL.
 
 Only when it is named, with a folder of Qwen3.5 as MODEL_FOLDER: sees (rows with pictures: what
 each group of layers writes, going on, and what is refused).
@@ -25,7 +26,7 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter"] + ["ram", "usual", "draft"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "drafter", "after"] + ["ram", "usual", "draft"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -94,7 +95,7 @@ def hello():
     x = json.loads(subprocess.run([exe, "--hello"], capture_output=True, timeout=20).stdout)
     assert x["type"] == "hello" and x["protocol"] == 1 and "qlora" in x["parameters"]["method"]
     assert x["sees"] == ["qwen3_5"] and "qwen3_5" in x["kinds"] and x["parameters"]["lora_groups"] == ["vision", "language", "attention", "mlp"]
-    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True
+    assert x["parameters"]["practise_format"] == ["off", "int4", "int8"] and x["parameters"]["drafter"] is True and x["next"] is True
 def loss():
     # Plain text of single known tokens, so that no tokenizer is needed here.
     v = json.load(open(os.path.join(model, "tokenizer.json"), encoding="utf8"))["model"]["vocab"]
@@ -408,6 +409,60 @@ def draft():
         print(f"   practised int8: losses {l[0]:.4f} .. {l[-1]:.4f}, held out {held:.4f}; the Q8_0 file {after:.4f}", words)
         assert after < 2 * held + 0.01 and words == [a for _, a in rows]
     finally: shutil.rmtree(os.path.join(work, "out"), True)
+def practised():
+    # What was practised is what the export holds: matrix by matrix, and in the loss of the file.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import train_practise_reference as anew
+    how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4, max_steps=24, evaluate_every=1); losses = {}
+    try:
+        for name, kind, more, lora in ("plain", "Q4_0", {}, {}), ("int4", "Q4_0", dict(practise_format="int4"), {}), ("int8", "Q8_0", dict(practise_format="int8"), {}), ("dora", "Q4_0", dict(practise_format="int4"), dict(lora_kind="dora")), ("full", "Q4_0", dict(practise_format="int4", method="full", learning_rate=2e-5, max_steps=2), {}):
+            d = make("practise", how | more, lora, held=True); l, out = step_losses(d); held = only(out, "evaluation")[-1]["loss"]; result = os.path.join(d, "result"); note = os.path.join(result, "sbai-training.json")
+            assert os.path.exists(note) == bool(more) and (not more or json.load(open(note)) == dict(practised=kind))
+            source = ["--source", result] if name == "full" else ["--source", model, "--adapter", result]; pair = (result, "-") if name == "full" else (model, result)
+            export("practised-" + name, *source, "--type", kind); file = os.path.join(work, "out", f"practised-{name}-{kind}.gguf")
+            compared, wrong, learned = anew.check(*pair, file, lambda x: print("  ", x)); assert compared > 0 and wrong == 0 and (learned > 0 or name == "full")
+            p = subprocess.run([os.path.join(tools, "train_practise_check"), *pair, file], capture_output=True, text=True); print("  ", p.stderr.strip().replace("\n", "\n   ")); assert p.returncode == 0
+            if name == "full": continue
+            # The word table is written in 6 or 8 bits and nobody practised that: a little is lost there.
+            after = losses[name] = step_losses(make("practise2", dict(how, max_steps=1, evaluate_every=0), base=file))[0][0]
+            print(f"   {name}: {l[0]:.4f} .. {l[-1]:.4f}, held out {held:.4f}; the {kind} file {after:.4f}")
+            if more: assert abs(after - held) < 0.1 * held + 0.01
+        assert losses["int4"] < losses["plain"]
+    finally: shutil.rmtree(os.path.join(work, "out"), True)
+def after():
+    # Several runs in one process, as jobs that wait are done: each gives the bytes that it gives alone.
+    how = dict(max_steps=3); kinds = dict(small=(how, dict(lora_rank=4)), large=(how | dict(context=256, learning_rate=5e-4), dict(lora_rank=32, lora_alpha=64)), dora=(how, dict(lora_kind="dora")), wide=(how | dict(method="lora"), {}))
+    def bytes_of(d): return open(os.path.join(d, "result", "adapter_model.safetensors"), "rb").read()
+    alone = {}; slow = {}
+    for k, x in kinds.items():
+        t = time.time(); d = make("after-" + k, *x); l, out = step_losses(d); alone[k] = bytes_of(d); assert len(alone[k]) > 1000 and not only(out, "ready"); slow[k] = time.time() - t
+    assert len(set(alone.values())) == len(kinds)
+    order = ["small", "large", "small", "dora", "wide", "wide", "small"]; same = [False, True, True, True, False, True, False]
+    places = [make(f"after-{i}", *kinds[k]) for i, k in enumerate(order)]
+    p = subprocess.Popen([exe, "--run", places[0], "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
+    def tell(x): p.stdin.write(json.dumps(x).encode() + b"\n"); p.stdin.flush()
+    def hear(last):
+        out = []
+        while not out or out[-1]["type"] not in (last, "error"):
+            line = p.stdout.readline(); assert line, (p.wait(), out[-3:]); out.append(json.loads(line))
+        assert out[-1]["type"] == last, out[-1]; return out
+    try:
+        tell(dict(type="go"))
+        for i, k in enumerate(order):
+            t = time.time()
+            if i: tell(dict(type="run", folder=places[i])); tell(dict(type="go"))
+            out = hear("ready"); assert out[-2] == dict(type="done", stopped=False, result="result")
+            kept = "still on the card" in str(only(out, "log")); print(f"   {k}: {time.time() - t:.1f} s, alone {slow[k]:.1f} s; {'the model was there' if kept else 'the model was loaded'}")
+            assert bytes_of(places[i]) == alone[k], k
+            assert not card or kept == same[i], (i, k, kept)
+        # Going on from a checkpoint works there as well, and a run that is stopped ends the process.
+        d = make("after-on", how | dict(max_steps=6, save_every=3, keep_checkpoints=0), dict(lora_rank=4)); l, out = step_losses(d); whole = bytes_of(d); shutil.rmtree(os.path.join(d, "result"))
+        tell({"type": "run", "folder": d, "from": "checkpoints/3"}); hear("ready"); assert bytes_of(d) == whole
+        tell(dict(type="run", folder=make("after-stop", how | dict(max_steps=1000), dict(lora_rank=4)))); hear("step"); tell(dict(type="stop", save=False)); hear("done"); assert p.wait(60) == 0 and p.stdout.read() == b""
+        # The studio wants no more: nothing stays.
+        p = subprocess.Popen([exe, "--run", make("after-0", *kinds["small"]), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); hear("ready"); p.stdin.close(); assert p.wait(30) == 0
+        # A run that fails says so once, and the process ends.
+        p = subprocess.Popen([exe, "--run", make("after-0", dict(practise_format="fp8", method="lora")), "--wait", *device], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work); out = p.stdout.read().splitlines(); assert p.wait(30) == 1 and json.loads(out[-1])["type"] == "error"
+    finally: p.kill()
 def ram():
     # Layers that wait in RAM change where they lie and no byte of the result.
     def go(*how, **more):

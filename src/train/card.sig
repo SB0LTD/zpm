@@ -162,6 +162,7 @@ const Driver = struct {
     cuMemsetD8_v2: *const fn (u64, u8, usize) callconv(.c) c_int,
     cuMemcpyHtoD_v2: *const fn (u64, *const anyopaque, usize) callconv(.c) c_int,
     cuMemcpyDtoH_v2: *const fn (*anyopaque, u64, usize) callconv(.c) c_int,
+    cuMemcpyDtoD_v2: *const fn (u64, u64, usize) callconv(.c) c_int,
     cuModuleLoadDataEx: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int,
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
@@ -220,6 +221,7 @@ pub const Card = struct {
     functions: [std.enums.values(Kernel).len]?*anyopaque = undefined,
     teams: [std.enums.values(Team).len]?*anyopaque = undefined,
     memory: u64 = 0,
+    memory_bytes: u64 = 0,
     pinned: ?*anyopaque = null,
     pinned_bytes: u64 = 0,
     aside: Aside = .{},
@@ -270,7 +272,49 @@ pub const Card = struct {
         }
         if (c.aside.stream == null) try c.openAside();
         try c.check("cuMemAlloc", d.cuMemAlloc_v2(&c.memory, bytes));
-        return .{ .kind = .{ .card = c }, .base = c.memory, .size = bytes };
+        c.memory_bytes = bytes;
+        return c.again();
+    }
+    /// The memory that it has, for another run.
+    pub fn again(c: *Card) Device {
+        return .{ .kind = .{ .card = c }, .base = c.memory, .size = c.memory_bytes };
+    }
+    /// More memory, in which the first `keep` bytes are as they were. Null:
+    /// there is no room for both, and nothing has changed.
+    pub fn grow(c: *Card, bytes: u64, keep: u64) ?Device {
+        const d = &c.driver;
+        var new: u64 = 0;
+        if (d.cuMemAlloc_v2(&new, bytes) != 0) return null;
+        // The copy itself does not wait.
+        if (d.cuMemcpyDtoD_v2(new, c.memory, keep) != 0 or d.cuCtxSynchronize() != 0) {
+            _ = d.cuMemFree_v2(new);
+            return null;
+        }
+        c.give();
+        c.memory = new;
+        c.memory_bytes = bytes;
+        return c.again();
+    }
+    /// Between two runs only the kernels and the memory stay. `to`: where
+    /// the card is then.
+    pub fn rest(c: *Card, to: *Card) void {
+        _ = c.driver.cuCtxSynchronize();
+        c.addTimes();
+        c.unpin();
+        c.times = null;
+        c.aside.copying = 0;
+        c.aside.waiting = 0;
+        c.moveTo(to);
+    }
+    pub fn moveTo(c: *Card, to: *Card) void {
+        to.* = c.*;
+        to.name = std.mem.sliceTo(&to.name_room, 0);
+        c.* = .{};
+    }
+    fn unpin(c: *Card) void {
+        if (c.pinned) |p| _ = c.driver.cuMemFreeHost(p);
+        c.pinned = null;
+        c.pinned_bytes = 0;
     }
     /// Memory of the computer that copies fast; null when there is none left.
     pub fn pin(c: *Card, bytes: usize) ?[]u8 {
@@ -335,6 +379,7 @@ pub const Card = struct {
     pub fn give(c: *Card) void {
         if (c.memory != 0) _ = c.driver.cuMemFree_v2(c.memory);
         c.memory = 0;
+        c.memory_bytes = 0;
     }
     pub fn close(c: *Card) void {
         if (c.context == null) return;
@@ -349,9 +394,7 @@ pub const Card = struct {
         if (c.aside.stream) |s| _ = c.driver.cuStreamDestroy_v2(s);
         c.aside = .{};
         c.give();
-        if (c.pinned) |p| _ = c.driver.cuMemFreeHost(p);
-        c.pinned = null;
-        c.pinned_bytes = 0;
+        c.unpin();
         if (c.module) |m| _ = c.driver.cuModuleUnload(m);
         _ = c.driver.cuDevicePrimaryCtxRelease_v2(c.device);
         c.module = null;

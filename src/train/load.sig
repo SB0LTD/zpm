@@ -781,7 +781,7 @@ pub const Loaded = struct {
         l.why = std.fmt.bufPrint(&l.why_room, f, .{which}) catch which;
         return e;
     }
-    fn view(l: *Loaded, w: *const Weights, which: []const u8, rows: usize, cols: usize, dims: u8) Error!matrixes.Rows(F) {
+    pub fn view(l: *Loaded, w: *const Weights, which: []const u8, rows: usize, cols: usize, dims: u8) Error!matrixes.Rows(F) {
         const own = w == &l.weights;
         if (w.boxes(which)) |t| {
             if (t.n_dims != dims or t.dims[0] != cols or dims == 2 and t.dims[1] != rows) return if (own) l.blame("the weight {s} has another size than the model says", which, error.WeightShape) else l.blame("{s} has another size", which, error.OtherBase);

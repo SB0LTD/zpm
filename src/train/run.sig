@@ -33,7 +33,7 @@ const words = @import("words.sig");
 
 /// What `--hello` says this engine follows.
 pub const abilities =
-    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
+    \\{"type":"hello","protocol":1,"name":"sbai-train","version":"0.1","gguf":true,"adapters":true,"next":true,"forms":["chat","instruction","text","preference","labelled","pairs"],"parameters":{"method":["qlora","lora","full","pretrain","preference","grpo"],"limit":true,"max_steps":true,"epochs":true,"context":true,"learning_rate":true,"embedding_learning_rate":true,"optimizer":["adamw_8bit","adamw","adamw_8bit_paged","adamw_paged","lion_8bit","lion_8bit_paged","muon","muon_8bit"],"offload_optimizer":true,"schedule":["linear","cosine","constant_with_warmup","constant"],"batch_size":true,"accumulation":true,"warmup_steps":true,"weight_decay":true,"beta1":true,"beta2":true,"max_gradient":true,"seed":true,"memory_budget":true,"recompute":["off","on","ram"],"packing":true,"answers_only":true,"label_smoothing":true,"practise_format":["off","int4","int8"],"practise_distill":true,"drafter":true,"drafter_kind":["auto"],"drafter_data":["dataset","generated"],"drafter_rows":true,"drafter_epochs":true,"drafter_rate":true,"drafter_tokens":true,"embedding_noise":true,"picture_size":true,"save_every":true,"save_aside":true,"keep_checkpoints":true,"evaluate_every":true,"offload":["off","auto","count"],"offload_layers":true,"prefetch":true,"patience":true,"lora_rank":true,"lora_alpha":true,"lora_dropout":true,"preference_method":["dpo","orpo","kto"],"beta":true,"dpo_loss":["sigmoid","ipo","hinge"],"kto_loss":["kto","apo_zero_unpaired"],"kto_good":true,"kto_bad":true,"generations":true,"answer_tokens":true,"match_case":true,"full_match":true,"answer_tag":true,"temperature":true,"kl":true,"grpo_loss":["default","dapo","grpo","bnpo","dr_grpo"],"fast_sampling":true,"sampling_memory":true,"answer_from":["automatic","whole","xml","boxed","hashes","last_line","last_number"],"rewards":["number","exact","tags","pattern","length","judge"],"system_prompt":true,"similarity_scale":true,"query_prompt":true,"document_prompt":true,"devices":["auto","one"],"event_files":true,"lora_kind":["lora","rslora","dora","pissa","loftq"],"lora_plus":true,"lora_modules":true,"lora_groups":["vision","language","attention","mlp"],"log_every":true},"sees":["qwen3_5"]}
 ;
 
 /// And the kinds of models it teaches, inside the brackets of JSON.
@@ -60,6 +60,8 @@ const F = load.F;
 const card_spare = 768 << 20;
 
 const most_rules = 8;
+/// In a result that practised a small format: the type of file for it.
+pub const practice_note = "sbai-training.json";
 /// Rows held out that are answered in an evaluation.
 const most_held = 64;
 /// Questions with their texts in a step, and in an evaluation.
@@ -75,6 +77,18 @@ const Group = enum { vision, language, attention, mlp };
 /// What Qwen3.5 has in a text for a picture.
 pub const picture_pad = "<|image_pad|>";
 pub const picture_sign = "<|vision_start|>" ++ picture_pad ++ "<|vision_end|>";
+
+/// What stays on the card between two runs of one process.
+pub const Kept = struct {
+    card: card.Card = .{},
+    /// Of the frozen matrices at the start of its memory; 0: none.
+    key: u64 = 0,
+
+    pub fn close(k: *Kept) void {
+        k.card.close();
+        k.key = 0;
+    }
+};
 
 const Settings = struct {
     form: rows.Form = .chat,
@@ -206,6 +220,10 @@ pub const Run = struct {
     head: checkpoint.Head = .{ .fingerprint = 0 },
     saver: Saver = .{},
     card: card.Card = .{},
+    /// Where the card waits for the next run; null: there is none.
+    kept: ?*Kept = null,
+    /// Of what lies in the card's memory from the run before.
+    was: u64 = 0,
     gauge: ?card.Gauge = null,
     gauge_at: u64 = 0,
     on_card: bool = false,
@@ -245,6 +263,7 @@ pub const Run = struct {
         defer {
             // Its words come before the last line, which is the caller's.
             r.settle() catch {};
+            r.gauge = null;
             r.card.close();
             r.loaded.close();
             r.earlier.close();
@@ -253,6 +272,11 @@ pub const Run = struct {
             r.patterns.close();
             for (&r.row_files) |*x| x.close();
         }
+        if (r.kept) |k| if (k.card.context != null) {
+            k.card.moveTo(&r.card);
+            r.was = k.key;
+            k.key = 0;
+        };
         // Some memory stays for the rest of the computer.
         if (memory_now()) |free| r.memory.limit = free -| (1 << 30);
         r.phase("starting", "Reading the settings");
@@ -276,6 +300,44 @@ pub const Run = struct {
         if (!ready) return r.bye();
         r.phase("preparing", "Making room for the training");
         try r.train(from);
+        if (r.wish != .go_on or !r.on_card or r.s.draft != null) return;
+        const k = r.kept orelse return;
+        k.key = r.stillKey();
+        if (k.key != 0) r.card.rest(&k.card);
+    }
+    /// The same for two runs only when the matrices that do not learn lie
+    /// alike on the card; 0: they cannot be used again.
+    fn stillKey(r: *const Run) u64 {
+        const a = r.s.want.adapter orelse return 0;
+        const e = &r.engine;
+        // Some starts of an adapter change the matrices.
+        if (a.kind != .lora and a.kind != .dora or e.plan.away > 0 or e.still_bytes == 0) return 0;
+        const w = &r.loaded.weights;
+        var h = std.hash.Wyhash.init(r.s.folder.len);
+        h.update(r.s.folder);
+        for (w.maps[0..w.count]) |*file| {
+            if (file.written == 0) return 0;
+            for ([_]u64{ file.bytes.len, file.written }) |x| h.update(std.mem.asBytes(&x));
+        }
+        const m = &r.loaded.model;
+        for ([_]u64{ e.still_bytes, @intFromBool(e.plan.vectors), @backingInt(std.meta.activeTag(m.table)), if (m.shape.tied) 0 else @backingInt(std.meta.activeTag(m.out)) }) |x| h.update(std.mem.asBytes(&x));
+        for (m.layers) |*l| for (&l.linear) |*x| for ([_]u64{ @backingInt(std.meta.activeTag(x.weight)), x.out, x.in }) |y| h.update(std.mem.asBytes(&y));
+        return h.final() | 1;
+    }
+    /// The card's memory for this run. What the run before left there is used
+    /// when it is the same.
+    fn device(r: *Run) card.Error!card.Device {
+        const c = &r.card;
+        const e = &r.engine;
+        if (c.memory != 0) {
+            if (r.was != 0 and r.was == r.stillKey()) if (if (e.d.used <= c.memory_bytes) c.again() else c.grow(e.d.used, e.still_bytes)) |d| {
+                e.still_there = true;
+                r.log("info", "The model is still on the card from the run before ({d} MB)", .{e.still_bytes >> 20});
+                return d;
+            };
+            c.give();
+        }
+        return c.load(e.d.used);
     }
 
     /// What cannot be done yet with this kind of model.
@@ -973,14 +1035,14 @@ pub const Run = struct {
         const m = &r.loaded.model;
         if (r.where == .processor) return "as it was told to";
         if (card_model.refusal(&m.shape)) |why| return r.stay("{s}", .{why});
-        r.card.open() catch |e| return r.stay("{s}", .{switch (e) {
+        if (r.card.context == null) r.card.open() catch |e| return r.stay("{s}", .{switch (e) {
             error.NoDriver, error.NoCard => "there is no NVIDIA card with its driver",
             error.TooOld => "the NVIDIA card is older than the RTX 30 series",
             else => r.card.trouble(),
         }});
         var plan: card_model.Plan = .{ .most = most, .ahead = if (s.prefetch == 0) 4 else @intCast(s.prefetch), .dropout = s.dropout > 0, .vectors = s.form == .pairs, .states = s.kind, .keep_start = r.reference == .start, .practise = s.practise, .follows = s.distill > 0 };
         if (s.draft != null) plan.answers = drafter.room(most);
-        var room = (r.card.free() catch 0) -| card_reserve;
+        var room = (r.card.free() catch 0) + r.card.memory_bytes -| card_reserve;
         if (s.budget > 0) room = @min(room, s.budget);
         if (s.grpo) |g| {
             plan.answers = r.answering(most);
@@ -1024,12 +1086,12 @@ pub const Run = struct {
             if (e.plan.away > 0) r.log("info", "{d} of {d} layers wait in RAM ({d} MB): all of them would need {d} MB of graphics memory, and {d} MB can be had", .{ e.plan.away, m.shape.layers, e.plan.away * e.layer_bytes >> 20, whole_run >> 20, room >> 20 });
             if (e.plan.inputs_away) r.log("info", "The inputs of the layers wait in RAM for the way back", .{});
         }
-        const device = r.card.load(e.d.used) catch {
+        const there = r.device() catch {
             const why = r.stay("{s}", .{r.card.trouble()});
             r.card.close();
             return why;
         };
-        try e.fill(device, ram);
+        try e.fill(there, ram);
         r.on_card = true;
         const kept = r.engine.work.len;
         if (kept < m.shape.layers) r.log("info", "The work of {d} of {d} layers is stored, that of the others is done twice", .{ kept, m.shape.layers });
@@ -1438,6 +1500,12 @@ pub const Run = struct {
             var w: std.Io.Writer = .fixed(&r.text);
             r.adapterConfig(&w, &a) catch return error.PathTooLong;
             try f.file("adapter_config.json", w.buffered());
+        }
+        // Wherever the folder goes, its export knows the type to take.
+        if (r.s.practise) |q| {
+            var w: std.Io.Writer = .fixed(&r.text);
+            w.print("{{\"practised\":\"{s}\"}}\n", .{q.label()}) catch return error.PathTooLong;
+            try f.file(practice_note, w.buffered());
         }
         if (r.s.form == .pairs) {
             // How sentence-transformers makes vectors with it.
