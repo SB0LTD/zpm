@@ -414,7 +414,7 @@ pub fn lay(l: *Layout, b: *Box, cw: f32) Oom!f32 {
     const need = try l.a.alloc(Need, g.items.len);
     for (g.items, need) |it, *n| {
         const z = try l.outer(it.b);
-        n.* = .{ .min = if (it.b.style.clips() and it.b.style.min_w.kind == .auto) it.b.edges(0) else z[0], .max = z[1] };
+        n.* = .{ .min = try leastWide(l, &g, it, z[0]), .max = z[1] };
         l.edgesOf(it.b, cw);
         if (it.b.kind == .replaced and it.b.style.max_w.hasPct()) n.min = 0;
     }
@@ -425,7 +425,9 @@ pub fn lay(l: *Layout, b: *Box, cw: f32) Oom!f32 {
         const x = it.b;
         const h = try l.heightFor(x, spaceOf(l, b, x, spanOf(g.cols, it, 0)[1], null) catch return error.OutOfMemory);
         const m = x.m[0] + x.m[2];
-        n.* = .{ .min = (if (x.style.clips() and x.style.min_h.kind == .auto and x.style.height.kind == .auto) @min(h, h) else h) + m, .max = h + m };
+        // (a picture as high as part of its row lets the row be low)
+        const gives = x.kind == .replaced and (x.style.height.hasPct() or x.style.max_h.hasPct());
+        n.* = .{ .min = (if (gives) x.edges(1) else h) + m, .max = h + m };
     }
     const grow = s.align_content == .normal or s.align_content == .stretch;
     var tall = size(g.rows, &g, 1, need, b.known, gy, grow);
@@ -468,6 +470,26 @@ fn into(how: Place, free: f32, a: bool, z: bool, rtl: bool) f32 {
         .left => 0,
         else => if (rtl) free else 0,
     };
+}
+/// What a column must at least give an item: its min-width when it has one,
+/// else its content, which counts for nothing where it scrolls or where
+/// several columns share what is free.
+fn leastWide(l: *Layout, g: *const Grid, it: Item, content: f32) Oom!f32 {
+    const x = it.b;
+    const s = x.style;
+    if (s.width.kind != .auto and !s.width.hasPct()) return content;
+    var auto = false;
+    var shares = false;
+    for (g.cols[@intCast(it.at[0])..][0..@intCast(it.n[0])]) |t| {
+        auto = auto or t.how.min == .len and t.how.min.len.kind == .auto;
+        shares = shares or t.how.max == .fr;
+    }
+    if (!auto) return content;
+    const none = x.edges(0) + @max(0, x.m[1]) + @max(0, x.m[3]);
+    if (s.min_w.kind == .auto) return if (s.clips() or shares and it.n[0] > 1) @min(content, none) else content;
+    if (s.min_w.kind == .fit) return content;
+    if (s.min_w.hasPct()) return none;
+    return @max(x.edges(0), try l.given(x, s.min_w, null, 0) orelse 0) + x.m[1] + x.m[3];
 }
 /// The room of an item in its area.
 fn spaceOf(l: *Layout, b: *Box, x: *Box, w: f32, h: ?f32) Oom!boxes.Space {

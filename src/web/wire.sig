@@ -6,13 +6,13 @@
 //! Layer 0. No allocator.
 const std = @import("std");
 
-pub const version = 1;
+pub const version = 2;
 /// No message is longer.
 pub const max_message = 256 << 20;
 
 pub const Level = enum(u8) { debug, log, info, warn, @"error" };
 pub const Go = enum(u8) { here, new, download, post, reload };
-pub const What = enum(u8) { fetch, script, style, picture, font };
+pub const What = enum(u8) { fetch, script, style, picture, font, media };
 pub const Dialog = enum(u8) { alert, confirm, prompt };
 pub const Cursor = enum(u8) { auto, default, pointer, text, move, crosshair, wait, progress, help, not_allowed, grab, grabbing, none, ew, ns, nesw, nwse, col, row, zoom_in, zoom_out, cell, copy };
 pub const Role = enum(u8) { named, fallback, emoji };
@@ -72,6 +72,10 @@ pub const How = enum(u8) { click, double, right, hover, focus, type, set, choose
 /// not take that.
 pub const Why = enum(u8) { done, gone, changed, hidden, covered, disabled, secret, money, wrong };
 
+// Camera, microphone and sound: MEDIA.md says how they go together.
+pub const MediaWhy = enum(u8) { given, denied, none, busy, off, stopped };
+pub const Device = struct { camera: bool, id: []const u8, name: []const u8 };
+
 /// From the app to the page.
 pub const Down = union(enum(u8)) {
     /// Handles are ones that the page's process got when it was made.
@@ -128,6 +132,20 @@ pub const Down = union(enum(u8)) {
     print: struct { w: f32 = 794, h: f32 = 1123, margin: f32 = 38 },
     /// The cookies of the page are others now; as in `load`.
     cookies: struct { words: []const u8 },
+    /// To an `Up.media_ask`. A stream of 0: not that kind. `memory`, `size`:
+    /// the pictures of the camera, a handle of the page's process.
+    media_given: struct { id: u32, why: MediaWhy, mic: u32, camera: u32, w: u32, h: u32, fps: u32, mic_name: []const u8, camera_name: []const u8, memory: u64, size: u64 },
+    /// 48000 a second, one channel, 16 bit. `time`: of the first sample.
+    media_sound: struct { stream: u32, time: u64, samples: []const u8 },
+    media_picture: struct { stream: u32, slot: u8, time: u64 },
+    /// The device is gone, or the person stopped it.
+    media_ended: struct { stream: u32, why: MediaWhy },
+    /// `items`: see Devices.
+    media_devices: struct { id: u32, items: []const u8 },
+    /// `on` false: not yet, nobody has clicked in the page, or it is over.
+    /// `played`: frames heard since `sound_open`. `room`: frames it may send
+    /// now. `late`: microseconds from writing to hearing.
+    sound_need: struct { on: bool, played: u64, room: u32, late: u32 },
 };
 
 /// From the page to the app.
@@ -170,6 +188,23 @@ pub const Up = union(enum(u8)) {
     /// A script set document.cookie to these words ("a=b; path=/; ...").
     /// The app keeps the jar and sees what is allowed.
     cookie: struct { site: []const u8, words: []const u8 },
+    /// getUserMedia. `w`, `h`, `fps`: what it would like, 0: no matter.
+    media_ask: struct { id: u32, mic: bool, camera: bool, w: u32, h: u32, fps: u32, mic_id: []const u8, camera_id: []const u8 },
+    /// The page waits no longer.
+    media_drop: struct { id: u32 },
+    /// A track was stopped.
+    media_stop: struct { stream: u32 },
+    /// Up to which time it has read; 4 times a second for each microphone.
+    media_got: struct { stream: u32, time: u64 },
+    /// The page is done with a picture's slot.
+    picture_done: struct { stream: u32, slot: u8 },
+    /// enumerateDevices
+    media_list: struct { id: u32 },
+    /// It wants to be heard. Twice does no harm.
+    sound_open: struct {},
+    /// 48000 a second, two channels in turn, 16 bit; whole frames.
+    sound: struct { samples: []const u8 },
+    sound_end: struct {},
 };
 
 /// Reads `Up.things.items`.
@@ -178,6 +213,18 @@ pub const Things = struct {
     pub fn next(l: *Things) ?Thing {
         if (l.b.len == 0) return null;
         return read(Thing, l.b, &l.b) catch {
+            l.b = "";
+            return null;
+        };
+    }
+};
+
+/// Reads `Down.media_devices.items`.
+pub const Devices = struct {
+    b: []const u8,
+    pub fn next(l: *Devices) ?Device {
+        if (l.b.len == 0) return null;
+        return read(Device, l.b, &l.b) catch {
             l.b = "";
             return null;
         };
@@ -400,8 +447,11 @@ pub fn readAll(h: Handle, b0: []u8) bool {
     }
     return true;
 }
-/// Reads one frame from a pipe into the queue; its kind, or null at the end.
-pub fn pull(h: Handle, q: *Queue) ?u8 {
+/// Takes a frame (without its length) for itself; false: not this one.
+pub const Taker = struct { ctx: ?*anyopaque, f: *const fn (ctx: ?*anyopaque, b: []const u8) bool };
+/// Reads one frame from a pipe into the queue. True: it is there; false:
+/// `t` took it; null: the end.
+pub fn pull(h: Handle, q: *Queue, t: ?Taker) ?bool {
     var head: [5]u8 = undefined;
     if (!readAll(h, &head)) return null;
     const n = std.mem.readInt(u32, head[0..4], .little);
@@ -412,14 +462,16 @@ pub fn pull(h: Handle, q: *Queue) ?u8 {
     if (body <= small) {
         var b: [small + 5]u8 = undefined;
         b[0..5].* = head;
-        if (!readAll(h, b[5..][0..body]) or !q.putBytes(b[0 .. 5 + body])) return null;
-        return head[4];
+        if (!readAll(h, b[5..][0..body])) return null;
+        if (t) |x| if (x.f(x.ctx, b[4..][0 .. 1 + body])) return false;
+        return if (q.putBytes(b[0 .. 5 + body])) true else null;
     }
     const m = VirtualAlloc(null, body + 5, 0x3000, 4) orelse return null;
     defer _ = VirtualFree(m, 0, 0x8000);
     m[0..5].* = head;
-    if (!readAll(h, m[5 .. 5 + body]) or !q.putBytes(m[0 .. 5 + body])) return null;
-    return head[4];
+    if (!readAll(h, m[5 .. 5 + body])) return null;
+    if (t) |x| if (x.f(x.ctx, m[4 .. 5 + body])) return false;
+    return if (q.putBytes(m[0 .. 5 + body])) true else null;
 }
 const small = 32 << 10;
 
@@ -446,6 +498,9 @@ test "frames" {
         .{ .find = .{ .words = "x", .step = 1 } },
         .{ .act = .{ .id = 4, .n = 7, .how = .set, .words = "Ann" } },
         .{ .font = .{ .family = "arial", .weight = 700, .italic = true, .index = 0, .role = .emoji, .handle = 0x1234, .size = 9 } },
+        .{ .media_given = .{ .id = 2, .why = .given, .mic = 5, .camera = 6, .w = 640, .h = 480, .fps = 30, .mic_name = "Mic", .camera_name = "", .memory = 0x99, .size = 3 << 20 } },
+        .{ .media_sound = .{ .stream = 5, .time = 1 << 40, .samples = "abcd" } },
+        .{ .sound_need = .{ .on = true, .played = 480, .room = 4800, .late = 9000 } },
     };
     var b: [1000]u8 = undefined;
     var n: usize = 0;
@@ -469,4 +524,9 @@ test "frames" {
     var l = Things{ .b = b[0 .. 2 * room(one)] };
     for (0..2) |_| try std.testing.expectEqualDeep(one, l.next().?);
     try std.testing.expect(l.next() == null);
+    const eye = Device{ .camera = true, .id = "x1", .name = "Eye" };
+    write(eye, b[0..room(eye)]);
+    var d = Devices{ .b = b[0..room(eye)] };
+    try std.testing.expectEqualDeep(eye, d.next().?);
+    try std.testing.expect(d.next() == null);
 }

@@ -398,7 +398,7 @@ pub fn sizes(l: *layout.Layout, b: *Box) Oom![2]f32 {
         }
         if (c.cp == '\t') w = l.text.digit(b.style) * b.style.tab;
         if (!mute(c.cp) and !c.part) {
-            if (prev) |q| if (mayBreak(p, q, k) or (b.style.break_word and false)) {
+            if (prev) |q| if (mayBreak(p, q, k) or (styleAt(p, k).break_word == .any and styleAt(p, k).wraps())) {
                 min = @max(min, word - blank);
                 word = 0;
             };
@@ -497,7 +497,7 @@ pub fn flow(l: *layout.Layout, b: *Box, width: f32, x0: f32, y0: f32, fl: ?*layo
                     retry = true;
                     break;
                 }
-                if (cs.wraps() and (cs.break_word or cs.break_all == .all) and prev != null) break;
+                if (cs.wraps() and (cs.break_word != .no or cs.break_all == .all) and prev != null) break;
             }
             w += c.adv;
             blank = if (hangs) blank + c.adv else 0;

@@ -57,7 +57,6 @@ th{font-weight:bold;text-align:center}
 img,video,canvas,svg:not(:root),iframe,audio,embed,object{display:inline-block}
 img,video,canvas,svg:not(:root),iframe,embed,object{overflow:clip}
 video{object-fit:contain}
-video:not([width],[height]){width:300px;height:150px}
 iframe{border:2px inset}
 fieldset{margin-inline:2px;padding:.35em .75em .625em;border:2px groove #c0c0c0;min-width:min-content}
 legend{padding-inline:2px}

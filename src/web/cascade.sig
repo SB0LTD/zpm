@@ -61,6 +61,8 @@ pub const Cascade = struct {
     matches: [max_matches]Match = undefined,
     n_matches: usize = 0,
     too_deep: bool = false,
+    /// More rules for more elements than there is time for.
+    too_much: bool = false,
 
     pub fn init(c: *Cascade, d: *dom.Doc) error{OutOfMemory}!void {
         c.* = .{ .doc = d };
@@ -84,6 +86,11 @@ pub const Cascade = struct {
 
     /// Every element gets its style anew.
     pub fn restyle(c: *Cascade) Error!void {
+        // (a page that was too much once gets less from then on)
+        css.begin(if (c.too_much) 20_000_000 else 100_000_000);
+        defer if (css.spent()) {
+            c.too_much = true;
+        };
         c.which ^= 1;
         const a = c.mem();
         a.reset();
@@ -170,6 +177,7 @@ pub const Cascade = struct {
         if (s.el != l.el and (l.el != .none or l.others.contains(s.el))) return;
         if (!css.Css.mayFit(s, &l.above)) return;
         const r = c.sheets.rules.items[s.rule - 1];
+        if (r.origin != .ua and css.spent()) return;
         if (!c.sheets.holds(r.cond)) return;
         if (r.origin != .ua and r.tree != c.tree and !s.far) return;
         c.state.tree = r.tree;
@@ -179,6 +187,7 @@ pub const Cascade = struct {
             return;
         }
         if (c.n_matches == max_matches) return;
+        css.did(r.n_decls);
         const layer: u64 = if (r.layer == css.NONE) 0xFFF else @min(r.layer, 0xFFE);
         c.matches[c.n_matches] = .{ .rank = @as(u64, @intFromEnum(r.origin)) << 62 | @as(u64, @intFromBool(r.tree == c.tree or r.tree == null)) << 60 | layer << 48 | @as(u64, @min(s.spec, 0xFFFFFF)) << 24 | (r.order & 0xFFFFFF), .decls = r.decls, .n = r.n_decls };
         c.n_matches += 1;

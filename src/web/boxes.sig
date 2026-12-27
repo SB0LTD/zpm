@@ -314,7 +314,8 @@ pub const Builder = struct {
                 if (b.first == null) return;
                 return u.group(b, true);
             },
-            .table, .row_group, .row => return,
+            .table, .row_group => return u.wrapParts(b, .row),
+            .row => return u.wrapParts(b, .cell),
             else => return,
         }
         if (!blocks) {
@@ -334,6 +335,38 @@ pub const Builder = struct {
         }
         if (lines) return u.group(b, false);
         try u.group(b, false);
+    }
+    /// What cannot stand in a table, a group or a row by itself goes into a
+    /// row or a cell without a name.
+    fn wrapParts(u: *Builder, b: *Box, how: Kind) Oom!void {
+        var k = b.first;
+        b.first = null;
+        b.last = null;
+        var run: ?*Box = null;
+        while (k) |x| {
+            k = x.next;
+            x.next = null;
+            const fits = x.out == .absolute or if (how == .cell) x.kind == .cell else switch (x.kind) {
+                .row, .row_group, .caption => true,
+                else => x.style.display == .column or x.style.display == .column_group,
+            };
+            if (fits) {
+                if (x.out != .absolute) run = null;
+                b.append(x);
+                continue;
+            }
+            if (run == null) {
+                if (blank(x)) continue;
+                const s = &(try u.a.alloc(Style, 1))[0];
+                s.* = b.style.child();
+                s.display = if (how == .row) .row else .cell;
+                run = try u.new(.{ .kind = how, .style = s, .anon = true });
+                b.append(run.?);
+            }
+            run.?.append(x);
+        }
+        k = b.first;
+        while (k) |x| : (k = x.next) if (x.anon and x.kind == how) try u.settle(x);
     }
     /// Runs of inline boxes go into blocks without a name.
     fn group(u: *Builder, b: *Box, items: bool) Oom!void {

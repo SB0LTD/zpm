@@ -26,6 +26,7 @@ const pdf = @import("pdf.sig");
 const tape = @import("tape.sig");
 const bind = @import("bind.sig");
 const drawing = @import("drawing.sig");
+const sound = @import("sound.sig");
 pub const Media = @import("media.sig").Media;
 const Node = dom.Node;
 const Box = boxes.Box;
@@ -37,10 +38,29 @@ const Oom = boxes.Oom;
 
 pub const Level = enum(u8) { debug, log, info, warn, @"error" };
 pub const Go = enum(u8) { here, new, download, post, reload };
-pub const What = enum(u8) { fetch, script, style, picture, font };
+pub const What = enum(u8) { fetch, script, style, picture, font, media };
 pub const Dialog = enum(u8) { alert, confirm, prompt };
 pub const Request = struct { id: u32, what: What, url: []const u8, method: []const u8 = "GET", headers: []const u8 = "", body: []const u8 = "" };
 pub const Mods = packed struct(u8) { ctrl: bool = false, shift: bool = false, alt: bool = false, meta: bool = false, _: u4 = 0 };
+
+/// What a page wants of sound, the microphone and the camera.
+pub const MediaCall = union(enum) {
+    /// It wants to be heard: `heard` tells whether it is. Its samples come
+    /// from `Page.sound.?.mix`, which another thread may call.
+    open,
+    close,
+    /// `mediaGiven` answers. `w`, `h`, `fps`: what it would like; 0: no matter.
+    ask: struct { id: u32, mic: bool, camera: bool, w: u32, h: u32, fps: u32, mic_id: []const u8, camera_id: []const u8 },
+    /// It waits no longer for an answer.
+    drop: u32,
+    stop: u32,
+    /// `mediaDevices` answers.
+    list: u32,
+};
+pub const MediaWhy = enum(u8) { given, denied, none, busy, off, stopped };
+/// A stream of 0: not that kind.
+pub const Given = struct { id: u32, why: MediaWhy = .given, mic: u32 = 0, camera: u32 = 0, w: u32 = 0, h: u32 = 0, fps: u32 = 0, mic_name: []const u8 = "", camera_name: []const u8 = "" };
+pub const Device = struct { camera: bool, id: []const u8, name: []const u8 };
 
 pub const Outside = struct {
     ctx: ?*anyopaque = null,
@@ -71,6 +91,8 @@ pub const Outside = struct {
     offset: *const fn (ctx: ?*anyopaque, ms: f64) i32,
     /// The app wants the scripts to end now.
     stopping: *const fn (ctx: ?*anyopaque) bool,
+    /// null: there is no sound, no microphone and no camera.
+    media: ?*const fn (ctx: ?*anyopaque, c: MediaCall) void = null,
 };
 pub const Options = struct {
     memory: usize = 512 << 20,
@@ -85,7 +107,7 @@ pub const Options = struct {
 };
 
 /// Functions of web.js that the engine calls.
-pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, cookies, toHash };
+pub const Hook = enum { classes, svgs, HTMLElement, HTMLUnknownElement, SVGElement, MathMLElement, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, HTMLDocument, change, mouse, wheel, key, input, changed, both, focus, simple, click, submit, moved, @"error", rejected, resized, look, watching, blob, files, paste, copy, copied, stored, drop, cookies, toHash, loads, given, gone, devices, film, heard, rang, pressed };
 
 const Timer = struct { id: u32, due: f64, every: f64, f: Value, depth: u8 };
 const Raf = struct { id: u32, f: Value };
@@ -101,6 +123,8 @@ const Script = struct { node: *Node, how: enum { now, later, any, module }, stat
 const Entry = struct { from: []const u8, to: []const u8 };
 pub const Spot = struct { n: ?*Node = null, at: u32 = 0 };
 const Popup = struct { n: *Node, r: boxes.Rect, scroll: f32 = 0, hot: ?u32 = null, count: u32, row: f32 };
+/// A camera that is on.
+const Eye = struct { id: u32 = 0, m: Media = .{}, room: []u8 = &.{}, dark: bool = false };
 const Smooth = struct { n: ?*Node, from: [2]f32, to: [2]f32, t0: f64 };
 
 pub const Page = struct {
@@ -146,6 +170,8 @@ pub const Page = struct {
     rewritten: bool = false,
 
     timers: js.heap.List(Timer) = .{},
+    /// Stands for the pictures that are not asked for yet.
+    later: Media = .{},
     rafs: js.heap.List(Raf) = .{},
     /// (the ones that run now)
     raf_now: js.heap.List(Raf) = .{},
@@ -215,6 +241,16 @@ pub const Page = struct {
     typing: bool = false,
     last_typed: f64 = 0,
 
+    /// Made when a script first wants it; it stays for the next pages.
+    sound: ?*sound.Mixer = null,
+    sound_on: bool = false,
+    /// When something was last to be heard.
+    sound_at: f64 = 0,
+    /// Collections after which the mixer was tidied.
+    swept: u32 = 0,
+    ask_id: u32 = 0,
+    eyes: [4]Eye = @splat(.{}),
+
     pub const ProtoOf = enum { text, comment, doctype, fragment, shadow, document, element, unknown, svg, math, other };
 
     pub fn init(p: *Page, o: Options, out: Outside) error{ OutOfMemory, Broken }!void {
@@ -231,6 +267,7 @@ pub const Page = struct {
     }
     pub fn deinit(p: *Page) void {
         p.vm.deinit();
+        if (p.sound) |m| m.destroy();
         for ([_]*Arena{ &p.mem, &p.box_mem, &p.paint_mem, &p.work, &p.text_mem, &p.text.pixels, &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
     }
     fn start(p: *Page) error{ OutOfMemory, Broken }!void {
@@ -311,13 +348,14 @@ pub const Page = struct {
             const same = p.site.len > 0 and std.mem.eql(u8, p.site, p.siteOf(address) catch "");
             const mark = p.work.used;
             p.keepStored(if (same) .staying else .now);
+            p.endMedia();
             p.vm.deinit();
             for ([_]*Arena{ &p.cas.arenas[0], &p.cas.arenas[1], &p.cas.tick_mem, &p.cas.sheets.a, &p.cas.sheets.before }) |a| a.region.release();
             // Fonts, the glyphs made from them and the regions stay.
             const n_fonts = p.own_fonts;
             const keep = .{ p.mem, p.box_mem, p.paint_mem, p.work, p.text_mem, p.has_focus, p.next_id, p.given, p.jar };
             inline for (@typeInfo(Page).@"struct".field_names) |f| {
-                if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "parser_space")) continue;
+                if (comptime std.mem.eql(u8, f, "text") or std.mem.eql(u8, f, "paint") or std.mem.eql(u8, f, "vm") or std.mem.eql(u8, f, "sound") or std.mem.eql(u8, f, "parser_space")) continue;
                 resetField(p, f);
             }
             p.opt = o;
@@ -391,6 +429,8 @@ pub const Page = struct {
     }
     fn trace(vm: *js.Vm, ctx: ?*anyopaque) void {
         const p = self(ctx);
+        // (what this round does not see is let go of by `step`)
+        if (p.sound) |m| m.round +%= 1;
         vm.markPtr(@as(?*Node, p.doc.node));
         p.cas.trace();
         for (p.js) |x| vm.markValue(x);
@@ -672,8 +712,10 @@ pub const Page = struct {
             .attribute => {
                 const c = name.?.chars();
                 if (n.ns == .html) switch (n.tag) {
-                    .img => if (c.is("src") or c.is("srcset")) try p.wantImage(n),
+                    .img => if (c.is("src") or c.is("srcset") or c.is("sizes") or c.is("loading")) try p.wantImage(n),
+                    .audio, .video => if (c.is("src")) try p.wantSound(n, true),
                     .source => if (n.parent) |q| {
+                        if (q.isEl(.audio) or q.isEl(.video)) try p.wantSound(q, false);
                         var k = q.first;
                         while (k) |z| : (k = z.next) if (z.isEl(.img)) try p.wantImage(z);
                     },
@@ -721,7 +763,8 @@ pub const Page = struct {
             .img => if (n.extra == null) try p.wantImage(n),
             // The parser gives its scripts by itself.
             .script => if (!n.is.started and !p.fromParser(n)) try p.takeScript(n, false),
-            .video, .audio => if (n.has("src") or n.first != null) p.say(.warn, "Sound and video are not supported in this viewer."),
+            .video, .audio => if (n.has("src") or n.first != null) try p.wantSound(n, false),
+            .source => if (n.parent) |q| if (q.isEl(.audio) or q.isEl(.video)) try p.wantSound(q, false),
             .iframe, .embed, .object => p.say(.warn, "Pages inside of the page (iframe) are not supported in this viewer."),
             else => {},
         }
@@ -794,7 +837,7 @@ pub const Page = struct {
             .style => |i| {
                 const t = &p.texts.items[i];
                 t.state = if (ok) .ready else .failed;
-                if (ok) t.words = p.mem.dupe(a.body) catch return vm.outOfMemory();
+                if (ok) t.words = p.rebased(a.body, t.url) catch return vm.outOfMemory();
                 if (!ok) p.missed("style sheet", t.url, a);
                 p.doc.sheets_dirty = true;
                 p.doc.soil(.style);
@@ -856,6 +899,69 @@ pub const Page = struct {
 
     // Style sheets
 
+    /// A sheet with whole addresses in it: what it writes is meant from where
+    /// the sheet is, not from the page.
+    fn rebased(p: *Page, s0: []const u8, base: []const u8) Oom![]const u8 {
+        const s = if (std.mem.startsWith(u8, s0, "\xEF\xBB\xBF")) s0[3..] else s0;
+        const out = try p.mem.alloc(u8, try p.rebase(s, base, null));
+        _ = try p.rebase(s, base, out);
+        return out;
+    }
+    /// How long it gets; written when there is somewhere to write.
+    fn rebase(p: *Page, s: []const u8, base: []const u8, out: ?[]u8) Oom!usize {
+        var n: usize = 0;
+        var from: usize = 0; // copied up to here
+        var i: usize = 0;
+        while (i < s.len) {
+            if (s[i] == '/' and i + 1 < s.len and s[i + 1] == '*') {
+                i = if (std.mem.indexOfPos(u8, s, i + 2, "*/")) |e| e + 2 else s.len;
+                continue;
+            }
+            if (s[i] == '\\') {
+                i = @min(s.len, i + 2);
+                continue;
+            }
+            // Where the address begins and ends, with its quotes
+            var a: usize = undefined;
+            var e: usize = undefined;
+            if (s[i] == '"' or s[i] == '\'') {
+                i = css.stringEnd(s, i);
+                continue;
+            } else if (std.ascii.startsWithIgnoreCase(s[i..], "@import")) {
+                a = i + 7;
+                while (a < s.len and css.isSpace(s[a])) a += 1;
+                if (a >= s.len or s[a] != '"' and s[a] != '\'') {
+                    i += 7;
+                    continue;
+                }
+                e = css.stringEnd(s, a);
+            } else if (std.ascii.startsWithIgnoreCase(s[i..], "url(")) {
+                a = i + 4;
+                while (a < s.len and css.isSpace(s[a])) a += 1;
+                if (a < s.len and (s[a] == '"' or s[a] == '\'')) e = css.stringEnd(s, a) else {
+                    e = std.mem.indexOfScalarPos(u8, s, a, ')') orelse s.len;
+                    while (e > a and css.isSpace(s[e - 1])) e -= 1;
+                }
+            } else {
+                i += 1;
+                continue;
+            }
+            i = @max(e, i + 1);
+            const u = css.unquote(s[a..e]);
+            if (u.len == 0 or u[0] == '#' or url.schemeEnd(u) != null or std.mem.indexOfAny(u8, u, "\\\n") != null) continue;
+            const mark = p.work.used;
+            defer p.work.used = mark;
+            const w = url.join(try p.work.alloc(u8, (u.len + base.len) * 3 + 100), u, base) orelse continue;
+            if (std.mem.indexOfScalar(u8, w, '"') != null) continue;
+            for ([_][]const u8{ s[from..a], "\"", w, "\"" }) |x| {
+                if (out) |o| @memcpy(o[n..][0..x.len], x);
+                n += x.len;
+            }
+            from = e;
+        }
+        if (out) |o| @memcpy(o[n..][0 .. s.len - from], s[from..]);
+        return n + s.len - from;
+    }
     fn sheetOf(p: *Page, n: *Node) ?*Text {
         if (n.index <= 0) return null;
         return &p.texts.items[@intCast(n.index - 1)];
@@ -890,13 +996,13 @@ pub const Page = struct {
             if (x.isEl(.link) or x.isEl(.style)) s.tree = if (x.root().is.shadow) x.root() else null;
             if (x.isEl(.link)) {
                 const t = p.sheetOf(x) orelse continue;
-                if (t.state == .ready and !x.has("disabled")) try p.oneSheet(t.words, x, 0);
+                if (t.state == .ready and !x.has("disabled")) try p.oneSheet(t.words, x);
             } else if (x.isEl(.style)) {
                 const c = (try p.doc.textOf(x)).chars();
                 const mark = p.work.used;
                 defer p.work.used = mark;
                 const b = p.work.alloc(u8, c.len() * 3) catch return p.vm.outOfMemory();
-                try p.oneSheet(js.strings.toUtf8(c, b), x, 0);
+                try p.oneSheet(js.strings.toUtf8(c, b), x);
             }
         }
         // What a shadow tree adopted counts after its own sheets.
@@ -907,32 +1013,84 @@ pub const Page = struct {
             const mark = p.work.used;
             defer p.work.used = mark;
             const b = p.work.alloc(u8, w.len() * 3) catch return p.vm.outOfMemory();
-            try p.oneSheet(js.strings.toUtf8(w, b), x, 0);
+            try p.oneSheet(js.strings.toUtf8(w, b), x);
         };
         try p.wantFonts();
     }
-    fn oneSheet(p: *Page, words: []const u8, n: *Node, depth: u32) Error!void {
-        const s = &p.cas.sheets;
+    fn oneSheet(p: *Page, words: []const u8, n: *Node) Error!void {
+        const mark = p.work.used;
+        defer p.work.used = mark;
+        var mb: [300]u8 = undefined;
+        const m = css.trim(n.attrText("media", &mb) orelse "");
+        if (m.len == 0 or css.is(m, "all")) return p.sheetIn(words, .{ "", "" }, 0);
+        return p.sheetIn(words, .{ p.joined(&.{ "@media ", m, "{" }) catch return p.vm.outOfMemory(), "}" }, 0);
+    }
+    fn joined(p: *Page, parts: []const []const u8) Oom![]const u8 {
+        var n: usize = 0;
+        for (parts) |x| n += x.len;
+        const b = try p.work.alloc(u8, n);
+        n = 0;
+        for (parts) |x| {
+            @memcpy(b[n..][0..x.len], x);
+            n += x.len;
+        }
+        return b;
+    }
+    /// A sheet and those it takes in; `around` has the conditions it is under.
+    fn sheetIn(p: *Page, words: []const u8, around: [2][]const u8, depth: u32) Error!void {
+        const mark = p.work.used;
+        defer p.work.used = mark;
         // @import comes before the rest, wherever it stands.
         if (std.mem.indexOf(u8, words, "@import") != null and depth < 8) {
             var i: usize = 0;
             while (std.mem.indexOfPos(u8, words, i, "@import")) |k| {
                 const e = css.findAny(words, k, ";");
                 i = e;
-                var a = css.trim(words[k + 7 .. e]);
-                if (std.mem.startsWith(u8, a, "url(")) a = a[4..css.closing(a, 3)] else if (a.len > 0 and (a[0] == '"' or a[0] == '\'')) a = a[0..css.stringEnd(a, 0)];
+                const all = css.trim(words[k + 7 .. e]);
+                var a = all;
+                var rest: []const u8 = "";
+                if (std.mem.startsWith(u8, a, "url(")) {
+                    const z = css.closing(a, 3);
+                    a = a[4..z];
+                    rest = css.trim(all[@min(all.len, z + 1)..]);
+                } else if (a.len > 0 and (a[0] == '"' or a[0] == '\'')) {
+                    a = a[0..css.stringEnd(a, 0)];
+                    rest = css.trim(all[a.len..]);
+                }
                 const u = (p.whole(try js.strings.utf8(&p.vm, css.unquote(css.trim(a)))) catch return p.vm.outOfMemory()) orelse continue;
-                const t = p.texts.items[p.sheet(u) catch return p.vm.outOfMemory()];
-                if (t.state == .ready) try p.oneSheet(t.words, n, depth + 1);
+                const k_sheet = p.sheet(u) catch return p.vm.outOfMemory();
+                const t = p.texts.items[k_sheet];
+                if (t.state != .ready) continue;
+                const in = p.conditions(rest, around) catch return p.vm.outOfMemory();
+                try p.sheetIn(t.words, in, depth + 1);
             }
         }
-        var mb: [300]u8 = undefined;
-        const media_ = n.attrText("media", &mb) orelse "";
-        if (css.trim(media_).len == 0 or css.is(css.trim(media_), "all")) return p.safe(s.add(words, .author));
-        const mark = p.work.used;
-        defer p.work.used = mark;
-        const b = p.work.alloc(u8, words.len + media_.len + 20) catch return p.vm.outOfMemory();
-        return p.safe(s.add(std.fmt.bufPrint(b, "@media {s}{{{s}}}", .{ media_, words }) catch unreachable, .author));
+        const s = &p.cas.sheets;
+        if (around[0].len == 0) return p.safe(s.add(words, .author));
+        return p.safe(s.add(p.joined(&.{ around[0], words, around[1] }) catch return p.vm.outOfMemory(), .author));
+    }
+    /// What stands behind the address of an @import: a layer, supports(...)
+    /// and the media, in this order.
+    fn conditions(p: *Page, rest0: []const u8, around: [2][]const u8) Oom![2][]const u8 {
+        var rest = rest0;
+        var in = around;
+        var layer: ?[]const u8 = null;
+        if (std.ascii.startsWithIgnoreCase(rest, "layer(")) {
+            const e = css.closing(rest, 5);
+            layer = rest[6..e];
+            rest = css.trim(rest[@min(rest.len, e + 1)..]);
+        } else if (css.is(rest, "layer") or std.ascii.startsWithIgnoreCase(rest, "layer ")) {
+            layer = "";
+            rest = css.trim(rest[5..]);
+        }
+        if (std.ascii.startsWithIgnoreCase(rest, "supports(")) {
+            const e = css.closing(rest, 8);
+            in = .{ try p.joined(&.{ in[0], "@supports (", rest[9..e], "){" }), try p.joined(&.{ "}", in[1] }) };
+            rest = css.trim(rest[@min(rest.len, e + 1)..]);
+        }
+        if (rest.len > 0) in = .{ try p.joined(&.{ in[0], "@media ", rest, "{" }), try p.joined(&.{ "}", in[1] }) };
+        if (layer) |x| in = .{ try p.joined(&.{ in[0], "@layer ", x, "{" }), try p.joined(&.{ "}", in[1] }) };
+        return in;
     }
     fn wantFonts(p: *Page) Error!void {
         const s = &p.cas.sheets;
@@ -1024,6 +1182,172 @@ pub const Page = struct {
         return n;
     }
 
+    // Sound, the microphone, the camera
+
+    /// An element has something to play. `anew`: also when it had already.
+    fn wantSound(p: *Page, n: *Node, anew: bool) Error!void {
+        if (p.dead) return;
+        _ = try p.vm.call(p.js[@intFromEnum(Hook.loads)], Value.undef, &.{ n.value(), Value.boolean(anew) });
+    }
+    pub fn mixer(p: *Page) Error!*sound.Mixer {
+        if (p.sound) |m| return m;
+        const m = sound.Mixer.create() catch return p.vm.outOfMemory();
+        // (another thread reads it)
+        @atomicStore(?*sound.Mixer, &p.sound, m, .release);
+        return m;
+    }
+    /// The page wants to be heard. null: nobody has said yet whether it is.
+    pub fn openSound(p: *Page) Error!?bool {
+        const f = p.out.media orelse {
+            p.once(.warn, "Nothing can be heard in this viewer.");
+            return false;
+        };
+        const m = try p.mixer();
+        p.sound_at = p.out.mono(p.out.ctx);
+        if (!p.sound_on) {
+            p.sound_on = true;
+            m.heard = null;
+            f(p.out.ctx, .open);
+        }
+        return m.heard;
+    }
+    /// Whether the page is heard now.
+    pub fn heard(p: *Page, on: bool) void {
+        const m = p.sound orelse return;
+        if (!p.sound_on or p.parser == null) return;
+        m.heard = on;
+        p.vm.enter();
+        _ = p.call(.heard, &.{Value.boolean(on)});
+    }
+    /// The answer to an `ask`.
+    pub fn mediaGiven(p: *Page, g: Given) void {
+        if (g.id != 0 and g.id == p.ask_id) {
+            p.ask_id = 0;
+            p.vm.enter();
+            if (p.giveMedia(g) catch |e| blk: {
+                p.fail(e);
+                break :blk false;
+            }) return;
+        }
+        // Nobody waits for it any more.
+        for ([_]u32{ g.mic, g.camera }) |s| if (s != 0) p.stopStream(s);
+    }
+    fn giveMedia(p: *Page, g: Given) Error!bool {
+        const vm = &p.vm;
+        if (g.mic != 0) {
+            const m = try p.mixer();
+            m.lock.take();
+            defer m.lock.give();
+            if (m.streamOf(g.mic) == null) _ = m.openStream(g.mic, 1);
+        }
+        if (g.camera != 0) {
+            const e = for (&p.eyes) |*x| {
+                if (x.id == 0) break x;
+            } else return false;
+            const n = @as(usize, g.w) * g.h * 4;
+            if (n == 0 or n > 64 << 20) return false;
+            if (e.room.len < n) e.room = p.mem.alloc(u8, n) catch return vm.outOfMemory();
+            e.* = .{ .id = g.camera, .room = e.room, .m = .{ .kind = .canvas, .w = g.w, .h = g.h, .nat_w = @floatFromInt(g.w), .nat_h = @floatFromInt(g.h), .px = e.room[0..n] } };
+        }
+        const r = p.call(.given, &.{ Value.count(g.id), Value.int(@intFromEnum(g.why)), Value.count(g.mic), Value.count(g.camera), Value.count(g.w), Value.count(g.h), Value.count(g.fps), try vm.str(g.mic_name), try vm.str(g.camera_name) }) orelse return false;
+        return r.truthy();
+    }
+    /// A stream ends, and the outside hears of it.
+    pub fn stopStream(p: *Page, id: u32) void {
+        if (id == 0) return;
+        p.closeStream(id);
+        if (p.out.media) |f| f(p.out.ctx, .{ .stop = id });
+    }
+    fn closeStream(p: *Page, id: u32) void {
+        if (p.sound) |m| {
+            m.lock.take();
+            defer m.lock.give();
+            if (m.streamOf(id)) |i| m.closeStream(i);
+        }
+        // (elements that showed it keep its last picture)
+        if (p.eyeOf(id)) |e| e.id = 0;
+    }
+    pub fn eyeOf(p: *Page, id: u32) ?*Eye {
+        for (&p.eyes) |*e| if (id != 0 and e.id == id) return e;
+        return null;
+    }
+    /// The device is gone, or the person stopped it.
+    pub fn mediaEnded(p: *Page, id: u32) void {
+        if (id == 0 or p.parser == null) return;
+        p.vm.enter();
+        _ = p.call(.gone, &.{Value.count(id)});
+        p.closeStream(id);
+    }
+    pub fn mediaDevices(p: *Page, id: u32, l: []const Device) void {
+        if (p.parser == null) return;
+        p.vm.enter();
+        p.giveDevices(id, l) catch |e| p.fail(e);
+    }
+    fn giveDevices(p: *Page, id: u32, l: []const Device) Error!void {
+        const vm = &p.vm;
+        const o = try vm.newArray(l.len);
+        for (l) |d| try js.object.append(vm, o, Value.obj(try vm.arrayOf(&.{ Value.boolean(d.camera), try vm.str(d.id), try vm.str(d.name) })));
+        _ = p.call(.devices, &.{ Value.count(id), Value.obj(o) });
+    }
+    /// A picture of a camera: blue, green, red, 255. It is copied.
+    pub fn mediaPicture(p: *Page, id: u32, px: []const u8) void {
+        const e = p.eyeOf(id) orelse return;
+        if (px.len < e.m.px.len) return;
+        const first = e.m.state != .ready;
+        if (e.dark) {
+            if (!first) return;
+            var i: usize = 0;
+            while (i + 4 <= e.m.px.len) : (i += 4) e.m.px[i..][0..4].* = .{ 0, 0, 0, 255 };
+        } else @memcpy(e.m.px, px[0..e.m.px.len]);
+        e.m.state = .ready;
+        p.doc.soil(if (first) .layout else .paint);
+        if (!first) return;
+        p.vm.enter();
+        _ = p.call(.film, &.{Value.count(id)});
+    }
+    /// All of the page that goes: nobody is to wait for it or hear it.
+    fn endMedia(p: *Page) void {
+        if (p.out.media) |f| {
+            if (p.ask_id != 0) f(p.out.ctx, .{ .drop = p.ask_id });
+            if (p.sound_on) f(p.out.ctx, .close);
+        }
+        if (p.sound) |m| m.clear();
+    }
+    fn stepSound(p: *Page) void {
+        const m = p.sound orelse return;
+        if (p.swept != p.vm.heap.collections) {
+            p.swept = p.vm.heap.collections;
+            m.lock.take();
+            defer m.lock.give();
+            m.sweep();
+        }
+        if (m.news.swap(false, .acquire)) _ = p.call(.rang, &.{});
+        if (!p.sound_on) return;
+        m.lock.take();
+        const idle = m.idle();
+        m.lock.give();
+        if (!idle) p.sound_at = p.now else if (p.now - p.sound_at > 5000) {
+            p.sound_on = false;
+            p.out.media.?(p.out.ctx, .close);
+        }
+    }
+    /// A click on the strip of <audio controls>.
+    fn pressSound(p: *Page, n: *Node, x: f32) void {
+        const r = p.rectOf(n) orelse return;
+        const s = cascade.Cascade.of(n) orelse return;
+        const t = paint.Paint.soundTrack(r, s.size);
+        const what: i32 = if (x < r.x + 40) 0 else if (x > r.x + r.w - 40) 2 else if (t[1] > t[0] and x >= t[0] - 6 and x <= t[1] + 6) 1 else return;
+        _ = p.call(.pressed, &.{ n.value(), Value.int(what), Value.num(if (what == 1) std.math.clamp((x - t[0]) / (t[1] - t[0]), 0, 1) else 0) });
+    }
+    /// Whether the page came in a way that nobody else could have changed.
+    pub fn isSafe(p: *const Page) bool {
+        const u = url.cut(p.url) orelse return false;
+        if (std.mem.eql(u8, u.protocol, "https:")) return true;
+        if (!std.mem.eql(u8, u.protocol, "http:")) return false;
+        for ([_][]const u8{ "localhost", "127.0.0.1", "[::1]" }) |h| if (std.mem.eql(u8, u.hostname, h)) return true;
+        return std.mem.endsWith(u8, u.hostname, ".localhost");
+    }
+
     // Addresses that hold their content
 
     pub const Data = struct { mime: []const u8, bytes: []const u8 };
@@ -1095,6 +1419,15 @@ pub const Page = struct {
             n.extra = null;
             return;
         };
+        if (!n.is.started and n.attrIs("loading", "lazy")) {
+            // Asked for when it comes near the window
+            if (n.extra == @as(?*anyopaque, @ptrCast(&p.later))) return;
+            n.extra = &p.later;
+            p.doc.soil(.layout);
+            const w = &p.vm.extra_roots[28];
+            if (w.isUndef()) w.* = Value.obj(try p.vm.newArray(0));
+            return js.object.append(&p.vm, w.asObj(), n.value());
+        }
         const u = (p.whole(src) catch return p.vm.outOfMemory()) orelse return;
         const i = p.pictureAt(u) catch return p.vm.outOfMemory();
         n.extra = &p.pics.items[i].m;
@@ -1111,6 +1444,27 @@ pub const Page = struct {
             try js.object.append(&p.vm, p.vm.extra_roots[20].asObj(), n.value());
         }
     }
+    /// Asks for the pictures that wait until they are near the window.
+    fn nearOnes(p: *Page) Error!void {
+        const l = p.vm.extra_roots[28].object() orelse return;
+        const n_all = js.object.itemsOf(l).len;
+        const far = 1250;
+        var kept: usize = 0;
+        for (0..n_all) |i| {
+            const x = js.object.itemsOf(l)[i];
+            const n = Node.from(x) orelse continue;
+            if (n.extra != @as(?*anyopaque, @ptrCast(&p.later))) continue;
+            const near = n.is.connected and if (boxes.of(n)) |b| b.ay < p.opt.h + far and b.ay + b.h > -far and b.ax < p.opt.w + far and b.ax + b.w > -far else false;
+            if (near) {
+                n.is.started = true;
+                try p.wantImage(n);
+            } else {
+                js.object.itemsOf(l)[kept] = x;
+                kept += 1;
+            }
+        }
+        if (kept < n_all) try js.object.setLength(&p.vm, l, @intCast(kept));
+    }
     /// The source that suits the window.
     fn bestImage(p: *Page, n: *Node) ?*js.String {
         if (n.parent) |q| if (q.isEl(.picture)) {
@@ -1120,17 +1474,19 @@ pub const Page = struct {
                 if (!x.isEl(.source)) continue;
                 var b: [200]u8 = undefined;
                 if (x.attrText("media", &b)) |m| if (!css.mediaList(m, p.cas.media)) continue;
-                if (x.attrText("type", &b)) |t| if (std.mem.indexOf(u8, t, "webp") != null or std.mem.indexOf(u8, t, "avif") != null) continue;
-                if (x.attr("srcset")) |s| if (p.fromSet(s)) |r| return r;
+                if (x.attrText("type", &b)) |t| if (std.mem.indexOf(u8, t, "avif") != null or std.mem.indexOf(u8, t, "jxl") != null) continue;
+                if (x.attr("srcset")) |s| if (p.fromSet(s, x)) |r| return r;
             }
         };
-        if (n.attr("srcset")) |s| if (p.fromSet(s)) |r| return r;
+        if (n.attr("srcset")) |s| if (p.fromSet(s, n)) |r| return r;
         const s = n.attr("src") orelse return null;
         return if (s.len == 0) null else s;
     }
-    fn fromSet(p: *Page, s: *js.String) ?*js.String {
+    fn fromSet(p: *Page, s: *js.String, n: *Node) ?*js.String {
         const mark = p.work.used;
         defer p.work.used = mark;
+        var sb: [600]u8 = undefined;
+        const wide = @max(1, (if (n.attrText("sizes", &sb)) |x| css.widthIn(x, p.cas.media) else null) orelse p.opt.w);
         const t = js.strings.toUtf8(s.chars(), p.work.alloc(u8, s.len * 3) catch return null);
         var best: []const u8 = "";
         var score: f64 = -1;
@@ -1144,7 +1500,7 @@ pub const Page = struct {
             if (std.mem.endsWith(u8, u, ",")) u = u[0 .. u.len - 1] else {
                 const e = std.mem.indexOfScalarPos(u8, t, i, ',') orelse t.len;
                 const w = css.trim(t[i..e]);
-                if (js.strings.decimalPrefix(w)) |x| d = if (std.mem.endsWith(u8, w, "w")) x.x / p.opt.w else x.x;
+                if (js.strings.decimalPrefix(w)) |x| d = if (std.mem.endsWith(u8, w, "w")) x.x / wide else x.x;
                 i = e;
             }
             if (u.len == 0) continue;
@@ -1170,6 +1526,7 @@ pub const Page = struct {
     }
     fn pictureFor(ctx: ?*anyopaque, u: []const u8) ?*Media {
         const p = self(ctx);
+        if (u.len == 0 or u[0] == '#') return null; // (a part of this page is no picture)
         const mark = p.work.used;
         defer p.work.used = mark;
         const a = url.join(p.work.alloc(u8, (u.len + p.base.len) * 3 + 100) catch return null, u, p.base) orelse return null;
@@ -1319,8 +1676,9 @@ pub const Page = struct {
             const h: f32 = @floatCast(@max(0, n.attrNum("height") orelse 150));
             return .{ .w = @floor(w), .h = @floor(h) };
         }
-        const m: *Media = @ptrCast(@alignCast(n.extra orelse return null));
-        if (m.state != .ready) return null;
+        const none: ?boxes.Natural = if (n.isEl(.video)) .{ .w = 300, .h = 150 } else null;
+        const m: *Media = @ptrCast(@alignCast(n.extra orelse return none));
+        if (m.state != .ready) return none;
         return .{ .w = m.nat_w, .h = m.nat_h };
     }
 
@@ -1722,6 +2080,7 @@ pub const Page = struct {
         p.vm.enter();
         p.now = p.out.mono(p.out.ctx);
         p.keepStored(.due);
+        p.stepSound();
         if (!p.parsed) return p.parse();
         p.dueTimers();
         if (!p.loaded) p.finishLoad();
@@ -1828,6 +2187,7 @@ pub const Page = struct {
             w = @min(w orelse 1e12, @max(0, t - now));
         };
         if (p.caretShown()) w = @min(w orelse 1e12, @max(0, p.blink + 500 - now));
+        if (p.sound_on) w = @min(w orelse 1e12, 1000);
         if (p.bubble) |b| w = @min(w orelse 1e12, @max(0, b.until - now));
         for (p.pics.slice()) |q| if (q.m.movie) |x| if (q.m.seen) {
             w = @min(w orelse 1e12, @max(0, x.due - now));
@@ -1874,6 +2234,7 @@ pub const Page = struct {
                 p.told_deep = true;
                 p.say(.warn, "More than 500 elements lie inside each other. The deepest are not shown.");
             }
+            if (p.cas.too_much) p.once(.warn, "This page has too many rules for its elements; some of them were left out.");
         }
         if (p.doc.dirty == .layout) {
             p.place() catch return p.vm.outOfMemory();
@@ -1931,6 +2292,7 @@ pub const Page = struct {
         if (!p.painted and p.now - p.first_wait < 3000) for (p.wants.slice()) |w| if (w.for_ == .style) return false;
         p.flush() catch |e| p.fail(e);
         p.askFonts() catch return false;
+        p.nearOnes() catch |e| p.fail(e);
         p.looked = false;
         if (p.watches()) {
             var n: u32 = 0;
@@ -2333,6 +2695,8 @@ pub const Page = struct {
             p.slide(n, x);
         } else if (n.isEl(.select) and !css.isDisabled(n)) {
             p.openPopup(n);
+        } else if (n.isEl(.audio) and n.has("controls")) {
+            p.pressSound(n, x);
         } else if (!css.isField(n)) {
             const s = cascade.Cascade.of(n);
             if (s == null or s.?.no_select != .none) if (p.spotAt(x, y, false)) |q| {
@@ -2447,6 +2811,7 @@ pub const Page = struct {
             .button, .select, .textarea => return !css.isDisabled(n),
             .a, .area => return n.has("href"),
             .summary => return true,
+            .audio => return n.has("controls"),
             else => {},
         };
         return n.attr("contenteditable") != null and !n.attrIs("contenteditable", "false");
@@ -3128,6 +3493,10 @@ pub const Page = struct {
         if (eq(name, " ")) {
             if (n.isEl(.select)) {
                 p.openPopup(n);
+                return true;
+            }
+            if (n.isEl(.audio)) {
+                _ = p.call(.pressed, &.{ n.value(), Value.int(0), Value.int(0) });
                 return true;
             }
             return pressable(n, true);

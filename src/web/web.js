@@ -646,10 +646,6 @@ const el = (name, tags, more = {}, base = HTMLElement) => {
   show({ [name]: C });
   return C;
 };
-const media = {
-  play() { missing("Sound and video"); return Promise.reject(new DOMException("Sound and video cannot be played here.", "NotSupportedError")); },
-  pause() {}, load() {}, canPlayType() { return ""; }, get paused() { return true; }, get ended() { return false; }, get duration() { return NaN; }, get readyState() { return 0; }, get buffered() { return { length: 0 }; }, get error() { return null; },
-};
 const links = {
   get text() { return this.textContent; }, toString() { return this.href; }, get relList() { return new DOMTokenList(this, "rel"); },
 };
@@ -700,13 +696,18 @@ const Img = el("HTMLImageElement", "img", {
   get complete() { return $.media(this, 2) !== 1; }, get currentSrc() { return this.src; },
   decode() { return new Promise((ok, no) => { if (this.complete) return $.media(this, 2) === 2 ? ok() : no(new DOMException("The source image cannot be decoded.", "EncodingError")); this.addEventListener("load", () => ok(), { once: true }); this.addEventListener("error", () => no(new DOMException("The source image cannot be decoded.", "EncodingError")), { once: true }); }); },
 }); plain(Img, "alt srcset sizes crossOrigin loading decoding useMap referrerPolicy"); address(Img, "src");
-el("HTMLMediaElement", "", media); yesno(HTMLMediaElement, "autoplay controls loop defaultMuted:muted playsInline"); address(HTMLMediaElement, "src"); plain(HTMLMediaElement, "preload");
-el("HTMLAudioElement", "audio", {}, HTMLMediaElement); whole(el("HTMLVideoElement", "video", { get videoWidth() { return 0; }, get videoHeight() { return 0; } }, HTMLMediaElement), "width height"); address(HTMLVideoElement, "poster");
+el("HTMLMediaElement", ""); yesno(HTMLMediaElement, "autoplay controls defaultMuted:muted playsInline"); address(HTMLMediaElement, "src"); plain(HTMLMediaElement, "preload crossOrigin");
+el("HTMLAudioElement", "audio", {}, HTMLMediaElement); whole(el("HTMLVideoElement", "video", { get videoWidth() { return $.media(this, 0); }, get videoHeight() { return $.media(this, 1); } }, HTMLMediaElement), "width height"); address(HTMLVideoElement, "poster");
 const Frame = el("HTMLIFrameElement", "iframe", { get contentWindow() { return null; }, get contentDocument() { return null; } }); plain(Frame, "srcdoc name width height allow sandbox"); address(Frame, "src");
 const Canvas = el("HTMLCanvasElement", "canvas", {
   get width() { const n = parseInt(this.getAttribute("width")); return n >= 0 ? n : 300; }, set width(v) { this.setAttribute("width", Math.max(0, v | 0)); },
   get height() { const n = parseInt(this.getAttribute("height")); return n >= 0 ? n : 150; }, set height(v) { this.setAttribute("height", Math.max(0, v | 0)); },
-  getContext(k, o) { if (k === "2d") return $.context(this, CanvasRenderingContext2D.prototype, o?.alpha === false); missing(k === "bitmaprenderer" ? "The bitmap renderer" : "WebGL and WebGPU"); return null; },
+  getContext(k, o) { if (k === "2d") return $.context(this, CanvasRenderingContext2D.prototype, o?.alpha === false); if (k === "bitmaprenderer") { missing("The bitmap renderer"); return null; }
+    if (!/^(experimental-)?webgl2?$|^webgpu$/.test(k)) return null;
+    const why = `${k === "webgpu" ? "WebGPU" : "WebGL"} is not there: this viewer draws pages with the processor, without 3D hardware. getContext("${k}") gives null.`;
+    if (!told.has(why)) { told.add(why); $.say(3, why); }
+    if (k !== "webgpu") { const e = new Event("webglcontextcreationerror", { cancelable: true }); e.statusMessage = why; this.dispatchEvent(e); }
+    return null; },
   toDataURL() { return "data:image/png;base64," + $.base64($.png(this)); },
   toBlob(f) { const b = new Blob([$.png(this)], { type: "image/png" }); setTimeout(() => f(b), 0); },
   captureStream() { missing("Recording a canvas"); return null; }, transferControlToOffscreen() { missing("OffscreenCanvas"); return this; },
@@ -826,7 +827,7 @@ def(SVGGraphicsElement.prototype, { getComputedTextLength() { return $.bbox(this
 class MathMLElement extends Element { get style() { return $.style(this); } }
 
 // ── on… ──
-const on = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend select selectionchange submit timeupdate toggle touchcancel touchend touchmove touchstart transitionend transitionrun transitionstart volumechange waiting wheel".split(" ");
+const on = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend seeked seeking select selectionchange stalled submit suspend timeupdate toggle touchcancel touchend touchmove touchstart transitionend transitionrun transitionstart volumechange waiting wheel".split(" ");
 const handlers = (o, l) => { for (const t of l) Object.defineProperty(o, "on" + t, { get() { return handler(this ?? window, t); }, set(f) { setHandler(this ?? window, t, f); }, configurable: true, enumerable: true }); };
 handlers(Element.prototype, on);
 handlers(ShadowRoot.prototype, on);
@@ -1432,21 +1433,9 @@ for (const k of ["moveTo", "lineTo", "quadraticCurveTo", "bezierCurveTo", "arc",
 class OffscreenCanvas { constructor(w, h) { const c = document.createElement("canvas"); c.width = w; c.height = h; c.convertToBlob = () => new Promise((ok) => c.toBlob(ok)); c.transferToImageBitmap = () => c; return c; } }
 const createImageBitmap = async (s) => { if (s instanceof Blob) { const i = new Image(); i.src = URL.createObjectURL(s); await i.decode(); return i; } if (s instanceof ImageData) { const c = document.createElement("canvas"); c.width = s.width; c.height = s.height; c.getContext("2d").putImageData(s, 0, 0); return c; } return s; };
 
-// ── Sound: its calls go through, nothing is heard ──
-class AudioParam { constructor(v = 0) { this.value = v; this.defaultValue = v; } }
-for (const k of ["setValueAtTime", "linearRampToValueAtTime", "exponentialRampToValueAtTime", "setTargetAtTime", "setValueCurveAtTime"]) def(AudioParam.prototype, { [k](v) { if (typeof v === "number") this.value = v; return this; } });
-def(AudioParam.prototype, { cancelScheduledValues() { return this; }, cancelAndHoldAtTime() { return this; } });
-class AudioNode extends EventTarget { connect(n) { return n; } disconnect() {} start() { missing("Sound"); } stop(t = 0) { setTimeout(() => simple(this, "ended"), Math.max(0, (t - this.context.currentTime) * 1000) || 0); } setPeriodicWave() {} getByteFrequencyData() {} getByteTimeDomainData(a) { a.fill(128); } getFloatTimeDomainData() {} getFloatFrequencyData() {} }
-handlers(AudioNode.prototype, ["ended"]);
-class AudioContext extends EventTarget {
-  #t0 = performance.now();
-  constructor() { super(); this.state = "running"; this.sampleRate = 48000; this.destination = this.#node({}); this.baseLatency = 0; }
-  #node(p) { const n = new AudioNode(); n.context = this; for (const k in p) n[k] = typeof p[k] === "number" && k[0] !== "_" ? new AudioParam(p[k]) : p[k]; return n; }
-  get currentTime() { return (performance.now() - this.#t0) / 1000; } resume() { this.state = "running"; return Promise.resolve(); } suspend() { this.state = "suspended"; return Promise.resolve(); } close() { this.state = "closed"; return Promise.resolve(); }
-  createOscillator() { return this.#node({ frequency: 440, detune: 0, type: "sine" }); } createGain() { return this.#node({ gain: 1 }); } createBiquadFilter() { return this.#node({ frequency: 350, Q: 1, gain: 0, detune: 0, type: "lowpass" }); } createDelay() { return this.#node({ delayTime: 0 }); } createStereoPanner() { return this.#node({ pan: 0 }); } createDynamicsCompressor() { return this.#node({ threshold: -24, knee: 30, ratio: 12, attack: 0.003, release: 0.25 }); } createConvolver() { return this.#node({ buffer: null }); } createWaveShaper() { return this.#node({ curve: null }); }
-  createAnalyser() { const n = this.#node({}); n.fftSize = 2048; n.frequencyBinCount = 1024; n.smoothingTimeConstant = 0.8; return n; } createBufferSource() { return this.#node({ playbackRate: 1, buffer: null, loop: false }); } createPeriodicWave() { return {}; }
-  createBuffer(c, n, r) { const d = Array.from({ length: c }, () => new Float32Array(n)); return { numberOfChannels: c, length: n, sampleRate: r, duration: n / r, getChannelData: (i) => d[i] }; } decodeAudioData() { missing("Decoding sound"); return Promise.reject(new DOMException("Unable to decode audio data", "EncodingError")); }
-}
+// ── Sound, the microphone, the camera: sound.js ──
+const noise = $.soundPart()($, { def, missing, str, DOMException, kind, Event, EventTarget, handlers, fire, simple, Blob, bytes, blobs });
+def(HTMLMediaElement.prototype, noise.media); def(HTMLMediaElement.prototype, noise.states); def(HTMLMediaElement, noise.states);
 
 // ── Console ──
 /** A value as a person reads it. */
@@ -1514,8 +1503,9 @@ const clips = new Map(), clip = (s) => new Promise((ok, no) => { clips.set($.cop
 const navigator = {
   userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) sig-web/1.0 Safari/537.36", appName: "Netscape", appVersion: "5.0", platform: "Win32", vendor: "", product: "Gecko", language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, doNotTrack: null, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [],
   clipboard: { writeText: (s) => clip(str(s)), write: async (l) => { for (const i of l) for (const t of i.types) if (t === "text/plain") await clip(await (await i.getType(t)).text()); else missing(`Copying ${t}`); }, readText: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")), read: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")) },
-  permissions: { query: () => Promise.resolve({ state: "denied", addEventListener() {} }) }, vibrate: () => false, sendBeacon: (u, d) => { fetch(u, { method: "POST", body: d }).catch(() => {}); return true; }, geolocation: { getCurrentPosition(_, no) { missing("Geolocation"); setTimeout(() => no?.({ code: 1, message: "User denied Geolocation" }), 0); }, watchPosition(_, no) { this.getCurrentPosition(_, no); return 0; }, clearWatch() {} }, getGamepads: () => [], userActivation: { isActive: true, hasBeenActive: true },
+  permissions: { query: (o) => Promise.resolve(Object.assign(new EventTarget(), { name: o.name, state: noise.secure && (o.name === "microphone" || o.name === "camera") ? noise.permission(o.name) : "denied", onchange: null })) }, vibrate: () => false, sendBeacon: (u, d) => { fetch(u, { method: "POST", body: d }).catch(() => {}); return true; }, geolocation: { getCurrentPosition(_, no) { missing("Geolocation"); setTimeout(() => no?.({ code: 1, message: "User denied Geolocation" }), 0); }, watchPosition(_, no) { this.getCurrentPosition(_, no); return 0; }, clearWatch() {} }, getGamepads: () => [], userActivation: { isActive: true, hasBeenActive: true },
 };
+if (noise.devices) navigator.mediaDevices = noise.devices;
 class ClipboardItem { #m; constructor(m) { this.#m = m; this.types = Object.keys(m); } async getType(t) { const v = await this.#m[t]; return v instanceof Blob ? v : new Blob([v], { type: t }); } }
 const absent = (name, what) => ({ [name]: class extends EventTarget { constructor() { super(); missing(what); this.readyState = 3; setTimeout(() => { simple(this, "error"); simple(this, "close"); }, 0); } send() {} close() {} postMessage() {} terminate() {} } })[name];
 const WebSocket = absent("WebSocket", "WebSocket"), EventSource = absent("EventSource", "EventSource"), Worker = absent("Worker", "Worker");
@@ -1547,7 +1537,7 @@ show({
   Window, Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Element, HTMLElement, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, MathMLElement, Document, HTMLDocument, DOMParser, XMLSerializer, TreeWalker, NodeFilter, Attr,
   NodeList, RadioNodeList, HTMLCollection, HTMLOptionsCollection, HTMLFormControlsCollection, DOMTokenList, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMMatrix, DOMMatrixReadOnly, SVGMatrix: DOMMatrix, WebKitCSSMatrix: DOMMatrix, CSSStyleDeclaration, CSSStyleSheet, CSSRule, StyleSheet: CSSStyleSheet, CSS, MediaQueryList, Animation, Range, Selection,
   MutationObserver, ResizeObserver, IntersectionObserver, customElements, URL, URLSearchParams, webkitURL: URL, Blob, File, FileList, FileReader, TextEncoder, TextDecoder, TextDecoderStream, ReadableStream, TransformStream, btoa, atob, crypto, structuredClone, AbortController, AbortSignal, Headers, Request, Response, fetch, XMLHttpRequest, FormData, Storage,
-  CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, OffscreenCanvas, createImageBitmap, AudioContext, webkitAudioContext: AudioContext, performance, navigator, ClipboardItem, WebSocket, EventSource, Worker, Notification, FontFace, DataTransfer, MessageChannel, MessagePort, BroadcastChannel, speechSynthesis: speech, SpeechSynthesisUtterance, history, console,
+  CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, OffscreenCanvas, createImageBitmap, ...noise.classes, performance, navigator, ClipboardItem, WebSocket, EventSource, Worker, Notification, FontFace, DataTransfer, MessageChannel, MessagePort, BroadcastChannel, speechSynthesis: speech, SpeechSynthesisUtterance, history, console,
   localStorage: storage(0), sessionStorage: storage(1),
   Image: function Image(w, h) { const i = $.element("img", 0); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
   Audio: function Audio(s) { const a = $.element("audio", 0); if (s !== undefined) a.src = s; return a; },
@@ -1562,7 +1552,7 @@ show({
   scrollBy: (x, y) => { const o = typeof x === "object" ? x : { left: x, top: y }; window.scrollTo({ left: $.scroll(0) + (o.left ?? 0), top: $.scroll(1) + (o.top ?? 0), behavior: o.behavior }); },
   open: (u = "") => { if (u) $.go($.join(str(u)) ?? "", 1); return null; }, close() {}, stop() {}, focus() {}, blur() {}, moveTo() {}, resizeTo() {}, find: () => false,
   postMessage: (d) => { const data = structuredClone(d); setTimeout(() => fire(window, events.MessageEvent, "message", { data, origin: location.origin, source: window }), 0); },
-  isSecureContext: true, crossOriginIsolated: false, origin: location.origin, name: "", status: "", closed: false, length: 0, opener: null, frameElement: null, event: undefined, external: {},
+  isSecureContext: noise.secure, crossOriginIsolated: false, origin: location.origin, name: "", status: "", closed: false, length: 0, opener: null, frameElement: null, event: undefined, external: {},
   screen: { get width() { return innerWidth; }, get height() { return innerHeight; }, get availWidth() { return innerWidth; }, get availHeight() { return innerHeight; }, colorDepth: 24, pixelDepth: 24, orientation: { type: "landscape-primary", angle: 0, addEventListener() {} } },
   visualViewport: Object.defineProperties(new EventTarget(), { width: { get: () => innerWidth }, height: { get: () => innerHeight }, scale: { value: 1 }, offsetLeft: { value: 0 }, offsetTop: { value: 0 }, pageLeft: { get: () => scrollX }, pageTop: { get: () => scrollY } }),
 });
@@ -1674,7 +1664,7 @@ return {
   files(n, l) { n.files = $.fixed(FileList.prototype, l.map(([name, type, b]) => new File([b], name, { type }))); changed(n); },
   paste(n, text) { const d = new DataTransfer(); d.setData("text", text); return fire(n, events.ClipboardEvent, "paste", { bubbles: true, cancelable: true, clipboardData: d }); },
   copied(id, yes) { const f = clips.get(id); clips.delete(id); f?.(yes); },
-  stored: (which) => stores[which](), cookies: readCookies,
+  stored: (which) => stores[which](), cookies: readCookies, ...noise.hooks,
   copy(n, cut) { const d = new DataTransfer(); return fire(n, events.ClipboardEvent, cut ? "cut" : "copy", { bubbles: true, cancelable: true, clipboardData: d }) ? null : d.getData("text"); },
 };
 })

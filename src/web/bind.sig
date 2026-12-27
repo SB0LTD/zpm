@@ -18,6 +18,7 @@ const url_mod = @import("url.sig");
 const shown = @import("shown.sig");
 const drawing = @import("drawing.sig");
 pub const canvas = @import("canvas.sig");
+const hear = @import("hear.sig");
 const Page = page.Page;
 const Node = dom.Node;
 const Vm = js.Vm;
@@ -31,7 +32,7 @@ const arg = js.builtins.arg;
 /// An object whose properties are read from the page when asked for.
 pub const Live = extern struct {
     obj: Object,
-    what: enum(u32) { style, computed, data, list },
+    what: enum(u32) { style, computed, data, list, sound },
     mode: u32,
     node: ?*Node,
     /// Name of a class or tag that a list is of; the pseudo-element.
@@ -55,10 +56,22 @@ fn live(vm: *Vm, proto: *Object, what: @FieldType(Live, "what"), n: ?*Node, mode
     return Value.obj(&l.obj);
 }
 
+/// A node of the mixer: it lives as long as this object is seen.
+pub fn soundHandle(vm: *Vm, index: u32, serial: u32) Error!Value {
+    const x = try live(vm, vm.proto.object, .sound, null, index, Value.undef);
+    Live.from(x.asObj()).?.version = serial;
+    return x;
+}
+pub fn soundOf(x: Value) ?*Live {
+    const l = Live.from(x.object() orelse return null) orelse return null;
+    return if (l.what == .sound) l else null;
+}
+
 pub fn install(p: *Page) Error!void {
     const vm = &p.vm;
     const o = try vm.newObject();
     inline for (@typeInfo(Do).@"struct".decl_names) |name| try vm.method(o, name, @field(Do, name), 0);
+    try hear.install(vm, o);
     const f = try vm.evaluate(@embedFile("web.js"), "web.js", 1, .eval);
     const r = try vm.call(f, Value.undef, &.{ Value.obj(o), Value.obj(vm.global) });
     vm.extra_roots[22] = r;
@@ -388,10 +401,11 @@ fn fits(vm: *Vm, n0: *Node, s: *String, up: bool) Error!?*Node {
     const l = try readSelector(vm, s);
     var state = p.cas.state;
     state.scope = n0;
+    css.begin(100_000_000);
     var n: ?*Node = n0;
     while (n) |x| : (n = x.parent) {
         if (x.kind == .element and p.cas.sheets.matchesAny(l, x, &state)) return x;
-        if (!up) break;
+        if (!up or css.spent()) break;
     }
     return null;
 }
@@ -407,13 +421,16 @@ fn selectIn(vm: *Vm, n: *Node, s: *String, one: *?*Node, all: ?*Object) Error!vo
     const l = try readSelector(vm, s);
     var state = p.cas.state;
     state.scope = n;
+    css.begin(100_000_000);
     var x = n.after(n);
-    while (x) |y| : (x = y.after(n)) if (y.kind == .element and p.cas.sheets.matchesAny(l, y, &state)) {
+    while (x) |y| : (x = y.after(n)) {
+        if (css.spent()) return p.once(.warn, "A selector was too much work; not all of the page was looked at.");
+        if (y.kind != .element or !p.cas.sheets.matchesAny(l, y, &state)) continue;
         if (all) |o| try js.object.append(vm, o, y.value()) else {
             one.* = y;
             return;
         }
-    };
+    }
 }
 pub fn first(p: *Page, selector: []const u8) ?*Node {
     var n: ?*Node = null;
@@ -454,6 +471,11 @@ pub fn order(a: *Node, b: *Node) i32 {
 pub fn traceObject(vm: *Vm, o: *Object) void {
     if (o.flags.host) return dom.Doc.trace(vm, o);
     if (Live.from(o)) |l| {
+        if (l.what == .sound) {
+            const m = Page.of(vm).sound orelse return;
+            if (m.nodes[l.mode].serial == l.version) m.seen[l.mode] = m.round;
+            return;
+        }
         vm.markPtr(l.node);
         vm.markPtr(l.items);
         vm.markValue(l.arg);
@@ -594,6 +616,7 @@ pub fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
             defer p.work.used = mark;
             return Value.str(try js.strings.utf8(vm, try valueOf(vm, l, name)));
         },
+        .sound => return null,
     }
 }
 fn dataName(c: js.value.Chars, b: []u8, d: []u8) ?[]const u8 {
@@ -633,7 +656,7 @@ pub fn put(vm: *Vm, o: *Object, key: Value, x: Value) Error!bool {
             _ = try setAttr(vm, l.node.?, name, try js.strings.flat(vm, try vm.toFlat(x)));
             return true;
         },
-        .list => return false,
+        .list, .sound => return false,
     }
 }
 pub fn delete(vm: *Vm, o: *Object, key: Value) Error!bool {
@@ -671,7 +694,7 @@ pub fn keys(vm: *Vm, o: *Object, out: *Object) Error!void {
                 try js.object.append(vm, out, try vm.key(b[0..w]));
             }
         },
-        .style, .computed => {},
+        .style, .computed, .sound => {},
     }
 }
 
@@ -946,6 +969,10 @@ pub fn imported(vm: *Vm, _: Value, _: []const Value) Error!Value {
 
 /// `$`
 const Do = struct {
+    /// The part of web.js that is about sound.
+    pub fn soundPart(vm: *Vm, _: Value, _: []const Value) Error!Value {
+        return vm.evaluate(@embedFile("sound.js"), "sound.js", 1, .eval);
+    }
     /// Node, Element, CSSStyleDeclaration and the canvas get their own part.
     pub fn base(vm: *Vm, _: Value, a: []const Value) Error!Value {
         try onPrototypes(vm, arg(a, 0).asObj(), arg(a, 1).asObj(), arg(a, 2).asObj(), arg(a, 3).asObj());

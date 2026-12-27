@@ -1903,11 +1903,17 @@ pub const Paint = struct {
                 // The words in place of the picture
                 try p.frame(r, @splat(.{ 0, 0 }), @splat(1), @splat(.solid), @splat(.{ 0.75, 0.75, 0.75, 1 }), reg);
                 p.plain(b.str, s, r.x + 6, r.y + @min(r.h, s.size * 1.1), s.color, reg);
-            } else if (n.isEl(.video) or n.isEl(.iframe) or n.isEl(.audio)) {
-                p.fillRect(r, if (n.isEl(.video)) .{ 0, 0, 0, 1 } else .{ 0.95, 0.95, 0.95, 1 }, reg);
+            } else if (n.isEl(.audio)) {
+                p.soundStrip(r, &.{}, s, reg);
+            } else if (n.isEl(.video)) {
+                p.fillRect(r, .{ 0, 0, 0, 1 }, reg);
+            } else if (n.isEl(.iframe)) {
+                p.fillRect(r, .{ 0.95, 0.95, 0.95, 1 }, reg);
+                if (r.h > 24 and r.w > 60) p.plain("A page inside of this page; this viewer does not show it.", s, r.x + 8, r.y + 8 + s.size, .{ 0.3, 0.3, 0.3, 1 }, reg);
             }
             return;
         };
+        if (m.kind == .sound) return p.soundStrip(r, m, s, reg);
         if (m.state != .ready) return;
         var q = r;
         const nw = m.nat_w;
@@ -1927,6 +1933,51 @@ pub const Paint = struct {
             q.y = r.y + (r.h - q.h) * s.fit_pos[1].pct / 100 + s.fit_pos[1].px;
         }
         try p.drawMedia(m, q, .{ .w = @floatFromInt(m.w), .h = @floatFromInt(m.h) }, reg, 1, s.pixelated);
+    }
+    /// Where the line of an <audio controls> begins and ends.
+    pub fn soundTrack(r: Rect, size: f32) [2]f32 {
+        return .{ r.x + 44 + (if (r.w >= 200 + size * 6) size * 6 else 0), r.x + r.w - 46 };
+    }
+    fn soundStrip(p: *Paint, r: Rect, m: *const Media, s: *const Style, reg: Region) void {
+        const ink = Color{ 0.15, 0.15, 0.15, 1 };
+        const y = r.y + r.h / 2;
+        p.fillRound(r, @splat(.{ @min(27, r.h / 2), @min(27, r.h / 2) }), .{ 0.945, 0.953, 0.957, 1 }, reg);
+        if (m.plays) {
+            p.fillRect(.{ .x = r.x + 17, .y = y - 7, .w = 4, .h = 14 }, ink, reg);
+            p.fillRect(.{ .x = r.x + 25, .y = y - 7, .w = 4, .h = 14 }, ink, reg);
+        } else p.fillShape(&.{ .{ .x = r.x + 17, .y = y - 8 }, .{ .x = r.x + 30, .y = y }, .{ .x = r.x + 17, .y = y + 8 } }, ink, reg);
+        const t = soundTrack(r, s.size);
+        if (t[0] > r.x + 44) {
+            var b: [40]u8 = undefined;
+            const clock = struct {
+                fn f(x: f32) [2]u32 {
+                    const n: u32 = if (std.math.isFinite(x)) @intFromFloat(std.math.clamp(x, 0, 1e6)) else 0;
+                    return .{ n / 60, n % 60 };
+                }
+            }.f;
+            const a = clock(m.at);
+            const z = clock(m.long);
+            p.plain(std.fmt.bufPrint(&b, "{d}:{d:0>2} / {d}:{d:0>2}", .{ a[0], a[1], z[0], z[1] }) catch "", s, r.x + 40, y + s.size * 0.36, ink, reg);
+        }
+        if (t[1] > t[0]) {
+            const k = if (m.long > 0 and std.math.isFinite(m.long)) std.math.clamp(m.at / m.long, 0, 1) else 0;
+            p.fillRound(.{ .x = t[0], .y = y - 2, .w = t[1] - t[0], .h = 4 }, @splat(.{ 2, 2 }), .{ 0.78, 0.78, 0.78, 1 }, reg);
+            p.fillRound(.{ .x = t[0], .y = y - 2, .w = (t[1] - t[0]) * k, .h = 4 }, @splat(.{ 2, 2 }), ink, reg);
+            p.fillRound(.{ .x = t[0] + (t[1] - t[0]) * k - 6, .y = y - 6, .w = 12, .h = 12 }, @splat(.{ 6, 6 }), ink, reg);
+        }
+        const x = r.x + r.w - 34;
+        p.fillShape(&.{ .{ .x = x, .y = y - 3 }, .{ .x = x + 5, .y = y - 3 }, .{ .x = x + 11, .y = y - 8 }, .{ .x = x + 11, .y = y + 8 }, .{ .x = x + 5, .y = y + 3 }, .{ .x = x, .y = y + 3 } }, ink, reg);
+        if (m.loud > 0) p.fillRound(.{ .x = x + 14, .y = y - 5, .w = 2, .h = 10 }, @splat(.{ 1, 1 }), ink, reg) else p.strokePath(&.{ .{ .x = x + 14, .y = y - 4 }, .{ .x = x + 21, .y = y + 4 } }, 2, ink, reg);
+    }
+    fn fillShape(p: *Paint, pts: []const v.Pt, c: Color, reg: Region) void {
+        var poly = v.Poly.init(p.points, p.contours);
+        poly.moveTo(pts[0]);
+        for (pts[1..]) |q| poly.lineTo(q);
+        poly.lineTo(pts[0]);
+        var ras = v.Raster.init(p.text.edges);
+        ras.addPoly(&poly, p.m);
+        var pt = v.Painter{ .canvas = &p.canvas, .paint = .{ .solid = pre(c) }, .mask = reg.mask };
+        ras.fill(.nonzero, reg.r, p.text.acc, &pt);
     }
     /// Part `src` of a picture (in its pixels) at r.
     pub fn drawMedia(p: *Paint, m: *const Media, r: Rect, src: Rect, reg: Region, opacity: f32, near: bool) Oom!void {

@@ -99,3 +99,20 @@ console.log(a);
 = b:2
 = B 0
 = 1
+--- a table takes in what is no row or cell
+<style>body{margin:0;font:10px monospace}figure{display:table;margin:20px 0 0 30px}figcaption{display:table-caption;caption-side:bottom}img{width:50px;height:20px;display:inline-block;vertical-align:top}.t{display:table}.c{display:table-cell;width:40px;height:10px}</style><figure><span><img id=i></span><figcaption>a</figcaption></figure><div class=t><div class=c id=a></div> <div class=c id=b></div></div><script>const R=n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()};console.log(R(i),a.offsetTop===b.offsetTop,b.offsetLeft-a.offsetLeft)</script>
+= 30,20,50 true 40
+--- columns give way to min-width, and to what scrolls
+<style>body{margin:0;width:200px}.w{width:600px;height:1px}</style><div style="display:grid;grid-template-columns:auto"><main id=a style="min-width:0"><div class=w></div></main></div><div style="display:grid;grid-template-columns:repeat(4,1fr)"><p id=b style="grid-column:1/span 4;margin:0"><i class=w style="display:block"></i></p></div><div style="display:grid"><div style="width:100%;min-width:fit-content" id=c><i style="display:inline-block;width:90px"></i> <i style="display:inline-block;width:90px"></i> <i style="display:inline-block;width:90px"></i></div></div><div style="display:grid;height:18px;place-items:center"><svg id=d viewBox="0 0 40 10" style="width:auto;height:100%;display:block"></svg></div><script>console.log(a.offsetWidth,b.offsetWidth,c.offsetWidth,d.getBoundingClientRect().height)</script>
+= 200 200 200 18
+--- calculations in media, and conditions of imports
+<style>@import url("data:text/css,%23a{width:5px}") supports(display:grid) screen and (min-width:calc(300px + 1px));@import url("data:text/css,%23a{height:5px}") print;@import url("data:text/css,%23a{color:red!important}%23b{width:3px}") layer(x);#b{height:4px}@media (max-width:calc(401px - 1px)){#b{margin-left:6px}}@media (width >= max(401px,20em)){#b{margin-left:9px}}@layer y{#b{width:8px}}</style><div id=a></div><div id=b></div><script>console.log(a.offsetWidth,a.offsetHeight,b.offsetWidth,b.offsetHeight,getComputedStyle(b).marginLeft)</script>
+= 5 0 8 4 6px
+--- words that may break anywhere make a box narrow
+<style>body{margin:0;font:10px monospace}div{width:min-content}</style><div id=a style="overflow-wrap:break-word">aaaaaaaaaa</div><div id=b style="overflow-wrap:anywhere">aaaaaaaaaa</div><div id=c style="word-break:break-word">aaaaaaaaaa</div><script>console.log(a.offsetWidth>b.offsetWidth*5,b.offsetWidth===c.offsetWidth)</script>
+= true true
+--- no 3D, and the page is told
+<canvas id=c></canvas><script>c.addEventListener('webglcontextcreationerror',e=>console.log(e.type,e.statusMessage.length>20));console.log(c.getContext('webgl2'),c.getContext('nonsense'),typeof WebGLRenderingContext)</script>
+= WebGL is not there: this viewer draws pages with the processor, without 3D hardware. getContext("webgl2") gives null.
+= webglcontextcreationerror true
+= null null undefined

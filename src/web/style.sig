@@ -310,7 +310,8 @@ pub const Style = struct {
     transform_text: enum(u8) { none, upper, lower, capital } = .none,
     indent: Len = .{},
     white: White = .normal,
-    break_word: bool = false,
+    /// `any` also counts when a box asks how narrow it can get.
+    break_word: enum(u8) { no, yes, any } = .no,
     break_all: enum(u8) { normal, all, keep } = .normal,
     tab: f32 = 8,
     list: ListType = .{},
@@ -2166,10 +2167,10 @@ pub fn apply(o: *Style, p: Prop, v: []const u8, c: *Ctx) error{OutOfMemory}!bool
         .@"text-transform" => o.transform_text = word(@TypeOf(o.transform_text), v, .{ .{ "none", .none }, .{ "uppercase", .upper }, .{ "lowercase", .lower }, .{ "capitalize", .capital } }) orelse return false,
         .@"text-indent" => o.indent = length(v, c) orelse return false,
         .@"white-space" => o.white = word(White, v, .{ .{ "normal", .normal }, .{ "nowrap", .nowrap }, .{ "pre", .pre }, .{ "pre-wrap", .pre_wrap }, .{ "pre-line", .pre_line }, .{ "break-spaces", .break_spaces } }) orelse return false,
-        .@"overflow-wrap" => o.break_word = is(v, "break-word") or is(v, "anywhere"),
+        .@"overflow-wrap" => o.break_word = word(@TypeOf(o.break_word), v, .{ .{ "normal", .no }, .{ "break-word", .yes }, .{ "anywhere", .any } }) orelse return false,
         .@"word-break" => {
             if (is(v, "break-word")) {
-                o.break_word = true;
+                o.break_word = .any;
                 return true;
             }
             o.break_all = word(@TypeOf(o.break_all), v, .{ .{ "normal", .normal }, .{ "break-all", .all }, .{ "keep-all", .keep } }) orelse return false;

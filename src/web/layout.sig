@@ -191,7 +191,10 @@ pub const Layout = struct {
             r = .{ @min(r[0], x), @min(r[1], x) };
         };
         if (s.max_w.hasPct() and b.kind == .replaced) r[0] = b.edges(0);
-        if (!s.min_w.hasPct()) if (try l.given(b, s.min_w, null, 0)) |x| {
+        if (s.min_w.kind == .fit) {
+            const z = try l.inner(b);
+            r = .{ @max(r[0], z[0] + b.edges(0)), @max(r[1], z[1] + b.edges(0)) };
+        } else if (!s.min_w.hasPct()) if (try l.given(b, s.min_w, null, 0)) |x| {
             r = .{ @max(r[0], x), @max(r[1], x) };
         };
         return r;

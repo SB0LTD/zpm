@@ -8,7 +8,7 @@ const Handle = wire.Handle;
 
 comptime {
     // Both sides count their names the same way.
-    for (.{ .{ web.Level, wire.Level }, .{ web.Go, wire.Go }, .{ web.What, wire.What }, .{ web.Dialog, wire.Dialog }, .{ web.Cursor, wire.Cursor }, .{ web.Font.Role, wire.Role }, .{ web.things.Role, wire.Kind }, .{ web.things.How, wire.How }, .{ web.things.Why, wire.Why } }) |x| {
+    for (.{ .{ web.Level, wire.Level }, .{ web.Go, wire.Go }, .{ web.What, wire.What }, .{ web.Dialog, wire.Dialog }, .{ web.Cursor, wire.Cursor }, .{ web.Font.Role, wire.Role }, .{ web.things.Role, wire.Kind }, .{ web.things.How, wire.How }, .{ web.things.Why, wire.Why }, .{ web.MediaWhy, wire.MediaWhy } }) |x| {
         const a = @typeInfo(x[0]).@"enum".field_names;
         const b = @typeInfo(x[1]).@"enum".field_names;
         if (a.len != b.len) @compileError("wire.sig and page.sig differ");
@@ -58,7 +58,15 @@ var n_picked: usize = 0;
 var loaded_told = true;
 var told_caret: [3]f32 = @splat(-1);
 
+/// Two threads speak to the app.
+var tell_lock: ?*anyopaque = null;
+extern "kernel32" fn TryAcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) u8;
 fn tell(m: wire.Up) void {
+    wire.AcquireSRWLockExclusive(&tell_lock);
+    defer wire.ReleaseSRWLockExclusive(&tell_lock);
+    put(m);
+}
+fn put(m: wire.Up) void {
     const n = wire.length(m);
     var b: [8192]u8 = undefined;
     if (n <= b.len) {
@@ -126,6 +134,29 @@ const Out = struct {
     fn pick(_: ?*anyopaque, many: bool, accept: []const u8) void {
         tell(.{ .pick = .{ .many = many, .accept = accept } });
     }
+    fn media(_: ?*anyopaque, c: web.MediaCall) void {
+        switch (c) {
+            .open => {
+                sent.store(0, .release);
+                told_on = 2;
+                sounds.store(true, .release);
+                tell(.{ .sound_open = .{} });
+            },
+            .close => {
+                sounds.store(false, .release);
+                tell(.{ .sound_end = .{} });
+            },
+            // (the app is already at the next page)
+            .ask => |x| if (coming.load(.acquire) == come) tell(.{ .media_ask = .{ .id = x.id, .mic = x.mic, .camera = x.camera, .w = x.w, .h = x.h, .fps = x.fps, .mic_id = x.mic_id, .camera_id = x.camera_id } }),
+            .drop => |id| tell(.{ .media_drop = .{ .id = id } }),
+            .stop => |id| {
+                Mic.end(id);
+                Camera.end(id);
+                tell(.{ .media_stop = .{ .stream = id } });
+            },
+            .list => |id| if (coming.load(.acquire) == come) tell(.{ .media_list = .{ .id = id } }),
+        }
+    }
     fn wall(_: ?*anyopaque) f64 {
         var t: u64 = 0;
         GetSystemTimePreciseAsFileTime(&t);
@@ -154,6 +185,138 @@ const Out = struct {
 };
 extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) c_int;
 
+// Sound does not wait for scripts: it is mixed on the thread that reads.
+
+/// The app is to get samples; how many it got since then.
+var sounds = std.atomic.Value(bool).init(false);
+var sent = std.atomic.Value(u64).init(0);
+/// Whether the page was told that it is heard; 2: it was told nothing yet.
+var told_on: u8 = 2;
+/// Pages that the app sent, and that are shown.
+var coming = std.atomic.Value(u32).init(0);
+var come: u32 = 0;
+fn mixer() ?*web.Mixer {
+    return @atomicLoad(?*web.Mixer, &page.sound, .acquire);
+}
+/// The app wants samples. True: the page has to hear of it.
+fn play(x: @FieldType(wire.Down, "sound_need")) bool {
+    const m = mixer() orelse return false;
+    if (!sounds.load(.acquire)) return false;
+    if (x.on) {
+        // What the app holds at most: 100 ms. `room` may not know yet of
+        // what is on its way.
+        const ahead = sent.load(.acquire) -| x.played;
+        const n: usize = @intCast(@min(@min(x.room, 4800), 4800 -| ahead));
+        m.late.store(x.late +| @as(u32, @intCast((@as(u64, @min(ahead, 48000)) + n) * 1000 / 48)), .monotonic);
+        if (n > 0) {
+            var b: [2 * 4800]i16 = undefined;
+            m.mix(b[0 .. 2 * n]);
+            _ = sent.fetchAdd(n, .acq_rel);
+            tell(.{ .sound = .{ .samples = std.mem.sliceAsBytes(b[0 .. 2 * n]) } });
+        }
+        if (m.news.load(.acquire)) _ = SetEvent(queue.there.?);
+    }
+    const on = @intFromBool(x.on);
+    return @atomicRmw(u8, &told_on, .Xchg, on, .acq_rel) != on;
+}
+/// Microphones that are on. The app hears four times a second how far each
+/// was read, or it takes the page for dead.
+const Mic = struct {
+    id: u32 = 0,
+    time: u64 = 0,
+    told: f64 = 0,
+    var lock: ?*anyopaque = null;
+    var all: [8]Mic = @splat(.{});
+
+    fn begin(id: u32) void {
+        const m = mixer() orelse return;
+        m.lock.take();
+        if (m.streamOf(id) == null) _ = m.openStream(id, 1);
+        m.lock.give();
+        wire.AcquireSRWLockExclusive(&lock);
+        defer wire.ReleaseSRWLockExclusive(&lock);
+        for (&all) |*x| if (x.id == 0) {
+            x.* = .{ .id = id };
+            return;
+        };
+    }
+    /// 0: all of them.
+    fn end(id: u32) void {
+        wire.AcquireSRWLockExclusive(&lock);
+        defer wire.ReleaseSRWLockExclusive(&lock);
+        for (&all) |*x| if (id == 0 or x.id == id) {
+            x.* = .{};
+        };
+    }
+    fn hear(id: u32, time: u64, samples: []const u8) void {
+        if (mixer()) |m| m.feed(id, samples);
+        {
+            wire.AcquireSRWLockExclusive(&lock);
+            defer wire.ReleaseSRWLockExclusive(&lock);
+            for (&all) |*x| if (id != 0 and x.id == id) {
+                x.time = time + samples.len / 2 * 1_000_000 / 48000;
+            };
+        }
+        _ = report();
+    }
+    /// True: there are some.
+    fn report() bool {
+        var due: [8]Mic = undefined;
+        var n: usize = 0;
+        var any = false;
+        const t = now();
+        {
+            wire.AcquireSRWLockExclusive(&lock);
+            defer wire.ReleaseSRWLockExclusive(&lock);
+            for (&all) |*x| if (x.id != 0) {
+                any = true;
+                if (t - x.told < 240) continue;
+                x.told = t;
+                due[n] = x.*;
+                n += 1;
+            };
+        }
+        for (due[0..n]) |x| tell(.{ .media_got = .{ .stream = x.id, .time = x.time } });
+        return any;
+    }
+};
+/// Cameras that are on: their pictures lie in memory of the app.
+const Camera = struct {
+    id: u32 = 0,
+    size: usize = 0,
+    slots: usize = 0,
+    px: [*]u8 = undefined,
+    memory: Handle = undefined,
+    var all: [4]Camera = @splat(.{});
+
+    fn begin(x: @FieldType(wire.Down, "media_given")) bool {
+        if (x.memory == 0) return false;
+        const h: Handle = @ptrFromInt(@as(usize, @intCast(x.memory)));
+        const size = @as(usize, x.w) * x.h * 4;
+        for (&all) |*c| if (c.id == 0 and size > 0 and x.size >= size) {
+            const px = wire.MapViewOfFile(h, 4, 0, 0, 0) orelse break;
+            c.* = .{ .id = x.camera, .size = size, .slots = @intCast(x.size / size), .px = px, .memory = h };
+            return true;
+        };
+        _ = wire.CloseHandle(h);
+        return false;
+    }
+    fn end(id: u32) void {
+        for (&all) |*c| if (c.id != 0 and (id == 0 or c.id == id)) {
+            _ = wire.UnmapViewOfFile(c.px);
+            _ = wire.CloseHandle(c.memory);
+            c.* = .{};
+        };
+    }
+    fn picture(id: u32, slot: u8) void {
+        for (&all) |*c| if (id != 0 and c.id == id) {
+            if (slot < c.slots) page.mediaPicture(id, (c.px + c.size * slot)[0..c.size]);
+            tell(.{ .picture_done = .{ .stream = id, .slot = slot } });
+            return;
+        };
+    }
+};
+
 fn reader(_: ?*anyopaque) callconv(.winapi) u32 {
     var head: [5]u8 = undefined;
     while (wire.readAll(in, &head)) {
@@ -174,6 +337,18 @@ fn reader(_: ?*anyopaque) callconv(.winapi) u32 {
             wire.ReleaseSRWLockExclusive(&answer_lock);
             _ = SetEvent(answered.?);
             continue;
+        } else if (head[4] == @intFromEnum(wire.Down.sound_need)) {
+            if (!play((wire.decode(wire.Down, m[4..][0..n]) catch break).sound_need)) continue;
+        } else if (head[4] == @intFromEnum(wire.Down.media_sound)) {
+            const x = (wire.decode(wire.Down, m[4..][0..n]) catch break).media_sound;
+            Mic.hear(x.stream, x.time, x.samples);
+            continue;
+        } else if (head[4] == @intFromEnum(wire.Down.media_given)) {
+            // (its first samples are right behind it)
+            const x = (wire.decode(wire.Down, m[4..][0..n]) catch break).media_given;
+            if (x.mic != 0) Mic.begin(x.mic);
+        } else if (head[4] == @intFromEnum(wire.Down.load)) {
+            _ = coming.fetchAdd(1, .acq_rel);
         }
         if (!queue.putBytes(m[0 .. @as(usize, n) + 4])) break;
     }
@@ -189,7 +364,9 @@ pub const panic = std.debug.FullPanic(struct {
         if (!failed) {
             failed = true;
             var b: [600]u8 = undefined;
-            tell(.{ .console = .{ .level = .@"error", .words = std.fmt.bufPrint(&b, "The viewer itself failed: {s} (+{x})", .{ w[0..@min(w.len, 400)], (at orelse 0) -% @intFromPtr(&main) }) catch "The viewer itself failed." } });
+            // (perhaps it failed while it spoke)
+            if (TryAcquireSRWLockExclusive(&tell_lock) == 0) ExitProcess(5);
+            put(.{ .console = .{ .level = .@"error", .words = std.fmt.bufPrint(&b, "The viewer itself failed: {s} (+{x})", .{ w[0..@min(w.len, 400)], (at orelse 0) -% @intFromPtr(&main) }) catch "The viewer itself failed." } });
         }
         ExitProcess(5);
     }
@@ -206,6 +383,9 @@ fn handle(m: wire.Down) void {
     switch (m) {
         .hello, .font, .reply => {},
         .load => |x| {
+            come += 1;
+            Mic.end(0);
+            Camera.end(0);
             page.restore(x.kept, x.session);
             page.bringCookies(x.cookies);
             page.load(x.source, x.address) catch |e| switch (e) {
@@ -267,6 +447,34 @@ fn handle(m: wire.Down) void {
         .run => |x| page.evaluate(x.source),
         .ping => |x| tell(.{ .pong = .{ .n = x.n } }),
         .stop => stop.store(false, .release),
+        .sound_need => |x| page.heard(x.on),
+        .media_given => |x| {
+            var g = web.Given{ .id = x.id, .why = same(web.MediaWhy, x.why), .mic = x.mic, .camera = x.camera, .w = x.w, .h = x.h, .fps = x.fps, .mic_name = x.mic_name, .camera_name = x.camera_name };
+            if (x.camera != 0 and !Camera.begin(x)) {
+                // Without its pictures it is of no use.
+                tell(.{ .media_stop = .{ .stream = x.camera } });
+                if (x.mic != 0) page.stopStream(x.mic);
+                g = .{ .id = x.id, .why = .busy };
+            }
+            page.mediaGiven(g);
+        },
+        .media_sound => {},
+        .media_picture => |x| Camera.picture(x.stream, x.slot),
+        .media_ended => |x| {
+            page.mediaEnded(x.stream);
+            Mic.end(x.stream);
+            Camera.end(x.stream);
+        },
+        .media_devices => |x| {
+            var l: [64]web.Device = undefined;
+            var k: usize = 0;
+            var it = wire.Devices{ .b = x.items };
+            while (it.next()) |d| if (k < l.len) {
+                l[k] = .{ .camera = d.camera, .id = d.id, .name = d.name };
+                k += 1;
+            };
+            page.mediaDevices(x.id, l[0..k]);
+        },
         .things => |x| {
             var l = Items{};
             const most = @min(x.most, 16 << 20);
@@ -342,7 +550,7 @@ pub fn main() void {
     const h = m.hello;
     half = @intCast(h.half);
     pixels = wire.MapViewOfFile(@ptrFromInt(@as(usize, @intCast(h.pixels))), 2, 0, 0, 0) orelse fail(2);
-    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping }) catch fail(3);
+    page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping, .media = Out.media }) catch fail(3);
     _ = wire.CreateThread(null, 1 << 20, reader, null, 0, null) orelse fail(3);
 
     // Fonts come before the first page.
@@ -404,6 +612,7 @@ pub fn main() void {
                 pause = @min(pause, 1);
             } else if (free < 2) pause = @min(pause, @max(1, due));
         }
+        if (Mic.report()) pause = @min(pause, 250);
         if (pause > 0) _ = wire.WaitForSingleObject(queue.there.?, @intFromFloat(@min(60000, @ceil(pause))));
     }
 }

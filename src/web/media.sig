@@ -2,7 +2,7 @@
 const v = @import("vector");
 
 pub const Media = struct {
-    kind: enum { picture, canvas, drawing } = .picture,
+    kind: enum { picture, canvas, drawing, sound } = .picture,
     state: enum { loading, ready, broken } = .loading,
     w: u32 = 0,
     h: u32 = 0,
@@ -22,4 +22,10 @@ pub const Media = struct {
     /// Of a picture that moves; its next frame waits until this one was seen.
     movie: ?*@import("gif.sig").Movie = null,
     seen: bool = false,
+    /// What the strip of an <audio controls> shows: whether it plays, where,
+    /// how many seconds it has, how loud.
+    plays: bool = false,
+    at: f32 = 0,
+    long: f32 = 0,
+    loud: f32 = 1,
 };

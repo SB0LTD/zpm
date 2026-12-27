@@ -31,8 +31,12 @@ const Out = struct {
         n += s.len;
     }
     var asked: u32 = 0;
+    var asked_url: [200]u8 = undefined;
+    var asked_n: usize = 0;
     fn fetch(_: ?*anyopaque, r: page.Request) void {
         asked = r.id;
+        asked_n = @min(r.url.len, asked_url.len);
+        @memcpy(asked_url[0..asked_n], r.url[0..asked_n]);
     }
     fn cancel(_: ?*anyopaque, _: u32) void {}
     fn cursor(_: ?*anyopaque, _: st.Cursor) void {}
@@ -64,6 +68,20 @@ const Out = struct {
     }
     fn stopping(_: ?*anyopaque) bool {
         return false;
+    }
+    var asked_media: u32 = 0;
+    fn media(_: ?*anyopaque, c: page.MediaCall) void {
+        const s = switch (c) {
+            .ask => |x| std.fmt.bufPrint(b[n..], "ask {} {} {d}\n", .{ x.mic, x.camera, x.w }),
+            inline .drop, .stop => |x, k| std.fmt.bufPrint(b[n..], "{s} {d}\n", .{ @tagName(k), x }),
+            else => std.fmt.bufPrint(b[n..], "{s}\n", .{@tagName(c)}),
+        } catch return;
+        n += s.len;
+        switch (c) {
+            .ask => |x| asked_media = x.id,
+            .list => |x| asked_media = x,
+            else => {},
+        }
     }
     const all = page.Outside{ .console = console, .title = title, .go = go, .fetch = fetch, .cancel = cancel, .cursor = cursor, .dialog = dialog, .copy = copy, .download = download, .pick = pick, .keep = keep, .cookie = cookie, .print = print, .wall = time, .mono = time, .random = random, .offset = offset, .stopping = stopping };
 };
@@ -200,6 +218,30 @@ test "files from outside" {
     try std.testing.expect(one.drag(.drop, 10, 110, .{}, &files));
     turn();
     try said("= field n.txt\n");
+}
+test "sheets write addresses from where they are; far pictures wait" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<!DOCTYPE html><link rel=stylesheet href="/deep/one.css"><body><p id=a></p><div style="height:9000px"></div><img id=i loading=lazy src="/far.png" sizes="(min-width: 768px) 50vw, 100vw" srcset="/s.png 100w,/m.png 400w,/l.png 1600w" alt=x width=10 height=10>
+        \\<script>i.onload=()=>console.log('came',i.complete);i.onerror=()=>console.log('failed',i.complete)</script>
+    , "https://page.test/");
+    turn();
+    try std.testing.expectEqualStrings("https://page.test/deep/one.css", Out.asked_url[0..Out.asked_n]);
+    one.answer(.{ .id = Out.asked, .body = "\xEF\xBB\xBF@import url( more/two.css );@import 'data:text/css,p%7Bheight:5px%7D';/* url(no) */p{background:url(\"../pic.png\"),url(#x)}" });
+    turn();
+    try std.testing.expectEqualStrings("https://page.test/deep/more/two.css", Out.asked_url[0..Out.asked_n]);
+    one.answer(.{ .id = Out.asked, .body = "p{width:7px}" });
+    turn();
+    try std.testing.expectEqualStrings("https://page.test/pic.png", Out.asked_url[0..Out.asked_n]);
+    one.evaluate("console.log(a.offsetWidth,a.offsetHeight,i.complete);scrollTo(0,8500)");
+    turn();
+    try said("= 7 5 false\n");
+    try std.testing.expectEqualStrings("https://page.test/m.png", Out.asked_url[0..Out.asked_n]);
+    one.answer(.{ .id = Out.asked, .status = 404 });
+    turn();
+    try said("= Failed to load the picture https://page.test/m.png: 404\n= failed true\n");
 }
 test "TypeScript in files" {
     Out.n = 0;
@@ -358,9 +400,102 @@ test "codes, and an end to the words" {
     try std.testing.expectEqual(things.Why.secret, (try things.act(&one, L.l[1].n, .type, "123456", false)).why);
     try std.testing.expectEqual(things.Why.done, (try things.act(&one, L.l[1].n, .type, "123456", true)).why);
 }
+test "a page is heard after a click" {
+    Out.n = 0;
+    var o = Out.all;
+    o.media = Out.media;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, o);
+    defer one.deinit();
+    try one.load(
+        \\<script>const c=new AudioContext();console.log(c.state);
+        \\const o=c.createOscillator(),g=c.createGain();g.gain.value=.5;o.frequency.value=1000;o.connect(g).connect(c.destination);o.start();o.stop(.1);o.onended=()=>console.log('ended',c.currentTime);
+        \\const b=new DataView(new ArrayBuffer(9644)),w=(i,s)=>[...s].forEach((x,k)=>b.setUint8(i+k,x.charCodeAt()));
+        \\w(0,'RIFF');b.setUint32(4,9636,true);w(8,'WAVEfmt ');b.setUint32(16,16,true);b.setUint16(20,1,true);b.setUint16(22,1,true);b.setUint32(24,48000,true);b.setUint32(28,96000,true);b.setUint16(32,2,true);b.setUint16(34,16,true);w(36,'data');b.setUint32(40,9600,true);
+        \\const a=new Audio(URL.createObjectURL(new Blob([b])));a.onended=()=>console.log('end of',a.duration);const play=()=>a.play().then(()=>console.log('plays'),e=>console.log(e.name));play();
+        \\c.onstatechange=()=>{console.log(c.state);play()}</script>
+    , "https://page.test/");
+    turn();
+    try said("open\n= suspended\n");
+    one.heard(false);
+    turn();
+    try said("= NotAllowedError\n");
+    one.heard(true);
+    turn();
+    try said("= running\n= plays\n");
+    var b: [2 * 4800]i16 = undefined;
+    one.sound.?.mix(&b);
+    var top: i32 = 0;
+    for (b) |x| top = @max(top, @as(i32, @intCast(@abs(@as(i32, x)))));
+    try std.testing.expect(top > 15800 and top < 16800);
+    one.sound.?.mix(&b);
+    turn();
+    try said("= ended 0.2\n= end of 0.1\n");
+    try one.load("", "https://page.test/two");
+    try said("close\n");
+}
+test "a microphone is recorded and a camera is shown" {
+    Out.n = 0;
+    var o = Out.all;
+    o.media = Out.media;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, o);
+    defer one.deinit();
+    const src =
+        \\<style>body{margin:0}</style><video id=v style="display:block;width:40px;height:40px"></video><script>console.log(isSecureContext,typeof navigator.mediaDevices);
+        \\navigator.mediaDevices?.getUserMedia({audio:true,video:{width:4}}).then(s=>{console.log(s.getTracks().map(t=>t.kind+' '+t.label).join());
+        \\const r=new MediaRecorder(new MediaStream(s.getAudioTracks()));r.ondataavailable=async e=>console.log(e.data.type,e.data.size,new DataView(await e.data.arrayBuffer()).getInt16(44,true));r.start();
+        \\v.srcObject=s;v.play().then(()=>console.log('film',v.videoWidth,v.videoHeight));s.getVideoTracks()[0].onended=()=>console.log('gone')},e=>console.log(e.name))</script>
+    ;
+    try one.load(src, "http://page.test/");
+    turn();
+    try said("= false undefined\n");
+    try one.load(src, "http://localhost:3000/");
+    turn();
+    try said("= true object\nask true true 4\n");
+    one.mediaGiven(.{ .id = Out.asked_media, .why = .denied });
+    turn();
+    try said("= NotAllowedError\n");
+    // Nobody waits for this one.
+    one.mediaGiven(.{ .id = 9999, .mic = 3 });
+    try said("stop 3\n");
+    try one.load(src, "http://localhost:3000/");
+    turn();
+    Out.n = 0;
+    one.mediaGiven(.{ .id = Out.asked_media, .mic = 5, .camera = 6, .w = 2, .h = 2, .fps = 30, .mic_name = "Mic", .camera_name = "Cam" });
+    turn();
+    try said("list\n");
+    one.mediaDevices(Out.asked_media, &.{ .{ .camera = false, .id = "m", .name = "Mic" }, .{ .camera = true, .id = "c", .name = "Cam" } });
+    turn();
+    try said("= audio Mic,video Cam\n");
+    const heard = [_]i16{1000} ** 480;
+    one.sound.?.feed(5, std.mem.sliceAsBytes(&heard));
+    one.mediaPicture(6, &([_]u8{ 200, 200, 200, 255 } ** 4));
+    turn();
+    try said("open\n");
+    one.heard(true);
+    turn();
+    try said("= film 2 2\n");
+    try std.testing.expectEqualSlices(u8, &.{ 200, 200, 200 }, px[(20 * 400 + 20) * 4 ..][0..3]);
+    one.mediaEnded(6);
+    one.mediaEnded(5);
+    turn();
+    try said("= gone\n= audio/wav 1004 1000\n");
+}
+test "too many rules for too many elements" {
+    Out.n = 0;
+    try one.init(.{ .w = 400, .h = 300, .memory = 256 << 20 }, Out.all);
+    defer one.deinit();
+    try one.load(
+        \\<style id=s></style><b><div class=n id=d></div></b><script>s.textContent='.n b .a{color:red}'.repeat(6000);d.innerHTML='<i class=a></i>'.repeat(6000);setTimeout(()=>console.log('alive'),50)</script>
+    , "https://page.test/");
+    turn();
+    const s = Out.b[0..Out.n];
+    try std.testing.expect(std.mem.indexOf(u8, s, "too many rules") != null and std.mem.indexOf(u8, s, "alive") != null);
+}
 test {
     _ = woff;
     _ = @import("brotli.sig");
     _ = @import("space.sig");
     _ = @import("tone.sig");
+    _ = @import("mp3.sig");
+    _ = @import("sound.sig");
 }

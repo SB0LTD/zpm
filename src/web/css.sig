@@ -12,6 +12,25 @@ const List = js.heap.List;
 pub const NONE: u32 = 0xFFFF_FFFF;
 const Error = js.Error || error{OutOfMemory};
 
+/// All work since `begin`: many elements times many rules can be too much
+/// though no single question is.
+threadlocal var work: u64 = 0;
+threadlocal var most: u64 = std.math.maxInt(u62);
+/// Elements that were counted among their brothers last, by their parent.
+threadlocal var counted: [16]struct { n: ?*Node = null, i: i32 = 0 } = @splat(.{});
+/// Before one look at the document, which must not change until the end.
+pub fn begin(limit: u64) void {
+    work = 0;
+    most = limit;
+    counted = @splat(.{});
+}
+pub fn did(n: usize) void {
+    work += n;
+}
+/// The rest is to be left out.
+pub fn spent() bool {
+    return work > most;
+}
 pub const Decl = struct {
     prop: Prop,
     important: bool = false,
@@ -738,7 +757,10 @@ pub const Css = struct {
         if (s.n == 0 or asked == 200) return false;
         if (asked == 0) steps = 0;
         asked += 1;
-        defer asked -= 1;
+        defer {
+            asked -= 1;
+            if (asked == 0) work += steps;
+        }
         return c.from(c.parts.items[s.parts..][0..s.n], n, st) == .yes;
     }
     /// The names of all that n stands in.
@@ -849,7 +871,23 @@ pub const Css = struct {
                 if (n.parent == null) return false;
                 var i: i32 = 1;
                 var x = if (back) n.nextEl() else n.prevEl();
+                // One after the other is asked: the number before it is known.
+                const plain = q.op == .nth_child and q.n_sel == 0;
+                const last = &counted[(@intFromPtr(n.parent.?) >> 6) & 15];
+                if (plain and last.n == n) {
+                    i = last.i;
+                    x = null;
+                }
+                defer if (plain) {
+                    last.* = .{ .n = n, .i = i };
+                };
                 while (x) |y| : (x = if (back) y.nextEl() else y.prevEl()) {
+                    if (plain and last.n == y) {
+                        i += last.i;
+                        break;
+                    }
+                    steps += 1;
+                    if (steps > 1_000_000) return false;
                     if (typed and y.name != n.name) continue;
                     if (q.n_sel > 0 and !c.matchesAny(.{ q.sel, q.n_sel }, y, st)) continue;
                     i += 1;
@@ -970,7 +1008,10 @@ pub const Css = struct {
     }
     fn chain(c: *const Css, head: u32, ctx: anytype, f: fn (@TypeOf(ctx), *const Selector) Error!void) Error!void {
         var k = head;
-        while (k != NONE) : (k = c.sels.items[k].next) try f(ctx, &c.sels.items[k]);
+        while (k != NONE and work < 4 * most) : (k = c.sels.items[k].next) {
+            work += 1;
+            try f(ctx, &c.sels.items[k]);
+        }
     }
 };
 
@@ -1176,7 +1217,33 @@ fn measure(name: []const u8, m: Media) ?f32 {
     if (is(name, "resolution") or is(name, "device-pixel-ratio") or is(name, "-webkit-device-pixel-ratio")) return m.dpr;
     return null;
 }
+/// The width that `sizes` of a picture names for this window.
+pub fn widthIn(sizes: []const u8, m: Media) ?f32 {
+    var i: usize = 0;
+    while (i <= sizes.len) {
+        const e = findAny(sizes, i, ",");
+        const part = trim(sizes[i..e]);
+        i = e + 1;
+        // The last word is the width, what stands before it the condition.
+        var from: usize = 0;
+        while (true) {
+            const k = findAny(part, from, " \t\r\n\x0c");
+            if (k >= part.len) break;
+            from = k + 1;
+        }
+        const w = length(part[from..], m) orelse continue;
+        if (from == 0 or mediaCond(part[0..from], m, 0)) return w;
+    }
+    return null;
+}
 fn length(s: []const u8, m: Media) ?f32 {
+    if (std.mem.indexOfScalar(u8, s, '(') != null) {
+        const st = @import("style.sig");
+        var mem: [4096]u8 align(4096) = undefined;
+        var a = Arena{ .region = .{ .base = &mem, .size = mem.len, .committed = mem.len } };
+        var c = st.Ctx{ .a = &a, .vw = m.w, .vh = m.h };
+        return (st.length(s, &c) orelse return null).get(null);
+    }
     const x = js.strings.decimalPrefix(s) orelse return null;
     const v: f32 = @floatCast(x.x);
     const u = trim(s[x.n..]);

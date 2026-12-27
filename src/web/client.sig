@@ -36,6 +36,10 @@ pub const Options = struct {
     /// Called on another thread when `poll` has something.
     wake: ?*const fn (ctx: ?*anyopaque) void = null,
     ctx: ?*anyopaque = null,
+    /// Called on that other thread with what cannot wait for `poll`:
+    /// sound_open, sound, sound_end, media_got and picture_done, which `poll`
+    /// then does not give. Texts are good only during the call.
+    sound: ?*const fn (ctx: ?*anyopaque, e: Event) void = null,
 };
 pub const Picture = struct { px: [*]const u8, w: u32, h: u32, stride: u32, serial: u64 };
 pub const Exit = struct { code: u32 };
@@ -249,12 +253,23 @@ pub const Client = struct {
     }
     fn reader(ctx: ?*anyopaque) callconv(.winapi) u32 {
         const c: *Client = @ptrCast(@alignCast(ctx.?));
-        while (wire.pull(c.output.?, &c.up)) |_| if (c.options.wake) |f| f(c.options.ctx);
+        while (wire.pull(c.output.?, &c.up, if (c.options.sound != null) .{ .ctx = c, .f = quick } else null)) |there| if (there) if (c.options.wake) |f| f(c.options.ctx);
         // It closed its end, or said something that cannot be.
         _ = Win.TerminateJobObject(c.job.?, 1);
         c.up.end();
         if (c.options.wake) |f| f(c.options.ctx);
         return 0;
+    }
+    fn quick(ctx: ?*anyopaque, b: []const u8) bool {
+        const c: *Client = @ptrCast(@alignCast(ctx.?));
+        const T = @typeInfo(wire.Up).@"union".tag_type.?;
+        switch (b[0]) {
+            @intFromEnum(T.sound_open), @intFromEnum(T.sound), @intFromEnum(T.sound_end), @intFromEnum(T.media_got), @intFromEnum(T.picture_done) => {},
+            else => return false,
+        }
+        // (what is garbled ends the page in `poll`)
+        c.options.sound.?(c.options.ctx, wire.decode(wire.Up, b) catch return false);
+        return true;
     }
     fn writer(ctx: ?*anyopaque) callconv(.winapi) u32 {
         const c: *Client = @ptrCast(@alignCast(ctx.?));
@@ -333,6 +348,13 @@ pub const Client = struct {
     /// False: the page is not there or far behind.
     pub fn send(c: *Client, m: wire.Down) bool {
         return c.running and c.down.put(m);
+    }
+    /// Lets the page's process read a section of memory; its handle there.
+    pub fn share(c: *Client, section: *anyopaque, size: usize) ?u64 {
+        if (!c.running or size == 0) return null;
+        var h: ?Handle = null;
+        if (Win.DuplicateHandle(Win.GetCurrentProcess(), section, c.process orelse return null, &h, 4, 0, 0) == 0) return null;
+        return @intFromPtr(h orelse return null);
     }
     pub fn load(c: *Client, source: []const u8, address: []const u8) bool {
         return c.send(.{ .load = .{ .source = source, .address = address } });
@@ -429,6 +451,8 @@ const Win = struct {
     extern "kernel32" fn GetModuleHandleA([*:0]const u8) callconv(.winapi) ?Handle;
     extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
     const Capabilities = extern struct { sid: *anyopaque, list: ?*anyopaque = null, n: u32 = 0, reserved: u32 = 0 };
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) Handle;
+    extern "kernel32" fn DuplicateHandle(Handle, Handle, Handle, *?Handle, u32, c_int, u32) callconv(.winapi) c_int;
     extern "kernel32" fn ResumeThread(Handle) callconv(.winapi) u32;
     extern "kernel32" fn GetExitCodeProcess(Handle, *u32) callconv(.winapi) c_int;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
