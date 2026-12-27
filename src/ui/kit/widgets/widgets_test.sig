@@ -827,6 +827,36 @@ test "a dialog opened from a menu takes the keyboard" {
     try expect(!FromMenu.ask and role(.menu) == null);
 }
 
+/// A page that shows what a yes led to. It is drawn before the question, and
+/// the answer of another thread comes in the frame right after the yes.
+const AfterYes = struct {
+    var ask = true;
+    var arrived = false;
+    var made = false;
+    fn draw(ui: *Ui) void {
+        if (arrived) made = true;
+        arrived = false;
+        if (ui.dialog("made", &made, .{ .title = "Your new key", .width = 300, .height = 200, .outside = false })) |d| {
+            defer d.end();
+            ui.label(d.body, "Shown once", .{});
+        }
+        if (ui.confirm("confirm", &ask, .{ .title = "Replace it?", .text = "The old one stops working.", .danger = true, .action = "Replace" }) == .yes) arrived = true;
+    }
+};
+test "a dialog that opens as a question closes stays open" {
+    AfterYes.ask = true;
+    AfterYes.arrived = false;
+    AfterYes.made = false;
+    try start(AfterYes.draw);
+    try click("confirm/yes");
+    for (0..5) |_| try send(&.{});
+    try expect(!AfterYes.ask and AfterYes.made);
+    _ = try get("made/close");
+    try key(.escape);
+    try send(&.{});
+    try expect(!AfterYes.made and role(.dialog) == null);
+}
+
 test "a menu by mouse, with submenus that follow the pointer" {
     try Over.reset();
     try click("file/button");

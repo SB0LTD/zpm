@@ -267,21 +267,33 @@ pub const Dialog = struct {
     body: Rect,
     /// Take buttons from its end: layout.row(d.footer, .{ .gap = 8 }).last(w).
     footer: Rect,
+    me: ui_mod.Id,
+    open: *const bool,
 
     pub fn end(d: *const Dialog) void {
         d.ui.ok(d.ui.list.popClip());
         d.ui.pop();
         d.ui.endOverlay();
+        // One of its own buttons closed it: now, not in the next frame. What
+        // the page opens there would stand above it, and close with it.
+        if (!d.open.*) {
+            d.ui.closeOverlay(d.me);
+            lastOf(d.ui, d.me).open = false;
+        }
     }
 };
+/// How a dialog's `open` was when it was last asked for.
+const Last = struct { open: bool, frame: u32 };
+fn lastOf(ui: *Ui, me: ui_mod.Id) *Last {
+    return ui.keep(me, "open", Last, .{ .open = false, .frame = ui.frame });
+}
 
 /// Whether an overlay that belongs to `open.*` is on: opens it when the
 /// application set `open`, clears `open` when the user closed it. Many pages
 /// ask only while `open` is set: what was not asked for in the last frame
 /// was not open, whatever closed it.
 fn follow(ui: *Ui, me: ui_mod.Id, open: *bool) bool {
-    const Last = struct { open: bool, frame: u32 };
-    const last = ui.keep(me, "open", Last, .{ .open = false, .frame = ui.frame });
+    const last = lastOf(ui, me);
     const was = last.open and ui.frame -% last.frame <= 1;
     if (open.* and !was) ui.openOverlay(me, 0);
     if (open.* and was and !ui.isOpen(me)) open.* = false;
@@ -345,7 +357,7 @@ fn frame(ui: *Ui, key: []const u8, me: ui_mod.Id, open: *bool, r: Rect, o: Dialo
         foot = col.last(t.control);
         _ = col.last(@round(t.pad * 0.8));
     }
-    return .{ .ui = ui, .body = col.rest(), .footer = foot };
+    return .{ .ui = ui, .body = col.rest(), .footer = foot, .me = me, .open = open };
 }
 
 pub const ConfirmOptions = struct {
