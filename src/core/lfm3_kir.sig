@@ -94,7 +94,9 @@ const Op = kir.Op;
 
 pub const QK_K = 256;
 pub const Q4_K_BLOCK = 144;
+pub const Q4_K_EXPANDED_BLOCK = quantized.Q4_K_EXPANDED_BYTES;
 pub const Q6_K_BLOCK = 210;
+pub const Q6_K_ALIGNED_BLOCK = 208;
 pub const QK8_0 = 32;
 pub const Q8_0_BLOCK = 34;
 /// Tokens one matrix pass multiplies (variants 1..MAX_TOKENS).
@@ -149,6 +151,14 @@ pub const Layout = struct {
     /// few long rows (ffn_down: 2048 of 30 blocks) still fill the GPU. A row's block count must be at least slots * unroll
     /// (`step`); any count above it is fine.
     slots: u32 = 1,
+    aligned_q6: bool = false,
+    tiled_q4: bool = false,
+    expanded_q4: bool = false,
+    q4_lane_weights: bool = false,
+    q4_lane_major: bool = false,
+    q4_stream_lanes: bool = false,
+    tiled_q6: bool = false,
+    shared_activations: bool = false,
 
     pub fn of(caps: Caps) Layout {
         if (caps.target == .ir3_a7xx) return .{ .lanes = 1 };
@@ -205,7 +215,7 @@ pub const NO: Arg = kir.no;
 
 /// The `i`th register of a vector `v` (Kernel.vec).
 pub fn at(v: V, i: usize) V {
-    return @enumFromInt(@intFromEnum(v) + @as(u16, @intCast(i)));
+    return @fromBackingInt(@intCast(@backingInt(v) + @as(u16, @intCast(i))));
 }
 
 fn isInt(t: Ty) bool {
@@ -276,7 +286,7 @@ pub const Builder = struct {
     }
     /// The same 32 bits as another type.
     pub fn as(b: *Builder, ty: Ty, v: V) V {
-        const have = b.k.tys[@intFromEnum(v)];
+        const have = b.k.tys[@backingInt(v)];
         if (have == ty or (isInt(have) and isInt(ty))) return v;
         return b.op1(.mov, ty, R(v));
     }
@@ -327,19 +337,19 @@ pub const Builder = struct {
     }
     pub fn dot4(b: *Builder, kind: kir.Dot4, a: Arg, x: Arg, c: Arg) V {
         const d = b.reg(.i32);
-        b.emit(.dot4, .i32, d, a, x, c, @intFromEnum(kind));
+        b.emit(.dot4, .i32, d, a, x, c, @backingInt(kind));
         return d;
     }
 
     // predicates
     pub fn icmp(b: *Builder, ty: Ty, c: kir.Cmp, a: Arg, x: Arg) V {
         const d = b.reg(.pred);
-        b.emit(.icmp, ty, d, a, x, NO, @intFromEnum(c));
+        b.emit(.icmp, ty, d, a, x, NO, @backingInt(c));
         return d;
     }
     pub fn fcmp(b: *Builder, c: kir.Cmp, a: Arg, x: Arg) V {
         const d = b.reg(.pred);
-        b.emit(.fcmp, .f32, d, a, x, NO, @intFromEnum(c));
+        b.emit(.fcmp, .f32, d, a, x, NO, @backingInt(c));
         return d;
     }
     pub fn pand(b: *Builder, a: V, x: V) V {
@@ -387,6 +397,11 @@ pub const Builder = struct {
         return d;
     }
     /// An integer (|x| < 2^24) as f32.
+    /// acc += a times b on the tensor cores (KIR's mma): a and acc vecs of
+    /// four, b of two.
+    pub fn mma(b: *Builder, acc: V, a: V, x: V) void {
+        b.emit(.mma, .f32, acc, R(a), R(x), NO, 0);
+    }
     pub fn i2f(b: *Builder, a: V) V {
         return b.cvt(.i32, .f32, .rne, R(a));
     }
@@ -443,7 +458,7 @@ pub const Builder = struct {
         return d;
     }
     pub fn st(b: *Builder, binding: u8, addr: Arg, imm: u32, width_log2: u3, src: V) void {
-        b.emit(.st, b.k.tys[@intFromEnum(src)], .none, addr, R(src), NO, mem(binding, .global, width_log2, false, imm));
+        b.emit(.st, b.k.tys[@backingInt(src)], .none, addr, R(src), NO, mem(binding, .global, width_log2, false, imm));
     }
     pub fn lds(b: *Builder, ty: Ty, addr: Arg, imm: u32, n: u32) V {
         const d = if (n == 1) b.reg(ty) else b.k.vec(ty, @intCast(n));
@@ -451,15 +466,15 @@ pub const Builder = struct {
         return d;
     }
     pub fn sts(b: *Builder, addr: Arg, imm: u32, src: V, n: u32) void {
-        b.emit(.st, b.k.tys[@intFromEnum(src)], .none, addr, R(src), NO, mem(0, .shared, @intCast(5 + @as(u32, log2(n))), false, imm));
+        b.emit(.st, b.k.tys[@backingInt(src)], .none, addr, R(src), NO, mem(0, .shared, @intCast(5 + @as(u32, log2(n))), false, imm));
     }
     pub fn barrier(b: *Builder) void {
         b.emit(.barrier, .u32, .none, NO, NO, NO, 0);
     }
     pub fn shfl(b: *Builder, mode: kir.Shfl, v: V, lane_arg: Arg) V {
-        const ty = b.k.tys[@intFromEnum(v)];
+        const ty = b.k.tys[@backingInt(v)];
         const d = b.reg(ty);
-        b.emit(.shfl, ty, d, R(v), lane_arg, NO, @intFromEnum(mode));
+        b.emit(.shfl, ty, d, R(v), lane_arg, NO, @backingInt(mode));
         return d;
     }
 
@@ -491,7 +506,7 @@ pub const Builder = struct {
     pub fn xorPartner(b: *Builder, v: V, m: u32, t: V) V {
         if (m < b.caps.subgroup) return b.shfl(.xor, v, U(m));
         const base = b.xchg.?;
-        const ty = b.k.tys[@intFromEnum(v)];
+        const ty = b.k.tys[@backingInt(v)];
         const mine = b.shl(R(t), 2);
         const theirs = b.shl(R(b.op2(.xor, .u32, R(t), U(m))), 2);
         b.sts(R(mine), base, v, 1);
@@ -693,6 +708,7 @@ pub const Builder = struct {
         return b.fdiv(R(x), R(b.fadd(F(1.0), R(b.expCpu(b.fneg(R(x)))))));
     }
 
+
     /// 1 / (1 + e^-x).
     pub fn sigmoid(b: *Builder, x: V) V {
         return b.fdiv(F(1.0), R(b.fadd(F(1.0), R(b.expCpu(b.fneg(R(x)))))));
@@ -755,23 +771,66 @@ pub fn matrix(s: kir.Storage, caps: Caps, format: Format, tokens: u32) Error!kir
 /// Q4_K rows 16-byte aligned (GGUF's alignment and 144-byte blocks give it),
 /// Q6_K and Q8_0 rows 2-byte aligned (their blocks are read in halves).
 pub fn matrixWith(s: kir.Storage, caps: Caps, lay: Layout, format: Format, tokens: u32) Error!kir.Kernel {
-    if (tokens < 1 or tokens > MAX_TOKENS) return error.Unsupported;
+    return matrixCore(s, caps, lay, format, tokens, false, false, false, 0);
+}
+
+/// Grid X indexes adjacent token panels so neighboring workgroups access
+/// the same weight rows. Grid Y indexes groups of rows.
+pub fn matrixPanels(s: kir.Storage, caps: Caps, format: Format, tokens: u32) Error!kir.Kernel {
+    return matrixPanelsWith(s, caps, Layout.of(caps), format, tokens, false);
+}
+
+/// The additional argument is the number of valid tokens in the dispatch.
+/// A final partial panel reads a valid row and masks its surplus stores.
+pub fn matrixPartialPanels(s: kir.Storage, caps: Caps, format: Format, tokens: u32) Error!kir.Kernel {
+    return matrixPanelsWith(s, caps, Layout.of(caps), format, tokens, true);
+}
+
+pub fn matrixPanelsWith(s: kir.Storage, caps: Caps, lay: Layout, format: Format, tokens: u32, comptime partial: bool) Error!kir.Kernel {
+    return matrixCore(s, caps, lay, format, tokens, true, partial, false, 0);
+}
+
+/// A one-token projection returning the highest score and its row ID from
+/// each workgroup. The row's floating-point dot is identical to matrixWith.
+pub fn matrixGreedy(s: kir.Storage, caps: Caps, lay: Layout, format: Format) Error!kir.Kernel {
+    return matrixCore(s, caps, lay, format, 1, false, false, true, 0);
+}
+
+/// Q4 projection followed by a sigmoid-weighted, ordered four-stream mix.
+/// The sixth binding contains the normalized stream rows in token order.
+pub fn matrixQ4Mix4(s: kir.Storage, caps: Caps, lay: Layout, tokens: u32, comptime hidden: u32) Error!kir.Kernel {
+    if (caps.subgroup != 32 or lay.lanes != 4 or lay.slots != 1 or lay.threads < 16 or lay.threads % 16 != 0 or
+        hidden == 0 or hidden % (lay.rowsPerGroup()/4) != 0) return error.Unsupported;
+    return matrixCore(s, caps, lay, .q4_k, tokens, false, false, false, hidden);
+}
+
+const PANEL_CAPACITY = 16;
+
+fn matrixCore(s: kir.Storage, caps: Caps, lay: Layout, format: Format, tokens: u32, comptime panels: bool, comptime partial: bool, comptime greedy: bool, comptime mix_hidden: u32) Error!kir.Kernel {
+    if (tokens < 1 or tokens > (if (panels) PANEL_CAPACITY else MAX_TOKENS)) return error.Unsupported;
     if (lay.lanes != 1 and lay.lanes != 2 and lay.lanes != 4) return error.Unsupported;
     if (lay.unroll < 1 or lay.unroll > MAX_UNROLL) return error.Unsupported;
     if (lay.slots < 1 or lay.slots > MAX_SLOTS or !std.math.isPowerOfTwo(lay.slots)) return error.Unsupported;
     if (caps.subgroup < lay.threadsPerRow() or lay.threads % lay.threadsPerRow() != 0) return error.Unsupported;
+    if (format == .q6_k and lay.tiled_q6 and !lay.aligned_q6) return error.Unsupported;
+    if (lay.shared_activations and (format == .q8_0 or lay.slots != 1 or lay.unroll > 2 or lay.threads % 16 != 0)) return error.Unsupported;
+    if (lay.q4_lane_major and format != .q4_k) return error.Unsupported;
+    if ((lay.expanded_q4 or lay.q4_lane_weights) and (format != .q4_k or !lay.tiled_q4)) return error.Unsupported;
+    if (lay.q4_stream_lanes and (!lay.q4_lane_major or !lay.shared_activations or lay.slots != 1 or lay.unroll != 1)) return error.Unsupported;
     var k = begin(s, switch (format) {
         .q4_k => "lfm3_q4k",
         .q6_k => "lfm3_q6k",
         .q8_0 => "lfm3_q80",
     }, lay.threads);
     var b = Builder.init(&k, caps);
+    if (greedy) b.needExchange(lay.threads);
     const W = k.binding();
     const AQ = k.binding();
     const AD = k.binding();
     const AS = k.binding();
     const OUT = k.binding();
-    k.param_words = MatrixParams.WORDS;
+    const STREAMS = if (mix_hidden != 0) k.binding() else 0;
+    k.param_words = MatrixParams.WORDS + @as(u16, @intFromBool(partial));
     const lpt = lay.lanes;
     const tpb = lay.blockThreads();
     const tpr = lay.threadsPerRow();
@@ -780,30 +839,57 @@ pub fn matrixWith(s: kir.Storage, caps: Caps, lay: Layout, format: Format, token
     // the thread of its row, and of its slot's block
     const rt = b.band(R(t), U(tpr - 1));
     const lt = if (lay.slots == 1) rt else b.band(R(rt), U(tpb - 1));
-    const row = b.add(R(b.mul(R(b.gid(0)), U(lay.rowsPerGroup()))), R(b.shr(R(t), log2(tpr))));
+    const linear_row = b.add(R(b.mul(R(b.gid(if (panels) 1 else 0)), U(lay.rowsPerGroup()))), R(b.shr(R(t), log2(tpr))));
+    const channel = if (mix_hidden != 0) b.shr(R(linear_row), 2) else V.none;
+    const row = if (mix_hidden != 0) b.add(R(channel), R(b.mul(R(b.band(R(linear_row), U(3))),U(mix_hidden)))) else linear_row;
     const row_bytes = b.param(0);
     const blocks = b.param(1);
     const rows = b.param(2);
     const valid = b.icmp(.u32, .lt, R(row), R(rows));
     const rowc = b.umin(R(row), R(b.sub(R(rows), U(1))));
-    const wrow = b.add(R(b.param(7)), R(b.mul(R(rowc), R(row_bytes))));
+    const wrow = if ((format == .q4_k and lay.tiled_q4) or (format == .q6_k and lay.tiled_q6)) tiled: {
+        const tile_row = b.band(R(rowc), U(~@as(u32, 15)));
+        const tile_base = b.mul(R(tile_row), R(row_bytes));
+        const row_stripe = b.shl(R(b.band(R(rowc), U(15))), 4);
+        break :tiled b.add(R(b.param(7)), R(b.add(R(tile_base), R(row_stripe))));
+    } else b.add(R(b.param(7)), R(b.mul(R(rowc), R(row_bytes))));
+    const q6_scale_row = if (format == .q6_k and lay.aligned_q6)
+        b.add(R(b.param(7)), R(b.add(R(b.mul(R(rows), R(row_bytes))), R(b.shl(R(b.mul(R(rowc), R(blocks))), 1)))))
+    else
+        V.none;
     const l0 = b.shl(R(lt), log2(lpt));
     const l0x4 = b.shl(R(l0), 2);
     // per token: the activation bases (this thread's lanes included)
-    var aq_t: [MAX_TOKENS]V = undefined;
-    var ad_t: [MAX_TOKENS]V = undefined;
-    var as_t: [MAX_TOKENS]V = undefined;
-    const aq0 = b.add(R(b.param(8)), R(l0x4));
-    const ad0 = b.param(9);
-    const as0 = b.add(R(b.param(10)), R(l0x4));
+    var aq_t: [PANEL_CAPACITY]V = undefined;
+    var ad_t: [PANEL_CAPACITY]V = undefined;
+    var as_t: [PANEL_CAPACITY]V = undefined;
+    const first = if (panels) b.mul(R(b.gid(0)), U(tokens)) else V.none;
+    const active = if (partial) b.param(MatrixParams.WORDS) else V.none;
+    const aq_start = if (panels) b.add(R(b.param(8)), R(b.mul(R(first), R(b.param(4))))) else b.param(8);
+    const ad0 = if (panels) b.add(R(b.param(9)), R(b.mul(R(first), R(b.param(5))))) else b.param(9);
+    const as_start = if (panels) b.add(R(b.param(10)), R(b.mul(R(first), R(b.param(6))))) else b.param(10);
+    const aq_lane = if (lay.q4_lane_major) b.mul(R(l0), U(if (lay.shared_activations) 48 else 32)) else l0x4;
+    const aq0 = b.add(R(aq_start), R(aq_lane));
+    const as0 = b.add(R(as_start), R(l0x4));
+    const remaining = if (partial) b.sub(R(b.sub(R(active), R(first))), U(1)) else V.none;
+    const staged: ?ActivationStage = if (lay.shared_activations) .{
+        .base = k.shared_bytes,
+        .threads = lay.threads,
+        .tokens = tokens,
+        .first = first,
+        .remaining = remaining,
+        .lane_major = lay.q4_lane_major,
+    } else null;
+    if (staged) |stage| k.shared_bytes += stage.stride() * lay.unroll;
     for (0..tokens) |ti| {
         const tw: u32 = @intCast(ti);
-        aq_t[ti] = if (tw == 0) aq0 else b.add(R(b.mul(R(b.param(4)), U(tw))), R(aq0));
-        ad_t[ti] = if (tw == 0) ad0 else b.add(R(b.mul(R(b.param(5)), U(tw))), R(ad0));
-        as_t[ti] = if (tw == 0) as0 else b.add(R(b.mul(R(b.param(6)), U(tw))), R(as0));
+        const idx: Arg = if (partial and tw != 0) R(b.umin(U(tw), R(remaining))) else U(tw);
+        aq_t[ti] = if (tw == 0) aq0 else b.add(R(b.mul(R(b.param(4)), idx)), R(aq0));
+        ad_t[ti] = if (tw == 0) ad0 else b.add(R(b.mul(R(b.param(5)), idx)), R(ad0));
+        as_t[ti] = if (tw == 0) as0 else b.add(R(b.mul(R(b.param(6)), idx)), R(as0));
     }
     // the lanes' float sums
-    var acc: [MAX_TOKENS][4]V = undefined;
+    var acc: [PANEL_CAPACITY][4]V = undefined;
     for (0..tokens) |ti| for (0..lpt) |j| {
         acc[ti][j] = b.mov(.f32, F(0));
     };
@@ -812,15 +898,16 @@ pub fn matrixWith(s: kir.Storage, caps: Caps, lay: Layout, format: Format, token
     var bl = Blocks.init(&b, caps, lay, format, t, rt, wrow, blk, blocks);
     switch (format) {
         .q8_0 => q80Body(&b, mb, lpt, &bl, tokens, l0x4, &aq_t, &ad_t, &acc),
-        .q4_k => q4kBody(&b, mb, lpt, &bl, tokens, l0, l0x4, &aq_t, &ad_t, &as_t, &acc),
-        .q6_k => q6kBody(&b, mb, lpt, &bl, tokens, l0, l0x4, &aq_t, &ad_t, &as_t, &acc),
+        .q4_k => q4kBody(&b, mb, lpt, &bl, tokens, l0, l0x4, aq_lane, lay.q4_lane_major, lay.expanded_q4 or lay.q4_lane_weights, lay.q4_stream_lanes, staged, &aq_t, &ad_t, &as_t, &acc),
+        .q6_k => q6kBody(&b, mb, lpt, &bl, tokens, l0, l0x4, q6_scale_row, staged, &aq_t, &ad_t, &as_t, &acc),
     }
 
     // Each token's lanes to the row's first thread (xor k from it is the
     // row's thread k: slot 0's, every slot holding the same sums), added as
     // the CPU adds them.
     const store = b.pand(b.icmp(.u32, .eq, R(rt), U(0)), valid);
-    const row4 = b.add(R(b.param(11)), R(b.shl(R(row), 2)));
+    const output_start = if (panels) b.add(R(b.param(11)), R(b.mul(R(first), R(b.param(3))))) else b.param(11);
+    const row4 = b.add(R(output_start), R(b.shl(R(row), 2)));
     for (0..tokens) |ti| {
         var lane: [8]V = undefined;
         for (0..8) |l| {
@@ -840,16 +927,129 @@ pub fn matrixWith(s: kir.Storage, caps: Caps, lay: Layout, format: Format, token
             for (1..8) |l| sum = b.fadd(R(sum), R(lane[l]));
             break :seq sum;
         };
-        const addr = if (ti == 0) row4 else b.add(R(b.mul(R(b.param(3)), U(@intCast(ti)))), R(row4));
-        b.if_(store);
-        b.st(OUT, R(addr), 0, 5, total);
-        b.endif();
+        if (mix_hidden != 0) {
+            const x = b.ld(STREAMS,.f32,R(b.shl(R(row),2)),@intCast(ti*mix_hidden*4*4),5);
+            const exponent = b.op1(.fexp2,.f32,R(b.fmul(R(b.fneg(R(total))),F(1.4426950408889634))));
+            const sigmoid = b.fdiv(F(1),R(b.fadd(F(1),R(exponent))));
+            const weighted = b.fmul(R(x),R(sigmoid));
+            const channel_threads = 4 * tpr;
+            const subgroup_start = b.band(R(t),U(32 - channel_threads));
+            var mixed = b.mov(.f32,F(0));
+            for (0..4) |stream| {
+                const leader = if (stream == 0) subgroup_start else b.add(R(subgroup_start),U(@intCast(stream*tpr)));
+                mixed = b.fadd(R(mixed),R(b.shfl(.idx,weighted,R(leader))));
+            }
+            b.if_(b.pand(valid,b.icmp(.u32,.eq,R(b.band(R(t),U(channel_threads - 1))),U(0))));
+            const address = b.add(R(output_start),R(b.shl(R(channel),2)));
+            const out = if (ti == 0) address else b.add(R(address),R(b.mul(R(b.param(3)),U(@intCast(ti)))));
+            b.st(OUT,R(out),0,5,b.fmul(R(mixed),F(0.25)));
+            b.endif();
+        } else if (greedy) {
+            const usable = b.pand(store, b.fcmp(.eq, R(total), R(total)));
+            const score = b.sel(.f32, usable, R(total), F(-std.math.inf(f32)));
+            const maximum = b.xorReduce(.fmax, .f32, score, lay.threads, t);
+            const is_max = b.pand(usable, b.fcmp(.eq, R(score), R(maximum)));
+            const id = b.sel(.u32, is_max, R(row), U(std.math.maxInt(u32)));
+            const winner = b.xorReduce(.imin, .u32, id, lay.threads, t);
+            b.if_(b.icmp(.u32, .eq, R(t), U(0)));
+            const addr = b.shl(R(b.gid(0)), 3);
+            b.st(OUT, R(addr), 0, 5, maximum);
+            b.st(OUT, R(addr), 4, 5, winner);
+            b.endif();
+        } else {
+            const addr = if (ti == 0) row4 else b.add(R(b.mul(R(b.param(3)), U(@intCast(ti)))), R(row4));
+            const write = if (partial) b.pand(store, b.icmp(.u32, .ge, R(remaining), U(@intCast(ti)))) else store;
+            b.if_(write);
+            b.st(OUT, R(addr), 0, 5, total);
+            b.endif();
+        }
     }
     try k.finish();
     return k;
 }
 
 const MB = struct { W: u8, AQ: u8, AD: u8, AS: u8 };
+
+/// One Q8_K block per token, uploaded by all threads of the row workgroup.
+const ActivationStage = struct {
+    base: u32,
+    threads: u32,
+    tokens: u32,
+    first: V,
+    remaining: V,
+    lane_major: bool,
+
+    fn quantBytes(self: ActivationStage) u32 {
+        return if (self.lane_major) 384 else 256;
+    }
+
+    fn stride(self: ActivationStage) u32 {
+        return (self.tokens * (self.quantBytes() + 36) + 15) & ~@as(u32, 15);
+    }
+
+    fn forBlock(self: ActivationStage, index: usize) ActivationStage {
+        var result = self;
+        result.base += @as(u32, @intCast(index)) * self.stride();
+        return result;
+    }
+
+    fn fill(self: ActivationStage, b: *Builder, m: MB, block: V) void {
+        const lane = b.tid(0);
+        const column = b.band(R(lane), U(15));
+        const local_token = b.shr(R(lane), 4);
+        const column_bytes = b.shl(R(column), 4);
+        const aq_block = b.shl(R(block), 8);
+        const ad_block = b.shl(R(block), 2);
+        const as_block = b.shl(R(block), 5);
+        const passes = (self.tokens * 16 + self.threads - 1) / self.threads;
+        for (0..passes) |pass| {
+            const tail = (pass + 1) * self.threads > self.tokens * 16;
+            if (tail) b.if_(b.icmp(.u32, .lt, R(lane), U(@intCast(self.tokens * 16 - pass * self.threads))));
+            const token = if (pass == 0) local_token else b.add(R(local_token), U(@intCast(pass * self.threads / 16)));
+            const valid_token = if (self.remaining == V.none) token else b.umin(R(token), R(self.remaining));
+            const global = if (self.first == V.none) valid_token else b.add(R(self.first), R(valid_token));
+            const aq = b.add(R(b.param(8)), R(b.add(R(b.mul(R(global), R(b.param(4)))), R(aq_block))));
+            const ad = b.add(R(b.param(9)), R(b.add(R(b.mul(R(global), R(b.param(5)))), R(ad_block))));
+            const sums_addr = b.add(R(b.param(10)), R(b.add(R(b.mul(R(global), R(b.param(6)))), R(as_block))));
+            const shared_token = b.mul(R(token), U(self.quantBytes()));
+            const qv = b.ldv(m.AQ, .u32, R(b.add(R(aq), R(column_bytes))), 0, 4);
+            if (self.lane_major) {
+                // Each canonical 16-byte load is four consecutive lanes of
+                // one group. A 48-byte pitch separates groups of lane reads
+                // across shared-memory banks while keeping 128-bit alignment.
+                const group_bytes = b.shl(R(b.shr(R(column), 1)), 2);
+                const half_bytes = b.mul(R(b.band(R(column), U(1))), U(4 * 48));
+                const shared_q = b.add(R(shared_token), R(b.add(R(group_bytes), R(half_bytes))));
+                for (0..4) |j| b.sts(R(shared_q), self.base + @as(u32, @intCast(j * 48)), at(qv, j), 1);
+            } else {
+                const shared_q = b.add(R(shared_token), R(column_bytes));
+                b.sts(R(shared_q), self.base, qv, 4);
+            }
+            b.if_(b.icmp(.u32, .lt, R(column), U(2)));
+            const shared_sums = b.add(R(b.shl(R(token), 5)), R(column_bytes));
+            const sv = b.ldv(m.AS, .u32, R(b.add(R(sums_addr), R(column_bytes))), 0, 4);
+            b.sts(R(shared_sums), self.base + self.tokens * self.quantBytes(), sv, 4);
+            b.endif();
+            b.if_(b.icmp(.u32, .eq, R(column), U(0)));
+            const scale_value = b.ld(m.AD, .f32, R(ad), 0, 5);
+            b.sts(R(b.shl(R(token), 2)), self.base + self.tokens * (self.quantBytes() + 32), scale_value, 1);
+            b.endif();
+            if (tail) b.endif();
+        }
+    }
+
+    fn values(self: ActivationStage, b: *Builder, token: usize, lane_bytes: V, offset: u32, count: u32) V {
+        return b.lds(.u32, R(lane_bytes), self.base + @as(u32, @intCast(token)) * self.quantBytes() + offset, count);
+    }
+
+    fn scale(self: ActivationStage, b: *Builder, token: usize) V {
+        return b.lds(.f32, U(0), self.base + self.tokens * (self.quantBytes() + 32) + @as(u32, @intCast(token * 4)), 1);
+    }
+
+    fn sums(self: ActivationStage, b: *Builder, token: usize, lane_bytes: V, count: u32) V {
+        return b.lds(.u32, R(lane_bytes), self.base + self.tokens * self.quantBytes() + @as(u32, @intCast(token * 32)), count);
+    }
+};
 
 /// The block loop's end: the next `step` blocks, and out when all are done.
 fn nextBlock(b: *Builder, boff: V, blk: V, blocks: V, block_bytes: u32, step: u32) void {
@@ -894,8 +1094,8 @@ const Blocks = struct {
             .slots = lay.slots,
             .unroll = lay.unroll,
             .block_bytes = switch (format) {
-                .q4_k => Q4_K_BLOCK,
-                .q6_k => Q6_K_BLOCK,
+                .q4_k => if (lay.expanded_q4) Q4_K_EXPANDED_BLOCK * 16 else if (lay.tiled_q4) Q4_K_BLOCK * 16 else Q4_K_BLOCK,
+                .q6_k => if (lay.aligned_q6) Q6_K_ALIGNED_BLOCK * @as(u32, if (lay.tiled_q6) 16 else 1) else Q6_K_BLOCK,
                 .q8_0 => Q8_0_BLOCK,
             },
             .wrow = wrow,
@@ -917,6 +1117,12 @@ const Blocks = struct {
     /// The loop's start: this iteration's blocks.
     fn begin(self: *Blocks, b: *Builder) void {
         b.loop();
+        if (self.slots == 1 and self.unroll == 1) {
+            // The loop exits before reaching blocks; every iteration is new.
+            self.bslot = self.blk;
+            self.boff = b.add(R(b.mul(R(self.blk), U(self.block_bytes))), R(self.wrow));
+            return;
+        }
         const base = b.umin(R(self.blk), R(self.last));
         self.lag = b.sub(R(self.blk), R(base));
         self.bslot = if (self.slots == 1) base else b.add(R(base), R(self.slot));
@@ -932,7 +1138,13 @@ const Blocks = struct {
     /// the CPU's order: slot 0's block, slot 1's... each from a thread of
     /// that slot with these lanes, a block of the iteration added already
     /// left out.
-    fn add(self: *const Blocks, b: *Builder, u: usize, tokens: u32, lpt: u32, c: *const [MAX_TOKENS][4]V, acc: *[MAX_TOKENS][4]V) void {
+    fn add(self: *const Blocks, b: *Builder, u: usize, tokens: u32, lpt: u32, c: *const [PANEL_CAPACITY][4]V, acc: *[PANEL_CAPACITY][4]V) void {
+        if (self.slots == 1 and self.unroll == 1) {
+            for (0..tokens) |ti| for (0..lpt) |j| {
+                b.set(acc[ti][j], .fadd, .f32, R(acc[ti][j]), R(c[ti][j]), NO);
+            };
+            return;
+        }
         for (0..self.slots) |s| {
             const fresh = b.icmp(.u32, .le, R(self.lag), U(@intCast(u * self.slots + s)));
             for (0..tokens) |ti| for (0..lpt) |j| {
@@ -946,7 +1158,14 @@ const Blocks = struct {
     /// Q8_0's: unroll step u's integer sums `c` (as floats) and scales
     /// `da` (this thread's block's) fused into `acc` in the CPU's order,
     /// acc = da * c + acc a block at a time (its @mulAdd), as `add`.
-    fn addFma(self: *const Blocks, b: *Builder, u: usize, tokens: u32, lpt: u32, da: *const [MAX_TOKENS]V, c: *const [MAX_TOKENS][4]V, acc: *[MAX_TOKENS][4]V) void {
+    fn addFma(self: *const Blocks, b: *Builder, u: usize, tokens: u32, lpt: u32, da: *const [PANEL_CAPACITY]V, c: *const [PANEL_CAPACITY][4]V, acc: *[PANEL_CAPACITY][4]V) void {
+        if (self.slots == 1 and self.unroll == 1) {
+            for (0..tokens) |ti| for (0..lpt) |j| {
+                const next = b.fma(R(da[ti]), R(c[ti][j]), R(acc[ti][j]));
+                b.set(acc[ti][j], .mov, .f32, R(next), NO, NO);
+            };
+            return;
+        }
         for (0..self.slots) |s| {
             const fresh = b.icmp(.u32, .le, R(self.lag), U(@intCast(u * self.slots + s)));
             for (0..tokens) |ti| {
@@ -968,7 +1187,22 @@ const Blocks = struct {
     }
 };
 
-fn q4kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: V, aq_t: []const V, ad_t: []const V, as_t: []const V, acc: *[MAX_TOKENS][4]V) void {
+fn q4kContribution(b: *Builder, da: V, dm: V, scale: *const [8]V, minimum: V, wq: *const [8]V, aq: *const [8]V, bsw: V) V {
+    var sum: V = undefined;
+    for (0..8) |sb| {
+        const dot = b.dot4(.s8u8, R(aq[sb]), R(wq[sb]), I(0));
+        sum = if (sb == 0) b.imulS(R(dot), R(scale[0])) else b.imadS(R(dot), R(scale[sb]), R(sum));
+    }
+    // Both signed Q8_K half-sums fit in 16 bits even after adding them.
+    const packed_sum = b.op3(.imad, .u32, R(bsw), U(65536), R(bsw));
+    const pair = b.op2(.shr, .i32, R(b.as(.i32, packed_sum)), U(16));
+    const mm = b.imulS(R(pair), R(minimum));
+    const x = b.fmul(R(da), R(b.i2f(sum)));
+    const y = b.fmul(R(dm), R(b.i2f(mm)));
+    return b.fsub(R(x), R(y));
+}
+
+fn q4kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: V, aq_lane: V, lane_major: bool, lane_weights: bool, stream_lanes: bool, staged: ?ActivationStage, aq_t: []const V, ad_t: []const V, as_t: []const V, acc: *[PANEL_CAPACITY][4]V) void {
     // this thread's lanes in the minimums: their half and byte shifts
     const hi_half = b.icmp(.u32, .ge, R(l0), U(4));
     const mshift0 = b.shl(R(b.band(R(l0), U(3))), 3);
@@ -976,16 +1210,40 @@ fn q4kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
     for (0..lpt) |j| mshift[j] = if (j == 0) mshift0 else b.add(R(mshift0), U(@intCast(8 * j)));
     const unroll = bl.unroll;
     bl.begin(b);
+    if (staged) |stage| {
+        for (0..unroll) |u| {
+            const block = if (u == 0) bl.bslot else b.add(R(bl.bslot), U(bl.ahead(u)));
+            stage.forBlock(u).fill(b, m, block);
+        }
+        b.barrier();
+    }
     // every block's weights of this iteration first (their loads in flight
     // together), then each block in turn, in the CPU's order
     const boff = bl.boff;
-    const qaddr = b.add(R(boff), R(l0x4));
+    const tiled = bl.block_bytes != Q4_K_BLOCK;
+    const expanded = bl.block_bytes == Q4_K_EXPANDED_BLOCK * 16;
+    const stripe: u32 = if (tiled) 16 else 1;
+    const qlane = if (lane_weights) b.shl(R(l0), 8) else if (tiled) b.bor(R(b.band(R(l0x4), U(15))), R(b.shl(R(b.band(R(l0x4), U(16))), 4))) else l0x4;
+    const qaddr = b.add(R(boff), R(qlane));
     var hdrs: [MAX_UNROLL]V = undefined;
-    var raw: [MAX_UNROLL][4]V = undefined;
+    var minimum_headers: [MAX_UNROLL]V = undefined;
+    var raw: [MAX_UNROLL][4][4]V = undefined;
     for (0..unroll) |u| {
-        const ub: u32 = bl.ahead(u) * Q4_K_BLOCK;
+        const ub: u32 = bl.ahead(u) * bl.block_bytes;
         hdrs[u] = b.ldv(m.W, .u32, R(boff), ub, 4);
-        for (0..4) |p| raw[u][p] = b.ldv(m.W, .u32, R(qaddr), ub + @as(u32, @intCast(16 + 32 * p)), lpt);
+        if (expanded) minimum_headers[u] = b.ldv(m.W, .u32, R(boff), ub + 256, 4);
+        if (lane_weights) {
+            const header_stripes: usize = if (expanded) 2 else 1;
+            for (0..lpt) |lane| {
+                const words = b.ldv(m.W, .u32, R(qaddr), ub + @as(u32, @intCast((header_stripes + lane) * 256)), 4);
+                for (0..4) |p| raw[u][p][lane] = at(words, p);
+            }
+        } else {
+            for (0..4) |p| {
+                const words = b.ldv(m.W, .u32, R(qaddr), ub + @as(u32, @intCast(16 + 32 * p)) * stripe, lpt);
+                for (0..lpt) |lane| raw[u][p][lane] = at(words, lane);
+            }
+        }
     }
     const a_off = b.shl(R(bl.bslot), 8);
     const d_off = b.shl(R(bl.bslot), 2);
@@ -996,58 +1254,92 @@ fn q4kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
         const h1 = at(hdr, 1);
         const h2 = at(hdr, 2);
         const h3 = at(hdr, 3);
-        const d = b.half(h0, false);
-        const dmin = b.half(h0, true);
+        const d = if (expanded) b.as(.f32, h0) else b.half(h0, false);
+        const dmin = if (expanded) b.as(.f32, h1) else b.half(h0, true);
         // GGML's four-word mask sequence (quantized_linear.unpackScalesQ4K)
-        const sc_lo = b.band(R(h1), U(0x3f3f3f3f));
-        const sc_hi = b.bor(R(b.band(R(h3), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h1), 6)), U(0x03030303))), 4)));
-        const mn_lo = b.band(R(h2), U(0x3f3f3f3f));
-        const mn_hi = b.bor(R(b.band(R(b.shr(R(h3), 4)), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h2), 6)), U(0x03030303))), 4)));
+        const sc_lo = if (expanded) h2 else b.band(R(h1), U(0x3f3f3f3f));
+        const sc_hi = if (expanded) h3 else b.bor(R(b.band(R(h3), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h1), 6)), U(0x03030303))), 4)));
+        const mn_lo = if (expanded) at(minimum_headers[u], 0) else b.band(R(h2), U(0x3f3f3f3f));
+        const mn_hi = if (expanded) at(minimum_headers[u], 1) else b.bor(R(b.band(R(b.shr(R(h3), 4)), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h2), 6)), U(0x03030303))), 4)));
         var scale: [8]V = undefined;
         for (0..8) |j| scale[j] = b.as(.i32, b.bfeU(R(if (j < 4) sc_lo else sc_hi), U(@intCast(8 * (j % 4))), 8));
         const mnw = b.sel(.u32, hi_half, R(mn_hi), R(mn_lo));
         var minimum: [4]V = undefined;
         for (0..lpt) |j| minimum[j] = b.as(.i32, b.bfeU(R(mnw), R(mshift[j]), 8));
+        if (stream_lanes) {
+            const stage = staged.?.forBlock(u);
+            for (0..lpt) |j| {
+                var lane_weights_q: [8]V = undefined;
+                for (0..4) |p| {
+                    const w = raw[u][p][j];
+                    lane_weights_q[2 * p] = b.band(R(w), U(0x0f0f0f0f));
+                    lane_weights_q[2 * p + 1] = b.band(R(b.shr(R(w), 4)), U(0x0f0f0f0f));
+                }
+                const sums_lane = if (j == 0) l0x4 else b.add(R(l0x4), U(@intCast(j * 4)));
+                for (0..tokens) |ti| {
+                    var lane_aq: [8]V = undefined;
+                    for (0..2) |half| {
+                        const words = stage.values(b, ti, aq_lane, @intCast(j * 48 + half * 16), 4);
+                        for (0..4) |n| lane_aq[half * 4 + n] = at(words, n);
+                    }
+                    const ad = stage.scale(b, ti);
+                    const da = b.fmul(R(d), R(ad));
+                    const dm = b.fmul(R(dmin), R(ad));
+                    const bs = stage.sums(b, ti, sums_lane, 1);
+                    const value = q4kContribution(b, da, dm, &scale, minimum[j], &lane_weights_q, &lane_aq, bs);
+                    // Only one block per slot. Each accumulator can be
+                    // updated now, in its original order, freeing its dot.
+                    b.set(acc[ti][j], .fadd, .f32, R(acc[ti][j]), R(value), NO);
+                }
+            }
+            continue;
+        }
         // the weight nibbles: sub-block 2p the low, 2p + 1 the high nibbles of pair p
         var wq: [8][4]V = undefined;
         for (0..4) |p| {
-            const w = raw[u][p];
             for (0..lpt) |j| {
-                wq[2 * p][j] = b.band(R(at(w, j)), U(0x0f0f0f0f));
-                wq[2 * p + 1][j] = b.band(R(b.shr(R(at(w, j)), 4)), U(0x0f0f0f0f));
+                const w = raw[u][p][j];
+                wq[2 * p][j] = b.band(R(w), U(0x0f0f0f0f));
+                wq[2 * p + 1][j] = b.band(R(b.shr(R(w), 4)), U(0x0f0f0f0f));
             }
         }
         const ua = bl.ahead(u);
         const uq: u32 = ua * 256;
         const ud: u32 = ua * 4;
         const us: u32 = ua * 32;
-        var c: [MAX_TOKENS][4]V = undefined;
+        var c: [PANEL_CAPACITY][4]V = undefined;
         for (0..tokens) |ti| {
             const aa = b.add(R(aq_t[ti]), R(a_off));
-            var aw: [8]V = undefined;
-            for (0..8) |j| aw[j] = b.ldv(m.AQ, .u32, R(aa), uq + @as(u32, @intCast(32 * j)), lpt);
-            const ad = b.ld(m.AD, .f32, R(b.add(R(ad_t[ti]), R(d_off))), ud, 5);
-            const bs = b.ldv(m.AS, .u32, R(b.add(R(as_t[ti]), R(s_off))), us, lpt);
+            var aw: [8][4]V = undefined;
+            if (lane_major) {
+                for (0..lpt) |lane| for (0..2) |half| {
+                    const offset: u32 = @intCast((if (staged != null) @as(usize, 48) else 32) * lane + 16 * half);
+                    const words = if (staged) |stage| stage.forBlock(u).values(b, ti, aq_lane, offset, 4) else b.ldv(m.AQ, .u32, R(aa), uq + offset, 4);
+                    for (0..4) |j| aw[half * 4 + j][lane] = at(words, j);
+                };
+            } else {
+                for (0..8) |j| {
+                    const words = if (staged) |stage| stage.forBlock(u).values(b, ti, l0x4, @intCast(32 * j), lpt) else b.ldv(m.AQ, .u32, R(aa), uq + @as(u32, @intCast(32 * j)), lpt);
+                    for (0..lpt) |lane| aw[j][lane] = at(words, lane);
+                }
+            }
+            const ad = if (staged) |stage| stage.forBlock(u).scale(b, ti) else b.ld(m.AD, .f32, R(b.add(R(ad_t[ti]), R(d_off))), ud, 5);
+            const bs = if (staged) |stage| stage.forBlock(u).sums(b, ti, l0x4, lpt) else b.ldv(m.AS, .u32, R(b.add(R(as_t[ti]), R(s_off))), us, lpt);
             const da = b.fmul(R(d), R(ad));
             const dm = b.fmul(R(dmin), R(ad));
             for (0..lpt) |j| {
-                var sum: V = undefined;
+                var lane_weights_q: [8]V = undefined;
+                var lane_aq: [8]V = undefined;
                 for (0..8) |sb| {
-                    const dot = b.dot4(.s8u8, R(at(aw[sb], j)), R(wq[sb][j]), I(0));
-                    sum = if (sb == 0) b.imulS(R(dot), R(scale[0])) else b.imadS(R(dot), R(scale[sb]), R(sum));
+                    lane_weights_q[sb] = wq[sb][j];
+                    lane_aq[sb] = aw[sb][j];
                 }
-                // the minimum: min[lane] * (bsums[2 lane] + bsums[2 lane + 1])
-                const bsw = b.as(.i32, at(bs, j));
-                const pair = b.iaddS(R(b.bfeS(R(bsw), U(0), 16)), R(b.bfeS(R(bsw), U(16), 16)));
-                const mm = b.imulS(R(pair), R(minimum[j]));
-                // sums += (d * ad) * I - (dmin * ad) * M
-                const x = b.fmul(R(da), R(b.i2f(sum)));
-                const y = b.fmul(R(dm), R(b.i2f(mm)));
-                c[ti][j] = b.fsub(R(x), R(y));
+                c[ti][j] = q4kContribution(b, da, dm, &scale, minimum[j], &lane_weights_q, &lane_aq, at(bs, j));
             }
         }
         bl.add(b, u, tokens, lpt, &c, acc);
     }
+    if (staged != null) b.barrier();
     bl.end(b);
 }
 
@@ -1072,7 +1364,7 @@ fn word16(b: *Builder, binding: u8, addr: V, imm: u32) V {
     return b.bor(R(lo), R(b.shl(R(hi), 16)));
 }
 
-fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: V, aq_t: []const V, ad_t: []const V, as_t: []const V, acc: *[MAX_TOKENS][4]V) void {
+fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: V, scale_row: V, staged: ?ActivationStage, aq_t: []const V, ad_t: []const V, as_t: []const V, acc: *[PANEL_CAPACITY][4]V) void {
     // the quarter scales of this thread's lanes: byte 2 (q % 2) + hs of
     // word 2h + q / 2 (hs: lanes 4..7 take a block's odd scales)
     const hs = b.shr(R(l0), 2);
@@ -1091,6 +1383,13 @@ fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
     }
     const unroll = bl.unroll;
     bl.begin(b);
+    if (staged) |stage| {
+        for (0..unroll) |u| {
+            const block = if (u == 0) bl.bslot else b.add(R(bl.bslot), U(bl.ahead(u)));
+            stage.forBlock(u).fill(b, m, block);
+        }
+        b.barrier();
+    }
     // every block's weights of this iteration first (their loads in flight
     // together), then each block in turn, in the CPU's order
     const boff = bl.boff;
@@ -1100,15 +1399,6 @@ fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
     // 65536 for a block two bytes off, 0 and 0 for one that is not. An
     // unroll step's blocks are two bytes off from this thread's first
     // block (class 1) when u * slots is odd: 210 bytes a block.
-    const off2 = b.band(R(boff), U(2));
-    const sh0 = b.shl(R(off2), 3);
-    const mul0 = b.shl(R(off2), 15);
-    // per class: the aligned base (class 1's with the immediate less 2),
-    // sh and mul
-    const al = [2]V{ b.sub(R(boff), R(off2)), b.band(R(b.add(R(boff), U(2))), U(~@as(u32, 3))) };
-    const sh = [2]V{ sh0, b.op2(.xor, .u32, R(sh0), U(16)) };
-    const mul = [2]V{ mul0, b.op2(.xor, .u32, R(mul0), U(65536)) };
-    const qa = [2]V{ b.add(R(al[0]), R(l0x4)), b.add(R(al[1]), R(l0x4)) };
     // per block and lane: ql (low, next) and qh (high) words of each half,
     // the scale words and d
     var low: [MAX_UNROLL][2][4]V = undefined;
@@ -1116,22 +1406,53 @@ fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
     var high: [MAX_UNROLL][2][4]V = undefined;
     var sws: [MAX_UNROLL][4]V = undefined;
     var draw: [MAX_UNROLL]V = undefined;
-    for (0..unroll) |u| {
-        const ub: u32 = bl.ahead(u) * Q6_K_BLOCK;
-        const cls: usize = if ((u * bl.slots) % 2 == 1) 1 else 0;
-        const ua: u32 = ub - 2 * @as(u32, @intCast(cls));
-        for (0..2) |h| {
-            run6(b, m.W, qa[cls], ua + @as(u32, @intCast(h * 64)), lpt, sh[cls], mul[cls], &low[u][h]);
-            run6(b, m.W, qa[cls], ua + @as(u32, @intCast(h * 64 + 32)), lpt, sh[cls], mul[cls], &next[u][h]);
-            run6(b, m.W, qa[cls], ua + @as(u32, @intCast(128 + h * 32)), lpt, sh[cls], mul[cls], &high[u][h]);
+    if (bl.block_bytes != Q6_K_BLOCK) {
+        const tiled = bl.block_bytes != Q6_K_ALIGNED_BLOCK;
+        const stripe: u32 = if (tiled) 16 else 1;
+        const qlane = if (tiled) b.bor(R(b.band(R(l0x4), U(15))), R(b.shl(R(b.band(R(l0x4), U(16))), 4))) else l0x4;
+        const qa = b.add(R(boff), R(qlane));
+        const scales_base = b.add(R(scale_row), R(b.shl(R(bl.bslot), 1)));
+        for (0..unroll) |u| {
+            const ub = bl.ahead(u) * bl.block_bytes;
+            for (0..2) |h| {
+                const lo = b.ldv(m.W, .u32, R(qa), ub + @as(u32, @intCast(h * 64)) * stripe, lpt);
+                const nx = b.ldv(m.W, .u32, R(qa), ub + @as(u32, @intCast(h * 64 + 32)) * stripe, lpt);
+                const hi = b.ldv(m.W, .u32, R(qa), ub + @as(u32, @intCast(128 + h * 32)) * stripe, lpt);
+                for (0..lpt) |j| {
+                    low[u][h][j] = at(lo, j);
+                    next[u][h][j] = at(nx, j);
+                    high[u][h][j] = at(hi, j);
+                }
+            }
+            const scales = b.ldv(m.W, .u32, R(boff), ub + 192 * stripe, 4);
+            for (0..4) |j| sws[u][j] = at(scales, j);
+            draw[u] = b.ld(m.W, .u32, R(scales_base), bl.ahead(u) * 2, 4);
         }
-        // the scales: four aligned words and the half after them (d's
-        // own where not two bytes off, so nothing past the block is read)
-        var s: [5]V = undefined;
-        for (0..4) |q| s[q] = b.ld(m.W, .u32, R(al[cls]), ua + @as(u32, @intCast(192 + 4 * q)), 5);
-        s[4] = b.ld(m.W, .u32, R(al[cls]), ua + 208, 4);
-        for (0..4) |q| sws[u][q] = join6(b, s[q], s[q + 1], sh[cls], mul[cls]);
-        draw[u] = b.ld(m.W, .u32, R(boff), ub + 208, 4);
+    } else {
+        const off2 = b.band(R(boff), U(2));
+        const sh0 = b.shl(R(off2), 3);
+        const mul0 = b.shl(R(off2), 15);
+        const al = [2]V{ b.sub(R(boff), R(off2)), b.band(R(b.add(R(boff), U(2))), U(~@as(u32, 3))) };
+        const sh = [2]V{ sh0, b.op2(.xor, .u32, R(sh0), U(16)) };
+        const mul = [2]V{ mul0, b.op2(.xor, .u32, R(mul0), U(65536)) };
+        const qa = [2]V{ b.add(R(al[0]), R(l0x4)), b.add(R(al[1]), R(l0x4)) };
+        for (0..unroll) |u| {
+            const ub: u32 = bl.ahead(u) * Q6_K_BLOCK;
+            const cls: usize = if ((u * bl.slots) % 2 == 1) 1 else 0;
+            const ua: u32 = ub - 2 * @as(u32, @intCast(cls));
+            for (0..2) |h| {
+                run6(b, m.W, qa[cls], ua + @as(u32, @intCast(h * 64)), lpt, sh[cls], mul[cls], &low[u][h]);
+                run6(b, m.W, qa[cls], ua + @as(u32, @intCast(h * 64 + 32)), lpt, sh[cls], mul[cls], &next[u][h]);
+                run6(b, m.W, qa[cls], ua + @as(u32, @intCast(128 + h * 32)), lpt, sh[cls], mul[cls], &high[u][h]);
+            }
+            // the scales: four aligned words and the half after them (d's
+            // own where not two bytes off, so nothing past the block is read)
+            var s: [5]V = undefined;
+            for (0..4) |q| s[q] = b.ld(m.W, .u32, R(al[cls]), ua + @as(u32, @intCast(192 + 4 * q)), 5);
+            s[4] = b.ld(m.W, .u32, R(al[cls]), ua + 208, 4);
+            for (0..4) |q| sws[u][q] = join6(b, s[q], s[q + 1], sh[cls], mul[cls]);
+            draw[u] = b.ld(m.W, .u32, R(boff), ub + 208, 4);
+        }
     }
     const a_off = b.shl(R(bl.bslot), 8);
     const d_off = b.shl(R(bl.bslot), 2);
@@ -1168,15 +1489,15 @@ fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
         const uq: u32 = ua * 256;
         const ud: u32 = ua * 4;
         const us: u32 = ua * 32;
-        var c: [MAX_TOKENS][4]V = undefined;
+        var c: [PANEL_CAPACITY][4]V = undefined;
         for (0..tokens) |ti| {
             const aa = b.add(R(aq_t[ti]), R(a_off));
             var aw: [2][4]V = undefined;
             for (0..2) |h| for (0..4) |q| {
-                aw[h][q] = b.ldv(m.AQ, .u32, R(aa), uq + @as(u32, @intCast(h * 128 + q * 32)), lpt);
+                aw[h][q] = if (staged) |stage| stage.forBlock(u).values(b, ti, l0x4, @intCast(h * 128 + q * 32), lpt) else b.ldv(m.AQ, .u32, R(aa), uq + @as(u32, @intCast(h * 128 + q * 32)), lpt);
             };
-            const ad = b.ld(m.AD, .f32, R(b.add(R(ad_t[ti]), R(d_off))), ud, 5);
-            const bs = b.ldv(m.AS, .u32, R(b.add(R(as_t[ti]), R(s_off))), us, lpt);
+            const ad = if (staged) |stage| stage.forBlock(u).scale(b, ti) else b.ld(m.AD, .f32, R(b.add(R(ad_t[ti]), R(d_off))), ud, 5);
+            const bs = if (staged) |stage| stage.forBlock(u).sums(b, ti, l0x4, lpt) else b.ldv(m.AS, .u32, R(b.add(R(as_t[ti]), R(s_off))), us, lpt);
             const ds = b.fmul(R(d), R(ad));
             for (0..lpt) |j| {
                 var sum: V = undefined;
@@ -1196,10 +1517,11 @@ fn q6kBody(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0: V, l0x4: 
         }
         bl.add(b, u, tokens, lpt, &c, acc);
     }
+    if (staged != null) b.barrier();
     bl.end(b);
 }
 
-fn q80Body(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0x4: V, aq_t: []const V, ad_t: []const V, acc: *[MAX_TOKENS][4]V) void {
+fn q80Body(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0x4: V, aq_t: []const V, ad_t: []const V, acc: *[PANEL_CAPACITY][4]V) void {
     const unroll = bl.unroll;
     bl.begin(b);
     // every block's weights of this iteration first, then each in turn
@@ -1217,8 +1539,8 @@ fn q80Body(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0x4: V, aq_t
     for (0..unroll) |u| {
         const d = b.half(dw[u], false);
         const ua = bl.ahead(u);
-        var da: [MAX_TOKENS]V = undefined;
-        var c: [MAX_TOKENS][4]V = undefined;
+        var da: [PANEL_CAPACITY]V = undefined;
+        var c: [PANEL_CAPACITY][4]V = undefined;
         for (0..tokens) |ti| {
             const aw = b.ldv(m.AQ, .u32, R(b.add(R(aq_t[ti]), R(a_off))), ua * 32, lpt);
             const ad = b.ld(m.AD, .f32, R(b.add(R(ad_t[ti]), R(d_off))), ua * 4, 5);
@@ -1268,47 +1590,71 @@ pub fn quantGroups(caps: Caps, mode: QuantMode, k: u32, tokens: u32) [3]u32 {
 /// largest magnitude sets the scale, -127 / max and its reciprocal divided
 /// exactly, rounded to nearest even; a zero block is zeros. `index` is the
 /// block's number in the activation arrays; `ok`: store (else only compute).
-fn quantQ8K(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, AS: u8) void {
-    var a: [8]V = undefined;
-    for (0..8) |j| a[j] = b.as(.u32, b.fabs(R(x[j])));
+pub fn quantQ8K(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, AS: u8) void {
+    quantQ8KBlock(8, b, x, i, t, index, ok, AQ, AD, AS);
+}
+
+fn quantQ8KBlock(comptime elements: u32, b: *Builder, x: [elements]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, AS: u8) void {
+    const lanes_per_sum = 16 / elements;
+    const element_shift = std.math.log2_int(u32, elements);
+    const sum_shift = std.math.log2_int(u32, lanes_per_sum);
+    var a: [elements]V = undefined;
+    for (0..elements) |j| a[j] = b.as(.u32, b.fabs(R(x[j])));
     var mag = a[0];
-    for (1..8) |j| mag = b.umax(R(mag), R(a[j]));
+    for (1..elements) |j| mag = b.umax(R(mag), R(a[j]));
     mag = b.xorReduce(.imax, .u32, mag, 32, t);
     // the first element of that magnitude: key = index << 1 | sign, least wins
     var key = b.mov(.u32, U(0xffffffff));
-    const base = b.shl(R(i), 4);
-    var j: usize = 8;
+    const base = b.shl(R(i), element_shift + 1);
+    var j: usize = elements;
     while (j > 0) {
         j -= 1;
         const kj = b.bor(R(b.add(R(base), U(@intCast(2 * j)))), R(b.shr(R(b.as(.u32, x[j])), 31)));
         key = b.sel(.u32, b.icmp(.u32, .eq, R(a[j]), R(mag)), R(kj), R(key));
     }
     key = b.xorReduce(.imin, .u32, key, 32, t);
+    if (elements == 4) {
+        // Exchange the two warp winners once. The lower key also preserves
+        // the first-element tie break across the warp boundary.
+        const warp_address = b.band(R(b.shr(R(t), 2)), U(8));
+        b.if_(b.icmp(.u32, .eq, R(b.band(R(t), U(31))), U(0)));
+        b.sts(R(warp_address), 0, mag, 1);
+        b.sts(R(warp_address), 4, key, 1);
+        b.endif();
+        b.barrier();
+        const peer_address = b.op2(.xor, .u32, R(warp_address), U(8));
+        const peer_mag = b.lds(.u32, R(peer_address), 0, 1);
+        const peer_key = b.lds(.u32, R(peer_address), 4, 1);
+        const best_mag = b.umax(R(mag), R(peer_mag));
+        const own = b.sel(.u32, b.icmp(.u32, .eq, R(best_mag), R(mag)), R(key), U(0xffffffff));
+        const peer = b.sel(.u32, b.icmp(.u32, .eq, R(best_mag), R(peer_mag)), R(peer_key), U(0xffffffff));
+        key = b.umin(R(own), R(peer));
+        mag = best_mag;
+    }
     const maximum = b.as(.f32, b.bor(R(mag), R(b.shl(R(key), 31))));
     const zero = b.icmp(.u32, .eq, R(mag), U(0));
     const inverse = b.fdiv(F(-127.0), R(maximum));
     const d = b.sel(.f32, zero, F(0), R(b.fdiv(F(1.0), R(inverse))));
-    var q: [8]V = undefined;
-    for (0..8) |e| {
+    var q: [elements]V = undefined;
+    for (0..elements) |e| {
         const n = b.cvt(.f32, .i32, .rz, R(b.frne(R(b.fmul(R(inverse), R(x[e]))))));
         q[e] = b.sel(.i32, zero, I(0), R(b.op2(.imin, .i32, R(n), I(127))));
     }
-    // the bytes, two words
-    const packed_words = b.k.vec(.u32, 2);
-    for (0..2) |w| {
+    const packed_words = if (elements == 4) b.reg(.u32) else b.k.vec(.u32, 2);
+    for (0..elements / 4) |w| {
         var acc = b.band(R(b.as(.u32, q[4 * w])), U(0xff));
         for (1..4) |e| acc = b.bor(R(acc), R(b.shl(R(b.band(R(b.as(.u32, q[4 * w + e])), U(0xff))), @intCast(8 * e))));
         b.set(at(packed_words, w), .mov, .u32, R(acc), NO, NO);
     }
-    // sums of 16: this thread's eight and its neighbour's
-    var s8 = q[0];
-    for (1..8) |e| s8 = b.iaddS(R(s8), R(q[e]));
-    const s16 = b.iaddS(R(s8), R(b.xorPartner(s8, 1, t)));
+    var local_sum = q[0];
+    for (1..elements) |e| local_sum = b.iaddS(R(local_sum), R(q[e]));
+    const s16 = b.xorReduce(.iadd, .i32, local_sum, lanes_per_sum, t);
     b.if_(ok);
-    b.st(AQ, R(b.add(R(b.shl(R(index), 8)), R(b.shl(R(i), 3)))), 0, 6, packed_words);
-    const even = b.icmp(.u32, .eq, R(b.band(R(i), U(1))), U(0));
-    b.if_(even);
-    b.st(AS, R(b.add(R(b.shl(R(index), 5)), R(i))), 0, 4, s16);
+    b.st(AQ, R(b.add(R(b.shl(R(index), 8)), R(b.shl(R(i), element_shift)))), 0, if (elements == 4) 5 else 6, packed_words);
+    const first = b.icmp(.u32, .eq, R(b.band(R(i), U(lanes_per_sum - 1))), U(0));
+    b.if_(first);
+    const sum_offset = if (sum_shift == 1) i else b.shl(R(b.shr(R(i), sum_shift)), 1);
+    b.st(AS, R(b.add(R(b.shl(R(index), 5)), R(sum_offset))), 0, 4, s16);
     b.endif();
     b.if_(b.icmp(.u32, .eq, R(i), U(0)));
     b.st(AD, R(b.shl(R(index), 2)), 0, 5, d);
@@ -1323,7 +1669,109 @@ fn quantQ8K(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, A
 /// Bindings: QuantBinding. Params: quantParams. Groups: quantGroups. Rows
 /// 16-byte aligned (K a multiple of 256).
 pub fn quant(s: kir.Storage, caps: Caps, mode: QuantMode) Error!kir.Kernel {
-    const threads: u32 = rowThreads(caps);
+    return quantCore(s, caps, mode, false, false, 0);
+}
+
+/// Read a joined projection with gate and up halves in each token row.
+pub fn quantSwiGluPair(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    return quantCore(s, caps, .swiglu, true, false, 0);
+}
+
+/// Two Q8_K blocks per workgroup for 512-wide routed experts.
+pub fn quantSwiGluPairNarrow(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    return quantCore(s, caps, .swiglu, true, true, 0);
+}
+
+/// One 64-thread workgroup per Q8_K block of a joined gate/up projection.
+pub fn quantSwiGluPairBlock(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    if (caps.subgroup != 32 or caps.max_group < 64 or caps.shared_bytes < 16) return error.Unsupported;
+    var kernel = begin(s, "swiglu_quant_block", 64);
+    var b = Builder.init(&kernel, caps);
+    const gate = kernel.binding();
+    const up = kernel.binding();
+    _ = kernel.binding();
+    const aq = kernel.binding();
+    const ad = kernel.binding();
+    const sums = kernel.binding();
+    kernel.param_words = 6;
+    kernel.shared_bytes = 16;
+    const t = b.tid(0);
+    const block = b.gid(0);
+    const row = b.gid(1);
+    const row_bytes = b.shl(R(b.mul(R(row), R(b.param(0)))), 3);
+    const column = b.add(R(b.shl(R(block), 10)), R(b.shl(R(t), 4)));
+    const offset = b.add(R(row_bytes), R(column));
+    const g = b.ldv(gate, .f32, R(b.add(R(b.param(3)), R(offset))), 0, 4);
+    const u = b.ldv(up, .f32, R(b.add(R(b.param(4)), R(offset))), 0, 4);
+    var values: [4]V = undefined;
+    for (&values, 0..) |*value, i| value.* = b.fmul(R(b.silu(at(g, i))), R(at(u, i)));
+    const index = b.add(R(b.mul(R(row), R(b.param(1)))), R(block));
+    quantQ8KBlock(4, &b, values, t, t, index, b.icmp(.u32, .lt, R(block), R(b.param(1))), aq, ad, sums);
+    try kernel.finish();
+    return kernel;
+}
+
+/// For hybrid expert execution, quantize only the first half of the routed
+/// experts and the shared expert of each of up to three token rows.
+pub fn quantSwiGluHalfExperts(s: kir.Storage, caps: Caps, comptime experts: u32) Error!kir.Kernel {
+    if (experts == 0 or experts % 2 != 0) return error.Unsupported;
+    return quantCore(s, caps, .swiglu, true, true, experts);
+}
+
+/// Move each 4-byte activation word to its Q4_K accumulation lane. Each
+/// 256-byte block then has eight contiguous 32-byte lane vectors.
+pub fn transposeQ4Activations(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    var k = begin(s, "q4_activation_lanes", 128);
+    var b = Builder.init(&k, caps);
+    const src = k.binding();
+    const dst = k.binding();
+    k.param_words = 1;
+    const word = b.add(R(b.shl(R(b.gid(0)), 7)), R(b.tid(0)));
+    b.if_(b.icmp(.u32, .lt, R(word), R(b.param(0))));
+    const block = b.band(R(word), U(~@as(u32, 63)));
+    const lane = b.band(R(word), U(7));
+    const group = b.band(R(b.shr(R(word), 3)), U(7));
+    const target = b.bor(R(block), R(b.bor(R(b.shl(R(lane), 3)), R(group))));
+    const value = b.ld(src, .u32, R(b.shl(R(word), 2)), 0, 5);
+    b.st(dst, R(b.shl(R(target), 2)), 0, 5, value);
+    b.endif();
+    try k.finish();
+    return k;
+}
+
+/// Pack the eight signed group sums as four low/high byte words for the
+/// Q4_K Tensor Core affine term. Keep the original 32-byte block stride.
+pub fn packQ4AffineSums(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    var k = begin(s, "q4_affine_sums", 128);
+    var b = Builder.init(&k, caps);
+    const src = k.binding();
+    const dst = k.binding();
+    k.param_words = 1;
+    const block = b.add(R(b.shl(R(b.gid(0)), 7)), R(b.tid(0)));
+    b.if_(b.icmp(.u32, .lt, R(block), R(b.param(0))));
+    const base = b.shl(R(block), 5);
+    for (0..2) |half| {
+        const pairs = b.ldv(src, .u32, R(base), @intCast(16 * half), 4);
+        var low = b.mov(.u32, U(0));
+        var high = b.mov(.u32, U(0));
+        for (0..4) |i| {
+            const pair = at(pairs, i);
+            const joined = b.op3(.imad, .u32, R(pair), U(65536), R(pair));
+            const lo = b.bfeU(R(joined), U(16), 8);
+            const hi = b.shr(R(joined), 24);
+            low = b.bor(R(low), R(b.shl(R(lo), @intCast(i * 8))));
+            high = b.bor(R(high), R(b.shl(R(hi), @intCast(i * 8))));
+        }
+        b.st(dst, R(base), @intCast(half * 4), 5, low);
+        b.st(dst, R(base), @intCast(8 + half * 4), 5, high);
+    }
+    b.endif();
+    try k.finish();
+    return k;
+}
+
+fn quantCore(s: kir.Storage, caps: Caps, mode: QuantMode, comptime paired: bool, comptime narrow: bool, comptime half_experts: u32) Error!kir.Kernel {
+    const threads: u32 = if (narrow) 64 else rowThreads(caps);
     if (threads < 32) return error.Unsupported;
     var k = begin(s, switch (mode) {
         .plain => "lfm3_quant",
@@ -1345,9 +1793,18 @@ pub fn quant(s: kir.Storage, caps: Caps, mode: QuantMode) Error!kir.Kernel {
     const bin = b.shr(R(t), 5);
     const width = b.param(0);
     const blocks = b.param(1);
-    const tok = b.gid(1);
+    const group_token = b.gid(1);
+    const tok = if (half_experts != 0) token: {
+        const gpu_experts = half_experts / 2 + 1;
+        const row1 = b.sel(.u32, b.icmp(.u32, .ge, R(group_token), U(gpu_experts)), U(1), U(0));
+        const row2 = b.sel(.u32, b.icmp(.u32, .ge, R(group_token), U(2 * gpu_experts)), U(1), U(0));
+        const row = b.add(R(row1), R(row2));
+        const expert = b.sub(R(group_token), R(b.mul(R(row), U(gpu_experts))));
+        const full_expert = b.sel(.u32, b.icmp(.u32, .eq, R(expert), U(gpu_experts - 1)), U(half_experts), R(expert));
+        break :token b.add(R(b.mul(R(row), U(half_experts + 1))), R(full_expert));
+    } else group_token;
     const row_blocks = b.mul(R(tok), R(blocks));
-    const row_bytes = b.shl(R(b.mul(R(tok), R(width))), 2);
+    const row_bytes = b.shl(R(b.mul(R(tok), R(width))), if (paired) 3 else 2);
     const last = b.sub(R(blocks), U(1));
     const lane_bytes = b.shl(R(i), 5);
     const x_base = b.add(R(b.param(3)), R(row_bytes));
@@ -1482,12 +1939,24 @@ pub fn q80Groups(k: u32, tokens: u32) [3]u32 {
 /// zero block stays zero. 256 threads: 64 blocks of 32 a workgroup, four
 /// threads a block, eight elements a thread.
 pub fn q80Quant(s: kir.Storage, caps: Caps) Error!kir.Kernel {
-    var k = begin(s, "lfm3_q80_quant", 256);
+    return q80QuantKernel(s, caps, 0);
+}
+
+/// Extra binding: the exact expanded Q8_0 values in [plane][row][channel]
+/// order. Extra parameters give the mirror's row stride and first row.
+pub fn q80QuantWithMirror(s: kir.Storage, caps: Caps, comptime plane_width: u32) Error!kir.Kernel {
+    comptime std.debug.assert(plane_width >= QK8_0 and std.math.isPowerOfTwo(plane_width));
+    return q80QuantKernel(s, caps, plane_width);
+}
+
+fn q80QuantKernel(s: kir.Storage, caps: Caps, comptime plane_width: u32) Error!kir.Kernel {
+    var k = begin(s, if (plane_width == 0) "lfm3_q80_quant" else "lfm3_q80_quant_mirror", 256);
     var b = Builder.init(&k, caps);
     const X = k.binding();
     const AQ = k.binding();
     const AD = k.binding();
-    k.param_words = 3;
+    const mirror = if (plane_width != 0) k.binding() else AQ;
+    k.param_words = if (plane_width != 0) 5 else 3;
     b.needExchange(4);
     const t = b.tid(0);
     const i = b.band(R(t), U(3));
@@ -1504,6 +1973,32 @@ pub fn q80Quant(s: kir.Storage, caps: Caps) Error!kir.Kernel {
         x[e] = at(x0, e);
         x[4 + e] = at(x1, e);
     }
+    const encoded = q80QuantEight(&b, x, t);
+    b.if_(ok);
+    b.st(AQ, R(b.add(R(b.shl(R(index), 5)), R(b.shl(R(i), 3)))), 0, 6, encoded.words);
+    if (plane_width != 0) {
+        const element = b.add(R(b.shl(R(blc), 5)), R(b.shl(R(i), 3)));
+        const plane = b.shr(R(element), std.math.log2_int(u32, plane_width));
+        const channel = b.band(R(element), U(plane_width - 1));
+        const row = b.add(R(b.param(4)), R(b.gid(1)));
+        const destination = b.add(R(b.mul(R(plane), R(b.param(3)))), R(row));
+        const address = b.shl(R(b.add(R(b.mul(R(destination), U(plane_width))), R(channel))), 2);
+        for (0..8) |component| {
+            const integer = b.bfeS(R(b.as(.i32, at(encoded.words, component / 4))), U(@intCast(component % 4 * 8)), 8);
+            b.st(mirror, R(address), @intCast(component * 4), 5, b.fmul(R(b.i2f(integer)), R(encoded.scale)));
+        }
+    }
+    b.if_(b.icmp(.u32, .eq, R(i), U(0)));
+    b.st(AD, R(b.shl(R(index), 2)), 0, 5, encoded.scale);
+    b.endif();
+    b.endif();
+    try k.finish();
+    return k;
+}
+
+/// Encode eight contiguous values of a Q8_0 block per lane. Four adjacent
+/// lanes cooperate on the scale.
+pub fn q80QuantEight(b: *Builder, x: [8]V, t: V) struct { words: V, scale: V } {
     var mag = b.fabs(R(x[0]));
     for (1..8) |e| mag = b.fmax(R(mag), R(b.fabs(R(x[e]))));
     mag = b.xorReduce(.fmax, .f32, mag, 4, t);
@@ -1521,14 +2016,7 @@ pub fn q80Quant(s: kir.Storage, caps: Caps) Error!kir.Kernel {
         }
         b.set(at(words, w), .mov, .u32, R(acc), NO, NO);
     }
-    b.if_(ok);
-    b.st(AQ, R(b.add(R(b.shl(R(index), 5)), R(b.shl(R(i), 3)))), 0, 6, words);
-    b.if_(b.icmp(.u32, .eq, R(i), U(0)));
-    b.st(AD, R(b.shl(R(index), 2)), 0, 5, d);
-    b.endif();
-    b.endif();
-    try k.finish();
-    return k;
+    return .{ .words = words, .scale = d };
 }
 
 // ── Residual ────────────────────────────────────────────────────────────────
@@ -3205,6 +3693,41 @@ test "exp: the CPU's @exp is compiler_rt's expf (expRef's bits); the kernels' to
     var cpu: [tokens * blocks]quantized.Q8KBlock = undefined;
     try quantized.quantizeQ8K(&v, &cpu);
     try expectQ8K(&cpu, &T.b, &T.c, &T.d);
+}
+
+test "SwiGLU two-warp quantization preserves Q8_K bytes, scales, and sums" {
+    const T = TestRig;
+    const caps = caps32(false, 32);
+    const rows = 2;
+    const width = 512;
+    const blocks = width / QK_K;
+    const joined = f32s(T.a[0 .. rows * width * 8]);
+    var seed: u32 = 16;
+    var want: [rows * width]f32 = undefined;
+    for (0..rows) |row| {
+        const gate = joined[row * width * 2 ..][0..width];
+        const up = joined[(row * 2 + 1) * width ..][0..width];
+        for (gate, up, 0..) |*g, *u, i| {
+            g.* = unit(&seed) * 4;
+            u.* = if (row == 0 and i < QK_K) 0 else unit(&seed);
+        }
+        // Equal magnitudes and opposite signs across warps.
+        gate[256 + 5] = 8;
+        gate[256 + 199] = 8;
+        up[256 + 5] = -8;
+        up[256 + 199] = 8;
+        for (want[row * width ..][0..width], gate, up) |*out, g, u| {
+            out.* = (g / (1.0 + @exp(-g))) * u;
+        }
+    }
+    var kernel = try quantSwiGluPairBlock(testStorage(), caps);
+    const source = T.a[0 .. rows * width * 8];
+    _ = try runOn(&kernel, caps, .{ blocks, rows, 1 }, &.{
+        source, source, source, T.b[0 .. rows * width], T.c[0 .. rows * blocks * 4], T.d[0 .. rows * blocks * 32],
+    }, &quantParams(width, 0, 0, width * 4, 0));
+    var expected: [rows * blocks]quantized.Q8KBlock = undefined;
+    try quantized.quantizeQ8K(&want, &expected);
+    try expectQ8K(&expected, &T.b, &T.c, &T.d);
 }
 
 test "expCpu in KIR: expRef's bits on 4 million arguments, specials included" {

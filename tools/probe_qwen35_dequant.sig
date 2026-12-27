@@ -14,6 +14,7 @@ const std = @import("std");
 const process = @import("sig_process");
 const gguf = @import("gguf");
 const kernels = @import("qwen35_kernels");
+const cuda = @import("matmul_cuda");
 const ql = @import("quantized_linear");
 const mem = @import("sig_mem");
 
@@ -24,6 +25,188 @@ var index: gguf.Index(capacity) = .{};
 // 2 MB) to keep them off the limited Windows thread stack.
 const gdn_mod = @import("qwen35_gdn");
 var g_state: [gdn_mod.MAX_STATE]f32 = undefined;
+var dot_image: [512 * 1024]u8 = undefined;
+var dot_log: [8 * 1024]u8 = undefined;
+var dot_reference_input: [16384]f32 = undefined;
+const prefill_test_tokens = 11;
+const prefill_test_rows = 65;
+var prefill_test_input: [prefill_test_tokens * 16384]f32 = undefined;
+var argmax_input: [262144]f32 = undefined;
+
+fn checkArgmax() !void {
+    const compiled = kernels.compileGdnWithResident(&dot_image, &dot_log) orelse return error.KernelCompileFailed;
+    defer cuda.unloadModule(compiled.module);
+    const kern = kernels.ResidentKernels.bind(compiled.module) orelse return error.KernelCompileFailed;
+    const x = cuda.gpuAlloc(@sizeOf(@TypeOf(argmax_input)));
+    const scratch = cuda.gpuAlloc(256 * @sizeOf(u64));
+    const result = cuda.gpuAlloc(@sizeOf(u64));
+    defer cuda.gpuFree(x);
+    defer cuda.gpuFree(scratch);
+    defer cuda.gpuFree(result);
+    if (x == 0 or scratch == 0 or result == 0) return error.OutOfDeviceMemory;
+
+    for ([_]usize{ 1, 257, 1025, argmax_input.len }, 0..) |count, trial| {
+        const values = argmax_input[0..count];
+        @memset(values, -5.0);
+        const best = count / 2;
+        values[best] = if (trial % 2 == 0) -1.0 else -0.0;
+        values[count - 1] = values[best];
+        if (trial % 2 != 0) values[count - 1] = 0.0;
+        if (!cuda.uploadToGpu(x, values.ptr, count * @sizeOf(f32)) or
+            !kern.argmax(x, scratch, result, @intCast(count)) or !cuda.syncActiveStream()) return error.ArgmaxFailed;
+        var key: u64 = 0;
+        if (!cuda.downloadFromGpu(&key, result, @sizeOf(u64)) or
+            key == ~@as(u64, 0) or ~@as(u32, @truncate(key)) != best) return error.ArgmaxParityFailure;
+    }
+
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        @memset(argmax_input[0..1025], -1);
+        argmax_input[1024] = bad;
+        if (!cuda.uploadToGpu(x, &argmax_input, 1025 * @sizeOf(f32)) or
+            !kern.argmax(x, scratch, result, 1025) or !cuda.syncActiveStream()) return error.ArgmaxFailed;
+        var key: u64 = 0;
+        if (!cuda.downloadFromGpu(&key, result, @sizeOf(u64)) or key != ~@as(u64, 0))
+            return error.ArgmaxNonFiniteFailure;
+    }
+}
+
+fn checkFusedPrefill(source: gguf.Source, tensor: *const gguf.TensorInfo, ty: kernels.GgmlType) !void {
+    const width: usize = @intCast(tensor.dimensions[0]);
+    if (tensor.dimension_count != 2 or tensor.dimensions[1] < prefill_test_rows or width > 16384)
+        return error.UnsuitableWeight;
+    const row_bytes = tensor.byte_size / tensor.dimensions[1];
+    const weight = source.view(tensor.file_offset, @intCast(prefill_test_rows * row_bytes), 1) orelse return error.ReadFailed;
+    const input = prefill_test_input[0 .. prefill_test_tokens * width];
+    for (input, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.01) * 0.5;
+    @memset(input[0..width], 0);
+
+    const kern = kernels.compile(&dot_image, &dot_log) orelse return error.KernelCompileFailed;
+    defer cuda.unloadModule(kern.module);
+    if (!kernels.fusedPrefillAvailable(kern)) return error.SharedMemoryUnavailable;
+
+    var actual: [prefill_test_tokens * prefill_test_rows]f32 = undefined;
+    const w = cuda.gpuAlloc(weight.len);
+    const x = cuda.gpuAlloc(input.len * @sizeOf(f32));
+    const y = cuda.gpuAlloc(@sizeOf(@TypeOf(actual)));
+    defer cuda.gpuFree(w);
+    defer cuda.gpuFree(x);
+    defer cuda.gpuFree(y);
+    if (w == 0 or x == 0 or y == 0) return error.OutOfDeviceMemory;
+    if (!cuda.uploadToGpu(w, weight.ptr, weight.len) or
+        !cuda.uploadToGpu(x, input.ptr, input.len * @sizeOf(f32))) return error.UploadFailed;
+    if (!kernels.fusedPrefill(kern, ty, w, x, y, prefill_test_tokens, width, prefill_test_rows) or
+        !cuda.syncActiveStream() or !cuda.downloadFromGpu(&actual, y, @sizeOf(@TypeOf(actual))))
+        return error.FusedPrefillFailed;
+
+    var error_square: f32 = 0;
+    var norm_square: f32 = 0;
+    var expected: [prefill_test_rows]f32 = undefined;
+    for (0..prefill_test_tokens) |token| {
+        const values = input[token * width ..][0..width];
+        switch (ty) {
+            .q4_k => try ql.matvecQ4K(&expected, weight, values),
+            .q6_k => try ql.matvecQ6K(&expected, weight, values),
+            .f32 => unreachable,
+        }
+        for (actual[token * prefill_test_rows ..][0..prefill_test_rows], expected) |value, want| {
+            if (!std.math.isFinite(value) or (token == 0 and value != 0)) return error.FusedPrefillParityFailure;
+            error_square += (value - want) * (value - want);
+            norm_square += want * want;
+        }
+    }
+    if (error_square > (0.002 * 0.002) * norm_square) return error.FusedPrefillParityFailure;
+
+    const tiled = cuda.gpuAlloc(kernels.packedWeightBytes(ty, width, prefill_test_rows));
+    const q = cuda.gpuAlloc(kernels.int8PrefillBytes(width, prefill_test_tokens));
+    defer cuda.gpuFree(tiled);
+    defer cuda.gpuFree(q);
+    if (tiled == 0 or q == 0) return error.OutOfDeviceMemory;
+    if (!kernels.repackWeight(kern, ty, w, tiled, width, prefill_test_rows) or
+        !kernels.int8PrefillInput(kern, x, q, width, prefill_test_tokens) or
+        !kernels.packedPrefill(kern, ty, tiled, q, y, prefill_test_tokens, width, prefill_test_rows) or
+        !cuda.syncActiveStream() or !cuda.downloadFromGpu(&actual, y, @sizeOf(@TypeOf(actual)))) return error.PackedPrefillFailed;
+    error_square = 0;
+    norm_square = 0;
+    for (0..prefill_test_tokens) |token| {
+        const values = input[token * width ..][0..width];
+        for (0..width / 32) |group| {
+            const begin = group * 32;
+            var peak: f32 = 0;
+            for (values[begin..][0..32]) |v| peak = @max(peak, @abs(v));
+            const inv = if (peak == 0) 0 else 127.0 / peak;
+            for (values[begin..][0..32], dot_reference_input[begin..][0..32]) |v, *rounded|
+                rounded.* = @round(v * inv) * (peak * (1.0 / 127.0));
+        }
+        switch (ty) {
+            .q4_k => try ql.matvecQ4K(&expected, weight, dot_reference_input[0..width]),
+            .q6_k => try ql.matvecQ6K(&expected, weight, dot_reference_input[0..width]),
+            .f32 => unreachable,
+        }
+        for (actual[token * prefill_test_rows ..][0..prefill_test_rows], expected) |value, want| {
+            if (!std.math.isFinite(value) or (token == 0 and value != 0) or
+                @abs(value - want) > 0.0005 * @max(1.0, @abs(want))) return error.PackedPrefillParityFailure;
+        }
+        switch (ty) {
+            .q4_k => try ql.matvecQ4K(&expected, weight, values),
+            .q6_k => try ql.matvecQ6K(&expected, weight, values),
+            .f32 => unreachable,
+        }
+        for (actual[token * prefill_test_rows ..][0..prefill_test_rows], expected) |value, want| {
+            error_square += (value - want) * (value - want);
+            norm_square += want * want;
+        }
+    }
+    if (error_square > (0.015 * 0.015) * norm_square) return error.PackedPrefillQuantizationError;
+}
+
+fn checkIntegerQ4(weight: []const u8, input: []const f32, output: []f32, reference: []f32) !void {
+    const kern = kernels.compile(&dot_image, &dot_log) orelse return error.KernelCompileFailed;
+    defer cuda.unloadModule(kern.module);
+
+    const device_weight = cuda.gpuAlloc(weight.len);
+    const device_input = cuda.gpuAlloc(input.len * @sizeOf(f32));
+    const device_quant = cuda.gpuAlloc(kernels.dotInputBytes(input.len));
+    const device_output = cuda.gpuAlloc(output.len * @sizeOf(f32));
+    defer cuda.gpuFree(device_weight);
+    defer cuda.gpuFree(device_input);
+    defer cuda.gpuFree(device_quant);
+    defer cuda.gpuFree(device_output);
+    if (device_weight == 0 or device_input == 0 or device_quant == 0 or device_output == 0)
+        return error.OutOfDeviceMemory;
+    if (!cuda.uploadToGpu(device_weight, weight.ptr, weight.len) or
+        !cuda.uploadToGpu(device_input, input.ptr, input.len * @sizeOf(f32)))
+        return error.UploadFailed;
+
+    if (!kernels.quantizeDotInput(kern, device_input, device_quant, input.len) or
+        !kernels.matvecDot(kern, device_weight, device_quant, device_output, output.len, input.len) or
+        !cuda.syncActiveStream() or
+        !cuda.downloadFromGpu(output.ptr, device_output, output.len * @sizeOf(f32)))
+        return error.IntegerDotFailed;
+
+    for (0..input.len / 32) |group| {
+        const values = input[group * 32 ..][0..32];
+        var max_abs: f32 = 0;
+        for (values) |value| max_abs = @max(max_abs, @abs(value));
+        const inv = if (max_abs == 0) 0 else 127.0 / max_abs;
+        const scale = max_abs * (1.0 / 127.0);
+        for (values, dot_reference_input[group * 32 ..][0..32]) |value, *quantized| {
+            quantized.* = @round(value * inv) * scale;
+        }
+    }
+    try ql.matvecQ4K(reference, weight, dot_reference_input[0..input.len]);
+    for (output, reference) |actual, expected| {
+        if (!std.math.isFinite(actual) or @abs(actual - expected) > 0.0005 * @max(1, @abs(expected)))
+            return error.IntegerDotParityFailure;
+    }
+    try ql.matvecQ4K(reference, weight, input);
+    var error_square: f32 = 0;
+    var norm_square: f32 = 0;
+    for (output, reference) |actual, expected| {
+        error_square += (actual - expected) * (actual - expected);
+        norm_square += expected * expected;
+    }
+    if (error_square > (0.015 * 0.015) * norm_square) return error.IntegerDotQuantizationError;
+}
 
 const Memory = struct {
     bytes: []const u8,
@@ -211,6 +394,19 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.flush();
     if (mv != 0) return error.MatvecParityFailure;
+    // Include a zero activation group and a partial final output warp block.
+    @memset(input[0..32], 0);
+    try checkIntegerQ4(weight[0 .. (n - 1) * row_bytes], input, gpu_dbg[0 .. n - 1], host_dbg[0 .. n - 1]);
+    try out.writeAll("INTEGER_Q4_GPU_PARITY=PASS\n");
+    try out.flush();
+
+    try checkFusedPrefill(source, q4, .q4_k);
+    try checkFusedPrefill(source, q6, .q6_k);
+    try out.writeAll("FUSED_PREFILL_GPU_PARITY=PASS\n");
+    try out.writeAll("PACKED_PREFILL_GPU_PARITY=PASS\n");
+    try checkArgmax();
+    try out.writeAll("ARGMAX_GPU_PARITY=PASS\n");
+    try out.flush();
 
     // ── GDN recurrent step parity: GPU gdn_step vs host qwen35_gdn.step ──
     const gdn = gdn_mod;

@@ -180,6 +180,36 @@ pub fn build(comptime tensor_capacity: usize, index: *const gguf.Index(tensor_ca
     }
 }
 
+pub const MtpPlan = struct {
+    layer: Layer = .{ .kind = .full_attention },
+    embedding_norm: TensorRef = .{},
+    hidden_norm: TensorRef = .{},
+    projection: TensorRef = .{},
+    head_norm: TensorRef = .{},
+};
+
+/// Bind an optional single attention draft layer, sharing the target vocabulary.
+pub fn buildMtp(comptime capacity: usize, index: *const gguf.Index(capacity), plan: *const Plan) Error!MtpPlan {
+    var result: MtpPlan = .{};
+    for (index.tensors[0..index.tensor_count], 0..) |tensor, i| {
+        const parsed = parseLayerName(tensor.nameSlice()) orelse continue;
+        if (parsed.layer != plan.layer_count) continue;
+        const suffix = parsed.suffix;
+        if (mem.eql(u8, suffix, "nextn.enorm.weight")) try bind(&result.embedding_norm, i)
+        else if (mem.eql(u8, suffix, "nextn.hnorm.weight")) try bind(&result.hidden_norm, i)
+        else if (mem.eql(u8, suffix, "nextn.eh_proj.weight")) try bind(&result.projection, i)
+        else if (mem.eql(u8, suffix, "nextn.shared_head_norm.weight")) try bind(&result.head_norm, i)
+        else try bindLayerTensor(&result.layer, suffix, i);
+    }
+    const l = result.layer;
+    for ([_]TensorRef{ result.embedding_norm, result.hidden_norm, result.projection, result.head_norm, l.attn_norm, l.post_attention_norm, l.attn_q, l.attn_k, l.attn_v, l.attn_output, l.attn_q_norm, l.attn_k_norm, l.ffn_gate, l.ffn_up, l.ffn_down }) |ref| {
+        if (!ref.present()) return error.MissingTensor;
+    }
+    const projection = index.tensors[result.projection.index];
+    if (projection.ggml_type != 8 or projection.dimension_count != 2 or projection.dimensions[0] != plan.hidden_size * 2 or projection.dimensions[1] != plan.hidden_size) return error.InvalidTensorShape;
+    return result;
+}
+
 fn bindLayerTensor(layer: *Layer, suffix: []const u8, tensor_index: usize) Error!void {
     const dst: *TensorRef = if (mem.eql(u8, suffix, "attn_norm.weight"))
         &layer.attn_norm

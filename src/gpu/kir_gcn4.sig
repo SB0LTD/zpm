@@ -1250,6 +1250,7 @@ fn lowerInst(w: *Work, in: Inst) Error!void {
             try valu(w, if (in.op == .fsin) op("v_sin_f32") else op("v_cos_f32"), try dstV(w, in.dst), &.{.{ .code = t }}, .{});
         },
         .fdiv, .fsqrt => return w.fail(error.Unsupported, "fdiv/fsqrt not expanded", .{}),
+        .mma, .hmad => return w.fail(error.Unsupported, "no tensor cores", .{}),
         .cvt => try lowerCvt(w, in),
         .tid, .gid, .gsize, .subgroup, .param => {
             // (a register with more than this one write is a VGPR)

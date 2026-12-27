@@ -440,6 +440,14 @@ pub const Stats = struct {
 };
 
 /// How `compile` compiles.
+pub const ScheduleOptions = struct {
+    pressure: i32 = SCHED_PRESSURE,
+    window: u32 = SCHED_WINDOW,
+    /// Prefer an instruction that can issue sooner even when register
+    /// pressure is high. Break ties using the live-register delta.
+    prefer_ready: bool = false,
+};
+
 pub const Options = struct {
     /// fsqrt as ptxas's sqrt.rn (MUFU.RSQ and one FFMA correction on
     /// [2^-101, 2^128), the small, zero and special inputs on their own
@@ -463,6 +471,7 @@ pub const Options = struct {
     /// stay in KIR's order. A program the registers cannot hold scheduled
     /// is compiled again without.
     schedule: bool = true,
+    schedule_options: ScheduleOptions = .{},
 };
 
 /// A graphics stage's program (the 3D engine's; its header, sph.sig, is the
@@ -543,6 +552,10 @@ pub const EXTRA_MI_VREGS = 5;
 /// backend for .sm_120. The Binary's code is a slice of `out`; the State
 /// is taken from `work` and given back.
 pub fn compile(k: *const kir.Kernel, caps: device.Caps, work: *device.Work, out: []u8) Error!device.Binary {
+    return compileWithOptions(k, caps, work, out, .{});
+}
+
+pub fn compileWithOptions(k: *const kir.Kernel, caps: device.Caps, work: *device.Work, out: []u8, options: Options) Error!device.Binary {
     const mark = work.mark();
     defer work.release(mark);
     // (a work with room for the large state takes it: its pages untouched
@@ -550,11 +563,11 @@ pub fn compile(k: *const kir.Kernel, caps: device.Caps, work: *device.Work, out:
     if (work.take(LargeState, 1)) |large| {
         const st = &large[0];
         st.asm_work.sched = .{};
-        return compileIn(k, caps, st, out, .{});
+        return compileIn(k, caps, st, out, options);
     }
     const st = &(work.take(State, 1) orelse return tooBig("no work memory for the compiler's state"))[0];
     st.asm_work.sched = .{};
-    return compileIn(k, caps, st, out, .{});
+    return compileIn(k, caps, st, out, options);
 }
 
 /// The same with a State of the caller's (tests, and callers that keep one).
@@ -719,6 +732,9 @@ fn CtxOf(comptime St: type) type {
                 if (in.op == .tex) if (readsOf(in)[1]) |b| for (0..kir.texCoords(in.aux)) |j| {
                     w.uniform[b + j] = true;
                 };
+                if (in.op == .mma) for (readsOf(in)) |v| {
+                    w.uniform[v.?] = true;
+                };
             }
             const map = w.reads[0..w.reads.len];
             const last = w.writes[0..w.writes.len];
@@ -845,7 +861,7 @@ fn CtxOf(comptime St: type) type {
         /// buffer 1.
         fn pureOp(c: *const Ctx, in: kir.Inst) bool {
             return switch (in.op) {
-                .mov, .sel, .iadd, .isub, .imul, .imulhi, .imad, .ineg, .iabs, .imin, .imax, .@"and", .@"or", .xor, .not, .shl, .shr, .bfe, .dot4, .icmp, .fcmp, .pand, .por, .pnot, .fadd, .fsub, .fmul, .ffma, .fmad, .fmin, .fmax, .fabs, .fneg, .ffloor, .fceil, .ftrunc, .frne, .frcp, .frsq, .fexp2, .flog2, .fsin, .fcos, .cvt, .param => true,
+                .mov, .sel, .iadd, .isub, .imul, .imulhi, .imad, .ineg, .iabs, .imin, .imax, .@"and", .@"or", .xor, .not, .shl, .shr, .bfe, .dot4, .icmp, .fcmp, .pand, .por, .pnot, .fadd, .fsub, .fmul, .ffma, .fmad, .hmad, .fmin, .fmax, .fabs, .fneg, .ffloor, .fceil, .ftrunc, .frne, .frcp, .frsq, .fexp2, .flog2, .fsin, .fcos, .cvt, .param => true,
                 .ld => blk: {
                     if (c.opts.stage == .compute or c.opts.uni_bank == 0xff) break :blk false;
                     const m: kir.Mem = @bitCast(in.aux);
@@ -892,6 +908,9 @@ fn CtxOf(comptime St: type) type {
                 }
                 if (in.op == .tex) if (readsOf(in)[1]) |b| for (0..kir.texCoords(in.aux)) |j| {
                     w.uniform[b + j] = true;
+                };
+                if (in.op == .mma) for (readsOf(in)) |v| {
+                    w.uniform[v.?] = true;
                 };
                 if (writesDst(in)) {
                     const d = @intFromEnum(in.dst);
@@ -1151,7 +1170,7 @@ fn CtxOf(comptime St: type) type {
 
         fn uniformOp(c: *const Ctx, in: kir.Inst) bool {
             switch (in.op) {
-                .tid, .lane, .atom, .cas, .tex => return false,
+                .tid, .lane, .atom, .cas, .tex, .mma => return false,
                 // (a graphics stage's input, a load through its IO binding
                 // at a fixed word: each lane's own vertex or pixel; taken as
                 // uniform, a pixel program's branches never diverged, so
@@ -1649,36 +1668,37 @@ fn CtxOf(comptime St: type) type {
 
         /// The vectors of 64- and 128-bit memory ops: aligned runs.
         fn groups(c: *Ctx) Error!void {
-            const w = c.w;
             for (c.insts()) |in| {
                 // (a texture sample: its coordinates a pair too, TEX's Ra)
                 if (in.op == .tex) try c.group(if (isReg(in.b)) vOf(in.b) else return error.BadOperand, 2);
+                if (in.op == .mma) {
+                    try c.vecRun(if (isReg(in.a)) vOf(in.a) else return error.BadOperand, 4);
+                    try c.vecRun(if (isReg(in.b)) vOf(in.b) else return error.BadOperand, 2);
+                    try c.vecRun(@intFromEnum(in.dst), 4);
+                    continue;
+                }
                 const n = vecWidth(in) orelse continue;
                 const v: u16 = switch (in.op) {
                     .ld, .tex => @intFromEnum(in.dst),
                     .st => if (isReg(in.b)) vOf(in.b) else return error.BadOperand,
                     else => continue,
                 };
-                if (@as(usize, v) + n > c.nv_kir) return error.BadOperand;
-                const l = w.lead[v];
-                if (l != v or w.size[v] != 1) {
-                    // already in a run: it must be this one, or one inside it
-                    const base = l;
-                    const o = w.off[v];
-                    if (o % n != 0 or o + n > w.size[base]) return error.Unsupported;
-                    continue;
-                }
-                for (1..n) |j| {
-                    const x = v + @as(u16, @intCast(j));
-                    if (w.lead[x] != x or w.size[x] != 1) return error.Unsupported;
-                }
-                w.size[v] = @intCast(n);
-                for (1..n) |j| {
-                    const x = v + @as(u16, @intCast(j));
-                    w.lead[x] = v;
-                    w.off[x] = @intCast(j);
-                }
+                try c.vecRun(v, @intCast(n));
             }
+        }
+
+        /// Registers v .. v + n - 1 as an aligned run, which may already be
+        /// one or lie inside one.
+        fn vecRun(c: *Ctx, v: u16, n: u8) Error!void {
+            const w = c.w;
+            if (@as(usize, v) + n > c.nv_kir) return error.BadOperand;
+            const l = w.lead[v];
+            if (l != v or w.size[v] != 1) {
+                const o = w.off[v];
+                if (o % n != 0 or o + n > w.size[l]) return error.Unsupported;
+                return;
+            }
+            return c.group(v, n);
         }
 
         /// Registers v .. v + n - 1 as an aligned run (none of them in
@@ -1736,7 +1756,7 @@ fn CtxOf(comptime St: type) type {
             if (to - from > limit) return false;
             for (c.w.insts[from..to]) |in| {
                 switch (in.op) {
-                    .@"if", .@"else", .endif, .loop, .endloop, .brk, .cont, .ret, .barrier, .shfl, .vote, .ballot, .fdiv, .fsqrt, .tex => return false,
+                    .@"if", .@"else", .endif, .loop, .endloop, .brk, .cont, .ret, .barrier, .shfl, .vote, .ballot, .fdiv, .fsqrt, .tex, .mma => return false,
                     .sel, .pand, .por, .pnot, .icmp, .fcmp => return false,
                     else => {},
                 }
@@ -2038,6 +2058,10 @@ fn CtxOf(comptime St: type) type {
                     if (b != .reg and cc != .reg) cc = try c.reg(in.c);
                     try c.ins(if (c.ftz()) "FFMA.FTZ" else "FFMA", 1, &.{ c.dst(in), a, b, cc });
                 },
+                .hmad => {
+                    if (!c.caps.mma) return error.Unsupported;
+                    try c.ins("HFMA2", 1, &.{ c.dst(in), try c.reg(in.a), try c.reg(in.b), try c.reg(in.c) });
+                },
                 .fmin, .fmax => {
                     var a = c.fsrc(in.a);
                     var b = c.fsrc(in.b);
@@ -2131,6 +2155,10 @@ fn CtxOf(comptime St: type) type {
                 },
                 .fsqrt => try c.sqrtNative(in),
                 .tex => try c.texture(in),
+                .mma => {
+                    if (!c.caps.mma) return error.Unsupported;
+                    try c.ins("HMMA.16816.F32", 1, &.{ c.dst(in), try c.reg(in.a), try c.reg(in.b), c.dst(in) });
+                },
                 .fdiv => return error.Unsupported,
                 .@"if", .@"else", .endif, .loop, .brk, .cont, .endloop, .ret => unreachable,
             }
@@ -3000,7 +3028,8 @@ fn CtxOf(comptime St: type) type {
                 while (end < mis.len and !schedFence(&mis[end])) end += 1;
                 var from = start;
                 while (from < end) {
-                    const stop = @min(end, from + SCHED_WINDOW);
+                    const window = std.math.clamp(c.opts.schedule_options.window, 3, SCHED_WINDOW);
+                    const stop = @min(end, from + window);
                     if (stop - from > 2) c.scheduleRun(from, stop);
                     from = stop;
                 }
@@ -3043,12 +3072,12 @@ fn CtxOf(comptime St: type) type {
                 var pick: ?usize = null;
                 var pick_ready: u32 = std.math.maxInt(u32);
                 var pick_delta: i32 = 0;
-                const tight = pressure >= SCHED_PRESSURE;
+                const tight = pressure >= c.opts.schedule_options.pressure;
                 for (0..n) |k| {
                     if (w.sched_done[k] or w.sched_npred[k] != 0) continue;
                     const rdy = @max(w.sched_ready[k], cycle);
                     const dl = schedDelta(w, &blk[k]);
-                    const better = if (pick == null) true else if (tight and dl != pick_delta)
+                    const better = if (pick == null) true else if (tight and dl != pick_delta and (!c.opts.schedule_options.prefer_ready or rdy == pick_ready))
                         dl < pick_delta
                     else
                         rdy < pick_ready or (rdy == pick_ready and (w.sched_prio[k] > w.sched_prio[pick.?] or (w.sched_prio[k] == w.sched_prio[pick.?] and k < pick.?)));
@@ -4296,8 +4325,8 @@ fn sameRegs(a: kir.Ty, b: kir.Ty) bool {
 }
 
 /// The registers an instruction reads (KIR's).
-fn readsOf(in: kir.Inst) [4]?u16 {
-    var out = [4]?u16{ null, null, null, null };
+fn readsOf(in: kir.Inst) [10]?u16 {
+    var out: [10]?u16 = @splat(null);
     const S = struct {
         fn of(a: kir.Arg) ?u16 {
             return if (a == .reg and a.reg != .none) @intFromEnum(a.reg) else null;
@@ -4309,6 +4338,10 @@ fn readsOf(in: kir.Inst) [4]?u16 {
         .st => {
             out[0] = S.of(in.a);
             out[1] = S.of(in.b);
+        },
+        // (both fragments, and the sums it adds to)
+        .mma => for ([_]?u16{ S.of(in.a), S.of(in.b), S.of(.{ .reg = in.dst }) }, [_]usize{ 4, 2, 4 }, [_]usize{ 0, 4, 6 }) |v, count, first| {
+            for (0..count) |j| out[first + j] = v.? + @as(u16, @intCast(j));
         },
         // (a sample's coordinates, and a comparison's reference)
         .tex => {
@@ -4355,7 +4388,7 @@ fn writesDst(in: kir.Inst) bool {
 /// A 64- or 128-bit load's or store's registers.
 fn vecWidth(in: kir.Inst) ?usize {
     // (a texture sample's four channels)
-    if (in.op == .tex) return 4;
+    if (in.op == .tex or in.op == .mma) return 4;
     if (in.op != .ld and in.op != .st) return null;
     const m: kir.Mem = @bitCast(in.aux);
     return switch (m.width_log2) {
@@ -4416,6 +4449,7 @@ fn schedLatency(m: *const MI) u32 {
     if (std.mem.startsWith(u8, op, "LDC")) return 20;
     if (std.mem.startsWith(u8, op, "S2R")) return 20;
     if (std.mem.startsWith(u8, op, "MUFU")) return 20;
+    if (std.mem.startsWith(u8, op, "HMMA")) return 28;
     if (std.mem.startsWith(u8, op, "F2I") or std.mem.startsWith(u8, op, "I2F") or std.mem.startsWith(u8, op, "F2F")) return 12;
     return 6;
 }

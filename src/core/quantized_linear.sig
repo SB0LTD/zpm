@@ -6,10 +6,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const iq = @import("iq_codebooks.sig");
+pub const codebooks = iq;
 
 pub const Error = error{
     InvalidDimensions,
     BufferTooSmall,
+    UnsupportedFormat,
 };
 
 pub const QK_K: usize = 256;
@@ -406,6 +409,201 @@ pub fn dequantizeQ80(output: []f32, weight_bytes: []const u8) Error!void {
     }
 }
 
+const RowFormat = struct { elements: usize, bytes: usize };
+
+/// The GPU uses signed byte lookup words so each eight-value grid is two
+/// native integer dot products. IQ1's ±1/8 displacement is folded into the
+/// table after multiplying its ternary grid values by eight.
+pub const IqCodebook = enum {
+    iq1, iq2_xxs, iq2_xs,
+
+    pub fn entries(self: IqCodebook) usize {
+        return switch (self) { .iq1 => 4096, .iq2_xxs => 32768, .iq2_xs => 65536 };
+    }
+};
+
+pub fn packIqCodebook(kind: IqCodebook, output: []u64) Error!void {
+    if (output.len != kind.entries()) return error.InvalidDimensions;
+    for (output, 0..) |*word, index| {
+        const is_iq1 = kind == .iq1;
+        const grid = switch (kind) {
+            .iq1 => iq.iq1[index & 2047],
+            .iq2_xxs => iq.iq2_xxs[index & 255],
+            .iq2_xs => iq.iq2_xs[index & 511],
+        };
+        const sign_bits = switch (kind) {
+            .iq1 => @as(u8, 0),
+            .iq2_xxs => iq.iq2_signs[index >> 8],
+            .iq2_xs => iq.iq2_signs[index >> 9],
+        };
+        const delta: i16 = if (index & 2048 == 0) 1 else -1;
+        word.* = 0;
+        for (0..8) |lane| {
+            const shift: u6 = @intCast(lane * 8);
+            const raw: u8 = @truncate(grid >> shift);
+            const value: i16 = if (is_iq1) @as(i16, @as(i8, @bitCast(raw))) * 8 + delta else
+                if ((sign_bits >> @as(u3, @intCast(lane))) & 1 != 0) -@as(i16, raw) else @as(i16, raw);
+            const signed: i8 = @intCast(value);
+            word.* |= @as(u64, @as(u8, @bitCast(signed))) << shift;
+        }
+    }
+}
+
+fn rowFormat(kind: u32) Error!RowFormat {
+    return switch (kind) {
+        0 => .{ .elements = 1, .bytes = 4 },
+        1, 30 => .{ .elements = 1, .bytes = 2 },
+        8 => .{ .elements = 32, .bytes = 34 },
+        12 => .{ .elements = 256, .bytes = 144 },
+        13 => .{ .elements = 256, .bytes = 176 },
+        14 => .{ .elements = 256, .bytes = 210 },
+        16 => .{ .elements = 256, .bytes = 66 },
+        17 => .{ .elements = 256, .bytes = 74 },
+        19 => .{ .elements = 256, .bytes = 50 },
+        20 => .{ .elements = 32, .bytes = 18 },
+        29 => .{ .elements = 256, .bytes = 56 },
+        else => error.UnsupportedFormat,
+    };
+}
+
+pub fn ggmlRowBytes(kind: u32, width: usize) Error!usize {
+    const format = try rowFormat(kind);
+    if (width % format.elements != 0) return error.InvalidDimensions;
+    return std.math.mul(usize, width / format.elements, format.bytes) catch error.InvalidDimensions;
+}
+
+/// Decode a row of the GGML formats used by Qwen4. The caller owns both slices.
+pub fn dequantizeGgml(output: []f32, bytes: []const u8, kind: u32) Error!void {
+    const format = try rowFormat(kind);
+    if (bytes.len < try ggmlRowBytes(kind, output.len)) return error.BufferTooSmall;
+    switch (kind) {
+        8 => return dequantizeQ80(output, bytes),
+        12 => return dequantizeQ4K(output, bytes),
+        14 => return dequantizeQ6K(output, bytes),
+        else => {},
+    }
+    for (0..output.len / format.elements) |block| {
+        dequantizeExtraBlock(output[block * format.elements ..][0..format.elements], bytes[block * format.bytes ..][0..format.bytes], kind);
+    }
+}
+
+/// Reference dot product for GGUF rows. Specialized Q4/Q6 paths retain their
+/// existing SIMD implementation; the remaining packed formats use one stack
+/// block rather than allocating a dequantized matrix.
+pub fn dotGgml(bytes: []const u8, input: []const f32, kind: u32) Error!f32 {
+    switch (kind) {
+        0 => return dotF32(bytes, input),
+        1 => return dotF16(bytes, input),
+        12 => return dotQ4K(bytes, input),
+        14 => return dotQ6K(bytes, input),
+        else => {},
+    }
+    const format = try rowFormat(kind);
+    if (bytes.len < try ggmlRowBytes(kind, input.len)) return error.BufferTooSmall;
+    if (kind == 30) {
+        var total: f32 = 0;
+        for (input, 0..) |x, i| {
+            const value: f32 = @bitCast(@as(u32, readU16(bytes, i * 2)) << 16);
+            total += value * x;
+        }
+        return total;
+    }
+    const Vec = @Vector(8, f32);
+    var sum: Vec = @splat(0);
+    var values: [256]f32 = undefined;
+    for (0..input.len / format.elements) |block| {
+        const data = bytes[block * format.bytes ..][0..format.bytes];
+        if (kind == 8) try dequantizeQ80(values[0..format.elements], data) else dequantizeExtraBlock(values[0..format.elements], data, kind);
+        const x = input[block * format.elements ..][0..format.elements];
+        for (0..format.elements / 8) |j| {
+            const v: Vec = values[j * 8 ..][0..8].*;
+            const a: Vec = x[j * 8 ..][0..8].*;
+            sum += v * a;
+        }
+    }
+    return @reduce(.Add, sum);
+}
+
+fn dequantizeExtraBlock(output: []f32, source: []const u8, kind: u32) void {
+    switch (kind) {
+        0 => output[0] = @bitCast(std.mem.readInt(u32, source[0..4], .little)),
+        1 => output[0] = halfAt(source, 0),
+        13 => dequantizeQ5KBlock(output, source),
+        16, 17 => dequantizeIQ2(output, source, kind == 17),
+        19, 29 => dequantizeIQ1(output, source, kind == 29),
+        20 => {
+            const scale = halfAt(source, 0);
+            for (source[2..18], 0..) |nibbles, i| {
+                output[i] = scale * @as(f32, @floatFromInt(iq.iq4_nl[nibbles & 15]));
+                output[i + 16] = scale * @as(f32, @floatFromInt(iq.iq4_nl[nibbles >> 4]));
+            }
+        },
+        30 => output[0] = @bitCast(@as(u32, readU16(source, 0)) << 16),
+        else => unreachable,
+    }
+}
+
+fn dequantizeQ5KBlock(output: []f32, source: []const u8) void {
+    const d = halfAt(source, 0);
+    const dmin = halfAt(source, 2);
+    for (0..8) |group| {
+        const sm = scaleMinQ4K(group, source[4..16]);
+        const scale = d * @as(f32, @floatFromInt(sm.scale));
+        const minimum = dmin * @as(f32, @floatFromInt(sm.minimum));
+        for (0..32) |lane| {
+            const nibbles = source[48 + group / 2 * 32 + lane];
+            const nibble = if (group % 2 == 0) nibbles & 15 else nibbles >> 4;
+            const high = (source[16 + lane] >> @as(u3, @intCast(group))) & 1;
+            output[group * 32 + lane] = scale * @as(f32, @floatFromInt(nibble | (high << 4))) - minimum;
+        }
+    }
+}
+
+fn dequantizeIQ2(output: []f32, source: []const u8, xs: bool) void {
+    const d = halfAt(source, 0);
+    for (0..8) |group| {
+        const offset = 2 + group * 8;
+        const packed_scale = if (xs) @as(u32, 0) else std.mem.readInt(u32, source[offset + 4 ..][0..4], .little);
+        for (0..4) |chunk| {
+            const code = if (xs) readU16(source, offset + chunk * 2) else @as(u16, source[offset + chunk]);
+            const grid = if (xs) iq.iq2_xs[code & 511] else iq.iq2_xxs[code];
+            const signs = if (xs) iq.iq2_signs[code >> 9] else iq.iq2_signs[(packed_scale >> @as(u5, @intCast(chunk * 7))) & 127];
+            const scale_bits = if (xs) (source[66 + group] >> @as(u3, @intCast(chunk / 2 * 4))) & 15 else packed_scale >> 28;
+            const scale = d * (0.5 + @as(f32, @floatFromInt(scale_bits))) * 0.25;
+            for (0..8) |lane| {
+                const magnitude: u8 = @truncate(grid >> @as(u6, @intCast(lane * 8)));
+                const sign: f32 = if ((signs >> @as(u3, @intCast(lane))) & 1 != 0) -1 else 1;
+                output[group * 32 + chunk * 8 + lane] = scale * @as(f32, @floatFromInt(magnitude)) * sign;
+            }
+        }
+    }
+}
+
+fn dequantizeIQ1(output: []f32, source: []const u8, mixed: bool) void {
+    const scale_bits = if (mixed) (readU16(source, 48) >> 12) | ((readU16(source, 50) >> 8) & 0x00f0) |
+        ((readU16(source, 52) >> 4) & 0x0f00) | (readU16(source, 54) & 0xf000) else readU16(source, 0);
+    const d = f16ToF32(scale_bits);
+    for (0..8) |group| {
+        const high = if (mixed) readU16(source, 32 + group * 2) else readU16(source, 34 + group * 2);
+        const scales = if (mixed) readU16(source, 48 + group / 2 * 2) else high;
+        for (0..4) |chunk| {
+            const shift: u4 = @intCast(if (mixed) chunk * 4 else chunk * 3);
+            const hi = (high >> shift) & 7;
+            const low = source[(if (mixed) @as(usize, 0) else 2) + group * 4 + chunk];
+            const grid = iq.iq1[@as(u16, low) | (hi << 8)];
+            const scale_shift: u4 = @intCast(if (mixed) 6 * (group % 2) + 3 * (chunk / 2) else 12);
+            const scale = d * @as(f32, @floatFromInt(2 * ((scales >> scale_shift) & 7) + 1));
+            const negative = if (mixed) (high >> shift) & 8 != 0 else high & 0x8000 != 0;
+            const delta: f32 = if (negative) -0.125 else 0.125;
+            for (0..8) |lane| {
+                const raw: u8 = @truncate(grid >> @as(u6, @intCast(lane * 8)));
+                const signed: i8 = @bitCast(raw);
+                output[group * 32 + chunk * 8 + lane] = scale * (@as(f32, @floatFromInt(signed)) + delta);
+            }
+        }
+    }
+}
+
 /// One weight row against up to MAX_TILE activation rows of `blocks` blocks:
 /// each weight block is unpacked once and reused, which is what makes batched
 /// prefill cheaper per token than decode. Callers guarantee that the weight
@@ -483,6 +681,92 @@ inline fn unpackScalesQ4K(packed_scales: *const [12]u8) [2][8]i16 {
     const scales: @Vector(8, u8) = bytes[0..8].*;
     const minimums: @Vector(8, u8) = bytes[8..16].*;
     return .{ @as(@Vector(8, i16), scales), @as(@Vector(8, i16), minimums) };
+}
+
+/// Lossless GPU-resident Q4_K block. FP32 factors and unpacked scale bytes
+/// form two 16-byte header stripes, followed by eight lane-major stripes.
+/// Each lane contains its four packed low/high nibble words in group order.
+pub const Q4_K_EXPANDED_BYTES = 160;
+pub const Q4_K_SCALED_BYTES = 336;
+
+fn packQ4KLaneWords(output: *[128]u8, input: *const [128]u8) void {
+    for (0..8) |lane| for (0..4) |group| {
+        const src = group * 32 + lane * 4;
+        const dst = lane * 16 + group * 4;
+        @memcpy(output[dst..][0..4], input[src..][0..4]);
+    };
+}
+
+/// The original Q4_K header followed by lane-major packed nibbles.
+pub fn packQ4KCompactLanes(output: *[Q4_K_BLOCK_BYTES]u8, input: *const [Q4_K_BLOCK_BYTES]u8) void {
+    @memcpy(output[0..16], input[0..16]);
+    packQ4KLaneWords(output[16..144], input[16..144]);
+}
+
+/// Keep the minimum and factor header, followed by the low eight bits of
+/// every scaled integer value in lane-major order, and the packed high two
+/// bits of every group of four values. Q4_K nibbles times their six-bit
+/// scales are at most 945 and fit in ten bits without loss.
+pub fn packQ4KScaledLanes(output: *[Q4_K_SCALED_BYTES]u8, input: *const [Q4_K_BLOCK_BYTES]u8) void {
+    @memcpy(output[0..16], input[0..16]);
+    const factors = unpackScalesQ4K(input[4..16]);
+    for (0..8) |lane| for (0..8) |group| {
+        var high: u8 = 0;
+        for (0..4) |i| {
+            const packed_byte = input[16 + group / 2 * 32 + lane * 4 + i];
+            const nibble = if (group % 2 == 0) packed_byte & 15 else packed_byte >> 4;
+            const product: u16 = @as(u16, nibble) * @as(u16, @intCast(factors[0][group]));
+            output[16 + lane * 32 + group * 4 + i] = @truncate(product);
+            high |= @as(u8, @intCast(product >> 8)) << @as(u3, @intCast(2 * i));
+        }
+        output[272 + lane * 8 + group] = high;
+    };
+}
+
+pub fn packQ4KExpanded(output: *[Q4_K_EXPANDED_BYTES]u8, input: *const [Q4_K_BLOCK_BYTES]u8) void {
+    const factors = [_]f32{ halfAt(input, 0), halfAt(input, 2) };
+    @memcpy(output[0..8], std.mem.asBytes(&factors));
+    const scale = unpackScalesQ4K(input[4..16]);
+    for (0..8) |i| {
+        output[8 + i] = @intCast(scale[0][i]);
+        output[16 + i] = @intCast(scale[1][i]);
+    }
+    @memset(output[24..32], 0);
+    packQ4KLaneWords(output[32..160], input[16..144]);
+}
+
+test "expanded Q4_K block preserves every packed weight nibble" {
+    var input: [Q4_K_BLOCK_BYTES]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @truncate(i * 37 + 11);
+    input[0..4].* = .{ 0, 0x3e, 0, 0xb8 }; // 1.5 and -0.5 in IEEE FP16
+    var output: [Q4_K_EXPANDED_BYTES]u8 = undefined;
+    packQ4KExpanded(&output, &input);
+    var compact: [Q4_K_BLOCK_BYTES]u8 = undefined;
+    packQ4KCompactLanes(&compact, &input);
+    try std.testing.expectEqualSlices(u8, input[0..16], compact[0..16]);
+    try std.testing.expectEqualSlices(u8, output[32..160], compact[16..144]);
+    try std.testing.expectEqual(@as(f32, 1.5), @as(f32, @bitCast(output[0..4].*)));
+    try std.testing.expectEqual(@as(f32, -0.5), @as(f32, @bitCast(output[4..8].*)));
+    const scales = unpackScalesQ4K(input[4..16]);
+    var scaled: [Q4_K_SCALED_BYTES]u8 = undefined;
+    packQ4KScaledLanes(&scaled, &input);
+    try std.testing.expectEqualSlices(u8, input[0..16], scaled[0..16]);
+    for (0..8) |lane| for (0..8) |group| for (0..4) |i| {
+        const byte = input[16 + group / 2 * 32 + lane * 4 + i];
+        const nibble = if (group % 2 == 0) byte & 15 else byte >> 4;
+        const low = scaled[16 + lane * 32 + group * 4 + i];
+        const high = (scaled[272 + lane * 8 + group] >> @as(u3, @intCast(i * 2))) & 3;
+        try std.testing.expectEqual(@as(u16, nibble) * @as(u16, @intCast(scales[0][group])), @as(u16, low) | (@as(u16, high) << 8));
+    };
+    for (0..8) |lane| {
+        try std.testing.expectEqual(@as(u8, @intCast(scales[0][lane])), output[8 + lane]);
+        try std.testing.expectEqual(@as(u8, @intCast(scales[1][lane])), output[16 + lane]);
+        for (0..4) |group| {
+            const source = 16 + group * 32 + lane * 4;
+            const dest = 32 + lane * 16 + group * 4;
+            try std.testing.expectEqualSlices(u8, input[source..][0..4], output[dest..][0..4]);
+        }
+    }
 }
 
 /// Q6_K counterpart of dotQ4KQ8KTile. Quants enter the multiply unsigned

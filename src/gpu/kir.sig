@@ -36,6 +36,7 @@
 //!   vote          pred     p         -          -        Vote
 //!   ballot        u32      p         -          -        word      bit i: lane 32*word+i active with p
 //!   tex           f32      handle    x (vec)    -        Tex       dst: 4 (vec) red, green, blue, alpha
+//!   mma           f32      a (vec 4) b (vec 2)  -        -         dst: 4 (vec), added to
 //!   if            -        p         -          -        -
 //!   brk cont      -        p         -          -        -
 //!   else endif loop endloop ret: no operands.
@@ -152,10 +153,36 @@ pub const Op = enum(u8) {
     /// of u32, inside the header's level: what is outside is the unit's)
     /// as it is, no sampler (the handle's sampler bits ignored).
     tex,
+    /// A subgroup of 32's tensor-core product (Caps.mma): dst .. dst + 3
+    /// (a vec of f32) += a (a vec of four u32) times b (a vec of two). A is
+    /// 16 rows of 16 f16, B 16 by 8, the result 16 rows by 8, spread over
+    /// the lanes as MmaLayout says. Every lane active. The additions' order
+    /// is the hardware's, so this is approximate arithmetic.
+    mma,
+    /// Two f16 fused a * b + c at once, each rounded once: a, b, c and dst
+    /// hold them in the halves of a u32 (Caps.mma).
+    hmad,
+};
+
+/// Where `mma` keeps its matrices: lane l's words hold two f16, the lower
+/// column (A) or row (B) in the low half.
+pub const MmaLayout = struct {
+    /// A's row and first of two columns, for word w of lane l.
+    pub fn a(l: u32, w: u32) [2]u32 {
+        return .{ l / 4 + w % 2 * 8, l % 4 * 2 + w / 2 * 8 };
+    }
+    /// B's first of two rows, and its column.
+    pub fn b(l: u32, w: u32) [2]u32 {
+        return .{ l % 4 * 2 + w * 8, l / 4 };
+    }
+    /// The result's row and column.
+    pub fn d(l: u32, w: u32) [2]u32 {
+        return .{ l / 4 + w / 2 * 8, l % 4 * 2 + w % 2 };
+    }
 };
 
 /// The last op (the binary form's bound).
-pub const LAST_OP = Op.tex;
+pub const LAST_OP = Op.hmad;
 
 /// (Not `extern`: Arg is a tagged union, which an extern struct cannot
 /// hold. A Binary for the interpreter carries instructions in the fixed
@@ -608,6 +635,8 @@ fn shape(op: Op) Shape {
         .atom, .cas => .{ .dst = .int, .a = .int, .b = .int, .c = .int },
         .ballot => .{ .dst = .int, .a = .pred },
         .tex => .{ .dst = .f32, .a = .int }, // (b: a vec, checked below)
+        .mma => .{ .dst = .f32 }, // (a, b: vecs, checked below)
+        .hmad => .{ .dst = .int, .a = .int, .b = .int, .c = .int },
         .barrier => .{ .dst = .none },
         .shfl => .{ .dst = .ty, .a = .ty, .b = .int },
         .vote => .{ .dst = .pred, .a = .pred },
@@ -725,6 +754,19 @@ fn verifyKernel(k: *const Kernel, caps: ?Caps) Error!void {
                     if (if (t.fetch) !isInt(have) else have != .f32) return error.BadType;
                 }
             },
+            .hmad => if (caps) |cp| if (!cp.mma) return error.BadOperand,
+            .mma => {
+                if (caps) |cp| if (!cp.mma or cp.subgroup != 32) return error.BadOperand;
+                if (threads % 32 != 0 or in.aux != 0) return error.BadOperand;
+                for ([_]Arg{ in.a, in.b }, [_]usize{ 4, 2 }) |arg, n| {
+                    const v = switch (arg) {
+                        .reg => |v| v,
+                        .imm => return error.BadOperand,
+                    };
+                    if (v == .none or @as(usize, @intFromEnum(v)) + n > k.nv) return error.BadOperand;
+                    for (0..n) |ix| if (!isInt(k.tys[@intFromEnum(v) + ix])) return error.BadType;
+                }
+            },
             .ffma => if (caps) |cp| if (!cp.fused_fma) return error.NeedsFusedFma,
             .ld, .st, .atom, .cas => try checkMem(k, in),
             .@"if" => {
@@ -770,7 +812,7 @@ fn verifyKernel(k: *const Kernel, caps: ?Caps) Error!void {
         // the destination
         if (s.dst != .none) {
             if (!regOk(k, in.dst)) return error.BadOperand;
-            const n: usize = if (in.op == .ld) memRegs(@bitCast(in.aux)) else if (in.op == .tex) 4 else 1;
+            const n: usize = if (in.op == .ld) memRegs(@bitCast(in.aux)) else if (in.op == .tex or in.op == .mma) 4 else 1;
             if (@as(usize, @intFromEnum(in.dst)) + n > k.nv) return error.BadOperand;
             const want: Want = switch (s.dst) {
                 .pred => .pred,

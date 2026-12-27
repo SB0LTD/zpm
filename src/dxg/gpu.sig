@@ -347,6 +347,13 @@ pub const Gpu = struct {
         return g.create(.video, null, bytes, null);
     }
 
+    /// WDDM's usage and residency budget for this process and adapter.
+    pub fn videoMemoryInfo(g: *const Gpu, segment: kmt.VideoMemorySegment) Error!kmt.QueryVideoMemoryInfo {
+        var query: kmt.QueryVideoMemoryInfo = .{ .adapter = g.adapter, .segment = segment };
+        _ = try Transport.call(g.fd, .query_video_memory_info, &query);
+        return query;
+    }
+
     /// The same at GPU address `va` (in a range `reserve` kept).
     pub fn allocVideoAt(g: *Gpu, bytes: u64, va: u64) Error!Region {
         if (va % nv.ALLOCATION_UNIT != 0) return error.BadMemory;

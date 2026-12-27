@@ -65,13 +65,17 @@ const sph = nvidia.sph;
 pub const MAX_BUFFERS = 512;
 /// Dispatches one run takes (LFM3-Audio's decode step is ~280: one run, not
 /// two with a wait between).
-pub const MAX_DISPATCHES = 512;
+pub const DEFAULT_DISPATCHES = 512;
+pub const MAX_DISPATCHES = 2048;
 /// A dispatch's slot: its QMD at 0 (256-aligned), constant buffer 0 at
 /// 0x200 (64-aligned), room for the biggest (qmd.CBUF0_MAX_BYTES: GL's
 /// kernels have more parameters than 1 KiB holds; a launch's QMD gives its
 /// own size, so only that much is written).
 pub const SLOT_BYTES = CBUF_AT + qmd.CBUF0_MAX_BYTES;
 const CBUF_AT = 0x200;
+/// A launch slot in a run that copies them (keepNear): constant buffer 0
+/// as small as a kernel with a few dozen parameters needs.
+const NEAR_SLOT_BYTES = 0x600;
 /// Pushbuffer dwords: the set-up, then a dispatch's wait, invalidation and
 /// launch, then the end.
 const SETUP_DWORDS = 64;
@@ -88,6 +92,10 @@ const PB_DWORDS = SETUP_DWORDS + DWORDS_PER_DISPATCH * MAX_DISPATCHES + DWORDS_P
 /// Zeros after a program (the SMs' prefetch reads past its end; the
 /// emulated RTX reads to its first all-zero instruction).
 const CODE_GAP = 256;
+/// Mapped bytes after the last program of a buffer: the instruction cache
+/// fetches ahead by up to 2 KiB (NVIDIA's word to NVK), and a fetch from an
+/// unmapped page is a page fault that loses the device.
+const CODE_TAIL = 2048;
 /// Programs' code shares heaps (each one buffer of the
 /// device's), up to CODE_HEAPS: a program a buffer of its own took a
 /// render-node buffer (2 MiB on the RTX) for a few KiB, and a Direct3D
@@ -123,7 +131,7 @@ const CodeHeap = struct {
         var at: u64 = 0;
         var i: u32 = 0;
         while (i <= h.n) : (i += 1) {
-            const end: u64 = if (i < h.n) h.spans[i][0] else h.buf.bytes;
+            const end: u64 = if (i < h.n) h.spans[i][0] else h.buf.bytes -| CODE_TAIL;
             if (at <= end and end - at >= size) {
                 std.mem.copyBackwards([2]u32, h.spans[i + 1 .. h.n + 1], h.spans[i..h.n]);
                 h.spans[i] = .{ @intCast(at), @intCast(size) };
@@ -168,13 +176,14 @@ pub fn rtx5070(vram: u64) gpu.Caps {
         .mad = .fused,
         .denormals = .preserve,
         .dot4 = true,
+        .mma = true,
         .import = false,
         .timestamp_hz = push.TIMESTAMP_HZ,
         // (a dispatch's stamp is its QMD's four-word release)
         .stamps = true,
         // (a patch kernel writes the counts into the dispatch's QMD)
         .indirect = true,
-        .max_run = MAX_DISPATCHES,
+        .max_run = DEFAULT_DISPATCHES,
     };
 }
 
@@ -241,6 +250,8 @@ const Set = struct {
     profiled: bool = false,
     fence: ?nv.Fence = null,
     dispatches: u32 = 0,
+    /// This run's launch slots are copied to and read from Adapter.near.
+    near: bool = false,
     /// Its last run's GPU time not yet in Adapter.gpu_ns.
     uncounted: bool = false,
 };
@@ -369,6 +380,11 @@ pub const Adapter = struct {
     zero: nv.Buffer = .{},
     /// Graphics dispatches run.
     draws: u64 = 0,
+    /// Code and launch slots in the GPU's own memory (keepNear), where
+    /// `vram` is system memory: a kernel whose code left the instruction
+    /// cache otherwise fetches it over PCIe, a few lines at a time.
+    near: ?Near = null,
+    near_on: bool = true,
     /// Every graphics dispatch waits for the one before it to be done
     /// (as before draws overlapped: to compare).
     serial_draws: bool = false,
@@ -388,6 +404,63 @@ pub const Adapter = struct {
     /// their set (all SETS in flight: the GPU behind).
     gpu_ns: u64 = 0,
     blocked: u64 = 0,
+
+    const Near = struct { code: nv.Buffer, slots: nv.Buffer, copy: gpu.Program };
+    /// Shorter runs fetch their slots where the CPU wrote them.
+    const near_min_dispatches = 16;
+
+    /// Copy the programs' code into `gpu_only` memory and run them from
+    /// there, and copy each longer run's launch slots there first. `copy`
+    /// is a loaded 16-byte copy kernel: bindings from and to, params the
+    /// 16-byte words and both byte offsets, 64 threads a group. The
+    /// programs stay loaded and at their addresses until release. False,
+    /// and nothing changed, where there is no such memory.
+    pub fn keepNear(a: *Adapter, programs: []?gpu.Program, copy: *const gpu.Program) gpu.Error!bool {
+        const own = a.gpu_only orelse return false;
+        if (a.near != null or copy.bin.bindings != 2 or copy.bin.param_words != 3) return false;
+        var total: u64 = 0;
+        for (programs) |p| {
+            if (p) |x| total += std.mem.alignForward(u64, x.bin.code.len + CODE_GAP, 256);
+        }
+        if (total == 0) return false;
+        const code = own.alloc(@intCast(total + CODE_TAIL)) catch return false;
+        errdefer own.free(code);
+        if (code.va & 0xff != 0) return error.Unsupported;
+        const slots = own.alloc(NEAR_SLOT_BYTES * a.caps.max_run) catch {
+            own.free(code);
+            return false;
+        };
+        errdefer own.free(slots);
+        const far = copy.*;
+        const d = a.device();
+        var at: u64 = 0;
+        for (programs) |*p| {
+            const x = if (p.*) |*y| y else continue;
+            const bytes = x.bin.code.len + CODE_GAP;
+            const words: u32 = @intCast(bytes / 16);
+            const from = x.code;
+            const to = gpu.external(code.va + at, bytes, &.{});
+            const ds = [_]gpu.Dispatch{.{ .prog = &far, .groups = .{ (words + 63) / 64, 1, 1 }, .buffers = &.{ from, to }, .params = &.{ words, 0, 0 } }};
+            try d.runWait(&ds, std.math.maxInt(u64));
+            at += std.mem.alignForward(u64, bytes, 256);
+        }
+        at = 0;
+        for (programs) |*p| if (p.*) |*x| {
+            x.near = code.va + at;
+            at += std.mem.alignForward(u64, x.bin.code.len + CODE_GAP, 256);
+        };
+        a.near = .{ .code = code, .slots = slots, .copy = far };
+        return true;
+    }
+
+    /// Where this run's launch slots are read from.
+    fn slotBase(a: *const Adapter, s: *const Set) u64 {
+        return if (s.near) a.near.?.slots.va else s.slots.va;
+    }
+
+    fn codeVa(a: *const Adapter, p: *const gpu.Program) u64 {
+        return if (a.near != null and a.near_on and p.near != 0) p.near else p.code.gpu;
+    }
 
     pub fn device(a: *Adapter) gpu.Device {
         return .{ .ctx = a, .vtable = &vtable, .caps = a.caps };
@@ -427,6 +500,10 @@ pub const Adapter = struct {
     /// adapter is empty after (`.{}`).
     pub fn release(a: *Adapter) void {
         const host = a.rawOf(true);
+        if (a.near) |n| {
+            a.gpu_only.?.free(n.code);
+            a.gpu_only.?.free(n.slots);
+        }
         for (&a.sets) |*s| {
             if (s.slots.cpu.len != 0) a.vram.free(s.slots);
             for ([_]nv.Buffer{ s.pb, s.stamps, s.ends }) |b| if (b.cpu.len != 0) host.free(b);
@@ -550,7 +627,7 @@ pub const Adapter = struct {
         if (bin.extra[kir_sm120.EXTRA_STACK] != 0) return error.Unsupported;
         if (8 * @as(u32, bin.bindings) + 4 * @as(u32, bin.param_words) > qmd.MAX_BIG_PARAMS) return bad("its bindings and parameters past the launch's constant buffer");
         const bytes = bin.code.len + CODE_GAP;
-        const code = a.codeAlloc(bytes) orelse alloc(ctx, bytes, .upload) orelse return error.OutOfMemory;
+        const code = a.codeAlloc(bytes) orelse alloc(ctx, bytes + CODE_TAIL, .upload) orelse return error.OutOfMemory;
         @memcpy(code.cpu[0..bin.code.len], bin.code);
         @memset(code.cpu[bin.code.len..][0..CODE_GAP], 0);
         a.codeToDevice(code);
@@ -616,7 +693,7 @@ pub const Adapter = struct {
     fn setUp(a: *Adapter, s: *Set) gpu.Error!void {
         if (s.pb.cpu.len != 0) return;
         const host = a.rawOf(true);
-        const slots = a.vram.alloc(SLOT_BYTES * MAX_DISPATCHES) catch return error.OutOfMemory;
+        const slots = a.vram.alloc(SLOT_BYTES * a.caps.max_run) catch return error.OutOfMemory;
         errdefer a.vram.free(slots);
         // Fetch the command stream from coherent system memory, like the
         // kernel's channel. QMDs and shader data can still live in VRAM.
@@ -628,7 +705,7 @@ pub const Adapter = struct {
 
     fn run(ctx: *anyopaque, ds: []const gpu.Dispatch) gpu.Error!gpu.Fence {
         const a = self(ctx);
-        if (ds.len == 0 or ds.len > MAX_DISPATCHES) return error.Unsupported;
+        if (ds.len == 0 or ds.len > a.caps.max_run) return error.Unsupported;
         const si = a.next_set;
         const s = &a.sets[si];
         // (a set still in flight is waited for first)
@@ -644,7 +721,7 @@ pub const Adapter = struct {
             s.uncounted = false;
         }
         try a.setUp(s);
-        if (a.profiling and s.ends.cpu.len == 0) s.ends = a.rawOf(true).alloc(16 * MAX_DISPATCHES) catch return error.OutOfMemory;
+        if (a.profiling and s.ends.cpu.len == 0) s.ends = a.rawOf(true).alloc(16 * a.caps.max_run) catch return error.OutOfMemory;
         s.profiled = a.profiling;
         var p = push.Push{ .buf = s.pb.words(), .sm = a.sm() };
         p.computeSetup(.{});
@@ -652,6 +729,31 @@ pub const Adapter = struct {
         p.reportTimestamp(s.stamps.va, 1);
         var hz = gpu.Hazards{};
         a.barriers = 0;
+        var slots_used: usize = ds.len;
+        var small = true;
+        for (ds) |d| {
+            slots_used += @intFromBool(d.indirect != null);
+            small = small and d.graphics == null and CBUF_AT + @as(u64, qmd.cbuf0Bytes(8 * d.buffers.len + 4 * @as(usize, d.prog.bin.param_words))) <= NEAR_SLOT_BYTES;
+        }
+        s.near = a.near != null and a.near_on and small and ds.len >= near_min_dispatches and slots_used < a.caps.max_run;
+        if (s.near) {
+            // (the channel runs in order: the run before is done with the
+            // copy once the engine is idle)
+            const last = a.caps.max_run - 1; // of the whole-size slots
+            const bytes = slots_used * NEAR_SLOT_BYTES;
+            const words: u32 = @intCast(bytes / 16);
+            const pair = [_]gpu.Buffer{ gpu.external(s.slots.va, bytes, &.{}), gpu.external(a.near.?.slots.va, bytes, &.{}) };
+            s.near = false;
+            try a.buildSlot(s, last, .{ .prog = &a.near.?.copy, .groups = .{ (words + 63) / 64, 1, 1 }, .buffers = &pair, .params = &.{ words, 0, 0 } }, null);
+            s.near = true;
+            a.vram.toDevice(s.slots, last * SLOT_BYTES, SLOT_BYTES);
+            p.method(push.SUBCH_COMPUTE, WAIT_FOR_IDLE, &.{0});
+            p.launch(s.slots.va + last * SLOT_BYTES);
+            p.method(push.SUBCH_COMPUTE, WAIT_FOR_IDLE, &.{0});
+            p.invalidateShaderCaches();
+        }
+        const base = a.slotBase(s);
+        const stride: usize = if (s.near) NEAR_SLOT_BYTES else SLOT_BYTES;
         // (the patch kernels' QMDs, in the slots after the dispatches')
         var extra: usize = 0;
         var graphics: u32 = 0;
@@ -733,23 +835,23 @@ pub const Adapter = struct {
                 d.groups = .{ 1, 1, 1 };
                 const pp = try a.indirectProgs(ctx);
                 const ps = ds.len + extra;
-                if (ps >= MAX_DISPATCHES) return error.Unsupported;
+                if (ps >= a.caps.max_run) return error.Unsupported;
                 extra += 1;
-                const qva = s.slots.va + i * SLOT_BYTES;
+                const qva = base + i * stride;
                 const nop_va = pp.nop.code.gpu;
                 const on_turing = a.sm() == .sm_75;
                 // (the patch writes the program address's low words only:
                 // version 05_00's two shifted ones, version 02_02's low 32
                 // bits)
                 if (on_turing) {
-                    if (nop_va >> 32 != d.prog.code.gpu >> 32) return error.Unsupported;
-                } else if (nop_va >> 36 != d.prog.code.gpu >> 36 or nop_va >> 40 != d.prog.code.gpu >> 40) return error.Unsupported;
-                const pb = [3]gpu.Buffer{ ind.buf, .{ .gpu = qva, .bytes = SLOT_BYTES }, .{ .gpu = qva + CBUF_AT + qmd.CB_GRID, .bytes = 12 } };
+                    if (nop_va >> 32 != a.codeVa(d.prog) >> 32) return error.Unsupported;
+                } else if (nop_va >> 36 != a.codeVa(d.prog) >> 36 or nop_va >> 40 != a.codeVa(d.prog) >> 40) return error.Unsupported;
+                const pb = [3]gpu.Buffer{ ind.buf, .{ .gpu = qva, .bytes = stride }, .{ .gpu = qva + CBUF_AT + qmd.CB_GRID, .bytes = 12 } };
                 const pw = if (on_turing) [3]u32{ @intCast(ind.off), @truncate(nop_va), 0 } else [3]u32{ @intCast(ind.off), @truncate(nop_va >> 4), @truncate(nop_va >> 8) };
                 try a.buildSlot(s, ps, .{ .prog = &pp.patch, .groups = .{ 1, 1, 1 }, .buffers = &pb, .params = &pw }, null);
                 p.method(push.SUBCH_COMPUTE, WAIT_FOR_IDLE, &.{0});
                 p.invalidateShaderCaches();
-                p.launch(s.slots.va + ps * SLOT_BYTES);
+                p.launch(base + ps * stride);
                 p.method(push.SUBCH_COMPUTE, WAIT_FOR_IDLE, &.{0});
                 p.invalidateShaderCaches();
                 a.barriers += 2;
@@ -764,7 +866,7 @@ pub const Adapter = struct {
                 p.invalidateDataCaches();
                 a.barriers += 1;
             }
-            p.launch(s.slots.va + i * SLOT_BYTES);
+            p.launch(base + i * stride);
         }
         if (after_draw) {
             p.method(gl3dSubch(), WAIT_FOR_IDLE, &.{0});
@@ -775,7 +877,7 @@ pub const Adapter = struct {
         p.reportTimestamp(s.stamps.va + 16, 2);
         a.barriers_all += a.barriers;
         p.check() catch return error.Unsupported;
-        a.vram.toDevice(s.slots, 0, (ds.len + extra) * SLOT_BYTES);
+        a.vram.toDevice(s.slots, 0, (ds.len + extra) * stride);
         const host = a.rawOf(true);
         host.toDevice(s.pb, 0, p.len * 4);
         const f = host.submit(s.pb, @intCast(p.len)) catch |e| return mapError(e);
@@ -800,14 +902,15 @@ pub const Adapter = struct {
         const words = d.params[0..bin.param_words];
         {
             const i = timed orelse 0;
-            const at = slot * SLOT_BYTES;
+            const stride: usize = if (s.near) NEAR_SLOT_BYTES else SLOT_BYTES;
+            const at = slot * stride;
             const q: *[qmd.QMD_WORDS]u32 = @ptrCast(@alignCast(s.slots.cpu[at..][0..qmd.QMD_BYTES]));
             const param_bytes = 8 * d.buffers.len + 4 * words.len;
             qmd.buildFor(model, q, .{
                 .cbuf_bytes = qmd.cbuf0Bytes(param_bytes),
-                .prog_va = d.prog.code.gpu,
+                .prog_va = a.codeVa(d.prog),
                 .prog_bytes = bin.code.len,
-                .cbuf_va = s.slots.va + at + CBUF_AT,
+                .cbuf_va = a.slotBase(s) + at + CBUF_AT,
                 .registers = @min(@as(u32, bin.regs) + a.pad_regs, 255),
                 .grid = d.groups,
                 .block = bin.group,
@@ -826,7 +929,7 @@ pub const Adapter = struct {
                 std.mem.writeInt(u32, params[n..][0..4], w, .little);
                 n += 4;
             }
-            const cb: []u32 = @alignCast(std.mem.bytesAsSlice(u32, s.slots.cpu[at + CBUF_AT ..][0..qmd.CBUF0_MAX_BYTES]));
+            const cb: []u32 = @alignCast(std.mem.bytesAsSlice(u32, s.slots.cpu[at + CBUF_AT ..][0..stride - CBUF_AT]));
             _ = qmd.cbuf0Into(cb, d.groups, bin.group, params[0..n]) catch return error.BadProgram;
         }
     }
@@ -1038,7 +1141,7 @@ pub const Adapter = struct {
         // allocation is a GSP-RM call, and legion31's profiled step showed
         // 27 ms of CPU side against 11.8 ms unprofiled)
         if (on) for (&a.sets) |*s| {
-            if (s.ends.cpu.len == 0) s.ends = a.rawOf(true).alloc(16 * MAX_DISPATCHES) catch return false;
+            if (s.ends.cpu.len == 0) s.ends = a.rawOf(true).alloc(16 * a.caps.max_run) catch return false;
         };
         a.profiling = on;
         return true;
@@ -1144,6 +1247,7 @@ fn equationOf(e: gpu.BlendEquation) gl3d.Equation {
 
 pub fn over(a: *Adapter, vram: nv.Device, host: ?nv.Device, caps: gpu.Caps) gpu.Device {
     a.* = .{ .vram = vram, .host = host, .caps = caps };
+    a.caps.max_run = @min(caps.max_run, MAX_DISPATCHES);
     return a.device();
 }
 
@@ -1591,6 +1695,68 @@ fn graphicsRun() !void {
     d.unload(&pp);
 }
 
+test "a code heap keeps mapped bytes after its last program for the instruction prefetch" {
+    var h = CodeHeap{ .buf = .{ .gpu = 0x10000, .bytes = 0x4000 } };
+    var end: u64 = 0;
+    while (h.take(0x700)) |at| end = @max(end, at + 0x700);
+    try testing.expect(end != 0 and end + CODE_TAIL <= h.buf.bytes);
+    try testing.expect(h.take(CODE_ALIGN) == null or end + CODE_ALIGN + CODE_TAIL <= h.buf.bytes);
+}
+
+test "keepNear: code and launch slots copied to the GPU's own memory give the same results" {
+    const d = freshEmu();
+    var ck = newKernel("copy16", .{ 64, 1, 1 });
+    const from = ck.binding();
+    const to = ck.binding();
+    ck.param_words = 3;
+    const w = ck.op2(.iadd, .u32, r(ck.op2(.shl, .u32, r(ck.gid(0)), u(6))), r(ck.tid(0)));
+    ck.ifp(r(ck.cmp(.u32, .lt, r(w), r(ck.param(.u32, 0)))));
+    const off = ck.op2(.shl, .u32, r(w), u(4));
+    const src = ck.op2(.iadd, .u32, r(ck.param(.u32, 1)), r(off));
+    const dst = ck.op2(.iadd, .u32, r(ck.param(.u32, 2)), r(off));
+    for (0..4) |i| {
+        const word = u(@intCast(i * 4));
+        const v = ck.load(.u32, kir.global(from, 32), r(ck.op2(.iadd, .u32, r(src), word)));
+        ck.store(.u32, kir.global(to, 32), r(ck.op2(.iadd, .u32, r(dst), word)), r(v));
+    }
+    ck.endif();
+    try ck.finish();
+    const cbin = try kir_sm120.compileIn(&ck, d.caps, &T.st, &T.code, .{});
+    var programs = [_]?gpu.Program{ null, try d.load(&cbin) };
+    const x = try d.alloc(4096, .host);
+    defer d.free(x);
+    const words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, x.cpu[0..4096]));
+    const a = &T.dev.adapter;
+    // (the emulated card has one memory: its code and slots still move)
+    a.gpu_only = T.dev.raw.device();
+    try testing.expect(try a.keepNear(&programs, &(programs[1].?)));
+    defer {
+        // (freeing is the raw device's here)
+        d.unload(&programs[1].?);
+    }
+    try testing.expect(programs[1].?.near != 0 and programs[1].?.near != programs[1].?.code.gpu);
+    const copied = a.near.?.code;
+    try testing.expect(programs[1].?.near + cbin.code.len + CODE_TAIL <= copied.va + copied.cpu.len);
+    var want: [1024]u32 = undefined;
+    for ([_]bool{ false, true }) |on| {
+        a.near_on = on;
+        for (words, 0..) |*v, i| v.* = if (i < 16) @as(u32, @intCast(i)) *% 0x9e3779b9 else 0;
+        d.toDevice(x, 0, 4096);
+        // each copies what the one before wrote, 64 bytes on
+        var ds: [40]gpu.Dispatch = undefined;
+        var params: [40][3]u32 = undefined;
+        for (&ds, &params, 0..) |*q, *p, i| {
+            p.* = .{ 4, @intCast(i * 64), @intCast(i * 64 + 64) };
+            q.* = .{ .prog = &programs[1].?, .groups = .{ 1, 1, 1 }, .buffers = &.{ x, x }, .params = p };
+        }
+        try runWait(d, &ds);
+        d.fromDevice(x, 0, 4096);
+        try testing.expectEqual(on, a.sets[a.last_set.?].near);
+        if (!on) @memcpy(&want, words) else try testing.expectEqualSlices(u32, &want, words);
+        try testing.expectEqual(want[3], words[40 * 16 + 3]);
+    }
+}
+
 test "a buffer's raw handle: the device under the adapter's, not the adapter's slot" {
     const d = freshEmu();
     const a = try d.alloc(4096, .host);
@@ -1680,6 +1846,38 @@ fn runCounted(d: gpu.Device, ds: gpu.Dispatch) !emu.Stats {
 
 fn words32(b: gpu.Buffer) []u32 {
     return @alignCast(std.mem.bytesAsSlice(u32, b.cpu[0 .. b.cpu.len & ~@as(usize, 3)]));
+}
+
+test "an opted-in run can submit and profile more than the default dispatch capacity" {
+    try testing.expectEqual(@as(u32, DEFAULT_DISPATCHES), rtx5070(64 << 20).max_run);
+    _ = freshEmu();
+    var caps = emuCaps();
+    caps.max_run = 600;
+    const d = over(&T.dev.adapter, T.dev.raw.device(), null, caps);
+    try testing.expectEqual(@as(u32, 600), d.caps.max_run);
+    var k = newKernel("extended_run", .{ 32, 1, 1 });
+    const output = k.binding();
+    const offset = k.op2(.shl, .u32, r(k.tid(0)), u(2));
+    k.store(.u32, kir.global(output, 32), r(offset), r(k.param(.u32, 0)));
+    try k.finish();
+    const binary = try kir_sm120.compileIn(&k, d.caps, &T.st, &T.code, .{});
+    const program = try d.load(&binary);
+    const buffer = try d.alloc(128, .host);
+    const bindings = [_]gpu.Buffer{buffer};
+    var params: [DEFAULT_DISPATCHES + 1][1]u32 = undefined;
+    var dispatches: [DEFAULT_DISPATCHES + 1]gpu.Dispatch = undefined;
+    for (&dispatches, &params, 0..) |*dispatch, *words, i| {
+        words.* = .{@intCast(i)};
+        dispatch.* = .{ .prog = &program, .groups = .{ 1, 1, 1 }, .buffers = &bindings, .params = words };
+    }
+    try testing.expect(d.profile(true));
+    defer _ = d.profile(false);
+    try runWait(d, &dispatches);
+    d.fromDevice(buffer, 0, 128);
+    for (words32(buffer)) |value| try testing.expectEqual(@as(u32, DEFAULT_DISPATCHES), value);
+    var ends: [DEFAULT_DISPATCHES + 1]u64 = undefined;
+    try testing.expectEqual(ends.len, d.dispatchNs(&ends));
+    try testing.expect(ends[ends.len - 1] > ends[0]);
 }
 
 test "a first kernel: out[i] = b[i] * 2.5 + a[i] + n through the adapter, QMDs and pushbuffer on the emulated RTX" {

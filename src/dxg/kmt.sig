@@ -23,6 +23,7 @@ pub const Nr = enum(u8) {
     create_paging_queue = 0x07,
     reserve_gpu_va = 0x08,
     query_adapter_info = 0x09,
+    query_video_memory_info = 0x0a,
     make_resident = 0x0b,
     map_gpu_va = 0x0c,
     escape = 0x0d,
@@ -242,6 +243,19 @@ pub const DestroyAllocation2 = extern struct {
     flags: u32 = 0,
 };
 
+pub const VideoMemorySegment = enum(u32) { local = 0, non_local = 1 };
+
+pub const QueryVideoMemoryInfo = extern struct {
+    process: u64 = 0,
+    adapter: Handle,
+    segment: VideoMemorySegment,
+    budget: u64 = 0,
+    current_usage: u64 = 0,
+    current_reservation: u64 = 0,
+    available_for_reservation: u64 = 0,
+    physical_adapter_index: u32 = 0,
+};
+
 pub const MakeResident = extern struct {
     paging_queue: Handle,
     count: u32 = 1,
@@ -353,6 +367,8 @@ comptime {
         @offsetOf(MapGpuVa, "protection") != 56 or @offsetOf(MapGpuVa, "va") != 88 or
         @offsetOf(MapGpuVa, "paging_fence") != 96) @compileError("MapGpuVa offsets");
     if (@offsetOf(MakeResident, "paging_fence") != 32) @compileError("MakeResident offsets");
+    if (@sizeOf(QueryVideoMemoryInfo) != 56 or @offsetOf(QueryVideoMemoryInfo, "budget") != 16 or
+        @offsetOf(QueryVideoMemoryInfo, "physical_adapter_index") != 48) @compileError("QueryVideoMemoryInfo layout");
     if (@offsetOf(SubmitCommand, "broadcast_context") != 28 or @offsetOf(SubmitCommand, "priv") != 288 or @offsetOf(SubmitCommand, "priv_size") != 296) @compileError("SubmitCommand offsets");
     if (@offsetOf(CreateAllocation, "info") != 48 or @offsetOf(CreateAllocation, "flags") != 56) @compileError("CreateAllocation offsets");
     if (@offsetOf(AllocationInfo2, "gpu_va") != 40 or @offsetOf(AllocationInfo2, "priority") != 48) @compileError("AllocationInfo2 offsets");
@@ -367,4 +383,5 @@ test "requests are the header's _IOWR numbers" {
     try std.testing.expectEqual(@as(u32, 0xc038_4734), request(.submit_to_hw_queue, SubmitToHwQueue));
     try std.testing.expectEqual(@as(u32, 0xc068_470c), request(.map_gpu_va, MapGpuVa));
     try std.testing.expectEqual(@as(u32, 0xc030_470b), request(.make_resident, MakeResident));
+    try std.testing.expectEqual(@as(u32, 0xc038_470a), request(.query_video_memory_info, QueryVideoMemoryInfo));
 }
