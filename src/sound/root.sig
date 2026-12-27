@@ -1,6 +1,7 @@
-//! Speech with any voice, music, and recordings in another voice, on an NVIDIA
-//! card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT) and Chatterbox's converter
-//! (MIT).
+//! Speech with any voice, music, recordings in another voice, and recordings
+//! taken apart, on an NVIDIA card: VoxCPM2 (Apache-2.0), ACE-Step 1.5 (MIT),
+//! Chatterbox's speech and converter (MIT), Kim's Mel-Band RoFormer (MIT) and
+//! Mini-BS-RoFormer (MIT).
 //!
 //!   speaker   all of it together: files, voices, pieces of a text
 //!   voice     the networks that turn text into latents of sound
@@ -14,11 +15,15 @@
 //!   pth       PyTorch's files, read without running them
 //!   cards     our kernels beside those of src/image_gen
 //!   music/    songs: musician puts planner, painter and stereo together
-//!   voices/   a recording in another voice: converter puts all together
+//!   voices/   a recording in another voice: converter puts all together;
+//!             a text said by a voice, with intensity: speech does
+//!   stems/    a recording's parts, as voice and drums: separator does it all
 const std = @import("std");
 pub const speaker = @import("speaker.sig");
 pub const musician = @import("music/musician.sig");
 pub const converter = @import("voices/converter.sig");
+pub const speech = @import("voices/speech.sig");
+pub const separator = @import("stems/separator.sig");
 pub const words = @import("music/words.sig");
 pub const qwen = @import("music/qwen.sig");
 pub const voice = @import("voice.sig");
@@ -60,4 +65,11 @@ test {
     _ = converter.flow;
     _ = converter.throat;
     _ = @import("voices/hand.sig");
+    _ = speech;
+    _ = speech.teller;
+    _ = speech.letters;
+    _ = speech.impression;
+    _ = separator;
+    _ = separator.waves;
+    _ = separator.former;
 }

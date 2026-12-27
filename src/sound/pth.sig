@@ -36,6 +36,9 @@ pub const Tensor = struct {
     shape: [4]u64 = @splat(1),
     values: u64 = 0,
     bytes: []const u8 = "",
+    /// The last two dimensions lie the other way round: columns first. Only
+    /// `findTurned` gives such a one.
+    turned: bool = false,
 };
 
 const max_tensors = 1024;
@@ -94,6 +97,15 @@ pub const File = struct {
     }
 
     pub fn find(self: *const File, name: []const u8) ?*const Tensor {
+        const t = self.called(name) orelse return null;
+        return if (t.turned) null else t;
+    }
+    /// One whose last two dimensions lie the other way round.
+    pub fn findTurned(self: *const File, name: []const u8) ?*const Tensor {
+        const t = self.called(name) orelse return null;
+        return if (t.turned) t else null;
+    }
+    fn called(self: *const File, name: []const u8) ?*const Tensor {
         for (self.tensors[0..self.count]) |*t| if (std.mem.eql(u8, t.name, name)) return t;
         return null;
     }
@@ -334,12 +346,16 @@ pub const File = struct {
                 const steps = try self.membersOf(v[3]);
                 if (shape.len > 4 or steps.len != shape.len) return error.Refused;
                 var t: Tensor = .{ .kind = v[0].storage.kind, .dims = shape.len, .values = 1 };
+                for (shape, steps) |x, y| if (x != .int or y != .int or x.int < 0) return error.Refused;
+                const last = shape.len -| 1;
+                t.turned = shape.len >= 2 and shape[last].int > 1 and shape[last - 1].int > 1 and
+                    steps[last - 1].int == 1 and steps[last].int == shape[last - 1].int;
                 var i = shape.len;
                 while (i != 0) {
                     i -= 1;
-                    if (shape[i] != .int or steps[i] != .int or shape[i].int < 0) return error.Refused;
                     // Only numbers that lie one after the other.
-                    if (shape[i].int != 1 and steps[i].int != @as(i64, @intCast(t.values))) return error.Refused;
+                    const settled = t.turned and i + 2 >= shape.len;
+                    if (!settled and shape[i].int != 1 and steps[i].int != @as(i64, @intCast(t.values))) return error.Refused;
                     t.shape[i] = @intCast(shape[i].int);
                     t.values = std.math.mul(u64, t.values, t.shape[i]) catch return error.NotTorch;
                     if (t.values > std.math.maxInt(i64)) return error.NotTorch;
@@ -359,7 +375,7 @@ pub const File = struct {
     fn named(self: *File, key: Value, v: Value) Error!void {
         if (v != .tensor) return;
         if (key != .text or key.text.len == 0) return error.Refused;
-        if (self.tensors[v.tensor].name.len != 0 or self.find(key.text) != null) return error.Refused;
+        if (self.tensors[v.tensor].name.len != 0 or self.called(key.text) != null) return error.Refused;
         self.tensors[v.tensor].name = key.text;
     }
 };
@@ -470,6 +486,25 @@ test "pth: a file that is one tensor" {
     try Test.open(z.finish());
     const t = Test.file.find("").?;
     try testing.expect(t.dims == 2 and t.shape[0] == 2 and t.shape[1] == 2 and t.values == 4);
+}
+
+test "pth: a table that lies columns first is only given when it is asked for as such" {
+    var words: [alone.len]u8 = alone.*;
+    const steps = std.mem.indexOf(u8, &words, "K\x02K\x01\x86").?;
+    words[steps + 1] = 1;
+    words[steps + 3] = 2;
+    var z: Zip = .{};
+    z.add("x/data.pkl", &words);
+    z.add("x/data/0", std.mem.asBytes(&[4]f32{ 1, 2, 3, 4.5 }));
+    try Test.open(z.finish());
+    try testing.expect(Test.file.find("") == null);
+    try testing.expect(Test.file.findTurned("").?.values == 4);
+    // Steps that fit neither way.
+    words[steps + 3] = 1;
+    var y: Zip = .{};
+    y.add("x/data.pkl", &words);
+    y.add("x/data/0", std.mem.asBytes(&[4]f32{ 1, 2, 3, 4.5 }));
+    try testing.expectError(error.Refused, Test.open(y.finish()));
 }
 
 test "pth: programs and broken files are refused" {

@@ -7,8 +7,45 @@ const network = @import("model.sig");
 const files = @import("file.sig");
 const sound = @import("../sound_in.sig");
 const mel = @import("mel.sig");
-const Model = network.Model;
+const Words = @import("words.sig").Words;
 const Cancel = network.Cancel;
+
+/// Failed: the card did not do its work.
+pub const Fault = error{ Cancelled, Failed };
+
+/// The network that hears and writes, on the processor or on a card.
+pub const Net = struct {
+    context: *anyopaque,
+    shape: files.Shape,
+    /// As `Model.hear`, `Model.next` and `Model.rewind`.
+    hearing: *const fn (*anyopaque, []const f32, Cancel) Fault!void,
+    writing: *const fn (*anyopaque, []const u32, Cancel) Fault![]f32,
+    back: *const fn (*anyopaque, usize) void,
+
+    pub fn of(comptime T: type, x: *T) Net {
+        const S = struct {
+            fn hear(raw: *anyopaque, samples: []const f32, cancel: Cancel) Fault!void {
+                return @as(*T, @ptrCast(@alignCast(raw))).hear(samples, cancel);
+            }
+            fn next(raw: *anyopaque, tokens: []const u32, cancel: Cancel) Fault![]f32 {
+                return @as(*T, @ptrCast(@alignCast(raw))).next(tokens, cancel);
+            }
+            fn rewind(raw: *anyopaque, position: usize) void {
+                @as(*T, @ptrCast(@alignCast(raw))).rewind(position);
+            }
+        };
+        return .{ .context = x, .shape = x.shape, .hearing = &S.hear, .writing = &S.next, .back = &S.rewind };
+    }
+    fn hear(self: *const Net, samples: []const f32, cancel: Cancel) Fault!void {
+        return self.hearing(self.context, samples, cancel);
+    }
+    fn next(self: *const Net, tokens: []const u32, cancel: Cancel) Fault![]f32 {
+        return self.writing(self.context, tokens, cancel);
+    }
+    fn rewind(self: *const Net, position: usize) void {
+        self.back(self.context, position);
+    }
+};
 
 /// ISO 639-1 where there is one, in the order of the model's tokens.
 pub const languages = [_][]const u8{ "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it", "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si", "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln", "ha", "ba", "jw", "su", "yue" };
@@ -54,6 +91,9 @@ const Marks = struct {
 pub const Options = struct {
     /// Null: heard from the first window that is not silent.
     language: ?usize = null,
+    /// Names and words that will be said, as the user wrote them. The model
+    /// reads them as if they had been said just before each window.
+    hint: []const u8 = "",
 };
 
 pub const Sink = struct {
@@ -73,11 +113,17 @@ pub const Summary = struct {
     /// Windows the model stayed unsure about; their text may be wrong.
     unsure: u32 = 0,
     tokens: u64 = 0,
+    /// The hint was too long; its end was not used.
+    hint_cut: bool = false,
     hear_ns: u64 = 0,
     write_ns: u64 = 0,
 };
 
 const max_hint = 96;
+/// Tokens of the user's hint. With the text before, the mark for it and
+/// those of the start it is no more than half of what the model can hold,
+/// as with the published one.
+const max_names = 120;
 const max_written = 448;
 const temperatures = [_]f32{ 0, 0.4, 0.8 };
 
@@ -101,9 +147,13 @@ const Written = struct {
 
 /// Keep it static.
 pub const Transcriber = struct {
-    model: *Model,
+    model: Net,
     file: *const files.File,
     marks: Marks,
+    words: Words,
+    /// The user's hint.
+    name: [max_names]u32,
+    names: usize,
     /// Tokens never written: marks, notes, brackets.
     barred: [files.max_vocabulary]bool,
     blank: ?u32,
@@ -112,11 +162,13 @@ pub const Transcriber = struct {
     hints: usize,
     now: ?*const fn () u64 = null,
 
-    pub fn init(self: *Transcriber, model: *Model, file: *const files.File) void {
+    pub fn init(self: *Transcriber, model: Net, file: *const files.File) void {
         self.model = model;
         self.file = file;
         self.marks = .of(file.shape.vocabulary);
         self.hints = 0;
+        self.names = 0;
+        self.words.init(file.texts[0..@min(file.text_count, self.marks.end)]);
         self.now = null;
         self.blank = null;
         for (self.barred[0..file.shape.vocabulary], 0..) |*b, i| b.* = i > self.marks.end and i < self.marks.time;
@@ -130,11 +182,12 @@ pub const Transcriber = struct {
         return self.marks.languages != 0;
     }
 
-    pub fn run(self: *Transcriber, in: *sound.Resampler, options: Options, sink: Sink, cancel: Cancel) error{ Cancelled, Sink }!Summary {
+    pub fn run(self: *Transcriber, in: *sound.Resampler, options: Options, sink: Sink, cancel: Cancel) (Fault || error{Sink})!Summary {
         const all = in.source.samples();
         const half = mel.WINDOW / 2;
         var summary: Summary = .{ .language = if (self.multilingual()) options.language else null };
         self.hints = 0;
+        summary.hint_cut = self.expect(options.hint);
         var at: usize = 0;
         while (at < all) {
             try sink.progress(sink.context, ms(at), ms(all));
@@ -163,7 +216,8 @@ pub const Transcriber = struct {
                 var next: Written = .{};
             };
             for (temperatures, 0..) |temperature, i| {
-                try self.write(summary.language, temperature, at, &S.next, cancel);
+                // At last without the user's words too.
+                try self.write(summary.language, temperature, at, i + 1 < temperatures.len, &S.next, cancel);
                 summary.tokens += S.next.n;
                 if (i == 0 or better(&S.next, &S.best)) S.best = S.next;
                 if (S.best.good() or (S.best.silence > 0.6 and !S.best.circling)) break;
@@ -196,31 +250,49 @@ pub const Transcriber = struct {
         return if (self.now) |now| now() else 0;
     }
 
-    fn guess(self: *Transcriber, cancel: Cancel) error{Cancelled}!usize {
+    /// Takes the user's hint; whether its end was left out.
+    fn expect(self: *Transcriber, hint: []const u8) bool {
+        // After a space, as words within a text are.
+        var line: [2048]u8 = undefined;
+        line[0] = ' ';
+        const clean = std.mem.trim(u8, hint, " \t\r\n");
+        var kept = @min(clean.len, line.len - 1);
+        while (kept > 0 and kept < clean.len and clean[kept] & 0xc0 == 0x80) kept -= 1;
+        for (clean[0..kept], line[1..][0..kept]) |c, *to| to.* = if (c < ' ') ' ' else c;
+        const got = self.words.encode(line[0 .. 1 + kept], &self.name);
+        self.names = if (kept == 0) 0 else got.tokens.len;
+        return got.cut or kept < clean.len;
+    }
+
+    fn guess(self: *Transcriber, cancel: Cancel) Fault!usize {
         const scores = try self.model.next(&.{self.marks.start}, cancel);
         self.model.rewind(0);
         return std.mem.findMax(f32, scores[self.marks.language..][0..self.marks.languages]);
     }
 
     /// One window's tokens, marks of time among them.
-    fn write(self: *Transcriber, language: ?usize, temperature: f32, seed: u64, out: *Written, cancel: Cancel) error{Cancelled}!void {
+    fn write(self: *Transcriber, language: ?usize, temperature: f32, seed: u64, named: bool, out: *Written, cancel: Cancel) Fault!void {
         const m = self.marks;
         out.* = .{};
         self.model.rewind(0);
         var random = std.Random.DefaultPrng.init(seed +% @as(u32, @bitCast(temperature)));
-        var head: [max_hint + 2]u32 = undefined;
+        var head: [max_names + max_hint + 2]u32 = undefined;
+        comptime std.debug.assert(head.len <= network.max_step);
         var n: usize = 0;
-        if (self.hints != 0) {
+        const names = if (named) self.names else 0;
+        if (self.hints + names != 0) {
             head[0] = m.earlier;
-            @memcpy(head[1..][0..self.hints], self.hint[0..self.hints]);
-            n = self.hints + 1;
+            @memcpy(head[1..][0..names], self.name[0..names]);
+            @memcpy(head[1 + names ..][0..self.hints], self.hint[0..self.hints]);
+            n = names + self.hints + 1;
         }
         head[n] = m.start;
         var scores = try self.model.next(head[0 .. n + 1], cancel);
         out.silence = chance(scores, m.silence);
         if (self.multilingual()) scores = try self.model.next(&.{ m.language + @as(u32, @intCast(language.?)), m.transcribe }, cancel);
+        const read = n + 1 + @as(usize, if (self.multilingual()) 2 else 0);
         var sum: f64 = 0;
-        const most = @min(max_written, self.model.shape.text_context - self.model.position);
+        const most = @min(max_written, self.model.shape.text_context - read);
         while (true) {
             const pick = self.choose(scores, out.slice(), temperature, random.random());
             sum += pick.log;
@@ -421,6 +493,61 @@ fn whole(raw: []const u8, out: []u8) []const u8 {
         n += piece.len;
     }
     return out[0..n];
+}
+
+test "whisper: a hint is read as earlier words, before what was written" {
+    const t = std.testing;
+    const S = struct {
+        var file: files.File = undefined;
+        var it: Transcriber = undefined;
+        var single: [128][1]u8 = undefined;
+        /// What a network was given first.
+        var first: [300]u32 = undefined;
+        var count: usize = 0;
+        var calls: usize = 0;
+        var scores: [51_864]f32 = undefined;
+        shape: files.Shape,
+        fn hear(_: *@This(), _: []const f32, _: Cancel) Fault!void {}
+        fn rewind(_: *@This(), _: usize) void {
+            calls = 0;
+        }
+        /// Wants a time, then the end.
+        fn next(_: *@This(), tokens: []const u32, _: Cancel) Fault![]f32 {
+            if (calls == 0) {
+                @memcpy(first[0..tokens.len], tokens);
+                count = tokens.len;
+            }
+            calls += 1;
+            @memset(&scores, -20);
+            scores[if (calls == 1) 50_363 else 50_256] = 10;
+            return &scores;
+        }
+    };
+    S.file.shape = .{ .vocabulary = 51_864, .audio_context = 1500, .state = 128, .heads = 2, .audio_layers = 1, .text_context = 448, .text_layers = 1, .mels = 80 };
+    S.file.text_count = 128;
+    @memset(&S.file.texts, "");
+    for (&S.single, S.file.texts[0..128], 0..) |*one, *to, i| {
+        one[0] = @intCast(i);
+        to.* = one;
+    }
+    var net: S = .{ .shape = S.file.shape };
+    S.it.init(.of(S, &net), &S.file);
+    const m = S.it.marks;
+    var out: Written = .{};
+    try t.expect(!S.it.expect(" \n"));
+    try S.it.write(null, 0, 0, true, &out, .{});
+    try t.expectEqualSlices(u32, &.{m.start}, S.first[0..S.count]);
+    try t.expect(!S.it.expect("Ann\nBo "));
+    S.it.remember('z');
+    try S.it.write(null, 0, 0, true, &out, .{});
+    try t.expectEqualSlices(u32, &.{ m.earlier, ' ', 'A', 'n', 'n', ' ', 'B', 'o', 'z', m.start }, S.first[0..S.count]);
+    try S.it.write(null, 0, 0, false, &out, .{});
+    try t.expectEqualSlices(u32, &.{ m.earlier, 'z', m.start }, S.first[0..S.count]);
+    // Too much of it: the end is left out, and there is room for the text.
+    try t.expect(S.it.expect("ab " ** 60));
+    for (0..200) |_| S.it.remember('y');
+    try S.it.write(null, 0, 0, true, &out, .{});
+    try t.expect(S.count <= 224 and S.first[1] == ' ' and S.first[S.count - 2] == 'y');
 }
 
 test "marks, circles and broken text" {

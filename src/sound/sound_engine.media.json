@@ -383,6 +383,245 @@
      "usual": 10
     }
    ]
+  },
+  {
+   "id": "mel-band-roformer-voice",
+   "name": "Mel-Band RoFormer, voice",
+   "license": "MIT",
+   "note": "Takes the voice out of a song or a recording and gives both: the voice, and all the rest.",
+   "tip": "Singing and speech are both voice to it; choirs behind a singer go with the voice.",
+   "path": "C:\\Just-Things\\Projects\\Models\\melband-roformer",
+   "memory_mb": 1000,
+   "tasks": [
+    "separate"
+   ],
+   "max_input_s": 600,
+   "parts": [
+    "vocals",
+    "rest"
+   ],
+   "work_s": 5,
+   "options": [
+    {
+     "id": "overlap",
+     "name": "More overlap",
+     "help": "Every moment is looked at six times instead of twice. Fewer slips, for about three times the time.",
+     "kind": "toggle",
+     "usual": 0,
+     "times": 3
+    }
+   ]
+  },
+  {
+   "id": "mini-bs-roformer-four",
+   "name": "Mini BS-RoFormer, four parts",
+   "license": "MIT",
+   "note": "Takes a song apart into voice, drums, bass and everything else. A small model: for the voice alone the other one is better.",
+   "tip": "Made for songs with drums and bass. What it does not know, such as a piano, goes into the last part.",
+   "path": "C:\\Just-Things\\Projects\\Models\\mini-bs-roformer",
+   "memory_mb": 600,
+   "tasks": [
+    "separate"
+   ],
+   "max_input_s": 600,
+   "parts": [
+    "vocals",
+    "drums",
+    "bass",
+    "other"
+   ],
+   "work_s": 3,
+   "options": [
+    {
+     "id": "overlap",
+     "name": "More overlap",
+     "help": "Every moment is looked at six times instead of twice. Fewer slips, for about three times the time.",
+     "kind": "toggle",
+     "usual": 0,
+     "times": 3
+    }
+   ]
+  },
+  {
+   "id": "chatterbox",
+   "name": "Chatterbox, English",
+   "license": "MIT",
+   "note": "Speaks English with a copied voice or its own, from calm to strong.",
+   "tip": "Ten clear seconds of a voice, without music or other people, work best.",
+   "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
+   "memory_mb": 2600,
+   "tasks": [
+    "speech"
+   ],
+   "max_text": 4000,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "clone": true,
+   "max_input_s": 30,
+   "max_cast": 4,
+   "voices": [
+    {
+     "id": "own",
+     "name": "The model's own",
+     "language": "en",
+     "about": "made by its makers"
+    }
+   ],
+   "options": [
+    {
+     "id": "intensity",
+     "name": "Intensity",
+     "help": "0 is flat, 0.5 as in talk, 1 and more is strong and quicker. Strong speech slips more often; less guidance slows it down again.",
+     "kind": "number",
+     "min": 0,
+     "max": 2,
+     "step": 0.05,
+     "usual": 0.5
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance by the text",
+     "help": "High keeps closer to the text and is slower to speak. 0 is twice as fast. Take 0 when a copied voice speaks another language than in its recording, so that its accent does not come along.",
+     "kind": "number",
+     "min": 0,
+     "max": 5,
+     "step": 0.05,
+     "usual": 0.5
+    },
+    {
+     "id": "temperature",
+     "name": "Variation",
+     "help": "Low is even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.05,
+     "usual": 0.8
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the finished sound: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 0.5,
+     "usual": 0
+    },
+    {
+     "id": "longest",
+     "name": "Longest recording in seconds",
+     "help": "0: as long as the text needs. The end is cut off otherwise, and the result says so.",
+     "kind": "number",
+     "min": 0,
+     "max": 600,
+     "step": 5,
+     "usual": 0
+    }
+   ]
+  },
+  {
+   "id": "chatterbox-multilingual",
+   "name": "Chatterbox, 23 languages",
+   "license": "MIT",
+   "note": "Speaks 23 languages, Hebrew among them, with a copied voice or its own, from calm to strong.",
+   "tip": "Choose the language of the text. Hebrew is read better with vowel signs, and Japanese needs kana in place of Chinese characters. Ten clear seconds of a voice, without music or other people, work best.",
+   "path": "C:\\Just-Things\\Projects\\Models\\chatterbox",
+   "memory_mb": 2600,
+   "tasks": [
+    "speech"
+   ],
+   "max_text": 4000,
+   "min_speed": 0.5,
+   "max_speed": 2,
+   "clone": true,
+   "max_input_s": 30,
+   "max_cast": 4,
+   "voices": [
+    {
+     "id": "own",
+     "name": "The model's own",
+     "language": "en",
+     "about": "made by its makers"
+    }
+   ],
+   "languages": [
+    "ar",
+    "da",
+    "de",
+    "el",
+    "en",
+    "es",
+    "fi",
+    "fr",
+    "he",
+    "hi",
+    "it",
+    "ja",
+    "ko",
+    "ms",
+    "nl",
+    "no",
+    "pl",
+    "pt",
+    "ru",
+    "sv",
+    "sw",
+    "tr",
+    "zh"
+   ],
+   "options": [
+    {
+     "id": "intensity",
+     "name": "Intensity",
+     "help": "0 is flat, 0.5 as in talk, 1 and more is strong and quicker. Strong speech slips more often; less guidance slows it down again.",
+     "kind": "number",
+     "min": 0,
+     "max": 2,
+     "step": 0.05,
+     "usual": 0.5
+    },
+    {
+     "id": "guidance",
+     "name": "Guidance by the text",
+     "help": "High keeps closer to the text and is slower to speak. 0 is twice as fast. Take 0 when a copied voice speaks another language than in its recording, so that its accent does not come along.",
+     "kind": "number",
+     "min": 0,
+     "max": 5,
+     "step": 0.05,
+     "usual": 0.5
+    },
+    {
+     "id": "temperature",
+     "name": "Variation",
+     "help": "Low is even, high is livelier and slips more often.",
+     "kind": "number",
+     "min": 0,
+     "max": 1.5,
+     "step": 0.05,
+     "usual": 0.8
+    },
+    {
+     "id": "pitch",
+     "name": "Pitch in half tones",
+     "help": "Moves the finished sound: 12 is an octave higher. Far moves sound made.",
+     "kind": "number",
+     "min": -12,
+     "max": 12,
+     "step": 0.5,
+     "usual": 0
+    },
+    {
+     "id": "longest",
+     "name": "Longest recording in seconds",
+     "help": "0: as long as the text needs. The end is cut off otherwise, and the result says so.",
+     "kind": "number",
+     "min": 0,
+     "max": 600,
+     "step": 5,
+     "usual": 0
+    }
+   ]
   }
  ]
 }

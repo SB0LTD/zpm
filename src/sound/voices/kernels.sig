@@ -1,4 +1,5 @@
-//! What changing a voice needs of the card beside the kernels of src/sound
+//! What changing a voice and taking a recording apart (../stems) need of the
+//! card beside the kernels of src/sound
 //! and src/image_gen: curves, convolutions along time laid out as products,
 //! heads of 64 lanes, attention that knows distances. In Sig; the same source
 //! runs on the processor for the tests.
@@ -71,12 +72,15 @@ pub const Curve = enum(u32) {
     /// With the true normal distribution, not the tanh one.
     gelu,
     silu,
+    tanh,
 };
 pub inline fn bent(curve: u32, x: f32, slope: f32) f32 {
     if (curve == @intFromEnum(Curve.relu)) return @max(x, 0);
     if (curve == @intFromEnum(Curve.leaky)) return if (x < 0) x * slope else x;
     if (curve == @intFromEnum(Curve.elu)) return if (x < 0) exp(x) - 1 else x;
     if (curve == @intFromEnum(Curve.silu)) return x / (1 + exp(-x));
+    // (beyond 20 it is 1 in 32 bits)
+    if (curve == @intFromEnum(Curve.tanh)) return 1 - 2 / (exp(2 * @max(-20, @min(x, 20))) + 1);
     if (curve == @intFromEnum(Curve.mish)) {
         // x tanh(ln(1 + e)), and tanh(ln u) = (uu - 1) / (uu + 1)
         const e = exp(@min(x, 20));
@@ -222,9 +226,85 @@ pub const list = struct {
         const row = @as(u64, i / both);
         at(f32, a.p[2])[i] = if (c < a.n[0]) at(f32, a.p[0])[row * a.n[0] + c] else at(f32, a.p[1])[row * a.n[1] + c - a.n[0]];
     }
+
+    // For taking a recording apart: many short rows of tokens at once,
+    // x[line][token][channel], where each line looks only at itself.
+
+    /// As `part`, for many lines: out[line * heads + head][token][wide].
+    /// p: x (f32), turns (0: none), out.
+    /// n: lanes, heads, tokens, kind of out, first lane, length of a row,
+    ///    1: a lane turns with its neighbour, not with the one half a head
+    ///    further. f0: factor.
+    pub fn heads(i: u32, a: Args) void {
+        const lanes = a.n[0];
+        const half = lanes / 2;
+        const lane = i % wide;
+        if (lane >= lanes) return store(a.n[3], a.p[2], i, 0);
+        const token = i / wide % a.n[2];
+        const own = i / wide / a.n[2];
+        const row = @as(u64, own / a.n[1]) * a.n[2] + token;
+        const x = at(f32, a.p[0] + 4 * (row * a.n[5] + a.n[4] + own % a.n[1] * lanes));
+        var y = x[lane];
+        if (a.p[1] != 0) {
+            const near = a.n[6] == 1;
+            const second = if (near) lane % 2 == 1 else lane >= half;
+            const turn = at(f32, a.p[1] + 8 * (@as(u64, token) * half + (if (near) lane / 2 else lane % half)));
+            const other = x[if (near) lane ^ 1 else (lane + half) % lanes];
+            y = if (second) y * turn[0] + other * turn[1] else y * turn[0] - other * turn[1];
+        }
+        store(a.n[3], a.p[2], i, y * a.f[0]);
+    }
+    /// And back: out[line][token][head * lanes + lane] of
+    /// x[token][line * heads + head][wide], each head times
+    /// 1 / (1 + e^-gate). p: x (f32), rows with the gates (0: none), out.
+    /// n: lanes, heads, tokens, lines, kind of out, first gate, length of a
+    ///    row with gates.
+    pub fn merged(i: u32, a: Args) void {
+        const all = a.n[0] * a.n[1];
+        const c = i % all;
+        const row = i / all;
+        const head = c / a.n[0];
+        const from = @as(u64, row % a.n[2]) * a.n[3] * a.n[1] + row / a.n[2] * a.n[1] + head;
+        var y = at(f32, a.p[0])[from * wide + c % a.n[0]];
+        if (a.p[1] != 0) y *= 1 / (1 + exp(-at(f32, a.p[1])[@as(u64, row) * a.n[6] + a.n[5] + head]));
+        store(a.n[4], a.p[2], i, y);
+    }
+    /// out[b][a][channel] = x[a][b][channel]. p: x, out (f32).
+    /// n: channels, how many a, how many b.
+    pub fn swapped(i: u32, a: Args) void {
+        const c = i % a.n[0];
+        const first = i / a.n[0] % a.n[1];
+        const second = i / a.n[0] / a.n[1];
+        at(f32, a.p[1])[i] = at(f32, a.p[0])[(@as(u64, first) * a.n[2] + second) * a.n[0] + c];
+    }
+    /// Two halves of a row to one: u / (1 + e^-v), or with n[2] = 1
+    /// gelu(u) * v. p: x[row][2 * width] (f32), out.
+    /// n: width, kind of out, which.
+    pub fn joined(i: u32, a: Args) void {
+        const c = i % a.n[0];
+        const x = at(f32, a.p[0] + 8 * @as(u64, i / a.n[0]) * a.n[0]);
+        const u = x[c];
+        const v = x[a.n[0] + c];
+        store(a.n[1], a.p[1], i, if (a.n[2] == 1) bent(@intFromEnum(Curve.gelu), u, 0) * v else u / (1 + exp(-v)));
+    }
+    /// Rows with room behind them: out[line][token][channel] = x[line][token]
+    /// for the first ones, corner[token - tokens][line - lines] where both
+    /// are past the end, else 0. p: x, corner, out (f32).
+    /// n: channels, lines, tokens, how many more of both.
+    pub fn placed(i: u32, a: Args) void {
+        const c = i % a.n[0];
+        const token = i / a.n[0] % (a.n[2] + a.n[3]);
+        const line = i / a.n[0] / (a.n[2] + a.n[3]);
+        at(f32, a.p[2])[i] = if (token < a.n[2] and line < a.n[1])
+            at(f32, a.p[0])[(@as(u64, line) * a.n[2] + token) * a.n[0] + c]
+        else if (token >= a.n[2] and line >= a.n[1])
+            at(f32, a.p[1])[((token - a.n[2]) * a.n[3] + line - a.n[1]) * a.n[0] + c]
+        else
+            0;
+    }
 };
 
-pub const Kernel = enum { bend, unfold, part, gather, far, columns, memory, dim, beside };
+pub const Kernel = enum { bend, unfold, part, gather, far, columns, memory, dim, beside, heads, merged, swapped, joined, placed };
 
 fn Entry(comptime k: Kernel) type {
     return struct {

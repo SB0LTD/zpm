@@ -218,6 +218,7 @@ const Tell = struct {
                 return engine.say(.{ .loading = .{ .fraction = @as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(@max(1, total))) } });
             },
             .listen => "listening",
+            .tell => "speaking",
             .paint => "making",
             .speak => "making sound",
         };

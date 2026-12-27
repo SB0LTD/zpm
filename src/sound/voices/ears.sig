@@ -1,4 +1,4 @@
-//! Sound to rows of loudness by pitch, on this processor: the three pictures
+//! Sound to rows of loudness by pitch, on this processor: the pictures
 //! of a sound that the networks were trained with, and the short transforms
 //! at the end of the vocoder.
 //!
@@ -170,6 +170,53 @@ pub fn painterRows(pool: *Pool, x: []const f32, out: []f32) void {
         }
     };
     pool.each(x.len / hop, &Job{ .x = x, .out = out });
+}
+
+// ── For the impression: 40 pitches, 100 rows a second, of 16 kHz ────────────
+
+pub const impression_pitches = 40;
+var impression_filters: [impression_pitches * (listener_size / 2 + 1)]f32 = undefined;
+var impression_ready = false;
+fn makeImpression() void {
+    if (impression_ready) return;
+    const n = listener_size / 2 + 1;
+    const top = slaney(8000);
+    var edges: [impression_pitches + 2]f64 = undefined;
+    for (&edges, 0..) |*e, i| e.* = slaneyHz(top * @as(f64, @floatFromInt(i)) / (impression_pitches + 1));
+    for (0..impression_pitches) |m| for (0..n) |k| {
+        const hz = @as(f64, @floatFromInt(k)) * 16_000 / listener_size;
+        const up = (hz - edges[m]) / (edges[m + 1] - edges[m]);
+        const down = (edges[m + 2] - hz) / (edges[m + 2] - edges[m + 1]);
+        impression_filters[m * n + k] = @floatCast(@max(0, @min(up, down)) * 2 / (edges[m + 2] - edges[m]));
+    };
+    impression_ready = true;
+}
+pub fn impressionCount(samples: usize) usize {
+    return samples / listener_hop + 1;
+}
+/// x at 16 kHz to rows of the power of each pitch, as it is.
+pub fn impressionRows(pool: *Pool, x: []const f32, out: []f32) void {
+    const F = Fourier(listener_size);
+    F.init();
+    makeImpression();
+    std.debug.assert(out.len == impressionCount(x.len) * impression_pitches);
+    const Job = struct {
+        x: []const f32,
+        out: []f32,
+        pub fn run(j: *const @This(), row: usize) void {
+            var y: [listener_size]f32 = undefined;
+            const from = @as(i64, @intCast(row * listener_hop)) - listener_size / 2;
+            for (&y, F.hann, 0..) |*v, w, i| v.* = w * j.x[folded(from + @as(i64, @intCast(i)), j.x.len)];
+            var p: [listener_size / 2 + 1]f32 = undefined;
+            F.power(&y, &p);
+            for (j.out[row * impression_pitches ..][0..impression_pitches], 0..) |*o, m| {
+                var sum: f32 = 0;
+                for (p, impression_filters[m * p.len ..][0..p.len]) |a, b| sum += a * b;
+                o.* = sum;
+            }
+        }
+    };
+    pool.each(impressionCount(x.len), &Job{ .x = x, .out = out });
 }
 
 // ── For the likeness: Kaldi's 80 pitches, 100 rows a second, of 16 kHz ──────

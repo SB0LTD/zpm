@@ -1,14 +1,19 @@
-//! Speech to text and text to speech on the CPU, as a child process: the
-//! protocol of src/core/media_protocol.sig on standard input and output, logs
-//! on standard error.
+//! Speech to text, on an NVIDIA card where there is one, and text to speech
+//! on the CPU, as a child process: the protocol of src/core/media_protocol.sig
+//! on standard input and output, logs on standard error.
 //!
-//!   speech_engine [--manifest FILE] [--models FOLDER] [--threads N]
+//!   speech_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]
 //!
 //! What it offers stands in its manifest, "speech_engine.media.json" beside
 //! the program. A model that transcribes has a Whisper file in whisper.cpp's
 //! format as its `path`; a model that speaks a folder with talker.sb0m,
 //! codec.sb0m and tokenizer.gguf of Qwen3-TTS. A path that is not absolute is
 //! below --models. One model is in memory at a time.
+//!
+//! Speech is written down on the first card, or on the one that --card says,
+//! counted from 0. Without a card that can do it or with too little free
+//! memory there, the processor does it, as it always does with --processor;
+//! then no card is even opened. `ready` says where the model is.
 //!
 //! At most half of the processors work, and at most 16; the default is 8.
 const std = @import("std");
@@ -18,11 +23,14 @@ const stdio = @import("engine_stdio");
 const wav = @import("wav");
 const stt = @import("speech_to_text");
 const tts = @import("qwen_speech");
+const whisper = @import("whisper_card");
 const Pool = @import("task_pool").Pool;
 
 const most_threads = 16;
 /// Bytes of text one run reads aloud.
 const max_prompt = 64 << 10;
+/// Memory of the card that is left to others.
+const spare = 512 << 20;
 
 var host: stdio.Host = undefined;
 var io: std.Io = undefined;
@@ -81,6 +89,8 @@ const Job = struct {
     leaving: bool = false,
     broken: bool = false,
     told_ns: u64 = 0,
+    /// Words of this run went out.
+    told_words: bool = false,
 
     fn stop(raw: ?*anyopaque) bool {
         const job: *Job = @ptrCast(@alignCast(raw.?));
@@ -155,7 +165,19 @@ const Loaded = struct {
     maps: [3]Map = undefined,
     map_count: usize = 0,
     memory: ?[]align(4096) u8 = null,
+    /// Bytes the model has, wherever it is.
+    bytes: u64 = 0,
+    load_ms: u64 = 0,
+    /// The card is open; the network is on it.
+    card: bool = false,
+    on_card: bool = false,
 
+    fn dropCard(self: *Loaded) void {
+        if (self.on_card) Static.net.close();
+        self.on_card = false;
+        if (self.card) Static.card.close();
+        self.card = false;
+    }
     fn map(self: *Loaded, path: []const u8) ![]const u8 {
         self.maps[self.map_count] = mapFile(path) catch |err| {
             std.debug.print("speech_engine: {s}: {t}\n", .{ path, err });
@@ -166,6 +188,7 @@ const Loaded = struct {
     }
     fn drop(self: *Loaded) void {
         self.which = null;
+        self.dropCard();
         if (self.memory) |m| System.give(m);
         self.memory = null;
         for (self.maps[0..self.map_count]) |*m| m.destroy(io);
@@ -181,7 +204,9 @@ const Static = struct {
     var manifest_words: [64 << 10]u8 = undefined;
     var path: [4096]u8 = undefined;
     var file: stt.File = undefined;
-    var whisper: stt.Model = undefined;
+    var model: stt.Model = undefined;
+    var card: whisper.gen.device.Card = .{};
+    var net: whisper.Network = undefined;
     var transcriber: stt.Transcriber = undefined;
     var resampler: stt.sound.Resampler = undefined;
     var speaker: tts.Speaker = undefined;
@@ -190,15 +215,63 @@ const Static = struct {
 };
 var models_folder: []const u8 = "";
 var loaded: Loaded = .{};
+var card_number: u8 = 0;
+/// By the user's word, or because the card failed.
+var on_processor = false;
+/// Why the processor does what a card could do, for the user.
+var why: []const u8 = "";
 
 fn told(_: *anyopaque, fraction: f32) void {
     // The app being gone shows at the next line that matters.
     say(.{ .loading = .{ .fraction = fraction } }) catch {};
 }
 
-fn load(which: usize) !void {
+/// Whisper on the card. False: it is for the processor to do.
+fn onCard(job: *Job) !bool {
+    if (on_processor) return false;
+    const card = &Static.card;
+    card.openOne(card_number) catch |err| {
+        // Without a card nothing is wrong.
+        if (err == error.Card or err == error.OutOfMemory) {
+            trouble(err);
+            why = "The graphics card can not be used right now, so the processor writes this down. That takes longer.";
+        } else std.debug.print("speech_engine: no card: {t}\n", .{err});
+        return false;
+    };
+    loaded.card = true;
+    errdefer loaded.dropCard();
+    const need = try Static.net.need(&Static.file, &pool, true);
+    const free = if (card.memory()) |m| m.free else |_| 0;
+    std.debug.print("speech_engine: {s}, {d} MB free, {d} MB needed\n", .{ card.name, free >> 20, need >> 20 });
+    if (need + spare > free) {
+        loaded.dropCard();
+        why = "The graphics card has too little free memory for this, so the processor writes it down. That takes longer.";
+        return false;
+    }
+    var nothing: u8 = 0;
+    Static.net.open(&Static.file, &pool, card, &.{}, .{ .context = &nothing, .say = &told }, .{ .context = job, .requested = &Job.stop }) catch |err| switch (err) {
+        error.Card, error.OutOfMemory => {
+            trouble(err);
+            loaded.dropCard();
+            why = "The graphics card can not be used right now, so the processor writes this down. That takes longer.";
+            return false;
+        },
+        else => return err,
+    };
+    loaded.on_card = true;
+    loaded.bytes = need;
+    return true;
+}
+/// What the card said, for the log.
+fn trouble(err: anyerror) void {
+    var room: [1400]u8 = undefined;
+    std.debug.print("speech_engine: the card: {t}: {s}\n", .{ err, Static.card.trouble(&room) });
+}
+
+fn load(job: *Job, which: usize) !void {
     if (loaded.which == which) return;
     loaded.drop();
+    why = "";
     errdefer loaded.drop();
     const from = now();
     const m = &Static.manifest.models.items[which];
@@ -206,10 +279,15 @@ fn load(which: usize) !void {
     const path = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else try std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path });
     if (m.can(.transcribe)) {
         try Static.file.open(try loaded.map(path));
-        loaded.memory = try System.take(try Static.whisper.bytesNeeded(&Static.file));
-        var nothing: u8 = 0;
-        try Static.whisper.init(&Static.file, loaded.memory.?, &pool, .{ .context = &nothing, .say = &told });
-        Static.transcriber.init(&Static.whisper, &Static.file);
+        if (try onCard(job)) {
+            Static.transcriber.init(.of(whisper.Network, &Static.net), &Static.file);
+        } else {
+            loaded.bytes = try Static.model.bytesNeeded(&Static.file);
+            loaded.memory = try System.take(@intCast(loaded.bytes));
+            var nothing: u8 = 0;
+            try Static.model.init(&Static.file, loaded.memory.?, &pool, .{ .context = &nothing, .say = &told });
+            Static.transcriber.init(.of(stt.Model, &Static.model), &Static.file);
+        }
     } else {
         var name: [4200]u8 = undefined;
         const need = try Static.speaker.open(.{
@@ -218,11 +296,17 @@ fn load(which: usize) !void {
             .tokenizer = try loaded.map(try std.fmt.bufPrint(&name, "{s}\\tokenizer.gguf", .{path})),
         });
         loaded.memory = try System.take(need);
+        loaded.bytes = need;
         try say(.{ .loading = .{ .fraction = 0.5 } });
         try Static.speaker.init(loaded.memory.?, &pool);
     }
     loaded.which = which;
-    try say(.{ .ready = .{ .model = m.id, .load_ms = (now() - from) / std.time.ns_per_ms } });
+    var room: [32]u8 = undefined;
+    var facts: @FieldType(media.Event.Ready, "facts") = .{};
+    facts.add(.{ .name = "Runs on", .value = if (loaded.on_card) Static.card.name else "the processor" }) catch unreachable;
+    facts.add(.{ .name = "Memory set aside", .value = try std.fmt.bufPrint(&room, "{d:.1} GB", .{@as(f64, @floatFromInt(loaded.bytes)) / (1 << 30)}) }) catch unreachable;
+    try say(.{ .ready = .{ .model = m.id, .load_ms = (now() - from) / std.time.ns_per_ms, .facts = facts } });
+    if (why.len != 0) try say(.{ .note = .{ .id = job.run.id, .text = why } });
 }
 
 // ── Runs ────────────────────────────────────────────────────────────────────
@@ -249,6 +333,8 @@ fn work(job: *Job) !void {
     switch (r.task) {
         .transcribe => {
             if (r.speakers) return job.refuse(.unsupported_option, "This model does not tell speakers apart.");
+            if (r.hint.len != 0 and m.max_hint == 0) return job.refuse(.unsupported_option, "This model takes no hint.");
+            if ((std.unicode.utf8CountCodepoints(r.hint) catch r.hint.len) > m.max_hint) return job.refuse(.input_too_large, "The hint is too long for this model.");
             if (r.source.len == 0) return job.refuse(.input_invalid, "There is no recording to read.");
             var map = mapFile(r.source) catch return job.refuse(.input_invalid, "The recording can not be opened.");
             defer map.destroy(io);
@@ -258,7 +344,17 @@ fn work(job: *Job) !void {
                 else => "The recording is not a WAV file.",
             });
             try ready(job, which);
-            try transcribe(job, m, source);
+            transcribe(job, m, source) catch |err| {
+                if (err != error.Failed) return err;
+                // Not again on this card; what was not told yet is made anew.
+                trouble(Static.net.why orelse err);
+                on_processor = true;
+                loaded.drop();
+                if (job.told_words) return job.refuse(.device_unavailable, "The graphics card stopped in the middle. Start again: the processor does it then.");
+                try ready(job, which);
+                try say(.{ .note = .{ .id = r.id, .text = "The graphics card stopped, so the processor writes this down. That takes longer." } });
+                try transcribe(job, m, source);
+            };
         },
         .speech => {
             if (r.voice_file.len != 0 or r.voice_text.len != 0) return job.refuse(.unsupported_option, "This engine does not copy voices.");
@@ -293,11 +389,11 @@ fn offers(m: *const media.Model, language: []const u8) bool {
     return m.languages.n == 0;
 }
 
-fn ready(job: *const Job, which: usize) !void {
-    load(which) catch |err| {
+fn ready(job: *Job, which: usize) !void {
+    load(job, which) catch |err| {
         std.debug.print("speech_engine: {t}\n", .{err});
         return switch (err) {
-            error.HostWrite => err,
+            error.HostWrite, error.Cancelled => err,
             error.Missing => job.refuse(.model_missing, "Files of the model are missing."),
             error.OutOfMemory => job.refuse(.out_of_memory, "There is not enough memory for this model."),
             else => job.refuse(.model_invalid, "The model's files are damaged or of another kind."),
@@ -308,6 +404,7 @@ fn ready(job: *const Job, which: usize) !void {
 const Writer = struct {
     fn phrase(raw: *anyopaque, from_ms: u64, to_ms: u64, text: []const u8) error{Sink}!void {
         const job: *Job = @ptrCast(@alignCast(raw));
+        job.told_words = true;
         say(.{ .text = .{ .id = job.run.id, .from_ms = from_ms, .to_ms = to_ms, .text = text } }) catch return error.Sink;
     }
     fn progress(raw: *anyopaque, done: u64, all: u64) error{Sink}!void {
@@ -323,7 +420,8 @@ fn transcribe(job: *Job, m: *const media.Model, source: stt.sound.Source) !void 
     const language = stt.transcribe.languageOf(code);
     if (code.len != 0 and language == null) return job.refuse(.unsupported_option, "This model does not know this language.");
     if (!Static.transcriber.multilingual() and language != null and language != stt.transcribe.languageOf("en")) return job.refuse(.unsupported_option, "This model knows English only.");
-    const s = try Static.transcriber.run(&Static.resampler, .{ .language = language }, .{ .context = job, .phrase = &Writer.phrase, .progress = &Writer.progress }, .{ .context = job, .requested = &Job.stop });
+    const s = try Static.transcriber.run(&Static.resampler, .{ .language = language, .hint = job.run.hint }, .{ .context = job, .phrase = &Writer.phrase, .progress = &Writer.progress }, .{ .context = job, .requested = &Job.stop });
+    if (s.hint_cut) try say(.{ .note = .{ .id = job.run.id, .text = "The hint is longer than the model can keep in mind: its end was not used." } });
     if (s.unsure != 0) {
         var text: [160]u8 = undefined;
         try say(.{ .note = .{ .id = job.run.id, .text = try std.fmt.bufPrint(&text, "The model was unsure about {d} of {d} parts of the recording; words may be wrong or missing there.", .{ s.unsure, s.windows }) } });
@@ -437,7 +535,7 @@ fn besideProgram(out: []u8) ![]const u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("speech_engine [--manifest FILE] [--models FOLDER] [--threads N]\n", .{});
+    std.debug.print("speech_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]\n", .{});
     return 2;
 }
 
@@ -449,7 +547,11 @@ pub fn main(init: std.process.Init) !u8 {
     var arguments = process.Argv_Iterator.init(init.minimal.args.vector, &Static.argv);
     _ = try arguments.next();
     while (try arguments.next()) |raw| {
-        const name = std.meta.stringToEnum(enum { @"--manifest", @"--models", @"--threads" }, raw) orelse return usage();
+        const name = std.meta.stringToEnum(enum { @"--manifest", @"--models", @"--threads", @"--card", @"--processor" }, raw) orelse return usage();
+        if (name == .@"--processor") {
+            on_processor = true;
+            continue;
+        }
         const value = try arguments.next() orelse return usage();
         if (value.len > Static.models.len) return usage();
         switch (name) {
@@ -461,6 +563,8 @@ pub fn main(init: std.process.Init) !u8 {
                 @memcpy(Static.models[0..value.len], value);
                 models_folder = Static.models[0..value.len];
             },
+            .@"--processor" => unreachable,
+            .@"--card" => card_number = std.fmt.parseInt(u8, value, 10) catch return usage(),
             .@"--threads" => threads = std.fmt.parseInt(usize, value, 10) catch return usage(),
         }
     }

@@ -1,15 +1,16 @@
-//! Speech with described and copied voices, dialogue and changed words, music
-//! (sound_engine_music.sig) and recordings in another voice
-//! (sound_engine_voices.sig), on an NVIDIA card, as a child process: the protocol of
-//! src/core/media_protocol.sig on standard input and output, logs on
-//! standard error.
+//! Speech with described and copied voices, dialogue and changed words, speech
+//! with intensity (sound_engine_teller.sig), music
+//! (sound_engine_music.sig), recordings in another voice
+//! (sound_engine_voices.sig) and taken apart (sound_engine_stems.sig), on an
+//! NVIDIA card, as a child process: the protocol of src/core/
+//! media_protocol.sig on standard input and output, logs on standard error.
 //!
 //!   sound_engine [--manifest FILE] [--models FOLDER] [--threads N] [--card N] [--processor]
 //!
 //! What it offers stands in its manifest, "sound_engine.media.json" beside
 //! the program. The `path` of a model is a folder with model.safetensors,
 //! audiovae.pth, tokenizer.json and config.json of VoxCPM2, or for music the
-//! folder that sound_engine_music.sig or sound_engine_voices.sig describes. What stands about
+//! folder that the file of its part here describes. What stands about
 //! a voice there is the description that the model gets. LoRA files lie in
 //! the folder "loras" of the model. A path that is not absolute is below
 //! --models.
@@ -24,6 +25,8 @@ const wav = @import("wav");
 const sound = @import("sound_gen");
 const music = @import("sound_engine_music.sig");
 const voices = @import("sound_engine_voices.sig");
+const stems = @import("sound_engine_stems.sig");
+const teller = @import("sound_engine_teller.sig");
 const Pool = @import("task_pool").Pool;
 
 pub const gen = sound.gen;
@@ -35,7 +38,7 @@ const rate = talk.rate;
 const frame_values = sound.voice.frame_values;
 const max_loras = sound.lora.max_files;
 /// Bytes of text one run speaks.
-const max_prompt = 64 << 10;
+pub const max_prompt = 64 << 10;
 /// Seconds of a recording whose words are changed.
 const max_edit = 30;
 /// Frames of a voice's own first piece that lead the next ones.
@@ -158,6 +161,10 @@ pub const Loaded = struct {
     speaker: bool = false,
     /// The converter of sound_engine_voices.sig.
     voices: bool = false,
+    /// The separator of sound_engine_stems.sig.
+    stems: bool = false,
+    /// The speech of sound_engine_teller.sig.
+    teller: bool = false,
 
     pub fn drop(self: *Loaded) void {
         self.which = null;
@@ -165,6 +172,10 @@ pub const Loaded = struct {
         self.speaker = false;
         if (self.voices) voices.close();
         self.voices = false;
+        if (self.stems) stems.close();
+        self.stems = false;
+        if (self.teller) teller.close();
+        self.teller = false;
         if (self.card) Static.card.close();
         self.card = false;
         if (self.memory) |m| System.give(m);
@@ -421,6 +432,10 @@ pub const Options = struct {
     shift: ?f64 = null,
     // Changed voices.
     match: ?bool = null,
+    // Recordings taken apart.
+    overlap: ?bool = null,
+    // Speech with intensity.
+    intensity: ?f64 = null,
 };
 const Copy = enum { automatic, exactly, colour, instructed };
 const copies = [_]struct { []const u8, Copy }{ .{ "Automatic", .automatic }, .{ "Exactly, with its words", .exactly }, .{ "Only the sound of the voice", .colour }, .{ "By instruction", .instructed } };
@@ -471,7 +486,7 @@ fn known(m: *const media.Model, object: []const u8) bool {
     return true;
 }
 /// Times as high for so many half tones.
-fn higher(half_tones: f64) f64 {
+pub fn higher(half_tones: f64) f64 {
     return std.math.pow(f64, 2, half_tones / 12);
 }
 fn wish(seed: u64) talk.Wish {
@@ -526,6 +541,8 @@ fn work(job: *Job) !void {
     try readOptions(job, m);
     if (r.task == .music) return music.work(job, which);
     if (r.task == .convert) return voices.work(job, which);
+    if (r.task == .separate) return stems.work(job, which);
+    if (teller.isOne(m)) return teller.work(job, which);
     if (r.load_only) return ready(job, which);
     if (r.count > 1) return job.refuse(.unsupported_option, "One result a run.");
     if (r.language.len != 0) return job.refuse(.unsupported_option, "This model finds the language in the text by itself.");
@@ -812,17 +829,27 @@ pub const Output = struct {
     open: bool,
     at: u64,
     name: []const u8,
+    /// Which of several results it is: "vocals".
+    part: []const u8 = "",
+    /// Holds `name`: an output stays where it was begun.
+    path: [2048]u8 = undefined,
 
-    var path: [2048]u8 = undefined;
     var pcm: [16 << 10]i16 = undefined;
 
     pub fn begin(self: *Output, job: *const Job, name: []const u8) !void {
-        const full = std.fmt.bufPrint(&path, "{s}\\{s}.wav", .{ job.run.out, name }) catch return job.refuse(.internal, "The folder's name is too long.");
+        const full = std.fmt.bufPrint(&self.path, "{s}\\{s}.wav", .{ job.run.out, name }) catch return job.refuse(.internal, "The folder's name is too long.");
         const file = std.Io.Dir.cwd().createFile(io, full, .{ .exclusive = true }) catch |err| {
             std.debug.print("sound_engine: {s}: {t}\n", .{ full, err });
             return job.refuse(.internal, "The recording can not be written.");
         };
-        self.* = .{ .job = job, .file = file, .open = true, .at = wav.HEADER_BYTES, .name = full };
+        self.job = job;
+        self.channels = 1;
+        self.rate = rate;
+        self.file = file;
+        self.at = wav.HEADER_BYTES;
+        self.name = full;
+        self.part = "";
+        self.open = true;
     }
     /// Still open here means refused or stopped: nothing half made stays.
     pub fn leave(self: *Output) void {
@@ -840,7 +867,7 @@ pub const Output = struct {
             done += k;
         }
     }
-    fn silence(self: *Output, samples: usize) !void {
+    pub fn silence(self: *Output, samples: usize) !void {
         var left = samples;
         while (left != 0) {
             const k = @min(pcm.len, left);
@@ -864,7 +891,7 @@ pub const Output = struct {
         self.file.writePositionalAll(io, &header, 0) catch return self.job.refuse(.no_space, "The recording can not be written.");
         self.file.close(io);
         self.open = false;
-        try say(.{ .result = .{ .id = self.job.run.id, .item = self.job.item, .kind = .audio, .path = self.name, .seed = seed, .cut = cut } });
+        try say(.{ .result = .{ .id = self.job.run.id, .item = self.job.item, .kind = .audio, .path = self.name, .seed = seed, .name = self.part, .cut = cut } });
     }
 };
 

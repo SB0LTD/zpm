@@ -32,7 +32,7 @@
 {
 	.reg .pred 	%p<8>;
 	.reg .b16 	%rs<2>;
-	.reg .b32 	%r<47>;
+	.reg .b32 	%r<55>;
 	.reg .b64 	%rd<12>;
 
 	// begin inline asm
@@ -55,23 +55,24 @@ $L__BB0_2:
 	mul.wide.u32 	%rd4, %r1, 4;
 	add.s64 	%rd5, %rd2, %rd4;
 	ld.global.b32 	%r11, [%rd5];
-	mul.rn.f32 	%r46, %r5, %r11;
+	mul.rn.f32 	%r54, %r5, %r11;
 	add.s32 	%r10, %r2, -1;
-	setp.gt.u32 	%p2, %r10, 5;
+	setp.gt.u32 	%p2, %r10, 6;
 	@%p2 bra 	$L__BB0_5;
 	$L_brx_0: .branchtargets
 		$L__BB0_4,
 		$L__BB0_8,
 		$L__BB0_9,
-		$L__BB0_12,
 		$L__BB0_13,
-		$L__BB0_11;
+		$L__BB0_14,
+		$L__BB0_11,
+		$L__BB0_12;
 	brx.idx 	%r10, $L_brx_0;
 $L__BB0_4:
-	max.f32 	%r46, %r46, 0f00000000;
+	max.f32 	%r54, %r54, 0f00000000;
 	bra.uni 	$L__BB0_5;
-$L__BB0_13:
-	abs.f32 	%r14, %r46;
+$L__BB0_14:
+	abs.f32 	%r14, %r54;
 	mul.rn.f32 	%r15, %r14, 0f3F3504F3;
 	fma.rn.f32 	%r16, %r15, 0f3EA7BA05, 0f3F800000;
 	rcp.rn.f32 	%r17, %r16;
@@ -87,23 +88,23 @@ $L__BB0_13:
 	ex2.approx.f32 %r12, %r13;
 	// end inline asm
 	mul.rn.f32 	%r25, %r23, %r12;
-	setp.lt.f32 	%p3, %r46, 0f00000000;
+	setp.lt.f32 	%p3, %r54, 0f00000000;
 	mov.b32 	%r26, 0f3F800000;
 	sub.rn.f32 	%r27, %r26, %r25;
 	selp.f32 	%r28, %r25, %r27, %p3;
-	mul.rn.f32 	%r46, %r46, %r28;
+	mul.rn.f32 	%r54, %r54, %r28;
 	bra.uni 	$L__BB0_5;
 $L__BB0_9:
-	setp.geu.f32 	%p4, %r46, 0f00000000;
+	setp.geu.f32 	%p4, %r54, 0f00000000;
 	@%p4 bra 	$L__BB0_5;
-	mul.rn.f32 	%r40, %r46, 0f3FB8AA3B;
+	mul.rn.f32 	%r48, %r54, 0f3FB8AA3B;
 	// begin inline asm
-	ex2.approx.f32 %r39, %r40;
+	ex2.approx.f32 %r47, %r48;
 	// end inline asm
-	add.rn.f32 	%r46, %r39, 0fBF800000;
+	add.rn.f32 	%r54, %r47, 0fBF800000;
 	bra.uni 	$L__BB0_5;
-$L__BB0_12:
-	min.f32 	%r31, %r46, 0f41A00000;
+$L__BB0_13:
+	min.f32 	%r31, %r54, 0f41A00000;
 	mul.rn.f32 	%r30, %r31, 0f3FB8AA3B;
 	// begin inline asm
 	ex2.approx.f32 %r29, %r30;
@@ -112,49 +113,639 @@ $L__BB0_12:
 	fma.rn.f32 	%r33, %r29, %r29, %r32;
 	add.rn.f32 	%r34, %r33, 0f40000000;
 	div.rn.f32 	%r35, %r33, %r34;
-	mul.rn.f32 	%r46, %r46, %r35;
+	mul.rn.f32 	%r54, %r54, %r35;
 	bra.uni 	$L__BB0_5;
 $L__BB0_8:
 	ld.param.b32 	%r4, [sbai_voices_bend_param_16];
-	setp.lt.f32 	%p5, %r46, 0f00000000;
-	mul.rn.f32 	%r41, %r4, %r46;
-	selp.f32 	%r46, %r41, %r46, %p5;
+	setp.lt.f32 	%p5, %r54, 0f00000000;
+	mul.rn.f32 	%r49, %r4, %r54;
+	selp.f32 	%r54, %r49, %r54, %p5;
 	bra.uni 	$L__BB0_5;
 $L__BB0_11:
-	mul.rn.f32 	%r37, %r46, 0fBFB8AA3B;
+	mul.rn.f32 	%r45, %r54, 0fBFB8AA3B;
+	// begin inline asm
+	ex2.approx.f32 %r44, %r45;
+	// end inline asm
+	add.rn.f32 	%r46, %r44, 0f3F800000;
+	div.rn.f32 	%r54, %r54, %r46;
+	bra.uni 	$L__BB0_5;
+$L__BB0_12:
+	min.f32 	%r38, %r54, 0f41A00000;
+	max.f32 	%r39, %r38, 0fC1A00000;
+	add.rn.f32 	%r40, %r39, %r39;
+	mul.rn.f32 	%r37, %r40, 0f3FB8AA3B;
 	// begin inline asm
 	ex2.approx.f32 %r36, %r37;
 	// end inline asm
-	add.rn.f32 	%r38, %r36, 0f3F800000;
-	div.rn.f32 	%r46, %r46, %r38;
+	add.rn.f32 	%r41, %r36, 0f3F800000;
+	mov.b32 	%r42, 0fC0000000;
+	div.rn.f32 	%r43, %r42, %r41;
+	add.rn.f32 	%r54, %r43, 0f3F800000;
 $L__BB0_5:
 	ld.param.b64 	%rd3, [sbai_voices_bend_param_1];
 	cvt.u64.u32 	%rd1, %r1;
 	setp.eq.b32 	%p6, %r3, 0;
-	@%p6 bra 	$L__BB0_14;
+	@%p6 bra 	$L__BB0_15;
 	setp.eq.b32 	%p7, %r3, 2;
 	@%p7 bra 	$L__BB0_7;
-	bra.uni 	$L__BB0_15;
+	bra.uni 	$L__BB0_16;
 $L__BB0_7:
 	shl.b64 	%rd6, %rd1, 1;
 	add.s64 	%rd7, %rd3, %rd6;
-	bfe.u32 	%r42, %r46, 16, 1;
-	add.s32 	%r43, %r46, %r42;
-	add.s32 	%r44, %r43, 32767;
-	shr.u32 	%r45, %r44, 16;
-	st.global.b16 	[%rd7], %r45;
-	bra.uni 	$L__BB0_1;
-$L__BB0_14:
-	shl.b64 	%rd8, %rd1, 2;
-	add.s64 	%rd9, %rd3, %rd8;
-	st.global.b32 	[%rd9], %r46;
+	bfe.u32 	%r50, %r54, 16, 1;
+	add.s32 	%r51, %r54, %r50;
+	add.s32 	%r52, %r51, 32767;
+	shr.u32 	%r53, %r52, 16;
+	st.global.b16 	[%rd7], %r53;
 	bra.uni 	$L__BB0_1;
 $L__BB0_15:
+	shl.b64 	%rd8, %rd1, 2;
+	add.s64 	%rd9, %rd3, %rd8;
+	st.global.b32 	[%rd9], %r54;
+	bra.uni 	$L__BB0_1;
+$L__BB0_16:
 	shl.b64 	%rd10, %rd1, 1;
 	add.s64 	%rd11, %rd3, %rd10;
-	cvt.rn.f16.f32 	%rs1, %r46;
+	cvt.rn.f16.f32 	%rs1, %r54;
 	st.global.b16 	[%rd11], %rs1;
 $L__BB0_1:
+	ret;
+
+}
+	// .globl	sbai_voices_placed
+.visible .entry sbai_voices_placed(
+	.param .u64 sbai_voices_placed_param_0,
+	.param .u64 sbai_voices_placed_param_1,
+	.param .u64 sbai_voices_placed_param_2,
+	.param .u64 sbai_voices_placed_param_3,
+	.param .u64 sbai_voices_placed_param_4,
+	.param .u64 sbai_voices_placed_param_5,
+	.param .u32 sbai_voices_placed_param_6,
+	.param .u32 sbai_voices_placed_param_7,
+	.param .u32 sbai_voices_placed_param_8,
+	.param .u32 sbai_voices_placed_param_9,
+	.param .u32 sbai_voices_placed_param_10,
+	.param .u32 sbai_voices_placed_param_11,
+	.param .u32 sbai_voices_placed_param_12,
+	.param .u32 sbai_voices_placed_param_13,
+	.param .u32 sbai_voices_placed_param_14,
+	.param .u32 sbai_voices_placed_param_15,
+	.param .f32 sbai_voices_placed_param_16,
+	.param .f32 sbai_voices_placed_param_17,
+	.param .u32 sbai_voices_placed_param_18
+)
+{
+	.reg .pred 	%p<6>;
+	.reg .b32 	%r<22>;
+	.reg .b64 	%rd<17>;
+
+	// begin inline asm
+	mov.u32 %r8, %tid.x;
+	// end inline asm
+	// begin inline asm
+	mov.u32 %r9, %ctaid.x;
+	// end inline asm
+	shl.b32 	%r10, %r9, 8;
+	add.s32 	%r1, %r10, %r8;
+	ld.param.b32 	%r11, [sbai_voices_placed_param_18];
+	setp.lt.u32 	%p1, %r1, %r11;
+	@%p1 bra 	$L__BB1_3;
+	bra.uni 	$L__BB1_1;
+$L__BB1_3:
+	ld.param.b32 	%r7, [sbai_voices_placed_param_9];
+	ld.param.b32 	%r6, [sbai_voices_placed_param_8];
+	ld.param.b32 	%r5, [sbai_voices_placed_param_7];
+	ld.param.b32 	%r4, [sbai_voices_placed_param_6];
+	ld.param.b64 	%rd4, [sbai_voices_placed_param_2];
+	div.u32 	%r12, %r1, %r4;
+	mul.lo.s32 	%r13, %r12, %r4;
+	sub.s32 	%r2, %r1, %r13;
+	add.s32 	%r14, %r7, %r6;
+	div.u32 	%r15, %r12, %r14;
+	mul.lo.s32 	%r16, %r15, %r14;
+	sub.s32 	%r3, %r12, %r16;
+	mul.wide.u32 	%rd5, %r1, 4;
+	add.s64 	%rd1, %rd4, %rd5;
+	setp.lt.u32 	%p2, %r3, %r6;
+	setp.lt.u32 	%p3, %r15, %r5;
+	and.pred 	%p4, %p2, %p3;
+	@%p4 bra 	$L__BB1_2;
+	bra.uni 	$L__BB1_4;
+$L__BB1_2:
+	ld.param.b64 	%rd2, [sbai_voices_placed_param_0];
+	mul.wide.u32 	%rd8, %r15, %r6;
+	cvt.u64.u32 	%rd9, %r3;
+	add.s64 	%rd10, %rd8, %rd9;
+	cvt.u64.u32 	%rd11, %r4;
+	mul.lo.s64 	%rd12, %rd10, %rd11;
+	shl.b64 	%rd13, %rd12, 2;
+	add.s64 	%rd14, %rd2, %rd13;
+	mul.wide.u32 	%rd15, %r2, 4;
+	add.s64 	%rd16, %rd14, %rd15;
+	ld.global.b32 	%r21, [%rd16];
+	bra.uni 	$L__BB1_6;
+$L__BB1_4:
+	mov.b32 	%r21, 0f00000000;
+	or.pred 	%p5, %p2, %p3;
+	@%p5 bra 	$L__BB1_6;
+	ld.param.b64 	%rd3, [sbai_voices_placed_param_1];
+	sub.s32 	%r17, %r3, %r6;
+	sub.s32 	%r18, %r15, %r5;
+	mad.lo.s32 	%r19, %r17, %r7, %r18;
+	mad.lo.s32 	%r20, %r19, %r4, %r2;
+	mul.wide.u32 	%rd6, %r20, 4;
+	add.s64 	%rd7, %rd3, %rd6;
+	ld.global.b32 	%r21, [%rd7];
+$L__BB1_6:
+	st.global.b32 	[%rd1], %r21;
+$L__BB1_1:
+	ret;
+
+}
+	// .globl	sbai_voices_joined
+.visible .entry sbai_voices_joined(
+	.param .u64 sbai_voices_joined_param_0,
+	.param .u64 sbai_voices_joined_param_1,
+	.param .u64 sbai_voices_joined_param_2,
+	.param .u64 sbai_voices_joined_param_3,
+	.param .u64 sbai_voices_joined_param_4,
+	.param .u64 sbai_voices_joined_param_5,
+	.param .u32 sbai_voices_joined_param_6,
+	.param .u32 sbai_voices_joined_param_7,
+	.param .u32 sbai_voices_joined_param_8,
+	.param .u32 sbai_voices_joined_param_9,
+	.param .u32 sbai_voices_joined_param_10,
+	.param .u32 sbai_voices_joined_param_11,
+	.param .u32 sbai_voices_joined_param_12,
+	.param .u32 sbai_voices_joined_param_13,
+	.param .u32 sbai_voices_joined_param_14,
+	.param .u32 sbai_voices_joined_param_15,
+	.param .f32 sbai_voices_joined_param_16,
+	.param .f32 sbai_voices_joined_param_17,
+	.param .u32 sbai_voices_joined_param_18
+)
+{
+	.reg .pred 	%p<6>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<41>;
+	.reg .b64 	%rd<16>;
+
+	// begin inline asm
+	mov.u32 %r8, %tid.x;
+	// end inline asm
+	// begin inline asm
+	mov.u32 %r9, %ctaid.x;
+	// end inline asm
+	shl.b32 	%r10, %r9, 8;
+	add.s32 	%r1, %r10, %r8;
+	ld.param.b32 	%r11, [sbai_voices_joined_param_18];
+	setp.lt.u32 	%p1, %r1, %r11;
+	@%p1 bra 	$L__BB2_6;
+	bra.uni 	$L__BB2_1;
+$L__BB2_6:
+	ld.param.b32 	%r7, [sbai_voices_joined_param_8];
+	ld.param.b32 	%r6, [sbai_voices_joined_param_7];
+	ld.param.b32 	%r5, [sbai_voices_joined_param_6];
+	ld.param.b64 	%rd1, [sbai_voices_joined_param_0];
+	div.u32 	%r12, %r1, %r5;
+	mul.lo.s32 	%r13, %r12, %r5;
+	sub.s32 	%r14, %r1, %r13;
+	mul.wide.u32 	%rd3, %r5, %r12;
+	shl.b64 	%rd4, %rd3, 3;
+	add.s64 	%rd5, %rd4, %rd1;
+	mul.wide.u32 	%rd6, %r14, 4;
+	add.s64 	%rd7, %rd5, %rd6;
+	ld.global.b32 	%r2, [%rd7];
+	add.s32 	%r15, %r14, %r5;
+	mul.wide.u32 	%rd8, %r15, 4;
+	add.s64 	%rd9, %rd5, %rd8;
+	ld.global.b32 	%r3, [%rd9];
+	setp.eq.b32 	%p2, %r7, 1;
+	@%p2 bra 	$L__BB2_2;
+	bra.uni 	$L__BB2_7;
+$L__BB2_2:
+	abs.f32 	%r21, %r2;
+	mul.rn.f32 	%r22, %r21, 0f3F3504F3;
+	fma.rn.f32 	%r23, %r22, 0f3EA7BA05, 0f3F800000;
+	rcp.rn.f32 	%r24, %r23;
+	fma.rn.f32 	%r25, %r24, 0f3F87DC22, 0fBFBA00E3;
+	fma.rn.f32 	%r26, %r25, %r24, 0f3FB5F0E3;
+	fma.rn.f32 	%r27, %r26, %r24, 0fBE91A98E;
+	fma.rn.f32 	%r28, %r27, %r24, 0f3E827906;
+	mul.rn.f32 	%r29, %r28, 0f3F000000;
+	mul.rn.f32 	%r30, %r24, %r29;
+	mul.rn.f32 	%r31, %r22, %r22;
+	mul.rn.f32 	%r20, %r31, 0fBFB8AA3B;
+	// begin inline asm
+	ex2.approx.f32 %r19, %r20;
+	// end inline asm
+	mul.rn.f32 	%r32, %r30, %r19;
+	setp.lt.f32 	%p3, %r2, 0f00000000;
+	mov.b32 	%r33, 0f3F800000;
+	sub.rn.f32 	%r34, %r33, %r32;
+	selp.f32 	%r35, %r32, %r34, %p3;
+	mul.rn.f32 	%r36, %r2, %r35;
+	mul.rn.f32 	%r4, %r3, %r36;
+	bra.uni 	$L__BB2_3;
+$L__BB2_7:
+	mul.rn.f32 	%r17, %r3, 0fBFB8AA3B;
+	// begin inline asm
+	ex2.approx.f32 %r16, %r17;
+	// end inline asm
+	add.rn.f32 	%r18, %r16, 0f3F800000;
+	div.rn.f32 	%r4, %r2, %r18;
+$L__BB2_3:
+	ld.param.b64 	%rd2, [sbai_voices_joined_param_1];
+	setp.eq.b32 	%p4, %r6, 0;
+	@%p4 bra 	$L__BB2_8;
+	setp.eq.b32 	%p5, %r6, 2;
+	@%p5 bra 	$L__BB2_5;
+	bra.uni 	$L__BB2_9;
+$L__BB2_5:
+	mul.wide.u32 	%rd10, %r1, 2;
+	add.s64 	%rd11, %rd2, %rd10;
+	bfe.u32 	%r37, %r4, 16, 1;
+	add.s32 	%r38, %r4, %r37;
+	add.s32 	%r39, %r38, 32767;
+	shr.u32 	%r40, %r39, 16;
+	st.global.b16 	[%rd11], %r40;
+	bra.uni 	$L__BB2_1;
+$L__BB2_8:
+	mul.wide.u32 	%rd12, %r1, 4;
+	add.s64 	%rd13, %rd2, %rd12;
+	st.global.b32 	[%rd13], %r4;
+	bra.uni 	$L__BB2_1;
+$L__BB2_9:
+	mul.wide.u32 	%rd14, %r1, 2;
+	add.s64 	%rd15, %rd2, %rd14;
+	cvt.rn.f16.f32 	%rs1, %r4;
+	st.global.b16 	[%rd15], %rs1;
+$L__BB2_1:
+	ret;
+
+}
+	// .globl	sbai_voices_swapped
+.visible .entry sbai_voices_swapped(
+	.param .u64 sbai_voices_swapped_param_0,
+	.param .u64 sbai_voices_swapped_param_1,
+	.param .u64 sbai_voices_swapped_param_2,
+	.param .u64 sbai_voices_swapped_param_3,
+	.param .u64 sbai_voices_swapped_param_4,
+	.param .u64 sbai_voices_swapped_param_5,
+	.param .u32 sbai_voices_swapped_param_6,
+	.param .u32 sbai_voices_swapped_param_7,
+	.param .u32 sbai_voices_swapped_param_8,
+	.param .u32 sbai_voices_swapped_param_9,
+	.param .u32 sbai_voices_swapped_param_10,
+	.param .u32 sbai_voices_swapped_param_11,
+	.param .u32 sbai_voices_swapped_param_12,
+	.param .u32 sbai_voices_swapped_param_13,
+	.param .u32 sbai_voices_swapped_param_14,
+	.param .u32 sbai_voices_swapped_param_15,
+	.param .f32 sbai_voices_swapped_param_16,
+	.param .f32 sbai_voices_swapped_param_17,
+	.param .u32 sbai_voices_swapped_param_18
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<16>;
+	.reg .b64 	%rd<14>;
+
+	// begin inline asm
+	mov.u32 %r5, %tid.x;
+	// end inline asm
+	// begin inline asm
+	mov.u32 %r6, %ctaid.x;
+	// end inline asm
+	shl.b32 	%r7, %r6, 8;
+	add.s32 	%r1, %r7, %r5;
+	ld.param.b32 	%r8, [sbai_voices_swapped_param_18];
+	setp.lt.u32 	%p1, %r1, %r8;
+	@%p1 bra 	$L__BB3_2;
+	bra.uni 	$L__BB3_1;
+$L__BB3_2:
+	ld.param.b32 	%r4, [sbai_voices_swapped_param_8];
+	ld.param.b32 	%r3, [sbai_voices_swapped_param_7];
+	ld.param.b32 	%r2, [sbai_voices_swapped_param_6];
+	ld.param.b64 	%rd2, [sbai_voices_swapped_param_1];
+	ld.param.b64 	%rd1, [sbai_voices_swapped_param_0];
+	div.u32 	%r9, %r1, %r2;
+	mul.lo.s32 	%r10, %r9, %r2;
+	sub.s32 	%r11, %r1, %r10;
+	div.u32 	%r12, %r9, %r3;
+	mul.lo.s32 	%r13, %r12, %r3;
+	sub.s32 	%r14, %r9, %r13;
+	mul.wide.u32 	%rd3, %r1, 4;
+	add.s64 	%rd4, %rd2, %rd3;
+	mul.wide.u32 	%rd5, %r14, %r4;
+	cvt.u64.u32 	%rd6, %r12;
+	add.s64 	%rd7, %rd5, %rd6;
+	cvt.u64.u32 	%rd8, %r2;
+	mul.lo.s64 	%rd9, %rd7, %rd8;
+	shl.b64 	%rd10, %rd9, 2;
+	add.s64 	%rd11, %rd1, %rd10;
+	mul.wide.u32 	%rd12, %r11, 4;
+	add.s64 	%rd13, %rd11, %rd12;
+	ld.global.b32 	%r15, [%rd13];
+	st.global.b32 	[%rd4], %r15;
+$L__BB3_1:
+	ret;
+
+}
+	// .globl	sbai_voices_merged
+.visible .entry sbai_voices_merged(
+	.param .u64 sbai_voices_merged_param_0,
+	.param .u64 sbai_voices_merged_param_1,
+	.param .u64 sbai_voices_merged_param_2,
+	.param .u64 sbai_voices_merged_param_3,
+	.param .u64 sbai_voices_merged_param_4,
+	.param .u64 sbai_voices_merged_param_5,
+	.param .u32 sbai_voices_merged_param_6,
+	.param .u32 sbai_voices_merged_param_7,
+	.param .u32 sbai_voices_merged_param_8,
+	.param .u32 sbai_voices_merged_param_9,
+	.param .u32 sbai_voices_merged_param_10,
+	.param .u32 sbai_voices_merged_param_11,
+	.param .u32 sbai_voices_merged_param_12,
+	.param .u32 sbai_voices_merged_param_13,
+	.param .u32 sbai_voices_merged_param_14,
+	.param .u32 sbai_voices_merged_param_15,
+	.param .f32 sbai_voices_merged_param_16,
+	.param .f32 sbai_voices_merged_param_17,
+	.param .u32 sbai_voices_merged_param_18
+)
+{
+	.reg .pred 	%p<5>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<33>;
+	.reg .b64 	%rd<27>;
+
+	// begin inline asm
+	mov.u32 %r11, %tid.x;
+	// end inline asm
+	// begin inline asm
+	mov.u32 %r12, %ctaid.x;
+	// end inline asm
+	shl.b32 	%r13, %r12, 8;
+	add.s32 	%r1, %r13, %r11;
+	ld.param.b32 	%r14, [sbai_voices_merged_param_18];
+	setp.lt.u32 	%p1, %r1, %r14;
+	@%p1 bra 	$L__BB4_2;
+	bra.uni 	$L__BB4_1;
+$L__BB4_2:
+	ld.param.b32 	%r8, [sbai_voices_merged_param_10];
+	ld.param.b32 	%r7, [sbai_voices_merged_param_9];
+	ld.param.b32 	%r6, [sbai_voices_merged_param_8];
+	ld.param.b32 	%r5, [sbai_voices_merged_param_7];
+	ld.param.b32 	%r4, [sbai_voices_merged_param_6];
+	ld.param.b64 	%rd3, [sbai_voices_merged_param_1];
+	ld.param.b64 	%rd2, [sbai_voices_merged_param_0];
+	mul.lo.s32 	%r15, %r5, %r4;
+	div.u32 	%r2, %r1, %r15;
+	mul.lo.s32 	%r16, %r2, %r15;
+	sub.s32 	%r17, %r1, %r16;
+	div.u32 	%r18, %r17, %r4;
+	div.u32 	%r19, %r2, %r6;
+	mul.lo.s32 	%r20, %r19, %r6;
+	sub.s32 	%r21, %r2, %r20;
+	cvt.u64.u32 	%rd5, %r21;
+	mul.wide.u32 	%rd6, %r7, %r5;
+	mul.wide.u32 	%rd7, %r19, %r5;
+	cvt.u64.u32 	%rd1, %r18;
+	add.s64 	%rd8, %rd7, %rd1;
+	mad.lo.s64 	%rd9, %rd6, %rd5, %rd8;
+	mul.lo.s32 	%r22, %r18, %r4;
+	sub.s32 	%r23, %r17, %r22;
+	shl.b64 	%rd10, %rd9, 9;
+	add.s64 	%rd11, %rd2, %rd10;
+	mul.wide.u32 	%rd12, %r23, 4;
+	add.s64 	%rd13, %rd11, %rd12;
+	ld.global.b32 	%r3, [%rd13];
+	setp.ne.b64 	%p2, %rd3, 0;
+	@%p2 bra 	$L__BB4_6;
+	bra.uni 	$L__BB4_3;
+$L__BB4_6:
+	ld.param.b32 	%r10, [sbai_voices_merged_param_12];
+	ld.param.b32 	%r9, [sbai_voices_merged_param_11];
+	mul.wide.u32 	%rd14, %r2, %r10;
+	shl.b64 	%rd15, %rd14, 2;
+	add.s64 	%rd16, %rd3, %rd15;
+	mul.wide.u32 	%rd17, %r9, 4;
+	add.s64 	%rd18, %rd16, %rd17;
+	shl.b64 	%rd19, %rd1, 2;
+	add.s64 	%rd20, %rd18, %rd19;
+	ld.global.b32 	%r26, [%rd20];
+	mul.rn.f32 	%r25, %r26, 0fBFB8AA3B;
+	// begin inline asm
+	ex2.approx.f32 %r24, %r25;
+	// end inline asm
+	add.rn.f32 	%r27, %r24, 0f3F800000;
+	rcp.rn.f32 	%r28, %r27;
+	mul.rn.f32 	%r3, %r3, %r28;
+$L__BB4_3:
+	ld.param.b64 	%rd4, [sbai_voices_merged_param_2];
+	setp.eq.b32 	%p3, %r8, 0;
+	@%p3 bra 	$L__BB4_7;
+	setp.eq.b32 	%p4, %r8, 2;
+	@%p4 bra 	$L__BB4_5;
+	bra.uni 	$L__BB4_8;
+$L__BB4_5:
+	mul.wide.u32 	%rd21, %r1, 2;
+	add.s64 	%rd22, %rd4, %rd21;
+	bfe.u32 	%r29, %r3, 16, 1;
+	add.s32 	%r30, %r3, %r29;
+	add.s32 	%r31, %r30, 32767;
+	shr.u32 	%r32, %r31, 16;
+	st.global.b16 	[%rd22], %r32;
+	bra.uni 	$L__BB4_1;
+$L__BB4_7:
+	mul.wide.u32 	%rd23, %r1, 4;
+	add.s64 	%rd24, %rd4, %rd23;
+	st.global.b32 	[%rd24], %r3;
+	bra.uni 	$L__BB4_1;
+$L__BB4_8:
+	mul.wide.u32 	%rd25, %r1, 2;
+	add.s64 	%rd26, %rd4, %rd25;
+	cvt.rn.f16.f32 	%rs1, %r3;
+	st.global.b16 	[%rd26], %rs1;
+$L__BB4_1:
+	ret;
+
+}
+	// .globl	sbai_voices_heads
+.visible .entry sbai_voices_heads(
+	.param .u64 sbai_voices_heads_param_0,
+	.param .u64 sbai_voices_heads_param_1,
+	.param .u64 sbai_voices_heads_param_2,
+	.param .u64 sbai_voices_heads_param_3,
+	.param .u64 sbai_voices_heads_param_4,
+	.param .u64 sbai_voices_heads_param_5,
+	.param .u32 sbai_voices_heads_param_6,
+	.param .u32 sbai_voices_heads_param_7,
+	.param .u32 sbai_voices_heads_param_8,
+	.param .u32 sbai_voices_heads_param_9,
+	.param .u32 sbai_voices_heads_param_10,
+	.param .u32 sbai_voices_heads_param_11,
+	.param .u32 sbai_voices_heads_param_12,
+	.param .u32 sbai_voices_heads_param_13,
+	.param .u32 sbai_voices_heads_param_14,
+	.param .u32 sbai_voices_heads_param_15,
+	.param .f32 sbai_voices_heads_param_16,
+	.param .f32 sbai_voices_heads_param_17,
+	.param .u32 sbai_voices_heads_param_18
+)
+{
+	.reg .pred 	%p<15>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<38>;
+	.reg .b64 	%rd<37>;
+
+	// begin inline asm
+	mov.u32 %r15, %tid.x;
+	// end inline asm
+	// begin inline asm
+	mov.u32 %r16, %ctaid.x;
+	// end inline asm
+	shl.b32 	%r17, %r16, 8;
+	add.s32 	%r1, %r17, %r15;
+	ld.param.b32 	%r18, [sbai_voices_heads_param_18];
+	setp.lt.u32 	%p2, %r1, %r18;
+	@%p2 bra 	$L__BB5_2;
+	bra.uni 	$L__BB5_1;
+$L__BB5_2:
+	ld.param.b32 	%r10, [sbai_voices_heads_param_9];
+	ld.param.b32 	%r7, [sbai_voices_heads_param_6];
+	ld.param.b64 	%rd8, [sbai_voices_heads_param_2];
+	and.b32 	%r3, %r15, 127;
+	setp.lt.u32 	%p3, %r3, %r7;
+	@%p3 bra 	$L__BB5_11;
+	bra.uni 	$L__BB5_3;
+$L__BB5_11:
+	ld.param.b32 	%r14, [sbai_voices_heads_param_16];
+	ld.param.b32 	%r12, [sbai_voices_heads_param_11];
+	ld.param.b32 	%r11, [sbai_voices_heads_param_10];
+	ld.param.b32 	%r9, [sbai_voices_heads_param_8];
+	ld.param.b32 	%r8, [sbai_voices_heads_param_7];
+	ld.param.b64 	%rd7, [sbai_voices_heads_param_1];
+	ld.param.b64 	%rd6, [sbai_voices_heads_param_0];
+	shr.u32 	%r19, %r1, 7;
+	div.u32 	%r20, %r19, %r9;
+	mul.lo.s32 	%r21, %r20, %r9;
+	sub.s32 	%r22, %r19, %r21;
+	div.u32 	%r23, %r20, %r8;
+	mul.wide.u32 	%rd15, %r23, %r9;
+	cvt.u64.u32 	%rd2, %r22;
+	add.s64 	%rd16, %rd15, %rd2;
+	cvt.u64.u32 	%rd17, %r12;
+	cvt.u64.u32 	%rd18, %r11;
+	mul.lo.s32 	%r24, %r23, %r8;
+	sub.s32 	%r25, %r20, %r24;
+	mul.wide.u32 	%rd19, %r25, %r7;
+	add.s64 	%rd20, %rd19, %rd18;
+	mad.lo.s64 	%rd21, %rd16, %rd17, %rd20;
+	shl.b64 	%rd22, %rd21, 2;
+	add.s64 	%rd3, %rd22, %rd6;
+	mul.wide.u32 	%rd23, %r3, 4;
+	add.s64 	%rd24, %rd3, %rd23;
+	ld.global.b32 	%r35, [%rd24];
+	setp.eq.b64 	%p6, %rd7, 0;
+	@%p6 bra 	$L__BB5_8;
+	ld.param.b32 	%r13, [sbai_voices_heads_param_12];
+	shr.u32 	%r2, %r7, 1;
+	setp.eq.b32 	%p7, %r13, 1;
+	setp.ne.b32 	%p8, %r13, 1;
+	and.b32 	%r26, %r15, 1;
+	setp.ne.b32 	%p9, %r26, 0;
+	setp.ge.u32 	%p10, %r3, %r2;
+	and.pred 	%p11, %p8, %p10;
+	and.pred 	%p12, %p7, %p9;
+	cvt.u64.u32 	%rd25, %r2;
+	mul.lo.s64 	%rd4, %rd2, %rd25;
+	@%p7 bra 	$L__BB5_13;
+	bra.uni 	$L__BB5_14;
+$L__BB5_13:
+	shr.u32 	%r36, %r3, 1;
+	bra.uni 	$L__BB5_15;
+$L__BB5_3:
+	cvt.u64.u32 	%rd1, %r1;
+	setp.eq.b32 	%p4, %r10, 0;
+	@%p4 bra 	$L__BB5_22;
+	setp.eq.b32 	%p5, %r10, 2;
+	@%p5 bra 	$L__BB5_5;
+	bra.uni 	$L__BB5_6;
+$L__BB5_5:
+	shl.b64 	%rd9, %rd1, 1;
+	add.s64 	%rd10, %rd8, %rd9;
+	st.global.b16 	[%rd10], 0;
+	bra.uni 	$L__BB5_1;
+$L__BB5_22:
+	shl.b64 	%rd11, %rd1, 2;
+	add.s64 	%rd12, %rd8, %rd11;
+	st.global.b32 	[%rd12], 0;
+	bra.uni 	$L__BB5_1;
+$L__BB5_6:
+	shl.b64 	%rd13, %rd1, 1;
+	add.s64 	%rd14, %rd8, %rd13;
+	st.global.b16 	[%rd14], 0;
+	bra.uni 	$L__BB5_1;
+$L__BB5_14:
+	rem.u32 	%r36, %r3, %r2;
+$L__BB5_15:
+	or.pred 	%p1, %p12, %p11;
+	cvt.u64.u32 	%rd26, %r36;
+	add.s64 	%rd27, %rd4, %rd26;
+	shl.b64 	%rd28, %rd27, 3;
+	add.s64 	%rd5, %rd28, %rd7;
+	@%p7 bra 	$L__BB5_16;
+	bra.uni 	$L__BB5_17;
+$L__BB5_16:
+	xor.b32 	%r37, %r3, 1;
+	bra.uni 	$L__BB5_18;
+$L__BB5_17:
+	add.s32 	%r27, %r3, %r2;
+	rem.u32 	%r37, %r27, %r7;
+$L__BB5_18:
+	mul.wide.u32 	%rd29, %r37, 4;
+	add.s64 	%rd30, %rd3, %rd29;
+	ld.global.b32 	%r28, [%rd30];
+	ld.global.b32 	%r29, [%rd5];
+	mul.rn.f32 	%r5, %r35, %r29;
+	ld.global.b32 	%r30, [%rd5+4];
+	mul.rn.f32 	%r6, %r28, %r30;
+	@%p1 bra 	$L__BB5_19;
+	bra.uni 	$L__BB5_7;
+$L__BB5_19:
+	add.rn.f32 	%r35, %r5, %r6;
+	bra.uni 	$L__BB5_8;
+$L__BB5_7:
+	sub.rn.f32 	%r35, %r5, %r6;
+$L__BB5_8:
+	mul.rn.f32 	%r4, %r14, %r35;
+	setp.eq.b32 	%p13, %r10, 0;
+	@%p13 bra 	$L__BB5_20;
+	setp.eq.b32 	%p14, %r10, 2;
+	@%p14 bra 	$L__BB5_10;
+	bra.uni 	$L__BB5_21;
+$L__BB5_10:
+	mul.wide.u32 	%rd31, %r1, 2;
+	add.s64 	%rd32, %rd8, %rd31;
+	bfe.u32 	%r31, %r4, 16, 1;
+	add.s32 	%r32, %r4, %r31;
+	add.s32 	%r33, %r32, 32767;
+	shr.u32 	%r34, %r33, 16;
+	st.global.b16 	[%rd32], %r34;
+	bra.uni 	$L__BB5_1;
+$L__BB5_20:
+	mul.wide.u32 	%rd33, %r1, 4;
+	add.s64 	%rd34, %rd8, %rd33;
+	st.global.b32 	[%rd34], %r4;
+	bra.uni 	$L__BB5_1;
+$L__BB5_21:
+	mul.wide.u32 	%rd35, %r1, 2;
+	add.s64 	%rd36, %rd8, %rd35;
+	cvt.rn.f16.f32 	%rs1, %r4;
+	st.global.b16 	[%rd36], %rs1;
+$L__BB5_1:
 	ret;
 
 }
@@ -195,9 +786,9 @@ $L__BB0_1:
 	add.s32 	%r1, %r7, %r5;
 	ld.param.b32 	%r8, [sbai_voices_beside_param_18];
 	setp.lt.u32 	%p1, %r1, %r8;
-	@%p1 bra 	$L__BB1_3;
-	bra.uni 	$L__BB1_1;
-$L__BB1_3:
+	@%p1 bra 	$L__BB6_3;
+	bra.uni 	$L__BB6_1;
+$L__BB6_3:
 	ld.param.b32 	%r4, [sbai_voices_beside_param_7];
 	ld.param.b32 	%r3, [sbai_voices_beside_param_6];
 	ld.param.b64 	%rd5, [sbai_voices_beside_param_2];
@@ -209,9 +800,9 @@ $L__BB1_3:
 	mul.wide.u32 	%rd6, %r1, 4;
 	add.s64 	%rd2, %rd5, %rd6;
 	setp.lt.u32 	%p2, %r2, %r3;
-	@%p2 bra 	$L__BB1_2;
-	bra.uni 	$L__BB1_4;
-$L__BB1_2:
+	@%p2 bra 	$L__BB6_2;
+	bra.uni 	$L__BB6_4;
+$L__BB6_2:
 	ld.param.b64 	%rd3, [sbai_voices_beside_param_0];
 	cvt.u64.u32 	%rd12, %r3;
 	mul.lo.s64 	%rd13, %rd1, %rd12;
@@ -219,8 +810,8 @@ $L__BB1_2:
 	add.s64 	%rd15, %rd3, %rd14;
 	mul.wide.u32 	%rd16, %r2, 4;
 	add.s64 	%rd17, %rd15, %rd16;
-	bra.uni 	$L__BB1_5;
-$L__BB1_4:
+	bra.uni 	$L__BB6_5;
+$L__BB6_4:
 	ld.param.b64 	%rd4, [sbai_voices_beside_param_1];
 	cvt.u64.u32 	%rd7, %r4;
 	mul.lo.s64 	%rd8, %rd1, %rd7;
@@ -229,10 +820,10 @@ $L__BB1_4:
 	add.s64 	%rd10, %rd4, %rd9;
 	mul.wide.u32 	%rd11, %r12, 4;
 	add.s64 	%rd17, %rd10, %rd11;
-$L__BB1_5:
+$L__BB6_5:
 	ld.global.b32 	%r13, [%rd17];
 	st.global.b32 	[%rd2], %r13;
-$L__BB1_1:
+$L__BB6_1:
 	ret;
 
 }
@@ -273,9 +864,9 @@ $L__BB1_1:
 	add.s32 	%r1, %r7, %r5;
 	ld.param.b32 	%r8, [sbai_voices_dim_param_18];
 	setp.lt.u32 	%p1, %r1, %r8;
-	@%p1 bra 	$L__BB2_2;
-	bra.uni 	$L__BB2_1;
-$L__BB2_2:
+	@%p1 bra 	$L__BB7_2;
+	bra.uni 	$L__BB7_1;
+$L__BB7_2:
 	ld.param.b32 	%r4, [sbai_voices_dim_param_8];
 	ld.param.b32 	%r3, [sbai_voices_dim_param_7];
 	ld.param.b32 	%r2, [sbai_voices_dim_param_6];
@@ -303,7 +894,7 @@ $L__BB2_2:
 	rcp.rn.f32 	%r19, %r18;
 	mul.rn.f32 	%r20, %r14, %r19;
 	st.global.b32 	[%rd7], %r20;
-$L__BB2_1:
+$L__BB7_1:
 	ret;
 
 }
@@ -344,9 +935,9 @@ $L__BB2_1:
 	add.s32 	%r1, %r12, %r10;
 	ld.param.b32 	%r13, [sbai_voices_memory_param_18];
 	setp.lt.u32 	%p1, %r1, %r13;
-	@%p1 bra 	$L__BB3_2;
-	bra.uni 	$L__BB3_1;
-$L__BB3_2:
+	@%p1 bra 	$L__BB8_2;
+	bra.uni 	$L__BB8_1;
+$L__BB8_2:
 	ld.param.b32 	%r9, [sbai_voices_memory_param_10];
 	ld.param.b32 	%r8, [sbai_voices_memory_param_9];
 	ld.param.b32 	%r7, [sbai_voices_memory_param_8];
@@ -364,7 +955,7 @@ $L__BB3_2:
 	add.s64 	%rd20, %rd1, %rd19;
 	ld.global.b32 	%r40, [%rd20];
 	setp.eq.b32 	%p2, %r9, 0;
-	@%p2 bra 	$L__BB3_19;
+	@%p2 bra 	$L__BB8_19;
 	ld.param.b32 	%r6, [sbai_voices_memory_param_7];
 	ld.param.b64 	%rd13, [sbai_voices_memory_param_1];
 	cvt.u64.u32 	%rd2, %r9;
@@ -376,26 +967,26 @@ $L__BB3_2:
 	and.b64 	%rd40, %rd2, 3;
 	setp.lt.u32 	%p3, %r9, 4;
 	mov.b64 	%rd39, 0;
-	@%p3 bra 	$L__BB3_15;
+	@%p3 bra 	$L__BB8_15;
 	and.b64 	%rd39, %rd2, 4294967292;
 	add.s64 	%rd5, %rd3, 8;
 	mov.b64 	%rd6, 0;
-	bra.uni 	$L__BB3_5;
-$L__BB3_13:
+	bra.uni 	$L__BB8_5;
+$L__BB8_13:
 	add.s64 	%rd6, %rd6, 4;
 	add.s64 	%rd5, %rd5, 16;
 	setp.eq.b64 	%p16, %rd39, %rd6;
-	@%p16 bra 	$L__BB3_14;
-$L__BB3_5:
+	@%p16 bra 	$L__BB8_14;
+$L__BB8_5:
 	cvt.u32.u64 	%r17, %rd6;
 	add.s32 	%r4, %r2, %r17;
 	setp.ge.u32 	%p4, %r4, %r3;
 	sub.s32 	%r18, %r4, %r3;
 	setp.lt.u32 	%p5, %r18, %r6;
 	and.pred 	%p6, %p4, %p5;
-	@%p6 bra 	$L__BB3_6;
-	bra.uni 	$L__BB3_7;
-$L__BB3_6:
+	@%p6 bra 	$L__BB8_6;
+	bra.uni 	$L__BB8_7;
+$L__BB8_6:
 	cvt.u64.u32 	%rd21, %r18;
 	mul.lo.s64 	%rd22, %rd21, %rd4;
 	shl.b64 	%rd23, %rd22, 2;
@@ -403,13 +994,13 @@ $L__BB3_6:
 	ld.global.b32 	%r19, [%rd5+-8];
 	ld.global.b32 	%r20, [%rd7];
 	fma.rn.f32 	%r40, %r19, %r20, %r40;
-$L__BB3_7:
+$L__BB8_7:
 	add.s32 	%r21, %r4, 1;
 	setp.lt.u32 	%p7, %r21, %r3;
 	sub.s32 	%r22, %r21, %r3;
 	setp.ge.u32 	%p8, %r22, %r6;
 	or.pred 	%p9, %p7, %p8;
-	@%p9 bra 	$L__BB3_9;
+	@%p9 bra 	$L__BB8_9;
 	cvt.u64.u32 	%rd24, %r22;
 	mul.lo.s64 	%rd25, %rd24, %rd4;
 	shl.b64 	%rd26, %rd25, 2;
@@ -417,13 +1008,13 @@ $L__BB3_7:
 	ld.global.b32 	%r23, [%rd5+-4];
 	ld.global.b32 	%r24, [%rd9];
 	fma.rn.f32 	%r40, %r23, %r24, %r40;
-$L__BB3_9:
+$L__BB8_9:
 	add.s32 	%r25, %r4, 2;
 	setp.lt.u32 	%p10, %r25, %r3;
 	sub.s32 	%r26, %r25, %r3;
 	setp.ge.u32 	%p11, %r26, %r6;
 	or.pred 	%p12, %p10, %p11;
-	@%p12 bra 	$L__BB3_11;
+	@%p12 bra 	$L__BB8_11;
 	cvt.u64.u32 	%rd27, %r26;
 	mul.lo.s64 	%rd28, %rd27, %rd4;
 	shl.b64 	%rd29, %rd28, 2;
@@ -431,13 +1022,13 @@ $L__BB3_9:
 	ld.global.b32 	%r27, [%rd5];
 	ld.global.b32 	%r28, [%rd10];
 	fma.rn.f32 	%r40, %r27, %r28, %r40;
-$L__BB3_11:
+$L__BB8_11:
 	add.s32 	%r29, %r4, 3;
 	setp.lt.u32 	%p13, %r29, %r3;
 	sub.s32 	%r30, %r29, %r3;
 	setp.ge.u32 	%p14, %r30, %r6;
 	or.pred 	%p15, %p13, %p14;
-	@%p15 bra 	$L__BB3_13;
+	@%p15 bra 	$L__BB8_13;
 	cvt.u64.u32 	%rd30, %r30;
 	mul.lo.s64 	%rd31, %rd30, %rd4;
 	shl.b64 	%rd32, %rd31, 2;
@@ -445,22 +1036,22 @@ $L__BB3_11:
 	ld.global.b32 	%r31, [%rd5+4];
 	ld.global.b32 	%r32, [%rd11];
 	fma.rn.f32 	%r40, %r31, %r32, %r40;
-	bra.uni 	$L__BB3_13;
-$L__BB3_14:
+	bra.uni 	$L__BB8_13;
+$L__BB8_14:
 	setp.eq.b64 	%p17, %rd40, 0;
-	@%p17 bra 	$L__BB3_19;
-$L__BB3_15:
+	@%p17 bra 	$L__BB8_19;
+$L__BB8_15:
 	shl.b64 	%rd33, %rd39, 2;
 	add.s64 	%rd41, %rd3, %rd33;
-	bra.uni 	$L__BB3_16;
-$L__BB3_18:
+	bra.uni 	$L__BB8_16;
+$L__BB8_18:
 	add.s64 	%rd39, %rd39, 1;
 	add.s64 	%rd41, %rd41, 4;
 	add.s64 	%rd40, %rd40, -1;
 	setp.ne.b64 	%p21, %rd40, 0;
-	@%p21 bra 	$L__BB3_16;
-	bra.uni 	$L__BB3_19;
-$L__BB3_16:
+	@%p21 bra 	$L__BB8_16;
+	bra.uni 	$L__BB8_19;
+$L__BB8_16:
 	.pragma "nounroll";
 	cvt.u32.u64 	%r33, %rd39;
 	add.s32 	%r34, %r2, %r33;
@@ -468,7 +1059,7 @@ $L__BB3_16:
 	sub.s32 	%r35, %r34, %r3;
 	setp.ge.u32 	%p19, %r35, %r6;
 	or.pred 	%p20, %p18, %p19;
-	@%p20 bra 	$L__BB3_18;
+	@%p20 bra 	$L__BB8_18;
 	cvt.u64.u32 	%rd34, %r35;
 	mul.lo.s64 	%rd35, %rd34, %rd4;
 	shl.b64 	%rd36, %rd35, 2;
@@ -476,14 +1067,14 @@ $L__BB3_16:
 	ld.global.b32 	%r36, [%rd41];
 	ld.global.b32 	%r37, [%rd8];
 	fma.rn.f32 	%r40, %r36, %r37, %r40;
-	bra.uni 	$L__BB3_18;
-$L__BB3_19:
+	bra.uni 	$L__BB8_18;
+$L__BB8_19:
 	mul.wide.u32 	%rd37, %r1, 4;
 	add.s64 	%rd38, %rd14, %rd37;
 	ld.global.b32 	%r38, [%rd38];
 	add.rn.f32 	%r39, %r40, %r38;
 	st.global.b32 	[%rd38], %r39;
-$L__BB3_1:
+$L__BB8_1:
 	ret;
 
 }
@@ -525,9 +1116,9 @@ $L__BB3_1:
 	add.s32 	%r1, %r12, %r10;
 	ld.param.b32 	%r13, [sbai_voices_columns_param_18];
 	setp.lt.u32 	%p1, %r1, %r13;
-	@%p1 bra 	$L__BB4_2;
-	bra.uni 	$L__BB4_1;
-$L__BB4_2:
+	@%p1 bra 	$L__BB9_2;
+	bra.uni 	$L__BB9_1;
+$L__BB9_2:
 	ld.param.b32 	%r9, [sbai_voices_columns_param_10];
 	ld.param.b32 	%r6, [sbai_voices_columns_param_7];
 	ld.param.b32 	%r5, [sbai_voices_columns_param_6];
@@ -536,9 +1127,9 @@ $L__BB4_2:
 	sub.s32 	%r3, %r1, %r14;
 	setp.lt.u32 	%p2, %r3, %r5;
 	mov.b32 	%r4, 0f00000000;
-	@%p2 bra 	$L__BB4_6;
-	bra.uni 	$L__BB4_3;
-$L__BB4_6:
+	@%p2 bra 	$L__BB9_6;
+	bra.uni 	$L__BB9_3;
+$L__BB9_6:
 	ld.param.b32 	%r8, [sbai_voices_columns_param_9];
 	ld.param.b32 	%r7, [sbai_voices_columns_param_8];
 	ld.param.b64 	%rd1, [sbai_voices_columns_param_0];
@@ -550,14 +1141,14 @@ $L__BB4_6:
 	mul.wide.u32 	%rd8, %r2, 4;
 	add.s64 	%rd9, %rd7, %rd8;
 	ld.global.b32 	%r4, [%rd9];
-$L__BB4_3:
+$L__BB9_3:
 	ld.param.b64 	%rd2, [sbai_voices_columns_param_1];
 	setp.eq.b32 	%p3, %r9, 0;
-	@%p3 bra 	$L__BB4_7;
+	@%p3 bra 	$L__BB9_7;
 	setp.eq.b32 	%p4, %r9, 2;
-	@%p4 bra 	$L__BB4_5;
-	bra.uni 	$L__BB4_8;
-$L__BB4_5:
+	@%p4 bra 	$L__BB9_5;
+	bra.uni 	$L__BB9_8;
+$L__BB9_5:
 	mul.wide.u32 	%rd10, %r1, 2;
 	add.s64 	%rd11, %rd2, %rd10;
 	bfe.u32 	%r15, %r4, 16, 1;
@@ -565,18 +1156,18 @@ $L__BB4_5:
 	add.s32 	%r17, %r16, 32767;
 	shr.u32 	%r18, %r17, 16;
 	st.global.b16 	[%rd11], %r18;
-	bra.uni 	$L__BB4_1;
-$L__BB4_7:
+	bra.uni 	$L__BB9_1;
+$L__BB9_7:
 	mul.wide.u32 	%rd12, %r1, 4;
 	add.s64 	%rd13, %rd2, %rd12;
 	st.global.b32 	[%rd13], %r4;
-	bra.uni 	$L__BB4_1;
-$L__BB4_8:
+	bra.uni 	$L__BB9_1;
+$L__BB9_8:
 	mul.wide.u32 	%rd14, %r1, 2;
 	add.s64 	%rd15, %rd2, %rd14;
 	cvt.rn.f16.f32 	%rs1, %r4;
 	st.global.b16 	[%rd15], %rs1;
-$L__BB4_1:
+$L__BB9_1:
 	ret;
 
 }
@@ -617,9 +1208,9 @@ $L__BB4_1:
 	add.s32 	%r1, %r12, %r10;
 	ld.param.b32 	%r13, [sbai_voices_far_param_18];
 	setp.lt.u32 	%p1, %r1, %r13;
-	@%p1 bra 	$L__BB5_2;
-	bra.uni 	$L__BB5_1;
-$L__BB5_2:
+	@%p1 bra 	$L__BB10_2;
+	bra.uni 	$L__BB10_1;
+$L__BB10_2:
 	ld.param.b32 	%r5, [sbai_voices_far_param_7];
 	ld.param.b32 	%r4, [sbai_voices_far_param_6];
 	ld.param.b64 	%rd4, [sbai_voices_far_param_3];
@@ -627,9 +1218,9 @@ $L__BB5_2:
 	mul.lo.s32 	%r14, %r2, %r5;
 	sub.s32 	%r3, %r1, %r14;
 	setp.lt.u32 	%p2, %r3, %r4;
-	@%p2 bra 	$L__BB5_4;
-	bra.uni 	$L__BB5_3;
-$L__BB5_4:
+	@%p2 bra 	$L__BB10_4;
+	bra.uni 	$L__BB10_3;
+$L__BB10_4:
 	ld.param.b32 	%r9, [sbai_voices_far_param_16];
 	ld.param.b32 	%r6, [sbai_voices_far_param_8];
 	shr.u32 	%r24, %r6, 2;
@@ -638,7 +1229,7 @@ $L__BB5_4:
 	mov.b32 	%r62, %r61;
 	mov.b32 	%r63, %r61;
 	mov.b32 	%r64, %r61;
-	@%p3 bra 	$L__BB5_7;
+	@%p3 bra 	$L__BB10_7;
 	ld.param.b32 	%r8, [sbai_voices_far_param_10];
 	ld.param.b32 	%r7, [sbai_voices_far_param_9];
 	ld.param.b64 	%rd3, [sbai_voices_far_param_2];
@@ -677,7 +1268,7 @@ $L__BB5_4:
 	mov.b32 	%r62, %r61;
 	mov.b32 	%r63, %r61;
 	mov.b32 	%r64, %r61;
-$L__BB5_6:
+$L__BB10_6:
 	ld.global.v4.b32 	{%r25, %r26, %r27, %r28}, [%rd23];
 	ld.global.v4.b32 	{%r29, %r30, %r31, %r32}, [%rd24];
 	add.rn.f32 	%r33, %r27, %r31;
@@ -706,8 +1297,8 @@ $L__BB5_6:
 	add.s64 	%rd24, %rd24, 16;
 	add.s64 	%rd23, %rd23, 16;
 	setp.ne.b64 	%p4, %rd28, 0;
-	@%p4 bra 	$L__BB5_6;
-$L__BB5_7:
+	@%p4 bra 	$L__BB10_6;
+$L__BB10_7:
 	mul.wide.u32 	%rd21, %r1, 4;
 	add.s64 	%rd22, %rd4, %rd21;
 	add.rn.f32 	%r57, %r61, %r62;
@@ -715,12 +1306,12 @@ $L__BB5_7:
 	add.rn.f32 	%r59, %r58, %r64;
 	mul.rn.f32 	%r60, %r9, %r59;
 	st.global.b32 	[%rd22], %r60;
-	bra.uni 	$L__BB5_1;
-$L__BB5_3:
+	bra.uni 	$L__BB10_1;
+$L__BB10_3:
 	mul.wide.u32 	%rd5, %r1, 4;
 	add.s64 	%rd6, %rd4, %rd5;
 	st.global.b32 	[%rd6], -10374682;
-$L__BB5_1:
+$L__BB10_1:
 	ret;
 
 }
@@ -762,9 +1353,9 @@ $L__BB5_1:
 	add.s32 	%r1, %r7, %r5;
 	ld.param.b32 	%r8, [sbai_voices_gather_param_18];
 	setp.lt.u32 	%p1, %r1, %r8;
-	@%p1 bra 	$L__BB6_2;
-	bra.uni 	$L__BB6_1;
-$L__BB6_2:
+	@%p1 bra 	$L__BB11_2;
+	bra.uni 	$L__BB11_1;
+$L__BB11_2:
 	ld.param.b32 	%r4, [sbai_voices_gather_param_8];
 	ld.param.b32 	%r3, [sbai_voices_gather_param_6];
 	ld.param.b64 	%rd2, [sbai_voices_gather_param_1];
@@ -778,14 +1369,14 @@ $L__BB6_2:
 	add.s64 	%rd6, %rd4, %rd5;
 	ld.global.b32 	%r2, [%rd6];
 	setp.eq.b32 	%p2, %r4, 2;
-	@%p2 bra 	$L__BB6_5;
+	@%p2 bra 	$L__BB11_5;
 	setp.ne.b32 	%p3, %r4, 0;
-	@%p3 bra 	$L__BB6_6;
+	@%p3 bra 	$L__BB11_6;
 	mul.wide.u32 	%rd9, %r1, 4;
 	add.s64 	%rd10, %rd2, %rd9;
 	st.global.b32 	[%rd10], %r2;
-	bra.uni 	$L__BB6_1;
-$L__BB6_5:
+	bra.uni 	$L__BB11_1;
+$L__BB11_5:
 	mul.wide.u32 	%rd7, %r1, 2;
 	add.s64 	%rd8, %rd2, %rd7;
 	bfe.u32 	%r12, %r2, 16, 1;
@@ -793,13 +1384,13 @@ $L__BB6_5:
 	add.s32 	%r14, %r13, 32767;
 	shr.u32 	%r15, %r14, 16;
 	st.global.b16 	[%rd8], %r15;
-	bra.uni 	$L__BB6_1;
-$L__BB6_6:
+	bra.uni 	$L__BB11_1;
+$L__BB11_6:
 	mul.wide.u32 	%rd11, %r1, 2;
 	add.s64 	%rd12, %rd2, %rd11;
 	cvt.rn.f16.f32 	%rs1, %r2;
 	st.global.b16 	[%rd12], %rs1;
-$L__BB6_1:
+$L__BB11_1:
 	ret;
 
 }
@@ -841,17 +1432,17 @@ $L__BB6_1:
 	add.s32 	%r1, %r15, %r13;
 	ld.param.b32 	%r16, [sbai_voices_part_param_18];
 	setp.lt.u32 	%p1, %r1, %r16;
-	@%p1 bra 	$L__BB7_2;
-	bra.uni 	$L__BB7_1;
-$L__BB7_2:
+	@%p1 bra 	$L__BB12_2;
+	bra.uni 	$L__BB12_1;
+$L__BB12_2:
 	ld.param.b32 	%r9, [sbai_voices_part_param_9];
 	ld.param.b32 	%r7, [sbai_voices_part_param_6];
 	ld.param.b64 	%rd6, [sbai_voices_part_param_2];
 	and.b32 	%r3, %r13, 127;
 	setp.lt.u32 	%p2, %r3, %r7;
-	@%p2 bra 	$L__BB7_11;
-	bra.uni 	$L__BB7_3;
-$L__BB7_11:
+	@%p2 bra 	$L__BB12_11;
+	bra.uni 	$L__BB12_3;
+$L__BB12_11:
 	ld.param.b32 	%r12, [sbai_voices_part_param_16];
 	ld.param.b32 	%r11, [sbai_voices_part_param_11];
 	ld.param.b32 	%r10, [sbai_voices_part_param_10];
@@ -873,7 +1464,7 @@ $L__BB7_11:
 	add.s64 	%rd20, %rd3, %rd19;
 	ld.global.b32 	%r33, [%rd20];
 	setp.eq.b64 	%p5, %rd5, 0;
-	@%p5 bra 	$L__BB7_8;
+	@%p5 bra 	$L__BB12_8;
 	shr.u32 	%r2, %r7, 1;
 	cvt.u64.u32 	%rd2, %r20;
 	cvt.u64.u32 	%rd21, %r2;
@@ -886,51 +1477,51 @@ $L__BB7_11:
 	ld.global.b32 	%r22, [%rd25];
 	mul.rn.f32 	%r5, %r33, %r22;
 	ld.global.b32 	%r6, [%rd25+4];
-	@%p6 bra 	$L__BB7_7;
+	@%p6 bra 	$L__BB12_7;
 	add.s32 	%r26, %r3, %r2;
 	mul.wide.u32 	%rd28, %r26, 4;
 	add.s64 	%rd29, %rd3, %rd28;
 	ld.global.b32 	%r27, [%rd29];
 	mul.rn.f32 	%r28, %r27, %r6;
 	sub.rn.f32 	%r33, %r5, %r28;
-	bra.uni 	$L__BB7_8;
-$L__BB7_3:
+	bra.uni 	$L__BB12_8;
+$L__BB12_3:
 	cvt.u64.u32 	%rd1, %r1;
 	setp.eq.b32 	%p3, %r9, 0;
-	@%p3 bra 	$L__BB7_16;
+	@%p3 bra 	$L__BB12_16;
 	setp.eq.b32 	%p4, %r9, 2;
-	@%p4 bra 	$L__BB7_5;
-	bra.uni 	$L__BB7_6;
-$L__BB7_5:
+	@%p4 bra 	$L__BB12_5;
+	bra.uni 	$L__BB12_6;
+$L__BB12_5:
 	shl.b64 	%rd7, %rd1, 1;
 	add.s64 	%rd8, %rd6, %rd7;
 	st.global.b16 	[%rd8], 0;
-	bra.uni 	$L__BB7_1;
-$L__BB7_16:
+	bra.uni 	$L__BB12_1;
+$L__BB12_16:
 	shl.b64 	%rd9, %rd1, 2;
 	add.s64 	%rd10, %rd6, %rd9;
 	st.global.b32 	[%rd10], 0;
-	bra.uni 	$L__BB7_1;
-$L__BB7_6:
+	bra.uni 	$L__BB12_1;
+$L__BB12_6:
 	shl.b64 	%rd11, %rd1, 1;
 	add.s64 	%rd12, %rd6, %rd11;
 	st.global.b16 	[%rd12], 0;
-	bra.uni 	$L__BB7_1;
-$L__BB7_7:
+	bra.uni 	$L__BB12_1;
+$L__BB12_7:
 	sub.s32 	%r23, %r3, %r2;
 	mul.wide.u32 	%rd26, %r23, 4;
 	add.s64 	%rd27, %rd3, %rd26;
 	ld.global.b32 	%r24, [%rd27];
 	mul.rn.f32 	%r25, %r24, %r6;
 	add.rn.f32 	%r33, %r5, %r25;
-$L__BB7_8:
+$L__BB12_8:
 	mul.rn.f32 	%r4, %r12, %r33;
 	setp.eq.b32 	%p7, %r9, 0;
-	@%p7 bra 	$L__BB7_14;
+	@%p7 bra 	$L__BB12_14;
 	setp.eq.b32 	%p8, %r9, 2;
-	@%p8 bra 	$L__BB7_10;
-	bra.uni 	$L__BB7_15;
-$L__BB7_10:
+	@%p8 bra 	$L__BB12_10;
+	bra.uni 	$L__BB12_15;
+$L__BB12_10:
 	mul.wide.u32 	%rd30, %r1, 2;
 	add.s64 	%rd31, %rd6, %rd30;
 	bfe.u32 	%r29, %r4, 16, 1;
@@ -938,18 +1529,18 @@ $L__BB7_10:
 	add.s32 	%r31, %r30, 32767;
 	shr.u32 	%r32, %r31, 16;
 	st.global.b16 	[%rd31], %r32;
-	bra.uni 	$L__BB7_1;
-$L__BB7_14:
+	bra.uni 	$L__BB12_1;
+$L__BB12_14:
 	mul.wide.u32 	%rd32, %r1, 4;
 	add.s64 	%rd33, %rd6, %rd32;
 	st.global.b32 	[%rd33], %r4;
-	bra.uni 	$L__BB7_1;
-$L__BB7_15:
+	bra.uni 	$L__BB12_1;
+$L__BB12_15:
 	mul.wide.u32 	%rd34, %r1, 2;
 	add.s64 	%rd35, %rd6, %rd34;
 	cvt.rn.f16.f32 	%rs1, %r4;
 	st.global.b16 	[%rd35], %rs1;
-$L__BB7_1:
+$L__BB12_1:
 	ret;
 
 }
@@ -991,9 +1582,9 @@ $L__BB7_1:
 	add.s32 	%r1, %r16, %r14;
 	ld.param.b32 	%r17, [sbai_voices_unfold_param_18];
 	setp.lt.u32 	%p1, %r1, %r17;
-	@%p1 bra 	$L__BB8_2;
-	bra.uni 	$L__BB8_1;
-$L__BB8_2:
+	@%p1 bra 	$L__BB13_2;
+	bra.uni 	$L__BB13_1;
+$L__BB13_2:
 	ld.param.b32 	%r13, [sbai_voices_unfold_param_15];
 	ld.param.b32 	%r12, [sbai_voices_unfold_param_14];
 	ld.param.b32 	%r10, [sbai_voices_unfold_param_12];
@@ -1016,9 +1607,9 @@ $L__BB8_2:
 	setp.lt.u32 	%p3, %r25, %r8;
 	mov.b32 	%r3, 0f00000000;
 	and.pred 	%p4, %p2, %p3;
-	@%p4 bra 	$L__BB8_6;
-	bra.uni 	$L__BB8_3;
-$L__BB8_6:
+	@%p4 bra 	$L__BB13_6;
+	bra.uni 	$L__BB13_3;
+$L__BB13_6:
 	ld.param.b32 	%r11, [sbai_voices_unfold_param_13];
 	ld.param.b64 	%rd1, [sbai_voices_unfold_param_0];
 	mul.wide.u32 	%rd3, %r25, %r11;
@@ -1029,14 +1620,14 @@ $L__BB8_6:
 	mul.wide.u32 	%rd6, %r27, 4;
 	add.s64 	%rd7, %rd5, %rd6;
 	ld.global.b32 	%r3, [%rd7];
-$L__BB8_3:
+$L__BB13_3:
 	ld.param.b64 	%rd2, [sbai_voices_unfold_param_1];
 	setp.eq.b32 	%p5, %r10, 0;
-	@%p5 bra 	$L__BB8_7;
+	@%p5 bra 	$L__BB13_7;
 	setp.eq.b32 	%p6, %r10, 2;
-	@%p6 bra 	$L__BB8_5;
-	bra.uni 	$L__BB8_8;
-$L__BB8_5:
+	@%p6 bra 	$L__BB13_5;
+	bra.uni 	$L__BB13_8;
+$L__BB13_5:
 	mul.wide.u32 	%rd8, %r1, 2;
 	add.s64 	%rd9, %rd2, %rd8;
 	bfe.u32 	%r28, %r3, 16, 1;
@@ -1044,18 +1635,18 @@ $L__BB8_5:
 	add.s32 	%r30, %r29, 32767;
 	shr.u32 	%r31, %r30, 16;
 	st.global.b16 	[%rd9], %r31;
-	bra.uni 	$L__BB8_1;
-$L__BB8_7:
+	bra.uni 	$L__BB13_1;
+$L__BB13_7:
 	mul.wide.u32 	%rd10, %r1, 4;
 	add.s64 	%rd11, %rd2, %rd10;
 	st.global.b32 	[%rd11], %r3;
-	bra.uni 	$L__BB8_1;
-$L__BB8_8:
+	bra.uni 	$L__BB13_1;
+$L__BB13_8:
 	mul.wide.u32 	%rd12, %r1, 2;
 	add.s64 	%rd13, %rd2, %rd12;
 	cvt.rn.f16.f32 	%rs1, %r3;
 	st.global.b16 	[%rd13], %rs1;
-$L__BB8_1:
+$L__BB13_1:
 	ret;
 
 }

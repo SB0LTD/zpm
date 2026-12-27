@@ -53,7 +53,7 @@ const margin = 200;
 const work_card = 192 << 20;
 const work_processor = 320 << 20;
 
-pub const Phase = enum { load, listen, paint, speak };
+pub const Phase = enum { load, tell, listen, paint, speak };
 pub const Watch = struct {
     context: *anyopaque,
     say: *const fn (*anyopaque, Phase, done: u64, total: u64) error{Cancelled}!void,
@@ -82,6 +82,10 @@ pub const Converter = struct {
     hand: Hand = undefined,
     /// Memory for all of it.
     whole: u64 = 0,
+    /// Of it, for a network that works on the same device (speech.sig).
+    more: u64 = 0,
+    /// The size of that network's file, for the bar while loading.
+    more_bytes: u64 = 0,
     listener: listener.Listener = .{},
     likeness: likeness.Likeness = .{},
     colour: flow.Voice = .{},
@@ -103,7 +107,7 @@ pub const Converter = struct {
         const h: Hand = .{ .d = &dry, .s = undefined };
         var l: hand.Loader = .{ .h = &h, .file = &self.file, .count = true };
         try self.bring(&l);
-        return dry.used + @as(u64, if (on_card) work_card else work_processor);
+        return dry.used + self.more + @as(u64, if (on_card) work_card else work_processor);
     }
     fn bring(self: *Converter, l: *hand.Loader) Error!void {
         try self.listener.load(l);
@@ -123,7 +127,7 @@ pub const Converter = struct {
         self.device.stop = stop;
         try self.hand.open(&self.device);
         errdefer self.hand.close();
-        var tell: Loading = .{ .watch = watch, .total = self.bytes.len / 4 };
+        var tell: Loading = .{ .watch = watch, .total = (self.bytes.len + self.more_bytes) / 4 };
         var l: hand.Loader = .{ .h = &self.hand, .file = &self.file, .context = &tell, .say = &Loading.say };
         try self.bring(&l);
         try self.device.breathe();
