@@ -227,8 +227,8 @@ pub const Scanner = struct {
 
     fn file(self: *Scanner, dir_len: usize, len: usize, e: sys.Dir.Entry, first: usize, tensors: *Weights) Error!void {
         const name = e.name;
-        if (gguf_name.isGguf(name)) return self.ggufFile(dir_len, len, name, e, first, false);
-        if (endsFold(name, ".gguf.part")) return self.ggufFile(dir_len, len, name[0 .. name.len - 5], e, first, true);
+        if (gguf_name.isGguf(name) or gguf_name.isTable(name)) return self.ggufFile(dir_len, len, name, e, first, false);
+        if (endsFold(name, ".gguf.part") or endsFold(name, ".gguf_file.part") and gguf_name.isTable(name[0 .. name.len - 5])) return self.ggufFile(dir_len, len, name[0 .. name.len - 5], e, first, true);
         if (endsFold(name, ".safetensors")) {
             tensors.files += 1;
             const size = self.fileSize(len, e) orelse return;

@@ -208,7 +208,9 @@ pub const Engine = struct {
         if (std.mem.startsWith(u8, m.family.name, "qwen")) if (e.text.unwritten()) |blank| {
             var way = options.blocks orelse return m.no("it is a diffusion model, which fills in blocks of words in place of writing one after the other, and it can not be used for this", .{});
             if (!blocks.known(e.text.texts[blank])) return m.no("it is a diffusion model of a kind that this engine does not run; SDAR is one that it runs", .{});
-            if (way.length == 0) way.length = blocks.lengthIn(m.name) orelse blocks.lengthIn(path) orelse 4;
+            var key: [80]u8 = undefined;
+            if (way.length == 0) way.length = m.number(std.fmt.bufPrint(&key, "{s}.block_size", .{m.family.name}) catch unreachable) orelse
+                blocks.lengthIn(m.name) orelse blocks.lengthIn(path) orelse 4;
             if (!blocks.possible(way.length)) return m.no("blocks of {d} tokens can not be done; 4, 8, 16, 32 and 64 can", .{way.length});
             if (options.context < 2 * way.length) return m.no("the context must hold at least two blocks of {d} tokens", .{way.length});
             if (way.rounds == 0 or way.rounds > way.length) way.rounds = way.length;

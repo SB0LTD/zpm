@@ -258,7 +258,7 @@ pub const Catalog = struct {
             try c.openFile(i, part);
             const want: usize = @intCast(@min(c.file_sizes[i], header_room));
             // Try a small piece first; vocabularies need more.
-            var size = @min(want, 1 << 20);
+            var size: usize = @min(want, 1 << 20);
             headers[i] = while (true) {
                 const mark = space.mark();
                 const text = try space.take(u8, size);

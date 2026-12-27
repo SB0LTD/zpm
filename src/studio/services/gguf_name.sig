@@ -12,6 +12,8 @@ pub const Role = enum {
     draft,
     /// Importance matrix: input for quantizing, not a model.
     imatrix,
+    /// A model's lookup table in another precision.
+    table,
 };
 
 pub const Name = struct {
@@ -32,6 +34,14 @@ pub fn isGguf(path: []const u8) bool {
     return path.len > 5 and text.eqlFold(path[path.len - 5 ..], ".gguf");
 }
 
+/// "Model-engram-Q5_1.gguf_file": a GGUF file that is no model, and is called
+/// so to be kept out of the lists of models.
+pub fn isTable(path: []const u8) bool {
+    if (!endsFold(path, ".gguf_file")) return false;
+    const at = if (std.mem.findLastAny(u8, path, "\\/")) |i| i + 1 else 0;
+    return text.findFold(path[at..], "engram") != null;
+}
+
 pub const Split = struct { stem: []const u8, part: u32, parts: u32 };
 
 /// "x-00002-of-00005" gives x, 2, 5. Null when there is no such suffix or it
@@ -45,8 +55,14 @@ pub fn splitSuffix(stem: []const u8) ?Split {
     return .{ .stem = stem[0..dash], .part = @intCast(part), .parts = @intCast(count) };
 }
 
-/// Parse a path ending in ".gguf" (any slash style); null for other files.
+/// Parse a path ending in ".gguf" (any slash style), or a lookup table's;
+/// null for other files.
 pub fn parse(path: []const u8) ?Name {
+    if (isTable(path)) {
+        const from = if (std.mem.findLastAny(u8, path, "\\/")) |i| i + 1 else 0;
+        const stem = path[from .. path.len - ".gguf_file".len];
+        return .{ .stem = stem, .role = .table, .quant = quantLabel(stem) };
+    }
     if (!isGguf(path)) return null;
     const at = if (std.mem.findLastAny(u8, path, "\\/")) |i| i + 1 else 0;
     const dir = path[0..at -| 1];
@@ -209,6 +225,8 @@ test "gguf_name: labels, splits and roles" {
     try expectName("Model-Q4_K_M_v2.gguf", "Model-Q4_K_M_v2", .model, 1, 1, "Q4_K_M");
     try expectName("Qwen3.5-9B-Q4_K_M-no-mtp.gguf", "Qwen3.5-9B-Q4_K_M-no-mtp", .model, 1, 1, "Q4_K_M");
     try expectName("Qwen3.5-9B-Q4_K_M-mtp.gguf", "Qwen3.5-9B-Q4_K_M-mtp", .draft, 1, 1, "Q4_K_M");
+    try expectName("engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file", "Qwen4-35B-A3B-engram-Q5_1", .table, 1, 1, "Q5_1");
+    try testing.expect(parse("x/engram/readme.gguf_file") == null and parse("a-engram-Q5_1.txt") == null);
     try expectName("plain.gguf", "plain", .model, 1, 1, "");
     try testing.expect(parse("model.safetensors") == null);
     try testing.expect(splitSuffix("a-00006-of-00005") == null);

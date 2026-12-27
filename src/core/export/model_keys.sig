@@ -174,6 +174,51 @@ pub fn writeModel(b: *gguf.Builder, c: *map.Config, m: *const map.Map, files: *c
     if (c.arch == .qwen4exp) try writeQwen4(&k, m, files, layers, space);
 }
 
+/// The tokens of a block of a model that writes whole blocks, as its name or
+/// path tells: "-b32".
+pub fn blockLength(name: []const u8) ?usize {
+    var at = name.len;
+    while (at > 1) {
+        at -= 1;
+        if (name[at] != 'b' and name[at] != 'B') continue;
+        // (a folder called "b8" says nothing)
+        if (std.ascii.isAlphanumeric(name[at - 1]) or name[at - 1] == '/' or name[at - 1] == '\\') continue;
+        const from = at + 1;
+        var end = from;
+        while (end < name.len and std.ascii.isDigit(name[end])) end += 1;
+        if (end < name.len and std.ascii.isAlphanumeric(name[end])) continue;
+        const length = std.fmt.parseInt(usize, name[from..end], 10) catch continue;
+        if (length >= 2 and length <= 64 and std.math.isPowerOfTwo(length)) return length;
+    }
+    return null;
+}
+
+/// The same for SDAR, whose settings do not say it: once it is in the file,
+/// the file may get another name.
+pub fn blockSize(c: *const map.Config, folder: []const u8) ?u32 {
+    const kind = c.get("model_type") orelse return null;
+    if (!kind.is("sdar")) return null;
+    if (c.any(&.{ "block_size", "block_length" })) |v| if (v.int()) |n| if (n > 1 and n <= 1 << 16) return @intCast(n);
+    return @intCast(blockLength(folder) orelse return null);
+}
+
+test "model_keys: the length of a block" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 32), blockLength("SDAR-1.7B-Chat-b32"));
+    try t.expectEqual(@as(?usize, 16), blockLength("C:\\models\\SDAR-4B-Chat-b16-Q4_K_M.gguf"));
+    try t.expectEqual(@as(?usize, 32), blockLength("hub/models--JetLM--SDAR-1.7B-Chat-b32/snapshots/2c83b16d"));
+    try t.expectEqual(@as(?usize, 8), blockLength("SDAR 1.7B Chat B8"));
+    for ([_][]const u8{ "", "b", "SDAR-4B-Chat", "a-b3", "a-b128", "a-b32x", "ab32", "b16", "C:\\b8\\SDAR-4B-Chat", "/b8/x" }) |name| try t.expectEqual(@as(?usize, null), blockLength(name));
+    var trouble: []const u8 = "";
+    const plain = try map.Config.read("{\"architectures\": [\"SDARForCausalLM\"], \"model_type\": \"sdar\"}", &trouble);
+    try t.expectEqual(@as(?u32, 32), blockSize(&plain, "x/SDAR-b32"));
+    try t.expectEqual(@as(?u32, null), blockSize(&plain, "x/SDAR"));
+    const says = try map.Config.read("{\"architectures\": [\"SDARForCausalLM\"], \"model_type\": \"sdar\", \"block_size\": 16}", &trouble);
+    try t.expectEqual(@as(?u32, 16), blockSize(&says, "x/SDAR-b32"));
+    const other = try map.Config.read("{\"architectures\": [\"Qwen3ForCausalLM\"], \"model_type\": \"qwen3\"}", &trouble);
+    try t.expectEqual(@as(?u32, null), blockSize(&other, "x/Qwen3-b32"));
+}
+
 fn writeQwen4(k: *Keys, m: *const map.Map, files: *catalog.Catalog, layers: u32, space: *storage.Storage) Error!void {
     const c = k.c;
     const b = k.b;

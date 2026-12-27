@@ -296,10 +296,11 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
 
 # -- Models of noise -------------------------------------------------------------
 
-def make_noise(path, arch, seed=1, unwritten=None):
+def make_noise(path, arch, seed=1, unwritten=None, block=None):
     """A small model of random numbers in halves; its tokens are bytes.
     "mixtral" is what llama's files are called that hold experts.
-    `unwritten`: the token of a diffusion model for a word not written yet."""
+    `unwritten`: the token of a diffusion model for a word not written yet,
+    `block`: how many it writes at once."""
     made_of_experts = arch in ("qwen2moe", "qwen3moe", "granitemoe", "mixtral")
     arch = "llama" if arch == "mixtral" else arch
     r = np.random.default_rng(seed)
@@ -360,6 +361,8 @@ def make_noise(path, arch, seed=1, unwritten=None):
     if arch == "gemma3":
         own.update({"attention.sliding_window": 16, "rope.scaling.type": "linear", "rope.scaling.factor": 8.0})
         del mats["output.weight"]
+    if block:
+        own["block_size"] = block
     if made_of_experts:
         own.update({"expert_count": 8, "expert_used_count": 3, "expert_feed_forward_length": 96})
     if arch == "qwen2moe":
@@ -622,6 +625,13 @@ def blocks(check, engine=None, *more):
         expect("tokens stay for both reasons", sorts == {True, False}, sorts)
         expect("scores and rounds", good)
         if engine:
+            # The option comes before the file, the file before its name.
+            for name, inside, way, want in ("a-b8", 32, [], 32), ("a-b8", None, [], 8), ("a", 16, [], 16), ("a", None, [], 4), ("a-b8", 32, ["--block", "64"], 64):
+                other = os.path.join(d, name + ".gguf")
+                make_noise(other, "qwen3", unwritten="<MASK>", block=inside)
+                e = Engine(engine, "--model", other, "--card", "0", "--context", "512", *way)
+                expect("the length of a block: %s, %s inside, %s" % (name, inside, way), e.ready.get("block") == want, e.ready.get("block"))
+                close(e)
             for way in ["--card", "0"], *([[]] if card else []):
                 answers(check, engine, path, 16, *more, *way, before=card if not way else [])
     print("FAIL" if failed else "PASS")

@@ -10,6 +10,7 @@ pub const disk = @import("disk.sig");
 pub const experts = @import("experts.sig");
 pub const Storage = @import("storage.sig").Storage;
 pub const partial_file = @import("partial_file.sig");
+pub const blockLength = @import("model_keys.sig").blockLength;
 
 test {
     _ = job;

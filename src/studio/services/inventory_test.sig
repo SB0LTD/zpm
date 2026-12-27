@@ -126,6 +126,9 @@ test "inventory: every layout" {
     try temp.write("own\\org\\repo\\UD-Q4_K_XL\\model-UD-Q4_K_XL.gguf", one);
     try temp.write("own\\org\\repo\\mmproj-F16.gguf", one);
     try temp.write("own\\org\\repo\\imatrix.gguf", one);
+    try temp.write("own\\org\\repo\\engram\\model-engram-Q5_1.gguf_file", one);
+    try temp.write("own\\org\\repo\\engram\\model-engram-BF16.gguf_file.part", one[0..100]);
+    try temp.write("own\\org\\repo\\engram\\other.gguf_file", one);
     try temp.write("own\\org\\repo\\model-Q2_K.gguf.part", one[0..100]);
     try temp.write("own\\org\\repo\\model-Q2_K.gguf.part.idx", "x");
     try temp.write("own\\org\\cut\\cut-Q8_0.gguf", one[0 .. one.len - 1]);
@@ -183,6 +186,10 @@ test "inventory: every layout" {
     const ud = try find(got, "org/repo", "UD-Q4_K_XL");
     try testing.expect(std.mem.endsWith(u8, ud.projector, "mmproj-F16.gguf"));
     try testing.expectEqual(inventory.State.partial, (try find(got, "org/repo", "Q2_K")).state);
+    const table = try find(got, "org/repo", "Q5_1");
+    try testing.expect(table.role == .table and table.state == .complete and std.mem.endsWith(u8, table.path, "engram\\model-engram-Q5_1.gguf_file"));
+    const coming = try find(got, "org/repo", "BF16");
+    try testing.expect(coming.role == .table and coming.state == .partial);
     try testing.expectEqual(inventory.State.damaged, (try find(got, "org/cut", "Q8_0")).state);
     const loose = try find(got, "loose", "Q8_0");
     try testing.expect(loose.projector.len == 0);
@@ -208,7 +215,7 @@ test "inventory: every layout" {
     _ = try find(got, "top", "Q8_0");
     try testing.expectEqual(inventory.State.damaged, (try find(got, "junk", "")).state);
     try testing.expect(roots[5].status == .missing and roots[4].status == .ok and roots[4].models == 2);
-    try testing.expectEqual(@as(usize, 18), got.len);
+    try testing.expectEqual(@as(usize, 20), got.len);
 
     // Full buffers and cancelling are errors, with what was found so far.
     var few: [3]inventory.Model = undefined;

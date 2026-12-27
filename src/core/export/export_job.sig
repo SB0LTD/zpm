@@ -302,8 +302,10 @@ pub const Job = struct {
             j.trouble = "";
             try keys.writeTokenizer(&b, c, o.adapter, o.source, &j.trouble, j.space);
             j.trouble = "";
+            // (the name that others give the block of such a model, too)
+            var key: [80]u8 = undefined;
+            if (keys.blockSize(c, o.source)) |n| b.number(std.fmt.bufPrint(&key, "{s}.block_size", .{c.arch.name()}) catch unreachable, u32, n);
             if (try j.pooling()) |kind| {
-                var key: [80]u8 = undefined;
                 b.number(std.fmt.bufPrint(&key, "{s}.pooling_type", .{c.arch.name()}) catch unreachable, u32, kind);
                 try j.note("This model turns texts into vectors. The file is for programs that search with it; the chat has no use for it.", .{});
             }

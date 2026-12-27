@@ -327,7 +327,7 @@ test "export: a model that chooses among options says how, in a GGUF and in a fo
     try runJob(o, &seen);
     const bytes = try load(p.path("out/d-F32.gguf", .{}));
     var space = x.Storage.init(&work);
-    const h = try @import("gguf_header.sig").read(bytes, bytes.len, &space);
+    const h = try x.gguf.read(bytes, bytes.len, &space);
     try testing.expectEqualStrings("openjev", h.find("lfm3.decision.type").?.str().?);
     try testing.expectEqual(1.5, h.find("lfm3.decision.temperature.choice").?.float().?);
     try testing.expectEqual(0.75, h.find("lfm3.decision.temperature.noul").?.float().?);
@@ -535,9 +535,38 @@ fn makeExperts(path: []const u8, arch: []const u8) !void {
     try f.appendAll(try b.finish());
     const data = file_bytes[0..@intCast(at)];
     for (data, 0..) |*c, i| c.* = @truncate(i *% 0x9E3779B1 >> 13);
-    // Numbers that are none would be refused.
+    // Numbers that are none would be refused, also as the scale of a block,
+    // which may begin at any even place.
+    for (data) |*c| c.* &= 0xbf;
     for (std.mem.bytesAsSlice([4]u8, data)) |*w| w[3] = 0x3d;
     try f.appendAll(data);
+}
+test "export: a GGUF whose header is longer than the first piece read of it" {
+    var p = Place{ .tmp = testing.tmpDir(.{}) };
+    defer p.tmp.cleanup();
+    const path = p.path("long.gguf", .{});
+    const S = struct {
+        var bytes: [3 << 20]u8 = undefined;
+        var room: [16 << 20]u8 align(16) = undefined;
+    };
+    // One key of text and no tensors; real vocabularies are as long.
+    var w: std.Io.Writer = .fixed(&S.bytes);
+    const long = S.bytes.len - 100;
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 1, .little);
+    try w.writeInt(u64, 4, .little);
+    try w.writeAll("long");
+    try w.writeInt(u32, 8, .little);
+    try w.writeInt(u64, long, .little);
+    try w.splatByteAll('a', long);
+    try saveText(path, w.buffered());
+    var space = x.Storage.init(&S.room);
+    var c: x.catalog.Catalog = .{};
+    try c.openGguf(path, 128 << 20, &space);
+    defer c.close();
+    try testing.expectEqual(@as(usize, long), c.gguf.?.find("long").?.str().?.len);
 }
 test "export: experts left out of a GGUF, the others as they were" {
     var p = Place{ .tmp = testing.tmpDir(.{}) };

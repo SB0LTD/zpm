@@ -8,8 +8,8 @@ const std = @import("std");
 pub const most = 64;
 
 pub const Way = struct {
-    /// Tokens of a block, a power of two. The model's file does not say it;
-    /// 0: what its name ends in, as "-b32", and else 4.
+    /// Tokens of a block, a power of two. 0: what the file says, or its name,
+    /// as "-b32", and else 4.
     length: usize = 0,
     /// At most this many rounds fill a block; 0: as many as it has tokens.
     rounds: usize = 0,
@@ -30,21 +30,7 @@ pub fn possible(length: usize) bool {
     return length >= 2 and length <= most and std.math.isPowerOfTwo(length);
 }
 
-/// The length that a model's name or path tells.
-pub fn lengthIn(name: []const u8) ?usize {
-    var at = name.len;
-    while (at > 1) {
-        at -= 1;
-        if (name[at] != 'b' and name[at] != 'B' or std.ascii.isAlphanumeric(name[at - 1])) continue;
-        const from = at + 1;
-        var end = from;
-        while (end < name.len and std.ascii.isDigit(name[end])) end += 1;
-        if (end < name.len and std.ascii.isAlphanumeric(name[end])) continue;
-        const length = std.fmt.parseInt(usize, name[from..end], 10) catch continue;
-        if (possible(length)) return length;
-    }
-    return null;
-}
+pub const lengthIn = @import("model_export").blockLength;
 
 pub const Found = struct { token: u32 = 0, share: f32 = 0 };
 /// The likeliest token and its probability; not a number when a score is none.
@@ -115,14 +101,6 @@ pub fn whole(bytes: []u8) []u8 {
         at += len;
     }
     return bytes[0..n];
-}
-
-test "the length of a block in a name" {
-    const t = std.testing;
-    try t.expectEqual(@as(?usize, 32), lengthIn("SDAR-1.7B-Chat-b32"));
-    try t.expectEqual(@as(?usize, 16), lengthIn("C:\\models\\SDAR-4B-Chat-b16-Q4_K_M.gguf"));
-    try t.expectEqual(@as(?usize, 8), lengthIn("SDAR 1.7B Chat B8"));
-    for ([_][]const u8{ "", "b", "SDAR-4B-Chat", "a-b3", "a-b128", "a-b32x", "ab32", "b16" }) |name| try t.expectEqual(@as(?usize, null), lengthIn(name));
 }
 
 test "the surest tokens of a block stay" {

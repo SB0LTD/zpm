@@ -63,8 +63,8 @@
 //! answers come as `block` events while they are made. For them only:
 //!
 //!   --block N            tokens of a block: 4, 8, 16, 32 or 64. It is what the
-//!                        model was trained with (what its name ends in, as
-//!                        -b32, and else 4)
+//!                        model was trained with (what its file says as
+//!                        qwen3.block_size, or its name, as -b32, and else 4)
 //!   --block-rounds N     at most so many rounds for a block; fewer are faster
 //!                        and guess more (as many as it has tokens)
 //!   --block-sure X       tokens with a larger probability than this stay in
