@@ -149,6 +149,7 @@ pub const Link = struct {
     title_start: u32 = 0,
     title_end: u32 = 0,
     kind: LinkKind,
+    /// Its address may still grow (only while streaming): not to be opened.
     open: bool = false,
 };
 
@@ -2436,6 +2437,8 @@ const Inline = struct {
             if (s[i] == ']' and x.n_brackets > 0) break;
             if ((s[i] == '*' or s[i] == '~') and (i + 1 == s.len or !isWord(s[i + 1]))) break;
         }
+        // More of the address may follow, also after a full stop.
+        const growing = x.tail and i == s.len;
         // Closing punctuation belongs to the sentence.
         var opens: u32 = 0;
         var closes: u32 = 0;
@@ -2459,7 +2462,7 @@ const Inline = struct {
         if (i <= scheme or (www and i <= 4)) return;
         try x.flush(at);
         const a = x.base + at;
-        const link = try x.addLink(.{ .dest_start = a, .dest_end = a + @as(u32, @intCast(i)), .kind = if (www) .www else .autolink });
+        const link = try x.addLink(.{ .dest_start = a, .dest_end = a + @as(u32, @intCast(i)), .kind = if (www) .www else .autolink, .open = growing });
         const sp = try x.emit(.text, at, at + i);
         sp.link = link;
         x.skipTo(at + i);

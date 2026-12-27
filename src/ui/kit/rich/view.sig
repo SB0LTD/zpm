@@ -985,7 +985,7 @@ const Painter = struct {
         const label = std.mem.trim(u8, p.out.chars[label_at..p.out.n_chars], " ");
         const url = doc.url(it.link, p.out.chars[p.out.n_chars..]) orelse return error.OutputFull;
         p.out.n_chars += url.len;
-        try p.add(.{ .id = id, .role = .link, .action = .open_link, .label = label, .value = url, .rect = box, .enabled = md.safeUrl(url), .block = leaf.block, .link = it.link, .region = leaf.region, .at = start.start, .part = part });
+        try p.add(.{ .id = id, .role = .link, .action = .open_link, .label = label, .value = url, .rect = box, .enabled = md.safeUrl(url) and !p.lay.doc.links[it.link].open, .block = leaf.block, .link = it.link, .region = leaf.region, .at = start.start, .part = part });
     }
 
     /// Whether the pointer is on any line of a link.

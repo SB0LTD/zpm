@@ -447,6 +447,33 @@ test "the unfinished end looks finished" {
     try t.expect(!bad);
 }
 
+test "an address that may still grow is marked" {
+    const pairs = [_]struct { []const u8, bool }{
+        .{ "see [text](https://one.exampl", true },
+        .{ "see [text](https://one.example/)", false },
+        .{ "see [text](https://one.example/) for", false },
+        .{ "see https://one.exampl", true },
+        .{ "see https://one.", true },
+        .{ "see https://one.example.", true },
+        .{ "see https://one.example for", false },
+        .{ "see www.one.exampl", true },
+    };
+    for (pairs) |c| {
+        var p = md.Parser.init(small.storage());
+        try p.update(c[0], false);
+        const links = p.doc().links;
+        if (links.len == 0) {
+            try t.expect(!c[1]);
+            continue;
+        }
+        errdefer std.debug.print("in: {s}\n", .{c[0]});
+        try t.expectEqual(c[1], links[links.len - 1].open);
+        // Nothing grows any more once the answer is complete.
+        try p.update(c[0], true);
+        for (p.doc().links) |l| try t.expect(!l.open);
+    }
+}
+
 // ── Streaming equals parsing at once ─────────────────────────────────────
 
 fn sameDoc(a: md.Doc, b: md.Doc) !void {
