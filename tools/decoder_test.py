@@ -1023,7 +1023,7 @@ def cards(check, engine, model, *more):
                 expect(name + ": the shares", all(abs(r[1] - on * c) <= 1 for r, c in zip(runs, counts)), runs)
             expect(name + ": the same scores", len(got) == len(want) == len(ids) * vocabulary and want.std() > 0 and (got == want).all(), "%d of %d differ" % ((got != want).sum() if len(got) == len(want) else -1, len(want)))
 
-    asks = [dict(messages=[{"role": "user", "content": x}], thinking=False, max_tokens=80, temperature=t, seed=5) for x, t in (("Write a story about a ferry.", 0), (text + "\nWho is this about?", 0.8), ("Count from 1 to 30.", 0))]
+    asks = [dict(messages=[{"role": "user", "content": x}], thinking=False, max_tokens=80, temperature=t, seed=5) for x, t in (("Write a story about a ferry.", 0), (text * 3 + "\nWho is this about?", 0.8), ("Count from 1 to 30.", 0))]  # (128 tokens are the fewest that are kept)
     said = {}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         for name, way in ("one", []), ("two", ["--cards", "0,0", "--card-shares", "70,30"]):
