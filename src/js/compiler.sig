@@ -1629,6 +1629,7 @@ pub const Compiler = struct {
             try c.closure(p.node(m.b).a);
             try c.op(.define_method_key);
         } else {
+            if (kind == .get or kind == .set) p.funcs.items[p.node(m.b).a].name = Value.str(try strings.intern(c.vm, try strings.flat(c.vm, try strings.concat(c.vm, try strings.atom(c.vm, if (kind == .get) "get " else "set "), p.node(m.a).v.asStr()))));
             try c.closure(p.node(m.b).a);
             try c.op1(.define_method, try c.konst(try strings.key(c.vm, p.node(m.a).v.asStr())));
         }

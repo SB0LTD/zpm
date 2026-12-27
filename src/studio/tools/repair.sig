@@ -214,6 +214,11 @@ pub const Parser = struct {
 
     fn takeNative(self: *Parser, tools: []const Tool, repaired: bool) bool {
         for (self.native.list()) |call| {
+            // (behind one in tags; at the start `series` reads it)
+            if (call.json.len != 0) {
+                if (!self.object(call.json, repaired or !std.mem.startsWith(u8, call.json, "{\"name\""))) return false;
+                continue;
+            }
             const schema: []const u8 = for (tools) |*tool| {
                 if (eql(tool.name, call.name)) break tool.parameters;
             } else "{}";
@@ -390,6 +395,10 @@ test "repair: the spellings models use" {
     // End tags missing after a whole argument.
     try one("<tool_call>\n<function=run_command>\n<parameter=command>\ndir\n</parameter>\n", "run_command", "{\"command\":\"dir\"}");
     try testing.expectEqual(@as(usize, 2), calls_of("<tool_call>\n<function=a>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n</function>\n</tool_call>").len);
+    // Both forms in one answer.
+    const both = calls_of("<tool_call>\n<function=a>\n</function>\n</tool_call>\n<tool_call>{\"name\":\"b\",\"arguments\":{\"n\":\"1\"}}</tool_call>");
+    try testing.expectEqual(@as(usize, 2), both.len);
+    try testing.expectEqualStrings("{\"n\":\"1\"}", both[1].arguments);
 }
 
 test "repair: prose and quoted code never run" {

@@ -135,6 +135,7 @@ pub const Server = struct {
         for (s.slots) |*slot| slot.* = .{ .tokens = try space.take(u32, context), .next = try space.take(u32, context), .sampler = &(try space.take(Sampler, 1))[0], .held = .{ .table = &s.table, .form = &(try space.take(form.Form, 1))[0] } };
         s.form = .{};
         try s.table.init(e.text.texts, space);
+        s.table.closers = .{ e.text.special("</tool_call>"), e.text.special("<|/tool_call|>"), null };
         s.odd_calls = false;
         const marks = [_]struct { []const u8, form.Way }{ .{ "<tool_call>", .one }, .{ "[TOOL_CALLS]", .list }, .{ "<|tool_call|>", .list }, .{ "<|python_tag|>", .parameters } };
         for (marks, 0..) |mark, i| if (e.text.special(mark[0])) |id| {

@@ -14,7 +14,7 @@ const mark = 1;
 const Vocabulary = struct {
     texts: []const []const u8,
     pub fn of(v: Vocabulary, id: u32, _: []u8) []const u8 {
-        return if (id <= mark) "" else v.texts[id];
+        return if (id <= mark or id == close) "" else v.texts[id];
     }
 };
 const pieces = [_][]const u8{
@@ -22,7 +22,8 @@ const pieces = [_][]const u8{
     "\\ud83d", "\\ude00", "subject", "message", "urgency", "next", "_steps", "low", "normal", "high", "\"low", "\"high\"", "user", "assistant", "true", "false", "null", "tru", "name", "city", "kind", "children",
     "cat", " cat", "the", " the", "AB", "AB-", "12", "100", "0.", ".5", "e1", "-1", "00", "ab", "bb", "\u{e9}", "\u{4f60}", "\u{1f600}", "\xe4\xbd", "\xa0", "\xf0\x9f", "a\"", "a\\", ".\"}", "value", "nodes",
 };
-const small = 2 + 256 + pieces.len;
+const close = 2 + 256 + pieces.len;
+const small = close + 1;
 const S = struct {
     var texts: [small][]const u8 = undefined;
     var one: [256]u8 = undefined;
@@ -40,7 +41,8 @@ fn prepare() !void {
         c.* = @intCast(i);
         S.texts[2 + i] = S.one[i..][0..1];
     }
-    @memcpy(S.texts[258..], &pieces);
+    @memcpy(S.texts[258..close], &pieces);
+    S.texts[close] = "</tool_call>";
     try expect(form.Table.bytesFor(&S.texts) <= S.room.len);
     var space: Storage = .init(&S.room);
     try S.table.init(&S.texts, &space);
@@ -274,6 +276,7 @@ fn closing(s: *const form.State, more: u32) u8 {
 fn beginning(node: u16) u8 {
     const f = &S.f;
     return switch (f.nodes[node]) {
+        .row => |r| beginning(f.links[r.parts.at]),
         .choice => |c| {
             var best = f.links[c.at];
             for (f.links[c.at..][0..c.len]) |i| if (f.levels[i] < f.levels[best]) {
@@ -497,6 +500,15 @@ test "forms that can not be kept to are refused" {
     }
 }
 
+/// The mask says of each token what the machine says.
+fn sameAsMask() !void {
+    for (&S.scores) |*x| x.* = 0;
+    S.held.apply(&S.scores, end);
+    for (S.scores, 0..) |x, id| {
+        const fits = if (id == end) S.held.mayEnd() else S.held.fits(@intCast(id));
+        try expect(fits == (x == 0));
+    }
+}
 test "tool calls held to the tool's own form" {
     try prepare();
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false}}},{\"type\":\"function\",\"function\":{\"name\":\"now\"}}]";
@@ -513,29 +525,57 @@ test "tool calls held to the tool's own form" {
     var before = h.*;
     try expect(h.prefix("{\"town\"").len == 2);
     h.* = before;
-    const rest = "{\"city\": \"Bern\"}}\nfree again";
-    try expect(h.prefix(rest).len == rest.len and h.mayEnd());
+    // After the call only its mark, whole; then it is free again.
+    const rest = "{\"city\": \"Bern\"}}";
+    try expect(h.prefix(rest).len == rest.len and !h.mayEnd() and h.narrow());
+    const after = h.*;
+    for ([_][]const u8{ "}", ">Add</button>", "\n\n", "\n}", "</tool>", "</tool_call\n", "\n<tool_call>", "," }) |bad| {
+        h.* = after;
+        try expect(h.prefix(bad).len < bad.len);
+    }
+    for ([_][]const u8{ "</tool_call>", "\n</tool_call>\nfree }again", " </tool_call>}" }) |good| {
+        h.* = after;
+        try expect(h.prefix(good).len == good.len and h.mayEnd() and !h.narrow());
+    }
+    // The mark as one token, only in its place, and another call after it.
+    S.table.closers[0] = close;
+    for ([_]usize{ 0, 1 }) |blanks| {
+        h.* = after;
+        try expect(h.prefix("\n"[0..blanks]).len == blanks and h.fits(close));
+        try expect(!h.fits(end));
+        try sameAsMask();
+        try expect(h.take(close) and h.mayEnd() and h.take(mark) and !h.fits(close));
+        try sameAsMask();
+    }
+    h.* = after;
+    try expect(h.prefix("</to").len == 4 and !h.fits(close) and !h.mayEnd());
+    try sameAsMask();
     // Only a call, of a tool that is there, its name first.
     inline for (.{ .{ "{\"subject\"", 2 }, .{ "{\"name\":\"put\"", 9 }, .{ "{\"name\":\"get\"}", 13 }, .{ "{\"arguments\"", 2 }, .{ "[{", 0 }, .{ "{\"name\":\"now\",\"parameters\"", 15 } }) |c| {
         h.begin(false);
         try expect(h.take(mark) and h.prefix(c[0]).len == c[1]);
-        for (&S.scores) |*x| x.* = 0;
-        h.apply(&S.scores, end);
-        for (S.scores, 0..) |x, id| if (id != end) try expect(h.fits(@intCast(id)) == (x == 0));
+        try sameAsMask();
     }
     S.table.ways[0] = .parameters;
     h.begin(false);
-    const llama = "{\"name\": \"get\", \"parameters\": {\"city\": \"Bern\"}}; more";
-    try expect(h.take(mark) and h.prefix(llama).len == llama.len and h.mayEnd());
+    const llama = "{\"name\": \"get\", \"parameters\": {\"city\": \"Bern\"}}";
+    try expect(h.take(mark) and h.prefix(llama).len == llama.len and h.mayEnd() and h.prefix("}").len == 0);
+    try expect(h.prefix("; ").len == 2 and !h.mayEnd() and h.prefix("x").len == 0 and h.prefix(llama).len == llama.len and h.mayEnd());
     S.table.ways[0] = .list;
     h.begin(false);
     const two = "[{\"name\": \"get\", \"arguments\": {\"city\": \"Bern\"}}, {\"name\": \"now\", \"arguments\": {}}";
-    try expect(h.take(mark) and h.prefix(two).len == two.len and !h.mayEnd() and h.prefix("]").len == 1 and h.mayEnd());
+    try expect(h.take(mark) and h.prefix(two).len == two.len and !h.mayEnd() and h.prefix("]").len == 1 and h.mayEnd() and h.prefix("}").len == 0);
+    try expect(!h.fits(close));
+    S.table.closers[1] = close;
+    try sameAsMask();
+    try expect(h.take(close) and h.prefix("free").len == 4);
     S.table.ways[0] = .one;
     // Bare, several in a list, one without parameters.
     h.begin(false);
     const list = "[{\"name\":\"now\",\"parameters\":{\"any\":1}},{\"name\":\"get\",\"parameters\":{\"city\":\"";
     try expect(h.prefix(list).len == list.len and h.mode == .arguments);
+    // Its end is held too, and the list goes on.
+    try expect(h.prefix("Bern\"}").len == 6 and h.prefix(">").len == 0 and !h.mayEnd() and h.prefix("}, {\"name\":\"now\",\"parameters\":").len == 30 and h.mode == .arguments);
     // A tool that is not there is no matter of ours.
     h.begin(false);
     const other = "{\"name\":\"put\",\"arguments\":[1]}";
@@ -554,7 +594,7 @@ test "tool calls held to the tool's own form" {
     try S.f.open(ticket);
     try S.f.openTools(tools, false);
     h.begin(true);
-    const loose = "{\"name\": \"get\", \"arguments\": {\"town\": 5}}";
+    const loose = "{\"name\": \"get\", \"arguments\": {\"town\": 5}}\n</tool_call>";
     try expect(h.take(mark) and h.prefix(loose).len == loose.len and h.mayEnd());
     h.begin(true);
     before = h.*;

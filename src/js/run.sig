@@ -446,7 +446,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 a.proto = vm.proto.object;
                 try object.add(vm, a, Value.str(vm.a.length), Value.count(r.args.len), val.PropFlags.hidden);
                 try object.add(vm, a, Value.sym(vm.sym.iterator), Value.obj(vm.array_values), val.PropFlags.hidden);
-                if (!code.flags.strict) try object.add(vm, a, try vm.key("callee"), Value.obj(r.func), val.PropFlags.hidden);
+                if (code.flags.strict or !code.flags.simple_params) a.flags.lazy = true else try object.add(vm, a, try vm.key("callee"), Value.obj(r.func), val.PropFlags.hidden);
                 sp[0] = Value.obj(a);
                 sp += 1;
             },
@@ -602,7 +602,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 const name = consts[u32At(pc)];
                 pc += 4;
                 if (object.find(vm.lexicals, name) != null) return declared(vm, name);
-                if (!try object.has(vm, vm.global, name)) try object.add(vm, vm.global, name, Value.undef, .{ .configurable = false });
+                if (object.find(vm.global, name) == null) try object.add(vm, vm.global, name, Value.undef, .{ .configurable = false });
             },
             .declare_lexical => {
                 const name = consts[u32At(pc)];
@@ -808,7 +808,7 @@ fn step(vm: *Vm, first: *Run, now: *Run) Error!Value {
                 if (!computed) pc += 4;
                 const how = pc[0];
                 pc += 1;
-                if (computed) nameClosure(f, k);
+                if (computed) nameClosure(f, if (how & 3 == 0) k else try prefixed(vm, k, how & 3 == 1));
                 sp -= @as(usize, if (computed) 2 else 1);
                 const o = (sp - 1)[0].asObj();
                 f.asObj().d.function.home = o;
@@ -1728,6 +1728,10 @@ fn noPrivate(vm: *Vm, k: Value, how: []const u8) Error {
 fn declared(vm: *Vm, name: Value) Error {
     var b: [80]u8 = undefined;
     return vm.throw(.SyntaxError, "Identifier '{s}' has already been declared", .{vm.keyText(name, &b)});
+}
+fn prefixed(vm: *Vm, k: Value, get: bool) Error!Value {
+    const n = if (k.isSymbol()) (try vm.symbolName(k)).asStr() else try vm.toString(k);
+    return Value.str(try strings.flat(vm, try strings.concat(vm, try strings.atom(vm, if (get) "get " else "set "), n)));
 }
 fn nameClosure(v: Value, k: Value) void {
     if (v.as(.function)) |f| {

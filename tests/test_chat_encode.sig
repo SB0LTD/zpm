@@ -130,10 +130,33 @@ test "tool calls the model writes" {
 
     const call = answer[std.mem.indexOf(u8, answer, "<tool_call>").?..std.mem.lastIndexOf(u8, answer, "\n<tool_call>").?];
     for (1..call.len) |cut| if (cut >= "<tool_call>".len) try t.expectError(error.Unfinished, parsed.parse(call[0..cut]));
-    try t.expectError(error.Malformed, parsed.parse("<tool_call>\n{\"name\":\"find\"}\n</tool_call>"));
     try t.expectError(error.Malformed, parsed.parse("<tool_call><function=></function></tool_call>"));
     try t.expectError(error.TooManyCalls, parsed.parse("<tool_call><function=f></function></tool_call>" ** 33));
     try t.expectError(error.TooManyParameters, parsed.parse("<tool_call><function=f>" ++ "<parameter=a>1</parameter>" ** 257 ++ "</function></tool_call>"));
+}
+
+test "tool calls written as JSON keep their types" {
+    var parsed: chat.ToolCalls = .{};
+    var out: [1024]u8 = undefined;
+    const one = "<tool_call>\n{\"name\": \"find\", \"arguments\": {\"q\": \"3\", \"n\": 2.50, \"in\": {\"x\": [1, null, \"}\\\"</tool_call>\"]}}}\n</tool_call>";
+    try parsed.parse("I will. " ++ one ++ "<tool_call>{\"name\":\"stop\"}</tool_call>\n<tool_call>\n<function=go>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call> Done.");
+    try t.expectEqualStrings("I will.", parsed.content);
+    try t.expectEqualStrings("Done.", parsed.tail);
+    // The schema says nothing here: what is JSON already stays as it is.
+    try t.expectEqualStrings("[{\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":{\"q\": \"3\", \"n\": 2.50, \"in\": {\"x\": [1, null, \"}\\\"</tool_call>\"]}}}},{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"stop\",\"arguments\":{}}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"go\",\"arguments\":{\"n\":1}}}]", try parsed.writeMessageCalls("", "c", &out));
+    for (1..one.len) |cut| if (cut >= "<tool_call>".len) try t.expectError(error.Unfinished, parsed.parse(one[0..cut]));
+
+    // An object written out in a string, and what is none.
+    try parsed.parse("<tool_call>{\"name\":\"f\",\"parameters\":\"{\\\"a\\\": 1}\"}</tool_call>");
+    try t.expectEqualStrings("[{\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{\"a\": 1}}}]", try parsed.writeMessageCalls("", "c", &out));
+    try t.expectError(error.Full, parsed.writeMessageCalls("", "c", out[0..70]));
+    try parsed.parse("<tool_call>{\"name\":\"f\",\"arguments\":\"no\"}</tool_call>");
+    try t.expectError(error.Malformed, parsed.writeMessageCalls("", "c", &out));
+    for ([_][]const u8{ "{'name':'f'}", "{}", "{\"name\":\"\"}", "{\"name\":1}", "{\"name\":\"f\",\"arguments\":[1]}", "{\"name\":\"f\"} x", "[{\"name\":\"f\"}]" }) |bad| {
+        var room: [128]u8 = undefined;
+        try t.expectError(error.Malformed, parsed.parse(try std.fmt.bufPrint(&room, "<tool_call>{s}</tool_call>", .{bad})));
+    }
+    try t.expectError(error.TooManyCalls, parsed.parse("<tool_call>{\"name\":\"f\"}</tool_call>" ** 33));
 }
 
 test "an answer has one key as text and as tool_calls, and another when edited" {
@@ -145,6 +168,9 @@ test "an answer has one key as text and as tool_calls, and another when edited" 
         const key = chat.answerKey(dialect, written, &scratch).?;
         try t.expectEqual(key, chat.answerKey(dialect, back, &scratch).?);
         try t.expect(key != chat.answerKey(dialect, edited, &scratch).?);
+        var other = written;
+        other.content = "Hm.\n<tool_call>{\"name\": \"find\", \"arguments\": {\"q\": \"a b\", \"n\": 3}}</tool_call>";
+        try t.expectEqual(key, chat.answerKey(dialect, other, &scratch).?);
     }
 }
 

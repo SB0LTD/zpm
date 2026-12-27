@@ -220,7 +220,6 @@ test "a chat template survives the trip" {
 
 test "a request without guesses survives the trip" {
     var out: [512]u8 = undefined;
-    var store: p.RequestStore = undefined;
     for ([_]bool{ true, false }) |guess| {
         const line = try p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "x" }}, .guess = guess } });
         try t.expectEqual(!guess, std.mem.indexOf(u8, line, "guess") != null);
@@ -414,4 +413,21 @@ test "parts that are not right are refused" {
         var line: [4096]u8 = undefined;
         try t.expectError(case[1], p.decodeRequest(try std.fmt.bufPrint(&line, "{{\"op\":\"generate\",\"id\":1,\"messages\":[{s}]}}", .{case[0]}), &store));
     }
+}
+
+test "a form goes along and is checked" {
+    const start = "{\"op\":\"generate\",\"id\":1,\"messages\":[]";
+    const plain = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{} } });
+    try t.expect(std.mem.indexOf(u8, plain, "form") == null);
+    const line = try p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .form = "{\"type\":\n\"object\"}", .tool_forms = true } });
+    const back = (try p.decodeRequest(line[0 .. line.len - 1], &store)).generate;
+    try t.expectEqualStrings("{\"type\": \"object\"}", back.form);
+    try t.expect(back.tool_forms);
+    try t.expectEqualStrings("", (try p.decodeRequest(start ++ ",\"form\":null}", &store)).generate.form);
+    try refused(error.BadField, start ++ ",\"form\":[]}");
+    try refused(error.BadField, start ++ ",\"form\":\"json\"}");
+    try t.expectError(error.BadJson, p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{}, .form = "[]" } }));
+    var text: [64]u8 = undefined;
+    const said = try p.writeEvent(&line_buffer, .{ .ready = .{ .model = "m", .context = 1, .load_ms = 1, .features = .{ .forms = true } } });
+    try t.expect((try p.decodeEvent(said[0 .. said.len - 1], &text)).ready.features.forms);
 }

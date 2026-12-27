@@ -172,3 +172,50 @@ addEventListener('load',()=>console.log('all'));
 <p style="font:20px/1.5 sans-serif"><ruby><span id=a>AB</span><rp>(</rp><rt id=b>x</rt><rp>)</rp></ruby> <span id=c>C</span></p>
 <script>const r=(i)=>document.getElementById(i).getBoundingClientRect(),A=r('a'),B=r('b'),C=r('c');console.log(B.bottom<=A.top+6,Math.abs((A.left+A.right-B.left-B.right)/2)<1,Math.abs(A.bottom-C.bottom)<1,B.height)</script>
 = true true true 10
+--- names of elements give way to what scripts make
+<script id=__NEXT_DATA__ type=application/json>{"page":"/"}</script><p id=a1></p><p id=a2></p><p id=a3></p><p id=a4></p><p id=a5></p><p id=toString></p><p id=addEventListener></p>
+<script>
+"use strict";
+console.log(__NEXT_DATA__.textContent,'__NEXT_DATA__' in window,Object.hasOwn(window,'__NEXT_DATA__'));
+window.__NEXT_DATA__=JSON.parse(document.getElementById('__NEXT_DATA__').textContent);
+console.log(__NEXT_DATA__.page,Object.hasOwn(window,'__NEXT_DATA__'));
+delete window.__NEXT_DATA__;console.log(__NEXT_DATA__.id);
+a1=1;Object.defineProperty(window,'a5',{value:5,configurable:true});
+console.log(a1,a5,typeof toString,typeof addEventListener,typeof a6);
+</script>
+<script>var a2;function a3(){} let a4=4;console.log(typeof a2,typeof a3,a4,window.a4.id)</script>
+= {"page":"/"} true false
+= / true
+= __NEXT_DATA__
+= 1 5 function function undefined
+= undefined function 4 a4
+--- the names in a document and in a form
+<form name=fo><input name=action><input name=plain></form><img name=pic id=pid><form name=title></form>
+<script>console.log(document.fo===fo,document.pic===document.pid,document.title.tagName,'zz' in document);fo.plain=1;fo.mine=2;document.fo=3;console.log(fo.plain.name,fo.mine,document.fo.tagName,fo.action.name)</script>
+= true true FORM false
+= plain 2 FORM action
+--- one of a kind: their classes, times, documents of their own
+<p id=p></p><script>
+console.log(navigator instanceof Navigator,location instanceof Location,history instanceof History,performance instanceof Performance,Object.hasOwn(history,'pushState'),typeof History.prototype.pushState,String(navigator),typeof setImmediate);
+const was=History.prototype.pushState;History.prototype.pushState=function(...a){console.log('pushed',a[2]);return was.apply(this,a)};history.pushState({a:1},'','?x');console.log(location.search,history.state.a);
+performance.mark('a',{startTime:5,detail:{q:1}});performance.mark('b',{startTime:9});const m=performance.measure('m','a','b'),n=performance.measure('n',{start:'a',duration:2});
+console.log(m.startTime,m.duration,n.duration,performance.measure('o','navigationStart','a').duration,performance.getEntriesByName('a','mark')[0].detail.q);
+performance.clearMarks('a');try{performance.measure('x','a')}catch(e){console.log(e.name)}
+console.log(performance.getEntriesByType('mark').length,performance.getEntriesByType('navigation')[0].type,performance.getEntriesByType('measure').length);
+const d=document.implementation.createHTMLDocument('');d.body.innerHTML='<form></form><form></form>';console.log(d.body.childNodes.length,d.body.firstChild.ownerDocument===d,d.defaultView,p.ownerDocument===document,document.ownerDocument);
+const a=document.createAttribute('Title');a.value='t';p.setAttributeNode(a);console.log(p.title,a.ownerElement===p,p.webkitMatchesSelector('[title=t]'));
+new PerformanceObserver(l=>console.log(l.getEntries().map(e=>e.name).join())).observe({type:'measure',buffered:true});
+requestIdleCallback(i=>console.log(i.didTimeout,i.timeRemaining()>0));
+onload=()=>setTimeout(()=>{const e=performance.getEntriesByType('navigation')[0];console.log(e.loadEventEnd>0,performance.timing.loadEventEnd>=performance.timing.navigationStart)},20);
+</script>
+= true true true true false function [object Navigator] undefined
+= pushed ?x
+= ?x 1
+= 5 4 2 5 1
+= SyntaxError
+= 1 navigate 3
+= 2 true null true null
+= t true true
+= m,n,o
+= false true
+= true true

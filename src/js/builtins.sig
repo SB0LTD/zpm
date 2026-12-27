@@ -293,8 +293,8 @@ fn isEnumerable(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return Value.boolean(own.flags.enumerable);
 }
 fn isPrototypeOf(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const o = try vm.toObject(this);
     var x = arg(args, 0).object() orelse return Value.no;
+    const o = try vm.toObject(this);
     while (try object.getProto(vm, x)) |p| : (x = p) if (p == o) return Value.yes;
     return Value.no;
 }
@@ -318,6 +318,16 @@ fn objectToString(vm: *Vm, this: Value, _: []const Value) Error!Value {
     try b.unit(']');
     return Value.str(try b.done());
 }
+/// The class that a method makes its result of: null for the usual one.
+pub fn species(vm: *Vm, o: *Object, usual: vm_mod.Root) Error!?Value {
+    const c = try object.get(vm, o, Value.str(vm.a.constructor), Value.obj(o));
+    if (c.isUndef() or c.eql(vm.root(usual).*)) return null;
+    if (!c.isObject()) return vm.throw(.TypeError, "The constructor is not an object", .{});
+    const s = try vm.get(c, Value.sym(vm.sym.species));
+    if (s.isNullish() or s.eql(vm.root(usual).*)) return null;
+    if (!s.isObject() or !s.asObj().flags.constructor) return vm.throw(.TypeError, "The species is not a constructor", .{});
+    return s;
+}
 pub fn isArrayDeep(vm: *Vm, o: *Object) Error!bool {
     if (o.class == .proxy) return isArrayDeep(vm, (try object.proxyParts(vm, o)).target);
     return o.class == .array;
@@ -333,6 +343,7 @@ fn getProtoProperty(vm: *Vm, this: Value, _: []const Value) Error!Value {
 }
 fn setProtoProperty(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const p = arg(args, 0);
+    if (this.isNullish()) return vm.throw(.TypeError, "Object.prototype.__proto__ called on null or undefined", .{});
     if (this.isObject() and (p.isObject() or p.isNil())) {
         if (!try object.setProto(vm, this.asObj(), p.object())) return vm.throw(.TypeError, "#<Object> is not extensible", .{});
     }
@@ -432,7 +443,13 @@ fn functionBind(vm: *Vm, this: Value, args: []const Value) Error!Value {
 fn functionToString(vm: *Vm, this: Value, _: []const Value) Error!Value {
     if (this.as(.function)) |f| {
         const c = f.d.function.code;
-        if (c.source) |s| if (c.to > c.from) return vm.str(s.utf8[c.from..c.to]);
+        if (c.source) |s| {
+            // (what a browser has built in shows no text)
+            const own = for ([_][]const u8{ "prelude", "web.js", "sound.js" }) |n| {
+                if (s.name.chars().eql(.{ .a = n })) break true;
+            } else false;
+            if (!own and c.to > c.from) return vm.str(s.utf8[c.from..c.to]);
+        }
     }
     if (!this.isCallable()) return vm.throw(.TypeError, "Function.prototype.toString requires that 'this' be a Function", .{});
     var b = strings.Builder{ .vm = vm };
@@ -443,7 +460,9 @@ fn functionToString(vm: *Vm, this: Value, _: []const Value) Error!Value {
     return Value.str(try b.done());
 }
 fn newFunction(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    const kind = vm.callee.d.native.magic;
+    const me = vm.callee;
+    const nt = vm.nt;
+    const kind = me.d.native.magic;
     var b = strings.Builder{ .vm = vm };
     try b.ascii(([_][]const u8{ "(function anonymous(", "(async function anonymous(", "(function* anonymous(", "(async function* anonymous(" })[kind]);
     for (0..args.len -| 1) |i| {
@@ -453,7 +472,9 @@ fn newFunction(vm: *Vm, _: Value, args: []const Value) Error!Value {
     try b.ascii("\n) {\n");
     if (args.len > 0) try b.str(try vm.toString(args[args.len - 1]));
     try b.ascii("\n})");
-    return runText(vm, try b.done(), "Function");
+    const f = try runText(vm, try b.done(), "Function");
+    if (nt.isObject() and nt.asObj() != me) f.asObj().proto = try vm.protoFor(nt, f.asObj().proto.?);
+    return f;
 }
 fn restricted(vm: *Vm, this: Value, _: []const Value) Error!Value {
     // (an old function has nobody to name, but may be asked)
@@ -468,22 +489,33 @@ fn hasInstance(vm: *Vm, this: Value, args: []const Value) Error!Value {
 }
 fn installFunction(vm: *Vm) Error!void {
     const p = vm.proto.function;
-    try object.set(vm, p, Value.str(vm.a.name), Value.str(vm.empty), .{ .writable = false, .enumerable = false });
-    _ = try constructor(vm, "Function", newFunction, 1, p);
+    const quiet = val.PropFlags{ .writable = false, .enumerable = false };
+    try object.set(vm, p, Value.str(vm.a.length), Value.int(0), quiet);
+    try object.set(vm, p, Value.str(vm.a.name), Value.str(vm.empty), quiet);
+    const base = try constructor(vm, "Function", newFunction, 1, p);
     try methods(vm, p, &.{ .{ "call", functionCall, 1 }, .{ "apply", functionApply, 2 }, .{ "bind", functionBind, 1 }, .{ "toString", functionToString, 0 } });
-    const never = Value.obj(try vm.native("", restricted, 0));
+    const thrower = try vm.native("", restricted, 0);
+    try object.settle(vm, thrower);
+    for (thrower.props.?[0..thrower.n]) |*x| x.flags = val.PropFlags.frozen;
+    thrower.flags.fixed = true;
+    const never = Value.obj(thrower);
+    vm.root(.thrower).* = never;
     for ([_][]const u8{ "caller", "arguments" }) |name| try object.set(vm, p, try vm.key(name), try object.pair(vm, never, never), .{ .accessor = true, .enumerable = false });
     const h = try vm.native("[Symbol.hasInstance]", hasInstance, 1);
     vm.extra_roots[0] = Value.obj(h);
     try object.set(vm, p, Value.sym(vm.sym.hasInstance), Value.obj(h), val.PropFlags.frozen);
-    for ([_]*Object{ vm.proto.async_function, vm.proto.generator_function, vm.proto.async_generator_function }, 1..) |q, i| {
-        const c = try vm.native("AsyncFunction", newFunction, 1);
+    for ([_]*Object{ vm.proto.async_function, vm.proto.generator_function, vm.proto.async_generator_function }, [_][]const u8{ "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction" }, 1..) |q, name, i| {
+        const c = try vm.native(name, newFunction, 1);
         c.flags.constructor = true;
         c.d.native.magic = @intCast(i);
-        try object.set(vm, q, Value.str(vm.a.constructor), Value.obj(c), hidden);
+        c.proto = base;
+        try object.add(vm, c, Value.str(vm.a.prototype), Value.obj(q), val.PropFlags.frozen);
+        try object.set(vm, q, Value.str(vm.a.constructor), Value.obj(c), quiet);
     }
-    try object.set(vm, vm.proto.generator_function, Value.str(vm.a.prototype), Value.obj(vm.proto.generator), hidden);
-    try object.set(vm, vm.proto.async_generator_function, Value.str(vm.a.prototype), Value.obj(vm.proto.async_generator), hidden);
+    for ([_][2]*Object{ .{ vm.proto.generator_function, vm.proto.generator }, .{ vm.proto.async_generator_function, vm.proto.async_generator } }) |x| {
+        try object.set(vm, x[0], Value.str(vm.a.prototype), Value.obj(x[1]), quiet);
+        try object.set(vm, x[1], Value.str(vm.a.constructor), Value.obj(x[0]), quiet);
+    }
 }
 
 // ── Symbol, Boolean, errors ─────────────────────────────────────────────────
@@ -517,11 +549,6 @@ fn plain(vm: *Vm, this: Value, comptime class: val.Class) Error!Value {
     };
     if (fits) return this;
     if (this.as(class)) |o| return o.d.boxed.v;
-    if (this.isObject() and this.asObj() == @field(vm.proto, @tagName(class))) return switch (class) {
-        .boolean => Value.no,
-        .number => Value.int(0),
-        else => Value.str(vm.empty),
-    };
     return vm.throw(.TypeError, "The method was called on a value that is not a " ++ @tagName(class), .{});
 }
 fn symbolToString(vm: *Vm, this: Value, _: []const Value) Error!Value {
@@ -559,17 +586,25 @@ fn installSymbol(vm: *Vm) Error!void {
     try methods(vm, p, &.{ .{ "toString", symbolToString, 0 }, .{ "valueOf", symbolValue, 0 } });
     try vm.getter(p, try vm.key("description"), "get description", symbolDescription, null);
     try object.set(vm, p, Value.sym(vm.sym.toPrimitive), Value.obj(try vm.native("[Symbol.toPrimitive]", symbolValue, 1)), .{ .writable = false, .enumerable = false });
+    for ([_]*Object{ vm.proto.boolean, vm.proto.number }, [_]val.Class{ .boolean, .number }, [_]Value{ Value.no, Value.int(0) }) |o, class, v| {
+        o.class = class;
+        o.d.boxed.v = v;
+    }
     _ = try constructor(vm, "Boolean", newBoolean, 1, vm.proto.boolean);
     try methods(vm, vm.proto.boolean, &.{ .{ "toString", booleanToString, 0 }, .{ "valueOf", booleanValue, 0 } });
 }
 
 fn newErrorOf(vm: *Vm, _: Value, args: []const Value) Error!Value {
     const me = vm.callee;
-    const o = try vm.newOf(.@"error", try vm.protoFor(if (vm.nt.isUndef()) Value.obj(me) else vm.nt, vm.proto.@"error"));
-    // AggregateError has the errors first.
-    const i: usize = @intFromBool(me.d.native.magic == 1);
+    const usual = object.find(me, Value.str(vm.a.prototype)).?.v.asObj();
+    const o = try vm.newOf(.@"error", try vm.protoFor(vm.nt, usual));
+    // AggregateError has the errors first, SuppressedError the two of them.
+    const i: usize = me.d.native.magic;
     if (!arg(args, i).isUndef()) try object.add(vm, o, Value.str(vm.a.message), Value.str(try vm.toString(args[i])), hidden);
-    if (arg(args, i + 1).object()) |x| {
+    if (i == 2) {
+        try vm.setHidden(o, "error", arg(args, 0));
+        try vm.setHidden(o, "suppressed", arg(args, 1));
+    } else if (arg(args, i + 1).object()) |x| {
         if (try object.has(vm, x, Value.str(vm.a.cause))) try object.add(vm, o, Value.str(vm.a.cause), try object.get(vm, x, Value.str(vm.a.cause), args[i + 1]), hidden);
     }
     if (i == 1) {
@@ -601,11 +636,10 @@ fn installErrors(vm: *Vm) Error!void {
     try vm.setHidden(p, "name", try vm.str("Error"));
     try vm.setHidden(p, "message", Value.str(vm.empty));
     try vm.method(base, "captureStackTrace", captureStack, 1);
-    const agg = try vm.bare(p);
-    inline for (.{ "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError" }) |n| {
-        const q = if (comptime std.mem.eql(u8, n, "AggregateError")) agg else @field(vm.proto, n);
-        const c = try constructor(vm, n, newErrorOf, 1, q);
-        if (q == agg) c.d.native.magic = 1;
+    inline for (.{ "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError", "SuppressedError" }, 0..) |n, i| {
+        const q = if (i > 5) try vm.bare(p) else @field(vm.proto, n);
+        const c = try constructor(vm, n, newErrorOf, if (i > 5) i - 4 else 1, q);
+        if (i > 5) c.d.native.magic = i - 5;
         c.proto = base;
         try vm.setHidden(q, "name", try vm.str(n));
         try vm.setHidden(q, "message", Value.str(vm.empty));
@@ -1227,7 +1261,9 @@ fn hexByte(c: val.Chars, i: usize) ?u8 {
     const a = c.at(i + 1);
     const b = c.at(i + 2);
     if (a > 127 or b > 127) return null;
-    return std.fmt.parseInt(u8, &.{ @intCast(a), @intCast(b) }, 16) catch null;
+    const x = std.fmt.charToDigit(@intCast(a), 16) catch return null;
+    const y = std.fmt.charToDigit(@intCast(b), 16) catch return null;
+    return x * 16 + y;
 }
 fn decode(vm: *Vm, v: Value, keep: []const u8) Error!Value {
     const c = (try vm.text(v)).chars();
@@ -1270,10 +1306,12 @@ fn unescapeOld(vm: *Vm, _: Value, args: []const Value) Error!Value {
     while (i < c.len()) {
         if (c.at(i) == '%') {
             if (i + 5 < c.len() and c.at(i + 1) == 'u') {
-                var h: [4]u8 = undefined;
-                for (&h, 0..) |*x, k| x.* = @truncate(@min(c.at(i + 2 + k), 127));
-                if (std.fmt.parseInt(u16, &h, 16) catch null) |u| {
-                    try b.unit(u);
+                var unit: u16 = 0;
+                const fine = for (2..6) |k| {
+                    unit = unit *% 16 + (std.fmt.charToDigit(@intCast(@min(c.at(i + k), 127)), 16) catch break false);
+                } else true;
+                if (fine) {
+                    try b.unit(unit);
                     i += 6;
                     continue;
                 }

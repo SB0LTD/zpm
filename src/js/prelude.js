@@ -17,12 +17,14 @@ const callable = (f) => {
 };
 
 // ── Promise ──
-const P = Promise;
+const P = Promise, resolved = P.resolve;
 def(P.prototype, {
   catch(f) { return this.then(undefined, f); },
   finally(f) {
+    if (!isObject(this)) throw new TypeError("Promise.prototype.finally called on a non-object");
+    const C = speciesOf(this, P);
     if (typeof f !== "function") return this.then(f, f);
-    return this.then((v) => P.resolve(f()).then(() => v), (e) => P.resolve(f()).then(() => { throw e; }));
+    return this.then((v) => apply(resolved, C, [f()]).then(() => v), (e) => apply(resolved, C, [f()]).then(() => { throw e; }));
   },
 });
 // Hands over what a list gives, and closes it when that fails.
@@ -99,7 +101,28 @@ function Iterator() {
   if (new.target === undefined || new.target === Iterator) throw new TypeError("Abstract class Iterator not directly constructable");
 }
 Object.defineProperty(Iterator, "prototype", { value: IP, writable: false });
-def(IP, { constructor: Iterator });
+// Setting one of these makes a property of the object itself.
+const own = (o, k, value) => {
+  if (!isObject(o)) throw new TypeError("The value is not an object");
+  if (o === IP) throw new TypeError("Cannot assign to this property of Iterator.prototype");
+  if (Object.hasOwn(o, k)) o[k] = value; else Object.defineProperty(o, k, { value, writable: true, enumerable: true, configurable: true });
+};
+def(IP, {
+  get constructor() { return Iterator; }, set constructor(v) { own(this, "constructor", v); },
+  get [Symbol.toStringTag]() { return "Iterator"; }, set [Symbol.toStringTag](v) { own(this, Symbol.toStringTag, v); },
+  [Symbol.dispose]() { const f = this.return; if (f !== undefined && f !== null) apply(callable(f), this, []); },
+});
+def(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)), {
+  [Symbol.asyncDispose]() {
+    const { promise, resolve, reject } = withResolvers(P);
+    try {
+      const f = this.return;
+      if (f === undefined || f === null) resolve();
+      else apply(resolved, P, [apply(callable(f), this, [undefined])]).then(() => resolve(), reject);
+    } catch (e) { reject(e); }
+    return promise;
+  },
+});
 def(g, { Iterator });
 const again = (it) => ({ [Symbol.iterator]: () => it });
 // An iterator with its next(), read once.
@@ -250,7 +273,59 @@ def(IP, {
   some(f) { return sought(this, f, (x) => x, () => true, false); },
   every(f) { return sought(this, f, (x) => !x, () => false, true); },
   find(f) { return sought(this, f, (x) => x, (v) => v); },
+  includes(x, ...[skip]) {
+    if (!isObject(this)) throw new TypeError("Iterator helper called on non-object");
+    let n = skip === undefined ? 0 : skip;
+    if (typeof n !== "number" || n !== n || Math.trunc(n) !== n) { quiet(this); throw new TypeError("The number to skip must be an integer"); }
+    if (n < 0 || n > 2 ** 53 - 1 && n !== Infinity) { quiet(this); throw new RangeError("The number to skip is out of range"); }
+    const r = direct(this);
+    for (let v; (v = pull(r)) !== end; ) {
+      if (n > 0) { n--; continue; }
+      if (v === x || v !== v && x !== x) { shut(r.it); return true; }
+    }
+    return false;
+  },
+  join(by) {
+    if (!isObject(this)) throw new TypeError("Iterator helper called on non-object");
+    try { by = by === undefined ? "," : `${by}`; } catch (e) { quiet(this); throw e; }
+    const r = direct(this);
+    let s = "", first = true;
+    for (let v; (v = pull(r)) !== end; first = false) try { s += (first ? "" : by) + (v === undefined || v === null ? "" : `${v}`); } catch (e) { quiet(r.it); throw e; }
+    return s;
+  },
+  chunks(size) {
+    const n = sized(this, size), r = direct(this);
+    return helper(r, () => {
+      const l = [];
+      for (let v; l.length < n && (v = pull(r)) !== end; ) l.push(v);
+      return l.length ? l : end;
+    });
+  },
+  windows(size, ...[small]) {
+    const n = sized(this, size);
+    if (small !== undefined && small !== "only-full" && small !== "allow-partial") { quiet(this); throw new TypeError("The second argument must be only-full or allow-partial"); }
+    const r = direct(this);
+    let l = null;
+    return helper(r, () => {
+      let v;
+      if (l !== null) {
+        if ((v = pull(r)) === end) return end;
+        l = l.slice(1);
+        l.push(v);
+        return l.slice();
+      }
+      l = [];
+      while (l.length < n && (v = pull(r)) !== end) l.push(v);
+      return l.length === n || small === "allow-partial" && l.length ? l.slice() : end;
+    });
+  },
 });
+const sized = (it, n) => {
+  if (!isObject(it)) throw new TypeError("Iterator helper called on non-object");
+  if (typeof n !== "number" || !Number.isInteger(n)) { quiet(it); throw new TypeError("The size must be an integer"); }
+  if (n < 1 || n > 2 ** 32 - 1) { quiet(it); throw new RangeError("The size is out of range"); }
+  return n;
+};
 const sought = (it, f, hit, found, none) => {
   const r = helped(it, f);
   let i = 0;
@@ -395,6 +470,7 @@ def(Object, {
   groupBy(list, f) {
     const o = Object.create(null);
     let i = 0;
+    callable(f);
     for (const v of list) { const k = f(v, i++); (o[k] ??= []).push(v); }
     return o;
   },
@@ -403,6 +479,7 @@ def(Map, {
   groupBy(list, f) {
     const m = new Map();
     let i = 0;
+    callable(f);
     for (const v of list) { const k = f(v, i++); if (m.has(k)) m.get(k).push(v); else m.set(k, [v]); }
     return m;
   },
@@ -411,7 +488,7 @@ for (const C of [Map, Set, Array, ArrayBuffer]) def(C, { get [Symbol.species]() 
 // What the methods of sets need of the other one, read once.
 const setLike = (o) => {
   if (!isObject(o)) throw new TypeError("The argument is not an object");
-  const size = Number(o.size);
+  const size = +o.size;
   if (size !== size) throw new TypeError("The size of the argument is not a number");
   if (Math.trunc(size) < 0) throw new RangeError("The size of the argument is negative");
   const has = callable(o.has), keys = callable(o.keys);
@@ -704,12 +781,23 @@ def(RP, {
 def(RegExp, { get [Symbol.species]() { return this; } });
 
 def(Array, {
-  async fromAsync(list, f, self) {
-    const out = [];
-    let i = 0;
-    if (list[Symbol.asyncIterator] || list[Symbol.iterator]) for await (const v of list) out.push(f ? await f.call(self, v, i++) : v);
-    else for (; i < list.length; i++) { const v = await list[i]; out.push(f ? await f.call(self, v, i) : v); }
-    return out;
+  async fromAsync(list, ...[f, self]) {
+    if (f !== undefined) callable(f);
+    let m = list[Symbol.asyncIterator], how = Symbol.asyncIterator, C = this, i = 0;
+    if (m === undefined || m === null) { m = list[Symbol.iterator]; how = Symbol.iterator; }
+    try { Reflect.construct(Object, [], C); } catch { C = Array; }
+    const put = (r, value) => Object.defineProperty(r, i, { value, writable: true, enumerable: true, configurable: true });
+    if (m !== undefined && m !== null) {
+      callable(m);
+      const r = new C();
+      for await (const v of { [how]: () => apply(m, list, []) }) { put(r, f === undefined ? v : await apply(f, self, [v, i])); i++; }
+      r.length = i;
+      return r;
+    }
+    const o = Object(list), n = toLength(o.length), r = new C(n);
+    for (; i < n; i++) { const v = await o[i]; put(r, f === undefined ? v : await apply(f, self, [v, i])); }
+    r.length = n;
+    return r;
   },
 });
 Object.defineProperty(Array.prototype, Symbol.unscopables, {
@@ -956,18 +1044,91 @@ def(Uint8Array.prototype, {
 });
 
 // ── References: they hold on, which the standard allows ──
+const goes = (o) => isObject(o) || typeof o === "symbol" && Symbol.keyFor(o) === undefined;
 class WeakRef {
   #o;
-  constructor(o) { if (Object(o) !== o) throw new TypeError("WeakRef: target must be an object"); this.#o = o; }
+  constructor(o) { if (!goes(o)) throw new TypeError("WeakRef: target must be an object"); this.#o = o; }
   deref() { return this.#o; }
 }
 class FinalizationRegistry {
+  #tokens = new WeakMap();
   constructor(f) { callable(f); }
-  register() {}
-  unregister() { return false; }
+  register(o, held, ...[token]) {
+    const tokens = this.#tokens;
+    if (!goes(o)) throw new TypeError("FinalizationRegistry.prototype.register: invalid target");
+    if (o === held) throw new TypeError("FinalizationRegistry.prototype.register: target and holdings must not be the same");
+    if (goes(token)) tokens.set(token, true); else if (token !== undefined) throw new TypeError("FinalizationRegistry.prototype.register: invalid unregister token");
+  }
+  unregister(token) {
+    const tokens = this.#tokens;
+    if (!goes(token)) throw new TypeError("FinalizationRegistry.prototype.unregister: invalid unregister token");
+    return tokens.delete(token);
+  }
 }
 def(g, { WeakRef, FinalizationRegistry });
-for (const C of [WeakRef, FinalizationRegistry]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+
+// ── What is given back at the end ──
+const joined = (bad, e, why) => (bad ? new SuppressedError(e, why) : e);
+class DisposableStack {
+  #list = [];
+  #open() { const l = this.#list; if (l === null) throw new ReferenceError("The DisposableStack was disposed already"); return l; }
+  use(v) {
+    const l = this.#open();
+    if (v === undefined || v === null) return v;
+    if (!isObject(v)) throw new TypeError("The value is not an object");
+    const f = callable(v[Symbol.dispose]);
+    l.push(() => apply(f, v, []));
+    return v;
+  }
+  adopt(v, f) { const l = this.#open(); callable(f); l.push(() => apply(f, undefined, [v])); return v; }
+  defer(f) { const l = this.#open(); callable(f); l.push(() => apply(f, undefined, [])); }
+  move() { const l = this.#open(), r = new DisposableStack(); r.#list = l; this.#list = null; return r; }
+  dispose() {
+    const l = this.#list;
+    if (l === null) return;
+    this.#list = null;
+    let bad = false, why;
+    for (let i = l.length - 1; i >= 0; i--) try { l[i](); } catch (e) { why = joined(bad, e, why); bad = true; }
+    if (bad) throw why;
+  }
+  get disposed() { return this.#list === null; }
+}
+class AsyncDisposableStack {
+  #list = [];
+  #open() { const l = this.#list; if (l === null) throw new ReferenceError("The AsyncDisposableStack was disposed already"); return l; }
+  use(v) {
+    const l = this.#open();
+    if (v === undefined || v === null) { l.push(null); return v; }
+    if (!isObject(v)) throw new TypeError("The value is not an object");
+    let f = v[Symbol.asyncDispose];
+    if (f === undefined || f === null) {
+      const plain = callable(v[Symbol.dispose]);
+      f = function () { apply(plain, this, []); };
+    } else callable(f);
+    l.push(() => apply(f, v, []));
+    return v;
+  }
+  adopt(v, f) { const l = this.#open(); callable(f); l.push(() => apply(f, undefined, [v])); return v; }
+  defer(f) { const l = this.#open(); callable(f); l.push(() => apply(f, undefined, [])); }
+  move() { const l = this.#open(), r = new AsyncDisposableStack(); r.#list = l; this.#list = null; return r; }
+  async disposeAsync() {
+    const l = this.#list;
+    if (l === null) return;
+    this.#list = null;
+    let bad = false, why, wait = false;
+    for (let i = l.length - 1; i >= 0; i--) {
+      if (l[i] === null) { wait = true; continue; }
+      try { await l[i](); wait = false; } catch (e) { why = joined(bad, e, why); bad = true; }
+    }
+    if (wait) await undefined;
+    if (bad) throw why;
+  }
+  get disposed() { return this.#list === null; }
+}
+def(DisposableStack.prototype, { [Symbol.dispose]: DisposableStack.prototype.dispose });
+def(AsyncDisposableStack.prototype, { [Symbol.asyncDispose]: AsyncDisposableStack.prototype.disposeAsync });
+def(g, { DisposableStack, AsyncDisposableStack });
+for (const C of [WeakRef, FinalizationRegistry, DisposableStack, AsyncDisposableStack]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 
 // ── Intl: English, and the number and date forms of a few more ──
 const forms = {
@@ -1260,11 +1421,19 @@ def(Intl, { NumberFormat, DateTimeFormat, PluralRules, RelativeTimeFormat, ListF
 Object.defineProperty(Intl, Symbol.toStringTag, { value: "Intl", configurable: true });
 def(g, { Intl });
 const plainNumber = new NumberFormat();
-def(Number.prototype, { toLocaleString(l, o) { return (l === undefined && o === undefined ? plainNumber : new NumberFormat(l, o)).format(this.valueOf()); } });
-def(BigInt.prototype, { toLocaleString(l, o) { return new NumberFormat(l, o).format(this.valueOf()); } });
-def(Array.prototype, { toLocaleString(...a) { return this.map((v) => (v == null ? "" : v.toLocaleString(...a))).join(","); } });
+def(Number.prototype, { toLocaleString(...[l, o]) { return (l === undefined && o === undefined ? plainNumber : new NumberFormat(l, o)).format(this.valueOf()); } });
+def(BigInt.prototype, { toLocaleString(...[l, o]) { return new NumberFormat(l, o).format(this.valueOf()); } });
+def(Array.prototype, {
+  toLocaleString(...a) {
+    if (this === undefined || this === null) throw new TypeError("Array.prototype.toLocaleString called on null or undefined");
+    const o = Object(this), n = toLength(o.length);
+    let s = "";
+    for (let i = 0; i < n; i++) { const v = o[i]; s += (i ? "," : "") + (v === undefined || v === null ? "" : `${v.toLocaleString(...a)}`); }
+    return s;
+  },
+});
 def(String.prototype, {
-  localeCompare(b, l, o) { return o ? new Collator(l, o).compare(this, b) : compare.call(this, b); },
+  localeCompare(b, ...[l, o]) { return o ? new Collator(l, o).compare(this, b) : compare.call(this, b); },
 });
 const dated = (d, l, o, need) => (isNaN(d) ? "Invalid Date" : new DateTimeFormat(l, o, need).format(d));
 def(Date.prototype, {

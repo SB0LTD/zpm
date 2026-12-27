@@ -4,7 +4,7 @@
 //!
 //!   fake_engine [--scenario NAME] [--model NAME] [--context N]
 //!               [--load-ms N] [--token-ms N] [--prefill-ms N] [--vision 0]
-//!               [--tools 0] [--forms 0|1|2]
+//!               [--tools 0] [--forms 0|1|2] [--calls tags|json]
 //!   fake_engine --show-template PATH | --check-template FILE
 //!                 one line, as decoder_engine says it: a short template; and
 //!                 an error when the file opens more than it closes
@@ -16,7 +16,9 @@
 //!   /long N         N tokens of text
 //!   /think N        with thinking on, N tokens of it before the answer
 //!   /say TEXT       TEXT as the model's raw output, markers included
-//!   /tool           a call of the first tool offered
+//!   /tool           a call of the first tool offered; as Qwen3.5 writes it,
+//!                   or with --calls json as decoder_engine hands on those of
+//!                   every other family
 //!   /steps A        A, B and so on, divided by lines of three hyphens, as
 //!   ---             the raw output of the answers that follow: one for each
 //!   B               turn of a reply with tools, then as usual
@@ -115,6 +117,8 @@ pub const Backend = struct {
     exit_code: u8 = 0,
     /// 0: knows no forms; 2: not those of tools.
     forms: u32 = 1,
+    /// Calls as JSON instead of tags.
+    json_calls: bool = false,
     /// Of the request at work.
     form: [64 << 10]u8 = undefined,
     form_len: usize = 0,
@@ -315,11 +319,12 @@ pub const Backend = struct {
             // Two signs, in thousandths of the picture: left, top, right, bottom.
             self.say("100,100,900,300|Good morning\n100,560,900,760|The harbour is closed today");
         } else if (std.mem.eql(u8, message, "/tool")) {
-            self.say("I will look.\n\n<tool_call>\n<function=");
             const key = "\"name\": \"";
             const name = if (std.mem.indexOf(u8, seen, key)) |at| at + key.len else null;
+            self.say(if (self.json_calls) "I will look.\n\n<tool_call>{\"name\":\"" else "I will look.\n\n<tool_call>\n<function=");
             self.say(if (name) |at| seen[at .. std.mem.indexOfScalarPos(u8, seen, at, '"') orelse at] else "none");
-            self.say(">\n<parameter=query>\nsig\n</parameter>\n</function>\n</tool_call>");
+            // (values whose types the schema does not have to say)
+            self.say(if (self.json_calls) "\",\"arguments\":{\"query\":\"7\",\"count\":2,\"list\":[true,null]}}</tool_call>" else ">\n<parameter=query>\nsig\n</parameter>\n</function>\n</tool_call>");
         } else if (self.form_len != 0) {
             const form = self.form[0..self.form_len];
             self.fit(form, form, 0);
@@ -542,7 +547,7 @@ pub fn main(init: std.process.Init) !u8 {
         const value = text[used..][0..given.len];
         @memcpy(value, given);
         used += given.len;
-        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--show-template", @"--check-template" };
+        const Option = enum { @"--scenario", @"--model", @"--context", @"--load-ms", @"--token-ms", @"--prefill-ms", @"--vision", @"--tools", @"--forms", @"--calls", @"--show-template", @"--check-template" };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         switch (std.meta.stringToEnum(Option, name) orelse wrong("unknown option")) {
             .@"--scenario" => options.scenario = std.meta.stringToEnum(Scenario, value) orelse wrong("unknown scenario"),
@@ -553,6 +558,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"--vision" => options.vision = (number orelse wrong("--vision takes 0 or 1")) != 0,
             .@"--tools" => options.tools = (number orelse wrong("--tools takes 0 or 1")) != 0,
             .@"--forms" => options.forms = number orelse wrong("--forms takes 0, 1 or 2"),
+            .@"--calls" => backend.json_calls = if (std.mem.eql(u8, value, "json")) true else if (std.mem.eql(u8, value, "tags")) false else wrong("--calls takes tags or json"),
             .@"--show-template" => show = true,
             .@"--check-template" => check = value,
             .@"--prefill-ms" => backend.prefill_ms = number orelse wrong("--prefill-ms takes a number"),

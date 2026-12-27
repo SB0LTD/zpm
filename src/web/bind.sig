@@ -32,7 +32,7 @@ const arg = js.builtins.arg;
 /// An object whose properties are read from the page when asked for.
 pub const Live = extern struct {
     obj: Object,
-    what: enum(u32) { style, computed, data, list, sound },
+    what: enum(u32) { style, computed, data, list, sound, names },
     mode: u32,
     node: ?*Node,
     /// Name of a class or tag that a list is of; the pseudo-element.
@@ -81,6 +81,53 @@ pub fn install(p: *Page) Error!void {
     p.style_proto = try protoOf(vm, r, "CSSStyleDeclaration");
     // The document was there before its prototype.
     p.doc.node.obj.proto = p.protos.get(.document);
+    if (p.boss != null) return;
+    // Named elements lie behind all that the window has of its own.
+    const w = vm.global.proto.?;
+    const x = try live(vm, w.proto.?, .names, null, 0, Value.undef);
+    try js.object.set(vm, x.asObj(), Value.sym(vm.sym.toStringTag), try vm.str("WindowProperties"), .{ .writable = false, .enumerable = false });
+    p.named_ids = try vm.bare(null);
+    Live.from(x.asObj()).?.items = p.named_ids;
+    vm.extra_roots[29] = x;
+    w.proto = x.asObj();
+    p.doc.node.obj.flags.exotic = true;
+}
+/// The name by which scripts may ask the window and the document for it.
+fn nameOf(n: *const Node) ?*String {
+    return if (n.ns == .html) switch (n.tag) {
+        .embed, .form, .img, .object, .iframe => n.attr("name"),
+        else => null,
+    } else null;
+}
+/// Its id counts for the document, too.
+fn idCounts(n: *const Node) bool {
+    return n.isEl(.object) or n.isEl(.img) and n.has("name");
+}
+/// Remembers that something had this name: 1 for the window, 2 for the document.
+pub fn note(p: *Page, n: *Node) Error!void {
+    const o = p.named_ids orelse return;
+    const vm = &p.vm;
+    for ([_]?*String{ n.id, nameOf(n) }, [_]i32{ if (idCounts(n)) 3 else 1, 3 }) |s, whose| if (s) |t| {
+        const k = try js.strings.keyOf(vm, Value.str(t));
+        if (!k.isString() or t.len == 0) continue;
+        const was = if (js.object.find(o, k)) |x| x.v.asInt() else 0;
+        if (was | whose != was) try js.object.set(vm, o, k, Value.int(was | whose), .{});
+    };
+}
+fn findNamed(vm: *Vm, key: Value, whose: i32) Error!?Value {
+    const p = Page.of(vm);
+    if (!key.isString()) return null;
+    const known = js.object.find(p.named_ids orelse return null, key) orelse return null;
+    if (known.v.asInt() & whose == 0) return null;
+    const c = key.asStr().chars();
+    var x: ?*Node = p.doc.node;
+    while (x) |n| : (x = n.after(p.doc.node)) {
+        if (n.kind != .element) continue;
+        const called = if (nameOf(n)) |s| s.chars().eql(c) else false;
+        if (called and n.isEl(.iframe)) return try vm.getName(n.value(), "contentWindow");
+        if (called or n.id == key.asStr() and (whose == 1 or idCounts(n))) return n.value();
+    }
+    return null;
 }
 /// On the prototypes, before web.js builds on them.
 fn onPrototypes(vm: *Vm, node: *Object, element: *Object, style: *Object, ctx: *Object) Error!void {
@@ -578,6 +625,8 @@ pub fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
         // The fields of a form are found under their names.
         if (!key.isString()) return null;
         const n: *Node = @ptrCast(@alignCast(o));
+        // (the place of a page is never something else)
+        if (n.kind == .document) return if (key.asStr().chars().is("location")) null else findNamed(vm, key, 2);
         const c = key.asStr().chars();
         var x: ?*Node = n.after(n);
         var one: ?*Node = null;
@@ -622,6 +671,10 @@ pub fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
             return Value.str(try js.strings.utf8(vm, try valueOf(vm, l, name)));
         },
         .sound => return null,
+        .names => {
+            const x = try findNamed(vm, key, 1) orelse return null;
+            return if (try js.object.has(vm, o.proto orelse return x, key)) null else x;
+        },
     }
 }
 fn dataName(c: js.value.Chars, b: []u8, d: []u8) ?[]const u8 {
@@ -640,7 +693,8 @@ fn dataName(c: js.value.Chars, b: []u8, d: []u8) ?[]const u8 {
     return std.fmt.bufPrint(d, "data-{s}", .{b[0..n]}) catch null;
 }
 pub fn put(vm: *Vm, o: *Object, key: Value, x: Value) Error!bool {
-    if (o.flags.host) return false;
+    // (nothing of a script's own takes the place of a named field or picture)
+    if (o.flags.host) return key.isString() and !try js.object.has(vm, o.proto orelse return false, key) and try get(vm, o, key) != null;
     const l = Live.from(o) orelse return false;
     if (!key.isString()) return false;
     var b: [100]u8 = undefined;
@@ -661,7 +715,7 @@ pub fn put(vm: *Vm, o: *Object, key: Value, x: Value) Error!bool {
             _ = try setAttr(vm, l.node.?, name, try js.strings.flat(vm, try vm.toFlat(x)));
             return true;
         },
-        .list, .sound => return false,
+        .list, .sound, .names => return false,
     }
 }
 pub fn delete(vm: *Vm, o: *Object, key: Value) Error!bool {
@@ -699,7 +753,7 @@ pub fn keys(vm: *Vm, o: *Object, out: *Object) Error!void {
                 try js.object.append(vm, out, try vm.key(b[0..w]));
             }
         },
-        .style, .computed, .sound => {},
+        .style, .computed, .sound, .names => {},
     }
 }
 
@@ -949,11 +1003,6 @@ fn geo(p: *Page, n: *Node, what: i32) f32 {
 
 // ── Functions the page hangs on things ──────────────────────────────────────
 
-/// `window.name` for an element with that id.
-pub fn named(vm: *Vm, _: Value, _: []const Value) Error!Value {
-    const id = vm.callee.d.native.data;
-    return nodeOr(dom.Doc.byId(Page.of(vm).doc.node, id.asStr()));
-}
 /// A picture that was there already tells so a little later.
 pub fn imageThere(vm: *Vm, _: Value, _: []const Value) Error!Value {
     const n = Node.from(vm.callee.d.native.data) orelse return Value.undef;

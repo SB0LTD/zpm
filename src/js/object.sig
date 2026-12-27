@@ -186,8 +186,26 @@ pub fn settle(vm: *Vm, o: *Object) Error!void {
         }
     } else if (o.class == .native) {
         const n = &o.d.native;
-        if (find(o, Value.str(a.length)) == null) try add(vm, o, Value.str(a.length), Value.int(n.len), quiet);
+        if (find(o, Value.str(a.length)) == null) {
+            try add(vm, o, Value.str(a.length), Value.int(n.len), quiet);
+            // (it stands before the name)
+            if (o.cap <= 8) {
+                const ps = o.props.?[0..o.n];
+                const l = ps[ps.len - 1];
+                std.mem.copyBackwards(Prop, ps[1..], ps[0 .. ps.len - 1]);
+                ps[0] = l;
+            }
+        }
+    } else if (o.class == .arguments) {
+        const t = vm.root(.thrower).*;
+        try add(vm, o, try vm.key("callee"), try pair(vm, t, t), .{ .accessor = true, .writable = false, .enumerable = false, .configurable = false });
     }
+}
+/// `callee` of strict arguments is made when it is asked for.
+fn lazyCallee(vm: *Vm, o: *Object, key: Value) Error!bool {
+    if (o.class != .arguments or !o.flags.lazy or !key.eql(try vm.key("callee"))) return false;
+    try settle(vm, o);
+    return true;
 }
 
 pub fn getOwn(vm: *Vm, o: *Object, key: Value) Error!?Own {
@@ -242,9 +260,23 @@ pub fn has(vm: *Vm, o0: *Object, key: Value) Error!bool {
             return false;
         }
         if (find(x, key) != null) return true;
+        if (x.class == .typed and numeric(vm, key)) return try getOwn(vm, x, key) != null;
         if ((x.flags.exotic or x.flags.lazy or @intFromEnum(x.class) > 0) and try getOwn(vm, x, key) != null) return true;
     }
     return false;
+}
+
+/// A key that a typed array takes for a place, there or not: "7", "-1", "1.5".
+fn numeric(vm: *Vm, key: Value) bool {
+    if (key.isInt()) return true;
+    if (!key.isString() or !key.asStr().isFlat()) return false;
+    const c = key.asStr().chars();
+    if (c.len() == 0 or c.len() > 30) return false;
+    if (c.at(0) != '-' and c.at(0) != 'I' and c.at(0) != 'N' and (c.at(0) < '0' or c.at(0) > '9')) return false;
+    if (c.eql(.{ .a = "-0" })) return true;
+    const x = vm.toNumber(key) catch return false;
+    const s = vm.toString(Value.num(x)) catch return false;
+    return s.isFlat() and s.chars().eql(c);
 }
 
 /// A key as scripts see it.
@@ -267,7 +299,9 @@ pub fn get(vm: *Vm, start: *Object, key: Value, this: Value) Error!Value {
                     const items = itemsOf(x);
                     const i: u32 = @intCast(key.asInt());
                     if (i < items.len and !items[i].isHole()) return items[i];
-                } else if (key.bits == Value.str(vm.a.length).bits and x.class == .array) return Value.count(x.d.array.len);
+                } else if (x.class == .array) {
+                    if (key.bits == Value.str(vm.a.length).bits) return Value.count(x.d.array.len);
+                } else if (try lazyCallee(vm, x, key)) return get(vm, x, key, this);
             },
             .function, .native => if (x.flags.lazy and (key.eql(Value.str(vm.a.prototype)) or key.eql(Value.str(vm.a.name)) or key.eql(Value.str(vm.a.length)))) {
                 try settle(vm, x);
@@ -288,6 +322,7 @@ pub fn get(vm: *Vm, start: *Object, key: Value, this: Value) Error!Value {
                     const i: u32 = @intCast(key.asInt());
                     return if (i < typedLen(x)) typedGet(vm, x, i) else Value.undef;
                 }
+                if (numeric(vm, key)) return Value.undef;
             },
             else => if (try getOwn(vm, x, key)) |own| return own.v,
         }
@@ -342,7 +377,7 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
                     try setLength(vm, x, u);
                     if (x.d.array.len != u) return refuse(vm, strict, x, key);
                     return;
-                }
+                } else if (try lazyCallee(vm, x, key)) return put(vm, x, key, v, this, strict);
             },
             .function, .native => if (x.flags.lazy and (key.eql(Value.str(vm.a.prototype)) or key.eql(Value.str(vm.a.name)) or key.eql(Value.str(vm.a.length)))) {
                 try settle(vm, x);
@@ -351,7 +386,11 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
             .proxy => {
                 const p = try proxyParts(vm, x);
                 const trap = try vm.get(p.handler, Value.str(vm.a.set));
-                if (trap.isNullish()) return put(vm, p.target, key, v, if (this.eql(Value.obj(x))) Value.obj(p.target) else this, strict);
+                if (trap.isNullish()) {
+                    // (the proxy itself gets the value; without traps for that, its target)
+                    const seen = p.handler.isObject() and p.handler.asObj().class == .proxy or try has(vm, p.handler.asObj(), try vm.key("defineProperty")) or try has(vm, p.handler.asObj(), try vm.key("getOwnPropertyDescriptor"));
+                    return put(vm, p.target, key, v, if (!seen and this.eql(Value.obj(x))) Value.obj(p.target) else this, strict);
+                }
                 const ok = try vm.call(trap, p.handler, &.{ Value.obj(p.target), try keyValue(vm, key), v, this });
                 if (!ok.truthy() and strict) {
                     var buf: [80]u8 = undefined;
@@ -362,9 +401,11 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
                 };
                 return;
             },
-            .typed => if (key.isInt()) {
-                const i: u32 = @intCast(key.asInt());
-                return typedSet(vm, x, i, v);
+            .typed => if (numeric(vm, key)) {
+                const i: u32 = if (key.isInt()) @intCast(key.asInt()) else std.math.maxInt(u32);
+                if (this.isObject() and this.asObj() == x) return typedSet(vm, x, i, v);
+                if (i >= typedLen(x)) return;
+                break;
             },
             .host => if (x.flags.exotic) {
                 if (try vm.host.put(vm, x, key, v)) return;
@@ -381,7 +422,17 @@ pub fn put(vm: *Vm, start: *Object, key: Value, v: Value, this: Value, strict: b
         return;
     };
     if (t != start) {
-        if (t.class == .proxy) return defineOwn(vm, t, key, .{ .v = v }, strict);
+        if (t.class == .proxy) {
+            const own = try getOwn(vm, t, key) orelse return defineOwn(vm, t, key, .{ .v = v }, strict);
+            if (own.flags.accessor or !own.flags.writable) return refuse(vm, strict, t, key);
+            const d = try vm.newObject();
+            try vm.setName(d, "value", v);
+            return define(vm, t, key, Value.obj(d));
+        }
+        if (t.class == .typed and numeric(vm, key)) {
+            if (key.isInt() and key.asInt() < typedLen(t)) return typedSet(vm, t, @intCast(key.asInt()), v);
+            return refuse(vm, strict, t, key);
+        }
         if (find(t, key)) |p| {
             if (p.flags.accessor or !p.flags.writable) return refuse(vm, strict, t, key);
             p.v = v;
@@ -443,10 +494,14 @@ pub fn defineOwn(vm: *Vm, o: *Object, key: Value, d: Own, strict: bool) Error!vo
             return;
         }
     }
-    if (o.class == .typed and key.isInt()) {
-        if (!d.flags.plain() or key.asInt() >= typedLen(o)) return redefine(vm, key);
+    if (o.class == .typed and numeric(vm, key)) {
+        if (!d.flags.plain() or !key.isInt() or key.asInt() >= typedLen(o)) return redefine(vm, key);
         return typedSet(vm, o, @intCast(key.asInt()), d.v);
     }
+    if (o.class == .string) if (try getOwn(vm, o, key)) |old| if (find(o, key) == null) {
+        if (!mayBecome(old, d)) return redefine(vm, key);
+        return;
+    };
     const v = if (d.flags.accessor) try pair(vm, d.get, d.set) else d.v;
     if (find(o, key)) |p| {
         const old = if (p.flags.accessor) blk: {
@@ -562,7 +617,7 @@ pub fn delete(vm: *Vm, o: *Object, key: Value, strict: bool) Error!bool {
     if (o.class == .host and o.flags.exotic) {
         if (try vm.host.delete(vm, o, key)) return true;
     }
-    if (o.class != .host) if (try getOwn(vm, o, key)) |own| if (!own.flags.configurable) return stays(vm, key, strict);
+    if (o.class != .host) if (try getOwn(vm, o, key)) |own| if (!own.flags.configurable or o.class == .typed) return stays(vm, key, strict);
     return true;
 }
 fn stays(vm: *Vm, key: Value, strict: bool) Error!bool {
@@ -681,7 +736,7 @@ pub fn setProto(vm: *Vm, o: *Object, p: ?*Object) Error!bool {
         return true;
     }
     if (o.proto == p) return true;
-    if (o.flags.fixed) return false;
+    if (o.flags.fixed or o == vm.proto.object) return false;
     var x = p;
     while (x) |y| : (x = y.proto) if (y == o) return vm.throw(.TypeError, "Cyclic __proto__ value", .{});
     o.proto = p;

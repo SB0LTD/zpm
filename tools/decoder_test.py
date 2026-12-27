@@ -885,6 +885,18 @@ def kept_to(said, form):
         return False
 
 
+def calls_in(said, end):
+    """The calls of an answer; None when one of them can not be read."""
+    parts = said.split("<tool_call>")[1:]
+    if end.get("reason") == "length":
+        parts = parts[:-1]
+    try:
+        # Between the marks is the call alone; what comes after is free.
+        return [json.loads(p[:p.index("</tool_call>")], object_pairs_hook=once) for p in parts]
+    except (ValueError, AssertionError):
+        return None
+
+
 def forms(args):
     e = Engine(*args, "--parallel", "4")
     can = e.ready["features"]
@@ -929,6 +941,13 @@ def forms(args):
             good = call is None or kept_to(json.dumps(json.loads(call[1])["arguments"]), tools[0]["function"]["parameters"])
             expect("a call held to its tool", good and end["ev"] == "done", (said, end))
             print("  ", repr(said[:120]))
+        # Pages are full of quotes; one without its backslash ends the text early.
+        page = [{"type": "function", "function": {"name": "show_page", "description": "Shows a page of HTML to the user", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "html": {"type": "string"}}, "required": ["html"]}}}]
+        for i, what in enumerate(["a button that adds one to a number", "a list of things to do", "a clock", "a form with a name and a colour"] * 2):
+            said, _, end = e.ask(say("Show me a page with " + what + "."), tools=page, tool_forms=True, thinking=False, max_tokens=700, temperature=0.8 * (i > 3), seed=i)
+            calls = calls_in(said, end)
+            expect("a call with a page can be read", calls is not None and all(c["name"] == "show_page" and isinstance(c["arguments"]["html"], str) for c in calls), end if calls is not None else (said, end))
+            print("   %s calls, %s" % (len(calls or []), repr(said[-90:])))
         given = tools[0]["function"]["parameters"]
         for held in True, False:
             for x in asks[0]["messages"], say("What is the weather in Berlin now?"):

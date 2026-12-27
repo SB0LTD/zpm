@@ -290,8 +290,19 @@ fn set(vm: *Vm, this: Value, args: []const Value) Error!Value {
         const x = @trunc(try vm.toNumber(a));
         if (i < most) q[i] = x;
     }
+    if (t != t and first != 0) return Value.nan;
     const r = make(q);
     o.d.boxed.v = Value.num(if (k < 8) utc(vm, r) else r);
+    return o.d.boxed.v;
+}
+fn setYear(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    const o = try of(vm, this);
+    const t = timeOf(o);
+    const y = @trunc(try vm.toNumber(arg(args, 0)));
+    const p = split(if (t != t) 0 else local(vm, t));
+    var q: [7]f64 = p[0..7].*;
+    q[0] = if (y >= 0 and y <= 99) y + 1900 else y;
+    o.d.boxed.v = Value.num(if (y != y) nan else utc(vm, make(q)));
     return o.d.boxed.v;
 }
 fn getTime(vm: *Vm, this: Value, _: []const Value) Error!Value {
@@ -354,7 +365,11 @@ fn toJson(vm: *Vm, this: Value, _: []const Value) Error!Value {
     return vm.invoke(this, "toISOString", &.{});
 }
 fn toPrimitive(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const order = if (arg(args, 0).isString() and (try vm.text(args[0])).chars().is("number")) [_][]const u8{ "valueOf", "toString" } else [_][]const u8{ "toString", "valueOf" };
+    if (!this.isObject()) return vm.throw(.TypeError, "Date.prototype[Symbol.toPrimitive] called on a non-object", .{});
+    const hint = if (arg(args, 0).isString()) (try vm.text(args[0])).chars() else val.Chars{ .a = "" };
+    const number = hint.is("number");
+    if (!number and !hint.is("string") and !hint.is("default")) return vm.throw(.TypeError, "Invalid hint", .{});
+    const order = if (number) [_][]const u8{ "valueOf", "toString" } else [_][]const u8{ "toString", "valueOf" };
     for (order) |n| {
         const f = try vm.getName(this, n);
         if (!f.isCallable()) continue;
@@ -370,7 +385,12 @@ pub fn install(vm: *Vm) Error!void {
     try b.family(vm, p, get, Get, 0);
     try b.family(vm, p, set, Set, 1);
     _ = try object.delete(vm, p, try vm.key("_seven"), false);
+    inline for (.{ .{ 3, "FullYear" }, .{ 2, "Month" }, .{ 4, "Hours" }, .{ 3, "Minutes" }, .{ 2, "Seconds" } }) |x| {
+        inline for (.{ "set", "setUTC" }) |g| (try vm.getName(Value.obj(p), g ++ x[1])).asObj().d.native.len = x[0];
+    }
+    try vm.method(p, "setYear", setYear, 1);
     try b.family(vm, p, textOf, Text, 0);
     try b.methods(vm, p, &.{ .{ "getTime", getTime, 0 }, .{ "valueOf", getTime, 0 }, .{ "setTime", setTime, 1 }, .{ "getYear", getYear, 0 }, .{ "getTimezoneOffset", zoneOffset, 0 }, .{ "toJSON", toJson, 1 } });
     try object.set(vm, p, Value.sym(vm.sym.toPrimitive), Value.obj(try vm.native("[Symbol.toPrimitive]", toPrimitive, 1)), .{ .writable = false, .enumerable = false });
+    try vm.setHidden(p, "toGMTString", try vm.getName(Value.obj(p), "toUTCString"));
 }

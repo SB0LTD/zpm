@@ -414,10 +414,14 @@ fn nextCall(calls: *json.Reader, scratch: []u8) RenderError!?CallView {
     if (token.kind == .end_array) return null;
     if (token.kind != .begin_object) return error.BadToolCalls;
     const raw = calls.raw(token) orelse return error.BadToolCalls;
-    const inner = if (member(raw, "function")) |function| (if (function[0] == '{') function else raw) else raw;
+    return try callView(if (member(raw, "function")) |function| (if (function[0] == '{') function else raw) else raw, scratch);
+}
+
+/// A checked object with a name and arguments.
+fn callView(inner: []const u8, scratch: []u8) RenderError!CallView {
     const name = member(inner, "name") orelse return error.BadToolCalls;
     if (name[0] != '"') return error.BadToolCalls;
-    var arguments = member(inner, "arguments") orelse "";
+    var arguments = member(inner, "arguments") orelse member(inner, "parameters") orelse "";
     if (std.mem.eql(u8, arguments, "null")) arguments = "";
     if (arguments.len != 0 and arguments[0] == '"') {
         // The common form elsewhere: the object, written out in a string.
@@ -821,11 +825,21 @@ fn classAt(text: []const u8, at: usize) Scalar {
 
 // ── Tool calls the model wrote ──────────────────────────────────────────────
 
+/// In the two forms that reach an app: the tags of Qwen3.5 and its relatives,
+/// <function=..> with a <parameter=..> each, and the JSON object of the other
+/// families, {"name":..,"arguments":{..}}; each in <tool_call>..</tool_call>.
 pub const ToolCalls = struct {
     pub const max_calls = 32;
     pub const max_parameters = 256;
     pub const Parameter = struct { name: []const u8, value: []const u8 };
-    pub const Call = struct { name: []const u8, first: usize, count: usize };
+    pub const Call = struct {
+        name: []const u8,
+        first: usize,
+        count: usize,
+        /// The whole object of a call in JSON, which has no parameters here:
+        /// its values have types of their own. Else empty.
+        json: []const u8 = "",
+    };
     pub const Error = error{
         /// The answer ends inside a call: it is still being written, or cut.
         Unfinished,
@@ -869,6 +883,15 @@ pub const ToolCalls = struct {
                 return;
             }
             rest = trimStart(try expect(rest, "<tool_call>"));
+            if (std.mem.startsWith(u8, rest, "{")) {
+                if (self.call_count == max_calls) return error.TooManyCalls;
+                const end = try objectEnd(rest);
+                const name = nameOf(rest[0..end]) orelse return error.Malformed;
+                self.calls[self.call_count] = .{ .name = name, .first = self.parameter_count, .count = 0, .json = rest[0..end] };
+                rest = try expect(trimStart(rest[end..]), "</tool_call>");
+                self.call_count += 1;
+                continue;
+            }
             rest = try expect(rest, "<function=");
             const name_end = std.mem.indexOfAny(u8, rest, ">\n") orelse return error.Unfinished;
             if (rest[name_end] != '>' or name_end == 0) return error.Malformed;
@@ -893,6 +916,41 @@ pub const ToolCalls = struct {
             rest = try expect(rest, "</tool_call>");
             self.call_count += 1;
         }
+    }
+
+    /// Where the object that `rest` begins with is closed.
+    fn objectEnd(rest: []const u8) Error!usize {
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) switch (rest[i]) {
+            '"' => {
+                i += 1;
+                while (i < rest.len and rest[i] != '"') : (i += 1) if (rest[i] == '\\') {
+                    i += 1;
+                };
+            },
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
+        };
+        return error.Unfinished;
+    }
+    /// The name in the object of a call; null when it is no call.
+    fn nameOf(object: []const u8) ?[]const u8 {
+        if (!protocol.validObject(object)) return null;
+        const name = member(object, "name") orelse return null;
+        if (name.len < 3 or name[0] != '"' or std.mem.indexOfScalar(u8, name, '\\') != null) return null;
+        const arguments = rawArguments(object);
+        if (arguments[0] != '{' and arguments[0] != '"') return null;
+        return name[1 .. name.len - 1];
+    }
+    /// An object, or a string that should hold one.
+    fn rawArguments(object: []const u8) []const u8 {
+        const own = member(object, "arguments") orelse member(object, "parameters") orelse return "{}";
+        return if (std.mem.eql(u8, own, "null") or std.mem.eql(u8, own, "\"\"")) "{}" else own;
     }
 
     /// A value may hold the closing tag itself. The one that counts is
@@ -926,10 +984,12 @@ pub const ToolCalls = struct {
         return expect(rest, tag) catch |err| if (startOf(rest, other)) error.Unfinished else err;
     }
 
-    /// The calls as the `tool_calls` of an assistant message. The model
-    /// writes every value as text: one becomes JSON of another type where
-    /// `tools`, the definitions the request had, does not say string.
-    pub fn writeMessageCalls(self: *const ToolCalls, tools: []const u8, id_prefix: []const u8, out: []u8) error{Full}![]const u8 {
+    /// The calls as the `tool_calls` of an assistant message. In tags the
+    /// model writes every value as text: one becomes JSON of another type
+    /// where `tools`, the definitions the request had, does not say string.
+    /// Arguments in JSON go out as they are. Malformed: they are a string
+    /// that holds no object.
+    pub fn writeMessageCalls(self: *const ToolCalls, tools: []const u8, id_prefix: []const u8, out: []u8) error{ Full, Malformed }![]const u8 {
         var w = json.Writer.init(out);
         w.beginArray();
         for (self.list(), 0..) |call, i| {
@@ -941,14 +1001,25 @@ pub const ToolCalls = struct {
             w.beginObject();
             w.field("name", call.name);
             w.key("arguments");
-            w.beginObject();
-            const schema = parameterSchema(tools, call.name);
-            for (self.of(call)) |parameter| {
-                w.key(parameter.name);
-                const kind = if (schema) |object| (if (member(object, parameter.name)) |own| (if (own[0] == '{') member(own, "type") else null) else null) else null;
-                writeValue(&w, parameter.value, kind);
+            if (call.json.len != 0) {
+                var arguments = rawArguments(call.json);
+                if (arguments[0] == '"') {
+                    // Written out behind everything else, then put in place.
+                    if (out.len - w.len < 2 * arguments.len) return error.Full;
+                    arguments = trim(json.unescape(arguments[1 .. arguments.len - 1], out[out.len - arguments.len ..]) orelse return error.Malformed);
+                    if (!protocol.validObject(arguments)) return error.Malformed;
+                }
+                w.raw(arguments);
+            } else {
+                w.beginObject();
+                const schema = parameterSchema(tools, call.name);
+                for (self.of(call)) |parameter| {
+                    w.key(parameter.name);
+                    const kind = if (schema) |object| (if (member(object, parameter.name)) |own| (if (own[0] == '{') member(own, "type") else null) else null) else null;
+                    writeValue(&w, parameter.value, kind);
+                }
+                w.endObject();
             }
-            w.endObject();
             w.endObject();
             w.endObject();
         }
@@ -999,6 +1070,10 @@ pub fn answerKey(dialect: Dialect, message: Message, scratch: []u8) ?u64 {
         };
         sink.part(2, calls.content);
         for (calls.list()) |call| {
+            if (call.json.len != 0) {
+                keyOfCall(dialect, callView(call.json, scratch) catch return null, &sink) catch return null;
+                continue;
+            }
             sink.part(3, call.name);
             for (calls.of(call)) |parameter| {
                 sink.part(4, parameter.name);
@@ -1012,21 +1087,23 @@ pub fn answerKey(dialect: Dialect, message: Message, scratch: []u8) ?u64 {
     sink.part(2, body.content);
     var calls = json.Reader.init(message.tool_calls);
     if (calls.next().kind != .begin_array) return null;
-    while (nextCall(&calls, scratch) catch return null) |call| {
-        sink.part(3, "");
-        writeUnescaped(call.name, &sink) catch unreachable;
-        var arguments = json.Reader.init(call.arguments);
-        _ = arguments.next();
-        while (true) {
-            const key = arguments.next();
-            if (key.kind != .string) break;
-            sink.part(4, "");
-            writeUnescaped(arguments.str(key), &sink) catch unreachable;
-            sink.part(5, "");
-            writeArgument(dialect, &arguments, arguments.next(), &sink) catch return null;
-        }
-    }
+    while (nextCall(&calls, scratch) catch return null) |call| keyOfCall(dialect, call, &sink) catch return null;
     return sink.hash.final();
+}
+
+fn keyOfCall(dialect: Dialect, call: CallView, sink: *HashSink) !void {
+    sink.part(3, "");
+    try writeUnescaped(call.name, sink);
+    var arguments = json.Reader.init(call.arguments);
+    _ = arguments.next();
+    while (true) {
+        const key = arguments.next();
+        if (key.kind != .string) break;
+        sink.part(4, "");
+        try writeUnescaped(arguments.str(key), sink);
+        sink.part(5, "");
+        try writeArgument(dialect, &arguments, arguments.next(), sink);
+    }
 }
 
 const HashSink = struct {

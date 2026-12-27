@@ -2,7 +2,7 @@
 //!
 //!   <tool_call>{"name":"..","arguments":{..}}</tool_call>
 //!
-//! for each call. Turned into it, as the text comes, are
+//! for each call, on a line of its own when text is before it. Turned into it, as the text comes, are
 //!   Mistral's  [TOOL_CALLS][{..},{..}]
 //!   Phi's      <|tool_call|>[{..},{..}]<|/tool_call|>
 //!   Llama's    {"name":..,"parameters":..} as the answer, or after
@@ -27,6 +27,8 @@ pub const Calls = struct {
     held_len: usize = 0,
     /// A call was written, and nothing after it.
     after: bool = false,
+    /// What was written last; 0: nothing, or a call.
+    last: u8 = 0,
     /// Where to go when the call ends.
     back: State = .start,
     // Inside a call.
@@ -65,7 +67,8 @@ pub const Calls = struct {
             @memcpy(out[0..bytes.len], bytes);
             return out[0..bytes.len];
         }
-        var w: Out = .{ .out = out };
+        var w: Out = .{ .out = out, .last = c.last };
+        defer c.last = w.last;
         for (bytes) |byte| {
             c.mark[c.mark_len] = byte;
             c.mark_len += 1;
@@ -76,7 +79,8 @@ pub const Calls = struct {
     /// Nothing follows.
     pub fn finish(c: *Calls, out: []u8) error{Full}![]const u8 {
         if (out.len < roomFor(0)) return error.Full;
-        var w: Out = .{ .out = out };
+        var w: Out = .{ .out = out, .last = c.last };
+        defer c.last = w.last;
         while (c.mark_len > 0) c.first(&w);
         if (c.state == .start) c.release(&w);
         if (c.state == .object or c.state == .broken) c.end(&w);
@@ -148,6 +152,7 @@ pub const Calls = struct {
                 ' ', '\n', '\r', '\t', ',', ';', '[', '}' => {},
                 ']' => c.state = .text,
                 else => {
+                    if (w.last != 0 and w.last != '\n') w.put("\n");
                     w.put(open);
                     c.depth = 0;
                     c.string = false;
@@ -203,6 +208,7 @@ pub const Calls = struct {
         if (c.key) |n| w.put(c.key_room[0..n]);
         c.key = null;
         w.put(close);
+        w.last = 0;
         c.state = c.back;
         c.after = true;
     }
@@ -267,9 +273,11 @@ pub const Calls = struct {
     const Out = struct {
         out: []u8,
         n: usize = 0,
+        last: u8,
         fn put(w: *Out, bytes: []const u8) void {
             @memcpy(w.out[w.n..][0..bytes.len], bytes);
             w.n += bytes.len;
+            if (bytes.len > 0) w.last = bytes[bytes.len - 1];
         }
     };
 };
@@ -282,7 +290,8 @@ test "tool calls of every family come out in one form" {
     const b = "{\"name\": \"b\", \"parameters\": {}}";
     const cases = [_][2][]const u8{
         .{ "[TOOL_CALLS][" ++ a ++ ", " ++ b ++ "]", one ++ two },
-        .{ "Let me see. [TOOL_CALLS] [" ++ a ++ "] Done", "Let me see. " ++ one ++ " Done" },
+        .{ "Let me see. [TOOL_CALLS] [" ++ a ++ "] Done", "Let me see. \n" ++ one ++ " Done" },
+        .{ "I look.\n[TOOL_CALLS][" ++ a ++ "]", "I look.\n" ++ one },
         .{ "<|tool_call|>[" ++ a ++ "," ++ b ++ "]<|/tool_call|>", one ++ two },
         .{ "<|tool_call|>" ++ a ++ "<|/tool_call|>.", one ++ "." },
         .{ pa, one },

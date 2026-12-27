@@ -22,12 +22,26 @@ fn setLen(vm: *Vm, o: *Object, n: usize) Error!void {
     if (o.class == .array and !o.flags.frozen and !o.flags.length_fixed and n <= 0xFFFF_FFFF) return object.setLength(vm, o, @intCast(n));
     try object.put(vm, o, Value.str(vm.a.length), Value.count(n), Value.obj(o), true);
 }
-/// The array for a result: of the same class when `like` is one of a class
-/// that extends Array.
-fn result(vm: *Vm, like: *Object, room: usize) Error!*Object {
-    const a = try vm.newArray(room);
-    if (like.class == .array and like.proto != null) a.proto = like.proto;
+/// The array for a result, as the class of `like` wants it; n: its length.
+fn result(vm: *Vm, like: *Object, n: usize) Error!*Object {
+    if (try b.isArrayDeep(vm, like)) if (try b.species(vm, like, .array)) |c| return (try vm.construct(c, &.{Value.count(n)}, c)).asObj();
+    if (n > 0xFFFF_FFFF) return vm.throw(.RangeError, "Invalid array length", .{});
+    const a = try vm.newArray(if (n <= 100_000) n else 0);
+    a.d.array.len = @intCast(n);
     return a;
+}
+/// An array whose elements may be put into its memory.
+fn plain(o: *const Object) bool {
+    return o.class == .array and o.n == 0 and !o.flags.frozen and !o.flags.fixed and !o.flags.length_fixed;
+}
+/// Makes an element of a result.
+fn give(vm: *Vm, o: *Object, i: usize, v: Value) Error!void {
+    if (plain(o) and i < 1 << 28) return object.setItem(vm, o, @intCast(i), v);
+    try object.defineOwn(vm, o, try vm.indexKey(i), .{ .v = v }, true);
+}
+const longest = 9007199254740991;
+fn notTooLong(vm: *Vm, n: usize) Error!void {
+    if (n > longest) return vm.throw(.TypeError, "The array would be too long", .{});
 }
 /// A place counted from the start, or from the end when below 0.
 pub fn relative(vm: *Vm, v: Value, n: usize, default: usize) Error!usize {
@@ -64,36 +78,53 @@ fn isArray(vm: *Vm, _: Value, args: []const Value) Error!Value {
     return Value.boolean(try b.isArrayDeep(vm, o));
 }
 /// What Array.from and Array.of make: `this` when it is a class.
-fn made(vm: *Vm, this: Value, a: *Object) Error!Value {
-    if (this.isObject() and this.asObj().flags.constructor and this.asObj() != (try vm.get(Value.obj(vm.proto.array), Value.str(vm.a.constructor))).object()) {
-        const o = try vm.construct(this, &.{}, this);
-        for (0..a.d.array.used) |i| try vm.putIndex(o.asObj(), i, object.itemsOf(a)[i]);
-        try setLen(vm, o.asObj(), a.d.array.used);
-        return o;
+fn made(vm: *Vm, this: Value, n: ?usize) Error!*Object {
+    if (this.isObject() and this.asObj().flags.constructor and !this.eql(vm.root(.array).*)) {
+        const len = [1]Value{Value.count(n orelse 0)};
+        const r = try vm.construct(this, len[0..@intFromBool(n != null)], this);
+        return r.object() orelse vm.throw(.TypeError, "The constructor did not make an object", .{});
     }
-    return Value.obj(a);
+    if ((n orelse 0) > 0xFFFF_FFFF) return vm.throw(.RangeError, "Invalid array length", .{});
+    return vm.newArray(@min(n orelse 0, 100_000));
 }
 fn of(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    return made(vm, this, try vm.arrayOf(args));
+    const r = try made(vm, this, args.len);
+    for (args, 0..) |v, i| try give(vm, r, i, v);
+    try setLen(vm, r, args.len);
+    return Value.obj(r);
 }
+const From = struct {
+    r: *Object,
+    f: Value,
+    this: Value,
+    i: usize = 0,
+    fn one(vm: *Vm, c: *From, v: Value) Error!void {
+        try give(vm, c.r, c.i, if (c.f.isUndef()) v else try vm.call(c.f, c.this, &.{ v, Value.count(c.i) }));
+        c.i += 1;
+    }
+};
 fn from(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const src = arg(args, 0);
     const f = arg(args, 1);
     if (!f.isUndef() and !f.isCallable()) return vm.throw(.TypeError, "The second argument of Array.from is not a function", .{});
     if (src.isNullish()) return vm.throw(.TypeError, "{s} is not iterable", .{if (src.isNil()) "null" else "undefined"});
-    const a = try vm.newArray(0);
+    var c = From{ .r = undefined, .f = f, .this = arg(args, 2) };
     const g = try vm.get(src, Value.sym(vm.sym.iterator));
-    if (!g.isNullish()) try iterate.into(vm, a, src) else {
+    if (!g.isNullish()) {
+        c.r = try made(vm, this, null);
+        try iterate.eachOf(vm, try iterate.openWith(vm, src, g), &c, From.one);
+    } else {
         const o = try vm.toObject(src);
         const n = try vm.lengthOf(o);
-        try object.roomFor(vm, a, n);
-        for (0..n) |i| try object.append(vm, a, try vm.getIndex(o, i));
+        c.r = try made(vm, this, n);
+        for (0..n) |i| {
+            vm.ticks -= 1;
+            if (vm.ticks < 0) try vm.tick();
+            try From.one(vm, &c, try vm.getIndex(o, i));
+        }
     }
-    if (f.isCallable()) for (0..a.d.array.used) |i| {
-        const v = try vm.call(f, arg(args, 2), &.{ object.itemsOf(a)[i], Value.count(i) });
-        a.d.array.items.?[i] = v;
-    };
-    return made(vm, this, a);
+    try setLen(vm, c.r, c.i);
+    return Value.obj(c.r);
 }
 
 fn push(vm: *Vm, this: Value, args: []const Value) Error!Value {
@@ -104,6 +135,7 @@ fn push(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(this);
     if (o.flags.fixed and args.len > 0) return vm.throw(.TypeError, "Cannot add property {d}, object is not extensible", .{try vm.lengthOf(o)});
     const n = try vm.lengthOf(o);
+    try notTooLong(vm, n + args.len);
     for (args, n..) |v, i| try vm.putIndex(o, i, v);
     try setLen(vm, o, n + args.len);
     return Value.count(n + args.len);
@@ -155,6 +187,7 @@ fn unshift(vm: *Vm, this: Value, args: []const Value) Error!Value {
         return Value.count(n + args.len);
     }
     if (args.len > 0) {
+        try notTooLong(vm, n + args.len);
         var i = n;
         while (i > 0) {
             i -= 1;
@@ -171,14 +204,15 @@ fn slice(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const a = try relative(vm, arg(args, 0), n, 0);
     const e = @max(a, try relative(vm, arg(args, 1), n, n));
     const r = try result(vm, o, e - a);
-    if (e > a and object.hasItems(o) and e <= o.d.array.used) {
+    if (e > a and object.hasItems(o) and e <= o.d.array.used and plain(r) and r != o) {
+        try object.roomFor(vm, r, e - a);
         @memcpy(r.d.array.items.?[0 .. e - a], o.d.array.items.?[a..e]);
         r.d.array.used = @intCast(e - a);
         r.d.array.len = r.d.array.used;
         return Value.obj(r);
     }
-    for (a..e) |i| if (try has(vm, o, i)) try object.setItem(vm, r, @intCast(i - a), try vm.getIndex(o, i));
-    r.d.array.len = @intCast(e - a);
+    for (a..e) |i| if (try has(vm, o, i)) try give(vm, r, i - a, try vm.getIndex(o, i));
+    try setLen(vm, r, e - a);
     return Value.obj(r);
 }
 fn splice(vm: *Vm, this: Value, args: []const Value) Error!Value {
@@ -187,10 +221,12 @@ fn splice(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const at = try relative(vm, arg(args, 0), n, 0);
     const gone: usize = if (args.len == 0) 0 else if (args.len == 1) n - at else @intFromFloat(@max(0, @min(try vm.toInteger(args[1]), @as(f64, @floatFromInt(n - at)))));
     const new = if (args.len > 2) args[2..] else &.{};
+    try notTooLong(vm, n - gone + new.len);
     const r = try result(vm, o, gone);
     // (Reading the numbers may have run a script that changed the array.)
-    if (dense(o) and o.d.array.used == n) {
-        for (0..gone) |i| try object.append(vm, r, object.itemsOf(o)[at + i]);
+    if (r != o and plain(r) and dense(o) and o.d.array.used == n) {
+        for (0..gone) |i| try give(vm, r, i, object.itemsOf(o)[at + i]);
+        try setLen(vm, r, gone);
         const end = n - gone + new.len;
         try object.roomFor(vm, o, end);
         if (o.d.array.items) |p| {
@@ -202,8 +238,8 @@ fn splice(vm: *Vm, this: Value, args: []const Value) Error!Value {
         o.d.array.len = @intCast(end);
         return Value.obj(r);
     }
-    for (0..gone) |i| if (try has(vm, o, at + i)) try object.setItem(vm, r, @intCast(i), try vm.getIndex(o, at + i));
-    r.d.array.len = @intCast(gone);
+    for (0..gone) |i| if (try has(vm, o, at + i)) try give(vm, r, i, try vm.getIndex(o, at + i));
+    try setLen(vm, r, gone);
     if (new.len < gone) {
         for (at + gone..n) |i| {
             const to = i - gone + new.len;
@@ -226,23 +262,31 @@ fn splice(vm: *Vm, this: Value, args: []const Value) Error!Value {
 fn concat(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(this);
     const r = try result(vm, o, 0);
-    try addAll(vm, r, Value.obj(o));
-    for (args) |a| try addAll(vm, r, a);
+    var at: usize = 0;
+    try addAll(vm, r, &at, Value.obj(o));
+    for (args) |a| try addAll(vm, r, &at, a);
+    try setLen(vm, r, at);
     return Value.obj(r);
 }
-fn addAll(vm: *Vm, r: *Object, v: Value) Error!void {
+fn addAll(vm: *Vm, r: *Object, at: *usize, v: Value) Error!void {
     if (v.object()) |o| {
         const flag = try object.get(vm, o, Value.sym(vm.sym.isConcatSpreadable), v);
         if (if (flag.isUndef()) try b.isArrayDeep(vm, o) else flag.truthy()) {
             const n = try vm.lengthOf(o);
-            const at = r.d.array.len;
-            try object.roomFor(vm, r, @min(at + n, at + 10_000_000));
-            for (0..n) |i| if (try has(vm, o, i)) try object.setItem(vm, r, @intCast(at + i), try vm.getIndex(o, i));
-            r.d.array.len = @intCast(at + n);
+            try notTooLong(vm, at.* + n);
+            if (n > 0 and r != o and plain(r) and r.d.array.used == at.* and dense(o)) {
+                try object.roomFor(vm, r, at.* + n);
+                @memcpy(r.d.array.items.?[at.*..][0..n], object.itemsOf(o)[0..n]);
+                r.d.array.used = @intCast(at.* + n);
+                r.d.array.len = r.d.array.used;
+            } else for (0..n) |i| if (try has(vm, o, i)) try give(vm, r, at.* + i, try vm.getIndex(o, i));
+            at.* += n;
             return;
         }
     }
-    try object.append(vm, r, v);
+    try notTooLong(vm, at.* + 1);
+    try give(vm, r, at.*, v);
+    at.* += 1;
 }
 fn join(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(this);
@@ -264,7 +308,7 @@ fn join(vm: *Vm, this: Value, args: []const Value) Error!Value {
 fn toString(vm: *Vm, this: Value, _: []const Value) Error!Value {
     const f = try vm.getName(this, "join");
     if (f.isCallable()) return vm.call(f, this, &.{});
-    return vm.invoke(Value.obj(vm.proto.object), "toString", &.{});
+    return vm.call(try vm.getName(Value.obj(vm.proto.object), "toString"), this, &.{});
 }
 fn reverse(vm: *Vm, this: Value, _: []const Value) Error!Value {
     const o = try vm.toObject(this);
@@ -380,6 +424,7 @@ fn walk(vm: *Vm, this: Value, args: []const Value) Error!Value {
         .find, .findIndex, .findLast, .findLastIndex => true,
         else => every,
     };
+    var count: usize = 0;
     for (0..n) |k| {
         const i = if (kind == .findLast or kind == .findLastIndex) n - 1 - k else k;
         if (!seeks and !try has(vm, o, i)) continue;
@@ -387,40 +432,42 @@ fn walk(vm: *Vm, this: Value, args: []const Value) Error!Value {
         const r = try vm.call(f, self, &.{ v, Value.count(i), Value.obj(o) });
         switch (kind) {
             .forEach => {},
-            .map => try object.setItem(vm, out, @intCast(i), r),
-            .filter => if (r.truthy()) try object.append(vm, out, v),
+            .map => try give(vm, out, i, r),
+            .filter => if (r.truthy()) {
+                try give(vm, out, count, v);
+                count += 1;
+            },
             .some => if (r.truthy()) return Value.yes,
             .every => if (!r.truthy()) return Value.no,
             .find, .findLast => if (r.truthy()) return v,
             .findIndex, .findLastIndex => if (r.truthy()) return Value.count(i),
-            .flatMap => try flatten(vm, out, r, 1),
+            .flatMap => try flatten(vm, out, &count, r, 1),
         }
     }
     return switch (kind) {
         .forEach, .find, .findLast => Value.undef,
-        .map => blk: {
-            out.d.array.len = @intCast(n);
-            break :blk Value.obj(out);
-        },
-        .filter, .flatMap => Value.obj(out),
+        .map, .filter, .flatMap => Value.obj(out),
         .some => Value.no,
         .every => Value.yes,
         .findIndex, .findLastIndex => Value.int(-1),
     };
 }
-fn flatten(vm: *Vm, out: *Object, v: Value, depth: f64) Error!void {
+fn flatten(vm: *Vm, out: *Object, at: *usize, v: Value, depth: f64) Error!void {
     if (depth >= 1) if (v.object()) |o| if (try b.isArrayDeep(vm, o)) {
         try vm.deep();
-        for (0..try vm.lengthOf(o)) |i| if (try has(vm, o, i)) try flatten(vm, out, try vm.getIndex(o, i), depth - 1);
+        for (0..try vm.lengthOf(o)) |i| if (try has(vm, o, i)) try flatten(vm, out, at, try vm.getIndex(o, i), depth - 1);
         return;
     };
-    try object.append(vm, out, v);
+    try give(vm, out, at.*, v);
+    at.* += 1;
 }
 fn flat(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const o = try vm.toObject(this);
     const depth = if (arg(args, 0).isUndef()) 1 else try vm.toInteger(args[0]);
+    const n = try vm.lengthOf(o);
     const out = try result(vm, o, 0);
-    for (0..try vm.lengthOf(o)) |i| if (try has(vm, o, i)) try flatten(vm, out, try vm.getIndex(o, i), depth);
+    var at: usize = 0;
+    for (0..n) |i| if (try has(vm, o, i)) try flatten(vm, out, &at, try vm.getIndex(o, i), depth);
     return Value.obj(out);
 }
 fn reduce(vm: *Vm, this: Value, args: []const Value) Error!Value {
@@ -560,7 +607,9 @@ pub fn install(vm: *Vm) Error!void {
     try b.family(vm, p, search, Search, 1);
     try b.family(vm, p, walk, Walk, 1);
     try b.family(vm, p, reduce, enum { reduce, reduceRight }, 1);
+    vm.root(.array).* = Value.obj(c);
     try b.family(vm, p, changed, Copy, 1);
+    for ([_][]const u8{ "toReversed", "toSpliced" }, [_]u16{ 0, 2 }) |name, n| (try vm.getName(Value.obj(p), name)).asObj().d.native.len = n;
     try b.family(vm, p, iterator, enum { values, keys, entries }, 0);
     vm.array_values = (try vm.getName(Value.obj(p), "values")).asObj();
     try object.set(vm, p, Value.sym(vm.sym.iterator), Value.obj(vm.array_values), val.PropFlags.hidden);

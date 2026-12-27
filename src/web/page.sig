@@ -219,6 +219,8 @@ pub const Page = struct {
     dead: bool = false,
     js: [@typeInfo(Hook).@"enum".field_names.len]Value = @splat(Value.undef),
     protos: std.EnumArray(ProtoOf, ?*Object) = .initFill(null),
+    /// What elements were ever named, see bind.note.
+    named_ids: ?*Object = null,
     depth: u32 = 0,
     deadline: f64 = 0,
     script: ?*Node = null,
@@ -809,6 +811,7 @@ pub const Page = struct {
             },
             .attribute => {
                 const c = name.?.chars();
+                if (n.is.connected and (c.is("id") or c.is("name"))) try bind.note(p, n);
                 if (n.ns == .html) switch (n.tag) {
                     .img => if (c.is("src") or c.is("srcset") or c.is("sizes") or c.is("loading")) try p.wantImage(n),
                     .audio, .video => if (c.is("src")) try p.wantSound(n, true),
@@ -840,16 +843,7 @@ pub const Page = struct {
     }
     /// An element has come into the document.
     fn arrived(p: *Page, n: *Node) Error!void {
-        if (n.id) |id| {
-            // Elements with an id are names for scripts, too.
-            const k = Value.str(id);
-            const g = p.vm.global;
-            if (id.len > 0 and js.strings.index(id.chars()) == null and js.object.find(g, k) == null and js.object.find(p.vm.lexicals, k) == null) {
-                const f = try p.vm.native("", bind.named, 0);
-                f.d.native.data = k;
-                try js.object.set(&p.vm, g, k, try js.object.pair(&p.vm, Value.obj(f), Value.undef), .{ .accessor = true, .enumerable = false });
-            }
-        }
+        try bind.note(p, n);
         if (n.ns != .html) return;
         switch (n.tag) {
             .link => try p.wantSheet(n),

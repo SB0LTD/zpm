@@ -301,10 +301,11 @@ fn localeWell(vm: *Vm, this: Value, _: []const Value) Error!Value {
 /// Hands over to the pattern's own method, if the argument is one.
 fn delegate(vm: *Vm, this: Value, args: []const Value, sym: *val.Symbol) Error!?Value {
     const p = arg(args, 0);
-    if (!p.isObject()) return null;
+    if (!p.isObject() or this.isNullish()) return null;
     const f = try vm.get(p, Value.sym(sym));
     if (f.isNullish()) return null;
-    return try vm.call(f, p, &.{ if (this.isString()) this else Value.str(try this_(vm, this)), arg(args, 1) });
+    const all = [2]Value{ this, arg(args, 1) };
+    return try vm.call(f, p, all[0..if (sym == vm.sym.replace or sym == vm.sym.split) 2 else 1]);
 }
 /// A pattern without the flag g.
 fn notGlobal(vm: *Vm, p: Value) Error!bool {
@@ -340,9 +341,10 @@ fn split(vm: *Vm, this: Value, args: []const Value) Error!Value {
     if (try delegate(vm, this, args, vm.sym.split)) |v| return v;
     const s = try this_(vm, this);
     const limit: u32 = if (arg(args, 1).isUndef()) 0xFFFF_FFFF else vm_mod.toU32(try vm.toNumber(args[1]));
+    const by = arg(args, 0);
+    const w = if (by.isUndef()) vm.empty else try vm.text(by);
     if (limit == 0) return Value.obj(try vm.newArray(0));
-    if (arg(args, 0).isUndef()) return Value.obj(try vm.arrayOf(&.{Value.str(s)}));
-    const w = try vm.text(args[0]);
+    if (by.isUndef()) return Value.obj(try vm.arrayOf(&.{Value.str(s)}));
     const out = try vm.newArray(0);
     if (w.len == 0) {
         for (0..@min(s.len, limit)) |i| try object.append(vm, out, Value.str(if (s.chars().at(i) < 256) try vm.single(@intCast(s.chars().at(i))) else try strings.sub(vm, s, i, i + 1)));
@@ -356,6 +358,11 @@ fn split(vm: *Vm, this: Value, args: []const Value) Error!Value {
     }
     try object.append(vm, out, Value.str(try strings.sub(vm, s, at, s.len)));
     return Value.obj(out);
+}
+fn concat(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    var s = try this_(vm, this);
+    for (args) |x| s = try strings.concat(vm, s, try vm.toString(x));
+    return Value.str(s);
 }
 fn match(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const kind = vm.callee.d.native.magic; // match matchAll search
@@ -391,6 +398,7 @@ pub fn install(vm: *Vm) Error!void {
     try b.methods(vm, p, &.{
         .{ "toString", toString, 0 },   .{ "valueOf", toString, 0 },      .{ "repeat", repeat, 1 },
         .{ "normalize", normalize, 0 }, .{ "localeCompare", compare, 1 }, .{ "split", split, 2 },
+        .{ "concat", concat, 1 },
     });
     try object.set(vm, p, Value.sym(vm.sym.iterator), Value.obj(try vm.native("[Symbol.iterator]", iterator, 0)), val.PropFlags.hidden);
 }

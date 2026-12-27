@@ -251,3 +251,33 @@ new Function("return [" + "class{},".repeat(3000) + "].length")()
 = SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError
 (() => { const see = (m) => { const b = new ArrayBuffer(4, { maxByteLength: 4 }), a = new Uint8Array(b), l = []; m.call(a, (x, y) => { l.push(typeof y); if (l.length === 2) b.resize(2); return true; }, 0); return l.length; }; return [Array.prototype.every, a => a, Uint8Array.prototype.every].map((m, i) => i === 1 ? 0 : see(m)).join(); })()
 = 2,0,4
+"a".concat() + "a".concat(1, null, "b") + String.prototype.concat.length + String.prototype.concat.call(5, 6)
+= aa1nullb156
+[Symbol.prototype, BigInt.prototype].map((p) => { try { return p.valueOf.call(p) } catch (e) { return e.name } }).join() + Number.prototype.valueOf() + Boolean.prototype.valueOf()
+= TypeError,TypeError0false
+[Object.getOwnPropertyNames(function f(a, b) {}).slice(0, 2), Object.getOwnPropertyNames(Math.max)].join("|")
+= length,name|length,name
+(() => { const d = (o, k) => Object.getOwnPropertyDescriptor(o, k); return [d({ get a() { return 1 } }, "a").get.name, d(class { set ["b" + 1](v) {} }.prototype, "b1").set.name, d(Map.prototype, "size").get.name, d(Promise, Symbol.species).get.name].join() })()
+= get a,set b1,get size,get [Symbol.species]
+class A1 extends Array { get two() { return this.length * 2 } } const a11 = new A1(1, 2, 3).map((x) => x + 1); [a11 instanceof A1, a11.two, a11.join(), a11.filter((x) => x > 2) instanceof A1, A1.from([1]) instanceof A1, [].concat(a11, [5, [6]]).length, a11.slice(1).constructor.name].join()
+= true,6,2,3,4,true,true,5,A1
+class P1 extends Promise { } (async () => [P1.resolve(1).then((x) => x) instanceof P1, P1.reject(2).catch((x) => x) instanceof P1, await P1.all([1, P1.resolve(2)]), await P1.resolve(3).finally(() => 9)].join())()
+= true,true,1,2,3
+[[1][Symbol.iterator](), new Map().keys(), new Set().values(), ""[Symbol.iterator]()].map((x) => Object.prototype.toString.call(x)).join() + [...new Map([[1, 2]])] + [..."ab"]
+= [object Array Iterator],[object Map Iterator],[object Set Iterator],[object String Iterator]1,2a,b
+(function () { "use strict"; const t = Object.getOwnPropertyDescriptor(arguments, "callee").get; let e; try { arguments.callee } catch (x) { e = x.name } return [e, Object.isFrozen(t), t.name === "" && t.length === 0, Object.getPrototypeOf(async function* () { }).constructor.name].join() })()
+= TypeError,true,true,AsyncGeneratorFunction
+JSON.stringify([JSON.rawJSON("1e1000"), JSON.isRawJSON({}), JSON.parse("[1,2]", function (k, v) { return k === "0" ? undefined : v })])
+= [1e1000,false,[null,2]]
+(() => { const w = new WeakMap(), s = Symbol(), o = {}; w.set(s, 1).set(o, 2); return [w.get(s), w.get(o), w.delete(s), w.has(s), w.has(o), new WeakSet([s]).has(s)].join() })()
+= 1,2,true,false,true,true
+(() => { const l = [], d = new DisposableStack(); d.defer(() => l.push(1)); d.adopt(5, (x) => l.push(x)); d.use({ [Symbol.dispose]() { throw 7 } }); d.defer(() => { throw 8 }); try { d.dispose() } catch (e) { l.push(e.name, e.error, e.suppressed, d.disposed) } return l.join() })()
+= 5,1,SuppressedError,7,8,true
+(() => { const t = new Uint8Array(2); t["-0"] = 1; t["1.5"] = 1; t[5] = 1; t.x = 3; return [Object.keys(t), "-0" in t, t["1.5"], Object.create(t)[9], new Uint8Array(new Set([4, 5]))].join("|") })()
+= 0,1,x|false|||4,5
+decodeURIComponent("%41") + unescape("%u0042%4g%+1") + (() => { try { decodeURIComponent("%+1") } catch (e) { return e.name } })()
+= AB%4g%+1URIError
+[...Iterator.from([1, 2, 3, 4, 5]).chunks(2)].join("|") + " " + [...[1, 2, 3].values().windows(2)].join("|") + [1, 2].values().includes(2) + ["a", null, 1].values().join("-")
+= 1,2|3,4|5 1,2|2,3truea--1
+(() => { let s = 0; const p = new Proxy({ a: 1 }, { defineProperty(t, k, d) { s++; return Reflect.defineProperty(t, k, d) } }); p.a = 2; p.b = 3; return [p.a, p.b, s].join() })()
+= 2,3,2

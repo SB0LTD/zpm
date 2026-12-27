@@ -191,14 +191,45 @@ fn revive(vm: *Vm, holder: *Object, k: Value, f: Value) Error!Value {
     try vm.deep();
     const v = try object.get(vm, holder, k, Value.obj(holder));
     if (v.object()) |o| {
-        const names = try object.keys(vm, o, .{ .only_enumerable = true });
-        for (0..names.d.array.used) |i| {
-            const q = try strings.keyOf(vm, object.itemsOf(names)[i]);
-            const x = try revive(vm, o, q, f);
-            if (x.isUndef()) _ = try object.delete(vm, o, q, false) else try object.defineOwn(vm, o, q, .{ .v = x }, false);
+        if (try b.isArrayDeep(vm, o)) {
+            for (0..try vm.lengthOf(o)) |i| try reviveIn(vm, o, try vm.indexKey(i), f);
+        } else {
+            const names = try object.keys(vm, o, .{ .only_enumerable = true });
+            for (0..names.d.array.used) |i| try reviveIn(vm, o, try strings.keyOf(vm, object.itemsOf(names)[i]), f);
         }
     }
     return vm.call(f, Value.obj(holder), &.{ try object.keyValue(vm, k), v });
+}
+
+fn reviveIn(vm: *Vm, o: *Object, k: Value, f: Value) Error!void {
+    const x = try revive(vm, o, k, f);
+    if (x.isUndef()) {
+        _ = try object.delete(vm, o, k, false);
+        return;
+    }
+    // (what may not be changed stays)
+    object.defineOwn(vm, o, k, .{ .v = x }, false) catch |e| if (e != error.Throw or o.class == .proxy) return e;
+}
+/// The text of what JSON.rawJSON made.
+fn rawOf(vm: *Vm, v: Value) ?Value {
+    const o = v.object() orelse return null;
+    return if (object.find(o, vm.root(.raw_json).*)) |p| p.v else null;
+}
+fn rawJson(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    const s = try vm.text(arg(args, 0));
+    const c = s.chars();
+    const edge = c.len() == 0 or (for ([_]u16{ c.at(0), c.at(c.len() - 1) }) |u| {
+        if (u == ' ' or u == '\t' or u == '\n' or u == '\r') break true;
+    } else false);
+    if (edge or (try parse(vm, s)).isObject()) return vm.throw(.SyntaxError, "JSON.rawJSON takes the text of one simple value", .{});
+    const o = try vm.bare(null);
+    try object.add(vm, o, try vm.key("rawJSON"), Value.str(s), .{ .writable = false, .configurable = false });
+    try object.add(vm, o, vm.root(.raw_json).*, Value.str(s), val.PropFlags.frozen);
+    o.flags.fixed = true;
+    return Value.obj(o);
+}
+fn isRaw(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    return Value.boolean(rawOf(vm, arg(args, 0)) != null);
 }
 
 const Writer = struct {
@@ -236,6 +267,10 @@ const Writer = struct {
             .boolean, .bigint => v = o.d.boxed.v,
             else => {},
         };
+        if (rawOf(vm, v)) |t| {
+            try w.o.str(t.asStr());
+            return true;
+        }
         if (v.isString()) {
             try quote(&w.o, (try vm.text(v)).chars());
             return true;
@@ -350,5 +385,8 @@ pub fn install(vm: *Vm) Error!void {
     const o = try vm.newObject();
     try vm.setHidden(vm.global, "JSON", Value.obj(o));
     try b.tag(vm, o, "JSON");
-    try b.methods(vm, o, &.{ .{ "parse", parseText, 2 }, .{ "stringify", stringify, 3 } });
+    try b.methods(vm, o, &.{ .{ "parse", parseText, 2 }, .{ "stringify", stringify, 3 }, .{ "rawJSON", rawJson, 1 }, .{ "isRawJSON", isRaw, 1 } });
+    const mark = try vm.newSymbol(Value.undef);
+    mark.how = 1;
+    vm.root(.raw_json).* = Value.sym(mark);
 }

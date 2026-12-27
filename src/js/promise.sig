@@ -70,12 +70,38 @@ pub fn subscribe(vm: *Vm, p: *Object, ok: Value, bad: Value, target: Value) Erro
 /// Promise.resolve
 pub fn from(vm: *Vm, v: Value) Error!*Object {
     if (v.as(.promise)) |p| {
-        const c = try vm.get(v, Value.str(vm.a.constructor));
-        if (c.eql(try vm.get(Value.obj(vm.proto.promise), Value.str(vm.a.constructor)))) return p;
+        if ((try vm.get(v, Value.str(vm.a.constructor))).eql(vm.root(.promise).*)) return p;
     }
     const p = try new(vm);
     try resolve(vm, p, v);
     return p;
+}
+/// A promise of the class c, and what `finish` settles it by: itself, or the
+/// two functions that a class of the page's own gave.
+fn capability(vm: *Vm, c: Value) Error![2]Value {
+    if (c.eql(vm.root(.promise).*)) {
+        const p = Value.obj(try new(vm));
+        return .{ p, p };
+    }
+    if (!c.isObject() or !c.asObj().flags.constructor) return vm.throw(.TypeError, "The value is not a constructor of promises", .{});
+    const got = try vm.arrayOf(&.{ Value.undef, Value.undef });
+    const f = try vm.native("", executor, 2);
+    f.d.native.data = Value.obj(got);
+    const p = try vm.construct(c, &.{Value.obj(f)}, c);
+    for (object.itemsOf(got)) |x| if (!x.isCallable()) return vm.throw(.TypeError, "Promise resolve or reject function is not callable", .{});
+    return .{ p, Value.obj(got) };
+}
+fn executor(vm: *Vm, _: Value, args: []const Value) Error!Value {
+    const got = object.itemsOf(vm.callee.d.native.data.asObj());
+    if (!got[0].isUndef() or !got[1].isUndef()) return vm.throw(.TypeError, "Promise executor has already been invoked with non-undefined arguments", .{});
+    got[0] = arg(args, 0);
+    got[1] = arg(args, 1);
+    return Value.undef;
+}
+fn finish(vm: *Vm, target: Value, ok: bool, v: Value) Error!void {
+    const t = target.object() orelse return;
+    if (t.class == .promise) return if (ok) resolve(vm, t, v) else reject(vm, t, v);
+    _ = try vm.call(object.itemsOf(t)[@intFromBool(!ok)], Value.undef, &.{v});
 }
 /// The two functions that settle p; only the first call counts.
 pub fn functions(vm: *Vm, p: *Object) Error![2]Value {
@@ -139,17 +165,12 @@ fn one(vm: *Vm, handler: Value, v: Value, how: i32, target: Value) Error!void {
         else => {},
     }
     if (handler.as(.generator)) |g| return run.wake(vm, g, how == 1, v);
-    const t = target.object();
-    if (!handler.isCallable()) {
-        const p = t orelse return;
-        return if (how == 1) resolve(vm, p, v) else reject(vm, p, v);
-    }
+    if (!handler.isCallable()) return finish(vm, target, how == 1, v);
     const r = vm.call(handler, Value.undef, &.{v}) catch |e| {
         if (e != error.Throw) return e;
-        if (t) |p| try reject(vm, p, vm.exception);
-        return;
+        return finish(vm, target, false, vm.exception);
     };
-    if (t) |p| try resolve(vm, p, r);
+    try finish(vm, target, true, r);
 }
 
 // ── What scripts see ────────────────────────────────────────────────────────
@@ -162,12 +183,11 @@ fn arg(args: []const Value, i: usize) Value {
 }
 fn then(vm: *Vm, this: Value, args: []const Value) Error!Value {
     const p = try thisPromise(vm, this);
-    const r = try new(vm);
-    if (p.proto != vm.proto.promise) r.proto = p.proto;
+    const r = try capability(vm, try @import("builtins.sig").species(vm, p, .promise) orelse vm.root(.promise).*);
     const ok = arg(args, 0);
     const bad = arg(args, 1);
-    try subscribe(vm, p, if (ok.isCallable()) ok else Value.undef, if (bad.isCallable()) bad else Value.undef, Value.obj(r));
-    return Value.obj(r);
+    try subscribe(vm, p, if (ok.isCallable()) ok else Value.undef, if (bad.isCallable()) bad else Value.undef, r[1]);
+    return r[0];
 }
 fn create(vm: *Vm, _: Value, args: []const Value) Error!Value {
     if (vm.nt.isUndef()) return vm.throw(.TypeError, "Promise constructor cannot be invoked without 'new'", .{});
@@ -184,13 +204,19 @@ fn create(vm: *Vm, _: Value, args: []const Value) Error!Value {
     };
     return Value.obj(p);
 }
-fn resolved(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    return Value.obj(try from(vm, arg(args, 0)));
+fn resolved(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (!this.isObject()) return vm.throw(.TypeError, "PromiseResolve called on non-object", .{});
+    const v = arg(args, 0);
+    if (v.as(.promise) != null and (try vm.get(v, Value.str(vm.a.constructor))).eql(this)) return v;
+    const p = try capability(vm, this);
+    try finish(vm, p[1], true, v);
+    return p[0];
 }
-fn rejected(vm: *Vm, _: Value, args: []const Value) Error!Value {
-    const p = try new(vm);
-    try reject(vm, p, arg(args, 0));
-    return Value.obj(p);
+fn rejected(vm: *Vm, this: Value, args: []const Value) Error!Value {
+    if (!this.isObject()) return vm.throw(.TypeError, "PromiseReject called on non-object", .{});
+    const p = try capability(vm, this);
+    try finish(vm, p[1], false, arg(args, 0));
+    return p[0];
 }
 fn microtask(vm: *Vm, _: Value, args: []const Value) Error!Value {
     if (!arg(args, 0).isCallable()) return vm.throw(.TypeError, "The callback of queueMicrotask is not a function", .{});
@@ -200,6 +226,7 @@ fn microtask(vm: *Vm, _: Value, args: []const Value) Error!Value {
 /// (the combinators are in prelude.js)
 pub fn install(vm: *Vm) Error!void {
     const c = try @import("builtins.sig").constructor(vm, "Promise", create, 1, vm.proto.promise);
+    vm.root(.promise).* = Value.obj(c);
     try vm.method(vm.proto.promise, "then", then, 2);
     vm.promise_then = (try vm.getName(Value.obj(vm.proto.promise), "then")).asObj();
     try vm.method(c, "resolve", resolved, 1);

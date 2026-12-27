@@ -15,7 +15,11 @@ const Object = val.Object;
 pub const Kind = enum(u32) { values, keys, entries, string, table_keys, table_values, table_entries, names };
 
 pub fn new(vm: *Vm, of: Value, kind: Kind) Error!*Object {
-    const o = try vm.newOf(.iterator, vm.proto.builtin_iterator);
+    const o = try vm.newOf(.iterator, switch (kind) {
+        .string => vm.proto.string_iterator,
+        .table_keys, .table_values, .table_entries => if (of.asObj().class == .map) vm.proto.map_iterator else vm.proto.set_iterator,
+        else => vm.proto.builtin_iterator,
+    });
     o.d = .{ .iterator = .{ .of = of, .at = 0, .kind = @intFromEnum(kind), .extra = Value.undef } };
     return o;
 }
@@ -30,7 +34,8 @@ pub fn advance(vm: *Vm, it: *Object) Error!?Value {
     switch (kind) {
         .values, .keys, .entries => {
             const o = d.of.asObj();
-            const n = try vm.lengthOf(o);
+            if (o.class == .typed and object.outside(o)) return vm.throw(.TypeError, "The typed array has no elements any more", .{});
+            const n = if (o.class == .typed) object.typedLen(o) else try vm.lengthOf(o);
             if (d.at < n) {
                 const i = d.at;
                 d.at += 1;
@@ -87,7 +92,10 @@ pub fn open(vm: *Vm, v: Value) Error![2]Value {
                 return .{ Value.obj(try new(vm, v, .values)), Value.obj(vm.iter_next) };
         }
     }
-    const f = if (v.isNullish()) Value.undef else try vm.get(v, Value.sym(vm.sym.iterator));
+    return openWith(vm, v, if (v.isNullish()) Value.undef else try vm.get(v, Value.sym(vm.sym.iterator)));
+}
+/// The same with the method that was read already.
+pub fn openWith(vm: *Vm, v: Value, f: Value) Error![2]Value {
     if (!f.isCallable()) {
         var b: [160]u8 = undefined;
         if (v.isNullish()) return vm.throw(.TypeError, "{s} is not iterable", .{if (v.isNil()) "null" else "undefined"});
@@ -117,7 +125,9 @@ pub fn nextResult(vm: *Vm, it: Value, f: Value, sent: ?Value) Error!Value {
     return r;
 }
 pub fn close(vm: *Vm, it: Value) Error!void {
-    if (it.as(.iterator)) |o| if (o.proto == vm.proto.builtin_iterator and o.n == 0) return;
+    if (it.as(.iterator)) |o| if (o.n == 0) if (o.proto) |p| {
+        if (p == vm.proto.builtin_iterator or p == vm.proto.map_iterator or p == vm.proto.set_iterator or p == vm.proto.string_iterator) return;
+    };
     const f = try vm.get(it, Value.str(vm.a.@"return"));
     if (f.isNullish()) return;
     const r = try vm.call(f, it, &.{});
@@ -131,7 +141,9 @@ pub fn into(vm: *Vm, a: *Object, v: Value) Error!void {
 
 /// Goes through v with a function of the engine.
 pub fn each(vm: *Vm, v: Value, ctx: anytype, f: *const fn (vm: *Vm, ctx: @TypeOf(ctx), x: Value) Error!void) Error!void {
-    const s = try open(vm, v);
+    return eachOf(vm, try open(vm, v), ctx, f);
+}
+pub fn eachOf(vm: *Vm, s: [2]Value, ctx: anytype, f: *const fn (vm: *Vm, ctx: @TypeOf(ctx), x: Value) Error!void) Error!void {
     while (try next(vm, s[0], s[1])) |x| {
         f(vm, ctx, x) catch |e| {
             const keep = vm.exception;
@@ -373,12 +385,17 @@ fn itself(_: *Vm, this: Value, _: []const Value) Error!Value {
 }
 pub fn install(vm: *Vm) Error!void {
     const p = &vm.proto;
-    p.builtin_iterator.proto = p.iterator;
     p.generator.proto = p.iterator;
-    try vm.method(p.builtin_iterator, "next", builtinNext, 0);
-    vm.iter_next = (try vm.getName(Value.obj(p.builtin_iterator), "next")).asObj();
+    p.async_generator.proto = p.async_iterator;
+    vm.iter_next = try vm.native("next", builtinNext, 0);
+    for ([_]*Object{ p.builtin_iterator, p.map_iterator, p.set_iterator, p.string_iterator }, [_][]const u8{ "Array", "Map", "Set", "String" }) |o, name| {
+        o.proto = p.iterator;
+        try vm.setHidden(o, "next", Value.obj(vm.iter_next));
+        var t: [32]u8 = undefined;
+        try @import("builtins.sig").tag(vm, o, std.fmt.bufPrint(&t, "{s} Iterator", .{name}) catch unreachable);
+    }
     try object.set(vm, p.iterator, Value.sym(vm.sym.iterator), Value.obj(try vm.native("[Symbol.iterator]", itself, 0)), val.PropFlags.hidden);
-    try object.set(vm, p.async_generator, Value.sym(vm.sym.asyncIterator), Value.obj(try vm.native("[Symbol.asyncIterator]", itself, 0)), val.PropFlags.hidden);
+    try object.set(vm, p.async_iterator, Value.sym(vm.sym.asyncIterator), Value.obj(try vm.native("[Symbol.asyncIterator]", itself, 0)), val.PropFlags.hidden);
     try vm.method(p.generator, "next", genNext, 1);
     try vm.method(p.generator, "return", genReturn, 1);
     try vm.method(p.generator, "throw", genThrow, 1);

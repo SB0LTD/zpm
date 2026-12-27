@@ -122,19 +122,30 @@ fn arg(args: []const Value, i: usize) Value {
 fn of(vm: *Vm, this: Value, comptime class: val.Class) Error!*Object {
     return this.as(class) orelse vm.throw(.TypeError, "Method called on incompatible receiver: it is no {s}", .{if (class == .map) "Map" else "Set"});
 }
+/// Puts what a constructor was given into it: { it, its set or add, is it a map }.
+fn fill(vm: *Vm, c: struct { Value, Value, bool }, x: Value) Error!void {
+    if (!c[2]) {
+        _ = try vm.call(c[1], c[0], &.{x});
+        return;
+    }
+    const e = x.object() orelse return vm.throw(.TypeError, "Iterator value is not an entry object", .{});
+    _ = try vm.call(c[1], c[0], &.{ try vm.getIndex(e, 0), try vm.getIndex(e, 1) });
+}
+fn filled(vm: *Vm, it: Value, list: Value, is_map: bool) Error!Value {
+    if (list.isNullish()) return it;
+    const name: []const u8 = if (is_map) "set" else "add";
+    const how = try vm.getName(it, name);
+    if (!how.isCallable()) return vm.throw(.TypeError, "The property '{s}' of the new object is not a function", .{name});
+    try iterate.each(vm, list, .{ it, how, is_map }, fill);
+    return it;
+}
 fn Create(comptime class: val.Class) type {
     return struct {
         fn f(vm: *Vm, _: Value, args: []const Value) Error!Value {
             if (vm.nt.isUndef()) return vm.throw(.TypeError, "Constructor {s} requires 'new'", .{if (class == .map) "Map" else "Set"});
             const t = try vm.newOf(class, try vm.protoFor(vm.nt, if (class == .map) vm.proto.map else vm.proto.set));
             t.d = .{ .table = .{ .store = null, .n = 0 } };
-            if (!arg(args, 0).isNullish()) try iterate.each(vm, args[0], t, one);
-            return Value.obj(t);
-        }
-        fn one(vm: *Vm, t: *Object, x: Value) Error!void {
-            if (class == .set) return set(vm, t, x, x);
-            const e = x.object() orelse return vm.throw(.TypeError, "Iterator value is not an entry object", .{});
-            try set(vm, t, try vm.getIndex(e, 0), try vm.getIndex(e, 1));
+            return filled(vm, Value.obj(t), arg(args, 0), class == .map);
         }
     };
 }
@@ -146,7 +157,7 @@ fn mapSet(vm: *Vm, this: Value, args: []const Value) Error!Value {
     return this;
 }
 fn setAdd(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    try set(vm, try of(vm, this, .set), arg(args, 0), arg(args, 0));
+    try set(vm, try of(vm, this, .set), arg(args, 0), normal(arg(args, 0)));
     return this;
 }
 fn Both(comptime class: val.Class) type {
@@ -205,48 +216,55 @@ fn Both(comptime class: val.Class) type {
 // The weak ones keep their entries on the keys, under a name of their own:
 // an entry goes when its key goes. (It stays when only the map goes.)
 
-fn weakKey(vm: *Vm, this: Value, args: []const Value) Error!struct { name: Value, key: ?*Object } {
+// Those of symbols are kept in an object of its own, `handler`.
+
+const Spot = struct { on: *Object, name: Value };
+fn spot(vm: *Vm, this: Value, k: Value, make: bool) Error!?Spot {
     const w = this.as(.weak) orelse return vm.throw(.TypeError, "Method called on incompatible receiver", .{});
-    return .{ .name = w.d.boxed.v, .key = arg(args, 0).object() };
+    const d = &w.d.proxy;
+    if (k.object()) |o| return .{ .on = o, .name = d.target };
+    // (one of Symbol.for() never goes)
+    if (!k.isSymbol() or k.asSym().how == 2) {
+        if (make) return vm.throw(.TypeError, "Invalid value used as weak map key", .{});
+        return null;
+    }
+    if (!d.handler.isObject()) {
+        if (!make) return null;
+        d.handler = Value.obj(try vm.bare(null));
+    }
+    return .{ .on = d.handler.asObj(), .name = k };
 }
 fn weakCreate(vm: *Vm, _: Value, args: []const Value) Error!Value {
     if (vm.nt.isUndef()) return vm.throw(.TypeError, "Constructor requires 'new'", .{});
     const is_map = vm.callee.d.native.magic == 1;
-    const w = try vm.newOf(.weak, try vm.protoFor(vm.nt, vm.callee.d.native.data.asObj()));
+    const p = try vm.protoFor(vm.nt, vm.callee.d.native.data.asObj());
     const name = try vm.newSymbol(Value.undef);
     name.how = 1;
-    w.d.boxed.v = Value.sym(name);
-    if (!arg(args, 0).isNullish()) try iterate.each(vm, args[0], .{ Value.obj(w), is_map }, struct {
-        fn one(m: *Vm, c: struct { Value, bool }, x: Value) Error!void {
-            if (!c[1]) {
-                _ = try weakSet(m, c[0], &.{ x, Value.yes });
-                return;
-            }
-            const e = x.object() orelse return m.throw(.TypeError, "Iterator value is not an entry object", .{});
-            _ = try weakSet(m, c[0], &.{ try m.getIndex(e, 0), try m.getIndex(e, 1) });
-        }
-    }.one);
-    return Value.obj(w);
+    const w = try vm.newOf(.weak, p);
+    w.d.proxy = .{ .target = Value.sym(name), .handler = Value.undef };
+    return filled(vm, Value.obj(w), arg(args, 0), is_map);
 }
 fn weakSet(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const w = try weakKey(vm, this, args);
-    const k = w.key orelse return vm.throw(.TypeError, "Invalid value used as weak map key", .{});
-    try object.set(vm, k, w.name, arg(args, 1), val.PropFlags.hidden);
+    const s = (try spot(vm, this, arg(args, 0), true)).?;
+    try object.set(vm, s.on, s.name, arg(args, 1), val.PropFlags.hidden);
     return this;
 }
 fn weakGet(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const w = try weakKey(vm, this, args);
-    return if (object.find(w.key orelse return Value.undef, w.name)) |p| p.v else Value.undef;
+    const s = try spot(vm, this, arg(args, 0), false) orelse return Value.undef;
+    return if (object.find(s.on, s.name)) |p| p.v else Value.undef;
 }
 fn weakHas(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const w = try weakKey(vm, this, args);
-    return Value.boolean(w.key != null and object.find(w.key.?, w.name) != null);
+    const s = try spot(vm, this, arg(args, 0), false) orelse return Value.no;
+    return Value.boolean(object.find(s.on, s.name) != null);
 }
 fn weakDelete(vm: *Vm, this: Value, args: []const Value) Error!Value {
-    const w = try weakKey(vm, this, args);
-    const k = w.key orelse return Value.no;
-    if (object.find(k, w.name) == null) return Value.no;
-    return Value.boolean(try object.delete(vm, k, w.name, false));
+    const s = try spot(vm, this, arg(args, 0), false) orelse return Value.no;
+    // (a proxy keeps it itself, too)
+    const p = object.find(s.on, s.name) orelse return Value.no;
+    p.key = Value.hole;
+    p.v = Value.undef;
+    s.on.dead += 1;
+    return Value.yes;
 }
 
 pub fn install(vm: *Vm) Error!void {

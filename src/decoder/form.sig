@@ -103,6 +103,8 @@ const ObjectNode = struct {
 /// How a model writes a call after its mark: an object with "arguments",
 /// a list of such, or an object with "parameters".
 pub const Way = enum { one, list, parameters };
+/// Values one after another, and with `again` all of them once more after ";".
+const RowNode = struct { parts: Span, again: bool = false };
 const Node = union(enum) {
     /// One of several, by `links`.
     choice: Span,
@@ -112,6 +114,7 @@ const Node = union(enum) {
     number: NumberNode,
     list: ListNode,
     object: ObjectNode,
+    row: RowNode,
 };
 const Prop = struct { text: Span, node: u16 };
 /// One sign of a pattern: which ones, may it be left out, may it come again.
@@ -192,8 +195,11 @@ pub const Form = struct {
     root: u16 = no_node,
     tools: [128]Prop = undefined,
     tool_count: usize = 0,
+    bare: [128]u16 = undefined,
     /// A call of one of the tools, for each `Way`.
     calls: [3]u16 = @splat(no_node),
+    /// The mark after a call that is written `Way.one`.
+    closing: u16 = no_node,
     /// Tells its masks from those of others.
     serial: u64 = 0,
 
@@ -260,6 +266,9 @@ pub const Form = struct {
             const name = try f.nameOf(v.get("name"));
             if (f.toolNamed(f.textOf(name)) != null) return f.no("there are two tools of this name", .{});
             names[f.tool_count] = v.get("name");
+            // What a call without a mark has after its name: with its end.
+            const brace = try f.literals(&.{.{ .raw = "}" }});
+            f.bare[f.tool_count] = try f.add(.{ .row = .{ .parts = try f.addLinks(&.{ i, brace }) } });
             f.tools[f.tool_count] = .{ .text = name, .node = i };
             f.tool_count += 1;
             try f.settle(i);
@@ -271,8 +280,10 @@ pub const Form = struct {
         const name = try f.literals(names[0..f.tool_count]);
         const any = try f.openObject();
         const one = try f.callOf("arguments", any, name);
-        f.calls[@backingInt(Way.one)] = one;
-        f.calls[@backingInt(Way.parameters)] = try f.callOf("parameters", any, name);
+        f.closing = try f.literals(&.{.{ .raw = "</tool_call>" }});
+        f.calls[@backingInt(Way.one)] = try f.add(.{ .row = .{ .parts = try f.addLinks(&.{ one, f.closing }) } });
+        const other = try f.callOf("parameters", any, name);
+        f.calls[@backingInt(Way.parameters)] = try f.add(.{ .row = .{ .parts = try f.addLinks(&.{other}), .again = true } });
         const list = try f.add(.{ .list = .{ .rest = one, .least = 1 } });
         f.calls[@backingInt(Way.list)] = list;
         try f.settle(list);
@@ -286,8 +297,8 @@ pub const Form = struct {
         f.prop_count += 2;
         return f.add(.{ .object = .{ .names = .{ .at = @intCast(f.prop_count - 2), .len = 2 }, .must = 3, .first = if (early) 2 else 1, .call = true } });
     }
-    pub fn toolNamed(f: *const Form, name: []const u8) ?u16 {
-        for (f.tools[0..f.tool_count]) |t| if (std.mem.eql(u8, f.textOf(t.text), name)) return t.node;
+    fn toolNamed(f: *const Form, name: []const u8) ?usize {
+        for (f.tools[0..f.tool_count], 0..) |t, i| if (std.mem.eql(u8, f.textOf(t.text), name)) return i;
         return null;
     }
 
@@ -857,6 +868,9 @@ pub const Form = struct {
                 for (f.linked(s)) |i| x = @min(x, f.levels[i]);
                 return x;
             },
+            .row => |*o| for (f.linked(o.parts)) |i| {
+                x = @max(x, f.levels[i]);
+            },
             .list => |*l| {
                 for (f.linked(l.first)[0..@min(l.least, l.first.len)]) |i| x = @max(x, f.levels[i]);
                 if (l.least > l.first.len) x = @max(x, f.levels[l.rest]);
@@ -880,7 +894,7 @@ pub const Form = struct {
         if (x.* == .words) return for (f.spans[x.words.at..][0..x.words.len]) |s| {
             const one = f.textOf(s);
             const same = switch (y.*) {
-                .choice => unreachable,
+                .choice, .row => unreachable,
                 .words => |o| for (f.spans[o.at..][0..o.len]) |other| {
                     if (std.mem.eql(u8, one, f.textOf(other))) break true;
                 } else false,
@@ -927,6 +941,12 @@ pub const Form = struct {
         if (!f.fits(t.now.depth, node)) return;
         switch (f.nodes[node]) {
             .choice => |s| for (f.linked(s)) |i| f.begin(t, i, c, to),
+            .row => |*o| {
+                var inner: Thread = undefined;
+                inner.copy(t);
+                inner.push(node);
+                f.begin(&inner, f.links[o.parts.at], c, to);
+            },
             else => {
                 const n = to.put(t) orelse return;
                 n.now.node = node;
@@ -938,7 +958,7 @@ pub const Form = struct {
         const now = &t.now;
         now.blanks = 0;
         switch (f.nodes[now.node]) {
-            .choice => unreachable,
+            .choice, .row => unreachable,
             .words => |s| {
                 now.mode = .word;
                 now.lo = @intCast(s.at);
@@ -981,6 +1001,16 @@ pub const Form = struct {
             // Beyond what counts all states are the same one.
             .list => |*l| if (l.most != none or frame.count < @max(l.least, l.first.len)) {
                 frame.count += 1;
+            },
+            .row => |*o| {
+                frame.count += 1;
+                if (frame.count < o.parts.len) {
+                    t.now.mode = .value;
+                    t.now.node = f.links[o.parts.at + frame.count];
+                } else if (!o.again) {
+                    t.now.depth -= 1;
+                    f.ended(t);
+                }
             },
             else => {},
         }
@@ -1037,6 +1067,12 @@ pub const Form = struct {
             },
             .after => {
                 const frame = &t.frames[now.depth - 1];
+                if (f.nodes[frame.node] == .row) {
+                    frame.count = 0;
+                    now.mode = .value;
+                    now.node = f.links[f.nodes[frame.node].row.parts.at];
+                    return c == ';';
+                }
                 const list = f.nodes[frame.node] == .list;
                 const whole = switch (f.nodes[frame.node]) {
                     .list => |*l| frame.count >= l.least,
@@ -1098,7 +1134,7 @@ pub const Form = struct {
                 frame.seen |= bit;
                 if (o.call and o.first & bit == 0) {
                     const tool = f.textOf(f.spans[frame.count]);
-                    node = f.toolNamed(tool[1 .. tool.len - 1]).?;
+                    node = f.tools[f.toolNamed(tool[1 .. tool.len - 1]).?].node;
                 }
             } else if (!before.own or before.at == 0) return false;
             now.* = .{ .mode = .colon, .depth = now.depth, .node = node };
@@ -1530,6 +1566,14 @@ pub const State = struct {
                 else => false,
             };
             if (good and t.now.depth == 0) break true;
+            // Between two calls.
+            if (t.now.mode == .after and t.now.depth == 1 and f.nodes[t.frames[0].node] == .row) break true;
+        } else false;
+    }
+    /// This part comes next, and nothing of it is written.
+    fn awaits(s: *const State, node: u16) bool {
+        return for (s.threads[0..s.n]) |*t| {
+            if (t.now.mode == .value and t.now.node == node) break true;
         } else false;
     }
     /// It has ended, and nothing can follow.
@@ -1580,6 +1624,8 @@ pub const Table = struct {
     /// Tokens that begin a tool call, and what follows each.
     marks: [4]u32 = undefined,
     ways: [4]Way = undefined,
+    /// The mark at the end of a call, for each `Way`, when it is a token.
+    closers: [3]?u32 = @splat(null),
     mark_count: usize = 0,
 
     const Alike = struct {
@@ -1927,6 +1973,8 @@ pub const Held = struct {
     fresh: bool = true,
     /// Instead of an answer in its form a tool may be called.
     may_call: bool = false,
+    /// Of the call that is written.
+    way: Way = .one,
     state: State = .{},
     watch: Watch = .{},
 
@@ -1944,8 +1992,9 @@ pub const Held = struct {
     }
     pub fn mayEnd(h: *const Held) bool {
         return switch (h.mode) {
-            .form => h.state.whole(h.form),
-            .call, .arguments => false,
+            // (a call that has a mark at its end is not whole without it)
+            .form, .call => h.state.whole(h.form),
+            .arguments => false,
             .none, .watch => true,
         };
     }
@@ -1970,10 +2019,17 @@ pub const Held = struct {
                 .none, .watch => {},
             }
             h.mode = .call;
+            h.way = way;
             h.fresh = false;
-            h.state.begin(h.form.calls[@backingInt(way)], true);
+            // Free after the mark at its end; without such a mark nothing
+            // but the end of the answer follows.
+            h.state.begin(h.form.calls[@backingInt(way)], way == .one);
             // Nothing more is looked for in the text after it.
             h.watch = .{ .begun = true };
+            return true;
+        };
+        if (h.closer()) |id| if (token == id) {
+            h.mode = .watch;
             return true;
         };
         const s = if (token < h.table.count) h.table.of(token) else "";
@@ -1981,14 +2037,24 @@ pub const Held = struct {
         for (s) |c| if (!h.feed(c)) return false;
         return true;
     }
+    /// The token that marks the end of the call, where it may stand now.
+    fn closer(h: *const Held) ?u32 {
+        if (h.mode != .call) return null;
+        const now = switch (h.way) {
+            .one => h.state.awaits(h.form.closing),
+            .list => h.state.closed(),
+            .parameters => false,
+        };
+        return if (now) h.table.closers[@backingInt(h.way)] else null;
+    }
     fn feed(h: *Held, c: u8) bool {
         h.fresh = false;
         switch (h.mode) {
             .none => return true,
             .watch => {
-                if (h.watch.push(c)) if (h.form.toolNamed(h.watch.name[0..h.watch.name_len])) |node| {
+                if (h.watch.push(c)) if (h.form.toolNamed(h.watch.name[0..h.watch.name_len])) |i| {
                     h.mode = .arguments;
-                    h.state.begin(node, true);
+                    h.state.begin(h.form.bare[i], true);
                 };
                 return true;
             },
@@ -1996,7 +2062,18 @@ pub const Held = struct {
                 var next: State = undefined;
                 if (!h.state.step(h.form, c, &next)) return false;
                 h.state.copy(&next);
-                if (h.mode != .form and h.state.closed()) h.mode = .watch;
+                if (h.state.closed()) switch (h.mode) {
+                    .arguments => {
+                        // The end of the call was read here.
+                        h.watch.depth -|= 1;
+                        h.watch.valued = false;
+                        h.mode = .watch;
+                    },
+                    .call => if (h.way == .one) {
+                        h.mode = .watch;
+                    },
+                    else => {},
+                };
                 return true;
             },
         }
@@ -2010,9 +2087,13 @@ pub const Held = struct {
     pub fn apply(h: *Held, scores: []f32, end: u32) void {
         const bits = h.table.mask(h.form, &h.state);
         const calls = h.mode == .form and h.fresh and h.may_call;
+        const closes = h.closer();
         for (bits, 0..) |word, i| {
             var out = ~word;
             if (h.mayEnd() and end / 64 == i) out &= ~(@as(u64, 1) << @intCast(end % 64));
+            if (closes) |id| if (id / 64 == i) {
+                out &= ~(@as(u64, 1) << @intCast(id % 64));
+            };
             if (calls) for (h.table.marks[0..h.table.mark_count]) |mark| if (mark / 64 == i) {
                 out &= ~(@as(u64, 1) << @intCast(mark % 64));
             };

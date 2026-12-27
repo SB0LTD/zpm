@@ -156,9 +156,12 @@ fn create(vm: *Vm, _: Value, args: []const Value) Error!Value {
             if ((src.d.typed.type == 9 or src.d.typed.type == 10) != (t == .i64 or t == .u64)) return vm.throw(.TypeError, "Cannot mix BigInt and other types, use explicit conversions", .{});
         }
         var list = src;
-        if (src.class != .typed and src.class != .array and !(try vm.get(v, Value.sym(vm.sym.iterator))).isNullish()) {
-            list = try vm.newArray(0);
-            try iterate.into(vm, list, v);
+        if (src.class != .typed) {
+            const g = try vm.get(v, Value.sym(vm.sym.iterator));
+            if (!g.isNullish() and !(src.class == .array and g.eql(Value.obj(vm.array_values)))) {
+                list = try vm.newArray(0);
+                try iterate.eachOf(vm, try iterate.openWith(vm, v, g), list, object.append);
+            }
         }
         const n = if (list.class == .typed) object.typedLen(list) else try vm.lengthOf(list);
         const o = try new(vm, t, n);
@@ -211,12 +214,13 @@ pub fn checked(vm: *Vm, _: Value, args: []const Value) Error!Value {
 const Field = enum { length, byteLength, byteOffset, buffer };
 fn field(vm: *Vm, this: Value, _: []const Value) Error!Value {
     const k: Field = @enumFromInt(vm.callee.d.native.magic);
-    const o = if (this.as(.view)) |v| v else try typedOf(vm, this);
+    // (data2: it is one of DataView's)
+    const o = if (vm.callee.d.native.data2.isBool()) (this.as(.view) orelse return vm.throw(.TypeError, "Receiver is not a DataView", .{})) else try typedOf(vm, this);
     const t = &o.d.typed;
     return switch (k) {
         .length => Value.count(object.typedLen(o)),
-        .byteLength => if (o.class == .view and object.outside(o)) gone(vm) else Value.count(object.typedLen(o) * object.sizeOfType(@enumFromInt(t.type))),
-        .byteOffset => if (!object.outside(o)) Value.count(t.off) else if (o.class == .view) gone(vm) else Value.int(0),
+        .byteLength => Value.count(object.typedLen(o) * object.sizeOfType(@enumFromInt(t.type))),
+        .byteOffset => if (object.outside(o)) Value.int(0) else Value.count(t.off),
         .buffer => Value.obj(t.buffer),
     };
 }
@@ -365,7 +369,10 @@ pub fn install(vm: *Vm) Error!void {
         if (k == 0 or i > 0) {
         const key = try vm.key(n);
         try vm.getter(q, key, "get " ++ n, field, null);
-        @as(*val.Pair, @ptrCast(object.find(q, key).?.v.asCell())).get.asObj().d.native.magic = i; }
+        const g = @as(*val.Pair, @ptrCast(object.find(q, key).?.v.asCell())).get.asObj();
+        g.d.native.magic = i;
+        if (k == 1) g.d.native.data2 = Value.yes;
+        }
     };
     try b.family(vm, p, part, enum { slice, subarray }, 2);
     try b.methods(vm, p, &.{ .{ "set", setAll, 1 }, .{ "fill", fill, 1 }, .{ "sort", sort, 1 } });

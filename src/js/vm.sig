@@ -83,6 +83,8 @@ const Symbols = struct {
     replace: *val.Symbol,
     search: *val.Symbol,
     split: *val.Symbol,
+    asyncDispose: *val.Symbol,
+    dispose: *val.Symbol,
 };
 pub const Protos = struct {
     object: *Object,
@@ -102,6 +104,10 @@ pub const Protos = struct {
     EvalError: *Object,
     iterator: *Object,
     builtin_iterator: *Object,
+    map_iterator: *Object,
+    set_iterator: *Object,
+    string_iterator: *Object,
+    async_iterator: *Object,
     generator: *Object,
     async_generator: *Object,
     generator_function: *Object,
@@ -117,6 +123,8 @@ pub const Protos = struct {
     view: *Object,
     typed: *Object,
 };
+/// Built-in things that are looked for by place, whatever scripts change.
+pub const Root = enum(u8) { thrower = 32, array, promise, raw_json };
 pub const ErrorKind = enum { Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError };
 
 /// What the user of the engine supplies.
@@ -215,7 +223,9 @@ pub const Vm = struct {
     eval_function: *Object = undefined,
     /// Places of what regexp.sig watches in RegExp.prototype.
     regexp_at: [2]u32 = @splat(0),
-    extra_roots: [32]Value = @splat(Value.undef),
+    /// 0: hasInstance, 1..12: typed arrays, 20..22, 28, 29: src/web, 23..27:
+    /// regexp.sig, 31: a module; behind them those of `Root`.
+    extra_roots: [40]Value = @splat(Value.undef),
     host: Host = .{},
     ticks: i32 = 10000,
     stopped: bool = false,
@@ -490,7 +500,7 @@ pub const Vm = struct {
                 vm.markValue(o.d.promise.result);
                 vm.markValue(o.d.promise.waiting);
             },
-            .proxy => {
+            .proxy, .weak => {
                 vm.markValue(o.d.proxy.target);
                 vm.markValue(o.d.proxy.handler);
             },
@@ -580,9 +590,14 @@ pub const Vm = struct {
     pub fn method(vm: *Vm, o: *Object, name: []const u8, f: NativeFn, len: u16) Error!void {
         try vm.setHidden(o, name, Value.obj(try vm.native(name, f, len)));
     }
+    pub fn root(vm: *Vm, r: Root) *Value {
+        return &vm.extra_roots[@intFromEnum(r)];
+    }
     pub fn getter(vm: *Vm, o: *Object, k: Value, name: []const u8, g: ?NativeFn, s: ?NativeFn) Error!void {
-        const gv = if (g) |f| Value.obj(try vm.native(name, f, 0)) else Value.undef;
-        const sv = if (s) |f| Value.obj(try vm.native(name, f, 1)) else Value.undef;
+        const of = if (std.mem.startsWith(u8, name, "get ")) name[4..] else name;
+        var b: [100]u8 = undefined;
+        const gv = if (g) |f| Value.obj(try vm.native(std.fmt.bufPrint(&b, "get {s}", .{of}) catch of, f, 0)) else Value.undef;
+        const sv = if (s) |f| Value.obj(try vm.native(std.fmt.bufPrint(&b, "set {s}", .{of}) catch of, f, 1)) else Value.undef;
         try object.set(vm, o, k, try object.pair(vm, gv, sv), .{ .accessor = true, .enumerable = false });
     }
 
@@ -1038,7 +1053,7 @@ pub const Vm = struct {
                 .proxy => {
                     const p = try object.proxyParts(vm, o);
                     const trap = try vm.get(p.handler, try vm.key("construct"));
-                    if (trap.isNullish()) return vm.construct(Value.obj(p.target), args, if (nt.eql(f)) Value.obj(p.target) else nt);
+                    if (trap.isNullish()) return vm.construct(Value.obj(p.target), args, nt);
                     const r = try vm.call(trap, p.handler, &.{ Value.obj(p.target), Value.obj(try vm.arrayOf(args)), nt });
                     if (!r.isObject()) return vm.throw(.TypeError, "proxy [[Construct]] must return an object", .{});
                     return r;
