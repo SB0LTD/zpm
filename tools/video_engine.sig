@@ -435,6 +435,8 @@ fn bits(kind: gen.device.Type) []const u8 {
         .q8_0 => "8 bits a weight (Q8_0)",
         .f32 => "32 bits a weight",
         .f16, .bf16 => "16 bits a weight",
+        .i8 => "8 bits a weight (INT8 with a scale for each row)",
+        .f8 => "8 bits a weight (FP8, E4M3)",
     };
 }
 
