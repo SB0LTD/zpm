@@ -792,6 +792,33 @@ fn foreignKeyClones() !void {
     try run("DROP TABLE cfk");
     try expect("SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'", "0");
     try same(try query(&replica, "SELECT count(*) FROM pg_constraint WHERE conname LIKE 'cfk_a_fkey%'"), "0");
+    try concurrentForeignKeyClones();
+}
+
+/// Another session's DDL leaves the clones of a foreign key still open, or
+/// committed after its snapshot, to the transaction that added the key.
+fn concurrentForeignKeyClones() !void {
+    const count = "SELECT count(*), count(DISTINCT conname) FROM pg_constraint WHERE conname LIKE 'ofk%'";
+    reset();
+    try run("CREATE TABLE opk (a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE opk1 PARTITION OF opk FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE opk2 PARTITION OF opk FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE ofk (a int)");
+    var result: DB.Result = .{};
+    const old = try db.begin();
+    try db.beginModes(old, .{ .isolation = .repeatable_read });
+    try db.statement(old, "SELECT count(*) FROM opk", &result, .{});
+    const adding = try db.begin();
+    try db.statement(adding, "ALTER TABLE ofk ADD CONSTRAINT ofk_open FOREIGN KEY (a) REFERENCES opk", &result, .{});
+    try db.execute("CREATE TABLE beside (a int)", &result);
+    db.publishCommit(adding);
+    try expect(count, "3|3");
+    try db.statement(old, "CREATE TABLE later (a int)", &result, .{});
+    db.publishCommit(old);
+    try expect(count, "3|3");
+    try db.execute("ALTER TABLE ofk DROP CONSTRAINT ofk_open", &result);
+    try expect(count, "0|0");
+    reset();
 }
 
 /// ADD COLUMN with a volatile default rewrites the table and evaluates the
@@ -2738,6 +2765,26 @@ fn indexRenames() !void {
     try run("ALTER INDEX ri_x RENAME TO ri_c");
     try sameState(&.{ names, "SELECT conname FROM pg_constraint WHERE conrelid = 'ri'::regclass AND contype <> 'n' ORDER BY 1" });
     try rejects("ALTER INDEX ri_c RENAME TO ri_w", error.TableExists, names, "ri_c;ri_key;ri_w");
+    // More renames than are kept in place: the rest alter a copy.
+    const many = "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename LIKE 'rim%'";
+    inline for (0..3) |t| {
+        try run(std.fmt.comptimePrint("CREATE TABLE rim{d} (a int, b int)", .{t}));
+        inline for (0..4) |i| try run(std.fmt.comptimePrint("CREATE INDEX rim{d}_{d} ON rim{d} (a)", .{ t, i, t }));
+    }
+    const before = "rim0_0,rim0_1,rim0_2,rim0_3,rim1_0,rim1_1,rim1_2,rim1_3,rim2_0,rim2_1,rim2_2,rim2_3";
+    const after = "rin0_0,rin0_1,rin0_2,rin0_3,rin1_0,rin1_1,rin1_2,rin1_3,rin2_0,rin2_1,rin2_2,rin2_3";
+    inline for (.{ false, true }) |keep| {
+        const bulk = try db.begin();
+        // Index by index over the tables: the last renames meet tables that
+        // already have one in place.
+        inline for (0..4) |i| {
+            inline for (0..3) |t| try statement(bulk, std.fmt.comptimePrint("ALTER INDEX rim{d}_{d} RENAME TO rin{d}_{d}", .{ t, i, t, i }));
+        }
+        try same(try rows(bulk, many), after);
+        if (keep) try commit(bulk) else db.abort(bulk);
+        try expect(many, if (keep) after else before);
+    }
+    try sameState(&.{many});
     // A partitioned index, by itself.
     try run("CREATE TABLE rip (a int) PARTITION BY RANGE (a)");
     try run("CREATE TABLE rip1 PARTITION OF rip FOR VALUES FROM (0) TO (10)");

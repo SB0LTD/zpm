@@ -871,6 +871,8 @@ pub fn Database(comptime config: Config) type {
             pub fn recordIdentities(self: *Result) void {
                 for (0..self.column_count) |column| {
                     const typmod = self.column_typmods[column];
+                    // Every identity below is named by a modifier.
+                    if (typmod == -1) continue;
                     // record[] of a composite type: its array type (records lane).
                     const record_array = types.elementData(self.column_types[column]) == .record;
                     const identity: types.NominalColumnType = if ((self.column_types[column] == .record or record_array) and typmod > 0)
@@ -3424,7 +3426,9 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                var notices: B.PendingNotices = .{};
+                // Its storage starts unset: clearing it whole costs every read.
+                var notices: B.PendingNotices = undefined;
+                notices.clear();
                 const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage},.notices=&notices};
@@ -3463,12 +3467,12 @@ pub fn Database(comptime config: Config) type {
                 // whether a statement runs detached depends on timing (other
                 // sessions' locks, the reactor's lane), so the same
                 // statement would answer differently from run to run.
-                if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
+                if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |*node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                     // `'integer'::regtype` and its text need no hook either.
-                    const builtin_regtype = builtinRegtype(nodes, expanded, &node) or
+                    const builtin_regtype = builtinRegtype(nodes, expanded, node) or
                         (node.kind == .function and node.func == .regtype_out and node.b != ast.none and builtinRegtype(nodes, expanded, &nodes[node.b]));
                     if ((node.ty == .regtype or types.elementType(node.ty) == .regtype) and !builtin_regtype) return error.UnsupportedStatement;
                     // A regclass / regtype / regnamespace / regprocedure /
@@ -3489,10 +3493,10 @@ pub fn Database(comptime config: Config) type {
                     // A jsonpath constant whose .time(n) / .timestamp(n)
                     // precision is above 6 sends anytime_typmod_check's
                     // WARNING through the engine hook as it converts.
-                    if (jsonPathLiteralWarns(nodes, expanded, &node)) return error.UnsupportedStatement;
+                    if (jsonPathLiteralWarns(nodes, expanded, node)) return error.UnsupportedStatement;
                     // So is parse_tsquery's NOTICE for a query text without
                     // lexemes.
-                    if (textQueryLiteralNotices(nodes, expanded, &node)) return error.UnsupportedStatement;
+                    if (textQueryLiteralNotices(nodes, expanded, node)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -13227,10 +13231,10 @@ pub fn Database(comptime config: Config) type {
         fn loadDefaultEntry(self: *const Self, acl: *AclRules.Acl, parent_index: usize, snap: Snapshot) Error!void {
             const parent = &self.catalog_objects.items[parent_index];
             const objtype = parent.text[0];
-            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = parent_index });
+            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = @intCast(parent_index) });
             for (&self.catalog_objects.items, 0..) |*row, index| {
                 if (row.kind != .default_acl or row.oid != objtype or row.target != parent.target or row.sub != parent.sub or !O.visible(row, snap)) continue;
-                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = index });
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = @intCast(index) });
             }
         }
 
@@ -20120,7 +20124,7 @@ pub fn Database(comptime config: Config) type {
                 const data_type = result.column_types[column];
                 // A user range or multirange column (range types lane)
                 // reports its own type, the typmod's range type.
-                if (types.userRangeValue(types.elementData(data_type) orelse data_type) and result.column_typmods[column] > 0) {
+                if (result.column_typmods[column] > 0 and types.userRangeValue(types.elementData(data_type) orelse data_type)) {
                     if (!result.has_nominal_types) {
                         @memset(result.nominal_types[0..result.column_count], .{});
                         result.has_nominal_types = true;
@@ -20130,7 +20134,7 @@ pub fn Database(comptime config: Config) type {
                     continue;
                 }
                 // A user base type column reports its type (round 4, ddl lane).
-                if (types.userBaseType(types.typeOfData(data_type)) and result.column_typmods[column] > 0) {
+                if (result.column_typmods[column] > 0 and types.userBaseType(types.typeOfData(data_type))) {
                     if (!result.has_nominal_types) {
                         @memset(result.nominal_types[0..result.column_count], .{});
                         result.has_nominal_types = true;
@@ -24338,13 +24342,13 @@ pub fn Database(comptime config: Config) type {
                     const row = &self.catalog_objects.items[index];
                     entry.options = row.grant_flags & ~CO.acl_explicit_owner;
                     if (row.oid != 0) entry.ordinal = row.oid;
-                    entry.origin = index;
+                    entry.origin = @intCast(index);
                 }
                 _ = try acl.append(entry);
             }
             for (&self.catalog_objects.items, 0..) |*row, index| {
                 if (row.kind != kind or row.target != object_oid or !O.visible(row, snap) or !O.grantEntry(row, owner)) continue;
-                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.owner, .privileges = row.flags, .options = row.grant_flags, .ordinal = row.oid, .origin = index });
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.owner, .privileges = row.flags, .options = row.grant_flags, .ordinal = row.oid, .origin = @intCast(index) });
             }
             sortAcl(acl, owner);
         }
@@ -24437,7 +24441,7 @@ pub fn Database(comptime config: Config) type {
         fn aclRowKept(acl: *const AclRules.Acl, owner: u32, row: *const O.Object, index: usize, marker: ?O.Object) bool {
             if (isMarker(row)) return marker != null and sameAclRow(row, &marker.?);
             for (acl.entries()) |entry| {
-                if (entry.origin != index or (entry.grantee == owner and entry.grantor == owner)) continue;
+                if (entry.origin == null or entry.origin.? != index or (entry.grantee == owner and entry.grantor == owner)) continue;
                 const wanted = aclRow(row.kind, row.target, owner, entry);
                 return sameAclRow(row, &wanted);
             }
@@ -24747,7 +24751,7 @@ pub fn Database(comptime config: Config) type {
                 const bits = state.bytes[2 * column];
                 if (bits == 0) continue;
                 _ = try acl.append(.{ .grantee = state.grantee, .grantor = state.grantor, .privileges = CO.columnFlags(bits & 0x0f),
-                    .options = CO.columnFlags(bits >> 4), .ordinal = state.bytes[2 * column + 1], .origin = index });
+                    .options = CO.columnFlags(bits >> 4), .ordinal = state.bytes[2 * column + 1], .origin = @intCast(index) });
             }
             sortAcl(&acl, owner);
             var merged: AclRules.Acl = .{ .items = &scratch.merged };
@@ -42613,6 +42617,8 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// Renames open at once in every transaction together; further ones
+        /// alter a copy of the table, under ALTER TABLE's own lock.
         const index_rename_capacity = 32;
 
         fn renamedIndexOid(self: *const Self, alter: *const B.AlterTable) u32 {
@@ -45472,9 +45478,12 @@ pub fn Database(comptime config: Config) type {
         /// missing clones. ATTACH removes first (CloneFkReferencing, then
         /// CloneFkReferenced); DETACH adds first (DetachPartitionFinalize
         /// clones the detached table's keys before dropping the partition's
-        /// clones).
-        fn syncForeignKeyClones(self: *Self, slot: u16, snap: Snapshot, detach: bool) Error!void {
+        /// clones). As of now, not of the transaction's snapshot: a key
+        /// committed since has its clones already.
+        fn syncForeignKeyClones(self: *Self, slot: u16, statement_snap: Snapshot, detach: bool) Error!void {
             if (self.dialect != .postgres) return;
+            var snap = statement_snap;
+            snap.csn = self.csn;
             if (!detach) try self.removeForeignKeyClones(slot, snap);
             try self.addAllForeignKeyClones(slot, snap);
             if (detach) try self.removeForeignKeyClones(slot, snap);
@@ -45490,6 +45499,8 @@ pub fn Database(comptime config: Config) type {
                 for (0..table.constraint_count) |position| {
                     const constraint = &self.tables[found.slot].constraints[position];
                     if (constraint.kind != .foreign or self.parentForeignKey(table, constraint, view) != 0) continue;
+                    // Its own transaction makes the clones of an open one.
+                    if (self.addedElsewhere(table, constraint, view)) continue;
                     const referenced = self.visibleTableSlot(constraint.ref_oid, view) orelse continue;
                     if (self.tables[referenced].relkind != 'p') continue;
                     try self.addForeignKeyClones(slot, found.slot, constraint.ref_oid, constraint.oid, constraint.name, relations[0..count], snap, 0);

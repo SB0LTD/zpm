@@ -737,6 +737,18 @@ fn typesLaneRound4() !void {
 
 
 
+/// A name before a string constant is a typed literal whatever stands
+/// between them or opens the string; before anything else it is a column.
+fn typedLiteralSpelling() !void {
+    try row("SELECT xid '7', xid\n'8', xid /* c */ '9', xid -- c\n'10', xid E'11', xid $$12$$, xid U&'\\0031\\0033'", "7|8|9|10|11|12|13");
+    try row("SELECT date /* c */ '2020-01-02', tid E'(1,2)', bpchar $$ab$$", "2020-01-02|(1,2)|ab");
+    try row("SELECT xid + 1, tid - 1, v.n FROM (VALUES (4, 5, 6)) v(xid, tid, n)", "5|4|6");
+    try row("SELECT xid/2, tid -- c\n - 1 FROM (VALUES (4, 5)) v(xid, tid)", "2|4");
+    try rejects("SELECT nosuchtype 'a'", error.UndefinedObject);
+    // The identity tables answer as the functions they are built from.
+    try row("SELECT concat('a', 1), concat_ws('-', 'a', 'b'), round(1.5), md5('a')", "a1|a-b|2|0cc175b9c0f1b6a831c399e269772661");
+}
+
 pub fn main(init: std.process.Init) !void {
     try rounding();
     try numeric();
@@ -748,6 +760,7 @@ pub fn main(init: std.process.Init) !void {
     try changeLog();
     try typesLane();
     try typesLaneFollowUp();
+    try typedLiteralSpelling();
     var buffer: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-types\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

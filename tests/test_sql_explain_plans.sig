@@ -15,7 +15,8 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 24, .columns = 34, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 160, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 16, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
+/// Sized to stay under 2 GB: a larger static image links but cannot start.
+const DB = sql.Database(.{ .tables = 24, .columns = 32, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 120, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 16, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
 
 var assertions: usize = 0;
 var failures: usize = 0;

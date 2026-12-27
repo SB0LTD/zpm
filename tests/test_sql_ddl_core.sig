@@ -212,6 +212,20 @@ fn truncateTable() !void {
     // Every dead version was reclaimed when the TRUNCATE published.
     try check(db.storageStats("u").?.versions == 1);
     try check(db.usage().pending_versions == 0 and db.usage().table_locks == 0);
+    // Under an older snapshot too: it finds the table empty.
+    var result_rows: DB.Result = .{};
+    const old = try db.begin();
+    try db.beginModes(old, .{ .isolation = .repeatable_read });
+    try db.statement(old, "SELECT COUNT(*) FROM t", &result_rows, .{});
+    try same(try render(&result_rows), "1");
+    try run("INSERT INTO u VALUES (9)");
+    try run("TRUNCATE u");
+    try check(db.storageStats("u").?.versions == 0);
+    try run("INSERT INTO u VALUES (10)");
+    try expect("SELECT ctid, k FROM u", "(0,1)|10");
+    try db.statement(old, "SELECT COUNT(*) FROM u", &result_rows, .{});
+    try same(try render(&result_rows), "0");
+    db.abort(old);
 }
 
 fn truncateErrors() !void {

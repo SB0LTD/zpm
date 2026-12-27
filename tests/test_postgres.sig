@@ -2527,6 +2527,16 @@ fn detachedCandidates() !void {
     for(0..full.len) |length| try check(session.detachedCandidate(full[0..length])==null);
     const parse_message = &struct { var static_fixture: Packet = undefined; }.static_fixture; parse_message.* = Packet.init('P');parse_message.string("lookup");parse_message.string("SELECT $1::int");parse_message.number16(1);parse_message.number32(23);
     try check(session.detachedCandidate(parse_message.slice()).?==.metadata);
+    // Parse then Sync alone is analysed at once (PQprepare): the caller gets
+    // the statement, to send one its read context cannot bind elsewhere.
+    for([_][]const u8{"INSERT INTO nowhere VALUES (1)","SELECT 1"}) |source| {
+        const alone = &struct { var static_fixture: Packet = undefined; }.static_fixture; alone.* = Packet.init('P');alone.string("alone");alone.string(source);alone.number16(0);
+        try check(session.detachedCandidate(alone.slice()).?==.metadata);
+        var pair:[128]u8=undefined;const parsed=alone.slice();
+        @memcpy(pair[0..parsed.len],parsed);@memcpy(pair[parsed.len..][0..5],"S\x00\x00\x00\x04");
+        const candidate_alone=session.detachedCandidate(pair[0..parsed.len+5]).?;
+        try check(candidate_alone==.describe and equal(candidate_alone.describe,source));
+    }
     _=try storeSend(session,connection,parse_message);
     const bind_message = &struct { var static_fixture: Packet = undefined; }.static_fixture; bind_message.* = Packet.init('B');bind_message.string("bound");bind_message.string("lookup");bind_message.number16(0);bind_message.number16(1);bind_message.number32(1);bind_message.append("7");bind_message.number16(0);
     try check(session.detachedCandidate(bind_message.slice()).?==.metadata);

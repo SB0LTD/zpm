@@ -1586,6 +1586,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     // Undeclared parameters ($n beyond the types) too.
                     var single:?ParameterSpan=null;
                     if(try scan(source,null,null,&single,self.parameterLimit())>count) return null;
+                    // parse() analyses a statement whose Sync follows: only
+                    // one the private context can bind may run there (not a
+                    // write, nextval() or a row lock).
+                    const next=input[@as(usize,size)+1..];
+                    if(count==0 and next.len!=0 and next[0]=='S' and analyzedStatement(source)) return .{.describe=source};
                     return .metadata;
                 },
                 'B','C'=>return .metadata,

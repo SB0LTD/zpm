@@ -13,7 +13,8 @@ const sql = @import("sql");
 const stores = @import("db_store");
 const fmt = pg.copy_format;
 
-const Raw = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 600, .text_bytes = 64, .tx_writes = 512, .transactions = 4 });
+// psql's catalog queries hold pg_class (system, TOAST and index relations).
+const Raw = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 600, .work_rows = 4096, .text_bytes = 64, .tx_writes = 512, .transactions = 4 });
 const Store = stores.Store(Raw);
 const Session = pg.Session(Store.Connection);
 
@@ -1144,12 +1145,13 @@ fn postgresSemantics() !void {
     bytes = try a.query("SELECT pg_notification_queue_usage(), pg_table_size('t'::regclass), pg_size_pretty(0::bigint)");
     try check(sqlstate(bytes) == null);
     row = a.session.result.row(0);
-    // One stored row: one 8192-byte block; a view has no storage.
-    try check(row[0].float8 == 0 and row[1].integer == 8192 and equal(row[2].text.slice(), "0 bytes"));
+    // One stored row: one 8192-byte block, and one of the TOAST index a text
+    // column brings; a view has no storage.
+    try check(row[0].float8 == 0 and row[1].integer == 16384 and equal(row[2].text.slice(), "0 bytes"));
     bytes = try a.query("SELECT pg_relation_size('v'::regclass), pg_relation_size(0) IS NULL, pg_total_relation_size('c'::regclass)");
     try check(sqlstate(bytes) == null);
     row = a.session.result.row(0);
-    try check(row[0].integer == 0 and row[1].boolean and row[2].integer == 8192);
+    try check(row[0].integer == 0 and row[1].boolean and row[2].integer == 16384);
     bytes = try a.query("SELECT pg_opfamily_is_visible(f.oid), pg_opfamily_is_visible(0) IS NULL, pg_collation_is_visible(100) FROM pg_opfamily f LIMIT 1");
     try check(sqlstate(bytes) == null);
     row = a.session.result.row(0);

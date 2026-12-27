@@ -675,9 +675,11 @@ fn dateBins() void {
     value("SELECT date_bin(NULL::interval, TIMESTAMP 'infinity', TIMESTAMP 'infinity')", 1114, null);
     rejects("SELECT date_bin('1 day', TIME '12:00', TIME '11:00')", error.UndefinedFunction);
     rejects("SELECT date_bin('1 month', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.UnsupportedStatement);
-    // timestamp_bin: "stride must be greater than zero" is 22023.
-    rejects("SELECT date_bin('0 seconds', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.InvalidParameterValue);
-    rejects("SELECT date_bin('-1 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.InvalidParameterValue);
+    // timestamp_bin: "stride must be greater than zero" is 22008.
+    rejects("SELECT date_bin('0 seconds', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
+    rejects("SELECT date_bin('-1 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
+    rejects("SELECT date_bin('infinity', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
+    value("SELECT date_bin('infinity', TIMESTAMP 'infinity', TIMESTAMP '2020-01-01')", 1114, "infinity");
 
     rejects("SELECT date_bin('1000000000 days', TIMESTAMP '2025-01-01', TIMESTAMP '2020-01-01')", error.DatetimeFieldOverflow);
     rejects("SELECT date_bin('1 week', TIMESTAMP '294276-12-30', TIMESTAMP '4713-01-02 BC')", error.DatetimeFieldOverflow);

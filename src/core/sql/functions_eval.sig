@@ -45,18 +45,26 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             return stringFailure(ctx, err, "invalid byte sequence for encoding \"UTF8\": {s}", .{@import("encoding.sig").byteList(bytes, &list)});
         }
 
+        /// A date_bin stride in microseconds, null when it overflows.
+        fn binWidth(stride: *const temporal.Interval) ?i64 {
+            const days = @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day);
+            const width = @addWithOverflow(days[0], stride.us);
+            return if (days[1] != 0 or width[1] != 0) null else width[0];
+        }
+
         /// timestamp_bin / timestamptz_bin's messages.
         noinline fn dateBinFailure(ctx: *const E.Context, err: Error, stride: *const temporal.Interval, input: i64, origin: i64) Error {
             return switch (err) {
-                error.InvalidParameterValue => if (!temporal.finiteInterval(stride.*))
-                    stringFailure(ctx, err, "timestamps cannot be binned into infinite intervals", .{})
-                else
-                    stringFailure(ctx, err, "stride must be greater than zero", .{}),
                 error.UnsupportedStatement => stringFailure(ctx, err, "timestamps cannot be binned into intervals containing months or years", .{}),
                 error.DatetimeFieldOverflow => if (!temporal.finiteTimestamp(origin))
                     stringFailure(ctx, err, "origin out of range", .{})
-                else if (@subWithOverflow(input, origin)[1] != 0 or (stride.days != 0 and @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day)[1] != 0))
-
+                else if (!temporal.finiteInterval(stride.*))
+                    stringFailure(ctx, err, "timestamps cannot be binned into infinite intervals", .{})
+                else if (binWidth(stride) == null)
+                    stringFailure(ctx, err, "interval out of range", .{})
+                else if (binWidth(stride).? <= 0)
+                    stringFailure(ctx, err, "stride must be greater than zero", .{})
+                else if (@subWithOverflow(input, origin)[1] != 0)
                     stringFailure(ctx, err, "interval out of range", .{})
                 else
                     stringFailure(ctx, err, "timestamp out of range", .{}),

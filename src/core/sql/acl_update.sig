@@ -25,7 +25,7 @@ pub const Entry = struct {
     /// ACL position of a stored entry (0: appended by this change).
     ordinal: u32 = 0,
     /// The caller's handle of the stored row the entry came from.
-    origin: ?usize = null,
+    origin: ?u32 = null,
 
     fn mode(self: Entry) u64 {
         return combine(self.privileges, self.options);

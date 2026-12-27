@@ -371,17 +371,16 @@ pub fn intervalPart(field: Field, value: temporal.Interval, numeric: bool) Error
 /// remainder gives the distance from the preceding boundary on either side
 /// of the origin, so exact boundaries are preserved without a correction.
 pub fn dateBin(stride: temporal.Interval, input: i64, origin: i64) Error!i64 {
-    // "timestamps cannot be binned into infinite intervals" (RB-32).
-    if (!temporal.finiteInterval(stride)) return error.InvalidParameterValue;
+    // timestamp_bin's checks in its order; all but the months one are 22008.
     if (!temporal.finiteTimestamp(input)) return input;
     if (!temporal.finiteTimestamp(origin)) return error.DatetimeFieldOverflow;
+    if (!temporal.finiteInterval(stride)) return error.DatetimeFieldOverflow;
     if (stride.months != 0) return error.UnsupportedStatement;
     const days = @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day);
     if (days[1] != 0) return error.DatetimeFieldOverflow;
     const width = @addWithOverflow(days[0], stride.us);
     if (width[1] != 0) return error.DatetimeFieldOverflow;
-    // "stride must be greater than zero" (22023).
-    if (width[0] <= 0) return error.InvalidParameterValue;
+    if (width[0] <= 0) return error.DatetimeFieldOverflow;
 
     const delta = @subWithOverflow(input, origin);
     if (delta[1] != 0) return error.DatetimeFieldOverflow;

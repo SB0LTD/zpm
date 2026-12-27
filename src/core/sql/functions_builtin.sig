@@ -291,7 +291,7 @@ const entries = [_]Entry{
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
-    for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
+    if (types.NameMap(Fn, "f", entries).get(name)) |f| return f;
     return functions_types.lookup(name);
 }
 
@@ -2700,10 +2700,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             var query: TS.Query = .{};
             try TS.readQuery(cells[first + 1].tsquery.slice(), &query, .as_is);
             var option_bytes: [TS.text_capacity]u8 = undefined;
-            const options = if (evaluated.count > first + 2)
-                try text_search_headline.parseOptions(cells[first + 2].text.slice(), &option_bytes, ctx.session.report)
-            else
-                text_search_headline.Options{};
+            var options: text_search_headline.Options = .{};
+            if (evaluated.count > first + 2) options = try text_search_headline.parseOptions(cells[first + 2].text.slice(), &option_bytes, ctx.session.report);
             var prs: H.Parsed = undefined;
             const control = ctx.session.control;
             if (doc_type == .jsonb or doc_type == .json) {

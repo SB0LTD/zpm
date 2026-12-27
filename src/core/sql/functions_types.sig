@@ -52,7 +52,7 @@ const entries = [_]Entry{
 };
 
 pub fn lookup(name: []const u8) ?Fn {
-    for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
+    if (types.NameMap(Fn, "f", entries).get(name)) |f| return f;
     if (hashLookup(name) != null) return .type_hash;
     return null;
 }
