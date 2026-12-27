@@ -43,8 +43,11 @@ pub const Make = enum {
         return if (m == .flux) shift else 0;
     }
     /// What pictures between convolutions are kept times.
-    fn keptBy(m: Make) f32 {
-        return if (m == .flux) 1 else 1.0 / 16.0;
+    /// At 1024 x 1024 single values of SDXL pass a million, where usual ones
+    /// are of a few thousand; small pictures stay far below.
+    /// On the way in they are smaller, and so small a part would cost bits.
+    fn keptBy(m: Make, way: enum { in, out }) f32 {
+        return if (m == .flux) 1 else if (way == .in) 1.0 / 16.0 else 1.0 / 256.0;
     }
 };
 
@@ -100,6 +103,8 @@ const Room = struct {
 pub const Vae = struct {
     file: weights.Safetensors = .{},
     make: Make = .flux,
+    /// What is kept of a value between two convolutions, as Make.keptBy.
+    kept: f32 = 1,
 
     pub fn open(self: *Vae, bytes: []const u8) Error!void {
         self.make = .flux;
@@ -174,7 +179,7 @@ pub const Vae = struct {
         const w = try self.filters(d, name, out_deep, x.deep, 3, narrow);
         // What comes out of the matrix is so many times its value.
         const by: f32 = if (how.norm != null) 1 else x.by;
-        const out_by: f32 = if (out_kind == kind and how.kind == null) self.make.keptBy() else 1;
+        const out_by: f32 = if (out_kind == kind and how.kind == null) self.kept else 1;
         const other_by: f32 = if (how.add) |a| a.by else 1;
         const bias = try self.vector(d, name, "bias", out_deep, by);
         const w1 = if (how.shortcut) |n| try self.filters(d, n, out_deep, how.add.?.deep, 1, narrow) else 0;
@@ -341,9 +346,9 @@ pub const Vae = struct {
         const zero = try d.take(deep * 4);
         const nothing: [512]f32 = @splat(0);
         try d.put(zero, std.mem.sliceAsBytes(nothing[0..@intCast(deep)]));
-        try d.run(.finish, n * deep, .{ .p = .{ y, zero, x.at, to, 0, 0 }, .n = .{ @intCast(deep), nn.number(kind), nn.number(kind), 0, 0, 0, 0, 0, 0, 0 }, .f = .{ self.make.keptBy(), 1 / x.by } });
+        try d.run(.finish, n * deep, .{ .p = .{ y, zero, x.at, to, 0, 0 }, .n = .{ @intCast(deep), nn.number(kind), nn.number(kind), 0, 0, 0, 0, 0, 0, 0 }, .f = .{ self.kept, 1 / x.by } });
         try d.breathe();
-        return .{ .at = to, .high = x.high, .wide = x.wide, .deep = deep, .kind = kind, .by = self.make.keptBy() };
+        return .{ .at = to, .high = x.high, .wide = x.wide, .deep = deep, .kind = kind, .by = self.kept };
     }
     fn linear(self: *Vae, d: *Device, name: []const u8, x: u64, rows: u64, deep: u64, out: u64) Error!void {
         const mark = d.used;
@@ -368,6 +373,7 @@ pub const Vae = struct {
     /// memory. `latents` is changed.
     pub fn decode(self: *Vae, d: *Device, latents: []f32, high: u64, wide: u64, out: []f32) Error!void {
         const deep_in = self.make.channelsOf();
+        self.kept = self.make.keptBy(.out);
         for (latents) |*x| x.* = x.* / self.make.scalingOf() + self.make.shiftOf();
         if (self.make == .sdxl) {
             var i: usize = 0;
@@ -394,6 +400,7 @@ pub const Vae = struct {
     /// pixels[8 high][8 wide][3], -1 to 1, to latents[high][wide][channels]: the
     /// middle of what the encoder thinks possible.
     pub fn encode(self: *Vae, d: *Device, pixels: []const f32, high: u64, wide: u64, out: []f32) Error!void {
+        self.kept = self.make.keptBy(.in);
         var room: Room = .{ .low = d.base + std.mem.alignForward(u64, d.used, 256), .high = d.base + std.mem.alignBackward(u64, d.size, 256) };
         var name: weights.Name = .{};
         var x = try start(d, &room, pixels, high * factor, wide * factor, 3);
