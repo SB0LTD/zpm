@@ -20,7 +20,6 @@ pub const max_stops = 16;
 pub const max_stop_bytes = 256;
 /// In one request, all of its messages together.
 pub const max_pictures = 32;
-pub const max_sounds = 32;
 /// Adapters an engine may have loaded.
 pub const max_adapters = 8;
 /// Things an engine may have to say about how a load went.
@@ -37,9 +36,7 @@ pub const Role = enum { system, user, assistant, tool };
 ///   {"type":"image","data":".."}   the file's bytes in base64
 /// and `at` says where in the joined text it stands. Order counts. Only user
 /// and tool messages have pictures, and only an engine whose features name
-/// "vision" reads them. A recording is a part in the same way, a WAVE file:
-///   {"type":"audio","path":".."}  or  "data"
-/// for an engine whose features name "hearing".
+/// "vision" reads them.
 pub const Picture = struct {
     at: usize,
     source: Source,
@@ -54,7 +51,6 @@ pub const Message = struct {
     role: Role,
     content: []const u8 = "",
     pictures: []const Picture = &.{},
-    sounds: []const Picture = &.{},
     /// Null when the message does not say: qwen35 then looks for it in the
     /// content. Send what the engine streamed, even when it was empty.
     reasoning: ?[]const u8 = null,
@@ -132,7 +128,7 @@ pub const Generate = struct {
 
 pub const Request = union(enum) { generate: Generate, cancel: u64, quit };
 
-pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyPictures, TooManySounds, TooManyStops, StopTooLong, LineTooLong };
+pub const RequestError = error{ Malformed, MissingField, BadField, UnknownOperation, TooManyMessages, TooManyPictures, TooManyStops, StopTooLong, LineTooLong };
 
 /// What a decoded request points into. It can be reused once the request is
 /// finished with.
@@ -141,8 +137,6 @@ pub const RequestStore = struct {
     stops: [max_stops][]const u8,
     pictures: [max_pictures]Picture,
     picture_count: usize,
-    sounds: [max_sounds]Picture,
-    sound_count: usize,
     adapters: [max_adapters]f32,
     text: [max_line]u8,
     used: usize,
@@ -168,7 +162,6 @@ pub const RequestStore = struct {
 pub fn decodeRequest(line: []const u8, store: *RequestStore) RequestError!Request {
     store.used = 0;
     store.picture_count = 0;
-    store.sound_count = 0;
     store.id = null;
     if (line.len > max_line) return error.LineTooLong;
     if (!validObject(line)) return error.Malformed;
@@ -294,7 +287,6 @@ fn readMessages(store: *RequestStore, reader: *json.Reader, value: json.Token) R
                     try readParts(store, reader, message);
                 } else {
                     message.pictures = &.{};
-                    message.sounds = &.{};
                     message.content = if (field.kind == .null_) "" else try store.string(reader, field);
                 },
                 .reasoning => message.reasoning = if (field.kind == .null_) null else try store.string(reader, field),
@@ -303,7 +295,7 @@ fn readMessages(store: *RequestStore, reader: *json.Reader, value: json.Token) R
             }
         }
         message.role = role orelse return error.MissingField;
-        if (message.pictures.len + message.sounds.len != 0 and message.role != .user and message.role != .tool) return error.BadField;
+        if (message.pictures.len != 0 and message.role != .user and message.role != .tool) return error.BadField;
     }
     return store.messages[0..count];
 }
@@ -312,7 +304,6 @@ fn readMessages(store: *RequestStore, reader: *json.Reader, value: json.Token) R
 /// into the store one after another, so its text is moved together after.
 fn readParts(store: *RequestStore, reader: *json.Reader, message: *Message) RequestError!void {
     const first_picture = store.picture_count;
-    const first_sound = store.sound_count;
     const Part = struct { text: []const u8 = "", source: ?Picture.Source = null };
     const from = store.used;
     var len: usize = 0;
@@ -321,7 +312,7 @@ fn readParts(store: *RequestStore, reader: *json.Reader, message: *Message) Requ
         if (item.kind == .end_array) break;
         if (item.kind != .begin_object) return error.BadField;
         var part: Part = .{};
-        var kind: ?enum { text, image, audio } = null;
+        var kind: ?enum { text, image } = null;
         const start = store.used;
         while (true) {
             const key = reader.next();
@@ -341,7 +332,7 @@ fn readParts(store: *RequestStore, reader: *json.Reader, message: *Message) Requ
         switch (kind orelse return error.MissingField) {
             .text => {
                 // Down to the text before it; pictures keep what is theirs.
-                if (store.picture_count == first_picture and store.sound_count == first_sound) {
+                if (store.picture_count == first_picture) {
                     std.mem.copyForwards(u8, store.text[from + len ..][0..part.text.len], part.text);
                     store.used = from + len + part.text.len;
                     len += part.text.len;
@@ -351,35 +342,26 @@ fn readParts(store: *RequestStore, reader: *json.Reader, message: *Message) Requ
                     const own = @intFromPtr(part.text.ptr) - @intFromPtr(&store.text);
                     if (own != start) std.mem.copyForwards(u8, store.text[start..][0..part.text.len], part.text);
                     std.mem.rotate(u8, store.text[at..][0 .. start + part.text.len - at], start - at);
-                    for ([_][]Picture{ store.pictures[first_picture..store.picture_count], store.sounds[first_sound..store.sound_count] }) |list| for (list) |*p| switch (p.source) {
+                    for (store.pictures[first_picture..store.picture_count]) |*p| switch (p.source) {
                         inline else => |*bytes| bytes.*.ptr += part.text.len,
                     };
                     store.used = start + part.text.len;
                     len += part.text.len;
                 }
             },
-            .image, .audio => {
-                const sound = kind.? == .audio;
-                if (sound and store.sound_count == max_sounds) return error.TooManySounds;
-                if (!sound and store.picture_count == max_pictures) return error.TooManyPictures;
+            .image => {
+                if (store.picture_count == max_pictures) return error.TooManyPictures;
                 const source = part.source orelse return error.MissingField;
                 if (switch (source) {
                     inline else => |bytes| bytes.len == 0,
                 }) return error.BadField;
-                const one: Picture = .{ .at = len, .source = source };
-                if (sound) {
-                    store.sounds[store.sound_count] = one;
-                    store.sound_count += 1;
-                } else {
-                    store.pictures[store.picture_count] = one;
-                    store.picture_count += 1;
-                }
+                store.pictures[store.picture_count] = .{ .at = len, .source = source };
+                store.picture_count += 1;
             },
         }
     }
     message.content = store.text[from..][0..len];
     message.pictures = store.pictures[first_picture..store.picture_count];
-    message.sounds = store.sounds[first_sound..store.sound_count];
 }
 
 /// An array kept as JSON; null and [] are empty.
@@ -436,7 +418,7 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             for (g.messages) |message| {
                 w.beginObject();
                 w.field("role", @tagName(message.role));
-                if (message.pictures.len + message.sounds.len == 0) try putText(&w, "content", message.content) else try putParts(&w, message);
+                if (message.pictures.len == 0) try putText(&w, "content", message.content) else try putParts(&w, message);
                 if (message.reasoning) |reasoning| try putText(&w, "reasoning", reasoning);
                 if (message.tool_calls.len != 0) try rawValue(&w, "tool_calls", message.tool_calls);
                 if (message.tool_call_id.len != 0) try putText(&w, "tool_call_id", message.tool_call_id);
@@ -499,18 +481,12 @@ fn putParts(w: *json.Writer, message: Message) error{BadText}!void {
     w.key("content");
     w.beginArray();
     var from: usize = 0;
-    var pictures = message.pictures;
-    var sounds = message.sounds;
-    while (pictures.len + sounds.len > 0) {
-        const sound = pictures.len == 0 or sounds.len > 0 and sounds[0].at < pictures[0].at;
-        const list = if (sound) &sounds else &pictures;
-        const picture = list.*[0];
-        list.* = list.*[1..];
+    for (message.pictures) |picture| {
         if (picture.at < from or picture.at > message.content.len) return error.BadText;
         try putTextPart(w, message.content[from..picture.at]);
         from = picture.at;
         w.beginObject();
-        w.field("type", if (sound) "audio" else "image");
+        w.field("type", "image");
         switch (picture.source) {
             .path => |path| try putText(w, "path", path),
             .data => |data| try putText(w, "data", data),
@@ -571,7 +547,7 @@ fn float(w: *json.Writer, name: []const u8, value: f32) void {
 
 pub const Channel = enum { text, reasoning };
 pub const Reason = enum { stop, length, cancelled };
-pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false, forms: bool = false, hearing: bool = false };
+pub const Features = struct { cancel: bool = false, sampling: bool = false, thinking: bool = false, tools: bool = false, vision: bool = false, thinking_budget: bool = false, presence_penalty: bool = false, forms: bool = false };
 /// How a load went, beside the first four fields. 0, "" and null: the engine
 /// does not say.
 pub const Ready = struct {
@@ -682,13 +658,6 @@ pub const code = struct {
     pub const picture_damaged = "picture_damaged";
     /// Past a limit, or no memory for it.
     pub const picture_too_large = "picture_too_large";
-    // The same about a recording.
-    pub const no_hearing = "no_hearing";
-    pub const sound_unreadable = "sound_unreadable";
-    /// Not a WAVE file, or a rare kind of them, or without sound.
-    pub const sound_unsupported = "sound_unsupported";
-    /// Too long, or no memory for it.
-    pub const sound_too_large = "sound_too_large";
 };
 
 /// One event as a line, newline included.
@@ -717,7 +686,6 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (ready.features.thinking_budget) w.string("thinking_budget");
             if (ready.features.presence_penalty) w.string("presence_penalty");
             if (ready.features.forms) w.string("forms");
-            if (ready.features.hearing) w.string("hearing");
             w.endArray();
             try writeLoad(&w, &ready);
         },
@@ -935,7 +903,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                     const item = reader.next();
                     if (item.kind == .end_array) break;
                     if (item.kind != .string) return error.BadField;
-                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty, forms, hearing }, reader.str(item)) orelse continue) {
+                    switch (std.meta.stringToEnum(enum { cancel, sampling, thinking, tools, vision, thinking_budget, presence_penalty, forms }, reader.str(item)) orelse continue) {
                         .cancel => out.cancel = true,
                         .sampling => out.sampling = true,
                         .thinking => out.thinking = true,
@@ -944,7 +912,6 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                         .thinking_budget => out.thinking_budget = true,
                         .presence_penalty => out.presence_penalty = true,
                         .forms => out.forms = true,
-                        .hearing => out.hearing = true,
                     }
                 }
                 break :features out;

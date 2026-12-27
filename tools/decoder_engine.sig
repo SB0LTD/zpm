@@ -33,10 +33,6 @@
 //!                        adapter_model.safetensors; up to 8 times
 //!   --lora-strength X    of the adapter named last (1)
 //!   --template FILE      a chat template in place of the model's own
-//!   --hearing PATH       a GGUF (mmproj) that lets the model hear: Voxtral's.
-//!                        It works on the processor and takes about 1.4 GB of
-//!                        system memory; a WAVE file is then a part of a
-//!                        message, see `Picture` in engine_protocol.sig
 //!   --load WAY           mapped, read or locked: the weights the processor
 //!                        needs stay in the file's pages, are copied, or are
 //!                        held in memory (mapped)
@@ -74,7 +70,6 @@ const Server = @import("decoder_server.sig").Server;
 var server: Server = undefined;
 var it: engine.Engine = .{};
 var small: engine.Engine = .{};
-var ears: decoder.ears.Ears = undefined;
 var codec: engine.Codec = .{ .text = &it.text };
 var host: stdio.Host = undefined;
 var line: [64 << 10]u8 = undefined;
@@ -134,7 +129,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", exact };
+        const Option = enum { model, context, parallel, threads, card, @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -184,7 +179,6 @@ pub fn main(init: std.process.Init) !u8 {
             .round => options.round = decoder.folder.Round.fromLabel(value) orelse wrong("--round is a type of weights, as q4_k_m"),
             .@"cache-dir" => options.shelf = Given.keep(value),
             .@"cache-disk" => options.shelf_bytes = @as(u64, Given.number(value, "--cache-disk")) << 20,
-            .hearing => options.hearing = .{ .ears = &ears, .path = Given.keep(value) },
             .draft => draft.path = Given.keep(value),
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
@@ -251,7 +245,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .model = m.name,
         .context = @intCast(plan.context),
         .load_ms = 0,
-        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true, .forms = true, .hearing = it.ears != null },
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks, .presence_penalty = true, .forms = true },
         .parallel = @intCast(plan.slots),
         .model_context = std.math.lossyCast(u32, m.context),
         .layers = @intCast(m.layers.len),
@@ -277,7 +271,6 @@ fn ready(options: *const engine.Options) protocol.Ready {
         _ = out.notes.add(.{ .code = "experts_on_processor", .value = .{ .number = count }, .reason = if (m.experts == 0) "this model is not made of experts" else "so many layers of the card have their experts on the processor" });
     }
     if (plan.context < options.context) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
-    if (it.own_template) _ = out.notes.add(.{ .code = "template_replaced", .value = .{ .name = "voxtral" }, .reason = "the template in the model's file knows nothing of recordings" });
     if (it.slowType()) |label| _ = out.notes.add(.{ .code = "slow_weights", .value = .{ .name = label }, .reason = "this type is slow on the processor" });
     if (it.decoder.batch < options.batch and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });
     if (options.shared_batch > it.decoder.batch) _ = out.notes.add(.{ .code = "shared_batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "it is no more than what is read at once" });
